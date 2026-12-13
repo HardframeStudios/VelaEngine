@@ -10,14 +10,17 @@ pub struct Summary {
     pub max_ms: f64,
 }
 
+/// A ring of the last `N` samples. `N = 0` does not compile.
 pub struct FrameTimes<const N: usize = 120> {
-    ms: [f64; N],
-    next: usize,
-    count: usize,
+    pub ms: [f64; N],
+    /// Slot of the next sample, below `N`.
+    pub next: usize,
+    /// Valid samples, at most `N`.
+    pub count: usize,
 }
 impl<const N: usize> Default for FrameTimes<N> {
     fn default() -> Self {
-        assert!(N > 0);
+        const { assert!(N > 0, "FrameTimes needs at least one slot") };
         Self {
             ms: [0.; N],
             next: 0,
@@ -28,6 +31,7 @@ impl<const N: usize> Default for FrameTimes<N> {
 impl<const N: usize> FrameTimes<N> {
     /// Record wall time, not the simulation timestep. Ignore zero-length intervals.
     pub fn record(&mut self, elapsed: Duration) {
+        const { assert!(N > 0, "FrameTimes needs at least one slot") };
         if elapsed.is_zero() {
             return;
         }

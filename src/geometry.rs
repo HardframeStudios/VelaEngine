@@ -24,13 +24,13 @@ pub struct Bounds {
     pub half_size: Vec3,
 }
 impl Bounds {
-    fn from_min_max(min: Vec3, max: Vec3) -> Self {
+    pub fn from_min_max(min: Vec3, max: Vec3) -> Self {
         Self {
             center: min * 0.5 + max * 0.5,
             half_size: max * 0.5 - min * 0.5,
         }
     }
-    fn union(self, other: Self) -> Self {
+    pub fn union(self, other: Self) -> Self {
         Self::from_min_max(
             (self.center - self.half_size).min(other.center - other.half_size),
             (self.center + self.half_size).max(other.center + other.half_size),
@@ -55,6 +55,10 @@ pub enum GeometryError {
     IncompleteTriangle,
     IndexOutOfRange,
     TooLarge,
+    /// A size, radius or subdivision count outside the documented range.
+    InvalidDimension,
+    /// A level-of-detail error that is not positive and finite.
+    InvalidLodError,
 }
 impl fmt::Display for GeometryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,13 +67,15 @@ impl fmt::Display for GeometryError {
 }
 impl std::error::Error for GeometryError {}
 
-pub(crate) struct Data {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    bounds: Bounds,
+/// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
+/// renderers index `vertices` with `indices` and cull with `bounds` unchecked.
+pub struct Data {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub bounds: Bounds,
 }
 #[derive(Clone)]
-pub struct Geometry(pub(crate) Arc<Data>);
+pub struct Geometry(pub Arc<Data>);
 impl Geometry {
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, GeometryError> {
         if vertices.is_empty() || indices.is_empty() {
@@ -110,11 +116,14 @@ impl Geometry {
         self.0.bounds
     }
     /// Only meaningful while this allocation is alive. Caches must hold an Arc or Weak.
-    pub(crate) fn key(&self) -> usize {
+    pub fn key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
-    pub fn cube(size: f32) -> Self {
-        assert!(size.is_finite() && size > 0.0);
+    /// Edge length must be positive and finite.
+    pub fn cube(size: f32) -> Result<Self, GeometryError> {
+        if !(size.is_finite() && size > 0.0) {
+            return Err(GeometryError::InvalidDimension);
+        }
         let mut v = Vec::with_capacity(24);
         let mut i = Vec::with_capacity(36);
         for n in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
@@ -126,7 +135,7 @@ impl Geometry {
             }
             i.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
         }
-        Self::new(v, i).unwrap()
+        Self::new(v, i)
     }
     /// A regular grid on [0,1]². `du × dv` is the outward winding.
     pub fn surface(
@@ -160,16 +169,43 @@ impl Geometry {
         }
         Self::new(vertices, indices)
     }
-    /// Radius and longitudinal subdivisions (at least three).
-    pub fn sphere(radius: f32, segments: u32) -> Self {
-        assert!(radius.is_finite() && radius > 0. && segments >= 3);
-        Self::surface(segments, segments.div_ceil(2), |u, v| {
-            let (s, c) = (u * std::f32::consts::TAU).sin_cos();
-            let (r, y) = (v * std::f32::consts::PI).sin_cos();
+    /// Positive finite radius and at least three longitudinal subdivisions. The
+    /// seam and both poles are closed exactly and no zero-area triangle is emitted.
+    pub fn sphere(radius: f32, segments: u32) -> Result<Self, GeometryError> {
+        if !(radius.is_finite() && radius > 0. && segments >= 3) {
+            return Err(GeometryError::InvalidDimension);
+        }
+        let rings = segments.div_ceil(2);
+        let grid = Self::surface(segments, rings, |u, v| {
+            // sin(TAU) and sin(PI) are not zero in f32: pin the last column and row.
+            let (s, c) = if u == 1. {
+                (0., 1.)
+            } else {
+                (u * std::f32::consts::TAU).sin_cos()
+            };
+            let (r, y) = if v == 1. {
+                (0., -1.)
+            } else {
+                (v * std::f32::consts::PI).sin_cos()
+            };
             let n = Vec3::new(r * c, y, r * s);
             Vertex::new(n * radius, n)
-        })
-        .expect("invalid sphere")
+        })?;
+        // Each pole quad has one zero-area triangle; keep only the other one.
+        let last = (rings - 1) * segments;
+        let indices = grid
+            .indices()
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(0u32..)
+            .flat_map(|(quad, i)| {
+                let start = if i < segments { 3 } else { 0 };
+                let end = if i >= last { 3 } else { 6 };
+                quad[start..end].iter().copied()
+            })
+            .collect();
+        Self::new(grid.vertices().to_vec(), indices)
     }
 }
 
@@ -216,22 +252,27 @@ impl Material {
     }
 }
 #[derive(Clone)]
-struct Level {
-    geometry: Geometry,
-    error: f32,
+pub struct Level {
+    pub geometry: Geometry,
+    /// Object-space geometric error, positive and finite.
+    pub error: f32,
 }
+/// `bounds` and `radius` cover every level and `levels` is sorted by ascending
+/// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.
 #[derive(Clone)]
 pub struct Mesh {
     pub material: Material,
     pub layers: u32,
-    geometry: Geometry,
-    bounds: Bounds,
-    levels: Option<Arc<Vec<Level>>>,
+    pub geometry: Geometry,
+    pub bounds: Bounds,
+    pub radius: f32,
+    pub levels: Option<Arc<Vec<Level>>>,
 }
 impl Mesh {
     pub fn new(geometry: Geometry, material: impl Into<Material>) -> Self {
         Self {
             bounds: geometry.bounds(),
+            radius: geometry.bounds().half_size.length(),
             geometry,
             material: material.into(),
             layers: 1,
@@ -245,22 +286,25 @@ impl Mesh {
         self.bounds
     }
     /// Add an alternative with a positive object-space geometric error. Order is irrelevant.
-    pub fn with_lod(mut self, geometry: Geometry, error: f32) -> Self {
-        assert!(error.is_finite() && error > 0.);
+    pub fn with_lod(mut self, geometry: Geometry, error: f32) -> Result<Self, GeometryError> {
+        if !(error.is_finite() && error > 0.) {
+            return Err(GeometryError::InvalidLodError);
+        }
         self.bounds = self.bounds.union(geometry.bounds());
+        self.radius = self.bounds.half_size.length();
         let levels = Arc::make_mut(self.levels.get_or_insert_with(Default::default));
         let i = levels.partition_point(|l| l.error < error);
         levels.insert(i, Level { geometry, error });
-        self
+        Ok(self)
     }
-    #[cfg(feature = "devtools")]
     pub fn lods(&self) -> impl Iterator<Item = (f32, &Geometry)> {
         self.levels
             .iter()
             .flat_map(|levels| levels.iter())
             .map(|l| (l.error, &l.geometry))
     }
-    pub(crate) fn select(&self, max_error: f32) -> &Geometry {
+    /// The coarsest level whose error fits, or the original geometry.
+    pub fn select(&self, max_error: f32) -> &Geometry {
         self.levels
             .iter()
             .flat_map(|levels| levels.iter())
@@ -268,7 +312,11 @@ impl Mesh {
             .find(|l| l.error <= max_error)
             .map_or(&self.geometry, |l| &l.geometry)
     }
-    pub(crate) fn has_lod(&self) -> bool {
+    /// Object-space radius of the box around all levels.
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+    pub fn has_lod(&self) -> bool {
         self.levels.is_some()
     }
 }

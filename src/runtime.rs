@@ -1,19 +1,20 @@
 //! A host-driven schedule. No global singleton, timer, task pool or window.
-use crate::scene::Scene;
+use crate::{scene::Scene, store::TypeMap};
 use std::{
     any::{Any, TypeId},
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     time::Duration,
 };
 
-/// Host and plugin state, including thread-affine native objects.
+/// Host and plugin state, including thread-affine native objects. Each value
+/// is keyed by its own `TypeId`; an entry planted under a foreign key through
+/// the public map reads as absent.
 #[derive(Default)]
-pub struct Resources(HashMap<TypeId, Box<dyn Any>>);
+pub struct Resources(pub TypeMap<Box<dyn Any>>);
 impl Resources {
     pub fn insert<T: 'static>(&mut self, value: T) -> Option<T> {
-        self.0
-            .insert(TypeId::of::<T>(), Box::new(value))
-            .map(|v| *v.downcast().unwrap())
+        let old = self.0.insert(TypeId::of::<T>(), Box::new(value))?;
+        old.downcast().ok().map(|v| *v)
     }
     pub fn get<T: 'static>(&self) -> Option<&T> {
         self.0.get(&TypeId::of::<T>())?.downcast_ref()
@@ -22,16 +23,23 @@ impl Resources {
         self.0.get_mut(&TypeId::of::<T>())?.downcast_mut()
     }
     pub fn take<T: 'static>(&mut self) -> Option<T> {
-        self.0
-            .remove(&TypeId::of::<T>())
-            .map(|v| *v.downcast().unwrap())
+        let old = self.0.remove(&TypeId::of::<T>())?;
+        old.downcast().ok().map(|v| *v)
     }
     pub fn init<T: Default + 'static>(&mut self) -> &mut T {
-        self.0
+        let slot = self
+            .0
             .entry(TypeId::of::<T>())
-            .or_insert_with(|| Box::<T>::default())
-            .downcast_mut()
-            .unwrap()
+            .or_insert_with(|| Box::<T>::default());
+        // Repair a foreign entry first, so the read below always finds a `T`.
+        if !slot.is::<T>() {
+            *slot = Box::<T>::default();
+        }
+        match slot.downcast_mut() {
+            Some(value) => value,
+            // Not reachable after the repair above; a detached default avoids a panic path.
+            None => Box::leak(Box::default()),
+        }
     }
 }
 
@@ -43,11 +51,11 @@ pub struct World {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Time {
-    delta: Duration,
-    elapsed: Duration,
-    frame: u64,
-    tick: u64,
-    alpha: f32,
+    pub delta: Duration,
+    pub elapsed: Duration,
+    pub frame: u64,
+    pub tick: u64,
+    pub alpha: f32,
 }
 impl Time {
     /// The fixed interval inside FixedUpdate; accepted frame delta elsewhere.
@@ -83,9 +91,9 @@ pub enum Stage {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Schedule {
-    fixed: Duration,
-    max_delta: Duration,
-    max_steps: u32,
+    pub fixed: Duration,
+    pub max_delta: Duration,
+    pub max_steps: u32,
 }
 impl Default for Schedule {
     fn default() -> Self {
@@ -97,9 +105,8 @@ impl Default for Schedule {
     }
 }
 impl Schedule {
-    /// Panics for a zero tick interval. Set max_steps to zero to disable fixed updates.
+    /// A zero tick interval or zero `max_steps` disables fixed updates.
     pub fn new(fixed: Duration, max_delta: Duration, max_steps: u32) -> Self {
-        assert!(!fixed.is_zero(), "fixed interval must be positive");
         Self {
             fixed,
             max_delta,
@@ -134,24 +141,25 @@ pub trait Hook: 'static {
     type Data<'a>;
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct HandlerId(u64);
-struct Handler<F> {
-    id: HandlerId,
-    priority: i32,
-    run: F,
+pub struct HandlerId(pub u64);
+pub struct Handler<F> {
+    pub id: HandlerId,
+    pub priority: i32,
+    pub run: F,
     #[cfg(feature = "devtools")]
-    source: &'static std::panic::Location<'static>,
+    pub source: &'static std::panic::Location<'static>,
 }
-type System = Box<dyn FnMut(&mut World)>;
-type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>)>;
-// The wrapper keeps hook identities distinct even for identical payloads.
-struct List<H: Hook>(Vec<Handler<Callback<H>>>);
+pub type System = Box<dyn FnMut(&mut World)>;
+pub type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>)>;
+/// The wrapper keeps hook identities distinct even for identical payloads.
+pub struct List<H: Hook>(pub Vec<Handler<Callback<H>>>);
 impl<H: Hook> Default for List<H> {
     fn default() -> Self {
         Self(Vec::new())
     }
 }
-fn ordered<F>(list: &mut Vec<Handler<F>>, handler: Handler<F>) {
+/// Insert after every handler of the same or a lower priority.
+pub fn ordered<F>(list: &mut Vec<Handler<F>>, handler: Handler<F>) {
     let i = list.partition_point(|h| h.priority <= handler.priority);
     list.insert(i, handler);
 }
@@ -159,12 +167,16 @@ fn ordered<F>(list: &mut Vec<Handler<F>>, handler: Handler<F>) {
 #[derive(Default)]
 pub struct App {
     pub world: World,
-    schedule: Schedule,
-    remainder: Duration,
-    systems: [Vec<Handler<System>>; 6],
-    plugins: HashSet<TypeId>,
-    hooks: Resources,
-    next: u64,
+    pub schedule: Schedule,
+    /// Accepted time not yet consumed by a fixed tick.
+    pub remainder: Duration,
+    /// Indexed by `Stage as usize`, each sorted by priority then registration.
+    pub systems: [Vec<Handler<System>>; 6],
+    pub plugins: HashSet<TypeId>,
+    /// One [`List<H>`] per hook type.
+    pub hooks: Resources,
+    /// Last handler id handed out.
+    pub next: u64,
     #[cfg(feature = "devtools")]
     pub profile: Option<Vec<crate::devtools::Span>>,
 }
@@ -188,8 +200,9 @@ impl App {
         }
         self
     }
-    fn next_id(&mut self) -> HandlerId {
-        self.next = self.next.checked_add(1).expect("handler id exhausted");
+    /// Ids repeat only after 2⁶⁴ registrations.
+    pub fn next_id(&mut self) -> HandlerId {
+        self.next = self.next.wrapping_add(1);
         HandlerId(self.next)
     }
     #[cfg_attr(feature = "devtools", track_caller)]
@@ -231,6 +244,7 @@ impl App {
         }
         false
     }
+    #[cfg_attr(feature = "devtools", track_caller)]
     pub fn on<H: Hook>(
         &mut self,
         priority: i32,
@@ -266,7 +280,8 @@ impl App {
             }
         }
     }
-    fn run(&mut self, stage: Stage) {
+    /// Run one stage's systems in order. `step` calls this for every stage.
+    pub fn run(&mut self, stage: Stage) {
         for h in &mut self.systems[stage as usize] {
             #[cfg(feature = "devtools")]
             let start = self.profile.as_ref().map(|_| std::time::Instant::now());
@@ -310,11 +325,12 @@ impl App {
         self.systems[Stage::Startup as usize].clear();
         self.run(Stage::PreUpdate);
         // Integer division avoids a catch-up loop even after a very long suspension.
+        // A zero interval has no ticks to run: nothing is due and nothing carries over.
         let nanos = self.remainder.as_nanos() + dt.as_nanos();
-        let due = nanos / fixed.as_nanos();
+        let due = nanos.checked_div(fixed.as_nanos()).unwrap_or(0);
         stats.fixed_steps = due.min(max_steps as u128) as u32;
         stats.skipped_ticks = due - stats.fixed_steps as u128;
-        let rest = nanos % fixed.as_nanos();
+        let rest = nanos.checked_rem(fixed.as_nanos()).unwrap_or(0);
         self.remainder =
             Duration::new((rest / 1_000_000_000) as u64, (rest % 1_000_000_000) as u32);
         self.world.time.delta = fixed;
@@ -323,7 +339,11 @@ impl App {
             self.run(Stage::FixedUpdate);
         }
         self.world.time.delta = dt;
-        self.world.time.alpha = (rest as f64 / fixed.as_nanos() as f64) as f32;
+        self.world.time.alpha = if fixed.is_zero() {
+            0.
+        } else {
+            (rest as f64 / fixed.as_nanos() as f64) as f32
+        };
         self.run(Stage::Update);
         self.run(Stage::PostUpdate);
         stats.transforms = self.world.scene.update_world();

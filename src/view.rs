@@ -4,7 +4,7 @@ use crate::{
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
 };
-use glam::{Affine3A, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, Mat3A, Mat4, Vec2, Vec3, Vec4};
 use std::{collections::HashMap, fmt, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
@@ -125,7 +125,7 @@ pub struct Instance {
     pub emission_roughness: [f32; 4],
 }
 impl Instance {
-    fn new(world: Affine3A, material: Material) -> Self {
+    pub fn new(world: Affine3A, material: Material) -> Self {
         let m = Mat4::from(world);
         Self {
             rows: [
@@ -163,24 +163,27 @@ pub struct ViewStats {
     pub triangles: u64,
 }
 
+/// `instances` and `objects` are parallel and grouped by `batches`. `groups`
+/// and `visible` are extraction scratch space that only retains capacity.
 #[derive(Default)]
 pub struct RenderList {
-    clip: Mat4,
-    eye: Vec3,
-    parallel: Option<Vec3>,
-    instances: Vec<Instance>,
-    objects: Vec<Object>,
-    batches: Vec<Batch>,
-    groups: HashMap<usize, usize>,
-    visible: Vec<(usize, usize)>,
-    stats: ViewStats,
+    pub clip: Mat4,
+    pub eye: Vec3,
+    pub parallel: Option<Vec3>,
+    pub instances: Vec<Instance>,
+    pub objects: Vec<Object>,
+    pub batches: Vec<Batch>,
+    /// Geometry key to batch index.
+    pub groups: HashMap<usize, usize>,
+    /// (batch, mesh column row) of every accepted mesh.
+    pub visible: Vec<(usize, usize)>,
+    pub stats: ViewStats,
 }
 impl RenderList {
     pub fn new() -> Self {
         Self::default()
     }
     /// Retain exactly the draw streams for historical picking, not extraction scratch space.
-    #[cfg(feature = "devtools")]
     pub fn snapshot(&self) -> Self {
         Self {
             clip: self.clip,
@@ -247,7 +250,8 @@ impl RenderList {
         if !world.is_finite() || world.matrix3.determinant() == 0. {
             return Err(ViewError::InvalidCamera);
         }
-        let view = Mat4::from(world.inverse());
+        let view_affine = world.inverse();
+        let view = Mat4::from(view_affine);
         let clip = projection * view;
         if !clip.is_finite() {
             return Err(ViewError::InvalidCamera);
@@ -273,11 +277,15 @@ impl RenderList {
         let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
         self.stats.considered = meshes.ids.len();
         // Count by geometry, then prefix-sum and scatter. No sort or per-mesh allocations.
+        let view3 = view_affine.matrix3;
+        let mut last = (usize::MAX, 0usize);
         for (i, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-            if mesh.layers & cam.layers == 0 || !scene.is_visible(id) {
+            if mesh.layers & cam.layers == 0 {
                 continue;
             }
-            let model = scene.world_matrix(id).unwrap();
+            let Some(&model) = scene.slot_visible_world(id) else {
+                continue;
+            };
             let bounds = mesh.bounds().transformed(model);
             if !in_frustum(bounds, &planes)
                 || !model.is_finite()
@@ -286,32 +294,40 @@ impl RenderList {
                 continue;
             }
             let g = if mesh.has_lod() && budget > 0. {
-                // Nearest depth of the box. Frobenius norm bounds stretch even with shear.
-                let depth = if perspective {
-                    (w.dot(bounds.center.extend(1.)) - w.truncate().abs().dot(bounds.half_size))
-                        .max(cam.near)
+                // A view-space displacement e at depth z and distance r covers at most
+                // e·f·r/z² pixels (largest singular value of the projection Jacobian).
+                let scale = stretch(view3 * model.matrix3);
+                let reach = if perspective {
+                    let z = (w.dot(bounds.center.extend(1.))
+                        - w.truncate().abs().dot(bounds.half_size))
+                    .max(cam.near);
+                    let r = view_affine.transform_point3a(bounds.center.into()).length()
+                        + scale * mesh.radius();
+                    z * z / r.max(z)
                 } else {
                     1.
                 };
-                let linear = view * Mat4::from(model);
-                let stretch = (linear.x_axis.length_squared()
-                    + linear.y_axis.length_squared()
-                    + linear.z_axis.length_squared())
-                .sqrt();
-                mesh.select(budget * depth / stretch)
+                mesh.select(budget * reach / scale)
             } else {
                 mesh.geometry()
             };
             if g.key() != mesh.geometry().key() {
                 self.stats.simplified += 1;
             }
-            let batch = *self.groups.entry(g.key()).or_insert_with(|| {
-                self.batches.push(Batch {
-                    geometry: g.clone(),
-                    instances: 0..0,
+            // Consecutive meshes usually share geometry: skip the hash probe.
+            let batch = if last.0 == g.key() {
+                last.1
+            } else {
+                let b = *self.groups.entry(g.key()).or_insert_with(|| {
+                    self.batches.push(Batch {
+                        geometry: g.clone(),
+                        instances: 0..0,
+                    });
+                    self.batches.len() - 1
                 });
-                self.batches.len() - 1
-            });
+                last = (g.key(), b);
+                b
+            };
             self.batches[batch].instances.end += 1;
             self.visible.push((batch, i));
         }
@@ -333,8 +349,9 @@ impl RenderList {
             let dst = *end as usize;
             *end += 1;
             self.objects[dst] = id;
-            self.instances[dst] =
-                Instance::new(scene.world_matrix(id).unwrap(), meshes.values[i].material);
+            if let Some(&world) = scene.slot_world(id) {
+                self.instances[dst] = Instance::new(world, meshes.values[i].material);
+            }
         }
         Ok(())
     }
@@ -402,12 +419,14 @@ pub struct Hit {
     pub position: Vec3,
     pub barycentric: Vec3,
 }
-fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {
+/// Conservative box test against six inward-facing clip planes.
+pub fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {
     planes
         .iter()
         .all(|p| p.dot(b.center.extend(1.)) + p.truncate().abs().dot(b.half_size) >= 0.)
 }
-fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
+/// Slab test of the ray `p + t·d`, `t` in `[0, far]`, against a centered box of half size `h`.
+pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
     let mut near = 0_f32;
     for i in 0..3 {
         if d[i] == 0. {
@@ -425,4 +444,17 @@ fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
         }
     }
     true
+}
+/// Upper bound of the largest singular value: sqrt(min(Gershgorin row sum of MᵀM,
+/// Frobenius²)). Exact for rotation × axis scale; never above the Frobenius norm.
+#[inline]
+pub fn stretch(m: Mat3A) -> f32 {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+    let (xx, yy, zz) = (x.length_squared(), y.length_squared(), z.length_squared());
+    let (xy, xz, yz) = (x.dot(y).abs(), x.dot(z).abs(), y.dot(z).abs());
+    (xx + xy + xz)
+        .max(xy + yy + yz)
+        .max(xz + yz + zz)
+        .min(xx + yy + zz)
+        .sqrt()
 }

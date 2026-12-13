@@ -41,10 +41,11 @@ impl std::error::Error for BufferTooLarge {}
 pub struct Buffers {
     pub vertices: w::Buffer,
     pub indices: w::Buffer,
-    owner: Weak<Data>,
+    /// Keeps the allocation behind the cache key from being reused while cached.
+    pub owner: Weak<Data>,
 }
 impl Buffers {
-    fn new(device: &w::Device, g: &Geometry) -> Self {
+    pub fn new(device: &w::Device, g: &Geometry) -> Self {
         let create = |label, usage, contents| {
             device.create_buffer_init(&w::util::BufferInitDescriptor {
                 label: Some(label),
@@ -67,18 +68,20 @@ impl Buffers {
         }
     }
 }
-struct Draw {
-    key: usize,
-    indices: u32,
-    instances: Range<u32>,
+pub struct Draw {
+    /// [`Geometry::key`] into the renderer's cache.
+    pub key: usize,
+    pub indices: u32,
+    pub instances: Range<u32>,
 }
+/// One view's instance buffer and its draw calls.
 #[derive(Default)]
-struct Stream {
-    buffer: Option<w::Buffer>,
-    draws: Vec<Draw>,
+pub struct Stream {
+    pub buffer: Option<w::Buffer>,
+    pub draws: Vec<Draw>,
 }
 impl Stream {
-    fn upload(
+    pub fn upload(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
@@ -103,7 +106,10 @@ impl Stream {
                 }),
             );
         }
-        queue.write_buffer(self.buffer.as_ref().unwrap(), 0, bytes);
+        let Some(buffer) = &self.buffer else {
+            return;
+        };
+        queue.write_buffer(buffer, 0, bytes);
         for batch in list.batches() {
             let g = &batch.geometry;
             cache
@@ -116,13 +122,15 @@ impl Stream {
             });
         }
     }
-    fn draw(&self, pass: &mut w::RenderPass<'_>, cache: &HashMap<usize, Buffers>) {
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>, cache: &HashMap<usize, Buffers>) {
         let Some(instances) = &self.buffer else {
             return;
         };
         pass.set_vertex_buffer(1, instances.slice(..));
         for d in &self.draws {
-            let g = &cache[&d.key];
+            let Some(g) = cache.get(&d.key) else {
+                continue;
+            };
             pass.set_vertex_buffer(0, g.vertices.slice(..));
             pass.set_index_buffer(g.indices.slice(..), w::IndexFormat::Uint32);
             pass.draw_indexed(0..d.indices, 0, d.instances.clone());
@@ -131,17 +139,22 @@ impl Stream {
 }
 
 pub struct Renderer {
-    device: w::Device,
-    uniform: w::Buffer,
-    main: w::RenderPipeline,
-    group: w::BindGroup,
-    shadow: w::RenderPipeline,
-    shadow_group: w::BindGroup,
-    map: w::TextureView,
-    cache: HashMap<usize, Buffers>,
-    color: Stream,
-    casters: Stream,
-    shadows: bool,
+    pub device: w::Device,
+    /// The `Frame` uniform of `scene.wesl`: 14 `vec4f`.
+    pub uniform: w::Buffer,
+    pub main: w::RenderPipeline,
+    pub group: w::BindGroup,
+    pub shadow: w::RenderPipeline,
+    pub shadow_group: w::BindGroup,
+    pub map: w::TextureView,
+    /// Uploaded geometry by [`Geometry::key`].
+    pub cache: HashMap<usize, Buffers>,
+    pub color: Stream,
+    pub casters: Stream,
+    /// Whether the last `prepare` received a light view.
+    pub shadows: bool,
+    /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
+    /// shadows are switched by `frame.radiance.w`, not by this value.
     pub shadow_bias: f32,
     /// Application-controlled shader input, packed into `frame.eye.w`.
     pub time_seconds: f32,
@@ -261,9 +274,12 @@ impl Renderer {
         data[10] = light
             .direction
             .normalize_or_zero()
-            .extend(if self.shadows { self.shadow_bias } else { 0. })
+            .extend(self.shadow_bias)
             .to_array();
-        data[11] = light.radiance.extend(0.).to_array();
+        data[11] = light
+            .radiance
+            .extend(if self.shadows { 1. } else { 0. })
+            .to_array();
         data[12] = light.sky.extend(0.).to_array();
         data[13] = light.ground.extend(0.).to_array();
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
@@ -367,7 +383,8 @@ pub fn begin_pass_timed<'a>(
         ..Default::default()
     })
 }
-fn pipeline(
+/// The opaque pipeline for a color format, or the depth-only shadow pipeline for `None`.
+pub fn pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
     format: Option<w::TextureFormat>,
@@ -415,6 +432,6 @@ fn pipeline(
 
 #[cfg(feature = "diagnostics")]
 #[path = "gpu_stats.rs"]
-mod stats;
+pub mod stats;
 #[cfg(feature = "diagnostics")]
 pub use stats::{BufferStats, PassTimer};

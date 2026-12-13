@@ -24,7 +24,7 @@ pub mod runtime;
 pub mod scene;
 #[cfg(feature = "software")]
 pub mod software;
-mod store;
+pub mod store;
 pub mod view;
 
 pub mod prelude {

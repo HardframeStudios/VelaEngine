@@ -45,8 +45,8 @@ pub fn run(title: &str, mut garden: Garden) -> Result<()> {
             "use positive counts; --frames cannot be combined with --paused, --stdio or --web"
         );
     }
-    let mut shadow = ShadowMap::new(SHADOW_SIZE);
-    let mut canvas = Canvas::new(WIDTH, HEIGHT);
+    let mut shadow = ShadowMap::new(SHADOW_SIZE)?;
+    let mut canvas = Canvas::new(WIDTH, HEIGHT)?;
     let mut inspector = Inspector::new(capacity);
     inspector.set_paused(paused);
     inspector.probe.watch::<Spin>(|s| json!({"rad_s":s.0}));

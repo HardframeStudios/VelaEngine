@@ -16,6 +16,7 @@ cargo run --release --features showcase --example reef # interactive reef + perf
 cargo run --release --no-default-features --features reef --example reef -- --frames 120 --fish 65536
 cargo run --release --example garden                   # garden.ppm: kinetic sculpture + shadows
 cargo run --release --example flock -- 120             # flock.ppm: 16,384 instances, timing + LOD stats
+cargo run --release --example phases -- 2000 64        # ns/object: animate, update_world, extract, get
 cargo run --features gpu --example capture             # capture.ppm: same sculpture on a native GPU
 cargo run --features desktop --example studio          # click to highlight, Space pause, Escape quit
 cargo test                                             # separate integration test crate
@@ -179,7 +180,7 @@ for the switches.
 
 `--no-default-features` leaves only simulation, geometry, and extraction.
 `obj` adds `vela::obj::decode(&bytes)` (Wavefront geometry, no external file
-access or materials); `diagnostics` adds `FrameTimes<N>` and, with `gpu`,
+access or materials; zero-area faces are dropped when normals are generated); `diagnostics` adds `FrameTimes<N>` and, with `gpu`,
 `Renderer::buffer_stats` and `gpu::PassTimer`. `hud` adds GPU ASCII text and
 bar rendering. `reef` enables those three features without winit. The `flock`
 example runs with no features; it only writes a picture with `software`.
@@ -206,7 +207,7 @@ fn main() -> anyhow::Result<()> {
     let camera = scene.add("camera").at(3., 2., 4.).look_at(Vec3::ZERO)
         .with(Camera::default()).id();
     let pivot = scene.spawn("pivot");
-    let cube = Geometry::cube(1.);
+    let cube = Geometry::cube(1.)?;
     for x in [-0.8, 0.8] {
         scene.child(pivot, "box")?.at(x, 0., 0.)
             .with(Mesh::new(cube.clone(), Vec3::new(0.1, 0.7, 0.45)));
@@ -217,7 +218,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
     let mut view = RenderList::new();
-    let mut canvas = Canvas::new(640, 360);
+    let mut canvas = Canvas::new(640, 360)?;
     app.step(Duration::from_millis(16));
     view.extract(&app.world.scene, camera, 640, 360)?;
     canvas.render(&view, Light::default(), Vec3::splat(0.02));
@@ -226,6 +227,12 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
+- Constructors that can reject their arguments return typed errors:
+  `Geometry::cube`, `Geometry::sphere`, `Mesh::with_lod`, `Canvas::new` and
+  `ShadowMap::new` return `Result`. Nothing in the crate calls `unwrap` or `expect`.
+  Every type, field and function is public, including `vela::store` and the
+  scene graph; the doc comment on each struct states the invariants to keep
+  when you bypass its methods.
 - Right-handed, +Y up, -Z camera forward, radians, linear RGB, vertical FOV.
   `look_at` takes a target in **parent** space. Transforms are local TRS;
   world matrices are affine, retaining shear. `set_parent` keeps local TRS.
@@ -238,7 +245,7 @@ fn main() -> anyhow::Result<()> {
   FixedUpdate ticks → Update → PostUpdate → transform propagation → Extract.
   Within a stage, lower priorities run first, then registration order. The host
   passes a `Duration`; use `Schedule::new` to set tick interval, accepted delta
-  cap and catch-up cap. `FrameStats` separates clamped time and skipped ticks.
+  cap and catch-up cap (a zero interval disables fixed updates). `FrameStats` separates clamped time and skipped ticks.
   `Time::elapsed` is accepted *frame* time, not fixed simulation time.
 - Extract stages should read the scene. `RenderList::extract` rejects dirty
   transforms. Outside `App`, call `capture(&mut scene, camera, width, height)`
@@ -264,7 +271,9 @@ See `examples/studio.rs` for a full host. `Renderer::prepare` uploads visible
 streams and uniforms. Call `draw_shadows` before `draw`, and submit before the
 next `prepare` on that renderer. Use an sRGB target and single-sample Depth32Float
 cleared to zero (reverse-Z). The light view is an independent orthographic
-camera aimed along `-light.direction`; pass `None` to disable shadows. Plugins
+camera aimed along `-light.direction`; pass `None` to disable shadows.
+`shadow_bias` is only a depth offset and may be zero; `frame.radiance.w`
+tells a custom shader whether a shadow map is bound. Plugins
 can access the actual wgpu buffers, shadow texture view, WGSL, and vertex layouts,
 or bypass the renderer entirely via `batches()`, `instances()` and `objects()`.
 
@@ -276,15 +285,24 @@ or bypass the renderer entirely via `batches()`, `instances()` and `objects()`.
   the highest slot used in each column. Structural edits can reorder iteration.
 - Extraction scans meshes, rejects by layers, inherited visibility and six
   AABB planes, chooses optional whole-mesh LOD from projected error, then uses
-  count/prefix/scatter batching instead of sorting. LOD is an estimate, not
+  count/prefix/scatter batching instead of sorting; runs of meshes that share
+  geometry skip the batch lookup. `lod_pixels` is a bound, not an estimate: a
+  level with object-space error `e` is used only if `e·σ·f·r/z² ≤ lod_pixels`,
+  with `σ` an upper bound of the model-view stretch, `z` the nearest depth and
+  `r` the farthest distance of the bounds. It is whole-mesh selection, not
   virtual geometry streaming. Geometry identity, not material, determines a draw.
+- `examples/phases.rs` is the hot-path benchmark. On the reference machine
+  (16,384 LOD spheres) it reports about 5 ns per object for animation, 4 for
+  transform propagation, 30 for extraction and 3 for one `Scene::get`.
 - Geometry and LOD data are shared. Scratch vectors and GPU instance buffers
   retain capacity. An instance is 80 bytes: three affine rows plus two material
   vectors. Immutable geometry uploads once per renderer and is evicted after
   its last owner drops on a subsequent prepare. Device and allocator policy stay
   with the host; no architecture-specific intrinsics are required.
 - Both paths draw opaque, two-sided triangles with GGX direct light, hemispheric
-  ambient, emission, optional filtered shadows and tone mapping. CPU and GPU
+  ambient, emission, optional filtered shadows and tone mapping. A fragment is
+  shaded with its normal turned toward the viewer, so the back of an open
+  surface is lit from its own side, and ambient does not depend on the sun. CPU and GPU
   sampling differ at edges. No material textures, transparency, physics,
   audio, parallel scheduler or editor is bundled. The software rasterizer is a
   single-threaded reference, not an attempt to outperform a GPU.

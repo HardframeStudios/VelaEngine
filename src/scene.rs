@@ -10,17 +10,18 @@ use std::{
 /// An opaque identity scoped to one scene. Safe to keep across despawns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Object {
-    scene: NonZeroU32,
-    slot: u32,
-    generation: u32,
+    pub scene: NonZeroU32,
+    pub slot: u32,
+    pub generation: u32,
 }
 impl Object {
+    /// Slot reserved for handles that never name a node (see [`Scene::spawn`]).
+    pub const NO_SLOT: u32 = u32::MAX;
     /// Stable across frames and unique across slot reuse and scene replacement.
-    #[cfg(feature = "devtools")]
     pub fn debug_id(self) -> String {
         format!("{}:{}:{}", self.scene, self.slot, self.generation)
     }
-    pub(crate) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self.slot as usize
     }
 }
@@ -29,12 +30,15 @@ impl Object {
 pub enum SceneError {
     Missing(Object),
     Cycle,
+    /// Every object slot of the scene is in use or retired.
+    Full,
 }
 impl fmt::Display for SceneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(id) => write!(f, "stale or foreign object {id:?}"),
             Self::Cycle => write!(f, "parenting would create a cycle"),
+            Self::Full => write!(f, "object slots exhausted"),
         }
     }
 }
@@ -81,34 +85,38 @@ impl Transform {
     }
 }
 
-struct Node {
-    generation: u32,
-    live: bool,
-    name: String,
-    parent: Option<Object>,
-    children: Vec<Object>,
-    sibling: usize,
-    local: Transform,
-    world: Affine3A,
-    visible: bool,
-    inherited: bool,
-    dirty: bool,
+/// One slot of the hierarchy. Public for tools; edit through [`Scene`] so that
+/// the dirty queue, sibling indices and generations stay consistent.
+pub struct Node {
+    pub generation: u32,
+    pub live: bool,
+    pub name: String,
+    pub parent: Option<Object>,
+    pub children: Vec<Object>,
+    /// Index of this node in its parent's `children`.
+    pub sibling: usize,
+    pub local: Transform,
+    pub world: Affine3A,
+    pub visible: bool,
+    pub inherited: bool,
+    pub dirty: bool,
 }
 #[derive(Default)]
-struct Graph {
-    nodes: Vec<Node>,
-    dirty: Vec<Object>,
-    stack: Vec<Object>,
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub dirty: Vec<Object>,
+    pub stack: Vec<Object>,
 }
 impl Graph {
-    fn node(&self, id: Object) -> Option<&Node> {
+    pub fn node(&self, id: Object) -> Option<&Node> {
         self.nodes
             .get(id.index())
             .filter(|n| n.live && n.generation == id.generation)
     }
-    // Invariant: if a node is dirty its entire subtree is already queued.
-    // Traversing just the newly appended tail makes overlapping edits cheap.
-    fn mark(&mut self, id: Object) {
+    /// Invariant: if a node is dirty its entire subtree is already queued.
+    /// Traversing just the newly appended tail makes overlapping edits cheap.
+    /// `id` and the handles below must be live: they index `nodes` directly.
+    pub fn mark(&mut self, id: Object) {
         if self.nodes[id.index()].dirty {
             return;
         }
@@ -125,7 +133,7 @@ impl Graph {
             cursor += 1;
         }
     }
-    fn detach(&mut self, id: Object) {
+    pub fn detach(&mut self, id: Object) {
         let n = &mut self.nodes[id.index()];
         let Some(parent) = n.parent.take() else {
             return;
@@ -137,7 +145,7 @@ impl Graph {
             self.nodes[other.index()].sibling = slot;
         }
     }
-    fn attach(&mut self, id: Object, parent: Object) {
+    pub fn attach(&mut self, id: Object, parent: Object) {
         let children = &mut self.nodes[parent.index()].children;
         let slot = children.len();
         children.push(id);
@@ -145,7 +153,7 @@ impl Graph {
         n.parent = Some(parent);
         n.sibling = slot;
     }
-    fn sync(&mut self) -> usize {
+    pub fn sync(&mut self) -> usize {
         let mut count = 0;
         for i in 0..self.dirty.len() {
             let mut next = Some(self.dirty[i]);
@@ -178,12 +186,16 @@ impl Graph {
     }
 }
 
+/// Id of the next scene created in this process.
+pub static NEXT_SCENE: AtomicU32 = AtomicU32::new(1);
+
 pub struct Scene {
-    id: NonZeroU32,
-    graph: Graph,
-    free: Vec<u32>,
-    len: usize,
-    pub(crate) components: Stores,
+    pub id: NonZeroU32,
+    pub graph: Graph,
+    /// Retired slots ready for reuse.
+    pub free: Vec<u32>,
+    pub len: usize,
+    pub components: Stores,
 }
 impl Default for Scene {
     fn default() -> Self {
@@ -191,13 +203,16 @@ impl Default for Scene {
     }
 }
 impl Scene {
+    /// Scene ids are unique among the last 2³²−1 scenes of the process: the
+    /// counter wraps past zero instead of failing.
     pub fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
-            .expect("scene ids exhausted");
+        let id = loop {
+            if let Some(id) = NonZeroU32::new(NEXT_SCENE.fetch_add(1, Ordering::Relaxed)) {
+                break id;
+            }
+        };
         Self {
-            id: NonZeroU32::new(id).unwrap(),
+            id,
             graph: Graph::default(),
             free: vec![],
             len: 0,
@@ -219,7 +234,7 @@ impl Scene {
     pub fn contains(&self, id: Object) -> bool {
         id.scene == self.id && self.graph.node(id).is_some()
     }
-    fn node(&self, id: Object) -> Result<&Node, SceneError> {
+    pub fn node(&self, id: Object) -> Result<&Node, SceneError> {
         if id.scene == self.id
             && let Some(n) = self.graph.node(id)
         {
@@ -227,6 +242,9 @@ impl Scene {
         }
         Err(SceneError::Missing(id))
     }
+    /// Creation cannot fail in practice. Should all 2³²−1 slots be taken, the
+    /// result is a dead handle (`contains` is false, every edit reports
+    /// `Missing`) and the scene is unchanged.
     pub fn spawn(&mut self, name: impl Into<String>) -> Object {
         let name = name.into();
         let slot = if let Some(slot) = self.free.pop() {
@@ -238,7 +256,16 @@ impl Scene {
             n.dirty = true;
             slot
         } else {
-            let slot = u32::try_from(self.graph.nodes.len()).expect("object slots exhausted");
+            let slot = match u32::try_from(self.graph.nodes.len()) {
+                Ok(slot) if slot != Object::NO_SLOT => slot,
+                _ => {
+                    return Object {
+                        scene: self.id,
+                        slot: Object::NO_SLOT,
+                        generation: 0,
+                    };
+                }
+            };
             self.graph.nodes.push(Node {
                 generation: 0,
                 live: true,
@@ -275,6 +302,9 @@ impl Scene {
     ) -> Result<Builder<'_>, SceneError> {
         self.node(parent)?;
         let id = self.spawn(name);
+        if id.slot == Object::NO_SLOT {
+            return Err(SceneError::Full);
+        }
         self.graph.attach(id, parent);
         Ok(Builder { scene: self, id })
     }
@@ -282,7 +312,6 @@ impl Scene {
         Some(&self.node(id).ok()?.name)
     }
     /// All live handles in slot order, including nodes without any components.
-    #[cfg(feature = "devtools")]
     pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
         self.graph
             .nodes
@@ -295,7 +324,6 @@ impl Scene {
                 generation: n.generation,
             })
     }
-    #[cfg(feature = "devtools")]
     pub fn resolve_debug_id(&self, key: &str) -> Option<Object> {
         let slot = key.split(':').nth(1)?.parse::<u32>().ok()?;
         let node = self.graph.nodes.get(slot as usize)?;
@@ -306,11 +334,9 @@ impl Scene {
         };
         (node.live && id.debug_id() == key).then_some(id)
     }
-    #[cfg(feature = "devtools")]
     pub fn local_visibility(&self, id: Object) -> Result<bool, SceneError> {
         Ok(self.node(id)?.visible)
     }
-    #[cfg(feature = "devtools")]
     pub fn component_names(&self, id: Object) -> impl Iterator<Item = &'static str> {
         self.components.component_names(id)
     }
@@ -399,6 +425,19 @@ impl Scene {
         let n = self.node(id).ok()?;
         (!n.dirty).then_some(n.world)
     }
+    /// Extraction fast path: the world matrix of the node in `id`'s slot, without
+    /// checking scene, generation, liveness or dirtiness. Only meaningful for ids
+    /// taken from a component column of a clean scene (those are always live).
+    #[inline]
+    pub fn slot_world(&self, id: Object) -> Option<&Affine3A> {
+        self.graph.nodes.get(id.index()).map(|n| &n.world)
+    }
+    /// Like [`Scene::slot_world`], but `None` for an invisible node.
+    #[inline]
+    pub fn slot_visible_world(&self, id: Object) -> Option<&Affine3A> {
+        let n = self.graph.nodes.get(id.index())?;
+        n.inherited.then_some(&n.world)
+    }
     pub fn is_visible(&self, id: Object) -> bool {
         self.node(id).is_ok_and(|n| !n.dirty && n.inherited)
     }
@@ -440,31 +479,44 @@ impl Scene {
 
 /// Fluent edits on a freshly created object. Creation is immediate, not deferred.
 pub struct Builder<'a> {
-    scene: &'a mut Scene,
-    id: Object,
+    pub scene: &'a mut Scene,
+    pub id: Object,
 }
 impl Builder<'_> {
-    fn local(&mut self) -> &mut Transform {
-        &mut self.scene.graph.nodes[self.id.index()].local
+    /// The fresh node is still queued as dirty, so no marking is needed.
+    /// `None` only for the dead handle of an exhausted scene.
+    pub fn local(&mut self) -> Option<&mut Transform> {
+        let node = self.scene.graph.nodes.get_mut(self.id.index())?;
+        Some(&mut node.local)
     }
     pub fn at(mut self, x: f32, y: f32, z: f32) -> Self {
-        self.local().position = Vec3::new(x, y, z);
+        if let Some(t) = self.local() {
+            t.position = Vec3::new(x, y, z);
+        }
         self
     }
     pub fn scale(mut self, v: Vec3) -> Self {
-        self.local().scale = v;
+        if let Some(t) = self.local() {
+            t.scale = v;
+        }
         self
     }
     pub fn rotate(mut self, q: Quat) -> Self {
-        self.local().rotation = q;
+        if let Some(t) = self.local() {
+            t.rotation = q;
+        }
         self
     }
     pub fn look_at(mut self, target: Vec3) -> Self {
-        self.local().look_at(target, Vec3::Y);
+        if let Some(t) = self.local() {
+            t.look_at(target, Vec3::Y);
+        }
         self
     }
     pub fn with<T: 'static>(self, component: T) -> Self {
-        self.scene.components.insert(self.id, component);
+        if self.id.slot != Object::NO_SLOT {
+            self.scene.components.insert(self.id, component);
+        }
         self
     }
     pub fn id(self) -> Object {

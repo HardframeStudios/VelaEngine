@@ -19,9 +19,9 @@ fn main() -> anyhow::Result<()> {
         .look_at(Vec3::new(0., 0., 3.))
         .with(Camera::default())
         .id();
-    let fine = Geometry::sphere(0.083, 12);
-    let coarse = Geometry::sphere(0.083, 5);
-    let template = Mesh::new(fine, Vec3::ONE).with_lod(coarse, 0.016);
+    let fine = Geometry::sphere(0.083, 12)?;
+    let coarse = Geometry::sphere(0.083, 5)?;
+    let template = Mesh::new(fine, Vec3::ONE).with_lod(coarse, 0.016)?;
     for z in -64..64 {
         for x in -64..64 {
             let (x, z) = (x as f32 * 0.19, z as f32 * 0.19);
@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
     );
     #[cfg(feature = "software")]
     {
-        let mut canvas = Canvas::new(960, 540);
+        let mut canvas = Canvas::new(960, 540)?;
         canvas.render(&list, Light::default(), Vec3::new(0.004, 0.01, 0.025));
         canvas.write_ppm(std::fs::File::create("flock.ppm")?)?;
     }

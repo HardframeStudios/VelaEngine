@@ -30,13 +30,14 @@ impl Renderer {
 /// Optional GPU timestamp pair for one render pass. Skips samples while a
 /// previous readback is in flight. Never polls the device or blocks submission.
 pub struct PassTimer {
-    queries: w::QuerySet,
-    resolve: w::Buffer,
-    staging: w::Buffer,
-    tx: SyncSender<bool>,
-    rx: Receiver<bool>,
-    pending: bool,
-    ms_per_tick: f64,
+    pub queries: w::QuerySet,
+    pub resolve: w::Buffer,
+    pub staging: w::Buffer,
+    pub tx: SyncSender<bool>,
+    pub rx: Receiver<bool>,
+    /// A readback is in flight; `writes` and `resolve` skip until `take_ms` sees it.
+    pub pending: bool,
+    pub ms_per_tick: f64,
 }
 impl PassTimer {
     pub fn new(device: &w::Device, queue: &w::Queue) -> Option<Self> {

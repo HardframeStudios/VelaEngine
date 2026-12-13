@@ -62,8 +62,8 @@ impl Garden {
     pub fn new() -> Result<Self> {
         let mut garden = Self::stage();
         let scene = &mut garden.app.world.scene;
-        let cube = Geometry::cube(1.);
-        let ball = Geometry::sphere(1., 36);
+        let cube = Geometry::cube(1.)?;
+        let ball = Geometry::sphere(1., 36)?;
         let bronze = Material::metal(Vec3::new(0.98, 0.48, 0.13), 0.27);
         let mint = Vec3::new(0.04, 0.69, 0.55);
         let coral = Vec3::new(0.98, 0.12, 0.05);

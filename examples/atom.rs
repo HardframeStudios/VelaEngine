@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     camera.position = Vec3::new(0., 0., 8.);
     camera.look_at(Vec3::ZERO, Vec3::Y);
 
-    let ball = Geometry::sphere(1., 24);
+    let ball = Geometry::sphere(1., 24)?;
     let nucleus = scene.add("nucleus").with(Spin(0.38)).id();
     let amber = Vec3::new(1., 0.24, 0.04);
     let ice = Vec3::new(0.24, 0.56, 1.);
@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
         let normal = radial * r + Vec3::Y * h;
         Vertex::new(radial + normal * 0.005, normal)
     })?;
-    let spark = Geometry::sphere(1., 8);
+    let spark = Geometry::sphere(1., 8)?;
     for (i, color) in [Vec3::new(0.08, 1., 0.78), ice, amber]
         .into_iter()
         .enumerate()

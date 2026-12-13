@@ -5,17 +5,20 @@ use font8x8::legacy::BASIC_LEGACY;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Glyph {
-    rect: [f32; 4],
-    color: [u8; 4],
-    rows: [u32; 2],
+pub struct Glyph {
+    /// Origin and size in normalized device coordinates.
+    pub rect: [f32; 4],
+    pub color: [u8; 4],
+    /// Eight rows of eight bits, least significant bit leftmost.
+    pub rows: [u32; 2],
 }
 
 pub struct Hud {
-    pipeline: w::RenderPipeline,
-    buffer: Option<w::Buffer>,
-    glyphs: Vec<Glyph>,
-    pixel: [f32; 2],
+    pub pipeline: w::RenderPipeline,
+    pub buffer: Option<w::Buffer>,
+    pub glyphs: Vec<Glyph>,
+    /// NDC size of one physical pixel; Y is negative.
+    pub pixel: [f32; 2],
 }
 impl Hud {
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
@@ -73,7 +76,7 @@ impl Hud {
         self.glyphs.clear();
         self.pixel = [2. / width.max(1) as f32, -2. / height.max(1) as f32];
     }
-    fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
+    pub fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
         let [dx, dy] = self.pixel;
         self.glyphs.push(Glyph {
             rect: [x * dx - 1., y * dy + 1., w * dx, h * dy],
@@ -95,16 +98,16 @@ impl Hud {
                 continue;
             }
             if c != ' ' {
-                let bits = BASIC_LEGACY
+                let [r0, r1, r2, r3, r4, r5, r6, r7] = *BASIC_LEGACY
                     .get(c as usize)
                     .unwrap_or(&BASIC_LEGACY[b'?' as usize]);
-                let &[lo, hi] = bits.as_chunks::<4>().0 else {
-                    unreachable!()
-                };
                 self.push(
                     [x, y, side, side],
                     color,
-                    [u32::from_le_bytes(lo), u32::from_le_bytes(hi)],
+                    [
+                        u32::from_le_bytes([r0, r1, r2, r3]),
+                        u32::from_le_bytes([r4, r5, r6, r7]),
+                    ],
                 );
             }
             x += side;
@@ -125,7 +128,9 @@ impl Hud {
                 mapped_at_creation: false,
             }));
         }
-        let buffer = self.buffer.as_ref().unwrap();
+        let Some(buffer) = &self.buffer else {
+            return;
+        };
         queue.write_buffer(buffer, 0, bytes);
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, buffer.slice(..));

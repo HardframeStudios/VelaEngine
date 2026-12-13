@@ -100,7 +100,7 @@ fn plugins_clock_and_borrowed_native_hooks() {
 fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene.add("camera").with(Camera::default()).id();
-    let cube = Geometry::cube(1.);
+    let cube = Geometry::cube(1.)?;
     let mesh = Mesh::new(cube.clone(), Vec3::ONE);
     let target = scene
         .add("target")
@@ -113,7 +113,7 @@ fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     scene
         .add("far")
         .at(0., 0., -80.)
-        .with(Mesh::new(Geometry::sphere(1., 16), Vec3::ONE).with_lod(cube, 0.02));
+        .with(Mesh::new(Geometry::sphere(1., 16)?, Vec3::ONE).with_lod(cube, 0.02)?);
     let mut list = RenderList::new();
     assert_eq!(
         list.extract(&scene, camera, 640, 480),
@@ -127,7 +127,12 @@ fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     let hit = list.pick(Vec2::ZERO).context("expected center hit")?;
     assert_eq!(hit.object, target);
     assert!((hit.position.z + 2.5).abs() < 1e-4);
+    // Orthographic size is independent of depth: 0.02 units at 48 px per unit is
+    // 0.96 px and fits the 1 px budget; at 60 px per unit it is 1.2 px and does not.
     scene.insert(camera, Camera::orthographic(10., 0.1, 100.))?;
+    list.capture(&mut scene, camera, 640, 480)?;
+    assert_eq!(list.stats().simplified, 1);
+    scene.insert(camera, Camera::orthographic(8., 0.1, 100.))?;
     list.capture(&mut scene, camera, 640, 480)?;
     assert_eq!(list.stats().simplified, 0);
     assert!(list.pick(Vec2::ZERO).is_some());
@@ -160,10 +165,10 @@ fn near_plane_clip_and_reverse_depth() -> anyhow::Result<()> {
     scene
         .add("far")
         .at(0., 0., -4.)
-        .with(Mesh::new(Geometry::cube(2.), Material::glow(Vec3::Y)));
+        .with(Mesh::new(Geometry::cube(2.)?, Material::glow(Vec3::Y)));
     let mut view = RenderList::new();
     view.capture(&mut scene, camera, 65, 65)?;
-    let mut canvas = Canvas::new(65, 65);
+    let mut canvas = Canvas::new(65, 65)?;
     canvas.render(&view, Light::default(), Vec3::ZERO);
     let i = (32 * 65 + 32) * 3;
     assert!(canvas.pixels()[i] > canvas.pixels()[i + 1]);

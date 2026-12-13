@@ -65,7 +65,8 @@ impl Ocean {
         let start = Instant::now();
         let mut bytes = 0;
         let mut asset = |name: &str| load(&opts.assets, name, &mut bytes);
-        let fish = Mesh::new(asset("tang.obj")?, Vec3::ONE).with_lod(asset("tang-low.obj")?, 0.17);
+        let fish =
+            Mesh::new(asset("tang.obj")?, Vec3::ONE).with_lod(asset("tang-low.obj")?, 0.17)?;
         let ray = asset("manta.obj")?;
         let coral = asset("coral.obj")?;
         let rock = asset("basalt.obj")?;

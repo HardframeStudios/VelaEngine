@@ -2,17 +2,42 @@
 //! file encoder dependency, readback or GPU adapter needed.
 use crate::view::{Instance, Light, RenderList};
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use std::io::{self, Write};
+use std::{
+    fmt,
+    io::{self, Write},
+};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasError {
+    /// A width or height of zero.
+    Empty,
+    /// The pixel count does not fit in memory.
+    TooLarge,
+}
+impl fmt::Display for CanvasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid canvas: {self:?}")
+    }
+}
+impl std::error::Error for CanvasError {}
+
+/// `pixels` holds three bytes for every entry of `depth.values`.
 pub struct Canvas {
-    depth: Depth,
-    pixels: Vec<u8>,
+    pub depth: Depth,
+    pub pixels: Vec<u8>,
 }
 impl Canvas {
-    pub fn new(width: u32, height: u32) -> Self {
-        let depth = Depth::new(width, height);
-        let pixels = vec![0; depth.values.len().checked_mul(3).expect("canvas too large")];
-        Self { depth, pixels }
+    pub fn new(width: u32, height: u32) -> Result<Self, CanvasError> {
+        let depth = Depth::new(width, height)?;
+        let bytes = depth
+            .values
+            .len()
+            .checked_mul(3)
+            .ok_or(CanvasError::TooLarge)?;
+        Ok(Self {
+            depth,
+            pixels: vec![0; bytes],
+        })
     }
     pub fn width(&self) -> u32 {
         self.depth.width
@@ -46,6 +71,8 @@ impl Canvas {
             let v = list
                 .parallel()
                 .unwrap_or_else(|| (list.eye() - p).normalize_or_zero());
+            // Two-sided: shade the side that is actually seen.
+            let n = if n.dot(v) < 0. { -n } else { n };
             let visibility = shadow.map_or(1., |s| s.visibility(p, n.dot(light.direction)));
             let rgb = shade(instance, n, v, light, visibility);
             self.pixels[i * 3..i * 3 + 3].copy_from_slice(&srgb(rgb));
@@ -55,23 +82,24 @@ impl Canvas {
 
 /// Independent light-camera view: offscreen objects can still cast shadows.
 pub struct ShadowMap {
-    clip: Mat4,
-    depth: Depth,
+    pub clip: Mat4,
+    pub depth: Depth,
     pub bias: f32,
 }
 impl ShadowMap {
-    pub fn new(size: u32) -> Self {
-        Self {
+    pub fn new(size: u32) -> Result<Self, CanvasError> {
+        Ok(Self {
             clip: Mat4::IDENTITY,
-            depth: Depth::new(size, size),
+            depth: Depth::new(size, size)?,
             bias: 0.0008,
-        }
+        })
     }
     pub fn update(&mut self, light_view: &RenderList) {
         self.clip = light_view.view_projection();
         self.depth.draw(light_view, |_, _, _, _| {});
     }
-    fn visibility(&self, position: Vec3, cosine: f32) -> f32 {
+    /// Fraction of a 3×3 neighbourhood that is lit at a world position.
+    pub fn visibility(&self, position: Vec3, cosine: f32) -> f32 {
         let ndc = self.clip.project_point3(position);
         if ndc.x.abs() > 1. || ndc.y.abs() > 1. || !(0. ..=1.).contains(&ndc.z) {
             return 1.;
@@ -92,7 +120,7 @@ impl ShadowMap {
     }
 }
 
-fn srgb(c: Vec3) -> [u8; 3] {
+pub fn srgb(c: Vec3) -> [u8; 3] {
     c.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| {
         let v = if v <= 0.0031308 {
             12.92 * v
@@ -104,7 +132,7 @@ fn srgb(c: Vec3) -> [u8; 3] {
 }
 // GGX distribution, Schlick Fresnel, height-correlated Smith visibility.
 // Keep in sync with scene.wgsl. A hemisphere stands in for a diffuse probe.
-fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
+pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
     let [r, g, b, metal] = i.color_metallic;
     let base = Vec3::new(r, g, b);
     let [r, g, b, rough] = i.emission_roughness;
@@ -122,24 +150,26 @@ fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 
             .max(0.00001);
     let f0 = Vec3::splat(0.04).lerp(base, metal);
     let f = f0.lerp(Vec3::ONE, (1. - v.dot(h).clamp(0., 1.)).powi(5));
-    let diffuse = base * (1. - metal) * (Vec3::ONE - f);
+    let albedo = base * (1. - metal);
+    let diffuse = albedo * (Vec3::ONE - f);
     let direct = (diffuse * std::f32::consts::FRAC_1_PI + f * d * smith)
         * light.radiance
         * (nl * visibility);
     let hemi = light.ground.lerp(light.sky, n.y * 0.5 + 0.5);
-    let ambient = hemi * (diffuse + f0 * (1. - 0.5 * rough));
+    // Ambient is independent of the sun: its own energy split, not the sun's Fresnel.
+    let ambient = hemi * (albedo * (Vec3::ONE - f0) + f0 * (1. - 0.5 * rough));
     let c = (emission + ambient + direct).max(Vec3::ZERO);
     (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
 }
 
 #[derive(Clone, Copy, Default)]
-struct Varying {
-    clip: Vec4,
-    p: Vec3,
-    n: Vec3,
+pub struct Varying {
+    pub clip: Vec4,
+    pub p: Vec3,
+    pub n: Vec3,
 }
 impl Varying {
-    fn lerp(self, b: Self, t: f32) -> Self {
+    pub fn lerp(self, b: Self, t: f32) -> Self {
         Self {
             clip: self.clip.lerp(b.clip, t),
             p: self.p.lerp(b.p, t),
@@ -147,26 +177,36 @@ impl Varying {
         }
     }
 }
-struct Depth {
-    width: u32,
-    height: u32,
-    values: Vec<f32>,
-    vertices: Vec<Varying>,
+/// Reverse-Z depth target. `values` has exactly `width * height` entries and
+/// `vertices` is per-instance scratch space.
+pub struct Depth {
+    pub width: u32,
+    pub height: u32,
+    pub values: Vec<f32>,
+    pub vertices: Vec<Varying>,
 }
 impl Depth {
-    fn new(width: u32, height: u32) -> Self {
-        assert!(width > 0 && height > 0);
+    pub fn new(width: u32, height: u32) -> Result<Self, CanvasError> {
+        if width == 0 || height == 0 {
+            return Err(CanvasError::Empty);
+        }
         let count = (width as usize)
             .checked_mul(height as usize)
-            .expect("canvas too large");
-        Self {
+            .ok_or(CanvasError::TooLarge)?;
+        Ok(Self {
             width,
             height,
             values: vec![0.; count],
             vertices: vec![],
-        }
+        })
     }
-    fn draw(&mut self, list: &RenderList, mut fragment: impl FnMut(usize, &Instance, Vec3, Vec3)) {
+    /// Rasterise a list and call `fragment(pixel index, instance, world position,
+    /// world normal)` for every fragment that passes the depth test.
+    pub fn draw(
+        &mut self,
+        list: &RenderList,
+        mut fragment: impl FnMut(usize, &Instance, Vec3, Vec3),
+    ) {
         self.values.fill(0.);
         let size = Vec2::new(self.width as f32, self.height as f32);
         for batch in list.batches() {
@@ -200,7 +240,7 @@ impl Depth {
 
 /// Sutherland-Hodgman in homogeneous space, before division by W. Clipping
 /// a convex triangle by six half spaces generates at most nine vertices.
-fn clipped(tri: [Varying; 3], mut emit: impl FnMut([Varying; 3])) {
+pub fn clipped(tri: [Varying; 3], mut emit: impl FnMut([Varying; 3])) {
     let outside = |v: &Varying| {
         let p = v.clip;
         p.x.abs() > p.w || p.y.abs() > p.w || p.z < 0. || p.z > p.w
@@ -247,7 +287,8 @@ fn clipped(tri: [Varying; 3], mut emit: impl FnMut([Varying; 3])) {
         emit([a[0], a[i - 1], a[i]])
     }
 }
-fn rasterize(
+/// `depth` holds `size.x * size.y` reverse-Z values in row order.
+pub fn rasterize(
     t: [Varying; 3],
     size: Vec2,
     depth: &mut [f32],

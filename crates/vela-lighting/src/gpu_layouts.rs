@@ -1,0 +1,788 @@
+//! Shader sources, GPU uniform/draw layouts, bind-group builders, and pipeline factories.
+
+#[cfg(feature = "clustered-lights")]
+use crate::cluster::GpuLocalLight;
+#[cfg(feature = "csm")]
+use crate::csm::CascadeSet;
+#[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+use crate::gpu_targets::AO_FORMAT;
+use crate::gpu_targets::DEPTH_FORMAT;
+#[cfg(feature = "hdr")]
+use crate::gpu_targets::NORMAL_FORMAT;
+use crate::{CameraSliceInput, LightingSettings, SunLight};
+use std::ops::Range;
+use wgpu as w;
+
+pub const FORWARD_LIT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/forward_lit.wgsl"));
+#[cfg(feature = "csm")]
+pub const SHADOW_DEPTH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/shadow_depth.wgsl"));
+#[cfg(feature = "hdr")]
+pub const PREPASS_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/prepass.wgsl"));
+#[cfg(feature = "hdr")]
+pub const TONEMAP_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/tonemap.wgsl"));
+#[cfg(feature = "gtao")]
+pub const GTAO_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/gtao.wgsl"));
+#[cfg(feature = "contact-shadows")]
+pub const CONTACT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/contact_shadows.wgsl"));
+#[cfg(feature = "clustered-lights")]
+pub const LIGHT_GRID_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/light_grid.wgsl"));
+
+pub const VERTEX_STRIDE: u64 = 24;
+pub const INSTANCE_STRIDE: u64 = 80;
+pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =
+    w::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+pub const INSTANCE_ATTRIBUTES: [w::VertexAttribute; 5] = w::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
+
+/// One indexed instanced mesh draw bound to caller-owned vertex/index buffers.
+#[derive(Clone)]
+pub struct IndexedDraw<'a> {
+    pub vertices: &'a w::Buffer,
+    pub indices: &'a w::Buffer,
+    pub index_count: u32,
+    pub instances: Range<u32>,
+}
+
+/// Caller-owned GPU stream for one view or shadow cascade pass.
+#[derive(Clone, Copy)]
+pub struct MeshStreamRef<'a> {
+    pub instance_buffer: Option<&'a w::Buffer>,
+    pub draws: &'a [IndexedDraw<'a>],
+}
+
+impl<'a> MeshStreamRef<'a> {
+    pub const EMPTY: Self = Self {
+        instance_buffer: None,
+        draws: &[],
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.instance_buffer.is_none() || self.draws.is_empty()
+    }
+}
+
+/// Shadow caster streams for all cascades for one frame.
+pub struct ShadowPassInputs<'a> {
+    pub cascade_count: usize,
+    pub caching_active: bool,
+    pub rebuild_static_mask: u8,
+    pub composite_clean_mask: u8,
+    pub hit_mask: u8,
+    pub static_streams: [MeshStreamRef<'a>; 4],
+    pub movable_streams: [MeshStreamRef<'a>; 4],
+    pub combined_streams: [MeshStreamRef<'a>; 4],
+}
+
+impl Default for ShadowPassInputs<'_> {
+    fn default() -> Self {
+        Self {
+            cascade_count: 0,
+            caching_active: false,
+            rebuild_static_mask: 0,
+            composite_clean_mask: 0,
+            hit_mask: 0,
+            static_streams: [MeshStreamRef::EMPTY; 4],
+            movable_streams: [MeshStreamRef::EMPTY; 4],
+            combined_streams: [MeshStreamRef::EMPTY; 4],
+        }
+    }
+}
+
+/// Per-frame uniform & scene inputs passed into [`crate::gpu::LitRenderer::upload_frame`].
+pub struct FrameInputs<'a> {
+    pub camera: CameraSliceInput,
+    pub sun: SunLight,
+    pub settings: LightingSettings,
+    pub width: u32,
+    pub height: u32,
+    pub cache_hit_mask: u8,
+    pub movable_cascade_mask: u8,
+    #[cfg(feature = "csm")]
+    pub cascades: Option<&'a CascadeSet>,
+    #[cfg(feature = "clustered-lights")]
+    pub local_lights: &'a [GpuLocalLight],
+    #[cfg(not(any(feature = "csm", feature = "clustered-lights")))]
+    pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LitFrameUniform {
+    pub clip: [[f32; 4]; 4],
+    pub cascade_vp: [[[f32; 4]; 4]; 4],
+    pub cascade_end: [f32; 4],
+    pub cascade_fade_plane: [f32; 4],
+    pub cascade_fade_inv: [f32; 4],
+    pub cascade_texel: [f32; 4],
+    pub view_z_row: [f32; 4],
+    pub eye: [f32; 4],
+    pub parallel: [f32; 4],
+    pub sun: [f32; 4],
+    pub radiance: [f32; 4],
+    pub sky: [f32; 4],
+    pub ground: [f32; 4],
+    pub shadow_tuning: [f32; 4],
+    pub viewport: [f32; 4],
+    pub z_params: [f32; 4],
+    pub grid_dims: [u32; 4],
+    pub flags: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ShadowViewUniform {
+    pub clip: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PrepassUniform {
+    pub clip: [[f32; 4]; 4],
+    pub eye: [f32; 4],
+    pub parallel: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ResolveUniform {
+    pub exposure: f32,
+    pub debug_view: u32,
+    pub stage_mask: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GtaoUniform {
+    pub view_rot_x: [f32; 4],
+    pub view_rot_y: [f32; 4],
+    pub view_rot_z: [f32; 4],
+    pub inv_view_x: [f32; 4],
+    pub inv_view_y: [f32; 4],
+    pub inv_view_z: [f32; 4],
+    pub proj_params: [f32; 4],
+    pub viewport: [f32; 4],
+    pub tuning: [f32; 4],
+    pub counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ContactUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub inv_view: [[f32; 4]; 4],
+    pub proj_params: [f32; 4],
+    pub viewport: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub params: [f32; 4],
+    pub intensities: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GridUniform {
+    pub view_rot_x: [f32; 4],
+    pub view_rot_y: [f32; 4],
+    pub view_rot_z: [f32; 4],
+    pub proj_params: [f32; 4],
+    pub viewport: [f32; 4],
+    pub z_params: [f32; 4],
+    pub grid_dims: [u32; 4],
+    pub counts: [u32; 4],
+}
+
+pub struct LitBindInputs<'a> {
+    pub device: &'a w::Device,
+    pub layout: &'a w::BindGroupLayout,
+    pub uniform: &'a w::Buffer,
+    pub shadow_array: &'a w::TextureView,
+    pub static_shadow_array: &'a w::TextureView,
+    pub shadow_sampler: &'a w::Sampler,
+    pub gtao_view: &'a w::TextureView,
+    pub contact_view: &'a w::TextureView,
+    pub linear_sampler: &'a w::Sampler,
+    pub lights: &'a w::Buffer,
+    pub headers: &'a w::Buffer,
+    pub indices: &'a w::Buffer,
+}
+
+pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
+    i.device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting lit bg"),
+        layout: i.layout,
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: i.uniform.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: w::BindingResource::TextureView(i.shadow_array),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::Sampler(i.shadow_sampler),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: w::BindingResource::TextureView(i.gtao_view),
+            },
+            w::BindGroupEntry {
+                binding: 4,
+                resource: w::BindingResource::TextureView(i.contact_view),
+            },
+            w::BindGroupEntry {
+                binding: 5,
+                resource: w::BindingResource::Sampler(i.linear_sampler),
+            },
+            w::BindGroupEntry {
+                binding: 6,
+                resource: i.lights.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 7,
+                resource: i.headers.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 8,
+                resource: i.indices.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 9,
+                resource: w::BindingResource::TextureView(i.static_shadow_array),
+            },
+        ],
+    })
+}
+
+pub fn uniform_buffer(device: &w::Device, label: &str, size: u64) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some(label),
+        size: size.next_multiple_of(16),
+        usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+#[cfg(feature = "clustered-lights")]
+pub fn storage_buffer(device: &w::Device, label: &str, size: u64) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16),
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn shader_module(device: &w::Device, label: &str, source: &str) -> w::ShaderModule {
+    device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some(label),
+        source: w::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+pub fn mesh_vertex_buffers() -> [Option<w::VertexBufferLayout<'static>>; 2] {
+    [
+        Some(w::VertexBufferLayout {
+            array_stride: VERTEX_STRIDE,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &VERTEX_ATTRIBUTES,
+        }),
+        Some(w::VertexBufferLayout {
+            array_stride: INSTANCE_STRIDE,
+            step_mode: w::VertexStepMode::Instance,
+            attributes: &INSTANCE_ATTRIBUTES,
+        }),
+    ]
+}
+
+pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
+    let ro_storage = |binding| w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::FRAGMENT,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting lit bgl"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Depth,
+                    view_dimension: w::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: true },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: true },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
+                count: None,
+            },
+            ro_storage(6),
+            ro_storage(7),
+            ro_storage(8),
+            w::BindGroupLayoutEntry {
+                binding: 9,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Depth,
+                    view_dimension: w::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+pub fn create_lit_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    format: w::TextureFormat,
+    depth_write: bool,
+    depth_compare: w::CompareFunction,
+) -> w::RenderPipeline {
+    let buffers = mesh_vertex_buffers();
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting forward_lit"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &buffers,
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(feature = "csm")]
+pub fn create_shadow_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+) -> w::RenderPipeline {
+    let buffers = mesh_vertex_buffers();
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting shadow depth"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("depth"),
+            compilation_options: Default::default(),
+            buffers: &buffers,
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(feature = "hdr")]
+pub fn create_prepass_pipeline(device: &w::Device, shader: &w::ShaderModule) -> w::RenderPipeline {
+    let buffers = mesh_vertex_buffers();
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting prepass"),
+        layout: None,
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("prepass_vs"),
+            compilation_options: Default::default(),
+            buffers: &buffers,
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("prepass_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(NORMAL_FORMAT.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(feature = "hdr")]
+pub fn create_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
+    let tex = |binding| w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::FRAGMENT,
+        ty: w::BindingType::Texture {
+            sample_type: w::TextureSampleType::Float { filterable: true },
+            view_dimension: w::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting resolve bgl"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            tex(1),
+            tex(2),
+            tex(3),
+            w::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+#[cfg(feature = "hdr")]
+pub fn build_resolve_bg(
+    device: &w::Device,
+    layout: &w::BindGroupLayout,
+    uniform: &w::Buffer,
+    hdr: &w::TextureView,
+    gtao: &w::TextureView,
+    contact: &w::TextureView,
+    sampler: &w::Sampler,
+) -> w::BindGroup {
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting resolve bg"),
+        layout,
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: w::BindingResource::TextureView(hdr),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::TextureView(gtao),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: w::BindingResource::TextureView(contact),
+            },
+            w::BindGroupEntry {
+                binding: 4,
+                resource: w::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+#[cfg(feature = "hdr")]
+pub fn create_resolve_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    format: w::TextureFormat,
+) -> w::RenderPipeline {
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting tonemap"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("resolve_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("resolve_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroupLayout {
+    let mut entries = vec![
+        w::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        w::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Texture {
+                sample_type: w::TextureSampleType::Depth,
+                view_dimension: w::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        w::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Texture {
+                sample_type: w::TextureSampleType::Float { filterable: false },
+                view_dimension: w::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        w::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::StorageTexture {
+                access: w::StorageTextureAccess::WriteOnly,
+                format: AO_FORMAT,
+                view_dimension: w::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+    ];
+    if with_raw_input {
+        entries.push(w::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Texture {
+                sample_type: w::TextureSampleType::Float { filterable: false },
+                view_dimension: w::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting screen compute bgl"),
+        entries: &entries,
+    })
+}
+
+#[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+pub fn build_ao_bg(
+    device: &w::Device,
+    layout: &w::BindGroupLayout,
+    uniform: &w::Buffer,
+    depth: &w::TextureView,
+    normal: &w::TextureView,
+    out_view: &w::TextureView,
+    raw_in: Option<&w::TextureView>,
+) -> w::BindGroup {
+    let mut entries = vec![
+        w::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 1,
+            resource: w::BindingResource::TextureView(depth),
+        },
+        w::BindGroupEntry {
+            binding: 2,
+            resource: w::BindingResource::TextureView(normal),
+        },
+        w::BindGroupEntry {
+            binding: 3,
+            resource: w::BindingResource::TextureView(out_view),
+        },
+    ];
+    if let Some(raw) = raw_in {
+        entries.push(w::BindGroupEntry {
+            binding: 4,
+            resource: w::BindingResource::TextureView(raw),
+        });
+    }
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting screen compute bg"),
+        layout,
+        entries: &entries,
+    })
+}
+
+#[cfg(feature = "clustered-lights")]
+pub fn create_grid_bgl(device: &w::Device) -> w::BindGroupLayout {
+    let storage = |binding, read_only| w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::COMPUTE,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting light grid bgl"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: w::ShaderStages::COMPUTE,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            storage(1, true),
+            storage(2, false),
+            storage(3, false),
+            storage(4, false),
+        ],
+    })
+}
+
+#[cfg(feature = "clustered-lights")]
+pub fn build_grid_bg(
+    device: &w::Device,
+    layout: &w::BindGroupLayout,
+    uniform: &w::Buffer,
+    lights: &w::Buffer,
+    headers: &w::Buffer,
+    indices: &w::Buffer,
+    allocator: &w::Buffer,
+) -> w::BindGroup {
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting light grid bg"),
+        layout,
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: lights.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: headers.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: indices.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 4,
+                resource: allocator.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[cfg(any(
+    feature = "gtao",
+    feature = "contact-shadows",
+    feature = "clustered-lights"
+))]
+pub fn create_compute_pipeline(
+    device: &w::Device,
+    label: &str,
+    bgl: &w::BindGroupLayout,
+    shader: &w::ShaderModule,
+    entry: &str,
+) -> w::ComputePipeline {
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module: shader,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}

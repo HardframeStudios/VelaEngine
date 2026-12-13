@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-devtools"]
+members = ["crates/vela-devtools", "crates/vela-lighting"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -17,21 +17,29 @@ publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
-default = ["software", "desktop", "hud", "diagnostics", "obj", "devtools"]
-software = []
+default = ["software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting"]
+software = ["vela-lighting?/software"]
 obj = ["dep:tobj"]
 diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
-gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl", "vela-lighting?/gpu"]
 hud = ["gpu", "dep:font8x8"]
 desktop = ["gpu", "dep:winit"]
 atom = ["desktop", "hud", "diagnostics", "devtools"]
+csm = ["dep:vela-lighting", "vela-lighting/csm"]
+shadow-cache = ["csm", "vela-lighting/shadow-cache"]
+hdr = ["dep:vela-lighting", "vela-lighting/hdr"]
+gtao = ["hdr", "vela-lighting/gtao"]
+contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
+clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
+lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights"]
 
 [build-dependencies]
 wesl = { version = "0.6.0", optional = true }
 
 [dependencies]
 vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
+vela-lighting = { path = "crates/vela-lighting", optional = true }
 tobj = { version = "4.0.5", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
@@ -51,6 +59,10 @@ softbuffer = { version = "0.4.8", optional = true, default-features = false, fea
 [[example]]
 name = "atom"
 required-features = ["desktop", "hud", "diagnostics", "devtools"]
+
+[[example]]
+name = "garden"
+required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 
 [lints]
 workspace = true

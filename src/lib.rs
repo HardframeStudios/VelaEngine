@@ -18,6 +18,8 @@ pub mod geometry;
 pub mod gpu;
 #[cfg(feature = "hud")]
 pub mod hud;
+#[cfg(any(feature = "csm", feature = "hdr"))]
+pub mod lighting;
 #[cfg(feature = "obj")]
 pub mod obj;
 pub mod runtime;

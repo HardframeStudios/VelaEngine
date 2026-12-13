@@ -100,12 +100,18 @@ pub struct Node {
     pub visible: bool,
     pub inherited: bool,
     pub dirty: bool,
+    /// Monotonic [`Graph::epoch`] at which this node was last synchronized.
+    pub epoch: u64,
 }
 #[derive(Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub dirty: Vec<Object>,
     pub stack: Vec<Object>,
+    /// Incremented whenever [`Graph::sync`] updates one or more nodes.
+    pub epoch: u64,
+    /// Incremented whenever [`Scene::remove`] despawns any subtree.
+    pub removals: u64,
 }
 impl Graph {
     pub fn node(&self, id: Object) -> Option<&Node> {
@@ -154,6 +160,11 @@ impl Graph {
         n.sibling = slot;
     }
     pub fn sync(&mut self) -> usize {
+        if self.dirty.is_empty() {
+            return 0;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
         let mut count = 0;
         for i in 0..self.dirty.len() {
             let mut next = Some(self.dirty[i]);
@@ -178,6 +189,7 @@ impl Graph {
                 n.world = world;
                 n.inherited = visible;
                 n.dirty = false;
+                n.epoch = epoch;
                 count += 1;
             }
         }
@@ -278,6 +290,7 @@ impl Scene {
                 visible: true,
                 inherited: true,
                 dirty: true,
+                epoch: 0,
             });
             slot
         };
@@ -396,6 +409,7 @@ impl Scene {
             }
             self.components.erase(id);
         }
+        self.graph.removals = self.graph.removals.wrapping_add(1);
         Ok(before - self.len)
     }
     pub fn transform(&self, id: Object) -> Result<&Transform, SceneError> {

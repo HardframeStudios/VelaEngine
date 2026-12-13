@@ -2279,6 +2279,7 @@ dependencies = [
  "softbuffer",
  "tobj",
  "vela-devtools",
+ "vela-lighting",
  "wesl",
  "wgpu",
  "winit",
@@ -2293,6 +2294,16 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vela-lighting"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "wesl",
+ "wgpu",
 ]
 
 [[package]]

@@ -1,0 +1,357 @@
+//! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
+
+use wgpu as w;
+
+pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
+pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
+pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
+pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
+pub const SHADOW_ARRAY_LAYERS: u32 = 4;
+
+/// Shadow array textures (static cache array + active composite array) and per-layer views.
+pub struct ShadowTargets {
+    pub size: u32,
+    pub active_texture: w::Texture,
+    pub active_array_view: w::TextureView,
+    pub active_layer_views: [w::TextureView; 4],
+    #[cfg(feature = "shadow-cache")]
+    pub static_texture: w::Texture,
+    #[cfg(feature = "shadow-cache")]
+    pub static_array_view: w::TextureView,
+    #[cfg(feature = "shadow-cache")]
+    pub static_layer_views: [w::TextureView; 4],
+}
+
+impl ShadowTargets {
+    pub fn new(device: &w::Device, size: u32) -> Self {
+        let size = size.max(1);
+        let active_texture = create_shadow_array(
+            device,
+            "vela-lighting active shadows",
+            size,
+            w::TextureUsages::RENDER_ATTACHMENT
+                | w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_DST,
+        );
+        let active_array_view = active_texture.create_view(&w::TextureViewDescriptor {
+            label: Some("vela-lighting active shadow array"),
+            dimension: Some(w::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let active_layer_views = std::array::from_fn(|i| layer_view(&active_texture, i as u32));
+
+        #[cfg(feature = "shadow-cache")]
+        let (static_texture, static_array_view, static_layer_views) = {
+            let tex = create_shadow_array(
+                device,
+                "vela-lighting static shadow cache",
+                size,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let array_view = tex.create_view(&w::TextureViewDescriptor {
+                label: Some("vela-lighting static shadow array"),
+                dimension: Some(w::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let views = std::array::from_fn(|i| layer_view(&tex, i as u32));
+            (tex, array_view, views)
+        };
+
+        Self {
+            size,
+            active_texture,
+            active_array_view,
+            active_layer_views,
+            #[cfg(feature = "shadow-cache")]
+            static_texture,
+            #[cfg(feature = "shadow-cache")]
+            static_array_view,
+            #[cfg(feature = "shadow-cache")]
+            static_layer_views,
+        }
+    }
+}
+
+/// Screen-sized targets for Depth+Normal prepass, HDR color, GTAO, and Contact Shadows.
+pub struct ScreenTargets {
+    pub width: u32,
+    pub height: u32,
+    pub depth_texture: w::Texture,
+    pub depth_view: w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub normal_texture: w::Texture,
+    #[cfg(feature = "hdr")]
+    pub normal_view: w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub hdr_texture: w::Texture,
+    #[cfg(feature = "hdr")]
+    pub hdr_view: w::TextureView,
+    #[cfg(feature = "gtao")]
+    pub gtao_width: u32,
+    #[cfg(feature = "gtao")]
+    pub gtao_height: u32,
+    #[cfg(feature = "gtao")]
+    pub gtao_raw_texture: w::Texture,
+    #[cfg(feature = "gtao")]
+    pub gtao_raw_view: w::TextureView,
+    #[cfg(feature = "gtao")]
+    pub gtao_filtered_texture: w::Texture,
+    #[cfg(feature = "gtao")]
+    pub gtao_filtered_view: w::TextureView,
+    #[cfg(feature = "contact-shadows")]
+    pub contact_texture: w::Texture,
+    #[cfg(feature = "contact-shadows")]
+    pub contact_view: w::TextureView,
+}
+
+impl ScreenTargets {
+    pub fn new(device: &w::Device, width: u32, height: u32, gtao_downsample: u32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let _ = gtao_downsample;
+
+        let depth_texture = create_2d(
+            device,
+            "vela-lighting depth",
+            width,
+            height,
+            DEPTH_FORMAT,
+            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth_view = depth_texture.create_view(&Default::default());
+
+        #[cfg(feature = "hdr")]
+        let (normal_texture, normal_view, hdr_texture, hdr_view) = {
+            let nt = create_2d(
+                device,
+                "vela-lighting prepass normal",
+                width,
+                height,
+                NORMAL_FORMAT,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let nv = nt.create_view(&Default::default());
+            let ht = create_2d(
+                device,
+                "vela-lighting hdr color",
+                width,
+                height,
+                HDR_FORMAT,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let hv = ht.create_view(&Default::default());
+            (nt, nv, ht, hv)
+        };
+
+        #[cfg(feature = "gtao")]
+        let (
+            gtao_width,
+            gtao_height,
+            gtao_raw_texture,
+            gtao_raw_view,
+            gtao_filtered_texture,
+            gtao_filtered_view,
+        ) = {
+            let ds = gtao_downsample.clamp(1, 2);
+            let gw = width.div_ceil(ds).max(1);
+            let gh = height.div_ceil(ds).max(1);
+            let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
+            let raw = create_2d(device, "vela-lighting gtao raw", gw, gh, AO_FORMAT, usage);
+            let raw_v = raw.create_view(&Default::default());
+            let flt = create_2d(
+                device,
+                "vela-lighting gtao filtered",
+                gw,
+                gh,
+                AO_FORMAT,
+                usage,
+            );
+            let flt_v = flt.create_view(&Default::default());
+            (gw, gh, raw, raw_v, flt, flt_v)
+        };
+
+        #[cfg(feature = "contact-shadows")]
+        let (contact_texture, contact_view) = {
+            let ct = create_2d(
+                device,
+                "vela-lighting contact shadows",
+                width,
+                height,
+                AO_FORMAT,
+                w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let cv = ct.create_view(&Default::default());
+            (ct, cv)
+        };
+
+        Self {
+            width,
+            height,
+            depth_texture,
+            depth_view,
+            #[cfg(feature = "hdr")]
+            normal_texture,
+            #[cfg(feature = "hdr")]
+            normal_view,
+            #[cfg(feature = "hdr")]
+            hdr_texture,
+            #[cfg(feature = "hdr")]
+            hdr_view,
+            #[cfg(feature = "gtao")]
+            gtao_width,
+            #[cfg(feature = "gtao")]
+            gtao_height,
+            #[cfg(feature = "gtao")]
+            gtao_raw_texture,
+            #[cfg(feature = "gtao")]
+            gtao_raw_view,
+            #[cfg(feature = "gtao")]
+            gtao_filtered_texture,
+            #[cfg(feature = "gtao")]
+            gtao_filtered_view,
+            #[cfg(feature = "contact-shadows")]
+            contact_texture,
+            #[cfg(feature = "contact-shadows")]
+            contact_view,
+        }
+    }
+}
+
+/// Neutral 1x1 fallback textures & minimal dummy buffers for disabled stages.
+pub struct FallbackResources {
+    pub gtao_texture: w::Texture,
+    pub gtao_view: w::TextureView,
+    pub white_texture: w::Texture,
+    pub white_view: w::TextureView,
+    pub dummy_lights: w::Buffer,
+    pub dummy_headers: w::Buffer,
+    pub dummy_indices: w::Buffer,
+}
+
+impl FallbackResources {
+    pub fn new(device: &w::Device, queue: &w::Queue) -> Self {
+        let gtao_texture = create_1x1_rgba8(
+            device,
+            queue,
+            "vela-lighting fallback gtao",
+            [128, 255, 128, 255],
+        );
+        let gtao_view = gtao_texture.create_view(&Default::default());
+        let white_texture = create_1x1_rgba8(
+            device,
+            queue,
+            "vela-lighting fallback white",
+            [255, 255, 255, 255],
+        );
+        let white_view = white_texture.create_view(&Default::default());
+        let make_dummy = |label, size| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            gtao_texture,
+            gtao_view,
+            white_texture,
+            white_view,
+            dummy_lights: make_dummy("vela-lighting dummy lights", 64),
+            dummy_headers: make_dummy("vela-lighting dummy headers", 16),
+            dummy_indices: make_dummy("vela-lighting dummy indices", 16),
+        }
+    }
+}
+
+pub fn create_shadow_array(
+    device: &w::Device,
+    label: &str,
+    size: u32,
+    usage: w::TextureUsages,
+) -> w::Texture {
+    device.create_texture(&w::TextureDescriptor {
+        label: Some(label),
+        size: w::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: SHADOW_ARRAY_LAYERS,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage,
+        view_formats: &[],
+    })
+}
+
+pub fn layer_view(texture: &w::Texture, layer: u32) -> w::TextureView {
+    texture.create_view(&w::TextureViewDescriptor {
+        label: Some("vela-lighting shadow layer"),
+        dimension: Some(w::TextureViewDimension::D2),
+        base_array_layer: layer,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
+pub fn create_2d(
+    device: &w::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: w::TextureFormat,
+    usage: w::TextureUsages,
+) -> w::Texture {
+    device.create_texture(&w::TextureDescriptor {
+        label: Some(label),
+        size: w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+pub fn create_1x1_rgba8(
+    device: &w::Device,
+    queue: &w::Queue,
+    label: &str,
+    pixel: [u8; 4],
+) -> w::Texture {
+    let tex = create_2d(
+        device,
+        label,
+        1,
+        1,
+        AO_FORMAT,
+        w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+    );
+    queue.write_texture(
+        w::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        &pixel,
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    tex
+}

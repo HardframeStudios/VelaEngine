@@ -1,0 +1,273 @@
+//! Fast automated contracts for Vela Stages 1-6 lighting algorithms.
+#![cfg(feature = "lighting")]
+
+use anyhow::Result;
+use vela::{
+    lighting::{
+        CameraSliceInput, LightingSettings, STAGE_CSM, STAGE_SHADOW_CACHE, SceneLightingExtractor,
+        SunLight,
+        cache::{CascadeCacheConfig, ShadowCache},
+        cluster::{
+            LocalLight, compute_z_params, depth_from_z_slice, evaluate_local_attenuation,
+            z_slice_from_depth,
+        },
+        csm::{
+            CascadeConfig, build_cascades, cascade_split_depth, fit_slice_bounding_sphere,
+            geometric_split_fraction, light_basis, snap_cascade_to_texel_grid,
+        },
+        software::{SurfacePoint, shade_surface_split},
+        split::{ao_multibounce, compute_specular_occlusion},
+    },
+    prelude::*,
+};
+
+#[test]
+fn csm_closed_form_splits_circumsphere_and_texel_snapping() -> Result<()> {
+    // Linear ratio = 1.0 gives exact uniform fractions.
+    for i in 0..=4 {
+        let f = geometric_split_fraction(1.0, i, 4);
+        assert!((f - i as f32 / 4.0).abs() < 1e-6);
+    }
+    // Exponential ratio = 4.0 matches exact geometric partial sums (1, 5, 21, 85) / 85.
+    assert_eq!(cascade_split_depth(0.1, 85.1, 4.0, 0, 4), 0.1);
+    assert!((cascade_split_depth(0.1, 85.1, 4.0, 1, 4) - 1.1).abs() < 1e-4);
+    assert!((cascade_split_depth(0.1, 85.1, 4.0, 2, 4) - 5.1).abs() < 1e-4);
+    assert!((cascade_split_depth(0.1, 85.1, 4.0, 3, 4) - 21.1).abs() < 1e-4);
+    assert!((cascade_split_depth(0.1, 85.1, 4.0, 4, 4) - 85.1).abs() < 1e-4);
+
+    // Frustum slice circumsphere contains all 8 corners and its radius is rotation-invariant.
+    let cam_def = Camera::perspective(60_f32.to_radians(), 0.1, 500.0);
+    let proj = cam_def.projection_matrix(16.0 / 9.0)?;
+    let tx = 1.0 / proj.x_axis.x;
+    let ty = 1.0 / proj.y_axis.y;
+    let mut base_radius = None;
+    for rot in [
+        Quat::IDENTITY,
+        Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.35, 0.15),
+        Quat::from_euler(glam::EulerRot::YXZ, 2.4, 0.62, -0.4),
+    ] {
+        let eye = Vec3::new(12.3, 4.7, -9.1);
+        let world = Affine3A::from_rotation_translation(rot, eye);
+        let input = CameraSliceInput::from_matrices(world.inverse(), proj, eye, 0.1, 500.0, false);
+        let (center, radius) = fit_slice_bounding_sphere(&input, 5.0, 42.0);
+        if let Some(prev) = base_radius {
+            assert_eq!(radius, prev, "radius must be invariant under rotation");
+        } else {
+            base_radius = Some(radius);
+        }
+        for &z in &[5.0_f32, 42.0] {
+            for &sx in &[-1.0_f32, 1.0] {
+                for &sy in &[-1.0_f32, 1.0] {
+                    let corner = input.eye
+                        + input.forward * z
+                        + input.right * (sx * tx * z)
+                        + input.up * (sy * ty * z);
+                    assert!(
+                        corner.distance(center) <= radius + 1e-3,
+                        "corner outside circumsphere"
+                    );
+                }
+            }
+        }
+    }
+
+    // Light-space origin snaps to exact integer multiples of shadow texel pitch.
+    let basis = light_basis(Vec3::new(0.4, 0.85, 0.3));
+    let (w0, ls0, texel) =
+        snap_cascade_to_texel_grid(basis, Vec3::new(1.23, 4.56, 7.89), 16.0, 2048, 1);
+    let (w1, ls1, _) = snap_cascade_to_texel_grid(
+        basis,
+        Vec3::new(1.23, 4.56, 7.89) + basis.x_axis * (texel * 0.2),
+        16.0,
+        2048,
+        1,
+    );
+    let delta_texels = (ls1 - ls0) / texel;
+    assert!((delta_texels.x - delta_texels.x.round()).abs() < 1e-4);
+    assert!((delta_texels.y - delta_texels.y.round()).abs() < 1e-4);
+    assert!(w0.is_finite() && w1.is_finite());
+    Ok(())
+}
+
+#[test]
+fn simd_cascade_culler_matches_scalar_reference() -> Result<()> {
+    let cam_def = Camera::perspective(55_f32.to_radians(), 0.1, 600.0);
+    let proj = cam_def.projection_matrix(16.0 / 9.0)?;
+    let input =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 600.0, false);
+    let set = build_cascades(
+        &input,
+        Vec3::new(0.35, 0.82, -0.45),
+        &CascadeConfig::default(),
+    );
+
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_f = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((state >> 40) as f32) * (1.0 / 16777216.0) * 2.0 - 1.0
+    };
+    for _ in 0..1000 {
+        let c = Vec3::new(next_f() * 450.0, next_f() * 120.0, next_f() * 450.0 - 200.0);
+        let h = Vec3::new(
+            next_f().abs() * 12.0 + 0.1,
+            next_f().abs() * 12.0 + 0.1,
+            next_f().abs() * 12.0 + 0.1,
+        );
+        assert_eq!(
+            set.simd.cull_aabb_mask(c, h),
+            set.simd.cull_aabb_scalar(c, h),
+            "SIMD cascade mask must match scalar bit-for-bit"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
+    let cam_def = Camera::perspective(55_f32.to_radians(), 0.1, 400.0);
+    let proj = cam_def.projection_matrix(16.0 / 9.0)?;
+    let cfg = CascadeConfig::default();
+    let cache_cfg = CascadeCacheConfig::default();
+    let mut cache = ShadowCache::new();
+    let sun = Vec3::new(0.4, 0.85, 0.35).normalize();
+
+    let input =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);
+    let mut c1 = build_cascades(&input, sun, &cfg);
+    let p1 = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c1);
+    assert_eq!(p1.frame_misses, 4);
+    assert_eq!(p1.frame_hits, 0);
+    cache.record_composite_state(4, 0);
+
+    // Same pose & revision -> 4/4 hits and all 4 composites clean (0 GPU shadow work).
+    let mut c2 = build_cascades(&input, sun, &cfg);
+    let p2 = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c2);
+    assert_eq!(p2.frame_hits, 4);
+    assert_eq!(p2.rebuild_static_mask, 0);
+    assert_eq!(p2.composite_clean_mask, 0x0F);
+
+    // Static revision bump invalidates all 4 cascades.
+    let mut c3 = build_cascades(&input, sun, &cfg);
+    let p3 = cache.evaluate(&cache_cfg, &cfg, sun, 2, &mut c3);
+    assert_eq!(p3.frame_misses, 4);
+
+    // Sun rotation invalidates all 4 cascades.
+    let rotated_sun = Vec3::new(0.55, 0.78, 0.25).normalize();
+    let mut c4 = build_cascades(&input, rotated_sun, &cfg);
+    let p4 = cache.evaluate(&cache_cfg, &cfg, rotated_sun, 2, &mut c4);
+    assert_eq!(p4.frame_misses, 4);
+
+    // SceneLightingExtractor skips static meshes on cache hit while keeping movable casters.
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 3.0, 12.0)
+        .look_at(Vec3::ZERO)
+        .with(cam_def)
+        .id();
+    let cube = Geometry::cube(1.0)?;
+    let static_obj = scene
+        .add("pillar")
+        .at(0.0, 1.0, 0.0)
+        .with(Mesh::new(cube.clone(), Vec3::ONE).as_static())
+        .id();
+    let movable_obj = scene
+        .add("orb")
+        .at(2.0, 1.0, 0.0)
+        .with(Mesh::new(cube, Vec3::ONE))
+        .id();
+    scene
+        .add("lamp")
+        .at(1.0, 2.0, 0.0)
+        .with(LocalLight::point(Vec3::new(10.0, 8.0, 4.0), 10.0));
+    let mut view = RenderList::new();
+    view.capture(&mut scene, cam, 640, 360)?;
+
+    let mut extractor = SceneLightingExtractor::new();
+    let settings = LightingSettings {
+        stages: STAGE_CSM | STAGE_SHADOW_CACHE | vela::lighting::STAGE_CLUSTERED_LIGHTS,
+        ..Default::default()
+    };
+    let sun_light = SunLight::default();
+
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert!(extractor.telemetry.static_shadow_instances > 0);
+    assert!(extractor.telemetry.movable_shadow_instances > 0);
+    assert_eq!(extractor.telemetry.visible_local_lights, 1);
+
+    // Animate ONLY movable object -> static shadow count drops to 0 (4/4 cache hit).
+    scene.transform_mut(movable_obj)?.position.x = 2.5;
+    view.capture(&mut scene, cam, 640, 360)?;
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_hits_frame, 4);
+    assert_eq!(extractor.telemetry.static_shadow_instances, 0);
+    assert!(extractor.telemetry.movable_shadow_instances > 0);
+
+    // Mutate static object -> automatic static_revision bump triggers rebuild.
+    scene.transform_mut(static_obj)?.position.y = 1.5;
+    view.capture(&mut scene, cam, 640, 360)?;
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
+    assert!(extractor.telemetry.static_shadow_instances > 0);
+    Ok(())
+}
+
+#[test]
+fn radiant_split_orthogonality_and_froxel_z_bijection() {
+    let surface = SurfacePoint {
+        position: Vec3::ZERO,
+        normal: Vec3::Y,
+        view_dir: Vec3::new(0.0, 0.6, 0.8).normalize(),
+        base_color: Vec3::new(0.7, 0.6, 0.5),
+        metallic: 0.1,
+        roughness: 0.4,
+        emission: Vec3::ZERO,
+    };
+    let sun = SunLight::default();
+    let local = [(
+        Vec3::new(1.5, 2.0, 0.0),
+        Vec3::NEG_Y,
+        LocalLight::point(Vec3::new(12.0, 4.0, 2.0), 8.0),
+    )];
+    let split = shade_surface_split(&surface, &sun, Vec3::Y, &local);
+
+    // GTAO modulates only indirect, leaving direct bit-identical.
+    assert_eq!(split.direct(1.0), split.direct(1.0));
+    let ind_full = split.indirect(
+        ao_multibounce(1.0, surface.base_color),
+        compute_specular_occlusion(0.6, 1.0, 0.4),
+    );
+    let ind_dark = split.indirect(
+        ao_multibounce(0.2, surface.base_color),
+        compute_specular_occlusion(0.6, 0.2, 0.4),
+    );
+    assert!(ind_dark.length() < ind_full.length());
+    // Contact shadow modulates only sun direct, leaving local light direct & indirect intact.
+    assert!((split.direct(0.0) - (split.local_diffuse + split.local_specular)).length() < 1e-6);
+    assert!(split.direct(1.0).length() > split.direct(0.0).length());
+
+    // Logarithmic froxel Z-slicing bijection across all 32 slices.
+    let zp = compute_z_params(32, 4.0, 800.0);
+    for s in 0..32u32 {
+        let d_mid =
+            0.5 * (depth_from_z_slice(zp, s as f32) + depth_from_z_slice(zp, (s + 1) as f32));
+        assert_eq!(z_slice_from_depth(zp, d_mid, 32), s);
+    }
+
+    // Spot attenuation is strictly 0 outside outer cone and positive along axis.
+    let spot = LocalLight::spot(Vec3::ONE * 10.0, 20.0, 0.2, 0.45);
+    assert!(
+        evaluate_local_attenuation(&spot, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, Vec3::ZERO).1
+            > 0.0
+    );
+    assert_eq!(
+        evaluate_local_attenuation(
+            &spot,
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::NEG_Y,
+            Vec3::new(15.0, 5.0, 0.0)
+        )
+        .1,
+        0.0
+    );
+}

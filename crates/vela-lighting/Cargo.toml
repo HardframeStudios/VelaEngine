@@ -1,0 +1,29 @@
+[package]
+name = "vela-lighting"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Vela multi-stage directional and clustered lighting pipeline"
+
+[features]
+default = []
+csm = []
+shadow-cache = ["csm"]
+hdr = []
+gtao = ["hdr"]
+contact-shadows = ["hdr"]
+clustered-lights = ["hdr"]
+software = []
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl"]
+full = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights"]
+
+[build-dependencies]
+wesl = { version = "0.6.0", optional = true }
+
+[dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+wgpu = { version = "30.0.2", optional = true }
+bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
+
+[lints]
+workspace = true

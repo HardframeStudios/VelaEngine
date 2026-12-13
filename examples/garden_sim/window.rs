@@ -1,0 +1,268 @@
+//! Interactive uncapped-FPS desktop window for `examples/garden.rs`.
+
+use super::{GardenDemo, HEIGHT, Options, WIDTH};
+use anyhow::{Context, Result};
+use std::{sync::Arc, time::Instant};
+use vela::{
+    gpu::wgpu as w,
+    lighting::{
+        STAGE_BENT_NORMAL, STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GTAO,
+        STAGE_HDR, STAGE_SHADOW_CACHE,
+    },
+    winit::{
+        application::ApplicationHandler,
+        dpi::PhysicalSize,
+        event::WindowEvent,
+        event_loop::{ActiveEventLoop, EventLoop},
+        keyboard::{Key, NamedKey},
+        window::{Window, WindowId},
+    },
+};
+
+pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
+    if vsync {
+        return w::PresentMode::Fifo;
+    }
+    for pref in [
+        w::PresentMode::Immediate,
+        w::PresentMode::Mailbox,
+        w::PresentMode::AutoNoVsync,
+    ] {
+        if modes.contains(&pref) {
+            return pref;
+        }
+    }
+    w::PresentMode::Fifo
+}
+
+pub struct Session {
+    pub window: Arc<Window>,
+    pub surface: w::Surface<'static>,
+    pub config: w::SurfaceConfiguration,
+    pub modes: Vec<w::PresentMode>,
+    pub demo: GardenDemo,
+    pub report: Instant,
+    pub rendered: u32,
+}
+
+impl Session {
+    pub fn new(events: &ActiveEventLoop, opts: Options) -> Result<Self> {
+        let window = Arc::new(
+            events.create_window(
+                Window::default_attributes()
+                    .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+                    .with_title(
+                        "Vela · Garden Lighting Benchmark | 1-6: Stages | M: DebugView | WASD/Arrows | Q/E: Sun | [/]: Lights | -/=: Meshes",
+                    ),
+            )?,
+        );
+        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
+            events.owned_display_handle(),
+        )));
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .context("no surface config")?;
+        config.format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(w::TextureFormat::is_srgb)
+            .context("sRGB surface needed")?;
+        config.present_mode = pick_present_mode(&caps.present_modes, opts.vsync);
+        let mut demo = GardenDemo::new(opts, &adapter, config.format, config.width, config.height)?;
+        demo.present_label = format!("{:?}", config.present_mode);
+        surface.configure(&demo.device, &config);
+        window.request_redraw();
+        Ok(Self {
+            window,
+            surface,
+            config,
+            modes: caps.present_modes,
+            demo,
+            report: Instant::now(),
+            rendered: 0,
+        })
+    }
+
+    pub fn resize(&mut self) {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&self.demo.device, &self.config);
+        self.window.request_redraw();
+    }
+
+    pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        use w::CurrentSurfaceTexture::*;
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        let frame = match self.surface.get_current_texture() {
+            Success(frame) | Suboptimal(frame) => frame,
+            Outdated | Lost => {
+                self.resize();
+                return Ok(());
+            }
+            Timeout | Occluded => {
+                self.window.request_redraw();
+                return Ok(());
+            }
+            Validation => anyhow::bail!("surface validation failed"),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        self.demo
+            .draw(&view, self.config.width, self.config.height)?;
+        self.window.pre_present_notify();
+        self.demo.queue.present(frame);
+        self.rendered += 1;
+        let done = self.demo.opts.frames == Some(self.rendered);
+        if self.report.elapsed().as_secs() >= 2 || done {
+            println!("{}", self.demo.status);
+            self.report = Instant::now();
+        }
+        if done {
+            events.exit();
+        } else {
+            self.window.request_redraw();
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) {
+        let d = &mut self.demo;
+        match key {
+            Key::Named(NamedKey::Escape) => events.exit(),
+            Key::Named(NamedKey::ArrowLeft) => d.yaw -= 0.06,
+            Key::Named(NamedKey::ArrowRight) => d.yaw += 0.06,
+            Key::Named(NamedKey::ArrowUp) => d.pitch = (d.pitch + 0.04).min(1.2),
+            Key::Named(NamedKey::ArrowDown) => d.pitch = (d.pitch - 0.04).max(-1.2),
+            Key::Named(NamedKey::Tab) if !repeat => {
+                d.settings.debug_view = d.settings.debug_view.next();
+            }
+            Key::Named(NamedKey::Space) if !repeat => d.paused = !d.paused,
+            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                "w" => d.move_camera(2.2, 0.0, 0.0),
+                "s" => d.move_camera(-2.2, 0.0, 0.0),
+                "a" => d.move_camera(0.0, -2.2, 0.0),
+                "d" => d.move_camera(0.0, 2.2, 0.0),
+                "r" => d.move_camera(0.0, 0.0, 1.5),
+                "f" => d.move_camera(0.0, 0.0, -1.5),
+                "q" => d.rotate_sun(-0.08),
+                "e" => d.rotate_sun(0.08),
+                _ if repeat => {}
+                "1" => {
+                    d.settings.toggle_stage(STAGE_CSM);
+                }
+                "2" => {
+                    d.settings.toggle_stage(STAGE_SHADOW_CACHE);
+                }
+                "3" => {
+                    d.settings.toggle_stage(STAGE_HDR);
+                }
+                "4" => {
+                    let on = d.settings.toggle_stage(STAGE_GTAO);
+                    d.settings.set_stage(STAGE_BENT_NORMAL, on);
+                }
+                "5" => {
+                    d.settings.toggle_stage(STAGE_CONTACT_SHADOWS);
+                }
+                "6" => {
+                    d.settings.toggle_stage(STAGE_CLUSTERED_LIGHTS);
+                }
+                "m" => d.settings.debug_view = d.settings.debug_view.next(),
+                "h" => d.opts.hud = !d.opts.hud,
+                "b" => println!("{}", d.status),
+                "v" => {
+                    d.opts.vsync = !d.opts.vsync;
+                    self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
+                    d.present_label = format!("{:?}", self.config.present_mode);
+                    self.surface.configure(&d.device, &self.config);
+                }
+                "[" => {
+                    let next = (d.opts.lights / 2).max(64);
+                    let _ = d.rebuild_world(d.opts.scale, next);
+                }
+                "]" => {
+                    let next = (d.opts.lights * 2).min(4096);
+                    let _ = d.rebuild_world(d.opts.scale, next);
+                }
+                "-" => {
+                    let next = d.opts.scale.saturating_sub(1);
+                    let _ = d.rebuild_world(next, d.opts.lights);
+                }
+                "=" => {
+                    let next = (d.opts.scale + 1).min(2);
+                    let _ = d.rebuild_world(next, d.opts.lights);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+pub struct Host {
+    pub initial: Option<Options>,
+    pub session: Option<Session>,
+    pub error: Option<anyhow::Error>,
+}
+
+impl ApplicationHandler for Host {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        let Some(opts) = self.initial.take() else {
+            return;
+        };
+        match Session::new(events, opts) {
+            Ok(session) => self.session = Some(session),
+            Err(e) => {
+                self.error = Some(e);
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Resized(_) => s.resize(),
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                s.key(events, event.logical_key, event.repeat)
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = s.draw(events) {
+                    self.error = Some(e);
+                    events.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run(opts: Options) -> Result<()> {
+    let mut host = Host {
+        initial: Some(opts),
+        session: None,
+        error: None,
+    };
+    EventLoop::new()?.run_app(&mut host)?;
+    if let Some(e) = host.error {
+        return Err(e);
+    }
+    Ok(())
+}

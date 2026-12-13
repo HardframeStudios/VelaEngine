@@ -1,0 +1,335 @@
+//! Vela multi-stage lighting and shadowing crate.
+//!
+//! All capabilities are modular and gated behind additive Cargo features:
+//! `csm`, `shadow-cache`, `hdr`, `gtao`, `contact-shadows`, `clustered-lights`,
+//! `software`, and `gpu`. Coordinates are right-handed (`+Y` up, `-Z` forward)
+//! with Reverse-Z depth (`1.0` near, `0.0` far).
+
+pub use glam;
+
+#[cfg(feature = "csm")]
+pub mod csm;
+
+#[cfg(feature = "shadow-cache")]
+pub mod cache;
+
+#[cfg(feature = "hdr")]
+pub mod split;
+
+#[cfg(feature = "gtao")]
+pub mod gtao;
+
+#[cfg(feature = "contact-shadows")]
+pub mod contact;
+
+#[cfg(feature = "clustered-lights")]
+pub mod cluster;
+#[cfg(feature = "clustered-lights")]
+pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight};
+
+#[cfg(feature = "software")]
+pub mod software;
+
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_layouts;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_passes;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_targets;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_timers;
+
+use glam::{Affine3A, Mat4, Vec3};
+
+/// Stage enablement bitmask shared between CPU orchestration and GPU shaders.
+pub const STAGE_CSM: u32 = 1 << 0;
+pub const STAGE_SHADOW_CACHE: u32 = 1 << 1;
+pub const STAGE_HDR: u32 = 1 << 2;
+pub const STAGE_GTAO: u32 = 1 << 3;
+pub const STAGE_BENT_NORMAL: u32 = 1 << 4;
+pub const STAGE_CONTACT_SHADOWS: u32 = 1 << 5;
+pub const STAGE_CLUSTERED_LIGHTS: u32 = 1 << 6;
+pub const STAGE_ALL: u32 = STAGE_CSM
+    | STAGE_SHADOW_CACHE
+    | STAGE_HDR
+    | STAGE_GTAO
+    | STAGE_BENT_NORMAL
+    | STAGE_CONTACT_SHADOWS
+    | STAGE_CLUSTERED_LIGHTS;
+
+/// Mobility classification for static vs. dynamic shadow map caching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Mobility {
+    #[default]
+    Movable,
+    Static,
+}
+
+/// Interactive and diagnostic visualization modes for the resolve pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum DebugView {
+    #[default]
+    Lit = 0,
+    Cascades = 1,
+    CacheStatus = 2,
+    DirectOnly = 3,
+    IndirectOnly = 4,
+    Gtao = 5,
+    BentNormals = 6,
+    ContactShadows = 7,
+    LightClusters = 8,
+}
+
+impl DebugView {
+    pub const ALL: [Self; 9] = [
+        Self::Lit,
+        Self::Cascades,
+        Self::CacheStatus,
+        Self::DirectOnly,
+        Self::IndirectOnly,
+        Self::Gtao,
+        Self::BentNormals,
+        Self::ContactShadows,
+        Self::LightClusters,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = (self as usize + 1) % Self::ALL.len();
+        Self::ALL[idx]
+    }
+
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lit => "Lit (Final HDR)",
+            Self::Cascades => "CSM Cascades",
+            Self::CacheStatus => "Shadow Cache Hit/Miss",
+            Self::DirectOnly => "Direct Radiance Only",
+            Self::IndirectOnly => "Indirect + Bent Normal",
+            Self::Gtao => "GTAO Visibility",
+            Self::BentNormals => "World Bent Normals",
+            Self::ContactShadows => "Contact Shadows",
+            Self::LightClusters => "Forward+ Light Clusters",
+        }
+    }
+}
+
+/// Directional sun light with physical angular source radius and hemisphere ambient.
+#[derive(Clone, Copy, Debug)]
+pub struct SunLight {
+    /// Unit vector pointing toward the sun in world space.
+    pub direction: Vec3,
+    pub radiance: Vec3,
+    pub sky: Vec3,
+    pub ground: Vec3,
+    /// Angular penumbra spread scale for soft shadow filtering.
+    pub source_radius: f32,
+}
+
+impl Default for SunLight {
+    fn default() -> Self {
+        Self {
+            direction: Vec3::new(0.45, 0.78, 0.42).normalize(),
+            radiance: Vec3::new(4.2, 3.7, 3.2),
+            sky: Vec3::new(0.32, 0.46, 0.72),
+            ground: Vec3::new(0.14, 0.10, 0.08),
+            source_radius: 1.0,
+        }
+    }
+}
+
+/// Backend-neutral camera basis and projection parameters for cascade/cluster setup.
+#[derive(Clone, Copy, Debug)]
+pub struct CameraSliceInput {
+    pub view: Affine3A,
+    pub projection: Mat4,
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub near: f32,
+    pub far: f32,
+    pub orthographic: bool,
+}
+
+impl CameraSliceInput {
+    /// Construct from standard Vela right-handed camera matrices (`-Z` forward).
+    pub fn from_matrices(
+        view: Affine3A,
+        projection: Mat4,
+        eye: Vec3,
+        near: f32,
+        far: f32,
+        orthographic: bool,
+    ) -> Self {
+        let world = view.inverse();
+        let right = Vec3::from(world.matrix3.x_axis)
+            .try_normalize()
+            .unwrap_or(Vec3::X);
+        let up = Vec3::from(world.matrix3.y_axis)
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+        let forward = (-Vec3::from(world.matrix3.z_axis))
+            .try_normalize()
+            .unwrap_or(Vec3::NEG_Z);
+        Self {
+            view,
+            projection,
+            eye,
+            forward,
+            right,
+            up,
+            near,
+            far,
+            orthographic,
+        }
+    }
+}
+
+/// Per-stage GPU execution durations in milliseconds (non-blocking timestamp readback).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassTimings {
+    pub shadows_ms: Option<f64>,
+    pub prepass_ms: Option<f64>,
+    pub light_grid_ms: Option<f64>,
+    pub gtao_ms: Option<f64>,
+    pub contact_ms: Option<f64>,
+    pub lighting_ms: Option<f64>,
+    pub tonemap_ms: Option<f64>,
+}
+
+impl PassTimings {
+    /// Sum of all active pass timings measured in the most recent resolved GPU sample.
+    pub fn total_ms(&self) -> Option<f64> {
+        let slots = [
+            self.shadows_ms,
+            self.prepass_ms,
+            self.light_grid_ms,
+            self.gtao_ms,
+            self.contact_ms,
+            self.lighting_ms,
+            self.tonemap_ms,
+        ];
+        let mut any = false;
+        let mut sum = 0.0;
+        for t in slots.into_iter().flatten() {
+            any = true;
+            sum += t;
+        }
+        any.then_some(sum)
+    }
+}
+
+/// Per-frame runtime statistics across all active lighting stages.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LightingTelemetry {
+    pub timings: PassTimings,
+    pub active_cascades: u32,
+    pub cache_hits_frame: u32,
+    pub cache_misses_frame: u32,
+    pub cache_hits_total: u64,
+    pub cache_misses_total: u64,
+    pub static_shadow_instances: u32,
+    pub movable_shadow_instances: u32,
+    pub visible_local_lights: u32,
+    pub grid_cells: u32,
+}
+
+/// Composable runtime settings for all enabled lighting stages.
+#[derive(Clone, Copy, Debug)]
+pub struct LightingSettings {
+    pub stages: u32,
+    pub debug_view: DebugView,
+    pub exposure: f32,
+    #[cfg(feature = "csm")]
+    pub csm: csm::CascadeConfig,
+    #[cfg(feature = "shadow-cache")]
+    pub cache: cache::CascadeCacheConfig,
+    #[cfg(feature = "hdr")]
+    pub hdr: split::HdrConfig,
+    #[cfg(feature = "gtao")]
+    pub gtao: gtao::GtaoConfig,
+    #[cfg(feature = "contact-shadows")]
+    pub contact: contact::ContactShadowConfig,
+    #[cfg(feature = "clustered-lights")]
+    pub light_grid: cluster::LightGridConfig,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self {
+            stages: Self::compiled_stage_mask(),
+            debug_view: DebugView::Lit,
+            exposure: 1.0,
+            #[cfg(feature = "csm")]
+            csm: csm::CascadeConfig::default(),
+            #[cfg(feature = "shadow-cache")]
+            cache: cache::CascadeCacheConfig::default(),
+            #[cfg(feature = "hdr")]
+            hdr: split::HdrConfig::default(),
+            #[cfg(feature = "gtao")]
+            gtao: gtao::GtaoConfig::default(),
+            #[cfg(feature = "contact-shadows")]
+            contact: contact::ContactShadowConfig::default(),
+            #[cfg(feature = "clustered-lights")]
+            light_grid: cluster::LightGridConfig::default(),
+        }
+    }
+}
+
+impl LightingSettings {
+    /// Mask of stages compiled into this build via Cargo features.
+    pub const fn compiled_stage_mask() -> u32 {
+        (if cfg!(feature = "csm") { STAGE_CSM } else { 0 })
+            | (if cfg!(feature = "shadow-cache") {
+                STAGE_SHADOW_CACHE
+            } else {
+                0
+            })
+            | (if cfg!(feature = "hdr") { STAGE_HDR } else { 0 })
+            | (if cfg!(feature = "gtao") {
+                STAGE_GTAO | STAGE_BENT_NORMAL
+            } else {
+                0
+            })
+            | (if cfg!(feature = "contact-shadows") {
+                STAGE_CONTACT_SHADOWS
+            } else {
+                0
+            })
+            | (if cfg!(feature = "clustered-lights") {
+                STAGE_CLUSTERED_LIGHTS
+            } else {
+                0
+            })
+    }
+
+    pub fn stage_enabled(&self, stage: u32) -> bool {
+        (self.stages & Self::compiled_stage_mask() & stage) == stage
+    }
+
+    pub fn set_stage(&mut self, stage: u32, enabled: bool) {
+        let allowed = stage & Self::compiled_stage_mask();
+        if enabled {
+            self.stages |= allowed;
+        } else {
+            self.stages &= !allowed;
+        }
+    }
+
+    pub fn toggle_stage(&mut self, stage: u32) -> bool {
+        let next = !self.stage_enabled(stage);
+        self.set_stage(stage, next);
+        next
+    }
+}

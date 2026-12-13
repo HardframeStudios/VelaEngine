@@ -1,0 +1,105 @@
+// Shared Vela lighting math helpers compiled into WESL shaders.
+
+public fn tonemap(radiance: vec3f) -> vec3f {
+    let c = max(radiance, vec3f(0.0));
+    return (c * (c * 2.51 + 0.03)) / (c * (c * 2.43 + 0.59) + 0.14);
+}
+
+// Low-discrepancy spatial hash with temporal phase modulation.
+public fn spatial_noise(pixel: vec2f, frame_phase: f32) -> f32 {
+    let p = pixel + vec2f(5.588238 * frame_phase);
+    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+}
+
+// Fast polynomial arccos over [-1, 1] (< 1e-4 peak error).
+public fn acos_fast(in_x: f32) -> f32 {
+    let x = clamp(in_x, -1.0, 1.0);
+    let ax = abs(x);
+    let r = (-0.156583 * ax + 1.5707963) * sqrt(max(0.0, 1.0 - ax));
+    return select(r, 3.14159265 - r, x < 0.0);
+}
+
+// Convert Reverse-Z NDC depth (1 = near, 0 = far) to positive linear view depth.
+public fn view_depth_from_ndc(z_ndc: f32, near: f32, far: f32, is_ortho: bool) -> f32 {
+    let persp = (near * far) / max(z_ndc * (far - near) + near, 1e-7);
+    let ortho = far - z_ndc * (far - near);
+    return select(persp, ortho, is_ortho);
+}
+
+// Reconstruct Vela right-handed view position (+X right, +Y up, -Z forward).
+public fn reconstruct_view_pos(uv: vec2f, view_depth: f32, inv_focal: vec2f, is_ortho: bool) -> vec3f {
+    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let scale = select(view_depth, 1.0, is_ortho);
+    return vec3f(ndc.x * inv_focal.x * scale, ndc.y * inv_focal.y * scale, -view_depth);
+}
+
+// Build orthonormal rotation mapping unit vector `from_dir` to unit vector `to_dir`.
+public fn rotation_between(from_dir: vec3f, to_dir: vec3f) -> mat3x3f {
+    let e = dot(from_dir, to_dir);
+    if abs(e) > 0.9997 {
+        return mat3x3f(
+            vec3f(1.0, 0.0, 0.0),
+            vec3f(0.0, 1.0, 0.0),
+            vec3f(0.0, 0.0, select(1.0, -1.0, e < 0.0)),
+        );
+    }
+    let v = cross(from_dir, to_dir);
+    let h = 1.0 / (1.0 + e);
+    let vx = v.x;
+    let vy = v.y;
+    let vz = v.z;
+    return mat3x3f(
+        vec3f(e + h * vx * vx, h * vx * vy + vz, h * vx * vz - vy),
+        vec3f(h * vx * vy - vz, e + h * vy * vy, h * vy * vz + vx),
+        vec3f(h * vx * vz + vy, h * vy * vz - vx, e + h * vz * vz),
+    );
+}
+
+// Roughness-dependent specular occlusion so glossy surfaces retain grazing reflections.
+public fn specular_ao(nv: f32, ao: f32, rough: f32) -> f32 {
+    return clamp(pow(max(nv + ao, 0.0), exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// Multi-bounce ambient occlusion approximation preserving colored inter-reflection.
+public fn ao_multibounce(ao: f32, albedo: vec3f) -> vec3f {
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    return clamp(ao * ((ao * a + b) * ao + c), vec3f(0.0), vec3f(1.0));
+}
+
+public struct BrdfSplit {
+    diffuse: vec3f,
+    specular: vec3f,
+}
+
+// Height-correlated Smith-GGX BRDF split into diffuse and specular components.
+public fn eval_pbr_split(
+    albedo: vec3f,
+    f0: vec3f,
+    rough: f32,
+    n: vec3f,
+    v: vec3f,
+    l: vec3f,
+) -> BrdfSplit {
+    let nl = max(dot(n, l), 0.0);
+    if nl <= 0.0 {
+        return BrdfSplit(vec3f(0.0), vec3f(0.0));
+    }
+    let h = normalize(v + l);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.0);
+    let a2 = rough * rough * rough * rough;
+    let denom = nh * nh * (a2 - 1.0) + 1.0;
+    let d = a2 / max(3.14159265 * denom * denom, 1e-7);
+    let smith = 0.5 / max(
+        nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2),
+        0.00001,
+    );
+    let vh = 1.0 - clamp(dot(v, h), 0.0, 1.0);
+    let vh2 = vh * vh;
+    let f = f0 + (vec3f(1.0) - f0) * (vh2 * vh2 * vh);
+    let diff = albedo * (vec3f(1.0) - f) * (nl / 3.14159265);
+    let spec = f * (d * smith * nl);
+    return BrdfSplit(diff, spec);
+}

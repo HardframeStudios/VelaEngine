@@ -267,6 +267,12 @@ pub struct Mesh {
     pub bounds: Bounds,
     pub radius: f32,
     pub levels: Option<Arc<Vec<Level>>>,
+    /// Whether this mesh casts directional shadows.
+    pub cast_shadows: bool,
+    /// Whether this mesh contributes full strength to screen-space contact shadows.
+    pub cast_contact_shadows: bool,
+    /// Marks this mesh as a static shadow caster eligible for Stage 2 shadow caching.
+    pub static_caster: bool,
 }
 impl Mesh {
     pub fn new(geometry: Geometry, material: impl Into<Material>) -> Self {
@@ -277,7 +283,23 @@ impl Mesh {
             material: material.into(),
             layers: 1,
             levels: None,
+            cast_shadows: true,
+            cast_contact_shadows: true,
+            static_caster: false,
         }
+    }
+    /// Mark this mesh as a static shadow caster for cached static shadow maps.
+    pub fn as_static(mut self) -> Self {
+        self.static_caster = true;
+        self
+    }
+    pub fn with_shadows(mut self, cast: bool) -> Self {
+        self.cast_shadows = cast;
+        self
+    }
+    pub fn with_contact_shadows(mut self, cast: bool) -> Self {
+        self.cast_contact_shadows = cast;
+        self
     }
     pub fn geometry(&self) -> &Geometry {
         &self.geometry

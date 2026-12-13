@@ -179,6 +179,20 @@ impl RenderList {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Retain exactly the draw streams for historical picking, not extraction scratch space.
+    #[cfg(feature = "devtools")]
+    pub fn snapshot(&self) -> Self {
+        Self {
+            clip: self.clip,
+            eye: self.eye,
+            parallel: self.parallel,
+            instances: self.instances.clone(),
+            objects: self.objects.clone(),
+            batches: self.batches.clone(),
+            stats: self.stats,
+            ..Self::default()
+        }
+    }
     pub fn instances(&self) -> &[Instance] {
         &self.instances
     }

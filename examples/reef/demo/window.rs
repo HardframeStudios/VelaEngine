@@ -1,4 +1,5 @@
 use super::{Demo, HEIGHT, Ocean, Options, Result, WIDTH, gpu, w};
+use anyhow::Context;
 use std::{sync::Arc, time::Instant};
 use vela::winit::{
     application::ApplicationHandler,
@@ -33,13 +34,13 @@ impl Session {
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("no surface config")?;
+            .context("no surface config")?;
         config.format = surface
             .get_capabilities(&adapter)
             .formats
             .into_iter()
             .find(|f| f.is_srgb())
-            .ok_or("sRGB surface needed")?;
+            .context("sRGB surface needed")?;
         let demo = Demo::new(
             opts,
             ocean,
@@ -86,7 +87,7 @@ impl Session {
                 self.window.request_redraw();
                 return Ok(());
             }
-            Validation => return Err("surface validation failed".into()),
+            Validation => anyhow::bail!("surface validation failed"),
         };
         let view = frame.texture.create_view(&Default::default());
         self.demo
@@ -136,7 +137,7 @@ impl Session {
 struct Host {
     initial: Option<(Options, Ocean)>,
     session: Option<Session>,
-    error: Option<Box<dyn std::error::Error>>,
+    error: Option<anyhow::Error>,
 }
 impl ApplicationHandler for Host {
     fn resumed(&mut self, events: &ActiveEventLoop) {

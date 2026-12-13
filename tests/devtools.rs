@@ -1,0 +1,240 @@
+#![cfg(feature = "devtools")]
+use anyhow::Result;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+use vela::{devtools::*, prelude::*};
+
+#[test]
+fn captures_survive_reuse_and_report_all_components() -> Result<()> {
+    struct Weight(u32);
+    let mut app = App::new();
+    app.world.resources.insert(Weight(73));
+    let scene = &mut app.world.scene;
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 4.)
+        .with(Camera::default())
+        .id();
+    let parent = scene.spawn("empty");
+    let cube = scene
+        .child(parent, "box")?
+        .with(Mesh::new(Geometry::cube(1.), Vec3::ONE))
+        .with(Weight(42))
+        .id();
+    let id = cube.debug_id();
+    let mut probe = Probe::default();
+    probe
+        .watch::<Weight>(|w| json!(w.0))
+        .watch_resource::<Weight>(|w| json!(w.0));
+    let mut view = RenderList::new();
+    let mut inspector = Inspector::new(2);
+    let hub = inspector.hub();
+    assert!(probe.capture(&app.world, camera, &view).is_err());
+    view.capture(&mut app.world.scene, camera, 64, 64)?;
+    inspector
+        .recorder
+        .publish(probe.capture(&app.world, camera, &view)?, false);
+    assert_eq!(hub.query("scene", json!({"search":"weight"}))?["total"], 1);
+    let summary = hub.query("frame", json!({"include_nodes":false}))?;
+    assert!(summary.get("nodes").is_none());
+    assert_eq!(summary["resources"][std::any::type_name::<Weight>()], 73);
+    let node = hub.query("inspect", json!({"id":id}))?;
+    assert_eq!(node["parent"], parent.debug_id());
+    assert_eq!(node["data"][std::any::type_name::<Weight>()], 42);
+    assert_eq!(node["mesh"]["status"], "drawn");
+    assert!(inspector.select(0., 0.)?);
+    let timeline = hub.query("timeline", json!({}))?;
+    assert_eq!(timeline["paused"], true);
+    assert_eq!(timeline["selection"]["capture"], 1);
+    assert_eq!(timeline["selection"]["hit"]["id"], id);
+    inspector.set_paused(false);
+    let scene = &mut app.world.scene;
+    let mut patch = Edit {
+        id: id.clone(),
+        visible: Some(false),
+        scale: Some([0.; 3]),
+        ..Default::default()
+    };
+    assert!(edit(scene, &patch).is_err());
+    assert!(scene.local_visibility(cube)?);
+    scene.remove(cube)?;
+    let replacement = scene.spawn("box");
+    patch.scale = None;
+    assert!(edit(scene, &patch).is_err());
+    assert!(scene.local_visibility(replacement)?);
+    view.capture(scene, camera, 64, 64)?;
+    inspector
+        .recorder
+        .publish(probe.capture(&app.world, camera, &view)?, false);
+    let hit = hub.query("pick", json!({"capture":1,"x":0,"y":0}))?;
+    assert_eq!(hit["id"], id);
+    assert_eq!(hit["area"], 0.5);
+    assert_eq!(hit["vertices"].as_array().map(Vec::len), Some(3));
+    assert!(hub.query("pick", json!({"x":0,"y":0}))?.is_null());
+    let diff = hub.query("diff", json!({"from":1}))?;
+    assert_eq!(diff["added"], json!([replacement.debug_id()]));
+    assert_eq!(diff["removed"], json!([id]));
+    assert!(!inspector.select(0., 0.)?);
+    assert!(hub.query("timeline", json!({}))?["selection"].is_null());
+    inspector.recorder.publish(Frame::default(), true);
+    assert!(hub.frame(Some(1)).is_err());
+    assert_eq!(hub.query("timeline", json!({}))?["frames"][0]["capture"], 2);
+    assert_eq!(
+        hub.query("timeline", json!({"limit":1}))?["frames"][0]["capture"],
+        3
+    );
+    assert!(hub.query("scene", json!({"limit":501})).is_err());
+    assert!(hub.query("pick", json!({"x":2,"y":0})).is_err());
+    assert!(hub.query("edit", json!({"id":id,"bad":true})).is_err());
+    Ok(())
+}
+
+#[test]
+fn commands_acknowledge_the_published_pose() -> Result<()> {
+    let mut app = App::new();
+    let mut inspector = Inspector::new(8);
+    inspector.paused = true;
+    let camera = app.world.scene.add("camera").with(Camera::default()).id();
+    let empty = app.world.scene.spawn("empty");
+    let id = empty.debug_id();
+    app.add_system_at(Stage::FixedUpdate, -3, |_| {});
+    let dt = app.schedule().fixed();
+    let mut view = RenderList::new();
+    let mut capture = |app: &App, probe: &Probe| {
+        view.extract(&app.world.scene, camera, 64, 64)?;
+        probe.capture(&app.world, camera, &view)
+    };
+    let hub = inspector.hub();
+    let client = thread::spawn(move || -> Result<()> {
+        let step = hub.query("control", json!({"action":"step"}))?;
+        assert_eq!(step["frame"], 1);
+        assert_eq!(hub.frame(None)?.systems[0].priority, -3);
+        let result = hub.query("edit", json!({"id":id,"position":[3,4,5],"visible":false}))?;
+        assert_eq!(result["frame"], 1);
+        assert_eq!(result["paused"], true);
+        assert_eq!(hub.query("inspect", json!({"id":id}))?["world"][12], 3.0);
+        assert!(
+            hub.query("edit", json!({"id":id,"visible":true,"roughness":0.4}))
+                .is_err()
+        );
+        Ok(())
+    });
+    let start = Instant::now();
+    while !client.is_finished() && start.elapsed() < Duration::from_secs(5) {
+        inspector.update(&mut app, dt, &mut capture)?;
+        thread::yield_now();
+    }
+    client
+        .join()
+        .map_err(|_| anyhow::anyhow!("client failed"))??;
+    assert!(!app.world.scene.is_visible(empty));
+    assert!(!inspector.update(&mut app, dt, capture)?);
+    assert_eq!(app.world.time.frame(), 1);
+    Ok(())
+}
+
+#[test]
+fn stdio_recovers_and_returns_native_image_content() -> Result<()> {
+    let mut recorder = Recorder::new(1);
+    let mut frame = Frame::default();
+    frame.pixels(Image::new(1, 1, vec![255, 1, 2])?);
+    recorder.publish(frame, true);
+    let input = br#"bad
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":"tools","method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"screenshot"}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"frame","arguments":{"capture":500}}}
+"#;
+    let mut output = Vec::new();
+    mcp::serve(recorder.hub.clone(), &input[..], &mut output)?;
+    let messages = std::str::from_utf8(&output)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["error"]["code"], -32700);
+    assert_eq!(messages[1]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        messages[2]["result"]["tools"].as_array().map(Vec::len),
+        Some(9)
+    );
+    assert!(
+        messages[3]["result"]["content"][0]["data"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("iVBOR"))
+    );
+    assert_eq!(messages[4]["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn devtools_serves_panel_and_mcp_on_one_listener() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+    let mut recorder = Recorder::new(1);
+    recorder.publish(Frame::default(), true);
+    let server = web::listen(recorder.hub.clone(), 0)?;
+    let addr = server.addr;
+    let request = |path: &str, headers: &str, body: &str| -> Result<(u16, String)> {
+        let mut socket = TcpStream::connect(addr)?;
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply)?;
+        let (head, body) = reply
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("invalid HTTP reply"))?;
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("missing status"))?;
+        Ok((status.parse()?, body.into()))
+    };
+    let (status, html) = request("/", "", "")?;
+    assert_eq!(status, 200);
+    assert!(html.contains("Frame budget") && !html.contains("<img"));
+    let (status, body) = request("/api/timeline", "", "{}")?;
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body)?["mcp"], true);
+    let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline"}}"#;
+    assert_eq!(request("/mcp", "", "")?.0, 405);
+    assert_eq!(
+        request("/mcp", "Origin: https://example.com\r\n", call)?.0,
+        403
+    );
+    assert_eq!(
+        request("/mcp", "MCP-Protocol-Version: unknown\r\n", call)?.0,
+        400
+    );
+    assert_eq!(request("/mcp", "", "{")?.0, 400);
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+    let (status, body) = request("/mcp", "", init)?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body)?["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    let version = "MCP-Protocol-Version: 2025-06-18\r\n";
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    assert_eq!(request("/mcp", version, note)?, (202, String::new()));
+    let (status, body) = request("/mcp", version, call)?;
+    assert_eq!(status, 200);
+    let reply = serde_json::from_str::<Value>(&body)?;
+    assert_eq!(reply["id"], 7);
+    let timeline = &reply["result"]["content"][0]["text"];
+    assert_eq!(
+        timeline.as_str(),
+        Some(recorder.hub.query_json("timeline", json!({}))?.as_str())
+    );
+    Ok(())
+}

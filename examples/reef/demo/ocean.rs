@@ -1,4 +1,5 @@
 use super::{Options, Result};
+use anyhow::Context;
 use std::{f32::consts::TAU, path::Path, time::Instant};
 use vela::prelude::*;
 
@@ -45,8 +46,8 @@ impl Plugin for Current {
 
 fn load(dir: &Path, name: &str, total: &mut usize) -> Result<Geometry> {
     let path = dir.join(name);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mesh = vela::obj::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path).with_context(|| path.display().to_string())?;
+    let mesh = vela::obj::decode(&bytes).with_context(|| path.display().to_string())?;
     *total += bytes.len();
     println!(
         "  {name:16} {:6} bytes  {:4} verts  {:4} triangles",
@@ -220,7 +221,10 @@ impl Ocean {
         );
         tr.look_at(Vec3::Y * 4.15, Vec3::Y);
         for camera in [self.camera, self.sun] {
-            scene.get_mut::<Camera>(camera).unwrap().lod_pixels = if lod { 4. } else { 0. };
+            scene
+                .get_mut::<Camera>(camera)
+                .context("missing reef camera")?
+                .lod_pixels = if lod { 4. } else { 0. };
         }
         Ok(())
     }

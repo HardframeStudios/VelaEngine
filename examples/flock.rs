@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 use vela::prelude::*;
 struct Wave(f32);
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> anyhow::Result<()> {
     let frames = std::env::args()
         .nth(1)
         .map(|s| s.parse::<u32>())

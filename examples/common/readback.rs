@@ -7,7 +7,7 @@ pub fn save(
     queue: &w::Queue,
     color: &w::Texture,
     path: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> anyhow::Result<()> {
     let size = color.size();
     let (width, height) = (size.width, size.height);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -33,9 +33,9 @@ pub fn save(
     );
     queue.submit([encoder.finish()]);
     let (send, recv) = std::sync::mpsc::channel();
-    readback
-        .slice(..)
-        .map_async(w::MapMode::Read, move |r| send.send(r).unwrap());
+    readback.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = send.send(r);
+    });
     device.poll(w::PollType::wait_indefinitely())?;
     recv.recv()??;
     let bytes = readback.slice(..).get_mapped_range()?;

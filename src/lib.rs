@@ -9,6 +9,8 @@ pub use glam;
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 ))]
 pub use winit;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
 pub mod geometry;

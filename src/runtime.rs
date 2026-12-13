@@ -139,6 +139,8 @@ struct Handler<F> {
     id: HandlerId,
     priority: i32,
     run: F,
+    #[cfg(feature = "devtools")]
+    source: &'static std::panic::Location<'static>,
 }
 type System = Box<dyn FnMut(&mut World)>;
 type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>)>;
@@ -163,6 +165,8 @@ pub struct App {
     plugins: HashSet<TypeId>,
     hooks: Resources,
     next: u64,
+    #[cfg(feature = "devtools")]
+    pub profile: Option<Vec<crate::devtools::Span>>,
 }
 impl App {
     pub fn new() -> Self {
@@ -188,6 +192,7 @@ impl App {
         self.next = self.next.checked_add(1).expect("handler id exhausted");
         HandlerId(self.next)
     }
+    #[cfg_attr(feature = "devtools", track_caller)]
     pub fn add_system(
         &mut self,
         stage: Stage,
@@ -197,6 +202,7 @@ impl App {
     }
     /// Lower priority numbers run first; ties keep registration order. Startup
     /// systems installed after startup run once at the start of the next frame.
+    #[cfg_attr(feature = "devtools", track_caller)]
     pub fn add_system_at(
         &mut self,
         stage: Stage,
@@ -209,6 +215,8 @@ impl App {
             Handler {
                 id,
                 priority,
+                #[cfg(feature = "devtools")]
+                source: std::panic::Location::caller(),
                 run: Box::new(system),
             },
         );
@@ -234,6 +242,8 @@ impl App {
             Handler {
                 id,
                 priority,
+                #[cfg(feature = "devtools")]
+                source: std::panic::Location::caller(),
                 run: Box::new(run),
             },
         );
@@ -258,7 +268,27 @@ impl App {
     }
     fn run(&mut self, stage: Stage) {
         for h in &mut self.systems[stage as usize] {
-            (h.run)(&mut self.world)
+            #[cfg(feature = "devtools")]
+            let start = self.profile.as_ref().map(|_| std::time::Instant::now());
+            (h.run)(&mut self.world);
+            #[cfg(feature = "devtools")]
+            if let (Some(t), Some(profile)) = (start, &mut self.profile) {
+                let ms = crate::devtools::ms(t.elapsed());
+                profile.push(crate::devtools::Span {
+                    stage: match stage {
+                        Stage::Startup => "Startup",
+                        Stage::PreUpdate => "PreUpdate",
+                        Stage::FixedUpdate => "FixedUpdate",
+                        Stage::Update => "Update",
+                        Stage::PostUpdate => "PostUpdate",
+                        Stage::Extract => "Extract",
+                    },
+                    system: h.id.0,
+                    priority: h.priority,
+                    source: h.source.to_string(),
+                    ms,
+                });
+            }
         }
     }
     pub fn step(&mut self, delta: Duration) -> FrameStats {

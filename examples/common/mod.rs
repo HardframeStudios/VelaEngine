@@ -4,9 +4,9 @@ use vela::prelude::*;
 
 pub const CLEAR: Vec3 = Vec3::new(0.009, 0.016, 0.042);
 pub const SHADOW: u32 = 1024;
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub use anyhow::Result;
 
-struct Spin(f32);
+pub struct Spin(pub f32);
 struct Turntable;
 impl Plugin for Turntable {
     fn build(self, app: &mut App) {
@@ -21,14 +21,15 @@ impl Plugin for Turntable {
 
 pub struct Garden {
     pub app: App,
-    camera: Object,
-    sun: Object,
+    pub camera: Object,
+    pub sun: Object,
     pub view: RenderList,
     pub shadows: RenderList,
     pub light: Light,
 }
 impl Garden {
-    pub fn new() -> Result<Self> {
+    /// Shared simulation, lighting and views before adding a demonstration scene.
+    pub fn stage() -> Self {
         let mut app = App::new();
         app.add_plugin(Turntable);
         let scene = &mut app.world.scene;
@@ -49,6 +50,18 @@ impl Garden {
             .look_at(Vec3::ZERO)
             .with(Camera::orthographic(12., 0.1, 24.))
             .id();
+        Self {
+            app,
+            camera,
+            sun,
+            light,
+            view: RenderList::new(),
+            shadows: RenderList::new(),
+        }
+    }
+    pub fn new() -> Result<Self> {
+        let mut garden = Self::stage();
+        let scene = &mut garden.app.world.scene;
         let cube = Geometry::cube(1.);
         let ball = Geometry::sphere(1., 36);
         let bronze = Material::metal(Vec3::new(0.98, 0.48, 0.13), 0.27);
@@ -128,14 +141,7 @@ impl Garden {
                     if i % 3 == 0 { bronze } else { mint.into() },
                 ));
         }
-        Ok(Self {
-            app,
-            camera,
-            sun,
-            light,
-            view: RenderList::new(),
-            shadows: RenderList::new(),
-        })
+        Ok(garden)
     }
     pub fn step(&mut self, dt: Duration, width: u32, height: u32) -> Result<()> {
         self.app.step(dt);

@@ -7,6 +7,7 @@ mod readback;
 ))]
 mod window;
 
+use anyhow::{Context, Result};
 use ocean::{CLEAR, Ocean, SHADOW};
 use std::{
     path::PathBuf,
@@ -19,7 +20,6 @@ use vela::{
     prelude::*,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/reef.wgsl"));
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
@@ -50,21 +50,21 @@ impl Options {
                 "--no-shadows" => opts.shadows = false,
                 "--no-lod" => opts.lod = false,
                 "--no-hud" => opts.hud = false,
-                "--assets" => opts.assets = args.next().ok_or("expected --assets DIR")?.into(),
+                "--assets" => opts.assets = args.next().context("expected --assets DIR")?.into(),
                 "--fish" => {
-                    opts.fish = args.next().ok_or("expected --fish N")?.parse()?;
+                    opts.fish = args.next().context("expected --fish N")?.parse()?;
                     if opts.fish > 500_000 {
-                        return Err("--fish must be in 0..=500000".into());
+                        anyhow::bail!("--fish must be in 0..=500000");
                     }
                 }
                 "--frames" => {
-                    let n = args.next().ok_or("expected --frames N")?.parse()?;
+                    let n = args.next().context("expected --frames N")?.parse()?;
                     if n == 0 {
-                        return Err("--frames must be positive".into());
+                        anyhow::bail!("--frames must be positive");
                     }
                     opts.frames = Some(n);
                 }
-                _ => return Err(format!("unknown argument: {arg}").into()),
+                _ => anyhow::bail!("unknown argument: {arg}"),
             }
         }
         Ok(opts)
@@ -196,7 +196,7 @@ impl Demo {
         if let Some(ms) = self.timer.as_mut().and_then(gpu::PassTimer::take_ms) {
             self.color_ms = Some(ms);
         }
-        self.telemetry(width, height, updated, [sim, extract, prep]);
+        self.telemetry(width, height, updated, [sim, extract, prep])?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.renderer.draw_shadows(&mut encoder);
         {
@@ -214,7 +214,13 @@ impl Demo {
         self.queue.submit([encoder.finish()]);
         Ok(())
     }
-    fn telemetry(&mut self, width: u32, height: u32, updated: usize, times: [Duration; 3]) {
+    fn telemetry(
+        &mut self,
+        width: u32,
+        height: u32,
+        updated: usize,
+        times: [Duration; 3],
+    ) -> std::fmt::Result {
         use std::fmt::Write;
         let s = self.frames.summary();
         let v = self.view.stats();
@@ -233,38 +239,34 @@ impl Demo {
             self.status,
             "{:5.1} FPS   {:5.2} ms   P95 {:5.2}",
             s.fps, s.mean_ms, s.p95_ms
-        )
-        .unwrap();
+        )?;
         writeln!(
             self.status,
             "SIM {sim:.2}  VIEW {extract:.2}  PREP {prep:.2} ms"
-        )
-        .unwrap();
+        )?;
         self.status.push_str("GPU COLOR ");
         if let Some(ms) = self.color_ms {
-            write!(self.status, "{ms:.2} ms").unwrap();
+            write!(self.status, "{ms:.2} ms")?;
         } else {
             self.status.push_str("n/a");
         }
-        writeln!(self.status, "   UPDATED {updated}").unwrap();
-        writeln!(self.status, "VISIBLE {visible}   CULLED {}", v.culled).unwrap();
+        writeln!(self.status, "   UPDATED {updated}")?;
+        writeln!(self.status, "VISIBLE {visible}   CULLED {}", v.culled)?;
         writeln!(
             self.status,
             "LOD {}   SHADOW {}",
             v.simplified,
             if self.opts.shadows { "ON" } else { "OFF" }
-        )
-        .unwrap();
-        writeln!(self.status, "DRAWS {draws}    TRIS {triangles}").unwrap();
-        writeln!(self.status, "BUFFERS {kib} KiB   STREAM {upload} KiB").unwrap();
+        )?;
+        writeln!(self.status, "DRAWS {draws}    TRIS {triangles}")?;
+        writeln!(self.status, "BUFFERS {kib} KiB   STREAM {upload} KiB")?;
         write!(
             self.status,
             "5 OBJ   {} B   LOAD {:.2} ms",
             self.ocean.bytes, self.ocean.load_ms
-        )
-        .unwrap();
+        )?;
         if !self.opts.hud {
-            return;
+            return Ok(());
         }
         let scale = if width >= 1260 && height >= 680 {
             2.
@@ -302,6 +304,7 @@ impl Demo {
             [210, 239, 255, 255],
             &self.status,
         );
+        Ok(())
     }
 }
 

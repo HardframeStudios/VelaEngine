@@ -1,6 +1,6 @@
 # Vela — Vector Engine for Live Agents
 
-A single Rust crate for a game loop, an object hierarchy and real-time 3D views.
+A single Rust core crate for a game loop, an object hierarchy and real-time 3D views.
 No engine executable, ECS macros or global allocator. The host
 owns the clock, OS event loop, device, render passes and submission. Start with
 `use vela::prelude::*`. The default build only needs `std` and the f32 subset
@@ -11,6 +11,7 @@ of `glam`; the reference repositories in the parent directory are independent.
 Run these commands inside `vela/` with current stable Rust:
 
 ```sh
+cargo run --release --features devtools --example atom # native atom + browser inspector + MCP
 cargo run --release --features showcase --example reef # interactive reef + performance HUD
 cargo run --release --no-default-features --features reef --example reef -- --frames 120 --fish 65536
 cargo run --release --example garden                   # garden.ppm: kinetic sculpture + shadows
@@ -28,6 +29,121 @@ rendering, and draws the final frame once. `software` (default) is useful on CI
 and for agents that cannot open windows. `gpu` adds wgpu 30; `desktop` adds
 winit on desktop. The native capture example uses blocking readback;
 browser hosts must drive wgpu asynchronously and supply their own surface.
+
+## Flight recorder · `devtools`
+
+Start the **native application**, the **browser panel** and the **MCP endpoint** together:
+
+```sh
+cargo run --release --features devtools --example atom
+```
+
+- **Native window:** Atom runs here, not in a browser. Click geometry
+  to pause and send the exact hit to the inspector. Space toggles playback;
+  Escape or closing the window stops the host and its server.
+- **Interface:** open [http://127.0.0.1:53353/](http://127.0.0.1:53353/).
+  This is a tools-only dashboard. It fetches telemetry, not rendered frames.
+  Download the selected capture as JSON or request a PNG explicitly. The
+  embedded panel needs no JS build, external assets or internet access.
+- **MCP:** connect to `http://127.0.0.1:53353/mcp` from an agent, or use
+  **MCP URL** in the panel to copy it. All clients share the same running
+  scene, recorder and command queue. Don't launch a second process to attach.
+
+`vela-devtools` is a separate, optional workspace crate. Nothing runs just
+because a feature is enabled. The single `devtools` feature includes both
+browser and MCP support. The Atom and Sun Garden examples start the listener.
+Pass `--port 0` to choose a free port, `--headless` for a host with
+no window, or `--frames N` for an unpaced benchmark with no window or listener:
+
+```sh
+cargo run --release --features devtools --example devtools -- --paused --history 30 --port 7331
+cargo run --release --features devtools --example atom -- --frames 90
+```
+
+### Inspect a frame
+
+**Space** pauses/resumes, **.** advances one host step, **← / →** browse
+retained captures, **End** returns to newest. Click or drag on a graph to
+pause and scrub, **Pin** a baseline and open **Changes**. History is read-only:
+stepping always advances the live scene, not a historical fork.
+
+- Search with `/` by component, name or ID. Expand the hierarchy or filter
+  by culling. A native pick shows the object, triangle, barycentric and world
+  coordinates, vertices, normal and area on the captured LOD.
+- Inspect local/world transforms, lens, material, mesh/LOD, layers, instance,
+  cull reason and inherited vs local visibility. Edit a numeric field or
+  toggle visibility to pause and recapture without ticking. Host systems
+  can overwrite changes on resume.
+- **Frame budget** separates simulation, extraction, rendering and capture
+  CPU time from wall intervals (including pacing). FPS and nearest-rank p95
+  exclude zero intervals. **Capture trends** compares selectable series at
+  their own scales. **Systems** shows priorities, registration sites and
+  repeated fixed updates. Draws and geometry bytes describe the selected
+  color view, not total VRAM. **Frame** includes custom counters and resources.
+
+### Agent setup
+
+Configure a Streamable HTTP client with the running server URL, for example:
+
+```json
+{
+  "mcpServers": {
+    "vela": { "url": "http://127.0.0.1:53353/mcp" }
+  }
+}
+```
+
+The endpoint accepts JSON-RPC over POST (stateless JSON responses, no SSE
+stream). For a stdio-only client, build the example with `--features devtools`
+and configure the absolute binary path with arguments `--stdio --paused`.
+Add `--web` to also serve both URLs, or `--headless` to omit the window.
+Logs go to stderr. EOF stops the stdio host.
+
+The server binds only to IPv4 loopback, checks Host and Origin, and has **no
+authentication**. Local processes can read and edit. Use a trusted machine;
+never expose this debugging interface in a shipped build.
+
+1. `timeline {}` returns samples, capacity, pause state and native selection.
+   Set `limit` to request only the latest N samples. Use
+   `control {"action":"pause"}` to freeze before a long inspection. Other
+   actions are `step` and `resume`. A capture ID identifies a snapshot, not
+   a simulation frame. Edits can produce several captures at the same frame.
+2. `scene {"search":"electron","offset":0,"limit":20}` pages through handles.
+   Use `inspect {"id":"…"}` for one, `pick {"x":0,"y":0}` for an NDC hit
+   (Y up), `screenshot {}` for native PNG image content, or `frame {}` for
+   **all** data except pixels. Use `frame {"include_nodes":false}` for a
+   compact profiling report without the object list. Read tools other than timeline accept optional
+   `capture`; omitted means latest. Evicted IDs report an error.
+3. `edit {"id":"…","color":[0.1,0.7,0.4],"metallic":0.8}` applies a
+   validated patch to the live generational handle. `diff {"from":1}` reports
+   added, removed and changed IDs plus both sets of frame counters. Use
+   `tools/list` for every field and range. No arbitrary code or filesystem API.
+
+### Embed in your host
+
+`devtools` does not require `software` or `gpu`. Create an
+`Inspector::new(history_capacity)` from `vela::devtools` and keep it on the
+owner thread. Retain the `web::listen(inspector.hub(), web::DEFAULT_PORT)?`
+guard. It serves both the panel and the `/mcp` endpoint. To add
+stdio, pass a cloned hub to `mcp::serve` on a separate thread. Call
+`inspector.update(&mut app, dt, |app, probe| { … })` **instead of** `app.step`,
+even while paused. Inside that closure extract a fresh `RenderList` and
+return `probe.capture(&app.world, camera, &view)`. For custom loops use
+`Probe::capture` and `Recorder::publish` directly and service `pending()` on
+the host. Never synchronously wait on `Hub::send` from that same thread.
+
+See `examples/devtools/host.rs` for a full integration including `Probe::watch`
+for custom component values, `Frame::metric`, extract/render durations and
+`Frame::pixels` for top-down packed sRGB. Pixels are optional for the tools;
+only PNG export and screenshots require them. Call `inspector.select(x, y)`
+with native pointer coordinates in NDC (Y up) to freeze and report a hit.
+Use `Probe::watch_resource` for opt-in world resource values. GPU hosts can
+call `gpu_metrics` with their renderer and latest
+optional pass time; there is no forced readback. Snapshots keep draw streams,
+shared geometry handles, object metadata and optional RGB plus cached PNG per
+capture. Size history for your scene: the example retains 90 captures, about
+85 MiB for RGB alone. Capture scans all objects and registered component
+types; reduce history, resolution or sampling rate for large simulations.
 
 ## Reef: interactive stress scene
 
@@ -78,11 +194,13 @@ bit-packed glyphs and graph bars with one instanced triangle strip draw.
 
 ## First scene
 
+The examples use `anyhow = "1"` for error propagation. The core returns typed errors.
+
 ```rust
 use vela::prelude::*;
 use std::time::Duration;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> anyhow::Result<()> {
     let mut app = App::new();
     let scene = &mut app.world.scene;
     let camera = scene.add("camera").at(3., 2., 4.).look_at(Vec3::ZERO)

@@ -1,9 +1,10 @@
 //! Public API contracts. Each file under tests/ is a separate integration crate.
+use anyhow::Context;
 use std::time::Duration;
 use vela::prelude::*;
 
 #[test]
-fn scene_lifetime_hierarchy_and_sparse_columns() -> Result<(), SceneError> {
+fn scene_lifetime_hierarchy_and_sparse_columns() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let root = scene.add("root").at(1., 0., 0.).id();
     let child = scene.child(root, "child")?.at(0., 1., 0.).with(7_u32).id();
@@ -14,7 +15,7 @@ fn scene_lifetime_hierarchy_and_sparse_columns() -> Result<(), SceneError> {
     assert_eq!(
         scene
             .world_matrix(leaf)
-            .unwrap()
+            .context("missing leaf matrix")?
             .transform_point3(Vec3::ZERO),
         Vec3::ONE
     );
@@ -96,7 +97,7 @@ fn plugins_clock_and_borrowed_native_hooks() {
 }
 
 #[test]
-fn snapshot_culling_lod_and_exact_picking() -> Result<(), Box<dyn std::error::Error>> {
+fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene.add("camera").with(Camera::default()).id();
     let cube = Geometry::cube(1.);
@@ -123,7 +124,7 @@ fn snapshot_culling_lod_and_exact_picking() -> Result<(), Box<dyn std::error::Er
     assert_eq!(list.stats().simplified, 1);
     assert_eq!(list.batches().len(), 1);
     scene.remove(target)?;
-    let hit = list.pick(Vec2::ZERO).unwrap();
+    let hit = list.pick(Vec2::ZERO).context("expected center hit")?;
     assert_eq!(hit.object, target);
     assert!((hit.position.z + 2.5).abs() < 1e-4);
     scene.insert(camera, Camera::orthographic(10., 0.1, 100.))?;
@@ -140,7 +141,7 @@ fn snapshot_culling_lod_and_exact_picking() -> Result<(), Box<dyn std::error::Er
 
 #[cfg(feature = "software")]
 #[test]
-fn near_plane_clip_and_reverse_depth() -> Result<(), Box<dyn std::error::Error>> {
+fn near_plane_clip_and_reverse_depth() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene
         .add("cam")
@@ -171,9 +172,11 @@ fn near_plane_clip_and_reverse_depth() -> Result<(), Box<dyn std::error::Error>>
 
 #[cfg(feature = "obj")]
 #[test]
-fn obj_groups_normals_and_errors() {
+fn obj_groups_normals_and_errors() -> anyhow::Result<()> {
     use vela::obj::decode;
-    let mesh=decode(b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\no other\nvn 0 0 -2\nf 1//1 2//1 3//1\n").unwrap();
+    let mesh = decode(
+        b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\no other\nvn 0 0 -2\nf 1//1 2//1 3//1\n",
+    )?;
     assert_eq!(mesh.indices().len(), 9);
     assert!(mesh.indices()[6..].iter().all(|&i| i >= 4));
     assert_eq!(mesh.vertices()[0].normal, [0., 0., 1.]);
@@ -181,6 +184,7 @@ fn obj_groups_normals_and_errors() {
     assert!(decode(b"v 0 0 0\nf 1 2 3").is_err());
     assert!(decode(b"").is_err());
     assert!(decode(b"v 0 0 0\nf 1 1 1").is_err());
+    Ok(())
 }
 
 #[cfg(feature = "diagnostics")]

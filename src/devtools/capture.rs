@@ -1,0 +1,231 @@
+use super::*;
+use crate::view::{Projection, ViewError};
+use std::collections::HashMap;
+
+pub type ResourceWatch = Box<dyn Fn(&World) -> Option<Value>>;
+pub type Watch = Box<dyn Fn(&Scene, Object) -> Option<Value>>;
+
+/// The host chooses what custom component values may leave its thread.
+/// Type names (even for unregistered components) are always included.
+#[derive(Default)]
+pub struct Probe {
+    pub resources: Vec<(&'static str, ResourceWatch)>,
+    pub watches: Vec<(&'static str, Watch)>,
+}
+impl Probe {
+    /// Opt in to exposing a world resource without requiring it to implement Serialize.
+    pub fn watch_resource<T: 'static>(
+        &mut self,
+        read: impl Fn(&T) -> Value + 'static,
+    ) -> &mut Self {
+        self.resources.push((
+            std::any::type_name::<T>(),
+            Box::new(move |world| world.resources.get::<T>().map(&read)),
+        ));
+        self
+    }
+    pub fn watch<T: 'static>(&mut self, read: impl Fn(&T) -> Value + 'static) -> &mut Self {
+        self.watches.push((
+            std::any::type_name::<T>(),
+            Box::new(move |scene, id| scene.get::<T>(id).map(&read)),
+        ));
+        self
+    }
+    /// Describe a synchronized world and its matching extracted view. Does not
+    /// re-extract, render, read back the GPU, or borrow any data after return.
+    pub fn capture(
+        &self,
+        world: &World,
+        camera: Object,
+        view: &RenderList,
+    ) -> Result<Frame, ViewError> {
+        let start = Instant::now();
+        let scene = &world.scene;
+        if scene.is_dirty() {
+            return Err(ViewError::DirtyScene);
+        }
+        let cam = scene
+            .get::<Camera>(camera)
+            .ok_or(ViewError::MissingCamera)?;
+        let mut drawn = HashMap::with_capacity(view.objects().len());
+        let mut batches = Vec::with_capacity(view.batches().len());
+        for (batch_id, b) in view.batches().iter().enumerate() {
+            let g = &b.geometry;
+            for index in b.instances.clone() {
+                drawn.insert(
+                    view.objects()[index as usize],
+                    (batch_id, index as usize, g.key()),
+                );
+            }
+            batches.push(Draw {
+                start: b.instances.start,
+                count: b.instances.len() as u32,
+                vertices: g.vertices().len(),
+                triangles: g.indices().len() / 3,
+                bytes: std::mem::size_of_val(g.vertices()) + std::mem::size_of_val(g.indices()),
+            });
+        }
+        let mut nodes = Vec::with_capacity(scene.len());
+        let mut warnings = Vec::new();
+        for id in scene.objects() {
+            let key = id.debug_id();
+            let local = scene.transform(id).map_err(|_| ViewError::DirtyScene)?;
+            let matrix = scene.world_matrix(id).ok_or(ViewError::DirtyScene)?;
+            let inherited = scene.is_visible(id);
+            let invalid = !matrix.is_finite() || matrix.matrix3.determinant() == 0.;
+            if invalid {
+                warnings.push(format!("{key} · singular or non-finite transform"));
+            }
+            let mesh = scene.get::<Mesh>(id).map(|m| {
+                let mat = m.material;
+                let draw = drawn.get(&id);
+                let bounds = m.bounds().transformed(matrix);
+                if !mat.color.is_finite()
+                    || !mat.emission.is_finite()
+                    || !mat.roughness.is_finite()
+                    || !mat.metallic.is_finite()
+                {
+                    warnings.push(format!("{key} · non-finite material"));
+                }
+                Surface {
+                    layers: m.layers,
+                    color: mat.color.to_array(),
+                    metallic: mat.metallic,
+                    roughness: mat.roughness,
+                    emission: mat.emission.to_array(),
+                    vertices: m.geometry().vertices().len(),
+                    triangles: m.geometry().indices().len() / 3,
+                    lods: m.lods().map(|(e, g)| (e, g.indices().len() / 3)).collect(),
+                    center: bounds.center.to_array(),
+                    half_size: bounds.half_size.to_array(),
+                    status: if draw.is_some() {
+                        "drawn"
+                    } else if !inherited {
+                        "hidden"
+                    } else if m.layers & cam.layers == 0 {
+                        "layers"
+                    } else if invalid {
+                        "invalid"
+                    } else {
+                        "frustum"
+                    },
+                    batch: draw.map(|d| d.0),
+                    instance: draw.map(|d| d.1),
+                    simplified: draw.is_some_and(|d| d.2 != m.geometry().key()),
+                }
+            });
+            let mut components: Vec<_> = scene.component_names(id).collect();
+            components.sort_unstable();
+            nodes.push(Node {
+                id: key,
+                name: scene.name(id).unwrap_or_default().into(),
+                parent: scene.parent(id).ok().flatten().map(Object::debug_id),
+                components,
+                data: self
+                    .watches
+                    .iter()
+                    .filter_map(|(name, read)| Some((*name, read(scene, id)?)))
+                    .collect(),
+                visible: scene.local_visibility(id).unwrap_or(false),
+                inherited,
+                position: local.position.to_array(),
+                rotation: local.rotation.to_array(),
+                scale: local.scale.to_array(),
+                world: Mat4::from(matrix).to_cols_array(),
+                camera: scene.get::<Camera>(id).map(lens),
+                mesh,
+            });
+        }
+        let stats = view.stats();
+        let time = world.time;
+        let frozen = view.snapshot();
+        let pick = Box::new(move |x, y| {
+            let Some(hit) = frozen.pick(Vec2::new(x, y)) else {
+                return Value::Null;
+            };
+            // Resolve the actual submitted LOD, not the object's source geometry.
+            let Some(index) = frozen.objects().iter().position(|id| *id == hit.object) else {
+                return Value::Null;
+            };
+            let Some(batch) = frozen
+                .batches()
+                .iter()
+                .find(|b| b.instances.contains(&(index as u32)))
+            else {
+                return Value::Null;
+            };
+            let geometry = &batch.geometry;
+            let indices = geometry.indices().as_chunks::<3>().0[hit.triangle];
+            let world = frozen.instances()[index].world();
+            let vertices = indices
+                .map(|i| world.transform_point3(geometry.vertices()[i as usize].position.into()));
+            let [a, b, c] = vertices;
+            let normal = (b - a).cross(c - a);
+            json!({
+                "id":hit.object.debug_id(), "triangle":hit.triangle, "position":hit.position.to_array(),
+                "barycentric":hit.barycentric.to_array(), "indices":indices, "vertices":vertices.map(|v|v.to_array()),
+                "normal":normal.normalize_or_zero().to_array(), "area":0.5*normal.length()
+            })
+        });
+        Ok(Frame {
+            sample: Sample {
+                frame: time.frame(),
+                tick: time.tick(),
+                elapsed_ms: ms(time.elapsed()),
+                dt_ms: ms(time.delta()),
+                alpha: time.alpha(),
+                objects: nodes.len(),
+                considered: stats.considered,
+                visible: view.objects().len(),
+                culled: stats.culled,
+                simplified: stats.simplified,
+                triangles: stats.triangles,
+                draws: batches.len(),
+                stream_bytes: std::mem::size_of_val(view.instances()),
+                geometry_bytes: batches.iter().map(|b| b.bytes).sum(),
+                warnings: warnings.len(),
+                capture_ms: ms(start.elapsed()),
+                ..Default::default()
+            },
+            resources: self
+                .resources
+                .iter()
+                .filter_map(|(name, read)| Some((*name, read(world)?)))
+                .collect(),
+            camera: camera.debug_id(),
+            eye: view.eye().to_array(),
+            clip: view.view_projection().to_cols_array(),
+            nodes,
+            batches,
+            warnings,
+            pick: Some(pick),
+            ..Default::default()
+        })
+    }
+}
+
+pub fn lens(camera: &Camera) -> Lens {
+    let (projection, fov_degrees, height) = match camera.projection {
+        Projection::Perspective { fov_y } => ("perspective", Some(fov_y.to_degrees()), None),
+        Projection::Orthographic { height } => ("orthographic", None, Some(height)),
+    };
+    Lens {
+        projection,
+        fov_degrees,
+        height,
+        near: camera.near,
+        far: camera.far,
+        layers: camera.layers,
+        lod_pixels: camera.lod_pixels,
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub fn gpu_metrics(frame: &mut Frame, renderer: &crate::gpu::Renderer, color_ms: Option<f64>) {
+    let stats = renderer.buffer_stats();
+    frame
+        .metric("GPU color ms", color_ms)
+        .metric("GPU geometries", stats.geometries)
+        .metric("GPU geometry bytes", stats.geometry_bytes)
+        .metric("GPU instance bytes", stats.instance_bytes);
+}

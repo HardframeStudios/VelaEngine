@@ -11,6 +11,7 @@ fn main() -> common::Result<()> {
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod desktop {
     use super::common::*;
+    use anyhow::Context;
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -66,13 +67,13 @@ mod desktop {
             let size = window.inner_size();
             let mut config = surface
                 .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-                .ok_or("no surface config")?;
+                .context("no surface config")?;
             config.format = surface
                 .get_capabilities(&adapter)
                 .formats
                 .into_iter()
                 .find(|f| f.is_srgb())
-                .ok_or("sRGB surface needed")?;
+                .context("sRGB surface needed")?;
             surface.configure(&device, &config);
             let depth = gpu::depth_texture(&device, config.width, config.height);
             let renderer = gpu::Renderer::new(&device, config.format, SHADOW);
@@ -138,7 +139,7 @@ mod desktop {
                     return Ok(());
                 }
                 Timeout | Occluded => return Ok(()),
-                Lost | Validation => return Err("lost or invalid surface".into()),
+                Lost | Validation => anyhow::bail!("lost or invalid surface"),
             };
             let now = Instant::now();
             let dt = if self.paused {
@@ -172,7 +173,7 @@ mod desktop {
     #[derive(Default)]
     struct Host {
         studio: Option<Studio>,
-        error: Option<Box<dyn std::error::Error>>,
+        error: Option<anyhow::Error>,
         frames: Option<u32>,
     }
     impl ApplicationHandler for Host {

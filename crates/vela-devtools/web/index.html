@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Vela · DevTools</title>
+    <link rel="stylesheet" href="/style.css">
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="30" height="27" viewBox="0 0 30 27" aria-hidden="true">
+          <path fill="#60efc5" d="M0 3h8l7 14 7-14h8L15 27Z" />
+          <path fill="#d2fff2" d="M11 0h8l-4 10Z" />
+        </svg>VELA
+      </div>
+      <span class="subtitle">DevTools · flight recorder</span>
+      <div class="controls">
+        <button id="play" title="Pause / resume (Space)">Ⅱ Pause</button>
+        <button id="step" title="Advance one simulation frame (.)">▷| Step</button>
+        <button id="latest" title="Inspect the newest capture (End)">Latest</button>
+      </div>
+      <div id="status" role="status">Connecting</div>
+      <button id="mcp" hidden title="Copy the MCP server URL to the clipboard">⧉ MCP URL</button>
+      <button id="export" title="Download the selected capture as JSON">↓ JSON</button>
+      <button id="help" title="Keyboard shortcuts &amp; tips">?</button>
+    </header>
+    <main>
+      <aside class="scene panel">
+        <div class="title">Hierarchy <small id="count"></small></div>
+        <div class="search">
+          <input
+            type="search"
+            id="search"
+            placeholder="Find object, ID, type…"
+            aria-label="Search objects"
+            autocomplete="off"
+          ><kbd>/</kbd>
+        </div>
+        <div id="types" class="tabs" role="group" aria-label="Hierarchy filters">
+          <button class="on">All</button><button>Drawn</button><button>Culled</button><button>Cameras</button>
+        </div>
+        <div id="tree" class="scroll"></div>
+      </aside>
+
+      <section class="dashboard panel" aria-label="Capture analytics">
+        <div class="bar">
+          <div class="capture-info">
+            <span id="stamp">Waiting for captures</span>
+            <span id="resolution" class="pill"></span>
+          </div>
+          <div class="actions">
+            <button id="camera" class="camera-link" title="Inspect the view camera">◉ camera</button>
+            <button id="save" title="Download this capture as a PNG (no preview is loaded)">↓ PNG</button>
+          </div>
+        </div>
+        <div class="scroll dashboard-scroll">
+          <div id="stats" class="kpis" aria-live="polite"></div>
+
+          <div class="chart-card">
+            <div class="chart-head">
+              <div class="chart-title">
+                <h2>Frame budget</h2>
+                <p class="hint">Stacked CPU phases · click or drag to scrub captures</p>
+              </div>
+              <div class="legend" id="phaseLegend">
+                <span style="color:#60efc5">Simulation</span>
+                <span style="color:#7fb4ff">Extraction</span>
+                <span style="color:#bc99ff">Render</span>
+                <span style="color:#ffbc72">Capture</span>
+                <span style="color:#e7f2ff">Wall</span>
+              </div>
+              <b id="range" class="range"></b>
+            </div>
+            <canvas id="graph"
+              aria-label="Stacked frame time chart; click or drag to inspect a capture"></canvas>
+            <div id="readout" class="readout"></div>
+          </div>
+
+          <div class="chart-card">
+            <div class="chart-head">
+              <div class="chart-title">
+                <h2>Capture trends</h2>
+                <p class="hint">Normalized per-series peaks · toggle any metric</p>
+              </div>
+              <div class="legend series-legend" id="seriesLegend"></div>
+            </div>
+            <canvas id="series" aria-label="Multi-series charts of frame and scene metrics"></canvas>
+            <div id="seriesReadout" class="readout"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspect panel">
+        <div class="title">Inspector <small id="handle"></small></div>
+        <div class="scroll" id="properties"></div>
+      </aside>
+
+      <section class="bottom panel">
+        <div class="bar">
+          <div class="tabs" id="tabs" role="tablist" aria-label="Capture detail">
+            <button class="on" data-tab="Systems" role="tab">Systems</button>
+            <button data-tab="Batches" role="tab">Batches</button>
+            <button data-tab="Frame" role="tab">Frame</button>
+            <button data-tab="Changes" role="tab">Changes</button>
+            <button data-tab="Issues" role="tab">Issues</button>
+          </div>
+          <button id="pin" title="Remember this capture as the comparison baseline">Pin #—</button>
+        </div>
+        <div class="scroll" id="detail"></div>
+      </section>
+    </main>
+    <footer>
+      <span id="clock"></span>
+      <span id="notice" role="alert"></span>
+      <span>Space play / pause · ← → scrub · . step · / find</span>
+    </footer>
+    <dialog id="guide">
+      <button id="close">Close</button>
+      <h2>DevTools</h2>
+      <p><kbd>Space</kbd> Pause / resume &nbsp; <kbd>.</kbd> Run one host step</p>
+      <p><kbd>←</kbd> <kbd>→</kbd> Browse captures &nbsp; <kbd>End</kbd> Newest capture</p>
+      <p><kbd>/</kbd> Find a node &nbsp; <kbd>Esc</kbd> Clear the filter</p>
+      <p>
+        Click or drag the charts to pause and inspect a capture. Pin a baseline and open Changes to compare
+        poses, materials and draw data.
+      </p>
+      <p>
+        A click in the native window appears here as a triangle pick the first time it is reported. The camera
+        link selects the active view camera. Edits apply to the latest capture and pause the host.
+      </p>
+      <p>
+        The PNG button requests <code>/image/{capture}</code> only when you click it. No pixels are loaded
+        automatically. Colors are linear RGB, rotations use XYZW quaternions, time is in milliseconds and
+        camera depth is reverse-Z.
+      </p>
+    </dialog>
+  </body>
+</html>

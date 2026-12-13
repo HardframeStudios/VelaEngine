@@ -15,6 +15,11 @@ pub struct Object {
     generation: u32,
 }
 impl Object {
+    /// Stable across frames and unique across slot reuse and scene replacement.
+    #[cfg(feature = "devtools")]
+    pub fn debug_id(self) -> String {
+        format!("{}:{}:{}", self.scene, self.slot, self.generation)
+    }
     pub(crate) fn index(self) -> usize {
         self.slot as usize
     }
@@ -275,6 +280,39 @@ impl Scene {
     }
     pub fn name(&self, id: Object) -> Option<&str> {
         Some(&self.node(id).ok()?.name)
+    }
+    /// All live handles in slot order, including nodes without any components.
+    #[cfg(feature = "devtools")]
+    pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
+        self.graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.live)
+            .map(|(slot, n)| Object {
+                scene: self.id,
+                slot: slot as u32,
+                generation: n.generation,
+            })
+    }
+    #[cfg(feature = "devtools")]
+    pub fn resolve_debug_id(&self, key: &str) -> Option<Object> {
+        let slot = key.split(':').nth(1)?.parse::<u32>().ok()?;
+        let node = self.graph.nodes.get(slot as usize)?;
+        let id = Object {
+            scene: self.id,
+            slot,
+            generation: node.generation,
+        };
+        (node.live && id.debug_id() == key).then_some(id)
+    }
+    #[cfg(feature = "devtools")]
+    pub fn local_visibility(&self, id: Object) -> Result<bool, SceneError> {
+        Ok(self.node(id)?.visible)
+    }
+    #[cfg(feature = "devtools")]
+    pub fn component_names(&self, id: Object) -> impl Iterator<Item = &'static str> {
+        self.components.component_names(id)
     }
     pub fn find(&self, name: &str) -> Option<Object> {
         self.graph

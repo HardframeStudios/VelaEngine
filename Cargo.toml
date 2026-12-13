@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/vela-devtools"]
+resolver = "3"
+
 [package]
 name = "vela"
 version = "0.1.0"
@@ -11,6 +15,7 @@ default = ["software"]
 software = []
 obj = ["dep:tobj"]
 diagnostics = []
+devtools = ["dep:vela-devtools", "diagnostics", "dep:winit", "dep:softbuffer"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl"]
 hud = ["gpu", "dep:font8x8"]
 reef = ["obj", "diagnostics", "hud"]
@@ -21,17 +26,22 @@ desktop = ["gpu", "dep:winit"]
 wesl = { version = "0.6.0", optional = true }
 
 [dependencies]
+vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
 tobj = { version = "4.0.5", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
 
+[dev-dependencies]
+anyhow = "1"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 winit = { version = "0.30.13", optional = true }
+softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 
 [[example]]
 name = "garden"
@@ -48,6 +58,14 @@ required-features = ["gpu"]
 [[example]]
 name = "studio"
 required-features = ["desktop"]
+
+[[example]]
+name = "atom"
+required-features = ["devtools", "software"]
+
+[[example]]
+name = "devtools"
+required-features = ["devtools", "software"]
 
 [profile.dev]
 debug = 1

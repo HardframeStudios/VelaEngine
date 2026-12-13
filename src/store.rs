@@ -10,6 +10,8 @@ use std::{
 pub(crate) struct Stores(HashMap<TypeId, Box<dyn Erased>>);
 trait Erased: Any {
     fn erase(&mut self, id: Object);
+    #[cfg(feature = "devtools")]
+    fn component_name(&self, id: Object) -> Option<&'static str>;
 }
 
 pub(crate) struct Column<T> {
@@ -18,6 +20,10 @@ pub(crate) struct Column<T> {
     pub values: Vec<T>,
 }
 impl<T: 'static> Erased for Column<T> {
+    #[cfg(feature = "devtools")]
+    fn component_name(&self, id: Object) -> Option<&'static str> {
+        self.index(id).map(|_| std::any::type_name::<T>())
+    }
     fn erase(&mut self, id: Object) {
         self.remove(id);
     }
@@ -56,6 +62,10 @@ impl<T> Column<T> {
     }
 }
 impl Stores {
+    #[cfg(feature = "devtools")]
+    pub fn component_names(&self, id: Object) -> impl Iterator<Item = &'static str> {
+        self.0.values().filter_map(move |c| c.component_name(id))
+    }
     pub fn get<T: 'static>(&self) -> Option<&Column<T>> {
         let value: &dyn Any = self.0.get(&TypeId::of::<T>())?.as_ref();
         value.downcast_ref()

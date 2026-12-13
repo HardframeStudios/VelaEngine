@@ -253,6 +253,13 @@ impl Mesh {
         levels.insert(i, Level { geometry, error });
         self
     }
+    #[cfg(feature = "devtools")]
+    pub fn lods(&self) -> impl Iterator<Item = (f32, &Geometry)> {
+        self.levels
+            .iter()
+            .flat_map(|levels| levels.iter())
+            .map(|l| (l.error, &l.geometry))
+    }
     pub(crate) fn select(&self, max_error: f32) -> &Geometry {
         self.levels
             .iter()

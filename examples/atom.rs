@@ -54,6 +54,9 @@ pub struct Options {
     pub hud: bool,
     pub headless: bool,
     pub software: bool,
+    pub frozen: bool,
+    pub threads: usize,
+    pub split_px: Option<f32>,
     pub frames: Option<u32>,
     pub output: Option<String>,
     pub port: Option<u16>,
@@ -68,6 +71,9 @@ impl Default for Options {
             hud: true,
             headless: false,
             software: false,
+            frozen: false,
+            threads: 0,
+            split_px: None,
             frames: None,
             output: None,
             port: None,
@@ -92,6 +98,16 @@ pub fn parse_args() -> Result<Options> {
             "--no-hud" => o.hud = false,
             "--headless" => o.headless = true,
             "--software" => o.software = true,
+            "--threads" => o.threads = it.next().context("--threads requires a count")?.parse()?,
+            "--frozen" => o.frozen = true,
+            "--split-px" => {
+                let split = it
+                    .next()
+                    .context("--split-px requires a diameter")?
+                    .parse::<f32>()?;
+                anyhow::ensure!(split.is_finite() && split >= 0.0, "invalid split diameter");
+                o.split_px = Some(split);
+            }
             "--frames" => {
                 let s = it.next().context("--frames requires a count")?;
                 o.frames = Some(s.parse::<u32>()?.max(1));
@@ -105,7 +121,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: atom [--atoms N] [--lod F] [--vsync] [--no-hud] [--headless] [--software] [--frames N] [--output FILE.ppm] [--port P]"
+                    "Usage: atom [--atoms N] [--lod F] [--split-px F] [--frozen] [--vsync] [--no-hud] [--headless] [--software] [--threads N] [--frames N] [--output FILE.ppm] [--port P]"
                 );
                 std::process::exit(0);
             }
@@ -203,8 +219,14 @@ pub fn init_tddft_atom(threads: usize) -> TddftAtom {
 
 /// Pack the live Kr-84 Yukawa nucleus (`1` core + `84` interleaved nucleons) and
 /// `14,336` cutaway Bohmian electrons into a shared `Arc<CloudData>` template.
-pub fn pack_atom_cloud(atom: &TddftAtom, elapsed: f32, lod_density: f32) -> Arc<CloudData> {
-    let mut spheres = Vec::with_capacity(PARTICLES_PER_ATOM);
+pub fn pack_atom_cloud(
+    atom: &TddftAtom,
+    elapsed: f32,
+    lod_density: f32,
+    mut spheres: Vec<Sphere>,
+) -> Arc<CloudData> {
+    spheres.clear();
+    spheres.reserve(PARTICLES_PER_ATOM);
     let nuc_rot = Quat::from_rotation_y(0.26 * elapsed);
 
     spheres.push(Sphere::new(
@@ -285,17 +307,26 @@ pub struct TddftWorker {
 }
 
 impl TddftWorker {
-    pub fn spawn(lod_density: f32) -> Self {
+    pub fn initial_atom() -> TddftAtom {
         let hw = thread::available_parallelism()
             .map(NonZero::get)
             .unwrap_or(4);
-        let init_atom = init_tddft_atom(hw.clamp(1, 16));
-        let initial_cloud = pack_atom_cloud(&init_atom, 0.0, lod_density);
+        init_tddft_atom(hw.clamp(1, 16))
+    }
+
+    pub fn spawn(lod_density: f32, frozen: bool) -> Self {
+        let init_atom = Self::initial_atom();
+        let initial_cloud = pack_atom_cloud(
+            &init_atom,
+            0.0,
+            lod_density,
+            Vec::with_capacity(PARTICLES_PER_ATOM),
+        );
         let shared = Arc::new(Mutex::new(LiveCloud {
             step: 0,
             data: initial_cloud,
         }));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(frozen));
         let stop = Arc::new(AtomicBool::new(false));
 
         let shared_bg = Arc::clone(&shared);
@@ -315,6 +346,7 @@ impl TddftWorker {
 
                 let fixed_dt = Duration::from_secs_f64(1.0 / 60.0);
                 let mut step = 0u64;
+                let mut retired: Option<Arc<CloudData>> = None;
                 while !stop_bg.load(Ordering::Relaxed) {
                     if paused_bg.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(16));
@@ -325,10 +357,16 @@ impl TddftWorker {
                     step += 1;
                     let elapsed = app.world.time.elapsed().as_secs_f32();
                     if let Some(atom) = app.world.resources.get::<TddftAtom>() {
-                        let cloud = pack_atom_cloud(atom, elapsed, lod_density);
+                        // Reuse storage only when the renderer has released this snapshot.
+                        // A fresh Arc identity invalidates the GPU template cache.
+                        let storage = retired.take().and_then(Arc::into_inner).map_or_else(
+                            || Vec::with_capacity(PARTICLES_PER_ATOM),
+                            |data| data.spheres,
+                        );
+                        let cloud = pack_atom_cloud(atom, elapsed, lod_density, storage);
                         if let Ok(mut guard) = shared_bg.lock() {
                             guard.step = step;
-                            guard.data = cloud;
+                            retired = Some(std::mem::replace(&mut guard.data, cloud));
                         }
                     }
                     let spent = tick.elapsed();
@@ -503,10 +541,14 @@ impl AtomDemo {
             ..Default::default()
         }))?;
         let depth = gpu::depth_texture(&device, width, height);
-        let cloud = CloudRenderer::new(&device, format);
+        let mut cloud = CloudRenderer::new(&device, format);
+        if let Some(split) = opts.split_px {
+            cloud.split_px = split;
+        }
         let hud = Hud::new(&device, format);
         let timer = PassTimer::new(&device, &queue);
-        let worker = TddftWorker::spawn(opts.lod_density);
+        let paused = opts.frozen;
+        let worker = TddftWorker::spawn(opts.lod_density, paused);
         let (physics_step, initial_data) = worker.current();
         let (scene, camera, atom_ids) = build_atom_scene(opts.atoms, initial_data);
         let zoom = if opts.atoms == 1 { 8.85 } else { 11.2 };
@@ -532,12 +574,12 @@ impl AtomDemo {
             sim_time: 0.0,
             orbit: 0.0,
             zoom,
-            paused: false,
+            paused,
             last: None,
             gpu_ms: None,
             last_stats: CloudStats::default(),
             present_label: "Offscreen".into(),
-            status: String::new(),
+            status: String::with_capacity(384),
             #[cfg(feature = "devtools")]
             dt_bridge,
         })
@@ -693,15 +735,18 @@ impl AtomDemo {
         let s = self.frames.summary();
         let st = self.last_stats;
         let logical = (self.opts.atoms as u64) * (PARTICLES_PER_ATOM as u64);
-        let gpu_str = self
-            .gpu_ms
-            .map_or_else(|| "n/a".into(), |m| format!("{m:.2} ms"));
         self.status.clear();
-        writeln!(
+        write!(
             self.status,
-            "{:6.1} FPS   {:5.2} ms   P95 {:5.2}   GPU {gpu_str}   [{}]",
-            s.fps, s.mean_ms, s.p95_ms, self.present_label
+            "{:6.1} FPS   {:5.2} ms   P95 {:5.2}   Draw ",
+            s.fps, s.mean_ms, s.p95_ms
         )?;
+        if let Some(ms) = self.gpu_ms {
+            write!(self.status, "{ms:.2} ms")?;
+        } else {
+            self.status.push_str("n/a");
+        }
+        writeln!(self.status, "   [{}]", self.present_label)?;
         writeln!(
             self.status,
             "Kr-84 atoms: {}  ({:.2}M logical particles)  TDDFT step #{}",
@@ -842,11 +887,17 @@ pub fn run_headless(opts: Options) -> Result<()> {
 
 #[cfg(feature = "software")]
 pub fn run_software(opts: Options) -> Result<()> {
-    let worker = TddftWorker::spawn(opts.lod_density);
-    let (_, initial_data) = worker.current();
+    // Canvas benchmarks one fixed snapshot. Do not run an unused physics loop.
+    let initial_data = pack_atom_cloud(
+        &TddftWorker::initial_atom(),
+        0.0,
+        opts.lod_density,
+        Vec::with_capacity(PARTICLES_PER_ATOM),
+    );
     let (mut scene, camera, _) = build_atom_scene(opts.atoms, initial_data);
     let mut list = RenderList::new();
     let mut canvas = Canvas::new(WIDTH, HEIGHT)?;
+    canvas.cloud_scratch.threads = opts.threads;
     let light = default_light();
     let frames = opts.frames.unwrap_or(5);
     let t0 = Instant::now();
@@ -857,11 +908,14 @@ pub fn run_software(opts: Options) -> Result<()> {
     }
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
-        "Software Canvas: {} Kr-84 atoms | {} frames in {:.3}s = {:.1} FPS",
+        "Software Canvas: {} Kr-84 atoms | {} frames in {:.3}s = {:.1} FPS ({:.2} ms/f) | {} threads, {:.1} MiB scratch",
         opts.atoms,
         frames,
         elapsed,
-        frames as f64 / elapsed.max(1e-9)
+        frames as f64 / elapsed.max(1e-9),
+        elapsed * 1e3 / frames as f64,
+        canvas.cloud_scratch.workers(),
+        canvas.cloud_scratch.retained_bytes() as f64 / 1048576.0,
     );
     if let Some(path) = opts.output {
         let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);

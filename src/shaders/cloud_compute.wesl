@@ -37,7 +37,7 @@ struct CloudInstance {
 struct WorkTile {
     inst_idx: u32,
     start: u32,
-    count: u32,
+    count: u32, // high 16 bits: pinned lanes, low 16 bits: active lanes
     boost_bits: u32,
 }
 
@@ -54,7 +54,7 @@ struct WorkTile {
 // [15]    stat_instances_culled
 // [16]    stat_particles_scheduled
 // [17]    stat_work_tiles
-// [18]    prev_had_micro
+// [18]    reserved
 // [19]    stat_macro_overflow
 @group(0) @binding(3) var<storage, read_write> state: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> work_tiles: array<WorkTile>;
@@ -70,7 +70,6 @@ const STAT_INST_VIS: u32 = 14u;
 const STAT_INST_CULLED: u32 = 15u;
 const STAT_PARTICLES: u32 = 16u;
 const STAT_WORK_TILES: u32 = 17u;
-const PREV_HAD_MICRO: u32 = 18u;
 const STAT_MACRO_OVERFLOW: u32 = 19u;
 
 var<workgroup> wg_micro_count: atomic<u32>;
@@ -152,8 +151,6 @@ fn pack_micro_vis(rev_z: f32, linear_rgb: vec3f) -> u32 {
 @compute @workgroup_size(64, 1, 1)
 fn reset_frame(@builtin(local_invocation_index) lid: u32) {
     if lid == 0u {
-        let had = atomicLoad(&state[MICRO_INST]);
-        atomicStore(&state[PREV_HAD_MICRO], had);
         atomicStore(&state[0u], 4u); // macro quad TriangleStrip
         atomicStore(&state[MACRO_INST], 0u);
         atomicStore(&state[2u], 0u);
@@ -181,18 +178,6 @@ fn reset_batch_tiles(@builtin(local_invocation_index) lid: u32) {
     if lid == 0u {
         atomicStore(&state[BATCH_TILES], 0u);
         atomicStore(&state[WORK_DISPATCH_X], 0u);
-    }
-}
-
-@compute @workgroup_size(256, 1, 1)
-fn clear_micro_vis(@builtin(global_invocation_id) gid: vec3u) {
-    if atomicLoad(&state[PREV_HAD_MICRO]) == 0u {
-        return;
-    }
-    let idx = gid.x;
-    let px_count = frame.config.x * frame.config.y;
-    if idx < px_count {
-        atomicStore(&micro_vis[idx], 0u);
     }
 }
 
@@ -276,54 +261,22 @@ fn classify_instances(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
 
-    let max_tiles = frame.config.z;
-    let boost_one = bitcast<u32>(1.0);
-    let boost_shell = bitcast<u32>(boost);
-
-    // Fast path: full contiguous cloud with uniform boost = 1.0
-    if pin_n == pin_total && boost == 1.0 {
-        let count = pin_n + shell_n;
-        let num_tiles = (count + 255u) / 256u;
-        let base = atomicAdd(&state[BATCH_TILES], num_tiles);
-        atomicAdd(&state[STAT_INST_VIS], 1u);
-        atomicAdd(&state[STAT_PARTICLES], count);
-        atomicAdd(&state[STAT_WORK_TILES], num_tiles);
-        for (var t = 0u; t < num_tiles; t++) {
-            let dst = base + t;
-            if dst < max_tiles {
-                let start = t * 256u;
-                let n = min(256u, count - start);
-                work_tiles[dst] = WorkTile(inst_idx, start, n, boost_one);
-            }
-        }
-        return;
-    }
-
-    let pin_tiles = (pin_n + 255u) / 256u;
-    let shell_tiles = (shell_n + 255u) / 256u;
-    let num_tiles = pin_tiles + shell_tiles;
-    if num_tiles == 0u {
-        return;
-    }
+    // Pack both spans into the same work stream. A tile can straddle
+    // the LOD hole between the pinned prefix and the boosted shell.
+    let count = pin_n + shell_n;
+    let num_tiles = (count + 255u) / 256u;
     let base = atomicAdd(&state[BATCH_TILES], num_tiles);
     atomicAdd(&state[STAT_INST_VIS], 1u);
-    atomicAdd(&state[STAT_PARTICLES], pin_n + shell_n);
+    atomicAdd(&state[STAT_PARTICLES], count);
     atomicAdd(&state[STAT_WORK_TILES], num_tiles);
-
-    for (var t = 0u; t < pin_tiles; t++) {
+    for (var t = 0u; t < num_tiles; t++) {
         let dst = base + t;
-        if dst < max_tiles {
+        if dst < frame.config.z {
             let start = t * 256u;
-            let n = min(256u, pin_n - start);
-            work_tiles[dst] = WorkTile(inst_idx, start, n, boost_one);
-        }
-    }
-    for (var t = 0u; t < shell_tiles; t++) {
-        let dst = base + pin_tiles + t;
-        if dst < max_tiles {
-            let start = pin_total + t * 256u;
-            let n = min(256u, shell_n - t * 256u);
-            work_tiles[dst] = WorkTile(inst_idx, start, n, boost_shell);
+            let n = min(256u, count - start);
+            let pins = min(256u, max(pin_n, start) - start);
+            let first = select(start + (pin_total - pin_n), start, pins > 0u);
+            work_tiles[dst] = WorkTile(inst_idx, first, (pins << 16u) | n, bitcast<u32>(boost));
         }
     }
 }
@@ -347,11 +300,14 @@ fn expand_cull_and_splat(
     workgroupBarrier();
 
     let tile = work_tiles[wid.x];
-    if lid < tile.count {
+    if lid < (tile.count & 0xffffu) {
         let inst = instances[tile.inst_idx];
-        let s_local = template_spheres[tile.start + lid];
+        let pins = tile.count >> 16u;
+        let shell_start = max(frame.batch_u.w, tile.start);
+        let idx = select(shell_start + lid - pins, tile.start + lid, lid < pins);
+        let s_local = template_spheres[idx];
         let scale = inst.pos_scale.w;
-        let boost = bitcast<f32>(tile.boost_bits);
+        let boost = select(bitcast<f32>(tile.boost_bits), 1.0, lid < pins);
         let r_core = max(s_local.center_radius.w, 0.0) * scale * boost;
 
         if r_core > 0.0 {
@@ -414,9 +370,14 @@ fn expand_cull_and_splat(
                             let inv_fy = 1.0 / frame.proj_params.y;
                             let inv_w = 1.0 / w;
                             let inv_h = 1.0 / h;
-                            for (var py = y0; py <= y1; py++) {
+                            // Tight pixel-center coverage for multi-pixel splats. Keep
+                            // the single-cell rule above, including subpixel particles.
+                            let guard = max(w, h) * 9.536743e-7; // 8 f32 epsilons
+                            let start = max(vec2i(x0, y0), vec2i(ceil(vec2f(px0, py0) - 0.5 - guard)));
+                            let end = min(vec2i(x1, y1), vec2i(floor(vec2f(px1, py1) - 0.5 + guard)));
+                            for (var py = start.y; py <= end.y; py++) {
                                 let ndc_y = 1.0 - ((f32(py) + 0.5) * inv_h) * 2.0;
-                                for (var px = x0; px <= x1; px++) {
+                                for (var px = start.x; px <= end.x; px++) {
                                     let ndc_x = ((f32(px) + 0.5) * inv_w) * 2.0 - 1.0;
                                     let d = normalize(vec3f(ndc_x * inv_fx, ndc_y * inv_fy, -1.0));
                                     let b = dot(c_view, d);
@@ -456,6 +417,7 @@ fn expand_cull_and_splat(
                                 s_local.orbital,
                             );
                         } else {
+                            atomicMin(&state[MACRO_INST], frame.config.w);
                             atomicAdd(&state[STAT_MACRO_OVERFLOW], 1u);
                         }
                     }

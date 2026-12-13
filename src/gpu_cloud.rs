@@ -5,12 +5,13 @@
 use crate::{
     cloud::{CloudData, CloudInstance, Sphere},
     gpu::{BufferTooLarge, DEPTH_FORMAT, wgpu as w},
-    view::{Light, RenderList},
+    view::{CloudBatch, Light, RenderList},
 };
 use glam::Mat4;
 use std::{
     collections::HashMap,
     num::NonZeroU64,
+    ops::Range,
     sync::{
         Arc, Weak,
         mpsc::{self, Receiver, SyncSender},
@@ -70,6 +71,12 @@ pub struct CloudBuffers {
     pub owner: Weak<CloudData>,
 }
 
+/// Part of an instance batch that fits the work buffer even at full detail.
+pub struct CloudDispatch {
+    pub batch: usize,
+    pub instances: Range<u32>,
+}
+
 /// Instanced QAVR v3 analytical sphere-cloud renderer.
 pub struct CloudRenderer {
     pub device: w::Device,
@@ -91,7 +98,7 @@ pub struct CloudRenderer {
     pub rend_bg: Option<w::BindGroup>,
     pub reset_pipe: w::ComputePipeline,
     pub reset_batch_pipe: w::ComputePipeline,
-    pub clear_pipe: w::ComputePipeline,
+    pub dispatches: Vec<CloudDispatch>,
     pub classify_pipe: w::ComputePipeline,
     pub prepare_pipe: w::ComputePipeline,
     pub expand_pipe: w::ComputePipeline,
@@ -186,7 +193,6 @@ impl CloudRenderer {
         };
         let reset_pipe = mk_comp("vela cloud reset", "reset_frame");
         let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles");
-        let clear_pipe = mk_comp("vela cloud clear", "clear_micro_vis");
         let classify_pipe = mk_comp("vela cloud classify", "classify_instances");
         let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch");
         let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat");
@@ -318,14 +324,14 @@ impl CloudRenderer {
             macro_spheres,
             micro_vis,
             templates: HashMap::new(),
-            pool: Vec::new(),
+            pool: Vec::with_capacity(4),
             generation: 1,
             comp_bgl,
             rend_bgl,
             rend_bg: None,
             reset_pipe,
             reset_batch_pipe,
-            clear_pipe,
+            dispatches: Vec::with_capacity(uniform_capacity as usize),
             classify_pipe,
             prepare_pipe,
             expand_pipe,
@@ -356,11 +362,14 @@ impl CloudRenderer {
     ) -> Result<(), BufferTooLarge> {
         let w = width.max(1);
         let h = height.max(1);
-        let limit = self.device.limits().max_buffer_size;
+        let limits = self.device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         let mut dirty = false;
 
         if w != self.width || h != self.height {
-            let need = u64::from(w) * u64::from(h) * 4;
+            let need = (u64::from(w) * u64::from(h)).saturating_mul(4);
             if need > limit {
                 return Err(BufferTooLarge {
                     required: need,
@@ -388,6 +397,7 @@ impl CloudRenderer {
         }
         let need_batches = batches.max(1);
         if need_batches > self.uniform_capacity {
+            let limit = limits.max_buffer_size.min(u64::from(u32::MAX) + 1);
             let cap = need_batches.next_power_of_two();
             let bytes = u64::from(cap) * u64::from(self.uniform_stride);
             if bytes > limit {
@@ -436,15 +446,11 @@ impl CloudRenderer {
     }
 
     pub fn reclaim_dead_templates(&mut self) {
-        let dead: Vec<usize> = self
+        for (_, entry) in self
             .templates
-            .iter()
-            .filter_map(|(&k, v)| (v.owner.strong_count() == 0).then_some(k))
-            .collect();
-        for k in dead {
-            if let Some(entry) = self.templates.remove(&k)
-                && self.pool.len() < 4
-            {
+            .extract_if(|_, v| v.owner.strong_count() == 0)
+        {
+            if self.pool.len() < 4 {
                 self.pool.push(entry);
             }
         }
@@ -456,7 +462,10 @@ impl CloudRenderer {
         key: usize,
         data: &Arc<CloudData>,
     ) -> Result<(), BufferTooLarge> {
-        let limit = self.device.limits().max_buffer_size;
+        let limits = self.device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         let bytes = bytemuck::cast_slice(&data.spheres);
         let size = (bytes.len() as u64).max(size_of::<Sphere>() as u64);
         if size > limit {
@@ -541,6 +550,37 @@ impl CloudRenderer {
         Ok(())
     }
 
+    /// The packed prefix and shell share one 256-lane stream per instance.
+    /// Bound each indirect launch *before* culling, without reading GPU counts back.
+    pub fn plan_dispatches(&mut self, batches: &[CloudBatch]) -> Result<u32, BufferTooLarge> {
+        self.dispatches.clear();
+        self.dispatches.reserve(batches.len());
+        let limit = self
+            .max_tiles
+            .min(self.device.limits().max_compute_workgroups_per_dimension)
+            .min((self.work_tiles.size() / 16) as u32);
+        for (batch, b) in batches.iter().enumerate() {
+            let tiles = b.cloud.spheres().len().div_ceil(256).max(1);
+            if tiles > limit as usize {
+                return Err(BufferTooLarge {
+                    required: tiles as u64 * 16,
+                    limit: u64::from(limit) * 16,
+                });
+            }
+            let chunk = limit / tiles as u32;
+            let mut start = b.instances.start;
+            while start < b.instances.end {
+                let end = start.saturating_add(chunk).min(b.instances.end);
+                self.dispatches.push(CloudDispatch {
+                    batch,
+                    instances: start..end,
+                });
+                start = end;
+            }
+        }
+        Ok(limit)
+    }
+
     /// Upload visible `CloudInstance` transforms, sync any newly changed `Arc<CloudData>`
     /// templates, and encode the QAVR v3 indirect compute pipeline.
     pub fn encode(
@@ -549,19 +589,20 @@ impl CloudRenderer {
         encoder: &mut w::CommandEncoder,
         pass: CloudEncode<'_>,
     ) -> Result<(), BufferTooLarge> {
+        self.active_batches = 0;
         self.reclaim_dead_templates();
         let batches = pass.list.cloud_batches();
         let instances = pass.list.cloud_instances();
         if batches.is_empty() || instances.is_empty() || pass.width == 0 || pass.height == 0 {
-            self.active_batches = 0;
             return Ok(());
         }
 
+        let tile_limit = self.plan_dispatches(batches)?;
         self.ensure_resources(
             pass.width,
             pass.height,
             instances.len() as u32,
-            batches.len() as u32,
+            self.dispatches.len() as u32,
         )?;
         self.ensure_render_bg();
         queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
@@ -577,11 +618,11 @@ impl CloudRenderer {
             0.0
         };
 
-        let mut keys: Vec<(usize, u32)> = Vec::with_capacity(batches.len());
-        for (bi, b) in batches.iter().enumerate() {
-            let key = b.cloud.key();
-            self.ensure_template(queue, key, &b.cloud.data)?;
-            let inst_count = b.instances.len() as u32;
+        for b in batches {
+            self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
+        }
+        for (bi, dispatch) in self.dispatches.iter().enumerate() {
+            let b = &batches[dispatch.batch];
             let bounds = b.cloud.bounds();
             let ubo = CloudFrame {
                 view: view_mat.to_cols_array_2d(),
@@ -597,10 +638,10 @@ impl CloudRenderer {
                 radiance: pass.light.radiance.extend(0.0).to_array(),
                 sky: pass.light.sky.extend(0.0).to_array(),
                 ground: pass.light.ground.extend(0.0).to_array(),
-                config: [self.width, self.height, self.max_tiles, self.max_macro],
+                config: [self.width, self.height, tile_limit, self.max_macro],
                 batch_u: [
-                    b.instances.start,
-                    inst_count,
+                    dispatch.instances.start,
+                    dispatch.instances.len() as u32,
                     b.cloud.spheres().len() as u32,
                     b.cloud.pinned_prefix(),
                 ],
@@ -619,39 +660,16 @@ impl CloudRenderer {
             };
             let byte_off = u64::from(bi as u32) * u64::from(self.uniform_stride);
             queue.write_buffer(&self.uniform, byte_off, bytemuck::bytes_of(&ubo));
-            keys.push((key, inst_count));
         }
 
-        let Some((first_key, _)) = keys.first() else {
-            self.active_batches = 0;
-            return Ok(());
-        };
-        let Some(first_bg) = self
-            .templates
-            .get(first_key)
-            .and_then(|t| t.comp_bg.as_ref())
-        else {
-            self.active_batches = 0;
-            return Ok(());
-        };
-
-        let clear_wg = (self.width * self.height).div_ceil(256);
-        {
-            let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("vela cloud qavr reset"),
-                timestamp_writes: None,
-            });
-            cp.set_bind_group(0, first_bg, &[0]);
-            cp.set_pipeline(&self.reset_pipe);
-            cp.dispatch_workgroups(1, 1, 1);
-            cp.set_pipeline(&self.clear_pipe);
-            cp.dispatch_workgroups(clear_wg, 1, 1);
-        }
-
-        for (bi, &(key, inst_count)) in keys.iter().enumerate() {
+        // Native fill avoids a screen-sized compute dispatch (and its 1D limit).
+        encoder.clear_buffer(&self.micro_vis, 0, None);
+        for (bi, dispatch) in self.dispatches.iter().enumerate() {
+            let key = batches[dispatch.batch].cloud.key();
             let Some(bg) = self.templates.get(&key).and_then(|t| t.comp_bg.as_ref()) else {
                 continue;
             };
+            let inst_count = dispatch.instances.len() as u32;
             let dyn_off = (bi as u32) * self.uniform_stride;
             {
                 let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
@@ -659,10 +677,14 @@ impl CloudRenderer {
                     timestamp_writes: None,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
-                if bi > 0 {
-                    cp.set_pipeline(&self.reset_batch_pipe);
-                    cp.dispatch_workgroups(1, 1, 1);
-                }
+                // Only the tile queue is transient. Visibility, macro instances and
+                // telemetry accumulate across all chunks and templates in a frame.
+                cp.set_pipeline(if bi == 0 {
+                    &self.reset_pipe
+                } else {
+                    &self.reset_batch_pipe
+                });
+                cp.dispatch_workgroups(1, 1, 1);
                 cp.set_pipeline(&self.classify_pipe);
                 cp.dispatch_workgroups(inst_count.div_ceil(64), 1, 1);
                 cp.set_pipeline(&self.prepare_pipe);
@@ -679,7 +701,7 @@ impl CloudRenderer {
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }
         }
-        self.active_batches = keys.len() as u32;
+        self.active_batches = batches.len() as u32;
         Ok(())
     }
 
@@ -736,7 +758,12 @@ impl CloudRenderer {
     }
 
     pub fn buffer_bytes(&self) -> u64 {
-        let tmpl: u64 = self.templates.values().map(|v| v.spheres.size()).sum();
+        let tmpl: u64 = self
+            .templates
+            .values()
+            .chain(&self.pool)
+            .map(|v| v.spheres.size())
+            .sum();
         self.uniform.size()
             + self.instance_buffer.size()
             + self.state.size()
@@ -818,7 +845,7 @@ pub fn create_micro_vis(device: &w::Device, width: u32, height: u32) -> w::Buffe
     device.create_buffer(&w::BufferDescriptor {
         label: Some("vela cloud micro vis"),
         size: u64::from(width) * u64::from(height) * 4,
-        usage: w::BufferUsages::STORAGE,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }

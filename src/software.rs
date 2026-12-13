@@ -27,6 +27,7 @@ impl std::error::Error for CanvasError {}
 pub struct Canvas {
     pub depth: Depth,
     pub pixels: Vec<u8>,
+    pub cloud_scratch: cloud::CloudScratch,
 }
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Result<Self, CanvasError> {
@@ -39,6 +40,7 @@ impl Canvas {
         Ok(Self {
             depth,
             pixels: vec![0; bytes],
+            cloud_scratch: cloud::CloudScratch::default(),
         })
     }
     pub fn width(&self) -> u32 {

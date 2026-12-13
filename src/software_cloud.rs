@@ -1,31 +1,290 @@
-//! 16x16 tile-binned multi-threaded analytical sphere and closed-form GTO
-//! quantum orbital software rasterizer with per-tile Reverse-Z Hi-Z rejection.
+//! Parallel 16×16 analytical sphere rasterization. Projection shards own their
+//! bins; row jobs consume them in submission order, with no pixel atomics.
 use crate::{
     cloud::{Orbital, Sphere, eval_orbital_glow, lod_counts, perspective_axis_bounds},
     software::{Canvas, ShadowMap, shade, srgb},
     view::{Light, RenderList},
 };
 use glam::{Mat3A, Vec3};
-use std::{num::NonZero, thread};
+use std::{ops::Range, sync::Mutex, thread};
 
-/// Pre-projected view-space sphere for 16x16 tile rasterization.
+/// Per-canvas, high-water scratch. Reset to `Default` to release retained memory.
+#[derive(Default)]
+pub struct CloudScratch {
+    /// Upper bound for scoped workers including the caller. Zero selects available CPUs.
+    pub threads: usize,
+    pub spans: Vec<CloudSpan>,
+    pub shards: Vec<ProjectionShard>,
+}
+
+impl CloudScratch {
+    pub fn workers(&self) -> usize {
+        let available = thread::available_parallelism().map_or(1, |n| n.get());
+        if self.threads == 0 {
+            available
+        } else {
+            self.threads.min(available)
+        }
+    }
+
+    /// Heap capacity retained for reuse across frames, excluding allocator overhead.
+    pub fn retained_bytes(&self) -> usize {
+        self.spans.capacity() * size_of::<CloudSpan>()
+            + self.shards.capacity() * size_of::<ProjectionShard>()
+            + self
+                .shards
+                .iter()
+                .map(|shard| {
+                    shard.bins.capacity() * size_of::<Vec<ProjectedSphere>>()
+                        + shard.bins.iter().map(Vec::capacity).sum::<usize>()
+                            * size_of::<ProjectedSphere>()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Pop disjoint jobs in short critical sections, never locking during rasterization.
+/// The caller also works; the scope joins before the next phase reads its output.
+pub fn run_jobs<T>(
+    jobs: impl ExactSizeIterator<Item = T> + Send,
+    workers: usize,
+    run: impl Fn(T) + Sync,
+) {
+    let workers = workers.min(jobs.len());
+    if workers <= 1 {
+        jobs.for_each(run);
+        return;
+    }
+    let queue = Mutex::new(jobs);
+    let work = || loop {
+        let job = queue.lock().unwrap_or_else(|err| err.into_inner()).next();
+        let Some(job) = job else { break };
+        run(job);
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            // The caller drains the queue even if the OS declines another thread.
+            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+}
+
+/// Contiguous LOD range with a common transform and radius multiplier.
+pub struct CloudSpan {
+    pub batch: u32,
+    pub instance: u32,
+    pub range: Range<u32>,
+    pub boost: f32,
+}
+
+#[derive(Default)]
+pub struct ProjectionShard {
+    pub bins: Vec<Vec<ProjectedSphere>>,
+    pub has_orbitals: bool,
+}
+
+/// Appearance stays in the shared template until a pixel wins the depth test.
 #[derive(Clone, Copy)]
 pub struct ProjectedSphere {
     pub c_view: Vec3,
-    pub r_core: f32,
-    pub inv_r_core: f32,
-    pub r_outer: f32,
+    pub radius: f32,
     pub front_rev_z: f32,
+    pub batch: u32,
     pub sphere_index: u32,
-    pub has_orbital: bool,
-    pub scx: f32,
-    pub scy: f32,
-    pub inv_rx2: f32,
-    pub inv_ry2: f32,
-    pub tx0: u32,
-    pub ty0: u32,
-    pub tx1: u32,
-    pub ty1: u32,
+    /// Half-open pixel bounds relative to the tile origin.
+    pub x0: u8,
+    pub y0: u8,
+    pub x1: u8,
+    pub y1: u8,
+}
+impl ProjectedSphere {
+    pub fn source<'a>(&self, list: &'a RenderList) -> &'a Sphere {
+        &list.cloud_batches[self.batch as usize].cloud.spheres()[self.sphere_index as usize]
+    }
+}
+
+pub struct TileContext<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub tiles_x: u32,
+    pub fx: f32,
+    pub fy: f32,
+    pub proj_z: f32,
+    pub proj_w: f32,
+    pub near: f32,
+    pub far: f32,
+    pub ortho: bool,
+    pub eye: Vec3,
+    pub parallel: Option<Vec3>,
+    pub inv_view: glam::Affine3A,
+    pub inv_view_rot: Mat3A,
+    pub light: Light,
+    pub shadow: Option<&'a ShadowMap>,
+    pub time_seconds: f32,
+    pub list: &'a RenderList,
+}
+
+impl TileContext<'_> {
+    /// Resolve LOD once per instance. Split very large templates so that even
+    /// one cloud can occupy multiple workers without reordering equal depths.
+    pub fn schedule(&self, spans: &mut Vec<CloudSpan>) -> usize {
+        spans.clear();
+        // Each visible instance contributes at most a prefix and a shell.
+        spans.reserve(self.list.cloud_instances.len() * 2);
+        let mut scheduled = 0;
+        for (batch, b) in self.list.cloud_batches().iter().enumerate() {
+            let data = &b.cloud.data;
+            let total = data.spheres.len() as u32;
+            let pin_end = data.pinned_prefix.min(total);
+            for instance in b.instances.clone() {
+                let inst = self.list.cloud_instances[instance as usize];
+                let center = self
+                    .list
+                    .view
+                    .transform_point3(inst.transform_point(data.bounds.center));
+                let cz = -center.z;
+                let r = data.radius * inst.scale();
+                if cz + r <= self.near || cz - r >= self.far {
+                    continue;
+                }
+                let mut diam = r * self.fy * self.height as f32;
+                if !self.ortho {
+                    diam /= cz.max(self.near);
+                }
+                let (pins, shell, boost) = lod_counts(total, pin_end, data.lod_density, diam);
+                for (range, boost) in [(0..pins, 1.0), (pin_end..pin_end + shell, boost)] {
+                    scheduled += range.len();
+                    if !range.is_empty() {
+                        spans.push(CloudSpan {
+                            batch: batch as u32,
+                            instance,
+                            range,
+                            boost,
+                        });
+                    }
+                }
+            }
+        }
+        scheduled
+    }
+}
+
+impl ProjectionShard {
+    pub fn project(
+        &mut self,
+        ctx: &TileContext<'_>,
+        spans: &[CloudSpan],
+        mut skip: usize,
+        count: usize,
+    ) {
+        self.has_orbitals = false;
+        let num_tiles = (ctx.tiles_x * ctx.height.div_ceil(16)) as usize;
+        // Most bins are empty for sparse clouds. Allocate on first hit only.
+        self.bins.resize_with(num_tiles, Vec::new);
+        for bin in &mut self.bins {
+            bin.clear();
+        }
+        let mut left = count;
+        let wf = ctx.width as f32;
+        let hf = ctx.height as f32;
+        let (fx, fy, near) = (ctx.fx, ctx.fy, ctx.near);
+        for span in spans {
+            if skip >= span.range.len() {
+                skip -= span.range.len();
+                continue;
+            }
+            let start = span.range.start + skip as u32;
+            let n = left.min((span.range.end - start) as usize);
+            let inst = ctx.list.cloud_instances[span.instance as usize];
+            let src = ctx.list.cloud_batches[span.batch as usize].cloud.spheres();
+            for sphere_index in start..start + n as u32 {
+                let mut s = src[sphere_index as usize];
+                let w_center = inst.transform_point(s.center_vec());
+                s.radius = s.radius * inst.scale() * span.boost;
+                let r_core = s.core_radius();
+                let r_outer = s.outer_radius();
+                let c_view = ctx.list.view.transform_point3(w_center);
+                let cz = -c_view.z;
+                if r_outer <= 0.0 || cz + r_outer <= near || cz - r_outer >= ctx.far {
+                    continue;
+                }
+                let (bx_lo, bx_hi, by_lo, by_hi) = if ctx.ortho {
+                    (
+                        (c_view.x - r_outer) * fx,
+                        (c_view.x + r_outer) * fx,
+                        (c_view.y - r_outer) * fy,
+                        (c_view.y + r_outer) * fy,
+                    )
+                } else if cz > 2.0 * r_outer && cz - r_outer > near {
+                    // Unclipped tangent slopes. Near the eye, use the clipped
+                    // construction below rather than dividing by a small z²-r².
+                    let z2 = cz * cz - r_outer * r_outer;
+                    let inv = z2.recip();
+                    let bounds = |axis: f32, focal: f32| {
+                        let scale = inv * focal;
+                        let mid = axis * cz;
+                        let half = r_outer * (axis * axis + z2).sqrt();
+                        ((mid - half) * scale, (mid + half) * scale)
+                    };
+                    let (x0, x1) = bounds(c_view.x, fx);
+                    let (y0, y1) = bounds(c_view.y, fy);
+                    (x0, x1, y0, y1)
+                } else {
+                    let bx = perspective_axis_bounds(c_view.x, cz, r_outer, near) * fx;
+                    let by = perspective_axis_bounds(c_view.y, cz, r_outer, near) * fy;
+                    (bx.x, bx.y, by.x, by.y)
+                };
+                let px0 = (bx_lo * 0.5 + 0.5) * wf;
+                let px1 = (bx_hi * 0.5 + 0.5) * wf;
+                let py0 = (0.5 - by_hi * 0.5) * hf;
+                let py1 = (0.5 - by_lo * 0.5) * hf;
+                if px1 < 0.0 || px0 >= wf || py1 < 0.0 || py0 >= hf {
+                    continue;
+                }
+
+                // Inclusive center samples. Keep a guard for projection roundoff.
+                let guard = 8.0 * f32::EPSILON * wf.max(hf);
+                let x0 = (px0 - 0.5 - guard).ceil() as u32;
+                let y0 = (py0 - 0.5 - guard).ceil() as u32;
+                let x1 = ((px1 + 0.5 + guard) as u32).min(ctx.width);
+                let y1 = ((py1 + 0.5 + guard) as u32).min(ctx.height);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let front_z = (cz - r_core).max(near);
+                let front_rev_z = if ctx.ortho {
+                    (ctx.proj_z * (-front_z) + ctx.proj_w).clamp(0.0, 1.0)
+                } else {
+                    (-ctx.proj_z + ctx.proj_w / front_z).clamp(0.0, 1.0)
+                };
+                let (kind, _, opacity, _) = s.decode_orbital();
+                self.has_orbitals |= opacity > 0.0 && !matches!(kind, Orbital::None);
+                for ty in y0 / 16..=(y1 - 1) / 16 {
+                    for tx in x0 / 16..=(x1 - 1) / 16 {
+                        self.bins[(ty * ctx.tiles_x + tx) as usize].push(ProjectedSphere {
+                            c_view,
+                            radius: s.radius,
+                            front_rev_z,
+                            batch: span.batch,
+                            sphere_index,
+                            x0: x0.saturating_sub(tx * 16) as u8,
+                            y0: y0.saturating_sub(ty * 16) as u8,
+                            x1: (x1 - tx * 16).min(16) as u8,
+                            y1: (y1 - ty * 16).min(16) as u8,
+                        });
+                    }
+                }
+            }
+            left -= n;
+            if left == 0 {
+                break;
+            }
+            skip = 0;
+        }
+    }
 }
 
 /// Rasterize all extracted `RenderList::cloud_batches` into `canvas`, compositing with
@@ -42,276 +301,94 @@ pub fn render_spheres(
     if width == 0 || height == 0 || !list.has_clouds() {
         return;
     }
-    let wf = width as f32;
-    let hf = height as f32;
-    let tiles_x = width.div_ceil(16);
-    let tiles_y = height.div_ceil(16);
-    let num_tiles = (tiles_x * tiles_y) as usize;
 
-    let view = list.view_matrix();
-    let inv_view = view.inverse();
-    let inv_view_rot = inv_view.matrix3;
+    let inv_view = list.view_matrix().inverse();
     let proj = list.projection_matrix();
-    let fx = proj.x_axis.x;
-    let fy = proj.y_axis.y;
-    let proj_z = proj.z_axis.z;
-    let proj_w = proj.w_axis.z;
-    let near = list.near.max(1e-5);
-    let far = list.far.max(near + 1e-4);
-    let ortho = list.parallel().is_some();
-
-    let mut world_spheres: Vec<Sphere> = Vec::new();
-    let mut projected: Vec<ProjectedSphere> = Vec::new();
-    let mut tile_counts = vec![0u32; num_tiles];
-
-    for batch in list.cloud_batches() {
-        let data = &batch.cloud.data;
-        let src = &data.spheres;
-        if src.is_empty() {
-            continue;
-        }
-        let total = src.len() as u32;
-        for inst_idx in batch.instances.clone() {
-            let inst = list.cloud_instances[inst_idx as usize];
-            let scale = inst.scale();
-            let c_cloud = view.transform_point3(inst.transform_point(data.bounds.center));
-            let cz_cloud = -c_cloud.z;
-            let r_cloud = data.radius * scale;
-            if cz_cloud + r_cloud <= near || cz_cloud - r_cloud >= far {
-                continue;
-            }
-            let diam_px = if ortho {
-                r_cloud * fy * hf
-            } else {
-                r_cloud * fy * hf / cz_cloud.max(near)
-            };
-            let (pin_n, shell_n, rad_boost) =
-                lod_counts(total, data.pinned_prefix, data.lod_density, diam_px);
-            let pin_end = data.pinned_prefix.min(total);
-            let ranges = [
-                (0..pin_n, 1.0f32),
-                (pin_end..(pin_end + shell_n).min(total), rad_boost),
-            ];
-            for (range, boost) in ranges {
-                for local_idx in range {
-                    let s0 = src[local_idx as usize];
-                    let w_center = inst.transform_point(s0.center_vec());
-                    let s = Sphere {
-                        center: w_center.to_array(),
-                        radius: s0.radius * scale * boost,
-                        ..s0
-                    };
-                    let r_core = s.core_radius();
-                    let r_outer = s.outer_radius();
-                    if r_outer <= 0.0 {
-                        continue;
-                    }
-                    let c_view = view.transform_point3(w_center);
-                    let cz = -c_view.z;
-                    if cz + r_outer <= near || cz - r_outer >= far {
-                        continue;
-                    }
-                    let (bx_lo, bx_hi, by_lo, by_hi) = if ortho {
-                        (
-                            (c_view.x - r_outer) * fx,
-                            (c_view.x + r_outer) * fx,
-                            (c_view.y - r_outer) * fy,
-                            (c_view.y + r_outer) * fy,
-                        )
-                    } else {
-                        let bx = perspective_axis_bounds(c_view.x, cz, r_outer, near) * fx;
-                        let by = perspective_axis_bounds(c_view.y, cz, r_outer, near) * fy;
-                        (bx.x, bx.y, by.x, by.y)
-                    };
-                    let px0 = (bx_lo * 0.5 + 0.5) * wf;
-                    let px1 = (bx_hi * 0.5 + 0.5) * wf;
-                    let py0 = (0.5 - by_hi * 0.5) * hf;
-                    let py1 = (0.5 - by_lo * 0.5) * hf;
-                    if px1 < 0.0 || px0 >= wf || py1 < 0.0 || py0 >= hf {
-                        continue;
-                    }
-                    let cx0 = px0.clamp(0.0, wf - 1.0);
-                    let cx1 = px1.clamp(0.0, wf - 1.0);
-                    let cy0 = py0.clamp(0.0, hf - 1.0);
-                    let cy1 = py1.clamp(0.0, hf - 1.0);
-                    let tx0 = (cx0 as u32) >> 4;
-                    let ty0 = (cy0 as u32) >> 4;
-                    let tx1 = ((cx1 as u32) >> 4).min(tiles_x - 1);
-                    let ty1 = ((cy1 as u32) >> 4).min(tiles_y - 1);
-
-                    let scx = 0.5 * (px0 + px1);
-                    let scy = 0.5 * (py0 + py1);
-                    let rx = 0.5 * (px1 - px0) + 0.5;
-                    let ry = 0.5 * (py1 - py0) + 0.5;
-                    let inv_rx2 = 1.0 / (rx * rx).max(1.0);
-                    let inv_ry2 = 1.0 / (ry * ry).max(1.0);
-
-                    let front_z = (cz - r_core).max(near);
-                    let front_rev_z = if ortho {
-                        (proj_z * (-front_z) + proj_w).clamp(0.0, 1.0)
-                    } else {
-                        (-proj_z + proj_w / front_z).clamp(0.0, 1.0)
-                    };
-                    let (kind, _, opacity, _) = s.decode_orbital();
-                    let has_orbital = opacity > 0.0 && !matches!(kind, Orbital::None);
-
-                    for ty in ty0..=ty1 {
-                        for tx in tx0..=tx1 {
-                            tile_counts[(ty * tiles_x + tx) as usize] += 1;
-                        }
-                    }
-                    let sphere_index = world_spheres.len() as u32;
-                    world_spheres.push(s);
-                    projected.push(ProjectedSphere {
-                        c_view,
-                        r_core,
-                        inv_r_core: if r_core > 0.0 { 1.0 / r_core } else { 0.0 },
-                        r_outer,
-                        front_rev_z,
-                        sphere_index,
-                        has_orbital,
-                        scx,
-                        scy,
-                        inv_rx2,
-                        inv_ry2,
-                        tx0,
-                        ty0,
-                        tx1,
-                        ty1,
-                    });
-                }
-            }
-        }
-    }
-
-    if projected.is_empty() {
-        return;
-    }
-
-    let mut tile_offsets = vec![0usize; num_tiles + 1];
-    let mut sum = 0usize;
-    for (t, &c) in tile_counts.iter().enumerate() {
-        tile_offsets[t] = sum;
-        sum += c as usize;
-    }
-    tile_offsets[num_tiles] = sum;
-    let mut tile_bins = vec![0u32; sum];
-    let mut cursors = tile_offsets[..num_tiles].to_vec();
-
-    for (p_idx, ps) in projected.iter().enumerate() {
-        for ty in ps.ty0..=ps.ty1 {
-            for tx in ps.tx0..=ps.tx1 {
-                let tid = (ty * tiles_x + tx) as usize;
-                let dst = cursors[tid];
-                cursors[tid] = dst + 1;
-                tile_bins[dst] = p_idx as u32;
-            }
-        }
-    }
-
-    let workers = if sum >= 1024 {
-        thread::available_parallelism()
-            .map(NonZero::get)
-            .unwrap_or(1)
-            .min(tiles_y as usize)
-            .max(1)
-    } else {
-        1
-    };
-    let rows_per_worker = (tiles_y as usize).div_ceil(workers);
-    let band_px = rows_per_worker * 16 * width as usize;
-
     let ctx = TileContext {
         width,
         height,
-        tiles_x,
-        fx,
-        fy,
-        proj_z,
-        proj_w,
-        near,
-        ortho,
+        tiles_x: width.div_ceil(16),
+        fx: proj.x_axis.x,
+        fy: proj.y_axis.y,
+        proj_z: proj.z_axis.z,
+        proj_w: proj.w_axis.z,
+        near: list.near.max(1e-5),
+        far: list.far.max(list.near.max(1e-5) + 1e-4),
+        ortho: list.parallel().is_some(),
         eye: list.eye(),
         parallel: list.parallel(),
         inv_view,
-        inv_view_rot,
+        inv_view_rot: inv_view.matrix3,
         light,
         shadow,
         time_seconds,
-        spheres: &world_spheres,
-        projected: &projected,
-        tile_offsets: &tile_offsets,
-        tile_bins: &tile_bins,
+        list,
     };
-
-    if workers <= 1 {
+    let workers = canvas.cloud_scratch.workers();
+    let CloudScratch { spans, shards, .. } = &mut canvas.cloud_scratch;
+    let count = ctx.schedule(spans);
+    if count == 0 {
+        return;
+    }
+    let parallel = count >= 4096;
+    // A few chunks per worker balance projection on asymmetric CPUs. Keep
+    // small clouds serial and cap the number of bin tables retained per frame.
+    let grain = if parallel {
+        count.div_ceil(workers * 3).max(4096)
+    } else {
+        count
+    };
+    let jobs = count.div_ceil(grain);
+    if shards.len() < jobs {
+        shards.resize_with(jobs, ProjectionShard::default);
+    }
+    let shards = &mut shards[..jobs];
+    run_jobs(shards.iter_mut().enumerate(), workers, |(i, shard)| {
+        shard.project(&ctx, spans, i * grain, grain.min(count - i * grain));
+    });
+    // A handful of large spheres can still cover thousands of tiles.
+    if parallel || shards[0].bins.iter().map(Vec::len).sum::<usize>() >= 1024 {
+        let row = width as usize * 16;
+        let bands = canvas
+            .depth
+            .values
+            .chunks_mut(row)
+            .zip(canvas.pixels.chunks_mut(row * 3))
+            .enumerate();
+        run_jobs(bands, workers, |(y, (depth, pixels))| {
+            rasterize_tile_band(&ctx, shards, y as u32, y as u32 + 1, depth, pixels);
+        });
+    } else {
         rasterize_tile_band(
             &ctx,
+            shards,
             0,
-            tiles_y,
-            0,
+            height.div_ceil(16),
             &mut canvas.depth.values,
             &mut canvas.pixels,
         );
-    } else {
-        let depth_chunks = canvas.depth.values.chunks_mut(band_px);
-        let pixel_chunks = canvas.pixels.chunks_mut(band_px * 3);
-        thread::scope(|scope| {
-            for (band_idx, (d_slice, p_slice)) in depth_chunks.zip(pixel_chunks).enumerate() {
-                let ty_start = (band_idx * rows_per_worker) as u32;
-                let ty_end =
-                    ((band_idx + 1) * rows_per_worker as usize).min(tiles_y as usize) as u32;
-                let y_base = ty_start * 16;
-                let ctx_ref = &ctx;
-                scope.spawn(move || {
-                    rasterize_tile_band(ctx_ref, ty_start, ty_end, y_base, d_slice, p_slice);
-                });
-            }
-        });
     }
-}
-
-pub struct TileContext<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub tiles_x: u32,
-    pub fx: f32,
-    pub fy: f32,
-    pub proj_z: f32,
-    pub proj_w: f32,
-    pub near: f32,
-    pub ortho: bool,
-    pub eye: Vec3,
-    pub parallel: Option<Vec3>,
-    pub inv_view: glam::Affine3A,
-    pub inv_view_rot: Mat3A,
-    pub light: Light,
-    pub shadow: Option<&'a ShadowMap>,
-    pub time_seconds: f32,
-    pub spheres: &'a [Sphere],
-    pub projected: &'a [ProjectedSphere],
-    pub tile_offsets: &'a [usize],
-    pub tile_bins: &'a [u32],
 }
 
 pub fn rasterize_tile_band(
     ctx: &TileContext<'_>,
+    shards: &[ProjectionShard],
     ty_start: u32,
     ty_end: u32,
-    y_base: u32,
     depth_band: &mut [f32],
     pixel_band: &mut [u8],
 ) {
+    let y_base = ty_start * 16;
     let w_usize = ctx.width as usize;
     let inv_w = 1.0 / ctx.width as f32;
     let inv_h = 1.0 / ctx.height as f32;
     let inv_fx = 1.0 / ctx.fx;
     let inv_fy = 1.0 / ctx.fy;
 
+    let mut rays = [Vec3::ZERO; 256];
     let mut tile_z = [0.0f32; 256];
-    let mut tile_id = [u32::MAX; 256];
+    let mut tile_id = [None; 256];
     let mut tile_hit_p = [Vec3::ZERO; 256];
-    let mut tile_hit_n = [Vec3::ZERO; 256];
     let mut tile_glow = [Vec3::ZERO; 256];
 
     for ty in ty_start..ty_end {
@@ -319,11 +396,10 @@ pub fn rasterize_tile_band(
         let py1 = (py0 + 16).min(ctx.height);
         for tx in 0..ctx.tiles_x {
             let tid = (ty * ctx.tiles_x + tx) as usize;
-            let start = ctx.tile_offsets[tid];
-            let end = ctx.tile_offsets[tid + 1];
-            if start == end {
+            if shards.iter().all(|shard| shard.bins[tid].is_empty()) {
                 continue;
             }
+
             let px0 = tx * 16;
             let px1 = (px0 + 16).min(ctx.width);
             let tw = (px1 - px0) as usize;
@@ -334,32 +410,31 @@ pub fn rasterize_tile_band(
                 let row_off = ((py0 + ly as u32 - y_base) as usize) * w_usize + px0 as usize;
                 for lx in 0..tw {
                     let z = depth_band[row_off + lx];
+                    let px = px0 + lx as u32;
+                    let py = py0 + ly as u32;
+                    let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
+                    let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
+                    let ray = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0);
+                    rays[ly * 16 + lx] = if ctx.ortho { ray } else { ray.normalize() };
                     tile_z[ly * 16 + lx] = z;
-                    tile_id[ly * 16 + lx] = u32::MAX;
+                    tile_id[ly * 16 + lx] = None;
                     tile_glow[ly * 16 + lx] = Vec3::ZERO;
                     tile_min_z = tile_min_z.min(z);
                 }
             }
 
             // Opaque analytical cores with per-tile Reverse-Z Hi-Z early reject
-            let mut any_orbital = false;
-            for &p_idx in &ctx.tile_bins[start..end] {
-                let ps = &ctx.projected[p_idx as usize];
-                any_orbital |= ps.has_orbital;
-                if ps.r_core <= 0.0 || ps.front_rev_z <= tile_min_z {
+            for ps in shards.iter().flat_map(|s| &s.bins[tid]) {
+                if ps.radius <= 0.0 || ps.front_rev_z <= tile_min_z {
                     continue;
                 }
-                let r2 = ps.r_core * ps.r_core;
-                for ly in 0..th {
-                    let py = py0 + ly as u32;
-                    let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
-                    for lx in 0..tw {
-                        let px = px0 + lx as u32;
-                        let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
+                let r2 = ps.radius * ps.radius;
+                for ly in ps.y0 as usize..ps.y1 as usize {
+                    for lx in ps.x0 as usize..ps.x1 as usize {
                         let local_i = ly * 16 + lx;
                         let hit = if ctx.ortho {
-                            let ox = ndc_x * inv_fx;
-                            let oy = ndc_y * inv_fy;
+                            let ox = rays[local_i].x;
+                            let oy = rays[local_i].y;
                             let dx = ox - ps.c_view.x;
                             let dy = oy - ps.c_view.y;
                             let disc = r2 - (dx * dx + dy * dy);
@@ -376,7 +451,7 @@ pub fn rasterize_tile_band(
                                 None
                             }
                         } else {
-                            let d = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0).normalize();
+                            let d = rays[local_i];
                             let b = ps.c_view.dot(d);
                             let o_perp = ps.c_view - b * d;
                             let disc = r2 - o_perp.length_squared();
@@ -398,37 +473,39 @@ pub fn rasterize_tile_band(
                             && rev_z > tile_z[local_i]
                         {
                             tile_z[local_i] = rev_z;
-                            tile_id[local_i] = ps.sphere_index;
+                            tile_id[local_i] = Some(ps);
                             tile_hit_p[local_i] = p_view;
-                            tile_hit_n[local_i] = (p_view - ps.c_view) * ps.inv_r_core;
                         }
                     }
                 }
             }
 
             // Closed-form GTO quantum orbital glow pass (perspective, depth-tested like GPU Early-Z)
-            if any_orbital && !ctx.ortho {
-                for &p_idx in &ctx.tile_bins[start..end] {
-                    let ps = &ctx.projected[p_idx as usize];
-                    if !ps.has_orbital {
+            if !ctx.ortho {
+                for ps in shards
+                    .iter()
+                    .filter(|s| s.has_orbitals)
+                    .flat_map(|s| &s.bins[tid])
+                {
+                    if ps.source(ctx.list).orbital == 0 {
                         continue;
                     }
-                    let front_orb_z = (-ps.c_view.z - ps.r_outer).max(ctx.near);
+                    let sphere = Sphere {
+                        radius: ps.radius,
+                        ..*ps.source(ctx.list)
+                    };
+                    let front_orb_z = (-ps.c_view.z - sphere.outer_radius()).max(ctx.near);
                     let orb_rev_z = (-ctx.proj_z + ctx.proj_w / front_orb_z).clamp(0.0, 1.0);
-                    let sphere = &ctx.spheres[ps.sphere_index as usize];
-                    for ly in 0..th {
-                        let py = py0 + ly as u32;
-                        let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
-                        for lx in 0..tw {
+
+                    for ly in ps.y0 as usize..ps.y1 as usize {
+                        for lx in ps.x0 as usize..ps.x1 as usize {
                             let local_i = ly * 16 + lx;
                             if orb_rev_z <= tile_z[local_i] {
                                 continue;
                             }
-                            let px = px0 + lx as u32;
-                            let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
-                            let d = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0).normalize();
+                            let d = rays[local_i];
                             let (g, _) = eval_orbital_glow(
-                                sphere,
+                                &sphere,
                                 ps.c_view,
                                 d,
                                 ctx.inv_view_rot,
@@ -447,17 +524,17 @@ pub fn rasterize_tile_band(
                     let local_i = ly * 16 + lx;
                     let sid = tile_id[local_i];
                     let glow = tile_glow[local_i];
-                    if sid == u32::MAX && glow.length_squared() <= 1e-6 {
+                    if sid.is_none() && glow.length_squared() <= 1e-6 {
                         continue;
                     }
                     let dst = row_off + lx;
-                    if sid != u32::MAX {
+                    if let Some(ps) = sid {
                         depth_band[dst] = tile_z[local_i];
-                        let s = &ctx.spheres[sid as usize];
+                        let s = ps.source(ctx.list);
                         let p_world = ctx.inv_view.transform_point3(tile_hit_p[local_i]);
                         let n_world = ctx
                             .inv_view_rot
-                            .mul_vec3(tile_hit_n[local_i])
+                            .mul_vec3((tile_hit_p[local_i] - ps.c_view) * (1.0 / ps.radius))
                             .normalize_or_zero();
                         let v = ctx
                             .parallel

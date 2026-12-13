@@ -1,0 +1,134 @@
+//! A single instanced draw for native-pass overlays. Coordinates in physical
+//! pixels from the top left, colors in linear RGBA8. No texture or font uploads.
+use crate::gpu::{DEPTH_FORMAT, wgpu as w};
+use font8x8::legacy::BASIC_LEGACY;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Glyph {
+    rect: [f32; 4],
+    color: [u8; 4],
+    rows: [u32; 2],
+}
+
+pub struct Hud {
+    pipeline: w::RenderPipeline,
+    buffer: Option<w::Buffer>,
+    glyphs: Vec<Glyph>,
+    pixel: [f32; 2],
+}
+impl Hud {
+    pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        let source = include_str!(concat!(env!("OUT_DIR"), "/hud.wgsl"));
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("vela hud"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: Some("vela hud"),
+            layout: None,
+            vertex: w::VertexState {
+                module: &module,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[Some(w::VertexBufferLayout {
+                    array_stride: size_of::<Glyph>() as u64,
+                    step_mode: w::VertexStepMode::Instance,
+                    attributes: &w::vertex_attr_array![0=>Float32x4,1=>Unorm8x4,2=>Uint32x2],
+                })],
+            },
+            fragment: Some(w::FragmentState {
+                module: &module,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(w::ColorTargetState {
+                    format,
+                    blend: Some(w::BlendState::ALPHA_BLENDING),
+                    write_mask: w::ColorWrites::ALL,
+                })],
+            }),
+            primitive: w::PrimitiveState {
+                topology: w::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: Some(w::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(w::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            buffer: None,
+            glyphs: Vec::new(),
+            pixel: [0.; 2],
+        }
+    }
+    pub fn begin(&mut self, width: u32, height: u32) {
+        self.glyphs.clear();
+        self.pixel = [2. / width.max(1) as f32, -2. / height.max(1) as f32];
+    }
+    fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
+        let [dx, dy] = self.pixel;
+        self.glyphs.push(Glyph {
+            rect: [x * dx - 1., y * dy + 1., w * dx, h * dy],
+            color,
+            rows,
+        });
+    }
+    pub fn rect(&mut self, rect: [f32; 4], color: [u8; 4]) {
+        self.push(rect, color, [u32::MAX; 2]);
+    }
+    /// ASCII bitmap text. `scale` is the pixel size per font texel.
+    pub fn text(&mut self, origin: [f32; 2], scale: f32, color: [u8; 4], text: &str) {
+        let [mut x, mut y] = origin;
+        let side = scale * 8.;
+        for c in text.chars() {
+            if c == '\n' {
+                x = origin[0];
+                y += scale * 11.;
+                continue;
+            }
+            if c != ' ' {
+                let bits = BASIC_LEGACY
+                    .get(c as usize)
+                    .unwrap_or(&BASIC_LEGACY[b'?' as usize]);
+                let &[lo, hi] = bits.as_chunks::<4>().0 else {
+                    unreachable!()
+                };
+                self.push(
+                    [x, y, side, side],
+                    color,
+                    [u32::from_le_bytes(lo), u32::from_le_bytes(hi)],
+                );
+            }
+            x += side;
+        }
+    }
+    /// Upload and append to a Vela color pass. Submit before drawing again.
+    pub fn draw(&mut self, device: &w::Device, queue: &w::Queue, pass: &mut w::RenderPass<'_>) {
+        if self.glyphs.is_empty() {
+            return;
+        }
+        let bytes = bytemuck::cast_slice(&self.glyphs);
+        let len = bytes.len() as u64;
+        if self.buffer.as_ref().is_none_or(|b| b.size() < len) {
+            self.buffer = Some(device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela glyphs"),
+                size: len.next_power_of_two(),
+                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.buffer.as_ref().unwrap();
+        queue.write_buffer(buffer, 0, bytes);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        pass.draw(0..4, 0..self.glyphs.len() as u32);
+    }
+}

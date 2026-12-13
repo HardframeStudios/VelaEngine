@@ -1,0 +1,10 @@
+# Vela — mandatory rules
+
+- **Speed comes first.** Benchmark hot paths before and after changes. Use any measured optimization, including custom allocators, SIMD, assembly or `unsafe`. Document safety invariants and provide portable fallbacks. Keep builds fast.
+- **One technology = one Rust crate.** Keep the core in one crate. Gate optional capabilities and dependencies behind additive Cargo features. Preserve `--no-default-features`.
+- **Open, Three.js-style API.** Favor scene graphs, composable objects and fluent methods. Make every engine type, field, function and method publicly reachable. No private or crate-only APIs. Expose native handles and hooks directly.
+- **No `unwrap()` or `expect()`**, including in tests, examples and build scripts. Propagate errors with `?` or handle them explicitly.
+- **1,000 lines maximum per production file.** Split by responsibility before exceeding the limit.
+- **WESL only** for authored GPU shaders. Compile at build time.
+- **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential automated checks in separate integration crates under `tests/`.
+- Before finishing, run formatting, Clippy, affected feature combinations and relevant examples. Report results and measured performance changes.

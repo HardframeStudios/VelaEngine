@@ -1,0 +1,435 @@
+//! Object hierarchy and open-ended, dense component columns.
+use crate::store::Stores;
+use glam::{Affine3A, Mat3, Quat, Vec3};
+use std::{
+    fmt,
+    num::NonZeroU32,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+/// An opaque identity scoped to one scene. Safe to keep across despawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Object {
+    scene: NonZeroU32,
+    slot: u32,
+    generation: u32,
+}
+impl Object {
+    pub(crate) fn index(self) -> usize {
+        self.slot as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneError {
+    Missing(Object),
+    Cycle,
+}
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(id) => write!(f, "stale or foreign object {id:?}"),
+            Self::Cycle => write!(f, "parenting would create a cycle"),
+        }
+    }
+}
+impl std::error::Error for SceneError {}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub position: Vec3,
+    /// Unit quaternion. Use radians with `Quat::from_rotation_y`, etc.
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        position: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            position: Vec3::new(x, y, z),
+            ..Self::IDENTITY
+        }
+    }
+    /// Aim local -Z at a target in parent space. Coincident points leave rotation unchanged.
+    pub fn look_at(&mut self, target: Vec3, up: Vec3) {
+        let Some(back) = (self.position - target).try_normalize() else {
+            return;
+        };
+        let right = up
+            .cross(back)
+            .try_normalize()
+            .unwrap_or_else(|| back.any_orthonormal_vector());
+        self.rotation =
+            Quat::from_mat3(&Mat3::from_cols(right, back.cross(right), back)).normalize();
+    }
+    pub fn affine(self) -> Affine3A {
+        Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.position)
+    }
+}
+
+struct Node {
+    generation: u32,
+    live: bool,
+    name: String,
+    parent: Option<Object>,
+    children: Vec<Object>,
+    sibling: usize,
+    local: Transform,
+    world: Affine3A,
+    visible: bool,
+    inherited: bool,
+    dirty: bool,
+}
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<Node>,
+    dirty: Vec<Object>,
+    stack: Vec<Object>,
+}
+impl Graph {
+    fn node(&self, id: Object) -> Option<&Node> {
+        self.nodes
+            .get(id.index())
+            .filter(|n| n.live && n.generation == id.generation)
+    }
+    // Invariant: if a node is dirty its entire subtree is already queued.
+    // Traversing just the newly appended tail makes overlapping edits cheap.
+    fn mark(&mut self, id: Object) {
+        if self.nodes[id.index()].dirty {
+            return;
+        }
+        let mut cursor = self.dirty.len();
+        self.dirty.push(id);
+        while cursor < self.dirty.len() {
+            let index = self.dirty[cursor].index();
+            self.nodes[index].dirty = true;
+            for &child in &self.nodes[index].children {
+                if !self.nodes[child.index()].dirty {
+                    self.dirty.push(child)
+                }
+            }
+            cursor += 1;
+        }
+    }
+    fn detach(&mut self, id: Object) {
+        let n = &mut self.nodes[id.index()];
+        let Some(parent) = n.parent.take() else {
+            return;
+        };
+        let slot = n.sibling;
+        let siblings = &mut self.nodes[parent.index()].children;
+        siblings.swap_remove(slot);
+        if let Some(&other) = siblings.get(slot) {
+            self.nodes[other.index()].sibling = slot;
+        }
+    }
+    fn attach(&mut self, id: Object, parent: Object) {
+        let children = &mut self.nodes[parent.index()].children;
+        let slot = children.len();
+        children.push(id);
+        let n = &mut self.nodes[id.index()];
+        n.parent = Some(parent);
+        n.sibling = slot;
+    }
+    fn sync(&mut self) -> usize {
+        let mut count = 0;
+        for i in 0..self.dirty.len() {
+            let mut next = Some(self.dirty[i]);
+            // A child may have been edited before its parent. Resolve the chain once.
+            while let Some(id) = next {
+                let Some(n) = self.node(id).filter(|n| n.dirty) else {
+                    break;
+                };
+                next = n.parent;
+                self.stack.push(id);
+            }
+            while let Some(id) = self.stack.pop() {
+                let n = &self.nodes[id.index()];
+                let mut world = n.local.affine();
+                let mut visible = n.visible;
+                if let Some(parent) = n.parent {
+                    let p = &self.nodes[parent.index()];
+                    world = p.world * world;
+                    visible &= p.inherited;
+                }
+                let n = &mut self.nodes[id.index()];
+                n.world = world;
+                n.inherited = visible;
+                n.dirty = false;
+                count += 1;
+            }
+        }
+        self.dirty.clear();
+        count
+    }
+}
+
+pub struct Scene {
+    id: NonZeroU32,
+    graph: Graph,
+    free: Vec<u32>,
+    len: usize,
+    pub(crate) components: Stores,
+}
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Scene {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
+            .expect("scene ids exhausted");
+        Self {
+            id: NonZeroU32::new(id).unwrap(),
+            graph: Graph::default(),
+            free: vec![],
+            len: 0,
+            components: Stores::default(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        self.graph
+            .nodes
+            .reserve(additional.saturating_sub(self.free.len()));
+        self.graph.dirty.reserve(additional);
+    }
+    pub fn contains(&self, id: Object) -> bool {
+        id.scene == self.id && self.graph.node(id).is_some()
+    }
+    fn node(&self, id: Object) -> Result<&Node, SceneError> {
+        if id.scene == self.id
+            && let Some(n) = self.graph.node(id)
+        {
+            return Ok(n);
+        }
+        Err(SceneError::Missing(id))
+    }
+    pub fn spawn(&mut self, name: impl Into<String>) -> Object {
+        let name = name.into();
+        let slot = if let Some(slot) = self.free.pop() {
+            let n = &mut self.graph.nodes[slot as usize];
+            n.live = true;
+            n.name = name;
+            n.visible = true;
+            n.local = Transform::IDENTITY;
+            n.dirty = true;
+            slot
+        } else {
+            let slot = u32::try_from(self.graph.nodes.len()).expect("object slots exhausted");
+            self.graph.nodes.push(Node {
+                generation: 0,
+                live: true,
+                name,
+                parent: None,
+                children: vec![],
+                sibling: 0,
+                local: Transform::IDENTITY,
+                world: Affine3A::IDENTITY,
+                visible: true,
+                inherited: true,
+                dirty: true,
+            });
+            slot
+        };
+        let id = Object {
+            scene: self.id,
+            slot,
+            generation: self.graph.nodes[slot as usize].generation,
+        };
+        self.graph.dirty.push(id);
+        self.len += 1;
+        id
+    }
+    pub fn add(&mut self, name: impl Into<String>) -> Builder<'_> {
+        let id = self.spawn(name);
+        Builder { scene: self, id }
+    }
+    /// Validate first, then create and attach in O(1), even for deep hierarchies.
+    pub fn child(
+        &mut self,
+        parent: Object,
+        name: impl Into<String>,
+    ) -> Result<Builder<'_>, SceneError> {
+        self.node(parent)?;
+        let id = self.spawn(name);
+        self.graph.attach(id, parent);
+        Ok(Builder { scene: self, id })
+    }
+    pub fn name(&self, id: Object) -> Option<&str> {
+        Some(&self.node(id).ok()?.name)
+    }
+    pub fn find(&self, name: &str) -> Option<Object> {
+        self.graph
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.live && n.name == name)
+            .map(|(slot, n)| Object {
+                slot: slot as u32,
+                generation: n.generation,
+                scene: self.id,
+            })
+    }
+    pub fn parent(&self, id: Object) -> Result<Option<Object>, SceneError> {
+        Ok(self.node(id)?.parent)
+    }
+    pub fn children(&self, id: Object) -> Result<&[Object], SceneError> {
+        Ok(&self.node(id)?.children)
+    }
+    /// Keep local TRS. No mutation on error. `None` moves to the scene root.
+    pub fn set_parent(&mut self, id: Object, parent: Option<Object>) -> Result<(), SceneError> {
+        if self.node(id)?.parent == parent {
+            return Ok(());
+        }
+        let mut p = parent;
+        while let Some(a) = p {
+            if a == id {
+                return Err(SceneError::Cycle);
+            }
+            p = self.node(a)?.parent;
+        }
+        self.graph.detach(id);
+        if let Some(p) = parent {
+            self.graph.attach(id, p)
+        }
+        self.graph.mark(id);
+        Ok(())
+    }
+    /// Despawn the entire subtree. Slot generations never wrap.
+    pub fn remove(&mut self, id: Object) -> Result<usize, SceneError> {
+        self.node(id)?;
+        self.graph.detach(id);
+        let before = self.len;
+        self.graph.stack.push(id);
+        while let Some(id) = self.graph.stack.pop() {
+            let n = &mut self.graph.nodes[id.index()];
+            self.graph.stack.append(&mut n.children);
+            n.parent = None;
+            n.name = String::new();
+            n.live = false;
+            self.len -= 1;
+            if let Some(g) = n.generation.checked_add(1) {
+                n.generation = g;
+                self.free.push(id.slot)
+            }
+            self.components.erase(id);
+        }
+        Ok(before - self.len)
+    }
+    pub fn transform(&self, id: Object) -> Result<&Transform, SceneError> {
+        Ok(&self.node(id)?.local)
+    }
+    pub fn transform_mut(&mut self, id: Object) -> Result<&mut Transform, SceneError> {
+        self.node(id)?;
+        self.graph.mark(id);
+        Ok(&mut self.graph.nodes[id.index()].local)
+    }
+    pub fn set_visible(&mut self, id: Object, visible: bool) -> Result<(), SceneError> {
+        if self.node(id)?.visible != visible {
+            self.graph.nodes[id.index()].visible = visible;
+            self.graph.mark(id);
+        }
+        Ok(())
+    }
+    /// Refresh inherited visibility and matrices. Returns number of recomputed nodes.
+    pub fn update_world(&mut self) -> usize {
+        self.graph.sync()
+    }
+    pub fn is_dirty(&self) -> bool {
+        !self.graph.dirty.is_empty()
+    }
+    /// Returns `None` for stale, foreign or not-yet-updated objects.
+    pub fn world_matrix(&self, id: Object) -> Option<Affine3A> {
+        let n = self.node(id).ok()?;
+        (!n.dirty).then_some(n.world)
+    }
+    pub fn is_visible(&self, id: Object) -> bool {
+        self.node(id).is_ok_and(|n| !n.dirty && n.inherited)
+    }
+    pub fn insert<T: 'static>(&mut self, id: Object, value: T) -> Result<Option<T>, SceneError> {
+        self.node(id)?;
+        Ok(self.components.insert(id, value))
+    }
+    pub fn take<T: 'static>(&mut self, id: Object) -> Option<T> {
+        self.components.get_mut::<T>()?.remove(id)
+    }
+    pub fn get<T: 'static>(&self, id: Object) -> Option<&T> {
+        self.components.get::<T>()?.get(id)
+    }
+    pub fn get_mut<T: 'static>(&mut self, id: Object) -> Option<&mut T> {
+        self.components.get_mut::<T>()?.get_mut(id)
+    }
+    pub fn iter<T: 'static>(&self) -> impl Iterator<Item = (Object, &T)> {
+        self.components
+            .get::<T>()
+            .into_iter()
+            .flat_map(|c| c.ids.iter().copied().zip(&c.values))
+    }
+    pub fn iter_mut<T: 'static>(&mut self) -> impl Iterator<Item = (Object, &mut T)> {
+        self.components
+            .get_mut::<T>()
+            .into_iter()
+            .flat_map(|c| c.ids.iter().copied().zip(&mut c.values))
+    }
+    /// One type lookup for the entire loop; no per-object hash probes.
+    pub fn animate<T: 'static>(&mut self, mut visit: impl FnMut(Object, &mut Transform, &mut T)) {
+        if let Some(col) = self.components.get_mut::<T>() {
+            for (&id, value) in col.ids.iter().zip(&mut col.values) {
+                self.graph.mark(id);
+                visit(id, &mut self.graph.nodes[id.index()].local, value);
+            }
+        }
+    }
+}
+
+/// Fluent edits on a freshly created object. Creation is immediate, not deferred.
+pub struct Builder<'a> {
+    scene: &'a mut Scene,
+    id: Object,
+}
+impl Builder<'_> {
+    fn local(&mut self) -> &mut Transform {
+        &mut self.scene.graph.nodes[self.id.index()].local
+    }
+    pub fn at(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.local().position = Vec3::new(x, y, z);
+        self
+    }
+    pub fn scale(mut self, v: Vec3) -> Self {
+        self.local().scale = v;
+        self
+    }
+    pub fn rotate(mut self, q: Quat) -> Self {
+        self.local().rotation = q;
+        self
+    }
+    pub fn look_at(mut self, target: Vec3) -> Self {
+        self.local().look_at(target, Vec3::Y);
+        self
+    }
+    pub fn with<T: 'static>(self, component: T) -> Self {
+        self.scene.components.insert(self.id, component);
+        self
+    }
+    pub fn id(self) -> Object {
+        self.id
+    }
+}

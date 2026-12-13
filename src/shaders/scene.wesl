@@ -1,0 +1,85 @@
+import package::lighting::tonemap;
+@if(reef) import package::water::{caustics, scatter};
+
+struct Frame {
+    clip: mat4x4f,
+    shadow: mat4x4f,
+    eye: vec4f,
+    parallel: vec4f,
+    sun: vec4f,
+    radiance: vec4f,
+    sky: vec4f,
+    ground: vec4f,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+
+struct Input {
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) a: vec4f,
+    @location(3) b: vec4f,
+    @location(4) c: vec4f,
+    @location(5) base: vec4f,
+    @location(6) glow: vec4f,
+}
+struct Fragment {
+    @builtin(position) clip: vec4f,
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) @interpolate(flat) base: vec4f,
+    @location(3) @interpolate(flat) glow: vec4f,
+}
+fn world(i: Input) -> vec3f {
+    let p = vec4f(i.p, 1.0);
+    return vec3f(dot(i.a,p), dot(i.b,p), dot(i.c,p));
+}
+@vertex fn depth(i: Input) -> @builtin(position) vec4f {
+    return frame.shadow * vec4f(world(i), 1.0);
+}
+@vertex fn vertex(i: Input) -> Fragment {
+    let p = world(i);
+    // Rows of the cofactor matrix; the sign also handles reflected transforms.
+    let x = cross(i.b.xyz, i.c.xyz);
+    let y = cross(i.c.xyz, i.a.xyz);
+    let z = cross(i.a.xyz, i.b.xyz);
+    let n = normalize(vec3f(dot(x,i.n),dot(y,i.n),dot(z,i.n))) * sign(dot(x,i.a.xyz));
+    return Fragment(frame.clip * vec4f(p,1.0), p, n, i.base, i.glow);
+}
+fn visibility(p: vec3f, nl: f32) -> f32 {
+    if frame.sun.w == 0.0 { return 1.0; }
+    let q = frame.shadow * vec4f(p,1.0);
+    let ndc = q.xyz / q.w;
+    if any(abs(ndc.xy) > vec2f(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 { return 1.0; }
+    let uv = ndc.xy * vec2f(0.5,-0.5) + 0.5;
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, ndc.z + frame.sun.w * (2.0 - nl));
+}
+@fragment fn fragment(i: Fragment) -> @location(0) vec4f {
+    let metal = i.base.w;
+    let rough = i.glow.w;
+    let n = normalize(i.n);
+    let v = normalize(select(frame.eye.xyz - i.p, frame.parallel.xyz, frame.parallel.w > 0.0));
+    let l = frame.sun.xyz;
+    let h = normalize(v + l);
+    let nl = max(dot(n,l), 0.0);
+    let nv = max(dot(n,v), 0.001);
+    let nh = max(dot(n,h), 0.0);
+    let a2 = rough * rough * rough * rough;
+    let denom = nh * nh * (a2 - 1.0) + 1.0;
+    let d = a2 / (3.14159265 * denom * denom);
+    let smith = 0.5 / max(nl * sqrt(nv*nv*(1.0-a2)+a2) + nv * sqrt(nl*nl*(1.0-a2)+a2),0.00001);
+    let f0 = mix(vec3f(0.04), i.base.rgb, metal);
+    let f = mix(f0,vec3f(1.0),pow(1.0-clamp(dot(v,h),0.0,1.0),5.0));
+    let diffuse = i.base.rgb * (1.0-metal) * (1.0-f);
+    let direct = (diffuse/3.14159265 + f*d*smith) * frame.radiance.rgb * nl * visibility(i.p,nl);
+    let hemi = mix(frame.ground.rgb,frame.sky.rgb,n.y*0.5+0.5);
+    let ambient = hemi * (diffuse + f0*(1.0-0.5*rough));
+    @if(reef) {
+        let light = direct * caustics(i.p, l, frame.eye.w);
+        return vec4f(tonemap(scatter(i.glow.rgb + ambient + light, i.p, frame.eye.xyz)), 1.0);
+    }
+    @else {
+        return vec4f(tonemap(i.glow.rgb + ambient + direct), 1.0);
+    }
+}

@@ -1,0 +1,303 @@
+//! A host-driven schedule. No global singleton, timer, task pool or window.
+use crate::scene::Scene;
+use std::{
+    any::{Any, TypeId},
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+/// Host and plugin state, including thread-affine native objects.
+#[derive(Default)]
+pub struct Resources(HashMap<TypeId, Box<dyn Any>>);
+impl Resources {
+    pub fn insert<T: 'static>(&mut self, value: T) -> Option<T> {
+        self.0
+            .insert(TypeId::of::<T>(), Box::new(value))
+            .map(|v| *v.downcast().unwrap())
+    }
+    pub fn get<T: 'static>(&self) -> Option<&T> {
+        self.0.get(&TypeId::of::<T>())?.downcast_ref()
+    }
+    pub fn get_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.0.get_mut(&TypeId::of::<T>())?.downcast_mut()
+    }
+    pub fn take<T: 'static>(&mut self) -> Option<T> {
+        self.0
+            .remove(&TypeId::of::<T>())
+            .map(|v| *v.downcast().unwrap())
+    }
+    pub fn init<T: Default + 'static>(&mut self) -> &mut T {
+        self.0
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::<T>::default())
+            .downcast_mut()
+            .unwrap()
+    }
+}
+
+#[derive(Default)]
+pub struct World {
+    pub scene: Scene,
+    pub resources: Resources,
+    pub time: Time,
+}
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Time {
+    delta: Duration,
+    elapsed: Duration,
+    frame: u64,
+    tick: u64,
+    alpha: f32,
+}
+impl Time {
+    /// The fixed interval inside FixedUpdate; accepted frame delta elsewhere.
+    pub fn delta(&self) -> Duration {
+        self.delta
+    }
+    pub fn delta_seconds(&self) -> f32 {
+        self.delta.as_secs_f32()
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+    /// Fraction left over for interpolating the last two fixed states in Update.
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Startup,
+    PreUpdate,
+    FixedUpdate,
+    Update,
+    PostUpdate,
+    Extract,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Schedule {
+    fixed: Duration,
+    max_delta: Duration,
+    max_steps: u32,
+}
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs_f64(1. / 60.),
+            Duration::from_millis(250),
+            8,
+        )
+    }
+}
+impl Schedule {
+    /// Panics for a zero tick interval. Set max_steps to zero to disable fixed updates.
+    pub fn new(fixed: Duration, max_delta: Duration, max_steps: u32) -> Self {
+        assert!(!fixed.is_zero(), "fixed interval must be positive");
+        Self {
+            fixed,
+            max_delta,
+            max_steps,
+        }
+    }
+    pub fn fixed(&self) -> Duration {
+        self.fixed
+    }
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameStats {
+    pub fixed_steps: u32,
+    pub clamped: Duration,
+    pub skipped_ticks: u128,
+    pub transforms: usize,
+}
+
+/// Registration only. A plugin can require other plugins with `app.add_plugin`.
+pub trait Plugin: 'static {
+    fn build(self, app: &mut App);
+}
+impl<F: FnOnce(&mut App) + 'static> Plugin for F {
+    fn build(self, app: &mut App) {
+        self(app)
+    }
+}
+
+/// A named native extension point. A payload can borrow a window, encoder or
+/// event for just this invocation. Callbacks cannot retain those borrows.
+pub trait Hook: 'static {
+    type Data<'a>;
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct HandlerId(u64);
+struct Handler<F> {
+    id: HandlerId,
+    priority: i32,
+    run: F,
+}
+type System = Box<dyn FnMut(&mut World)>;
+type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>)>;
+// The wrapper keeps hook identities distinct even for identical payloads.
+struct List<H: Hook>(Vec<Handler<Callback<H>>>);
+impl<H: Hook> Default for List<H> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+fn ordered<F>(list: &mut Vec<Handler<F>>, handler: Handler<F>) {
+    let i = list.partition_point(|h| h.priority <= handler.priority);
+    list.insert(i, handler);
+}
+
+#[derive(Default)]
+pub struct App {
+    pub world: World,
+    schedule: Schedule,
+    remainder: Duration,
+    systems: [Vec<Handler<System>>; 6],
+    plugins: HashSet<TypeId>,
+    hooks: Resources,
+    next: u64,
+}
+impl App {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_schedule(schedule: Schedule) -> Self {
+        Self {
+            schedule,
+            ..Self::new()
+        }
+    }
+    pub fn schedule(&self) -> Schedule {
+        self.schedule
+    }
+    /// Install once per concrete type. Mark before build to break dependency cycles.
+    pub fn add_plugin<P: Plugin>(&mut self, plugin: P) -> &mut Self {
+        if self.plugins.insert(TypeId::of::<P>()) {
+            plugin.build(self)
+        }
+        self
+    }
+    fn next_id(&mut self) -> HandlerId {
+        self.next = self.next.checked_add(1).expect("handler id exhausted");
+        HandlerId(self.next)
+    }
+    pub fn add_system(
+        &mut self,
+        stage: Stage,
+        system: impl FnMut(&mut World) + 'static,
+    ) -> HandlerId {
+        self.add_system_at(stage, 0, system)
+    }
+    /// Lower priority numbers run first; ties keep registration order. Startup
+    /// systems installed after startup run once at the start of the next frame.
+    pub fn add_system_at(
+        &mut self,
+        stage: Stage,
+        priority: i32,
+        system: impl FnMut(&mut World) + 'static,
+    ) -> HandlerId {
+        let id = self.next_id();
+        ordered(
+            &mut self.systems[stage as usize],
+            Handler {
+                id,
+                priority,
+                run: Box::new(system),
+            },
+        );
+        id
+    }
+    pub fn remove_system(&mut self, id: HandlerId) -> bool {
+        for list in &mut self.systems {
+            if let Some(i) = list.iter().position(|s| s.id == id) {
+                list.remove(i);
+                return true;
+            }
+        }
+        false
+    }
+    pub fn on<H: Hook>(
+        &mut self,
+        priority: i32,
+        run: impl for<'a> FnMut(&mut World, &mut H::Data<'a>) + 'static,
+    ) -> HandlerId {
+        let id = self.next_id();
+        ordered(
+            &mut self.hooks.init::<List<H>>().0,
+            Handler {
+                id,
+                priority,
+                run: Box::new(run),
+            },
+        );
+        id
+    }
+    pub fn off<H: Hook>(&mut self, id: HandlerId) -> bool {
+        let Some(List(list)) = self.hooks.get_mut::<List<H>>() else {
+            return false;
+        };
+        let Some(i) = list.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        list.remove(i);
+        true
+    }
+    pub fn emit<H: Hook>(&mut self, data: &mut H::Data<'_>) {
+        if let Some(List(list)) = self.hooks.get_mut::<List<H>>() {
+            for h in list {
+                (h.run)(&mut self.world, data)
+            }
+        }
+    }
+    fn run(&mut self, stage: Stage) {
+        for h in &mut self.systems[stage as usize] {
+            (h.run)(&mut self.world)
+        }
+    }
+    pub fn step(&mut self, delta: Duration) -> FrameStats {
+        let Schedule {
+            fixed,
+            max_delta,
+            max_steps,
+        } = self.schedule;
+        let dt = delta.min(max_delta);
+        let mut stats = FrameStats {
+            clamped: delta - dt,
+            ..Default::default()
+        };
+        let t = &mut self.world.time;
+        t.frame += 1;
+        t.delta = dt;
+        t.elapsed = t.elapsed.saturating_add(dt);
+        self.run(Stage::Startup);
+        self.systems[Stage::Startup as usize].clear();
+        self.run(Stage::PreUpdate);
+        // Integer division avoids a catch-up loop even after a very long suspension.
+        let nanos = self.remainder.as_nanos() + dt.as_nanos();
+        let due = nanos / fixed.as_nanos();
+        stats.fixed_steps = due.min(max_steps as u128) as u32;
+        stats.skipped_ticks = due - stats.fixed_steps as u128;
+        let rest = nanos % fixed.as_nanos();
+        self.remainder =
+            Duration::new((rest / 1_000_000_000) as u64, (rest % 1_000_000_000) as u32);
+        self.world.time.delta = fixed;
+        for _ in 0..stats.fixed_steps {
+            self.world.time.tick += 1;
+            self.run(Stage::FixedUpdate);
+        }
+        self.world.time.delta = dt;
+        self.world.time.alpha = (rest as f64 / fixed.as_nanos() as f64) as f32;
+        self.run(Stage::Update);
+        self.run(Stage::PostUpdate);
+        stats.transforms = self.world.scene.update_world();
+        self.run(Stage::Extract);
+        stats
+    }
+}

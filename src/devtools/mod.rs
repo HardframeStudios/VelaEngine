@@ -1,5 +1,5 @@
 //! Opt-in owner-thread debugger. No listener is started by enabling a feature.
-//! See `examples/devtools/host.rs` for a complete host with HTTP and MCP clients.
+//! See `examples/atom_sim/devtools.rs` for a host with HTTP and MCP support.
 pub mod capture;
 pub use capture::*;
 pub use vela_devtools::*;

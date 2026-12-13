@@ -18,18 +18,15 @@ pub const BOHR_MAX: f32 = 25.8;
 pub const WORLD_RADIUS: f32 = 3.06;
 pub const NUCLEAR_CAVITY_WORLD: f32 = 0.22;
 pub const RADIAL_GAMMA: f32 = 0.75;
-pub const CUTAWAY_SLOPE: f32 = 0.16;
 
 pub const DT_QUANTUM: f32 = 0.055;
 pub const TDSE_SUBSTEPS: usize = 7;
 pub const POISSON_SWEEPS: usize = 6;
 
-pub const ELECTRON_COUNT: usize = 14_336;
-pub const NUCLEON_COUNT: usize = 84;
-pub const PROTON_COUNT: usize = 36;
-
-/// Occupation weights across the 4 Kohn-Sham shells (2p_y, 3p_y, 4p_y valence, 3d_y²).
-pub const OCCUPATIONS: [f32; NUM_ORBITALS] = [0.05, 0.11, 0.74, 0.10];
+/// Monte Carlo samples of a normalized density, not individual electrons.
+pub const DENSITY_SAMPLES: usize = 14_336;
+/// Filled noble-gas valence shell: two electrons each in s, px, py, pz.
+pub const OCCUPATIONS: [f32; NUM_ORBITALS] = [0.25; NUM_ORBITALS];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rng(pub u64);
@@ -91,12 +88,7 @@ pub fn bohr_to_world(pos_bohr: Vec3) -> Vec3 {
     (pos_bohr / rb) * rw
 }
 
-#[inline]
-pub fn in_cutaway(p: Vec3) -> bool {
-    p.z > CUTAWAY_SLOPE * p.x.abs()
-}
-
-/// Radial shell balance factor r^2.2 compensating 3D spherical shell volume 4πr² so all radial shells resolve crisply.
+/// Radial compensation for display brightness only. Sampling uses the raw density.
 #[inline]
 pub fn shell_balance(r_bohr: f32) -> f32 {
     1.0 + 0.085 * r_bohr * r_bohr
@@ -108,8 +100,6 @@ pub struct ElectronState {
     pub pos_bohr: Vec3,
     pub world_pos: Vec3,
     pub density: f32,
-    pub gauge_psi: f32,
-    pub phase: f32,
     pub rng: Rng,
 }
 
@@ -150,13 +140,10 @@ pub enum WorkerJob {
         z_start: usize,
         z_end: usize,
         inv_2dx: f32,
-        cos_g: [f32; NUM_ORBITALS],
-        sin_g: [f32; NUM_ORBITALS],
         psi_re: Arc<Vec<f32>>,
         psi_im: Arc<Vec<f32>>,
         out_rho: Vec<f32>,
         out_vis: Vec<f32>,
-        out_gauge: Vec<f32>,
         out_jx: Vec<f32>,
         out_jy: Vec<f32>,
         out_jz: Vec<f32>,
@@ -167,11 +154,9 @@ pub enum WorkerJob {
         vis_peak: f32,
         rho: Arc<Vec<f32>>,
         vis_rho: Arc<Vec<f32>>,
-        gauge: Arc<Vec<f32>>,
         jx: Arc<Vec<f32>>,
         jy: Arc<Vec<f32>>,
         jz: Arc<Vec<f32>>,
-        phi: Arc<Vec<f32>>,
         shard: Vec<ElectronState>,
     },
 }
@@ -193,7 +178,6 @@ pub enum WorkerDone {
         max_vis: f32,
         out_rho: Vec<f32>,
         out_vis: Vec<f32>,
-        out_gauge: Vec<f32>,
         out_jx: Vec<f32>,
         out_jy: Vec<f32>,
         out_jz: Vec<f32>,
@@ -204,7 +188,7 @@ pub enum WorkerDone {
     },
 }
 
-pub type DcSlab = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+pub type DcSlab = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 pub struct WorkerPool {
     pub count: usize,
@@ -247,7 +231,6 @@ impl WorkerPool {
             poisson_slabs.push(vec![0.0; cells]);
             wave_slabs.push(vec![0.0; NUM_ORBITALS * cells]);
             dc_slabs.push((
-                vec![0.0; cells],
                 vec![0.0; cells],
                 vec![0.0; cells],
                 vec![0.0; cells],
@@ -373,25 +356,20 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
             z_start,
             z_end,
             inv_2dx,
-            cos_g,
-            sin_g,
             psi_re,
             psi_im,
             mut out_rho,
             mut out_vis,
-            mut out_gauge,
             mut out_jx,
             mut out_jy,
             mut out_jz,
         } => {
             out_rho.fill(0.0);
             out_vis.fill(0.0);
-            out_gauge.fill(0.0);
             out_jx.fill(0.0);
             out_jy.fill(0.0);
             out_jz.fill(0.0);
             let mut max_vis = 1e-9_f32;
-            let weights = OCCUPATIONS.map(f32::sqrt);
             for iz in z_start..z_end {
                 let dz = iz - z_start;
                 for iy in 1..(GRID - 1) {
@@ -403,17 +381,14 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                         let r_bohr = index_to_bohr(ix, iy, iz).length();
                         let sb = shell_balance(r_bohr);
                         let mut d_sum = 0.0_f32;
-                        let mut g_sum = 0.0_f32;
                         let mut cx = 0.0_f32;
                         let mut cy = 0.0_f32;
                         let mut cz = 0.0_f32;
-                        for orb in 0..NUM_ORBITALS {
-                            let f = OCCUPATIONS[orb];
+                        for (orb, f) in OCCUPATIONS.into_iter().enumerate() {
                             let g = orb * GRID_CELLS + vi;
                             let pr = psi_re[g];
                             let pi = psi_im[g];
                             d_sum += f * (pr * pr + pi * pi);
-                            g_sum += weights[orb] * (pr * cos_g[orb] + pi * sin_g[orb]);
                             let gpr_x = (psi_re[g + 1] - psi_re[g - 1]) * inv_2dx;
                             let gpr_y = (psi_re[g + GRID] - psi_re[g - GRID]) * inv_2dx;
                             let gpr_z = (psi_re[g + GRID_SLICE] - psi_re[g - GRID_SLICE]) * inv_2dx;
@@ -427,7 +402,6 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                         let vis = d_sum * sb;
                         out_rho[li] = d_sum;
                         out_vis[li] = vis;
-                        out_gauge[li] = g_sum * sb.sqrt();
                         out_jx[li] = cx;
                         out_jy[li] = cy;
                         out_jz[li] = cz;
@@ -443,7 +417,6 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                 max_vis,
                 out_rho,
                 out_vis,
-                out_gauge,
                 out_jx,
                 out_jy,
                 out_jz,
@@ -455,76 +428,34 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
             vis_peak,
             rho,
             vis_rho,
-            gauge,
             jx,
             jy,
             jz,
-            phi,
             mut shard,
         } => {
-            let dx = (2.0 * BOHR_HALF) / (GRID - 1) as f32;
-            let inv_dx = 1.0 / dx;
-            let inv_2dx = 0.5 / dx;
+            let inv_dx = (GRID - 1) as f32 / (2.0 * BOHR_HALF);
             let inv_peak = 1.0 / vis_peak.max(1e-9);
-            let sub_dt = 0.5 * dt_au;
-            let noise_scale = (2.0 * 0.32 * sub_dt).sqrt();
-
-            let grid = FieldGrid {
-                inv_dx,
-                inv_2dx,
-                rho: &rho,
-                vis_rho: &vis_rho,
-                jx: &jx,
-                jy: &jy,
-                jz: &jz,
-                phi: &phi,
-            };
-
+            let stride = (0.24 * dt_au).sqrt();
             for e in &mut shard {
                 e.prev_world = e.world_pos;
-                for _ in 0..2 {
-                    let (raw_d, vis_d, cur, grad_vis, grad_phi) = sample_fields(e.pos_bohr, &grid);
-                    let norm_d = (vis_d * inv_peak).clamp(0.0, 1.0);
-                    // De Broglie–Bohm velocity J / ρ + Nelson osmotic drift D ∇ln(ρ_vis) - ∇Φ_H
-                    let v_bohm = cur / (raw_d + 1e-6);
-                    let v_osm = grad_vis * (0.55 / (vis_d + 0.015 * vis_peak));
-                    let v_hartree = -grad_phi * 0.35;
-                    let drift =
-                        (v_bohm + v_osm + v_hartree).clamp(Vec3::splat(-6.5), Vec3::splat(6.5));
-
-                    let prop = e.pos_bohr + drift * sub_dt + e.rng.unit_dir() * noise_scale;
-                    let rb = prop.length();
-                    if (0.55..=BOHR_MAX).contains(&rb) && !in_cutaway(prop) {
-                        let prop_vis = sample_scalar_trilinear(prop, inv_dx, &vis_rho);
-                        let prop_norm = (prop_vis * inv_peak).clamp(0.0, 1.0);
-                        if prop_norm > 0.020
-                            && (prop_vis >= vis_d || e.rng.f32() * vis_d < prop_vis * 1.08)
-                        {
-                            e.pos_bohr = prop;
-                        }
-                    }
-
-                    // Metropolis-Hastings quantum tunneling across radial & angular nodal surfaces
-                    let jump_rate = if norm_d < 0.025 { 0.65 } else { 0.14 };
-                    if e.rng.f32() < jump_rate {
-                        let cand_r = 0.55 + (BOHR_MAX - 0.55) * e.rng.f32().powf(0.58);
-                        let cand = e.rng.unit_dir() * cand_r;
-                        if !in_cutaway(cand) {
-                            let cand_vis = sample_scalar_trilinear(cand, inv_dx, &vis_rho);
-                            let cand_norm = (cand_vis * inv_peak).clamp(0.0, 1.0);
-                            let w_cur = norm_d.powf(0.62) + 1e-6;
-                            let w_cand = cand_norm.powf(0.62);
-                            if cand_norm > 0.024
-                                && (w_cand >= w_cur || e.rng.f32() * w_cur < w_cand)
-                            {
-                                e.pos_bohr = cand;
-                            }
-                        }
-                    }
+                let sample = |field: &[f32]| sample_scalar_trilinear(e.pos_bohr, inv_dx, field);
+                let current = Vec3::new(sample(&jx), sample(&jy), sample(&jz));
+                // Advect by the probability current, then locally resample with a
+                // symmetric Metropolis proposal. Neither step has a preferred axis.
+                let v = current / sample(&rho).max(1e-10);
+                let advected = e.pos_bohr + v.clamp_length_max(4.0) * dt_au;
+                if advected.length_squared() < BOHR_MAX * BOHR_MAX {
+                    e.pos_bohr = advected;
+                }
+                let trial = e.pos_bohr + e.rng.unit_dir() * stride;
+                if trial.length_squared() < BOHR_MAX * BOHR_MAX
+                    && e.rng.f32() * sample_scalar_trilinear(e.pos_bohr, inv_dx, &rho)
+                        <= sample_scalar_trilinear(trial, inv_dx, &rho)
+                {
+                    e.pos_bohr = trial;
                 }
                 let final_vis = sample_scalar_trilinear(e.pos_bohr, inv_dx, &vis_rho);
                 e.density = (final_vis * inv_peak).clamp(0.0, 1.0);
-                e.gauge_psi = sample_scalar_trilinear(e.pos_bohr, inv_dx, &gauge);
                 e.world_pos = bohr_to_world(e.pos_bohr);
             }
             WorkerDone::Electrons { worker_id, shard }
@@ -547,39 +478,4 @@ pub fn sample_scalar_trilinear(p_bohr: Vec3, inv_dx: f32, field: &[f32]) -> f32 
     let c01 = field[g + GRID_SLICE] * (1.0 - tx) + field[g + GRID_SLICE + 1] * tx;
     let c11 = field[g + GRID_SLICE + GRID] * (1.0 - tx) + field[g + GRID_SLICE + GRID + 1] * tx;
     (c00 * (1.0 - ty) + c10 * ty) * (1.0 - tz) + (c01 * (1.0 - ty) + c11 * ty) * tz
-}
-
-pub struct FieldGrid<'a> {
-    pub inv_dx: f32,
-    pub inv_2dx: f32,
-    pub rho: &'a [f32],
-    pub vis_rho: &'a [f32],
-    pub jx: &'a [f32],
-    pub jy: &'a [f32],
-    pub jz: &'a [f32],
-    pub phi: &'a [f32],
-}
-
-#[inline]
-pub fn sample_fields(p_bohr: Vec3, grid: &FieldGrid<'_>) -> (f32, f32, Vec3, Vec3, Vec3) {
-    let raw_d = sample_scalar_trilinear(p_bohr, grid.inv_dx, grid.rho);
-    let vis_d = sample_scalar_trilinear(p_bohr, grid.inv_dx, grid.vis_rho);
-    let max_i = GRID - 2;
-    let ix = (((p_bohr.x + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
-    let iy = (((p_bohr.y + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
-    let iz = (((p_bohr.z + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
-    let g = grid_index(ix, iy, iz);
-
-    let cur = Vec3::new(grid.jx[g], grid.jy[g], grid.jz[g]);
-    let grad_vis = Vec3::new(
-        grid.vis_rho[g + 1] - grid.vis_rho[g - 1],
-        grid.vis_rho[g + GRID] - grid.vis_rho[g - GRID],
-        grid.vis_rho[g + GRID_SLICE] - grid.vis_rho[g - GRID_SLICE],
-    ) * grid.inv_2dx;
-    let grad_phi = Vec3::new(
-        grid.phi[g + 1] - grid.phi[g - 1],
-        grid.phi[g + GRID] - grid.phi[g - GRID],
-        grid.phi[g + GRID_SLICE] - grid.phi[g - GRID_SLICE],
-    ) * grid.inv_2dx;
-    (raw_d, vis_d, cur, grad_vis, grad_phi)
 }

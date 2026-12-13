@@ -23,26 +23,24 @@ Single-crate Rust `f32` scene graph, fixed-step runtime, frustum/LOD extractor, 
 ## Cargo Features
 
 - `--no-default-features`: core only (`glam`, `scene`, `store`, `geometry`, `view`, `cloud`, `runtime`).
-- `default`: `software`, `desktop`, `hud`, `diagnostics`, `obj`.
-- Additive: `gpu` (`wgpu`, `bytemuck`, `wesl`), `desktop` (`gpu`, `winit`), `hud` (`gpu`, `font8x8`), `obj` (`tobj`), `atom`, `reef`, `showcase`, `devtools`.
+- `default`: `software`, `desktop`, `hud`, `diagnostics`, `obj`, `devtools`.
+- Additive: `gpu` (`wgpu`, `bytemuck`, `wesl`), `desktop` (`gpu`, `winit`), `hud` (`gpu`, `font8x8`), `obj` (`tobj`), `atom`, `devtools`.
 
-## Commands
-
-All examples open a live visual GUI window by default (pass `--headless` for CLI benchmarks):
+## Atom
 
 ```sh
-cargo run --release --features="devtools" --example atom  # Kr-84 TDDFT + Yukawa physical atoms (QAVR v3) + HUD + DevTools/MCP
-cargo run --release --example atom -- --atoms 1           # single full-fidelity Kr-84 atom (up to --atoms 16384)
-cargo run --release --example reef                        # 24k instanced swimmers + caustics + HUD
-cargo run --release --example studio                      # Sun Garden GPU scene + click picking
-cargo run --release --example garden                      # Sun Garden + shadows + HUD
-cargo run --release --example capture                     # GPU scene + press C for capture.ppm
-cargo run --release --example flock                       # 16,384 animated wave LOD spheres + HUD
-cargo run --release --example phases                      # live ns/object hot-path profiler + HUD
-cargo run --release --features="devtools" --example devtools
+cargo run --release --example atom                                  # 1,024 Kr-84 atoms + DevTools/MCP
+cargo run --release --example atom -- --atoms 1                     # full electron density
+cargo run --release --example atom -- --element Ar --temperature 25 --atoms 256
 cargo check --no-default-features
-cargo test --features="devtools"
+cargo test
 ```
+
+**Controls:** arrows orbit and zoom, `1`–`4` select 1/64/1,024/4,096 atoms, `[` and `]` halve/double the count (1–16,384). `C` switches between crystal surfaces and full density clouds, `Space` pauses, `H` toggles the HUD and `V` toggles VSync. Changing the count starts a new crystal.
+
+**Physics:** `--element Ne|Ar|Kr|Xe` selects a pure Ne-20, Ar-40, Kr-84 or Xe-132 crystallite. Centers start on a face-centered cubic (FCC) lattice with free surfaces, not springs or fixed sites. A 12–6 Lennard-Jones pair potential, shifted to zero energy and force at 2.5σ, drives velocity Verlet integration at 10 fs/step. `--temperature` sets the **initial** kinetic temperature (0–300 K, default 0.2 ε/kB). The simulation removes initial rigid motion and then conserves energy without a thermostat. Temperature changes as energy moves between vibrations and potential energy. A lone atom has no internal lattice motion.
+
+**Visualization:** every atom renders the full valence electron density cloud and enlarged nucleus by default (14,336 dots per atom sampling a shared, normalized s + p valence density, not 14,336 electrons). Press `C` when viewing multiple atoms to toggle solid interaction-diameter (σ) surface spheres. The enlarged nuclei and four-orbital field are illustrative and run independently of the classical crystal. This is not an all-electron quantum calculation or a model for chemically bonded solids.
 
 ## Choosing a sphere-cloud rasterizer
 
@@ -53,12 +51,13 @@ Use `software` for a CPU-only canvas. Projection jobs write independent bins; ro
 ```sh
 cargo build --release --example atom
 # Pause physics and motion for repeatable GPU captures. Omit --frozen for live simulation.
-target/release/examples/atom --atoms 1000 --headless --frozen --no-hud --frames 800 --output gpu.ppm
-# Software always renders its own static scene. Compare images within each backend.
-target/release/examples/atom --atoms 1000 --software --threads 8 --frames 80 --output cpu.ppm
+target/release/examples/atom --atoms 1000 --cloud --headless --frozen --no-hud --frames 800 --output gpu.ppm
+# Both offline modes advance one lattice step per frame unless frozen.
+# Software reuses one density snapshot. Compare images within each backend.
+target/release/examples/atom --atoms 1000 --cloud --frozen --software --threads 8 --frames 80 --output cpu.ppm
 ```
 
-### What worked at 1,000 atoms
+### Historical rasterizer benchmarks (pre-crystal scene, 1,000 atoms)
 
 - **GPU:** `vk_lod_clusters` routes work by projected size. Nanite uses tight pixel bounds and packs partial batches. Keeping Vela's existing 7 px split, clipping multi-pixel tests to sample centers and packing both spans reduced 4,471 workgroups to 4,329. A fixed 1280×720 Metal view on an Apple M3 scheduled 1,082,227 of 14,421,000 logical particles. The frame took 0.94 ms instead of 1.31 ms (median of three 900-frame runs).
 - **CPU:** Filament's independent bins and Mitsuba's local work blocks and deferred shading fit this scene. Pixel bounds alone brought software rendering to 66 ms/frame; parallel projection, cached rays and 32-byte bin records brought it to about 16 ms. Three projection jobs per worker balanced the M3's unequal cores better than one, without the extra storage of six.

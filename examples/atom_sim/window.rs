@@ -47,7 +47,7 @@ impl Session {
                 Window::default_attributes()
                     .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
                     .with_title(
-                        "Vela · Kr-84 TDDFT Atoms (QAVR v3) | Arrows: orbit/zoom | 1-4 or [/]: atoms | V: VSync | Space: pause",
+                        format!("Vela · {} | Arrows: orbit/zoom | 1-4 or [/]: atoms | C: cloud | V: VSync | Space: pause", opts.element.isotope),
                     ),
             )?,
         );
@@ -142,11 +142,17 @@ impl Session {
             Key::Named(NamedKey::Escape) => events.exit(),
             Key::Named(NamedKey::ArrowLeft) => d.orbit -= 0.08,
             Key::Named(NamedKey::ArrowRight) => d.orbit += 0.08,
-            Key::Named(NamedKey::ArrowUp) => d.zoom = (d.zoom * 0.90).max(3.5),
-            Key::Named(NamedKey::ArrowDown) => d.zoom = (d.zoom * 1.11).min(180.0),
+            Key::Named(NamedKey::ArrowUp) => {
+                d.zoom = (d.zoom * 0.90).max(0.65 * d.opts.element.sigma_angstrom)
+            }
+            Key::Named(NamedKey::ArrowDown) => d.zoom = (d.zoom * 1.11).min(440.0),
             _ if repeat => {}
             Key::Named(NamedKey::Space) => d.toggle_pause(),
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                "c" if d.opts.atoms > 1 => {
+                    d.opts.density_only = !d.opts.density_only;
+                    d.set_cloud(d.worker.current());
+                }
                 "h" => d.opts.hud = !d.opts.hud,
                 "v" => {
                     d.opts.vsync = !d.opts.vsync;
@@ -155,7 +161,7 @@ impl Session {
                     self.surface.configure(&d.device, &self.config);
                 }
                 "[" => d.set_atom_count((d.opts.atoms / 2).max(1)),
-                "]" => d.set_atom_count((d.opts.atoms * 2).min(16_384)),
+                "]" => d.set_atom_count(d.opts.atoms * 2),
                 "1" => d.set_atom_count(1),
                 "2" => d.set_atom_count(64),
                 "3" => d.set_atom_count(1024),

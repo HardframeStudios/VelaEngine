@@ -17,17 +17,15 @@ publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
-default = ["software", "desktop", "hud", "diagnostics", "obj"]
+default = ["software", "desktop", "hud", "diagnostics", "obj", "devtools"]
 software = []
 obj = ["dep:tobj"]
 diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl"]
 hud = ["gpu", "dep:font8x8"]
-reef = ["obj", "diagnostics", "hud", "desktop"]
-showcase = ["reef", "desktop"]
 desktop = ["gpu", "dep:winit"]
-atom = ["desktop", "hud", "diagnostics"]
+atom = ["desktop", "hud", "diagnostics", "devtools"]
 
 [build-dependencies]
 wesl = { version = "0.6.0", optional = true }
@@ -51,36 +49,8 @@ winit = { version = "0.30.13", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 
 [[example]]
-name = "garden"
-required-features = ["desktop", "hud", "diagnostics"]
-
-[[example]]
-name = "reef"
-required-features = ["reef"]
-
-[[example]]
-name = "capture"
-required-features = ["desktop", "hud", "diagnostics"]
-
-[[example]]
-name = "studio"
-required-features = ["desktop"]
-
-[[example]]
 name = "atom"
-required-features = ["desktop", "hud", "diagnostics"]
-
-[[example]]
-name = "flock"
-required-features = ["desktop", "hud", "diagnostics"]
-
-[[example]]
-name = "phases"
-required-features = ["desktop", "hud", "diagnostics"]
-
-[[example]]
-name = "devtools"
-required-features = ["devtools"]
+required-features = ["desktop", "hud", "diagnostics", "devtools"]
 
 [lints]
 workspace = true

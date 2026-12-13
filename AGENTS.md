@@ -7,5 +7,6 @@
 - **No `#[allow(...)]` or `#[expect(...)]` lint suppressions**, including `#[allow(clippy::too_many_arguments)]`, `#[allow(dead_code)]`, and `#[allow(unsafe_code)]`. Fix the design instead (for example, group parameters into typed structs). Enforced by workspace `[workspace.lints.clippy]` and `clippy.toml`.
 - **1,000 lines maximum per production file.** Split by responsibility before exceeding the limit.
 - **WESL only** for authored GPU shaders. Compile at build time.
-- **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential automated checks in separate integration crates under `tests/`.
-- Before finishing, run formatting, Clippy, affected feature combinations and relevant examples. Report results and measured performance changes.
+- **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential, fast automated checks in separate integration crates under `tests/` (no long-running tests).
+- **Always enable `devtools` in all applications and examples by default.** Keep `"devtools"` in `default` features and in every `[[example]]` `required-features`, and wire DevTools into every runnable application/example so `cargo run --release --example <name>` (as well as `--features="devtools"`) always runs with `devtools` enabled.
+- Before finishing, run formatting, Clippy, affected feature combinations and relevant examples (with `devtools` enabled). Report results and measured performance changes.

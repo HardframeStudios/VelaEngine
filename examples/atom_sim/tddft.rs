@@ -1,17 +1,23 @@
-//! 64³ 3D Time-Dependent Kohn-Sham (TDDFT) Schrödinger-Poisson & 84-nucleon Yukawa solvers.
+//! Shared illustrative four-orbital Schrödinger-Poisson field and enlarged
+//! nuclear model. These run on their own clock, not as forces on the crystal.
 use crate::pool::*;
 use std::{f32::consts::PI, sync::Arc};
 use vela::prelude::*;
 
+/// Real angular basis for a *complete* s + p shell. Summing the equally
+/// occupied p densities gives (x²+y²+z²)/r², rather than two isolated lobes.
+#[inline]
+pub fn angular(orb: usize, p: Vec3, r: f32) -> f32 {
+    if orb == 0 { 1.0 } else { p[orb - 1] / r }
+}
+
 pub struct TddftAtom {
     pub pool: WorkerPool,
-    pub psi_ref: Vec<f32>,
     pub psi_re: Arc<Vec<f32>>,
     pub psi_im: Arc<Vec<f32>>,
     pub wave_scratch: Arc<Vec<f32>>,
     pub rho: Arc<Vec<f32>>,
     pub vis_rho: Arc<Vec<f32>>,
-    pub gauge_field: Arc<Vec<f32>>,
     pub cur_x: Arc<Vec<f32>>,
     pub cur_y: Arc<Vec<f32>>,
     pub cur_z: Arc<Vec<f32>>,
@@ -33,13 +39,11 @@ impl TddftAtom {
         let workers = pool.count;
         Self {
             pool,
-            psi_ref: vec![0.0; WAVE_CELLS],
             psi_re: Arc::new(vec![0.0; WAVE_CELLS]),
             psi_im: Arc::new(vec![0.0; WAVE_CELLS]),
             wave_scratch: Arc::new(vec![0.0; WAVE_CELLS]),
             rho: Arc::new(vec![0.0; GRID_CELLS]),
             vis_rho: Arc::new(vec![0.0; GRID_CELLS]),
-            gauge_field: Arc::new(vec![0.0; GRID_CELLS]),
             cur_x: Arc::new(vec![0.0; GRID_CELLS]),
             cur_y: Arc::new(vec![0.0; GRID_CELLS]),
             cur_z: Arc::new(vec![0.0; GRID_CELLS]),
@@ -51,7 +55,7 @@ impl TddftAtom {
             nuclear_quad: [0.0; 6],
             hellmann_feynman: Vec3::ZERO,
             electron_shards: (0..workers).map(|_| Vec::new()).collect(),
-            nucleons: Vec::with_capacity(NUCLEON_COUNT),
+            nucleons: Vec::new(),
             nuclear_rng: Rng::new(0x8436_4872_1370_2026),
         }
     }
@@ -206,14 +210,14 @@ impl TddftAtom {
 
     /// Startup SCF spherical harmonic symmetry projection + Gram-Schmidt Pauli orthonormalization.
     pub fn project_and_orthonormalize_scf(&mut self) {
-        const BINS: usize = 128;
+        const BINS: usize = GRID / 2;
         let dx = (2.0 * BOHR_HALF) / (GRID - 1) as f32;
         let dvol = dx * dx * dx;
         let Some(re) = Arc::get_mut(&mut self.psi_re) else {
             return;
         };
 
-        // Project radial profile onto exact spherical harmonic Y_{l,0} eliminating cubic grid anisotropy
+        // Project radial profile onto its own real harmonic, reducing cubic grid anisotropy
         for orb in 0..NUM_ORBITALS {
             let off = orb * GRID_CELLS;
             let mut num = [0.0_f32; BINS];
@@ -228,12 +232,7 @@ impl TddftAtom {
                         }
                         let bin = ((r / BOHR_HALF) * (BINS - 1) as f32).round() as usize;
                         let bin = bin.min(BINS - 1);
-                        let u = p.y / r;
-                        let y_lm = if orb < 3 {
-                            u
-                        } else {
-                            0.5 * (3.0 * u * u - 1.0)
-                        };
+                        let y_lm = angular(orb, p, r);
                         let g = off + grid_index(ix, iy, iz);
                         num[bin] += re[g] * y_lm;
                         den[bin] += y_lm * y_lm;
@@ -258,12 +257,7 @@ impl TddftAtom {
                         let b0 = fb as usize;
                         let frac = fb - b0 as f32;
                         let radial = num[b0] * (1.0 - frac) + num[b0 + 1] * frac;
-                        let u = p.y / r;
-                        let y_lm = if orb < 3 {
-                            u
-                        } else {
-                            0.5 * (3.0 * u * u - 1.0)
-                        };
+                        let y_lm = angular(orb, p, r);
                         re[g] = radial * y_lm;
                     }
                 }
@@ -298,54 +292,32 @@ impl TddftAtom {
         }
     }
 
-    /// Parallel evaluation of density ρ(r,t), shell-balanced density, gauge-projected amplitude, and current J.
+    /// Parallel evaluation of density ρ(r,t), shell-balanced density, and current J.
     pub fn update_density_and_current(&mut self) {
-        let mut cos_g = [1.0_f32; NUM_ORBITALS];
-        let mut sin_g = [0.0_f32; NUM_ORBITALS];
-        for orb in 0..NUM_ORBITALS {
-            let off = orb * GRID_CELLS;
-            let mut ov_r = 0.0_f32;
-            let mut ov_i = 0.0_f32;
-            for i in (0..GRID_CELLS).step_by(4) {
-                let r0 = self.psi_ref[off + i];
-                ov_r += r0 * self.psi_re[off + i];
-                ov_i += r0 * self.psi_im[off + i];
-            }
-            let mag = (ov_r * ov_r + ov_i * ov_i).sqrt();
-            if mag > 1e-8 {
-                cos_g[orb] = ov_r / mag;
-                sin_g[orb] = ov_i / mag;
-            }
-        }
-
         let dx = (2.0 * BOHR_HALF) / (GRID - 1) as f32;
         let inv_2dx = 0.5 / dx;
         for wid in 0..self.pool.count {
             let (z_start, z_end) = self.pool.z_ranges[wid];
-            let (out_rho, out_vis, out_gauge, out_jx, out_jy, out_jz) =
+            let (out_rho, out_vis, out_jx, out_jy, out_jz) =
                 std::mem::take(&mut self.pool.dc_slabs[wid]);
             let _ = self.pool.senders[wid].send(WorkerJob::DensityCurrent {
                 worker_id: wid,
                 z_start,
                 z_end,
                 inv_2dx,
-                cos_g,
-                sin_g,
                 psi_re: Arc::clone(&self.psi_re),
                 psi_im: Arc::clone(&self.psi_im),
                 out_rho,
                 out_vis,
-                out_gauge,
                 out_jx,
                 out_jy,
                 out_jz,
             });
         }
 
-        let (Some(rho), Some(vis), Some(gauge), Some(jx), Some(jy), Some(jz)) = (
+        let (Some(rho), Some(vis), Some(jx), Some(jy), Some(jz)) = (
             Arc::get_mut(&mut self.rho),
             Arc::get_mut(&mut self.vis_rho),
-            Arc::get_mut(&mut self.gauge_field),
             Arc::get_mut(&mut self.cur_x),
             Arc::get_mut(&mut self.cur_y),
             Arc::get_mut(&mut self.cur_z),
@@ -361,7 +333,6 @@ impl TddftAtom {
                 max_vis,
                 out_rho,
                 out_vis,
-                out_gauge,
                 out_jx,
                 out_jy,
                 out_jz,
@@ -371,15 +342,13 @@ impl TddftAtom {
                 let end = start + out_rho.len();
                 rho[start..end].copy_from_slice(&out_rho);
                 vis[start..end].copy_from_slice(&out_vis);
-                gauge[start..end].copy_from_slice(&out_gauge);
                 jx[start..end].copy_from_slice(&out_jx);
                 jy[start..end].copy_from_slice(&out_jy);
                 jz[start..end].copy_from_slice(&out_jz);
                 if max_vis > peak {
                     peak = max_vis;
                 }
-                self.pool.dc_slabs[worker_id] =
-                    (out_rho, out_vis, out_gauge, out_jx, out_jy, out_jz);
+                self.pool.dc_slabs[worker_id] = (out_rho, out_vis, out_jx, out_jy, out_jz);
             }
         }
         self.vis_peak = peak;
@@ -401,7 +370,7 @@ impl TddftAtom {
         self.hellmann_feynman = hf;
     }
 
-    /// Startup Imaginary-Time Kohn-Sham SCF solver converging true discrete 3D Coulombic eigenstates.
+    /// Imaginary-time relaxation of screened, nodeless valence pseudo-orbitals.
     pub fn converge_scf(&mut self) {
         if let Some(re) = Arc::get_mut(&mut self.psi_re) {
             for iz in 1..(GRID - 1) {
@@ -412,39 +381,34 @@ impl TddftAtom {
                         if r < 1e-4 || r >= BOHR_MAX {
                             continue;
                         }
-                        let u = p.y / r;
                         let g = grid_index(ix, iy, iz);
-                        // Coulombic radial trial shells in Bohr radii a_0 for 2p, 3p, 4p, and 3d
-                        re[g] = r * (-0.50 * r).exp() * u;
-                        re[GRID_CELLS + g] = r * (4.0 - 0.66 * r) * (-0.33 * r).exp() * u;
-                        re[2 * GRID_CELLS + g] =
-                            r * (8.0 - 2.25 * r + 0.125 * r * r) * (-0.25 * r).exp() * u;
-                        re[3 * GRID_CELLS + g] =
-                            r * r * (-0.33 * r).exp() * (0.5 * (3.0 * u * u - 1.0));
+                        re[g] = (-0.19 * r).exp();
+                        let radial = (-0.155 * r).exp();
+                        for axis in 0..3 {
+                            re[(axis + 1) * GRID_CELLS + g] = p[axis] * radial;
+                        }
                     }
                 }
             }
         }
         self.project_and_orthonormalize_scf();
-        self.psi_ref.copy_from_slice(&self.psi_re);
-        self.update_density_and_current();
 
         for iter in 0..24 {
             if iter % 4 == 0 {
+                self.update_density_and_current();
                 self.solve_hartree_poisson(6);
                 self.update_kohn_sham_potential(Vec3::ZERO);
             }
             self.dispatch_hamiltonian(true, 0.055, true);
             self.project_and_orthonormalize_scf();
         }
-        self.psi_ref.copy_from_slice(&self.psi_re);
         self.update_density_and_current();
         self.solve_hartree_poisson(10);
         self.update_kohn_sham_potential(Vec3::ZERO);
     }
 }
 
-/// System 1 (FixedUpdate -30): 84-nucleon O(N²) Yukawa strong-force + Coulomb + Hellmann-Feynman MD.
+/// System 1 (FixedUpdate -30): O(N²) Yukawa strong-force + Coulomb + Hellmann-Feynman MD.
 pub fn step_yukawa_nucleus(world: &mut World) {
     let dt = world.time.delta_seconds().clamp(0.0, 0.03);
     let Some(atom) = world.resources.get_mut::<TddftAtom>() else {
@@ -527,24 +491,16 @@ pub fn step_yukawa_nucleus(world: &mut World) {
     }
 }
 
-/// System 2 (FixedUpdate -20): Parallel 64³ Hartree-Poisson + Slater Exchange + EM Kohn-Sham potential.
+/// System 2 (FixedUpdate -20): Parallel 64³ Hartree-Poisson + Slater Exchange Kohn-Sham potential.
 pub fn step_kohn_sham_fields(world: &mut World) {
-    let t = world.time.elapsed().as_secs_f32();
     let Some(atom) = world.resources.get_mut::<TddftAtom>() else {
         return;
     };
     atom.solve_hartree_poisson(POISSON_SWEEPS);
-    // Gentle resonant electromagnetic wave in atomic units (e E_0 a_0 ~ 0.0025 Hartree) driving 4p <-> 3d dipole sloshing
-    let env = 0.5 - 0.5 * (t * 0.45).cos();
-    let em_au = Vec3::new(
-        0.0012 * (t * 1.9).cos(),
-        0.0026 * (t * 1.4).sin(),
-        0.0012 * (t * 1.9).sin(),
-    ) * env;
-    atom.update_kohn_sham_potential(em_au);
+    atom.update_kohn_sham_potential(Vec3::ZERO);
 }
 
-/// System 3 (FixedUpdate -10): Strictly symplectic Visscher 3D Kohn-Sham Schrödinger FDTD (exact staggered unitarity).
+/// System 3 (FixedUpdate -10): Staggered real/imaginary Schrödinger FDTD.
 pub fn step_schrodinger_fdtd(world: &mut World) {
     let Some(atom) = world.resources.get_mut::<TddftAtom>() else {
         return;
@@ -556,9 +512,9 @@ pub fn step_schrodinger_fdtd(world: &mut World) {
     atom.update_density_and_current();
 }
 
-/// System 4 (FixedUpdate 0): Parallel 14,336-electron 3D De Broglie–Bohm + Nelson + Metropolis dynamics.
+/// System 4 (FixedUpdate 0): Advect and refresh density samples.
 pub fn step_quantum_electrons(world: &mut World) {
-    let dt_au = (world.time.delta_seconds().clamp(0.0, 0.03)) * 22.0;
+    let dt_au = TDSE_SUBSTEPS as f32 * DT_QUANTUM;
     let Some(atom) = world.resources.get_mut::<TddftAtom>() else {
         return;
     };
@@ -571,11 +527,9 @@ pub fn step_quantum_electrons(world: &mut World) {
             vis_peak: atom.vis_peak,
             rho: Arc::clone(&atom.rho),
             vis_rho: Arc::clone(&atom.vis_rho),
-            gauge: Arc::clone(&atom.gauge_field),
             jx: Arc::clone(&atom.cur_x),
             jy: Arc::clone(&atom.cur_y),
             jz: Arc::clone(&atom.cur_z),
-            phi: Arc::clone(&atom.phi_hartree),
             shard,
         });
     }

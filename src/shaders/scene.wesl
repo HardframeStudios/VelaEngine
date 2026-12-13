@@ -1,5 +1,4 @@
 import package::lighting::tonemap;
-@if(reef) import package::water::{caustics, scatter};
 
 struct Frame {
     clip: mat4x4f,
@@ -78,11 +77,5 @@ fn visibility(p: vec3f, nl: f32) -> f32 {
     let direct = (diffuse/3.14159265 + f*d*smith) * frame.radiance.rgb * nl * visibility(i.p,nl);
     let hemi = mix(frame.ground.rgb,frame.sky.rgb,n.y*0.5+0.5);
     let ambient = hemi * (albedo*(1.0-f0) + f0*(1.0-0.5*rough));
-    @if(reef) {
-        let light = direct * caustics(i.p, l, frame.eye.w);
-        return vec4f(tonemap(scatter(i.glow.rgb + ambient + light, i.p, frame.eye.xyz)), 1.0);
-    }
-    @else {
-        return vec4f(tonemap(i.glow.rgb + ambient + direct), 1.0);
-    }
+    return vec4f(tonemap(i.glow.rgb + ambient + direct), 1.0);
 }

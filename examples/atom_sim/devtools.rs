@@ -1,5 +1,6 @@
 //! Lightweight non-blocking Vela DevTools + MCP bridge for `examples/atom.rs`.
 //! Publishes QAVR v3 & TDDFT telemetry without GPU readback stalls.
+use crate::lattice::Crystal;
 use std::time::{Duration, Instant};
 use vela::{
     devtools::{Action, Command, Inspector, json, web},
@@ -11,7 +12,7 @@ pub struct AtomSnapshot<'a> {
     pub scene: &'a Scene,
     pub camera: Object,
     pub view: &'a RenderList,
-    pub atoms: usize,
+    pub crystal: &'a Crystal,
     pub logical_particles: u64,
     pub physics_step: u64,
     pub stats: CloudStats,
@@ -97,18 +98,22 @@ impl AtomDevtools {
             {
                 *dst = *tr;
             }
-            app.world.scene.add("kr84-tddft-atoms");
+            app.world.scene.add(snap.crystal.element.isotope);
             app.world.scene.update_world();
             if let Ok(mut frame) = self.inspector.probe.capture(&app.world, cam, snap.view) {
                 frame.sample.wall_ms = snap.wall_ms;
                 frame.sample.render_ms = snap.gpu_ms.unwrap_or(snap.cpu_ms);
                 frame.sample.extract_ms = snap.cpu_ms;
                 frame
-                    .metric("Application", "Atom · Kr-84 TDDFT + QAVR v3")
+                    .metric("Application", "Atom · FCC crystal + QAVR v3")
                     .metric("Backend", "Vela QAVR v3 (wgpu)")
-                    .metric("Physical atoms", snap.atoms)
+                    .metric("Isotope", snap.crystal.element.isotope)
+                    .metric("Physical atoms", snap.crystal.positions.len())
+                    .metric("Lattice step", snap.crystal.steps)
+                    .metric("Temperature (K)", snap.crystal.temperature())
+                    .metric("Energy (meV/atom)", snap.crystal.energy_mev_per_atom())
                     .metric("Logical particles", snap.logical_particles)
-                    .metric("TDDFT step", snap.physics_step)
+                    .metric("Cloud step", snap.physics_step)
                     .metric("Visible atom instances", snap.stats.instances_visible)
                     .metric("Scheduled particles (LOD)", snap.stats.particles_scheduled)
                     .metric("Macro ray-sphere quads", snap.stats.macro_spheres)

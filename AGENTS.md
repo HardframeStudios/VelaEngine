@@ -4,6 +4,7 @@
 - **One technology = one Rust crate.** Keep the core in one crate. Gate optional capabilities and dependencies behind additive Cargo features. Preserve `--no-default-features`.
 - **Open, Three.js-style API.** Favor scene graphs, composable objects and fluent methods. Make every engine type, field, function and method publicly reachable. No private or crate-only APIs. Expose native handles and hooks directly.
 - **No `unwrap()` or `expect()`**, including in tests, examples and build scripts. Propagate errors with `?` or handle them explicitly.
+- **No `#[allow(...)]` or `#[expect(...)]` lint suppressions**, including `#[allow(clippy::too_many_arguments)]`, `#[allow(dead_code)]`, and `#[allow(unsafe_code)]`. Fix the design instead (for example, group parameters into typed structs). Enforced by workspace `[workspace.lints.clippy]` and `clippy.toml`.
 - **1,000 lines maximum per production file.** Split by responsibility before exceeding the limit.
 - **WESL only** for authored GPU shaders. Compile at build time.
 - **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential automated checks in separate integration crates under `tests/`.

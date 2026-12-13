@@ -1,6 +1,5 @@
 //! Vela — Vector Engine for Live Agents. See the prelude and root examples.
 //! Coordinates are right handed, Y up. Cameras look along local -Z.
-#![forbid(unsafe_code)]
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
 pub use glam;
@@ -9,6 +8,7 @@ pub use glam;
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 ))]
 pub use winit;
+pub mod cloud;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 #[cfg(feature = "diagnostics")]
@@ -31,10 +31,11 @@ pub mod prelude {
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
     pub use crate::{
+        cloud::{CloudData, CloudInstance, Orbital, Sphere, SphereCloud},
         geometry::{Bounds, Geometry, Material, Mesh, Vertex},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
-        view::{Camera, Hit, Light, RenderList, ViewError},
+        view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},
     };
     pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 }

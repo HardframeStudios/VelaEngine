@@ -1,6 +1,7 @@
 //! Backend-neutral, owned snapshots. Nothing in the extracted list borrows the
 //! scene. Multiple cameras (or a renderer thread) can keep independent lists.
 use crate::{
+    cloud::{self, CloudInstance, SphereCloud},
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
 };
@@ -155,28 +156,48 @@ pub struct Batch {
     pub geometry: Geometry,
     pub instances: Range<u32>,
 }
+#[derive(Clone)]
+pub struct CloudBatch {
+    pub cloud: SphereCloud,
+    pub instances: Range<u32>,
+}
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ViewStats {
     pub considered: usize,
     pub culled: usize,
     pub simplified: usize,
     pub triangles: u64,
+    pub spheres_considered: usize,
+    pub spheres_visible: usize,
+    pub cloud_instances_visible: usize,
 }
 
-/// `instances` and `objects` are parallel and grouped by `batches`. `groups`
-/// and `visible` are extraction scratch space that only retains capacity.
+/// `instances` and `objects` are parallel and grouped by `batches`.
+/// `cloud_instances` and `cloud_objects` are parallel and grouped by `cloud_batches`.
+/// `groups`, `visible`, `cloud_groups`, and `cloud_visible` are extraction scratch space.
 #[derive(Default)]
 pub struct RenderList {
     pub clip: Mat4,
+    pub view: Affine3A,
+    pub projection: Mat4,
+    pub near: f32,
+    pub far: f32,
     pub eye: Vec3,
     pub parallel: Option<Vec3>,
     pub instances: Vec<Instance>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
+    pub cloud_batches: Vec<CloudBatch>,
+    pub cloud_instances: Vec<CloudInstance>,
+    pub cloud_objects: Vec<Object>,
     /// Geometry key to batch index.
     pub groups: HashMap<usize, usize>,
     /// (batch, mesh column row) of every accepted mesh.
     pub visible: Vec<(usize, usize)>,
+    /// SphereCloud key to cloud batch index.
+    pub cloud_groups: HashMap<usize, usize>,
+    /// (cloud_batch, cloud column row) of every accepted cloud instance.
+    pub cloud_visible: Vec<(usize, usize)>,
     pub stats: ViewStats,
 }
 impl RenderList {
@@ -187,11 +208,18 @@ impl RenderList {
     pub fn snapshot(&self) -> Self {
         Self {
             clip: self.clip,
+            view: self.view,
+            projection: self.projection,
+            near: self.near,
+            far: self.far,
             eye: self.eye,
             parallel: self.parallel,
             instances: self.instances.clone(),
             objects: self.objects.clone(),
             batches: self.batches.clone(),
+            cloud_batches: self.cloud_batches.clone(),
+            cloud_instances: self.cloud_instances.clone(),
+            cloud_objects: self.cloud_objects.clone(),
             stats: self.stats,
             ..Self::default()
         }
@@ -205,11 +233,29 @@ impl RenderList {
     pub fn batches(&self) -> &[Batch] {
         &self.batches
     }
+    pub fn cloud_batches(&self) -> &[CloudBatch] {
+        &self.cloud_batches
+    }
+    pub fn cloud_instances(&self) -> &[CloudInstance] {
+        &self.cloud_instances
+    }
+    pub fn cloud_objects(&self) -> &[Object] {
+        &self.cloud_objects
+    }
+    pub fn has_clouds(&self) -> bool {
+        !self.cloud_batches.is_empty()
+    }
     pub fn stats(&self) -> ViewStats {
         self.stats
     }
     pub fn view_projection(&self) -> Mat4 {
         self.clip
+    }
+    pub fn view_matrix(&self) -> Affine3A {
+        self.view
+    }
+    pub fn projection_matrix(&self) -> Mat4 {
+        self.projection
     }
     pub fn eye(&self) -> Vec3 {
         self.eye
@@ -258,107 +304,204 @@ impl RenderList {
         }
         let perspective = matches!(cam.projection, Projection::Perspective { .. });
         self.clip = clip;
+        self.view = view_affine;
+        self.projection = projection;
+        self.near = cam.near;
+        self.far = cam.far;
         self.eye = world.translation.into();
         self.parallel = (!perspective).then(|| Vec3::from(world.matrix3.z_axis).normalize());
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();
+        self.cloud_groups.clear();
+        self.cloud_batches.clear();
+        self.cloud_visible.clear();
         self.stats = ViewStats::default();
-        let Some(meshes) = scene.components.get::<Mesh>() else {
-            self.objects.clear();
-            self.instances.clear();
-            return Ok(());
-        };
-        if meshes.ids.len() > u32::MAX as usize {
-            return Err(ViewError::TooManyInstances);
-        }
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let planes = [w + x, w - x, w + y, w - y, z, w - z];
-        let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
-        self.stats.considered = meshes.ids.len();
-        // Count by geometry, then prefix-sum and scatter. No sort or per-mesh allocations.
-        let view3 = view_affine.matrix3;
-        let mut last = (usize::MAX, 0usize);
-        for (i, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-            if mesh.layers & cam.layers == 0 {
-                continue;
+        if let Some(meshes) = scene.components.get::<Mesh>() {
+            if meshes.ids.len() > u32::MAX as usize {
+                return Err(ViewError::TooManyInstances);
             }
-            let Some(&model) = scene.slot_visible_world(id) else {
-                continue;
-            };
-            let bounds = mesh.bounds().transformed(model);
-            if !in_frustum(bounds, &planes)
-                || !model.is_finite()
-                || model.matrix3.determinant() == 0.
-            {
-                continue;
-            }
-            let g = if mesh.has_lod() && budget > 0. {
-                // A view-space displacement e at depth z and distance r covers at most
-                // e·f·r/z² pixels (largest singular value of the projection Jacobian).
-                let scale = stretch(view3 * model.matrix3);
-                let reach = if perspective {
-                    let z = (w.dot(bounds.center.extend(1.))
-                        - w.truncate().abs().dot(bounds.half_size))
-                    .max(cam.near);
-                    let r = view_affine.transform_point3a(bounds.center.into()).length()
-                        + scale * mesh.radius();
-                    z * z / r.max(z)
-                } else {
-                    1.
+            let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
+            self.stats.considered = meshes.ids.len();
+            // Count by geometry, then prefix-sum and scatter. No sort or per-mesh allocations.
+            let view3 = view_affine.matrix3;
+            let mut last = (usize::MAX, 0usize);
+            for (i, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
+                if mesh.layers & cam.layers == 0 {
+                    continue;
+                }
+                let Some(&model) = scene.slot_visible_world(id) else {
+                    continue;
                 };
-                mesh.select(budget * reach / scale)
-            } else {
-                mesh.geometry()
-            };
-            if g.key() != mesh.geometry().key() {
-                self.stats.simplified += 1;
-            }
-            // Consecutive meshes usually share geometry: skip the hash probe.
-            let batch = if last.0 == g.key() {
-                last.1
-            } else {
-                let b = *self.groups.entry(g.key()).or_insert_with(|| {
-                    self.batches.push(Batch {
-                        geometry: g.clone(),
-                        instances: 0..0,
+                let bounds = mesh.bounds().transformed(model);
+                if !in_frustum(bounds, &planes)
+                    || !model.is_finite()
+                    || model.matrix3.determinant() == 0.
+                {
+                    continue;
+                }
+                let g = if mesh.has_lod() && budget > 0. {
+                    // A view-space displacement e at depth z and distance r covers at most
+                    // e·f·r/z² pixels (largest singular value of the projection Jacobian).
+                    let scale = stretch(view3 * model.matrix3);
+                    let reach = if perspective {
+                        let z = (w.dot(bounds.center.extend(1.))
+                            - w.truncate().abs().dot(bounds.half_size))
+                        .max(cam.near);
+                        let r = view_affine.transform_point3a(bounds.center.into()).length()
+                            + scale * mesh.radius();
+                        z * z / r.max(z)
+                    } else {
+                        1.
+                    };
+                    mesh.select(budget * reach / scale)
+                } else {
+                    mesh.geometry()
+                };
+                if g.key() != mesh.geometry().key() {
+                    self.stats.simplified += 1;
+                }
+                // Consecutive meshes usually share geometry: skip the hash probe.
+                let batch = if last.0 == g.key() {
+                    last.1
+                } else {
+                    let b = *self.groups.entry(g.key()).or_insert_with(|| {
+                        self.batches.push(Batch {
+                            geometry: g.clone(),
+                            instances: 0..0,
+                        });
+                        self.batches.len() - 1
                     });
-                    self.batches.len() - 1
-                });
-                last = (g.key(), b);
-                b
-            };
-            self.batches[batch].instances.end += 1;
-            self.visible.push((batch, i));
-        }
-        let mut offset = 0;
-        for b in &mut self.batches {
-            self.stats.triangles +=
-                b.instances.end as u64 * (b.geometry.indices().len() / 3) as u64;
-            let count = b.instances.end;
-            b.instances = offset..offset;
-            offset += count;
-        }
-        self.stats.culled = self.stats.considered - self.visible.len();
-        self.instances
-            .resize(self.visible.len(), Instance::default());
-        self.objects.resize(self.visible.len(), camera);
-        for &(batch, i) in &self.visible {
-            let end = &mut self.batches[batch].instances.end;
-            let id = meshes.ids[i];
-            let dst = *end as usize;
-            *end += 1;
-            self.objects[dst] = id;
-            if let Some(&world) = scene.slot_world(id) {
-                self.instances[dst] = Instance::new(world, meshes.values[i].material);
+                    last = (g.key(), b);
+                    b
+                };
+                self.batches[batch].instances.end += 1;
+                self.visible.push((batch, i));
             }
+            let mut offset = 0;
+            for b in &mut self.batches {
+                self.stats.triangles +=
+                    b.instances.end as u64 * (b.geometry.indices().len() / 3) as u64;
+                let count = b.instances.end;
+                b.instances = offset..offset;
+                offset += count;
+            }
+            self.stats.culled = self.stats.considered - self.visible.len();
+            self.instances
+                .resize(self.visible.len(), Instance::default());
+            self.objects.resize(self.visible.len(), camera);
+            for &(batch, i) in &self.visible {
+                let end = &mut self.batches[batch].instances.end;
+                let id = meshes.ids[i];
+                let dst = *end as usize;
+                *end += 1;
+                self.objects[dst] = id;
+                if let Some(&world) = scene.slot_world(id) {
+                    self.instances[dst] = Instance::new(world, meshes.values[i].material);
+                }
+            }
+        } else {
+            self.objects.clear();
+            self.instances.clear();
+        }
+        if let Some(clouds) = scene.components.get::<SphereCloud>() {
+            if clouds.ids.len() > u32::MAX as usize {
+                return Err(ViewError::TooManyInstances);
+            }
+            let mut last = (usize::MAX, 0usize);
+            for (i, (&id, c)) in clouds.ids.iter().zip(&clouds.values).enumerate() {
+                self.stats.spheres_considered += c.spheres().len();
+                if c.layers & cam.layers == 0 || c.spheres().is_empty() {
+                    continue;
+                }
+                let Some(&model) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                if !model.is_finite() || model.matrix3.determinant() == 0. {
+                    continue;
+                }
+                if c.bounds().half_size.max_element() > 0.0
+                    && !in_frustum(c.bounds().transformed(model), &planes)
+                {
+                    continue;
+                }
+                let key = c.key();
+                let batch = if last.0 == key {
+                    last.1
+                } else {
+                    let b = *self.cloud_groups.entry(key).or_insert_with(|| {
+                        self.cloud_batches.push(CloudBatch {
+                            cloud: c.clone(),
+                            instances: 0..0,
+                        });
+                        self.cloud_batches.len() - 1
+                    });
+                    last = (key, b);
+                    b
+                };
+                self.cloud_batches[batch].instances.end += 1;
+                self.cloud_visible.push((batch, i));
+            }
+            let mut offset = 0u32;
+            for b in &mut self.cloud_batches {
+                let count = b.instances.end;
+                b.instances = offset..offset;
+                offset += count;
+            }
+            self.cloud_instances
+                .resize(self.cloud_visible.len(), CloudInstance::default());
+            self.cloud_objects.resize(self.cloud_visible.len(), camera);
+            for &(batch, i) in &self.cloud_visible {
+                let end = &mut self.cloud_batches[batch].instances.end;
+                let id = clouds.ids[i];
+                let dst = *end as usize;
+                *end += 1;
+                self.cloud_objects[dst] = id;
+                if let Some(&world) = scene.slot_world(id) {
+                    self.cloud_instances[dst] = CloudInstance::from_affine(world);
+                }
+            }
+            self.stats.cloud_instances_visible = self.cloud_visible.len();
+            let norm_planes = cloud::normalize_planes(&planes);
+            for b in &self.cloud_batches {
+                let n_inst = b.instances.len();
+                let spheres = b.cloud.spheres();
+                if n_inst == 1 && spheres.len() <= 4096 {
+                    let inst = self.cloud_instances[b.instances.start as usize];
+                    let scale = inst.scale();
+                    let mut vis = 0usize;
+                    for s in spheres {
+                        let r = s.outer_radius() * scale;
+                        if r > 0.0
+                            && cloud::sphere_in_frustum(
+                                inst.transform_point(s.center_vec()),
+                                r,
+                                &norm_planes,
+                            )
+                        {
+                            vis += 1;
+                        }
+                    }
+                    self.stats.spheres_visible += vis;
+                } else {
+                    self.stats.spheres_visible += n_inst * spheres.len();
+                }
+            }
+        } else {
+            self.cloud_instances.clear();
+            self.cloud_objects.clear();
         }
         Ok(())
     }
-    /// Exact two-sided triangle picking in normalized device coordinates (Y up).
-    /// The ray is clipped to the camera range and uses the actual selected LOD.
+    /// Exact two-sided triangle and analytical sphere picking in normalized device
+    /// coordinates (Y up). The ray is clipped to the camera range and uses the selected LOD.
     pub fn pick(&self, ndc: Vec2) -> Option<Hit> {
-        if !ndc.is_finite() || ndc.abs().max_element() > 1. || self.objects.is_empty() {
+        if !ndc.is_finite()
+            || ndc.abs().max_element() > 1.
+            || (self.objects.is_empty() && self.cloud_objects.is_empty())
+        {
             return None;
         }
         let inverse = self.clip.inverse();
@@ -405,6 +548,39 @@ impl RenderList {
                             position: start + t * ray,
                             barycentric: Vec3::new(1. - u - v, u, v),
                         })
+                    }
+                }
+            }
+        }
+        for b in &self.cloud_batches {
+            let data = &b.cloud.data;
+            let b_center = data.bounds.center;
+            let b_rad = data.radius;
+            let b_rad2 = b_rad * b_rad;
+            for index in b.instances.clone() {
+                let inst = self.cloud_instances[index as usize];
+                let (o_local, d_local) = inst.inverse_ray(start, ray);
+                if b_rad > 0.0 {
+                    let inside = (o_local - b_center).length_squared() <= b_rad2;
+                    if !inside
+                        && cloud::intersect_sphere(o_local, d_local, b_center, b_rad, best)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                }
+                for (idx, s) in data.spheres.iter().enumerate() {
+                    let r = s.core_radius();
+                    if let Some(t) =
+                        cloud::intersect_sphere(o_local, d_local, s.center_vec(), r, best)
+                    {
+                        best = t;
+                        hit = Some(Hit {
+                            object: self.cloud_objects[index as usize],
+                            triangle: idx,
+                            position: start + t * ray,
+                            barycentric: Vec3::X,
+                        });
                     }
                 }
             }

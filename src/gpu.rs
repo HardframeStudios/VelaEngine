@@ -361,6 +361,40 @@ pub fn begin_pass_timed<'a>(
     clear: Vec3,
     timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
 ) -> w::RenderPass<'a> {
+    begin_pass_opts(
+        encoder,
+        target,
+        depth,
+        clear,
+        timestamp_writes,
+        w::StoreOp::Store,
+    )
+}
+/// TBDR-friendly pass that discards transient depth after rendering (avoids DRAM writeback).
+pub fn begin_pass_fast<'a>(
+    encoder: &'a mut w::CommandEncoder,
+    target: &w::TextureView,
+    depth: &w::TextureView,
+    clear: Vec3,
+    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+) -> w::RenderPass<'a> {
+    begin_pass_opts(
+        encoder,
+        target,
+        depth,
+        clear,
+        timestamp_writes,
+        w::StoreOp::Discard,
+    )
+}
+pub fn begin_pass_opts<'a>(
+    encoder: &'a mut w::CommandEncoder,
+    target: &w::TextureView,
+    depth: &w::TextureView,
+    clear: Vec3,
+    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+    depth_store: w::StoreOp,
+) -> w::RenderPass<'a> {
     let color = w::Color {
         r: clear.x as f64,
         g: clear.y as f64,
@@ -379,7 +413,14 @@ pub fn begin_pass_timed<'a>(
                 store: w::StoreOp::Store,
             },
         })],
-        depth_stencil_attachment: Some(depth_attachment(depth)),
+        depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(w::Operations {
+                load: w::LoadOp::Clear(0.),
+                store: depth_store,
+            }),
+            stencil_ops: None,
+        }),
         ..Default::default()
     })
 }
@@ -429,6 +470,13 @@ pub fn pipeline(
         cache: None,
     })
 }
+
+#[path = "gpu_cloud.rs"]
+pub mod cloud;
+pub use cloud::{
+    CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFrame,
+    CloudRenderer, CloudStats,
+};
 
 #[cfg(feature = "diagnostics")]
 #[path = "gpu_stats.rs"]

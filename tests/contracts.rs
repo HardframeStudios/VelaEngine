@@ -144,6 +144,44 @@ fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
+    let mat = Material {
+        color: Vec3::new(0.2, 0.6, 1.0),
+        roughness: 0.3,
+        metallic: 0.5,
+        emission: Vec3::new(1.5, 0.25, 0.75),
+    };
+    let s = Sphere::new(Vec3::new(0., 0., -4.), 0.5, mat).with_orbital(Orbital::Dz2, 3.0, 0.5, 1.0);
+    let roundtrip = s.material();
+    assert!((roundtrip.color - mat.color).length() < 0.02);
+    assert!((roundtrip.emission - mat.emission).length() < 0.02);
+    assert!((roundtrip.roughness - mat.roughness).abs() < 0.02);
+    assert!((roundtrip.metallic - mat.metallic).abs() < 0.02);
+    assert!((s.outer_radius() - 1.5).abs() < 0.05);
+    assert_eq!(s.decode_orbital().0, Orbital::Dz2);
+    assert!((Orbital::Dz2.harmonic(Vec3::Z) - 1.936).abs() < 0.01);
+
+    let mut scene = Scene::new();
+    let camera = scene.add("cam").with(Camera::default()).id();
+    let cloud = SphereCloud::from_spheres(vec![
+        s,
+        Sphere::new(Vec3::new(0., 0., -8.), 0.5, Material::glow(Vec3::Y)),
+        Sphere::new(Vec3::new(100., 0., -4.), 0.5, Vec3::ONE),
+        Sphere::new(Vec3::new(0., 0., 5.), 0.5, Vec3::ONE),
+    ]);
+    let obj = scene.add("atoms").with(cloud).id();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 320, 240)?;
+    assert_eq!(list.stats().spheres_considered, 4);
+    assert_eq!(list.stats().spheres_visible, 2);
+    let hit = list.pick(Vec2::ZERO).context("expected front sphere hit")?;
+    assert_eq!(hit.object, obj);
+    assert_eq!(hit.triangle, 0);
+    assert!((hit.position.z + 3.5).abs() < 1e-4);
+    Ok(())
+}
+
 #[cfg(feature = "software")]
 #[test]
 fn near_plane_clip_and_reverse_depth() -> anyhow::Result<()> {

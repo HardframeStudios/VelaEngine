@@ -92,17 +92,6 @@ pub fn bohr_to_world(pos_bohr: Vec3) -> Vec3 {
 }
 
 #[inline]
-pub fn world_to_bohr(pos_world: Vec3) -> Vec3 {
-    let rw = pos_world.length();
-    if rw <= NUCLEAR_CAVITY_WORLD {
-        return Vec3::ZERO;
-    }
-    let u = ((rw - NUCLEAR_CAVITY_WORLD) / (WORLD_RADIUS - NUCLEAR_CAVITY_WORLD)).clamp(0.0, 1.15);
-    let rb = BOHR_MAX * u.powf(1.0 / RADIAL_GAMMA);
-    (pos_world / rw) * rb
-}
-
-#[inline]
 pub fn in_cutaway(p: Vec3) -> bool {
     p.z > CUTAWAY_SLOPE * p.x.abs()
 }
@@ -115,21 +104,17 @@ pub fn shell_balance(r_bohr: f32) -> f32 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ElectronState {
-    pub object: Object,
     pub prev_world: Vec3,
     pub pos_bohr: Vec3,
     pub world_pos: Vec3,
-    pub vel_bohr: Vec3,
     pub density: f32,
     pub gauge_psi: f32,
     pub phase: f32,
     pub rng: Rng,
-    pub shadow_caster: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct NucleonBody {
-    pub object: Object,
     pub prev_pos: Vec3,
     pub pos: Vec3,
     pub vel: Vec3,
@@ -484,12 +469,21 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
             let sub_dt = 0.5 * dt_au;
             let noise_scale = (2.0 * 0.32 * sub_dt).sqrt();
 
+            let grid = FieldGrid {
+                inv_dx,
+                inv_2dx,
+                rho: &rho,
+                vis_rho: &vis_rho,
+                jx: &jx,
+                jy: &jy,
+                jz: &jz,
+                phi: &phi,
+            };
+
             for e in &mut shard {
                 e.prev_world = e.world_pos;
                 for _ in 0..2 {
-                    let (raw_d, vis_d, cur, grad_vis, grad_phi) = sample_fields(
-                        e.pos_bohr, inv_dx, inv_2dx, &rho, &vis_rho, &jx, &jy, &jz, &phi,
-                    );
+                    let (raw_d, vis_d, cur, grad_vis, grad_phi) = sample_fields(e.pos_bohr, &grid);
                     let norm_d = (vis_d * inv_peak).clamp(0.0, 1.0);
                     // De Broglie–Bohm velocity J / ρ + Nelson osmotic drift D ∇ln(ρ_vis) - ∇Φ_H
                     let v_bohm = cur / (raw_d + 1e-6);
@@ -507,7 +501,6 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                             && (prop_vis >= vis_d || e.rng.f32() * vis_d < prop_vis * 1.08)
                         {
                             e.pos_bohr = prop;
-                            e.vel_bohr = drift;
                         }
                     }
 
@@ -556,37 +549,37 @@ pub fn sample_scalar_trilinear(p_bohr: Vec3, inv_dx: f32, field: &[f32]) -> f32 
     (c00 * (1.0 - ty) + c10 * ty) * (1.0 - tz) + (c01 * (1.0 - ty) + c11 * ty) * tz
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct FieldGrid<'a> {
+    pub inv_dx: f32,
+    pub inv_2dx: f32,
+    pub rho: &'a [f32],
+    pub vis_rho: &'a [f32],
+    pub jx: &'a [f32],
+    pub jy: &'a [f32],
+    pub jz: &'a [f32],
+    pub phi: &'a [f32],
+}
+
 #[inline]
-pub fn sample_fields(
-    p_bohr: Vec3,
-    inv_dx: f32,
-    inv_2dx: f32,
-    rho: &[f32],
-    vis_rho: &[f32],
-    jx: &[f32],
-    jy: &[f32],
-    jz: &[f32],
-    phi: &[f32],
-) -> (f32, f32, Vec3, Vec3, Vec3) {
-    let raw_d = sample_scalar_trilinear(p_bohr, inv_dx, rho);
-    let vis_d = sample_scalar_trilinear(p_bohr, inv_dx, vis_rho);
+pub fn sample_fields(p_bohr: Vec3, grid: &FieldGrid<'_>) -> (f32, f32, Vec3, Vec3, Vec3) {
+    let raw_d = sample_scalar_trilinear(p_bohr, grid.inv_dx, grid.rho);
+    let vis_d = sample_scalar_trilinear(p_bohr, grid.inv_dx, grid.vis_rho);
     let max_i = GRID - 2;
-    let ix = (((p_bohr.x + BOHR_HALF) * inv_dx).round() as usize).clamp(1, max_i);
-    let iy = (((p_bohr.y + BOHR_HALF) * inv_dx).round() as usize).clamp(1, max_i);
-    let iz = (((p_bohr.z + BOHR_HALF) * inv_dx).round() as usize).clamp(1, max_i);
+    let ix = (((p_bohr.x + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
+    let iy = (((p_bohr.y + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
+    let iz = (((p_bohr.z + BOHR_HALF) * grid.inv_dx).round() as usize).clamp(1, max_i);
     let g = grid_index(ix, iy, iz);
 
-    let cur = Vec3::new(jx[g], jy[g], jz[g]);
+    let cur = Vec3::new(grid.jx[g], grid.jy[g], grid.jz[g]);
     let grad_vis = Vec3::new(
-        vis_rho[g + 1] - vis_rho[g - 1],
-        vis_rho[g + GRID] - vis_rho[g - GRID],
-        vis_rho[g + GRID_SLICE] - vis_rho[g - GRID_SLICE],
-    ) * inv_2dx;
+        grid.vis_rho[g + 1] - grid.vis_rho[g - 1],
+        grid.vis_rho[g + GRID] - grid.vis_rho[g - GRID],
+        grid.vis_rho[g + GRID_SLICE] - grid.vis_rho[g - GRID_SLICE],
+    ) * grid.inv_2dx;
     let grad_phi = Vec3::new(
-        phi[g + 1] - phi[g - 1],
-        phi[g + GRID] - phi[g - GRID],
-        phi[g + GRID_SLICE] - phi[g - GRID_SLICE],
-    ) * inv_2dx;
+        grid.phi[g + 1] - grid.phi[g - 1],
+        grid.phi[g + GRID] - grid.phi[g - GRID],
+        grid.phi[g + GRID_SLICE] - grid.phi[g - GRID_SLICE],
+    ) * grid.inv_2dx;
     (raw_d, vis_d, cur, grad_vis, grad_phi)
 }

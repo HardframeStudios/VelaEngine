@@ -1,5 +1,7 @@
 //! Headless reference path. Reuses vertex, depth and color storage. No window,
 //! file encoder dependency, readback or GPU adapter needed.
+#[path = "software_cloud.rs"]
+pub mod cloud;
 use crate::view::{Instance, Light, RenderList};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{
@@ -60,9 +62,19 @@ impl Canvas {
     pub fn render_lit(
         &mut self,
         list: &RenderList,
+        light: Light,
+        clear: Vec3,
+        shadow: Option<&ShadowMap>,
+    ) {
+        self.render_lit_at(list, light, clear, shadow, 0.0);
+    }
+    pub fn render_lit_at(
+        &mut self,
+        list: &RenderList,
         mut light: Light,
         clear: Vec3,
         shadow: Option<&ShadowMap>,
+        time_seconds: f32,
     ) {
         let bg = srgb(clear);
         self.pixels.as_chunks_mut::<3>().0.fill(bg);
@@ -77,6 +89,9 @@ impl Canvas {
             let rgb = shade(instance, n, v, light, visibility);
             self.pixels[i * 3..i * 3 + 3].copy_from_slice(&srgb(rgb));
         });
+        if list.has_clouds() {
+            cloud::render_spheres(self, list, light, shadow, time_seconds);
+        }
     }
 }
 

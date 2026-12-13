@@ -406,3 +406,42 @@ fn culling_is_conservative_and_pick_matches_pixels() -> anyhow::Result<()> {
 fn tone(c: Vec3) -> Vec3 {
     (c * (c * 2.51 + 0.03)) / (c * (c * 2.43 + 0.59) + 0.14)
 }
+
+/// Software tiled sphere rasterizer matches exact analytical picking and Reverse-Z depth.
+#[cfg(feature = "software")]
+#[test]
+fn sphere_cloud_software_raster_matches_pick() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("cam")
+        .with(Camera::perspective(1.0, 0.2, 40.0))
+        .id();
+    let front = Sphere::new(Vec3::new(0.0, 0.0, -4.0), 0.7, Material::glow(Vec3::X));
+    let back = Sphere::new(Vec3::new(0.0, 0.0, -7.0), 1.4, Material::glow(Vec3::Y));
+    let id = scene
+        .add("atoms")
+        .with(SphereCloud::from_spheres(vec![back, front]))
+        .id();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 129, 129)?;
+    let hit = list
+        .pick(Vec2::ZERO)
+        .context("expected center sphere hit")?;
+    assert_eq!(hit.object, id);
+    assert_eq!(hit.triangle, 1);
+
+    let dark = Light {
+        radiance: Vec3::ZERO,
+        sky: Vec3::ZERO,
+        ground: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut canvas = Canvas::new(129, 129)?;
+    canvas.render(&list, dark, Vec3::ZERO);
+    let c = center(&canvas)?;
+    assert!(
+        c[0] > 180 && c[1] < 30,
+        "front red sphere won center: {c:?}"
+    );
+    Ok(())
+}

@@ -1,81 +1,130 @@
-//! cargo run --release --features devtools --example atom
-//! Complete first-principles Time-Dependent Kohn-Sham (TDDFT) & Nuclear N-body atom simulation:
-//! - Persistent multi-core worker pool saturating all hardware CPU threads
-//! - 64³ (262,144-voxel) symplectic 3D Kohn-Sham Schrödinger PDE (-1/2 ∇² + V_KS) in Hartree atomic units
-//! - Startup Coulombic SCF + Gram-Schmidt Pauli exclusion + 64³ Hartree-Poisson + Dirac-Slater exchange
-//! - 14,336 live, individually simulated 3D Electron Scene objects (De Broglie–Bohm + Nelson + Metropolis)
-//! - 84-nucleon (Krypton-84: 36p + 48n) Yukawa strong-force + Coulomb + Hellmann-Feynman N-body core
-pub mod common;
-#[path = "devtools/host.rs"]
-pub mod host;
+//! cargo run --release --example atom -- --atoms 1024
+//! cargo run --release --features="devtools" --example atom
+//! First-principles Krypton-84 TDDFT + 84-nucleon Yukawa + 14,336-electron Bohmian
+//! physical atoms rendered at maximum FPS via Vela's instanced QAVR v3 GPU pipeline.
+#[cfg(feature = "devtools")]
+#[path = "atom_sim/devtools.rs"]
+pub mod devtools;
 #[path = "atom_sim/pool.rs"]
 pub mod pool;
+#[path = "common/readback.rs"]
+pub mod readback;
 #[path = "atom_sim/tddft.rs"]
 pub mod tddft;
+#[path = "atom_sim/window.rs"]
+pub mod window;
 
-use common::{Garden, Spin};
-use pool::*;
+use anyhow::{Context, Result};
+use pool::{
+    BOHR_HALF, BOHR_MAX, ELECTRON_COUNT, ElectronState, GRID, NUCLEON_COUNT, NucleonBody,
+    PROTON_COUNT, Rng, bohr_to_world, in_cutaway, sample_scalar_trilinear,
+};
 use std::{
     f32::consts::{PI, TAU},
+    fmt::Write,
     num::NonZero,
-    thread,
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
-use tddft::*;
-use vela::prelude::*;
+use tddft::{
+    TddftAtom, step_kohn_sham_fields, step_quantum_electrons, step_schrodinger_fdtd,
+    step_yukawa_nucleus,
+};
+use vela::{
+    diagnostics::FrameTimes,
+    gpu::{self, CloudEncode, CloudRenderer, CloudStats, PassTimer, wgpu as w},
+    hud::Hud,
+    prelude::*,
+};
 
-#[derive(Clone, Copy, Debug)]
-pub struct Electron {
-    pub index: usize,
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
+pub const CLEAR: Vec3 = Vec3::new(0.008, 0.014, 0.030);
+pub const PARTICLES_PER_ATOM: usize = 1 + NUCLEON_COUNT + ELECTRON_COUNT;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub atoms: usize,
+    pub lod_density: f32,
+    pub vsync: bool,
+    pub hud: bool,
+    pub headless: bool,
+    pub software: bool,
+    pub frames: Option<u32>,
+    pub output: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            atoms: 1024,
+            lod_density: 0.50,
+            vsync: false,
+            hud: true,
+            headless: false,
+            software: false,
+            frames: None,
+            output: None,
+            port: None,
+        }
+    }
+}
+
+pub fn parse_args() -> Result<Options> {
+    let mut o = Options::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--atoms" => {
+                let s = it.next().context("--atoms requires a count")?;
+                o.atoms = s.parse::<usize>()?.clamp(1, 16_384);
+            }
+            "--lod" => {
+                let s = it.next().context("--lod requires a float")?;
+                o.lod_density = s.parse::<f32>()?.max(0.0);
+            }
+            "--vsync" => o.vsync = true,
+            "--no-hud" => o.hud = false,
+            "--headless" => o.headless = true,
+            "--software" => o.software = true,
+            "--frames" => {
+                let s = it.next().context("--frames requires a count")?;
+                o.frames = Some(s.parse::<u32>()?.max(1));
+            }
+            "--output" => {
+                o.output = Some(it.next().context("--output requires a path")?);
+            }
+            "--port" => {
+                let s = it.next().context("--port requires a port")?;
+                o.port = Some(s.parse::<u16>()?);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: atom [--atoms N] [--lod F] [--vsync] [--no-hud] [--headless] [--software] [--frames N] [--output FILE.ppm] [--port P]"
+                );
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+    if o.headless && o.frames.is_none() {
+        o.frames = Some(120);
+    }
+    Ok(o)
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Nucleon {
-    pub is_proton: bool,
-    pub index: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct AtomRig;
-
-#[inline]
-pub fn push_octahedron(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>, radius: f32) {
-    const FACES: [[u32; 3]; 8] = [
-        [0, 2, 4],
-        [1, 4, 2],
-        [1, 2, 5],
-        [0, 5, 2],
-        [0, 4, 3],
-        [1, 3, 4],
-        [1, 5, 3],
-        [0, 3, 5],
-    ];
-    let base = vertices.len() as u32;
-    for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
-        vertices.push(Vertex::new(dir * radius, dir));
-    }
-    for [a, b, c] in FACES {
-        indices.extend([base + a, base + b, base + c]);
-    }
-}
-
-#[inline]
-pub fn push_tetrahedron(vertices: &mut Vec<Vertex>, indices: &mut Vec<u32>, radius: f32) {
-    const S: f32 = 0.577_350_26;
-    const CORNERS: [Vec3; 4] = [
-        Vec3::new(S, S, S),
-        Vec3::new(S, -S, -S),
-        Vec3::new(-S, S, -S),
-        Vec3::new(-S, -S, S),
-    ];
-    const FACES: [[u32; 3]; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
-    let base = vertices.len() as u32;
-    for dir in CORNERS {
-        vertices.push(Vertex::new(dir * radius, dir));
-    }
-    for [a, b, c] in FACES {
-        indices.extend([base + a, base + b, base + c]);
-    }
+pub struct AtomBody {
+    pub base_pos: Vec3,
+    pub phase: f32,
+    pub spin_axis: Vec3,
+    pub spin_speed: f32,
+    pub hero: bool,
 }
 
 #[inline]
@@ -93,65 +142,122 @@ pub fn electron_material(positive: bool, norm_density: f32) -> (Vec3, Vec3) {
     }
 }
 
-/// System 5 (Update 0): Synchronizes all 14,420+ live simulated Scene objects every frame.
-pub fn step_scene_sync(world: &mut World) {
-    let t = world.time.elapsed().as_secs_f32();
-    let dt = world.time.delta_seconds().clamp(0.0, 0.1);
-    let alpha = world.time.alpha().clamp(0.0, 1.0);
+pub fn init_tddft_atom(threads: usize) -> TddftAtom {
+    let mut atom = TddftAtom::new(threads);
+    let workers = atom.pool.count;
+    atom.converge_scf();
 
-    world.scene.animate::<Spin>(|_, tr, s| {
-        tr.rotation = (tr.rotation * Quat::from_rotation_y(s.0 * dt)).normalize();
-    });
-    world.scene.animate::<AtomRig>(|_, tr, _| {
-        let yaw = 0.34 * (t * 0.38).sin();
-        let pitch = 0.08 + 0.09 * (t * 0.25).cos();
-        let roll = 0.04 * (t * 0.29).sin();
-        tr.rotation = (Quat::from_rotation_y(yaw)
-            * Quat::from_rotation_x(pitch)
-            * Quat::from_rotation_z(roll))
-        .normalize();
-    });
+    let mut rng = Rng::new(0xA704_2026_1370_5309);
+    let golden = PI * (3.0 - 5.0_f32.sqrt());
+    for i in 0..NUCLEON_COUNT {
+        let shell = ((i as f32 + 0.5) / NUCLEON_COUNT as f32).cbrt();
+        let y = 1.0 - (2.0 * ((i * 11) % NUCLEON_COUNT) as f32 + 1.0) / NUCLEON_COUNT as f32;
+        let r_xy = (1.0 - y * y).max(0.0).sqrt();
+        let (s, c) = (golden * i as f32).sin_cos();
+        let pos = Vec3::new(r_xy * c, y, r_xy * s) * (0.042 + 0.102 * shell);
+        atom.nucleons.push(NucleonBody {
+            prev_pos: pos,
+            pos,
+            vel: rng.unit_dir() * 0.08,
+            force: Vec3::ZERO,
+            is_proton: i < PROTON_COUNT,
+        });
+    }
 
-    let World {
-        scene, resources, ..
-    } = world;
-    let Some(atom) = resources.get::<TddftAtom>() else {
-        return;
-    };
+    let dx = (2.0 * BOHR_HALF) / (GRID - 1) as f32;
+    let inv_dx = 1.0 / dx;
+    let inv_peak = 1.0 / atom.vis_peak.max(1e-9);
 
-    for b in &atom.nucleons {
-        let pos = if b.prev_pos.distance_squared(b.pos) < 0.01 {
-            b.prev_pos.lerp(b.pos, alpha)
-        } else {
-            b.pos
-        };
-        if let Ok(tr) = scene.transform_mut(b.object) {
-            tr.position = pos;
+    for i in 0..ELECTRON_COUNT {
+        let mut pos_bohr = Vec3::new(0.0, 8.0, -8.0);
+        for _ in 0..512 {
+            let cand_r = 0.55 + (BOHR_MAX - 0.55) * rng.f32().powf(0.58);
+            let cand = rng.unit_dir() * cand_r;
+            if in_cutaway(cand) {
+                continue;
+            }
+            let nd =
+                (sample_scalar_trilinear(cand, inv_dx, &atom.vis_rho) * inv_peak).clamp(0.0, 1.0);
+            if nd > 0.024 && rng.f32() <= nd.powf(0.62) {
+                pos_bohr = cand;
+                break;
+            }
         }
+        let d =
+            (sample_scalar_trilinear(pos_bohr, inv_dx, &atom.vis_rho) * inv_peak).clamp(0.0, 1.0);
+        let gp = sample_scalar_trilinear(pos_bohr, inv_dx, &atom.gauge_field);
+        let world_pos = bohr_to_world(pos_bohr);
+        let sub_seed = rng.next_u64() ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        atom.electron_shards[i % workers].push(ElectronState {
+            prev_world: world_pos,
+            pos_bohr,
+            world_pos,
+            density: d,
+            gauge_psi: gp,
+            phase: rng.f32() * TAU,
+            rng: Rng::new(sub_seed),
+        });
+    }
+    atom
+}
+
+/// Pack the live Kr-84 Yukawa nucleus (`1` core + `84` interleaved nucleons) and
+/// `14,336` cutaway Bohmian electrons into a shared `Arc<CloudData>` template.
+pub fn pack_atom_cloud(atom: &TddftAtom, elapsed: f32, lod_density: f32) -> Arc<CloudData> {
+    let mut spheres = Vec::with_capacity(PARTICLES_PER_ATOM);
+    let nuc_rot = Quat::from_rotation_y(0.26 * elapsed);
+
+    spheres.push(Sphere::new(
+        Vec3::ZERO,
+        0.048,
+        Material {
+            color: Vec3::new(1.0, 0.30, 0.08),
+            emission: Vec3::new(1.10, 0.25, 0.05),
+            roughness: 0.35,
+            metallic: 0.10,
+        },
+    ));
+
+    let proton_mat = Material {
+        color: Vec3::new(0.98, 0.16, 0.05),
+        emission: Vec3::new(0.56, 0.08, 0.02),
+        roughness: 0.25,
+        metallic: 0.15,
+    };
+    let neutron_mat = Material {
+        color: Vec3::new(0.42, 0.68, 1.00),
+        emission: Vec3::new(0.08, 0.16, 0.36),
+        roughness: 0.25,
+        metallic: 0.34,
+    };
+    // Coprime stride 37 (gcd(37, 84) == 1) interleaves protons and neutrons evenly in every LOD prefix.
+    for k in 0..atom.nucleons.len() {
+        let b = atom.nucleons[(k * 37) % atom.nucleons.len()];
+        let mat = if b.is_proton { proton_mat } else { neutron_mat };
+        spheres.push(Sphere::new(nuc_rot.mul_vec3(b.pos), 0.033, mat));
     }
 
     for shard in &atom.electron_shards {
         for e in shard {
-            let pos = if e.prev_world.distance_squared(e.world_pos) < 0.14 {
-                e.prev_world.lerp(e.world_pos, alpha)
-            } else {
-                e.world_pos
-            };
             let d = e.density;
-            let shimmer = 0.90 + 0.16 * (t * 5.4 + e.phase).sin();
+            let shimmer = 0.90 + 0.16 * (elapsed * 5.4 + e.phase).sin();
             let radius = (0.020 + 0.021 * d.sqrt()) * shimmer;
-            if let Ok(tr) = scene.transform_mut(e.object) {
-                tr.position = pos;
-                tr.scale = Vec3::splat(radius);
-            }
-            if let Some(mesh) = scene.get_mut::<Mesh>(e.object) {
-                let (color, emission) = electron_material(e.gauge_psi >= 0.0, d);
-                mesh.material.color = color;
-                mesh.material.emission = emission * shimmer;
-                mesh.layers = if e.shadow_caster && d > 0.14 { 1 } else { 2 };
-            }
+            let (color, emission) = electron_material(e.gauge_psi >= 0.0, d);
+            spheres.push(Sphere::new(
+                e.world_pos,
+                radius,
+                Material {
+                    color,
+                    emission: emission * shimmer,
+                    roughness: 0.42,
+                    metallic: 0.05,
+                },
+            ));
         }
     }
+
+    let pinned = (1 + atom.nucleons.len()) as u32;
+    Arc::new(CloudData::new(spheres).with_lod(pinned, lod_density))
 }
 
 pub struct TddftAtomPlugin;
@@ -161,207 +267,620 @@ impl Plugin for TddftAtomPlugin {
         app.add_system_at(Stage::FixedUpdate, -20, step_kohn_sham_fields);
         app.add_system_at(Stage::FixedUpdate, -10, step_schrodinger_fdtd);
         app.add_system_at(Stage::FixedUpdate, 0, step_quantum_electrons);
-        app.add_system_at(Stage::Update, 0, step_scene_sync);
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let mut app = App::with_schedule(Schedule::new(
-        Duration::from_secs_f64(1.0 / 60.0),
-        Duration::from_millis(250),
-        6,
-    ));
-    let light = Light {
+pub struct LiveCloud {
+    pub step: u64,
+    pub data: Arc<CloudData>,
+}
+
+/// Asynchronous 60 Hz TDDFT + Yukawa physics worker publishing `Arc<CloudData>` snapshots
+/// so the GPU render loop never stalls on 64³ PDE sweeps.
+pub struct TddftWorker {
+    pub shared: Arc<Mutex<LiveCloud>>,
+    pub paused: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
+    pub handle: Option<JoinHandle<()>>,
+}
+
+impl TddftWorker {
+    pub fn spawn(lod_density: f32) -> Self {
+        let hw = thread::available_parallelism()
+            .map(NonZero::get)
+            .unwrap_or(4);
+        let init_atom = init_tddft_atom(hw.clamp(1, 16));
+        let initial_cloud = pack_atom_cloud(&init_atom, 0.0, lod_density);
+        let shared = Arc::new(Mutex::new(LiveCloud {
+            step: 0,
+            data: initial_cloud,
+        }));
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let shared_bg = Arc::clone(&shared);
+        let paused_bg = Arc::clone(&paused);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("vela-tddft".into())
+            .spawn(move || {
+                let mut app = App::with_schedule(Schedule::new(
+                    Duration::from_secs_f64(1.0 / 60.0),
+                    Duration::from_millis(120),
+                    2,
+                ));
+                app.world.resources.insert(init_atom);
+                app.add_plugin(TddftAtomPlugin);
+
+                let fixed_dt = Duration::from_secs_f64(1.0 / 60.0);
+                let mut step = 0u64;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if paused_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(16));
+                        continue;
+                    }
+                    let tick = Instant::now();
+                    app.step(fixed_dt);
+                    step += 1;
+                    let elapsed = app.world.time.elapsed().as_secs_f32();
+                    if let Some(atom) = app.world.resources.get::<TddftAtom>() {
+                        let cloud = pack_atom_cloud(atom, elapsed, lod_density);
+                        if let Ok(mut guard) = shared_bg.lock() {
+                            guard.step = step;
+                            guard.data = cloud;
+                        }
+                    }
+                    let spent = tick.elapsed();
+                    if spent < fixed_dt {
+                        thread::sleep(fixed_dt - spent);
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            shared,
+            paused,
+            stop,
+            handle,
+        }
+    }
+
+    pub fn latest(&self, seen_step: u64) -> Option<(u64, Arc<CloudData>)> {
+        let guard = self.shared.lock().ok()?;
+        if guard.step > seen_step {
+            Some((guard.step, Arc::clone(&guard.data)))
+        } else {
+            None
+        }
+    }
+
+    pub fn current(&self) -> (u64, Arc<CloudData>) {
+        if let Ok(guard) = self.shared.lock() {
+            (guard.step, Arc::clone(&guard.data))
+        } else {
+            (0, Arc::new(CloudData::default()))
+        }
+    }
+}
+
+impl Drop for TddftWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn build_atom_scene(atoms: usize, cloud: Arc<CloudData>) -> (Scene, Object, Vec<Object>) {
+    let mut scene = Scene::new();
+    scene.reserve(atoms + 8);
+    let camera = scene
+        .add("camera")
+        .at(0.18, 1.05, if atoms == 1 { 8.85 } else { 11.2 })
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(40_f32.to_radians(), 0.1, 600.0))
+        .id();
+
+    let mut atom_ids = Vec::with_capacity(atoms);
+    let hero = scene
+        .add("kr84-hero")
+        .at(0.0, 0.0, 0.0)
+        .with(SphereCloud::from_data(Arc::clone(&cloud)))
+        .with(AtomBody {
+            base_pos: Vec3::ZERO,
+            phase: 0.0,
+            spin_axis: Vec3::Y,
+            spin_speed: 0.0,
+            hero: true,
+        })
+        .id();
+    atom_ids.push(hero);
+
+    let mut rng = Rng::new(0x5645_4C41_4B52_8401);
+    let max_r = if atoms > 1 {
+        9.8 + 7.2 * ((atoms as f32).cbrt() - 1.0)
+    } else {
+        0.0
+    };
+    let z_shift = -0.35 * max_r;
+
+    for k in 1..atoms {
+        let r = 9.8 + 7.2 * ((k as f32).cbrt() - 1.0) + rng.signed() * 1.6;
+        let mut pos = rng.unit_dir() * r;
+        pos.z += z_shift;
+        // Keep an unobstructed corridor around the hero atom and camera sightline.
+        let dist_origin = pos.length();
+        if dist_origin < 8.8 {
+            pos = pos.normalize_or_zero() * 9.4;
+        }
+        if pos.z > -2.5 && pos.z < 16.5 {
+            let xy = Vec2::new(pos.x, pos.y);
+            if xy.length() < 6.8 {
+                let push = if xy.length_squared() > 1e-4 {
+                    xy.normalize()
+                } else {
+                    Vec2::X
+                };
+                pos.x = push.x * 7.2;
+                pos.y = push.y * 7.2;
+            }
+        }
+        let phase = rng.f32() * TAU;
+        let spin_axis = rng.unit_dir();
+        let spin_speed = 0.18 + rng.f32() * 0.28;
+        let id = scene
+            .add("kr84-atom")
+            .at(pos.x, pos.y, pos.z)
+            .rotate(Quat::from_axis_angle(spin_axis, phase))
+            .with(SphereCloud::from_data(Arc::clone(&cloud)))
+            .with(AtomBody {
+                base_pos: pos,
+                phase,
+                spin_axis,
+                spin_speed,
+                hero: false,
+            })
+            .id();
+        atom_ids.push(id);
+    }
+
+    scene.update_world();
+    (scene, camera, atom_ids)
+}
+
+pub fn default_light() -> Light {
+    Light {
         direction: Vec3::new(-0.46, 0.76, 0.46).normalize(),
         radiance: Vec3::new(4.9, 4.8, 4.6),
         sky: Vec3::new(0.14, 0.22, 0.40),
         ground: Vec3::new(0.03, 0.05, 0.09),
-    };
+    }
+}
 
-    let threads = thread::available_parallelism()
-        .map(NonZero::get)
-        .unwrap_or(4)
-        .clamp(1, 32);
-    let mut atom_state = TddftAtom::new(threads);
-    let workers = atom_state.pool.count;
-    atom_state.converge_scf();
+pub struct AtomDemo {
+    pub opts: Options,
+    pub device: w::Device,
+    pub queue: w::Queue,
+    pub depth: w::TextureView,
+    pub cloud: CloudRenderer,
+    pub hud: Hud,
+    pub timer: Option<PassTimer>,
+    pub frames: FrameTimes<120>,
+    pub worker: TddftWorker,
+    pub physics_step: u64,
+    pub scene: Scene,
+    pub camera: Object,
+    pub atom_ids: Vec<Object>,
+    pub view: RenderList,
+    pub light: Light,
+    pub sim_time: f32,
+    pub orbit: f32,
+    pub zoom: f32,
+    pub paused: bool,
+    pub last: Option<Instant>,
+    pub gpu_ms: Option<f64>,
+    pub last_stats: CloudStats,
+    pub present_label: String,
+    pub status: String,
+    #[cfg(feature = "devtools")]
+    pub dt_bridge: devtools::AtomDevtools,
+}
 
-    let (camera, sun) = {
-        let scene = &mut app.world.scene;
-        scene.reserve(ELECTRON_COUNT + NUCLEON_COUNT + 16);
+impl AtomDemo {
+    pub fn new(
+        opts: Options,
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let features = adapter.features() & w::Features::TIMESTAMP_QUERY;
+        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        }))?;
+        let depth = gpu::depth_texture(&device, width, height);
+        let cloud = CloudRenderer::new(&device, format);
+        let hud = Hud::new(&device, format);
+        let timer = PassTimer::new(&device, &queue);
+        let worker = TddftWorker::spawn(opts.lod_density);
+        let (physics_step, initial_data) = worker.current();
+        let (scene, camera, atom_ids) = build_atom_scene(opts.atoms, initial_data);
+        let zoom = if opts.atoms == 1 { 8.85 } else { 11.2 };
+        #[cfg(feature = "devtools")]
+        let dt_bridge = devtools::AtomDevtools::start(opts.port, opts.headless);
 
-        let camera = scene
-            .add("camera")
-            .at(0.18, 1.05, 8.85)
-            .look_at(Vec3::ZERO)
-            .with(Camera::perspective(40_f32.to_radians(), 0.1, 80.0))
-            .id();
+        Ok(Self {
+            opts,
+            device,
+            queue,
+            depth,
+            cloud,
+            hud,
+            timer,
+            frames: FrameTimes::default(),
+            worker,
+            physics_step,
+            scene,
+            camera,
+            atom_ids,
+            view: RenderList::new(),
+            light: default_light(),
+            sim_time: 0.0,
+            orbit: 0.0,
+            zoom,
+            paused: false,
+            last: None,
+            gpu_ms: None,
+            last_stats: CloudStats::default(),
+            present_label: "Offscreen".into(),
+            status: String::new(),
+            #[cfg(feature = "devtools")]
+            dt_bridge,
+        })
+    }
 
-        let sun_pos = light.direction * 10.0;
-        let mut sun_cam = Camera::orthographic(6.8, 0.5, 20.0);
-        sun_cam.layers = 1;
-        let sun = scene
-            .add("sun")
-            .at(sun_pos.x, sun_pos.y, sun_pos.z)
-            .look_at(Vec3::ZERO)
-            .with(sun_cam)
-            .id();
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.worker.paused.store(self.paused, Ordering::Relaxed);
+    }
 
-        let rig = scene.add("atom").with(AtomRig).id();
-
-        let nucleus = scene.child(rig, "nucleus")?.with(Spin(0.26)).id();
-        let fine_nuc = Geometry::sphere(1.0, 14)?;
-        let coarse_nuc = Geometry::sphere(1.0, 7)?;
-        let mut core_glow = Mesh::new(
-            Geometry::sphere(1.0, 12)?,
-            Material {
-                color: Vec3::new(1.0, 0.30, 0.08),
-                emission: Vec3::new(1.10, 0.25, 0.05),
-                roughness: 0.35,
-                metallic: 0.1,
-            },
-        );
-        core_glow.layers = 2;
-        scene
-            .child(nucleus, "nuclear-core")?
-            .scale(Vec3::splat(0.048))
-            .with(core_glow);
-
-        let mut rng = Rng::new(0xA704_2026_1370_5309);
-        let golden = PI * (3.0 - 5.0_f32.sqrt());
-        for i in 0..NUCLEON_COUNT {
-            let shell = ((i as f32 + 0.5) / NUCLEON_COUNT as f32).cbrt();
-            let y = 1.0 - (2.0 * ((i * 11) % NUCLEON_COUNT) as f32 + 1.0) / NUCLEON_COUNT as f32;
-            let r_xy = (1.0 - y * y).max(0.0).sqrt();
-            let (s, c) = (golden * i as f32).sin_cos();
-            let pos = Vec3::new(r_xy * c, y, r_xy * s) * (0.042 + 0.102 * shell);
-            let is_proton = i < PROTON_COUNT;
-            let (name, color, emission, metallic) = if is_proton {
-                (
-                    "proton",
-                    Vec3::new(0.98, 0.16, 0.05),
-                    Vec3::new(0.56, 0.08, 0.02),
-                    0.15,
-                )
-            } else {
-                (
-                    "neutron",
-                    Vec3::new(0.42, 0.68, 1.00),
-                    Vec3::new(0.08, 0.16, 0.36),
-                    0.34,
-                )
-            };
-            let mesh = Mesh::new(
-                fine_nuc.clone(),
-                Material {
-                    color,
-                    emission,
-                    roughness: 0.25,
-                    metallic,
-                },
-            )
-            .with_lod(coarse_nuc.clone(), 0.06)?;
-            let id = scene
-                .child(nucleus, name)?
-                .at(pos.x, pos.y, pos.z)
-                .scale(Vec3::splat(0.033))
-                .with(mesh)
-                .with(Nucleon {
-                    is_proton,
-                    index: i,
-                })
-                .id();
-            atom_state.nucleons.push(NucleonBody {
-                object: id,
-                prev_pos: pos,
-                pos,
-                vel: rng.unit_dir() * 0.08,
-                force: Vec3::ZERO,
-                is_proton,
-            });
+    pub fn set_atom_count(&mut self, atoms: usize) {
+        let clamped = atoms.clamp(1, 16_384);
+        if clamped == self.opts.atoms {
+            return;
         }
+        self.opts.atoms = clamped;
+        let (step, data) = self.worker.current();
+        self.physics_step = step;
+        let (scene, camera, atom_ids) = build_atom_scene(clamped, data);
+        self.scene = scene;
+        self.camera = camera;
+        self.atom_ids = atom_ids;
+        self.zoom = if clamped == 1 { 8.85 } else { 11.2 };
+        self.orbit = 0.0;
+    }
 
-        let cloud = scene.child(rig, "electron-cloud")?.id();
-        let (mut ov, mut oi) = (Vec::with_capacity(6), Vec::with_capacity(24));
-        push_octahedron(&mut ov, &mut oi, 1.0);
-        let oct_geo = Geometry::new(ov, oi)?;
-        let (mut tv, mut ti) = (Vec::with_capacity(4), Vec::with_capacity(12));
-        push_tetrahedron(&mut tv, &mut ti, 1.15);
-        let tet_geo = Geometry::new(tv, ti)?;
-
-        let dx = (2.0 * BOHR_HALF) / (GRID - 1) as f32;
-        let inv_dx = 1.0 / dx;
-        let inv_peak = 1.0 / atom_state.vis_peak.max(1e-9);
-
-        for i in 0..ELECTRON_COUNT {
-            let mut pos_bohr = Vec3::new(0.0, 8.0, -8.0);
-            for _ in 0..512 {
-                let cand_r = 0.55 + (BOHR_MAX - 0.55) * rng.f32().powf(0.58);
-                let cand = rng.unit_dir() * cand_r;
-                if in_cutaway(cand) {
-                    continue;
-                }
-                let nd = (sample_scalar_trilinear(cand, inv_dx, &atom_state.vis_rho) * inv_peak)
-                    .clamp(0.0, 1.0);
-                if nd > 0.024 && rng.f32() <= nd.powf(0.62) {
-                    pos_bohr = cand;
-                    break;
+    pub fn sync_live_physics(&mut self) {
+        if let Some((step, data)) = self.worker.latest(self.physics_step) {
+            self.physics_step = step;
+            for &id in &self.atom_ids {
+                if let Some(sc) = self.scene.get_mut::<SphereCloud>(id) {
+                    sc.set_data(Arc::clone(&data));
                 }
             }
-            let d = (sample_scalar_trilinear(pos_bohr, inv_dx, &atom_state.vis_rho) * inv_peak)
-                .clamp(0.0, 1.0);
-            let gp = sample_scalar_trilinear(pos_bohr, inv_dx, &atom_state.gauge_field);
-            let world_pos = bohr_to_world(pos_bohr);
-            let (color, emission) = electron_material(gp >= 0.0, d);
-            let shadow_caster = (i & 1) == 0;
-            let mut mesh = Mesh::new(
-                oct_geo.clone(),
-                Material {
-                    color,
-                    emission,
-                    roughness: 0.42,
-                    metallic: 0.05,
-                },
-            )
-            .with_lod(tet_geo.clone(), 0.42)?;
-            mesh.layers = if shadow_caster && d > 0.14 { 1 } else { 2 };
-            let radius = 0.020 + 0.021 * d.sqrt();
-            let id = scene
-                .child(cloud, "electron")?
-                .at(world_pos.x, world_pos.y, world_pos.z)
-                .scale(Vec3::splat(radius))
-                .rotate(Quat::from_rotation_y(rng.f32() * TAU))
-                .with(mesh)
-                .with(Electron { index: i })
-                .id();
-            let sub_seed = rng.next_u64() ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            atom_state.electron_shards[i % workers].push(ElectronState {
-                object: id,
-                prev_world: world_pos,
-                pos_bohr,
-                world_pos,
-                vel_bohr: Vec3::ZERO,
-                density: d,
-                gauge_psi: gp,
-                phase: rng.f32() * TAU,
-                rng: Rng::new(sub_seed),
-                shadow_caster,
-            });
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        target: &w::TextureView,
+        width: u32,
+        height: u32,
+        sync_after: bool,
+    ) -> Result<()> {
+        let frame_start = Instant::now();
+        let now = frame_start;
+        let dt = self.last.replace(now).map(|p| now - p);
+        if let Some(d) = dt {
+            self.frames.record(d);
+        }
+        if !self.paused {
+            let step = dt.map_or(1.0 / 60.0, |d| d.as_secs_f32().min(0.05));
+            self.sim_time += step;
+        }
+        self.sync_live_physics();
+
+        let t = self.sim_time;
+        self.scene.animate::<AtomBody>(|_, tr, body| {
+            if body.hero {
+                let yaw = 0.34 * (t * 0.38).sin();
+                let pitch = 0.08 + 0.09 * (t * 0.25).cos();
+                let roll = 0.04 * (t * 0.29).sin();
+                tr.rotation = (Quat::from_rotation_y(yaw)
+                    * Quat::from_rotation_x(pitch)
+                    * Quat::from_rotation_z(roll))
+                .normalize();
+            } else {
+                let drift = Vec3::new(
+                    0.35 * (t * 0.24 + body.phase).sin(),
+                    0.35 * (t * 0.19 + body.phase * 1.3).cos(),
+                    0.25 * (t * 0.21 + body.phase * 0.7).sin(),
+                );
+                tr.position = body.base_pos + drift;
+                tr.rotation =
+                    Quat::from_axis_angle(body.spin_axis, body.phase + t * body.spin_speed);
+            }
+        });
+
+        let scale = self.zoom / 8.85;
+        let base_eye = Vec3::new(0.18 * scale, 1.05 * scale, self.zoom);
+        let eye = Quat::from_rotation_y(self.orbit).mul_vec3(base_eye);
+        if let Ok(tr) = self.scene.transform_mut(self.camera) {
+            tr.position = eye;
+            tr.look_at(Vec3::ZERO, Vec3::Y);
         }
 
-        (camera, sun)
-    };
+        self.scene.update_world();
+        self.view.extract(&self.scene, self.camera, width, height)?;
 
-    app.world.resources.insert(atom_state);
-    app.add_plugin(TddftAtomPlugin);
+        if let Some(ms) = self.timer.as_mut().and_then(PassTimer::take_ms) {
+            self.gpu_ms = Some(ms);
+        }
+        self.last_stats = self.cloud.poll_stats();
+        self.cloud.time_seconds = t;
 
-    let garden = Garden {
-        app,
-        camera,
-        sun,
-        light,
-        view: RenderList::new(),
-        shadows: RenderList::new(),
-    };
-    host::run("Atom · First-Principles TDDFT & Nuclear Simulation", garden)
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.cloud.encode(
+            &self.queue,
+            &mut encoder,
+            CloudEncode {
+                list: &self.view,
+                light: self.light,
+                width,
+                height,
+            },
+        )?;
+        self.cloud.request_stats(&mut encoder);
+
+        self.update_hud(width, height)?;
+        {
+            let ts = self.timer.as_ref().and_then(PassTimer::writes);
+            let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, CLEAR, ts);
+            self.cloud.draw(&mut pass);
+            if self.opts.hud {
+                self.hud.draw(&self.device, &self.queue, &mut pass);
+            }
+        }
+        if let Some(timer) = &mut self.timer {
+            timer.resolve(&mut encoder);
+        }
+        self.queue.submit([encoder.finish()]);
+        if sync_after {
+            self.device.poll(w::PollType::wait_indefinitely())?;
+        }
+
+        #[cfg(feature = "devtools")]
+        {
+            let cpu_ms = frame_start.elapsed().as_secs_f64() * 1e3;
+            let s = self.frames.summary();
+            let logical = (self.opts.atoms as u64) * (PARTICLES_PER_ATOM as u64);
+            let snap = devtools::AtomSnapshot {
+                scene: &self.scene,
+                camera: self.camera,
+                view: &self.view,
+                atoms: self.opts.atoms,
+                logical_particles: logical,
+                physics_step: self.physics_step,
+                stats: self.last_stats,
+                gpu_ms: self.gpu_ms,
+                wall_ms: s.mean_ms,
+                cpu_ms,
+            };
+            let was_paused = self.paused;
+            self.dt_bridge.poll_and_publish(&mut self.paused, &snap);
+            if self.paused != was_paused {
+                self.worker.paused.store(self.paused, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_hud(&mut self, width: u32, height: u32) -> std::fmt::Result {
+        let s = self.frames.summary();
+        let st = self.last_stats;
+        let logical = (self.opts.atoms as u64) * (PARTICLES_PER_ATOM as u64);
+        let gpu_str = self
+            .gpu_ms
+            .map_or_else(|| "n/a".into(), |m| format!("{m:.2} ms"));
+        self.status.clear();
+        writeln!(
+            self.status,
+            "{:6.1} FPS   {:5.2} ms   P95 {:5.2}   GPU {gpu_str}   [{}]",
+            s.fps, s.mean_ms, s.p95_ms, self.present_label
+        )?;
+        writeln!(
+            self.status,
+            "Kr-84 atoms: {}  ({:.2}M logical particles)  TDDFT step #{}",
+            self.opts.atoms,
+            logical as f64 / 1e6,
+            self.physics_step
+        )?;
+        writeln!(
+            self.status,
+            "QAVR v3: vis {} inst | {} LOD pts | {} macro | {} micro | {} tiles",
+            st.instances_visible,
+            st.particles_scheduled,
+            st.macro_spheres,
+            st.micro_splats,
+            st.work_tiles
+        )?;
+        write!(
+            self.status,
+            "Arrows: orbit/zoom  1/2/3/4: 1/64/1024/4096  [/]: /2 x2  V: VSync  Space: pause"
+        )?;
+
+        if !self.opts.hud {
+            return Ok(());
+        }
+        let scale = if width >= 1200 && height >= 680 {
+            2.0
+        } else {
+            1.0
+        };
+        let hud = &mut self.hud;
+        hud.begin(width, height);
+        let cyan = [56, 224, 255, 255];
+        let panel_w = 560.0 * scale;
+        let panel_h = 92.0 * scale;
+        hud.rect([8.0, 8.0, panel_w, panel_h], [2, 6, 16, 212]);
+        hud.rect([8.0, 8.0, 2.5 * scale, panel_h], cyan);
+        let x = 8.0 + 9.0 * scale;
+        hud.text(
+            [x, 8.0 + 7.0 * scale],
+            scale,
+            cyan,
+            "VELA / KR-84 TDDFT + YUKAWA · QAVR V3",
+        );
+        for (i, ms) in self.frames.history().enumerate() {
+            let bh = (ms as f32 * 0.9).round().clamp(1.0, 18.0);
+            hud.rect(
+                [
+                    x + (i as f32 * 2.5).floor() * scale,
+                    8.0 + (34.0 - bh) * scale,
+                    2.0 * scale,
+                    bh * scale,
+                ],
+                if ms > 16.67 {
+                    [255, 148, 42, 255]
+                } else {
+                    cyan
+                },
+            );
+        }
+        hud.text(
+            [x, 8.0 + 40.0 * scale],
+            scale,
+            [218, 242, 255, 255],
+            &self.status,
+        );
+        Ok(())
+    }
+}
+
+pub fn run_headless(opts: Options) -> Result<()> {
+    let instance = w::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        power_preference: w::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
+    let info = adapter.get_info();
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let total = opts.frames.unwrap_or(120);
+    let output = opts.output.clone();
+    let mut demo = AtomDemo::new(opts, &adapter, format, WIDTH, HEIGHT)?;
+    let tex = demo.device.create_texture(&w::TextureDescriptor {
+        label: Some("atom headless"),
+        size: w::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    for _ in 0..8 {
+        demo.draw(&view, WIDTH, HEIGHT, false)?;
+    }
+    demo.device.poll(w::PollType::wait_indefinitely())?;
+    let t0 = Instant::now();
+    for _ in 0..total {
+        demo.draw(&view, WIDTH, HEIGHT, false)?;
+    }
+    demo.device.poll(w::PollType::wait_indefinitely())?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let fps = total as f64 / elapsed.max(1e-9);
+    let st = demo.cloud.poll_stats();
+    let logical = (demo.opts.atoms as u64) * (PARTICLES_PER_ATOM as u64);
+    println!(
+        "GPU: {} ({:?}) | {} Kr-84 atoms ({:.2}M logical particles) | {} frames in {:.3}s = {:.1} FPS ({:.2} ms/f)",
+        info.name,
+        info.backend,
+        demo.opts.atoms,
+        logical as f64 / 1e6,
+        total,
+        elapsed,
+        fps,
+        elapsed * 1e3 / total as f64
+    );
+    println!(
+        "QAVR v3: vis={} culled={} scheduled={} macro={} micro={} tiles={} overflow={} | TDDFT step #{}",
+        st.instances_visible,
+        st.instances_culled,
+        st.particles_scheduled,
+        st.macro_spheres,
+        st.micro_splats,
+        st.work_tiles,
+        st.macro_overflow,
+        demo.physics_step
+    );
+    if let Some(path) = output {
+        demo.opts.hud = false;
+        demo.draw(&view, WIDTH, HEIGHT, true)?;
+        readback::save(&demo.device, &demo.queue, &tex, &path)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "software")]
+pub fn run_software(opts: Options) -> Result<()> {
+    let worker = TddftWorker::spawn(opts.lod_density);
+    let (_, initial_data) = worker.current();
+    let (mut scene, camera, _) = build_atom_scene(opts.atoms, initial_data);
+    let mut list = RenderList::new();
+    let mut canvas = Canvas::new(WIDTH, HEIGHT)?;
+    let light = default_light();
+    let frames = opts.frames.unwrap_or(5);
+    let t0 = Instant::now();
+    for _ in 0..frames {
+        scene.update_world();
+        list.extract(&scene, camera, WIDTH, HEIGHT)?;
+        canvas.render(&list, light, CLEAR);
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    println!(
+        "Software Canvas: {} Kr-84 atoms | {} frames in {:.3}s = {:.1} FPS",
+        opts.atoms,
+        frames,
+        elapsed,
+        frames as f64 / elapsed.max(1e-9)
+    );
+    if let Some(path) = opts.output {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        canvas.write_ppm(&mut out)?;
+        println!("wrote {path}");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let opts = parse_args()?;
+    if opts.software {
+        #[cfg(feature = "software")]
+        return run_software(opts);
+        #[cfg(not(feature = "software"))]
+        anyhow::bail!("--software requires the `software` Cargo feature");
+    }
+    if opts.headless {
+        return run_headless(opts);
+    }
+    window::run(opts)
 }

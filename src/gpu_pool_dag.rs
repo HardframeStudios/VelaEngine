@@ -442,37 +442,64 @@ impl GeometryPool {
                         let words: &[u32] = bytemuck::cast_slice(&view);
                         let now_frame = self.streamer.frame_counter;
                         let rb_stamp = self.streamer.readback_stamp;
+                        let mut clean_buf = std::mem::take(&mut self.streamer.clean_scratch);
                         for (ai, asset) in self.streamer.assets.iter_mut().enumerate() {
                             let base = asset.residency_offset as usize;
                             let len = asset.groups.len();
                             if base + len > words.len() {
                                 continue;
                             }
-                            for (gid, &w) in words[base..base + len].iter().enumerate() {
+                            let slice = &words[base..base + len];
+                            // Coalesce contiguous runs of resident groups containing dirty ref-bits
+                            // into single `queue.write_buffer` calls without touching non-resident request words.
+                            let mut run_start = 0usize;
+                            let mut run_dirty = false;
+                            clean_buf.clear();
+                            for (gid, &w) in slice.iter().enumerate() {
                                 if (w & RESIDENT_GROUP_FLAG) != 0 {
-                                    if (w & 1) != 0 {
+                                    let is_ref = (w & 1) != 0;
+                                    if is_ref {
                                         asset.groups[gid].last_used_frame = now_frame;
-                                        if gid > 0 {
-                                            let clean = w & !1u32;
-                                            queue.write_buffer(
-                                                &self.group_residency,
-                                                u64::from(asset.residency_offset + gid as u32) * 4,
-                                                bytemuck::bytes_of(&clean),
-                                            );
-                                        }
                                     }
-                                } else if w != 0 {
-                                    let stamp = (w >> 16) & 0x7FFF;
-                                    let age =
-                                        rb_stamp.wrapping_add(32767).wrapping_sub(stamp) % 32767;
-                                    if stamp != 0 && age <= 4 {
-                                        let prio = (w & 0xFFFF) as u16;
-                                        let lod = asset.dag.groups[gid].lod_level;
-                                        reqs.push((lod, prio, ai, gid));
+                                    if gid > 0 {
+                                        if clean_buf.is_empty() {
+                                            run_start = gid;
+                                        }
+                                        run_dirty |= is_ref;
+                                        clean_buf.push(w & !1u32);
+                                    }
+                                } else {
+                                    if run_dirty && !clean_buf.is_empty() {
+                                        queue.write_buffer(
+                                            &self.group_residency,
+                                            u64::from(asset.residency_offset + run_start as u32)
+                                                * 4,
+                                            bytemuck::cast_slice(&clean_buf),
+                                        );
+                                    }
+                                    clean_buf.clear();
+                                    run_dirty = false;
+                                    if w != 0 {
+                                        let stamp = (w >> 16) & 0x7FFF;
+                                        let age = rb_stamp.wrapping_add(32767).wrapping_sub(stamp)
+                                            % 32767;
+                                        if stamp != 0 && age <= 4 {
+                                            let prio = (w & 0xFFFF) as u16;
+                                            let lod = asset.dag.groups[gid].lod_level;
+                                            reqs.push((lod, prio, ai, gid));
+                                        }
                                     }
                                 }
                             }
+                            if run_dirty && !clean_buf.is_empty() {
+                                queue.write_buffer(
+                                    &self.group_residency,
+                                    u64::from(asset.residency_offset + run_start as u32) * 4,
+                                    bytemuck::cast_slice(&clean_buf),
+                                );
+                            }
                         }
+                        self.streamer.clean_scratch = clean_buf;
                     }
                     staging.unmap();
                 }
@@ -537,8 +564,12 @@ impl GeometryPool {
                         while max_resident_bytes > 0
                             && self.streamer.resident_bytes + need_bytes > max_resident_bytes
                         {
-                            let victim =
-                                self.find_lru_leaf_victim(ai, gid, &gid_parents[..gid_pcnt]);
+                            let victim = self.find_lru_leaf_victim(
+                                ai,
+                                gid,
+                                &gid_parents[..gid_pcnt],
+                                self.streamer.frame_counter,
+                            );
                             let Some((v_ai, v_gid)) = victim else {
                                 break;
                             };
@@ -597,8 +628,9 @@ impl GeometryPool {
         protect_ai: usize,
         protect_gid: usize,
         protect_parents: &[u32],
+        now_frame: u64,
     ) -> Option<(usize, usize)> {
-        let mut best: Option<(u64, u16, usize, usize)> = None;
+        let mut best: Option<(u8, u64, u16, usize, usize)> = None;
         for (ai, asset) in self.streamer.assets.iter().enumerate() {
             for (gid, alloc) in asset.groups.iter().enumerate().skip(1) {
                 if !alloc.resident || alloc.active_child_refs > 0 {
@@ -610,13 +642,14 @@ impl GeometryPool {
                     continue;
                 }
                 let lod = asset.dag.groups[gid].lod_level;
-                // Prefer oldest frame, then finest (lowest lod_level) leaf group.
-                let cand = (alloc.last_used_frame, lod, ai, gid);
-                if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                // Prefer cold leaves (>= 2 frames unused) before recently touched leaves, then oldest frame, then finest LOD.
+                let hot = u8::from(alloc.last_used_frame.saturating_add(1) >= now_frame);
+                let cand = (hot, alloc.last_used_frame, lod, ai, gid);
+                if best.is_none_or(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)) {
                     best = Some(cand);
                 }
             }
         }
-        best.map(|(_, _, ai, gid)| (ai, gid))
+        best.map(|(_, _, _, ai, gid)| (ai, gid))
     }
 }

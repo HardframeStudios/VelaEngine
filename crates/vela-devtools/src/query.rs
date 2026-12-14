@@ -12,9 +12,11 @@ pub struct Edit {
     pub rotation: Option<[f32; 4]>,
     pub scale: Option<[f32; 3]>,
     pub color: Option<[f32; 3]>,
-    pub emission: Option<[f32; 3]>,
+    #[serde(alias = "emission")]
+    pub emissive: Option<[f32; 3]>,
     pub roughness: Option<f32>,
-    pub metallic: Option<f32>,
+    #[serde(alias = "metallic")]
+    pub metalness: Option<f32>,
     pub layers: Option<u32>,
 }
 #[derive(Deserialize)]

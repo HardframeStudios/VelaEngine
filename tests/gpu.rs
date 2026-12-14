@@ -1617,3 +1617,113 @@ fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(all(feature = "software", feature = "hud"))]
+#[test]
+fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (128u32, 128u32);
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 4.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45.0, 0.1, 40.0))
+        .id();
+    scene
+        .add("sun")
+        .at(2.0, 4.0, 3.0)
+        .with(DirectionalLight::new(Vec3::new(3.5, 3.2, 2.9), 1.0));
+    scene.add("sky").with(HemisphereLight::new(
+        Vec3::new(0.25, 0.35, 0.55),
+        Vec3::new(0.08, 0.06, 0.05),
+        1.0,
+    ));
+    let mat = Material {
+        color: Vec3::new(0.75, 0.42, 0.22),
+        roughness: 0.35,
+        metalness: 0.25,
+        emissive: Vec3::new(0.05, 0.02, 0.01),
+    };
+    scene
+        .add("sphere")
+        .with(SphereCloud::from_spheres(vec![CloudSphere::new(
+            Vec3::ZERO,
+            1.0,
+            mat,
+        )]));
+
+    let mut canvas = vela::software::Canvas::new(width, height)?;
+    canvas.render(&mut scene, cam)?;
+    let cpu_center = &canvas.pixels()[(64 * width as usize + 64) * 3..][..3];
+
+    let tex = device.create_texture(&w::TextureDescriptor {
+        label: Some("cloud parity test"),
+        size: w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let gpu_px = read_pixels(&device, &queue, &tex)?;
+    let gpu_center = &gpu_px[(64 * width as usize + 64) * 4..][..3];
+
+    let max_diff = cpu_center
+        .iter()
+        .zip(gpu_center.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(255);
+    assert!(
+        max_diff <= 4,
+        "CPU software cloud {cpu_center:?} and GPU CloudRenderer {gpu_center:?} must match closely (max_diff={max_diff})"
+    );
+
+    // Verify `Hud::draw_without_depth` renders cleanly into a color-only pass (no depth attachment).
+    let mut hud = vela::hud::Hud::new(&device, format);
+    hud.begin(width, height);
+    hud.rect([16.0, 16.0, 48.0, 24.0], [20, 220, 60, 255]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("hud depthless test"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        hud.draw_without_depth(&device, &queue, &mut pass);
+    }
+    queue.submit([encoder.finish()]);
+    device.poll(w::PollType::wait_indefinitely())?;
+    let hud_px = read_pixels(&device, &queue, &tex)?;
+    let rect_px = &hud_px[(24 * width as usize + 32) * 4..][..3];
+    assert!(
+        rect_px[1] > 180 && rect_px[0] < 80,
+        "expected green HUD rectangle in depthless pass, got {rect_px:?}"
+    );
+    Ok(())
+}

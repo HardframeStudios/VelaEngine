@@ -27,7 +27,7 @@ use std::{
 pub const CLOUD_COMPUTE_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/cloud_compute.wgsl"));
 pub const CLOUD_RENDER_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/cloud_render.wgsl"));
-pub const STATE_BYTES: u64 = 96;
+pub const STATE_BYTES: u64 = 112;
 pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
@@ -71,6 +71,7 @@ pub struct CloudStats {
     pub macro_overflow: u32,
     pub orbital_spheres: u32,
     pub orbital_overflow: u32,
+    pub tile_overflow: u32,
 }
 
 /// Cached GPU template storage buffer & compute bind group for one `Arc<CloudData>`.
@@ -507,14 +508,7 @@ impl CloudRenderer {
         encoder: &mut w::CommandEncoder,
         pass: CloudEncode<'_>,
     ) -> Result<(), BufferTooLarge> {
-        #[cfg(feature = "diagnostics")]
-        {
-            self.encode_timed(queue, encoder, pass, None)
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            self.encode_inner(queue, encoder, pass)
-        }
+        self.encode_inner(queue, encoder, pass)
     }
 
     /// Encode QAVR v3 compute passes with optional GPU timestamp instrumentation covering
@@ -525,7 +519,41 @@ impl CloudRenderer {
         queue: &w::Queue,
         encoder: &mut w::CommandEncoder,
         pass: CloudEncode<'_>,
-        mut timer: Option<&mut crate::gpu::PassTimer>,
+        timer: Option<&mut crate::gpu::PassTimer>,
+    ) -> Result<(), BufferTooLarge> {
+        let has_work = !pass.list.cloud_batches().is_empty()
+            && !pass.list.cloud_instances().is_empty()
+            && pass.width > 0
+            && pass.height > 0;
+        let timestamps = if has_work {
+            timer.map_or((None, None), crate::gpu::PassTimer::compute_span)
+        } else {
+            (None, None)
+        };
+        self.encode_passes(queue, encoder, pass, timestamps)
+    }
+
+    /// Encode QAVR v3 compute passes without GPU timestamp instrumentation.
+    pub fn encode_inner(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        pass: CloudEncode<'_>,
+    ) -> Result<(), BufferTooLarge> {
+        self.encode_passes(queue, encoder, pass, (None, None))
+    }
+
+    /// Shared QAVR v3 compute pass encoder used by [`Self::encode`], [`Self::encode_timed`],
+    /// and [`Self::encode_inner`].
+    pub fn encode_passes(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        pass: CloudEncode<'_>,
+        (mut first_ts, mut last_ts): (
+            Option<w::ComputePassTimestampWrites<'_>>,
+            Option<w::ComputePassTimestampWrites<'_>>,
+        ),
     ) -> Result<(), BufferTooLarge> {
         self.active_batches = 0;
         self.reclaim_dead_templates();
@@ -612,13 +640,7 @@ impl CloudRenderer {
             let inst_count = dispatch.instances.len() as u32;
             let dyn_off = (bi as u32) * self.uniform_stride;
             {
-                let ts = if bi == 0 {
-                    timer
-                        .as_deref_mut()
-                        .and_then(crate::gpu::PassTimer::compute_begin)
-                } else {
-                    None
-                };
+                let ts = if bi == 0 { first_ts.take() } else { None };
                 let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela cloud qavr classify"),
                     timestamp_writes: ts,
@@ -640,136 +662,13 @@ impl CloudRenderer {
             encoder.copy_buffer_to_buffer(&self.state, 32, &self.work_indirect, 0, 16);
             {
                 let ts = if bi + 1 == total_dispatches {
-                    timer
-                        .as_deref()
-                        .and_then(crate::gpu::PassTimer::compute_end)
+                    last_ts.take()
                 } else {
                     None
                 };
                 let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela cloud qavr expand"),
                     timestamp_writes: ts,
-                });
-                cp.set_bind_group(0, bg, &[dyn_off]);
-                cp.set_pipeline(&self.expand_pipe);
-                cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
-            }
-        }
-        self.active_batches = batches.len() as u32;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "diagnostics"))]
-    pub fn encode_inner(
-        &mut self,
-        queue: &w::Queue,
-        encoder: &mut w::CommandEncoder,
-        pass: CloudEncode<'_>,
-    ) -> Result<(), BufferTooLarge> {
-        self.active_batches = 0;
-        self.reclaim_dead_templates();
-        let batches = pass.list.cloud_batches();
-        let instances = pass.list.cloud_instances();
-        if batches.is_empty() || instances.is_empty() || pass.width == 0 || pass.height == 0 {
-            return Ok(());
-        }
-
-        let tile_limit = self.plan_dispatches(batches)?;
-        self.ensure_resources(
-            pass.width,
-            pass.height,
-            instances.len() as u32,
-            self.dispatches.len() as u32,
-        )?;
-        self.ensure_render_bg();
-        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
-
-        let view_mat = Mat4::from(pass.list.view_matrix());
-        let inv_view = Mat4::from(pass.list.view_matrix().inverse());
-        let proj = pass.list.projection_matrix();
-        let sun_dir = pass.light.direction.normalize_or_zero();
-        let sun_view = view_mat.transform_vector3(sun_dir).normalize_or_zero();
-        let ortho = if pass.list.parallel().is_some() {
-            1.0
-        } else {
-            0.0
-        };
-
-        for b in batches {
-            self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
-        }
-        for (bi, dispatch) in self.dispatches.iter().enumerate() {
-            let b = &batches[dispatch.batch];
-            let bounds = b.cloud.bounds();
-            let ubo = CloudFrame {
-                view: view_mat.to_cols_array_2d(),
-                inv_view: inv_view.to_cols_array_2d(),
-                proj_params: [proj.x_axis.x, proj.y_axis.y, proj.z_axis.z, proj.w_axis.z],
-                viewport: [
-                    self.width as f32,
-                    self.height as f32,
-                    pass.list.near.max(1e-5),
-                    pass.list.far.max(pass.list.near + 1e-4),
-                ],
-                sun_view: [sun_view.x, sun_view.y, sun_view.z, 0.0],
-                radiance: pass.light.radiance.extend(0.0).to_array(),
-                sky: pass.light.sky.extend(0.0).to_array(),
-                ground: pass.light.ground.extend(0.0).to_array(),
-                config: [self.width, self.height, tile_limit, self.allocated_macro],
-                batch_u: [
-                    dispatch.instances.start,
-                    dispatch.instances.len() as u32,
-                    b.cloud.spheres().len() as u32,
-                    b.cloud.pinned_prefix(),
-                ],
-                batch_bounds: [
-                    bounds.center.x,
-                    bounds.center.y,
-                    bounds.center.z,
-                    b.cloud.radius(),
-                ],
-                tuning: [
-                    self.split_px,
-                    b.cloud.lod_density(),
-                    self.time_seconds,
-                    ortho,
-                ],
-                extra_u: [self.allocated_orbital, 0, 0, 0],
-            };
-            let byte_off = u64::from(bi as u32) * u64::from(self.uniform_stride);
-            queue.write_buffer(&self.uniform, byte_off, bytemuck::bytes_of(&ubo));
-        }
-
-        encoder.clear_buffer(&self.micro_vis, 0, None);
-        for (bi, dispatch) in self.dispatches.iter().enumerate() {
-            let key = batches[dispatch.batch].cloud.key();
-            let Some(bg) = self.templates.get(&key).and_then(|t| t.comp_bg.as_ref()) else {
-                continue;
-            };
-            let inst_count = dispatch.instances.len() as u32;
-            let dyn_off = (bi as u32) * self.uniform_stride;
-            {
-                let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela cloud qavr classify"),
-                    timestamp_writes: None,
-                });
-                cp.set_bind_group(0, bg, &[dyn_off]);
-                cp.set_pipeline(if bi == 0 {
-                    &self.reset_pipe
-                } else {
-                    &self.reset_batch_pipe
-                });
-                cp.dispatch_workgroups(1, 1, 1);
-                cp.set_pipeline(&self.classify_pipe);
-                cp.dispatch_workgroups(inst_count.div_ceil(64), 1, 1);
-                cp.set_pipeline(&self.prepare_pipe);
-                cp.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&self.state, 32, &self.work_indirect, 0, 16);
-            {
-                let mut cp = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela cloud qavr expand"),
-                    timestamp_writes: None,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
                 cp.set_pipeline(&self.expand_pipe);
@@ -817,7 +716,7 @@ impl CloudRenderer {
             self.stat_pending = false;
             if mapped {
                 if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
-                    let st = bytemuck::pod_read_unaligned::<[u32; 24]>(&bytes);
+                    let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);
                     self.stats = CloudStats {
                         instances_visible: st[14],
                         instances_culled: st[15],
@@ -828,6 +727,7 @@ impl CloudRenderer {
                         macro_overflow: st[19],
                         orbital_spheres: st[21].min(self.allocated_orbital),
                         orbital_overflow: st[18],
+                        tile_overflow: st[24],
                     };
                 }
                 self.stat_staging.unmap();

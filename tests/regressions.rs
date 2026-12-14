@@ -297,3 +297,129 @@ fn cloud_raster_rejects_a_canvas_with_resized_buffers() -> anyhow::Result<()> {
     assert!(short.pixels.iter().all(|&b| b == 0), "nothing is written");
     Ok(())
 }
+
+/// A panic in one Phase-1 projection worker aborts `PhaseGate` so sibling workers wake cleanly.
+#[cfg(feature = "software")]
+#[test]
+fn phase_gate_aborts_cleanly_on_worker_panic() -> anyhow::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use vela::software::cloud::{Phase1Guard, PhaseGate};
+
+    let gate = Arc::new(PhaseGate::new(2));
+    let peer_woke = Arc::new(AtomicBool::new(false));
+
+    let g_peer = Arc::clone(&gate);
+    let woke_peer = Arc::clone(&peer_woke);
+    let peer = std::thread::spawn(move || {
+        let ok = g_peer.wait_all();
+        woke_peer.store(!ok, Ordering::Release);
+    });
+
+    let g_panic = Arc::clone(&gate);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = Phase1Guard {
+            gate: &g_panic,
+            completed: false,
+        };
+        panic!("simulated projection worker panic");
+    }));
+    assert!(panic_res.is_err());
+
+    peer.join()
+        .map_err(|_| anyhow::anyhow!("peer worker panicked"))?;
+    assert!(
+        peer_woke.load(Ordering::Acquire),
+        "peer worker must wake with aborted=true instead of deadlocking"
+    );
+    Ok(())
+}
+
+/// Software rasterizer skips CPU-culled offscreen clusters and renders bit-identically to whole.
+#[cfg(feature = "software")]
+#[test]
+fn software_canvas_culls_offscreen_clusters_and_matches_whole() -> anyhow::Result<()> {
+    let base = Geometry::surface(24, 24, |u, v| {
+        let x = (u - 0.5) * 20.0;
+        let z = (v - 0.5) * 20.0;
+        let y = (x * 0.4).sin() * 0.6 + (z * 0.4).cos() * 0.6;
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?;
+    let clustered = base.clustered(16)?;
+
+    let render = |geom: Geometry| -> anyhow::Result<(Vec<u8>, usize)> {
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x101828);
+        let cam = scene
+            .add("cam")
+            .at(0.0, 2.5, 4.0)
+            .look_at(Vec3::new(0.0, 0.0, -4.0))
+            .with(Camera::perspective(50.0, 0.1, 40.0))
+            .id();
+        scene
+            .add("sun")
+            .at(3.0, 6.0, 4.0)
+            .with(DirectionalLight::new(Vec3::splat(3.0), 1.0));
+        scene
+            .add("terrain")
+            .with(Mesh::new(geom, Color::hex(0x60a050)));
+        let mut canvas = Canvas::new(128, 96)?;
+        canvas.render(&mut scene, cam)?;
+        Ok((canvas.pixels().to_vec(), canvas.list.clusters.len()))
+    };
+
+    let (whole_px, whole_runs) = render(base)?;
+    let (clust_px, clust_runs) = render(clustered)?;
+    assert_eq!(whole_runs, 0);
+    assert!(
+        clust_runs > 0,
+        "expected partial cluster runs on software path"
+    );
+    assert_eq!(whole_px, clust_px);
+    Ok(())
+}
+
+/// OBJ import preserves `vt` UVs, group/material ids, and recovers zero explicit `vn 0 0 0`.
+#[cfg(feature = "obj")]
+#[test]
+fn obj_preserves_uvs_groups_and_recovers_zero_explicit_normals() -> anyhow::Result<()> {
+    let src = b"\
+o quad_a
+usemtl mat_a
+v 0 0 0
+v 1 0 0
+v 1 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vn 0 0 0
+f 1/1/1 2/2/1 3/3/1
+o quad_b
+usemtl mat_b
+v 2 0 0
+v 3 0 0
+v 3 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vn 0 0 1
+f 4/4/2 5/5/2 6/6/2
+";
+    let merged = vela::obj::decode(src)?;
+    assert_eq!(merged.vertices().len(), 6);
+    assert_eq!(merged.indices().len(), 6);
+    let uvs = merged.uvs().context("merged obj uvs")?;
+    assert_eq!(uvs.len(), 6);
+    assert_eq!(uvs[2], [1.0, 1.0]);
+    // Zero explicit normal on quad_a was repaired to outward +Z.
+    assert!((Vec3::from(merged.vertices()[0].normal) - Vec3::Z).length() < 1e-5);
+
+    let groups = vela::obj::decode_groups(src)?;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "quad_a");
+    assert_eq!(groups[1].name, "quad_b");
+    assert!(groups[0].geometry.uvs().is_some());
+    Ok(())
+}

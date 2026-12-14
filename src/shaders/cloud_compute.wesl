@@ -58,6 +58,7 @@ const STAT_WORK_TILES: u32 = 17u;
 const STAT_ORBITAL_OVERFLOW: u32 = 18u;
 const STAT_MACRO_OVERFLOW: u32 = 19u;
 const ORBITAL_INST: u32 = 21u;
+const STAT_TILE_OVERFLOW: u32 = 24u;
 
 var<workgroup> wg_micro_count: atomic<u32>;
 
@@ -88,6 +89,10 @@ fn reset_frame(@builtin(local_invocation_index) lid: u32) {
         atomicStore(&state[ORBITAL_INST], 0u);
         atomicStore(&state[22u], 0u);
         atomicStore(&state[23u], 0u);
+        atomicStore(&state[STAT_TILE_OVERFLOW], 0u);
+        atomicStore(&state[25u], 0u);
+        atomicStore(&state[26u], 0u);
+        atomicStore(&state[27u], 0u);
     }
 }
 
@@ -202,6 +207,9 @@ fn classify_instances(@builtin(global_invocation_id) gid: vec3u) {
 fn prepare_work_dispatch(@builtin(local_invocation_index) lid: u32) {
     if lid == 0u {
         let emitted = atomicLoad(&state[BATCH_TILES]);
+        if emitted > frame.config.z {
+            atomicAdd(&state[STAT_TILE_OVERFLOW], emitted - frame.config.z);
+        }
         atomicStore(&state[WORK_DISPATCH_X], min(emitted, frame.config.z));
     }
 }

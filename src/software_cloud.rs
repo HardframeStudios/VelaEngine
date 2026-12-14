@@ -1,11 +1,15 @@
 //! Parallel 16×16 analytical sphere rasterization using compact per-shard CSR tile bins,
 //! a single scoped worker team with phase synchronization, deterministic PCG32 sub-pixel
 //! coverage, and dynamic 4-tile raster work-stealing with zero pixel atomics.
+#[path = "software_cloud_simd.rs"]
+pub mod simd_tile;
+pub use simd_tile::{ray_sphere_ortho_x4, ray_sphere_perspective_x4, shade_cloud};
+
 use crate::{
     cloud::{
         Orbital, Sphere, eval_orbital_glow, lod_counts, perspective_axis_bounds, subpixel_hash,
     },
-    software::{Canvas, ShadowMap, shade, srgb},
+    software::{Canvas, ShadowMap, srgb},
     view::{Light, RenderList},
 };
 use glam::{Mat3A, Vec3};
@@ -13,7 +17,7 @@ use std::{
     ops::Range,
     sync::{
         Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -92,10 +96,10 @@ pub struct ProjectedSphere {
     pub batch: u32,
     pub sphere_index: u32,
     /// Half-open screen-space pixel bounds `[x0, x1) x [y0, y1)`.
-    pub x0: u16,
-    pub y0: u16,
-    pub x1: u16,
-    pub y1: u16,
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
     /// True when accepted by stochastic sub-pixel coverage (`diam_px <= 1.0`).
     pub subpixel: bool,
 }
@@ -284,10 +288,10 @@ impl ProjectionShard {
                     front_rev_z,
                     batch: span.batch,
                     sphere_index,
-                    x0: x0.min(u16::MAX as u32) as u16,
-                    y0: y0.min(u16::MAX as u32) as u16,
-                    x1: x1.min(u16::MAX as u32) as u16,
-                    y1: y1.min(u16::MAX as u32) as u16,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
                     subpixel,
                 });
                 for ty in y0 / 16..=(y1 - 1) / 16 {
@@ -327,10 +331,11 @@ impl ProjectionShard {
     }
 }
 
-/// Phase-1 to Phase-2 work-completion gate immune to OS thread-spawn shortfall.
+/// Phase-1 to Phase-2 work-completion gate immune to OS thread-spawn shortfall and worker panics.
 pub struct PhaseGate {
     pub done: AtomicUsize,
     pub total: usize,
+    pub aborted: AtomicBool,
     pub ready: Mutex<bool>,
     pub cv: Condvar,
 }
@@ -340,6 +345,7 @@ impl PhaseGate {
         Self {
             done: AtomicUsize::new(0),
             total,
+            aborted: AtomicBool::new(false),
             ready: Mutex::new(total == 0),
             cv: Condvar::new(),
         }
@@ -353,13 +359,40 @@ impl PhaseGate {
         }
     }
 
-    pub fn wait_all(&self) {
+    /// Wake all threads immediately after a worker panic so no peer can deadlock.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let mut guard = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+        self.cv.notify_all();
+    }
+
+    /// Wait until all Phase-1 jobs finish (`true`) or a worker aborts/panics (`false`).
+    pub fn wait_all(&self) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
         if self.done.load(Ordering::Acquire) >= self.total {
-            return;
+            return !self.aborted.load(Ordering::Acquire);
         }
         let mut guard = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        while !*guard {
+        while !*guard && !self.aborted.load(Ordering::Acquire) {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        !self.aborted.load(Ordering::Acquire)
+    }
+}
+
+/// RAII guard that aborts [`PhaseGate`] if a Phase-1 worker unwinds before completing its loop.
+pub struct Phase1Guard<'a> {
+    pub gate: &'a PhaseGate,
+    pub completed: bool,
+}
+
+impl Drop for Phase1Guard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.gate.abort();
         }
     }
 }
@@ -409,9 +442,12 @@ pub struct CanvasAccess {
 // [ty*16..ty*16+16)` pixel rectangles, and each 4-tile chunk is claimed once via atomic fetch_add.
 unsafe impl Sync for CanvasAccess {}
 
-/// Reusable per-thread 16×16 tile raster workspace.
+/// Reusable per-thread 16×16 tile raster workspace with SoA rays for 4-wide SIMD intersection.
 pub struct TileScratch {
     pub rays: [Vec3; 256],
+    pub ray_x: [f32; 256],
+    pub ray_y: [f32; 256],
+    pub ray_z: [f32; 256],
     pub z: [f32; 256],
     pub id: [Option<ProjectedSphere>; 256],
     pub hit_p: [Vec3; 256],
@@ -422,6 +458,9 @@ impl Default for TileScratch {
     fn default() -> Self {
         Self {
             rays: [Vec3::ZERO; 256],
+            ray_x: [0.0; 256],
+            ray_y: [0.0; 256],
+            ray_z: [0.0; 256],
             z: [0.0; 256],
             id: [None; 256],
             hit_p: [Vec3::ZERO; 256],
@@ -529,6 +568,10 @@ pub fn render_spheres(
 
     let worker_fn = || {
         // Phase 1: fine-grained dynamic projection into deterministic shard slots.
+        let mut p1 = Phase1Guard {
+            gate: &gate,
+            completed: false,
+        };
         loop {
             let j = next_proj.fetch_add(1, Ordering::Relaxed);
             if j >= jobs {
@@ -540,9 +583,13 @@ pub fn render_spheres(
             unsafe { shard_acc.project_slot(j, &ctx, spans, skip, n) };
             gate.complete_one();
         }
+        p1.completed = true;
+        drop(p1);
 
         // Wait for every projection shard to publish before any worker reads CSR bins.
-        gate.wait_all();
+        if !gate.wait_all() {
+            return;
+        }
 
         // SAFETY: all Phase 1 writes finished before `gate.wait_all()`; purely read-only now.
         let ro_shards = unsafe { shard_acc.as_slice() };
@@ -622,7 +669,11 @@ pub unsafe fn rasterize_tile(
             let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
             let ray = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0);
             let local_i = ly * 16 + lx;
-            scratch.rays[local_i] = if ctx.ortho { ray } else { ray.normalize() };
+            let unit_ray = if ctx.ortho { ray } else { ray.normalize() };
+            scratch.rays[local_i] = unit_ray;
+            scratch.ray_x[local_i] = unit_ray.x;
+            scratch.ray_y[local_i] = unit_ray.y;
+            scratch.ray_z[local_i] = unit_ray.z;
             scratch.z[local_i] = z;
             scratch.id[local_i] = None;
             scratch.glow[local_i] = Vec3::ZERO;
@@ -630,17 +681,17 @@ pub unsafe fn rasterize_tile(
         }
     }
 
-    // Opaque analytical cores with per-tile Reverse-Z Hi-Z early reject.
+    // Opaque analytical cores with per-tile Reverse-Z Hi-Z early reject and 4-wide SIMD ray-sphere tests.
     for shard in shards {
         for &s_idx in shard.tile_indices(tid) {
             let ps = shard.spheres[s_idx as usize];
             if ps.radius <= 0.0 || ps.front_rev_z <= tile_min_z {
                 continue;
             }
-            let lx0 = (u32::from(ps.x0).saturating_sub(px0) as usize).min(tw);
-            let ly0 = (u32::from(ps.y0).saturating_sub(py0) as usize).min(th);
-            let lx1 = (u32::from(ps.x1).saturating_sub(px0) as usize).min(tw);
-            let ly1 = (u32::from(ps.y1).saturating_sub(py0) as usize).min(th);
+            let lx0 = (ps.x0.saturating_sub(px0) as usize).min(tw);
+            let ly0 = (ps.y0.saturating_sub(py0) as usize).min(th);
+            let lx1 = (ps.x1.saturating_sub(px0) as usize).min(tw);
+            let ly1 = (ps.y1.saturating_sub(py0) as usize).min(th);
 
             if ps.subpixel {
                 if lx0 < lx1 && ly0 < ly1 {
@@ -661,8 +712,107 @@ pub unsafe fn rasterize_tile(
 
             let r2 = ps.radius * ps.radius;
             for ly in ly0..ly1 {
-                for lx in lx0..lx1 {
-                    let local_i = ly * 16 + lx;
+                let row = ly * 16;
+                let mut lx = lx0;
+                if ctx.ortho {
+                    while lx + 4 <= lx1 {
+                        let base = row + lx;
+                        let rx = [
+                            scratch.ray_x[base],
+                            scratch.ray_x[base + 1],
+                            scratch.ray_x[base + 2],
+                            scratch.ray_x[base + 3],
+                        ];
+                        let ry = [
+                            scratch.ray_y[base],
+                            scratch.ray_y[base + 1],
+                            scratch.ray_y[base + 2],
+                            scratch.ray_y[base + 3],
+                        ];
+                        let (disc4, mut mask) = ray_sphere_ortho_x4(&rx, &ry, ps.c_view, r2);
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let local_i = base + lane;
+                            let dz = disc4[lane].sqrt();
+                            let z0 = ps.c_view.z + dz;
+                            let z1 = ps.c_view.z - dz;
+                            let hit = if -z0 >= ctx.near {
+                                let rev_z = (ctx.proj_z * z0 + ctx.proj_w).clamp(0.0, 1.0);
+                                Some((rev_z, Vec3::new(rx[lane], ry[lane], z0)))
+                            } else if -z1 >= ctx.near {
+                                let rev_z = (ctx.proj_z * z1 + ctx.proj_w).clamp(0.0, 1.0);
+                                Some((rev_z, Vec3::new(rx[lane], ry[lane], z1)))
+                            } else {
+                                None
+                            };
+                            if let Some((rev_z, p_view)) = hit
+                                && rev_z > scratch.z[local_i]
+                            {
+                                scratch.z[local_i] = rev_z;
+                                scratch.id[local_i] = Some(ps);
+                                scratch.hit_p[local_i] = p_view;
+                            }
+                        }
+                        lx += 4;
+                    }
+                } else {
+                    while lx + 4 <= lx1 {
+                        let base = row + lx;
+                        let rx = [
+                            scratch.ray_x[base],
+                            scratch.ray_x[base + 1],
+                            scratch.ray_x[base + 2],
+                            scratch.ray_x[base + 3],
+                        ];
+                        let ry = [
+                            scratch.ray_y[base],
+                            scratch.ray_y[base + 1],
+                            scratch.ray_y[base + 2],
+                            scratch.ray_y[base + 3],
+                        ];
+                        let rz = [
+                            scratch.ray_z[base],
+                            scratch.ray_z[base + 1],
+                            scratch.ray_z[base + 2],
+                            scratch.ray_z[base + 3],
+                        ];
+                        let (b4, disc4, mut mask) =
+                            ray_sphere_perspective_x4(&rx, &ry, &rz, ps.c_view, r2);
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let local_i = base + lane;
+                            let d = scratch.rays[local_i];
+                            let s = disc4[lane].sqrt();
+                            let p0 = d * (b4[lane] - s);
+                            let z0 = -p0.z;
+                            let hit = if z0 >= ctx.near {
+                                let rev_z = (-ctx.proj_z + ctx.proj_w / z0).clamp(0.0, 1.0);
+                                Some((rev_z, p0))
+                            } else {
+                                let p1 = d * (b4[lane] + s);
+                                let z1 = -p1.z;
+                                if z1 >= ctx.near {
+                                    let rev_z = (-ctx.proj_z + ctx.proj_w / z1).clamp(0.0, 1.0);
+                                    Some((rev_z, p1))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((rev_z, p_view)) = hit
+                                && rev_z > scratch.z[local_i]
+                            {
+                                scratch.z[local_i] = rev_z;
+                                scratch.id[local_i] = Some(ps);
+                                scratch.hit_p[local_i] = p_view;
+                            }
+                        }
+                        lx += 4;
+                    }
+                }
+                while lx < lx1 {
+                    let local_i = row + lx;
                     let hit = if ctx.ortho {
                         let ox = scratch.rays[local_i].x;
                         let oy = scratch.rays[local_i].y;
@@ -718,6 +868,7 @@ pub unsafe fn rasterize_tile(
                         scratch.id[local_i] = Some(ps);
                         scratch.hit_p[local_i] = p_view;
                     }
+                    lx += 1;
                 }
             }
         }
@@ -738,10 +889,10 @@ pub unsafe fn rasterize_tile(
                 };
                 let front_orb_z = (-ps.c_view.z - sphere.outer_radius()).max(ctx.near);
                 let orb_rev_z = (-ctx.proj_z + ctx.proj_w / front_orb_z).clamp(0.0, 1.0);
-                let lx0 = (u32::from(ps.x0).saturating_sub(px0) as usize).min(tw);
-                let ly0 = (u32::from(ps.y0).saturating_sub(py0) as usize).min(th);
-                let lx1 = (u32::from(ps.x1).saturating_sub(px0) as usize).min(tw);
-                let ly1 = (u32::from(ps.y1).saturating_sub(py0) as usize).min(th);
+                let lx0 = (ps.x0.saturating_sub(px0) as usize).min(tw);
+                let ly0 = (ps.y0.saturating_sub(py0) as usize).min(th);
+                let lx1 = (ps.x1.saturating_sub(px0) as usize).min(tw);
+                let ly1 = (ps.y1.saturating_sub(py0) as usize).min(th);
 
                 for ly in ly0..ly1 {
                     for lx in lx0..lx1 {
@@ -781,23 +932,26 @@ pub unsafe fn rasterize_tile(
                 }
                 let s = ps.source(ctx.list);
                 let p_world = ctx.inv_view.transform_point3(scratch.hit_p[local_i]);
-                let n_world = ctx
-                    .inv_view_rot
-                    .mul_vec3((scratch.hit_p[local_i] - ps.c_view) * (1.0 / ps.radius))
-                    .normalize_or_zero();
                 let v = ctx
                     .parallel
                     .unwrap_or_else(|| (ctx.eye - p_world).normalize_or_zero());
-                let n = if n_world.dot(v) < 0.0 {
-                    -n_world
+                let n = if ps.subpixel {
+                    (v + ctx.light.direction * 0.25).normalize_or(v)
                 } else {
-                    n_world
+                    let n_world = ctx
+                        .inv_view_rot
+                        .mul_vec3((scratch.hit_p[local_i] - ps.c_view) * (1.0 / ps.radius))
+                        .normalize_or_zero();
+                    if n_world.dot(v) < 0.0 {
+                        -n_world
+                    } else {
+                        n_world
+                    }
                 };
                 let vis = ctx
                     .shadow
                     .map_or(1.0, |sm| sm.visibility(p_world, n.dot(ctx.light.direction)));
-                let inst = s.as_instance();
-                let mut rgb = shade(&inst, n, v, ctx.light, vis);
+                let mut rgb = shade_cloud(s, n, v, ctx.light, vis);
                 if glow.length_squared() > 1e-6 {
                     let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
                         / (glow * (glow * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14));

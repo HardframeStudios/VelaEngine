@@ -340,7 +340,7 @@ function drawTree(reveal = false) {
       (filter === 'Cameras' && !n.camera)
     ) continue;
     const color = n.mesh
-      ? swatch(n.mesh.color.map((v, i) => v + n.mesh.emission[i]))
+      ? swatch(n.mesh.color.map((v, i) => v + n.mesh.emissive[i]))
       : n.camera
       ? '#84bbff'
       : '#bc99ff';
@@ -445,14 +445,14 @@ function drawProperties() {
     }
     if (m && baseline.mesh) {
       for (
-        const key of ['status', 'color', 'emission', 'metallic', 'roughness', 'layers', 'batch', 'simplified']
+        const key of ['status', 'color', 'emissive', 'metalness', 'roughness', 'layers', 'batch', 'simplified']
       ) if (fmt(m[key]) !== fmt(baseline.mesh[key])) html += row('Previous ' + key, baseline.mesh[key]);
     }
   }
   if (m) {
     html += heading('Material · linear RGB') +
       `<div class="swatch" style="background:${swatch(m.color)}"></div>` + field('Color', 'color', m.color) +
-      field('Emission', 'emission', m.emission) + field('Metallic', 'metallic', m.metallic) +
+      field('Emissive', 'emissive', m.emissive) + field('Metalness', 'metalness', m.metalness) +
       field('Roughness', 'roughness', m.roughness);
     html += heading('Mesh & draw') + field('Layers', 'layers', m.layers) +
       row('Batch / instance', `${m.batch ?? '—'} / ${m.instance ?? '—'}`) +

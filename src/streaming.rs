@@ -120,6 +120,8 @@ pub struct VirtualStreamer {
     /// Reusable scratch queues (zero per-frame allocations).
     pub req_scratch: Vec<(u16, u16, usize, usize)>,
     pub evict_scratch: Vec<(u64, usize, usize)>,
+    /// Contiguous resident residency-word run scratch for coalesced GPU ref-bit clearing.
+    pub clean_scratch: Vec<u32>,
 }
 
 impl VirtualStreamer {
@@ -141,6 +143,7 @@ impl VirtualStreamer {
             overflow_slabs: Vec::new(),
             req_scratch: Vec::with_capacity(256),
             evict_scratch: Vec::with_capacity(256),
+            clean_scratch: Vec::with_capacity(256),
         }
     }
 

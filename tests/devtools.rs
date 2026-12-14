@@ -44,6 +44,23 @@ fn captures_survive_reuse_and_report_all_components() -> Result<()> {
     assert_eq!(node["parent"], parent.debug_id());
     assert_eq!(node["data"][std::any::type_name::<Weight>()], 42);
     assert_eq!(node["mesh"]["status"], "drawn");
+    assert_eq!(node["mesh"]["metalness"], 0.0);
+    assert_eq!(node["mesh"]["emissive"], json!([0.0, 0.0, 0.0]));
+    // Verify canonical `metalness`/`emissive` and legacy `metallic`/`emission` aliases deserialize.
+    let canonical: Edit = serde_json::from_value(json!({
+        "id": id,
+        "metalness": 0.75,
+        "emissive": [0.2, 0.4, 0.6]
+    }))?;
+    assert_eq!(canonical.metalness, Some(0.75));
+    assert_eq!(canonical.emissive, Some([0.2, 0.4, 0.6]));
+    let legacy: Edit = serde_json::from_value(json!({
+        "id": id,
+        "metallic": 0.5,
+        "emission": [0.1, 0.2, 0.3]
+    }))?;
+    assert_eq!(legacy.metalness, Some(0.5));
+    assert_eq!(legacy.emissive, Some([0.1, 0.2, 0.3]));
     assert!(inspector.select(0., 0.)?);
     let timeline = hub.query("timeline", json!({}))?;
     assert_eq!(timeline["paused"], true);

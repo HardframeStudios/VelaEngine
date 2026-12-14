@@ -15,6 +15,7 @@ pub struct Glyph {
 
 pub struct Hud {
     pub pipeline: w::RenderPipeline,
+    pub pipeline_no_depth: w::RenderPipeline,
     pub buffer: Option<w::Buffer>,
     pub glyphs: Vec<Glyph>,
     /// NDC size of one physical pixel; Y is negative.
@@ -22,51 +23,70 @@ pub struct Hud {
 }
 impl Hud {
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        Self::with_depth_format(device, format, Some(DEPTH_FORMAT))
+    }
+
+    /// Construct a HUD overlay targeting `format` with an optional depth attachment format.
+    /// Both `pipeline` (for `depth_format`) and `pipeline_no_depth` (for color-only passes)
+    /// are available on the returned [`Hud`].
+    pub fn with_depth_format(
+        device: &w::Device,
+        format: w::TextureFormat,
+        depth_format: Option<w::TextureFormat>,
+    ) -> Self {
         let source = include_str!(concat!(env!("OUT_DIR"), "/hud.wgsl"));
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("vela hud"),
             source: w::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("vela hud"),
-            layout: None,
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[Some(w::VertexBufferLayout {
-                    array_stride: size_of::<Glyph>() as u64,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![0=>Float32x4,1=>Unorm8x4,2=>Uint32x2],
-                })],
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(w::ColorTargetState {
-                    format,
-                    blend: Some(w::BlendState::ALPHA_BLENDING),
-                    write_mask: w::ColorWrites::ALL,
-                })],
-            }),
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: Some(w::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make = |depth: Option<w::TextureFormat>| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela hud"),
+                layout: None,
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("vertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(w::VertexBufferLayout {
+                        array_stride: size_of::<Glyph>() as u64,
+                        step_mode: w::VertexStepMode::Instance,
+                        attributes: &w::vertex_attr_array![0=>Float32x4,1=>Unorm8x4,2=>Uint32x2],
+                    })],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("fragment"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(w::ColorTargetState {
+                        format,
+                        blend: Some(w::BlendState::ALPHA_BLENDING),
+                        write_mask: w::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: depth.map(|df| w::DepthStencilState {
+                    format: df,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline_no_depth = make(None);
+        let pipeline = match depth_format {
+            Some(df) => make(Some(df)),
+            None => pipeline_no_depth.clone(),
+        };
         Self {
             pipeline,
+            pipeline_no_depth,
             buffer: None,
             glyphs: Vec::new(),
             pixel: [0.; 2],
@@ -113,8 +133,28 @@ impl Hud {
             x += side;
         }
     }
-    /// Upload and append to a Vela color pass. Submit before drawing again.
+    /// Upload and append to a Vela color pass matching this HUD's configured depth format.
     pub fn draw(&mut self, device: &w::Device, queue: &w::Queue, pass: &mut w::RenderPass<'_>) {
+        self.draw_with_pipeline(device, queue, pass, true);
+    }
+
+    /// Upload and append to a color-only render pass without any depth attachment.
+    pub fn draw_without_depth(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pass: &mut w::RenderPass<'_>,
+    ) {
+        self.draw_with_pipeline(device, queue, pass, false);
+    }
+
+    pub fn draw_with_pipeline(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pass: &mut w::RenderPass<'_>,
+        with_depth: bool,
+    ) {
         if self.glyphs.is_empty() {
             return;
         }
@@ -132,7 +172,11 @@ impl Hud {
             return;
         };
         queue.write_buffer(buffer, 0, bytes);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if with_depth {
+            &self.pipeline
+        } else {
+            &self.pipeline_no_depth
+        });
         pass.set_vertex_buffer(0, buffer.slice(..));
         pass.draw(0..4, 0..self.glyphs.len() as u32);
     }

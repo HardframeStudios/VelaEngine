@@ -170,8 +170,8 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
         .resolve_debug_id(&patch.id)
         .ok_or("stale or foreign object id")?;
     let mesh_edit = patch.color.is_some()
-        || patch.emission.is_some()
-        || patch.metallic.is_some()
+        || patch.emissive.is_some()
+        || patch.metalness.is_some()
         || patch.roughness.is_some()
         || patch.layers.is_some();
     let trs = patch.position.is_some() || patch.scale.is_some() || patch.rotation.is_some();
@@ -181,7 +181,7 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
     if mesh_edit && scene.get::<Mesh>(id).is_none() {
         return Err("object has no mesh".into());
     }
-    for v in [patch.color, patch.emission]
+    for v in [patch.color, patch.emissive]
         .into_iter()
         .flatten()
         .flatten()
@@ -190,9 +190,9 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
             return Err("expected nonnegative finite linear RGB".into());
         }
     }
-    for v in [patch.metallic, patch.roughness].into_iter().flatten() {
+    for v in [patch.metalness, patch.roughness].into_iter().flatten() {
         if !(0.0..=1.0).contains(&v) {
-            return Err("metallic and roughness must be in [0,1]".into());
+            return Err("metalness and roughness must be in [0,1]".into());
         }
     }
     if trs {
@@ -224,13 +224,13 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
         if let Some(v) = patch.color {
             mat.color = v.into();
         }
-        if let Some(v) = patch.emission {
+        if let Some(v) = patch.emissive {
             mat.emissive = v.into();
         }
         if let Some(v) = patch.roughness {
             mat.roughness = v;
         }
-        if let Some(v) = patch.metallic {
+        if let Some(v) = patch.metalness {
             mat.metalness = v;
         }
         if let Some(v) = patch.layers {

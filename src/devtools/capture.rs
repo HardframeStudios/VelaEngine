@@ -220,9 +220,9 @@ impl Probe {
                 Surface {
                     layers: m.layers,
                     color: mat.color.to_array(),
-                    metallic: mat.metalness,
+                    metalness: mat.metalness,
                     roughness: mat.roughness,
-                    emission: mat.emissive.to_array(),
+                    emissive: mat.emissive.to_array(),
                     vertices: m.geometry().vertices().len(),
                     triangles: m.geometry().indices().len() / 3,
                     lods: m.lods().map(|(e, g)| (e, g.indices().len() / 3)).collect(),

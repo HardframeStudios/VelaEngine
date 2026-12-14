@@ -72,9 +72,9 @@ pub struct Lens {
 pub struct Surface {
     pub layers: u32,
     pub color: [f32; 3],
-    pub metallic: f32,
+    pub metalness: f32,
     pub roughness: f32,
-    pub emission: [f32; 3],
+    pub emissive: [f32; 3],
     pub vertices: usize,
     pub triangles: usize,
     pub lods: Vec<(f32, usize)>,

@@ -144,20 +144,32 @@ Implemented in `src/dag.rs`, `src/dag_simplify.rs`, `src/dag_hierarchy.rs`, `src
 
 ### 5.3 GPU DAG Traversal & Culling (`dag_cull.wesl`)
 - Strictly **8 storage buffer bindings** (`<= 8` WebGPU default limit) plus 1 uniform and 1 Hi-Z texture view, sharing a unified 40-`u32` (`160 B`) early+late+DAG indirect control & stats block (`ctrl_buf` / `dispatch_buf`).
-- **Pass 1 (`cull_dag_tiles`):** Tests 64-group `GpuDagTile` macro-BVH nodes in local space. Distant instances whose `max_child_error` fails `group_refines` bypass all tiles in $O(1)$ via the **1-cluster root shortcut** (enqueuing only group `0`).
+- **Pass 1 (`cull_dag_tiles`):** Tests Morton-sorted 32-group `GpuDagTile` macro-BVH nodes (`src/dag_tiles.rs`) in local space, combining frustum + subtree 1-RCP Mara-McGuire Hi-Z occlusion with Pass-1 revival (`tile_rejects`) for disoccluded subtrees. Distant instances whose `max_child_error` fails `group_refines` bypass all tiles in $O(1)$ via the **1-cluster root shortcut** (enqueuing only group `0`).
 - **Pass 2 (`cut_and_cull_dag_groups`):** 8 lanes per candidate group evaluate division-free/`sqrt`-free `group_refines`, test 32-bit `group_residency`, check each cluster's generating child group for an exact crack-free cut, then run local-space frustum, single-sided cofactor-transformed `NormalCone` backface culling (`Mesh::with_double_sided(false)`), and Pass-0 1-RCP Mara-McGuire Hi-Z (appending visible clusters to `vis_early` and occluded clusters to the compact DAG reject queue).
-- **Pass 3 (`compact_cluster_tris`) & Pass 4 (`cull_dag_late`):** Feeds the exact same 1-draw indexed triangle compactor (`draw_indexed_indirect`) and Pass-1 Hi-Z retest for both main views and active CSM shadow cascades.
+- **Pass 3 (`compact_cluster_tris`) & Pass 4 (`cull_dag_late`):** Workgroups cooperatively load and transform up to 384 local cluster vertices once into `var<workgroup>` LDS, apply Olano–Greer 0-division homogeneous backface/zero-area culling, subpixel/small-triangle culling, and 6-plane frustum culling, and compact surviving triangles into a single `draw_indexed_indirect` per pass for both main views and active CSM shadow cascades.
+
+### 5.4 Unified Visibility Buffer (`Rg32Uint`) & Deferred Resolve
+- `prepass.wesl` writes a compact `Rg32Uint` visibility buffer (`(instance_row, packed_tri_id)`) alongside Reverse-Z depth and encoded normals (`gpu_vis.rs`), reused by `gtao.wesl`, `contact_shadows.wesl`, and `forward_lit.wesl`'s fused ACES filmic deferred resolve pass (`vis_resolve`), eliminating redundant vertex/material work on occluded and micro-triangle pixels.
 
 ---
 
-## 6. Budgeted LOD Streaming & Camera-Relative Large Worlds (Stage 4)
+## 6. Budgeted LOD Streaming, Sparse GPU Scatter & Large Worlds (Stage 4 + Stage 5)
 
-Implemented in `src/streaming.rs`, `src/gpu_pool_dag.rs`, and `src/large_world.rs`:
+Implemented in `src/streaming.rs`, `src/gpu_pool_dag.rs`, `src/gpu_instances.rs`, `src/shaders/instance_scatter.wesl`, `src/large_world.rs`, and `src/three.rs`:
 
-### 6.1 32-Bit `group_residency` & Crack-Free Fallback
+### 6.1 32-Bit `group_residency`, Coalesced Ref-Bit Clears & Crack-Free Fallback
 Each DAG group owns one 32-bit atomic word in `GeometryPool::group_residency`:
-- **Resident (`bit 31 = 1`):** `0x8000_0000 | (cluster_offset << 1) | ref_bit` — bits `1..30` hold the pool cluster offset (up to 1.07 billion clusters), and `bit 0` is a **GPU hardware reference bit** set via read-before-`atomicOr(&group_residency[res_idx], 1u)` (zero steady-state atomic contention!).
+- **Resident (`bit 31 = 1`):** `0x8000_0000 | (cluster_offset << 1) | ref_bit` — bits `1..30` hold the pool cluster offset (up to 1.07 billion clusters), and `bit 0` is a **GPU hardware reference bit** set via read-before-`atomicOr(&group_residency[res_idx], 1u)` (zero steady-state atomic contention!). CPU `tick_streaming` coalesces contiguous resident runs containing dirty reference bits into single `queue.write_buffer` writes without touching non-resident request words, and prioritizes cold leaves (`last_used_frame + 1 < now_frame`) before recently used leaves during LRU eviction.
 - **Non-resident (`bit 31 = 0`):** `(frame_stamp_15bit << 16) | prio_u16` — `dag_cull.wesl` deduplicates and prioritizes streaming requests across all views and threads with `atomicMax(&group_residency[res_idx], req)` without ever corrupting a resident entry (`>= 0x8000_0000`). Whenever a needed finer child group is non-resident, the coarser parent cluster renders directly in its place, guaranteeing **100% crack-free fallback on every frame (including frame 0 from the pinned 1-cluster root)**.
+
+### 6.2 Hybrid Contiguous-Blit + GPU Compute Instance Scatter
+- `InstanceTable` tracks edits via a power-of-two ring change log (`RING_CAP = 8192`) and bitset deduplication (`seen_words`), updating only dirty rows.
+- `InstanceBuffer::upload_scattered` (`src/gpu_instances.rs`) coalesces large contiguous dirty runs (`>= 64` rows) into direct `queue.write_buffer` blits and packs sparse scattered edits into a single 96-byte-per-item (`6 × vec4u`) staging upload dispatched via `instance_scatter.wesl`, eliminating Metal `MTLBlitCommandEncoder` command explosion (`512` spaced edits/frame in `0.510 ms` CPU and `~335 KB` uploaded).
+
+### 6.3 Stage 5 Unified Scene API & Multithreading
+- `Scene` (`Send + Sync`), `World`, `Resources`, and `App` (`Send`) enable lock-free multi-camera extraction (`RenderList::extract_many`) and parallel frustum culling (`PARALLEL_CULL_BOXES = 65_536`).
+- `InstancedMesh` rows expand directly into `InstanceTable` (with zero overhead when absent) for unified rendering, CSM shadows, software rasterization, and O(1) per-instance `Raycaster` / pooled DevTools picking.
+- Both `gpu::Renderer::render` and `LightingPipeline::render` read `DirectionalLight`, multi-`HemisphereLight`, `PointLight`, `SpotLight`, `scene.background`, automatic directional shadows, and `SphereCloud`s through a single `render(scene, camera)` call path.
 
 ### 6.2 Top-Down Admission, Leaf-First LRU Eviction & Overflow Slabs
 - `StreamingPolicy::Immediate` (default) uploads all groups on `ensure`; `StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` pins only group `0`, copies `group_residency` (`4 B/group`) asynchronously via `VirtualStreamer::record_readback` (never stalling the render thread), filters stale request stamps by `readback_stamp`, admits ancestors **strictly top-down (`parents` before children)** within `upload_bytes_per_frame`, and evicts coldest leaf groups (`active_child_refs == 0`, clearing `bit 0` after readback for true GPU-driven LRU) back into `GeometryPool`'s coalescing `RangeFreeList` holes without repacking.

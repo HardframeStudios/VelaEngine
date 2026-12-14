@@ -79,6 +79,30 @@ impl PassTimer {
             end_of_pass_write_index: Some(1),
         })
     }
+    /// Mark both endpoints of a multi-pass compute span (`beginning_of_pass = 2`, `end_of_pass = 3`).
+    pub fn compute_span(
+        &mut self,
+    ) -> (
+        Option<w::ComputePassTimestampWrites<'_>>,
+        Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
+        if self.pending {
+            return (None, None);
+        }
+        self.has_compute = true;
+        (
+            Some(w::ComputePassTimestampWrites {
+                query_set: &self.queries,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: None,
+            }),
+            Some(w::ComputePassTimestampWrites {
+                query_set: &self.queries,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(3),
+            }),
+        )
+    }
     /// Mark the start of a multi-pass compute span (`beginning_of_pass = 2`).
     pub fn compute_begin(&mut self) -> Option<w::ComputePassTimestampWrites<'_>> {
         if self.pending {

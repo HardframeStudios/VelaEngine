@@ -320,23 +320,18 @@ impl Depth {
     ) {
         self.values.fill(0.);
         let size = Vec2::new(self.width as f32, self.height as f32);
+        let vp = list.view_projection();
+        let has_cpu_clusters = !list.clusters.is_empty();
         for batch in list.batches() {
-            for instance in
-                &list.instances()[batch.instances.start as usize..batch.instances.end as usize]
-            {
-                let m = instance.world();
-                let normal = m.matrix3.inverse().transpose();
-                self.vertices.clear();
-                self.vertices
-                    .extend(batch.geometry.vertices().iter().map(|v| {
-                        let p = m.transform_point3(v.position.into());
-                        Varying {
-                            p,
-                            clip: list.view_projection() * p.extend(1.),
-                            n: normal.mul_vec3(v.normal.into()).normalize_or_zero(),
-                        }
-                    }));
-                for t in batch.geometry.indices().as_chunks::<3>().0 {
+            let whole_end = if has_cpu_clusters {
+                batch.instances.end.saturating_sub(batch.clustered)
+            } else {
+                batch.instances.end
+            };
+            let tris = batch.geometry.indices().as_chunks::<3>().0;
+            for instance in &list.instances()[batch.instances.start as usize..whole_end as usize] {
+                transform_vertices(&mut self.vertices, &batch.geometry, instance.world(), vp);
+                for t in tris {
                     let tri = t.map(|i| self.vertices[i as usize]);
                     let raw_ng = (tri[1].p - tri[0].p).cross(tri[2].p - tri[0].p);
                     clipped(tri, |t| {
@@ -347,6 +342,68 @@ impl Depth {
                 }
             }
         }
+        if has_cpu_clusters {
+            let batches = list.batches();
+            let instances = list.instances();
+            let mut cached = (u32::MAX, u32::MAX);
+            for run in &list.clusters {
+                let (Some(batch), Some(instance)) = (
+                    batches.get(run.batch as usize),
+                    instances.get(run.instance as usize),
+                ) else {
+                    continue;
+                };
+                if cached != (run.batch, run.instance) {
+                    transform_vertices(&mut self.vertices, &batch.geometry, instance.world(), vp);
+                    cached = (run.batch, run.instance);
+                }
+                let start = run.first_index as usize;
+                let end = start.saturating_add(run.index_count as usize);
+                let Some(slice) = batch.geometry.indices().get(start..end) else {
+                    continue;
+                };
+                for t in slice.as_chunks::<3>().0 {
+                    let tri = t.map(|i| self.vertices[i as usize]);
+                    let raw_ng = (tri[1].p - tri[0].p).cross(tri[2].p - tri[0].p);
+                    clipped(tri, |t| {
+                        rasterize(t, size, &mut self.values, |index, p, n| {
+                            fragment(index, instance, p, n, raw_ng)
+                        })
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Transform all vertices of `geom` into world & clip space using signed cofactors for normals
+/// (zero matrix inversion, matching `scene.wesl` / `lighting.wesl`).
+pub fn transform_vertices(
+    out: &mut Vec<Varying>,
+    geom: &crate::geometry::Geometry,
+    m: glam::Affine3A,
+    vp: Mat4,
+) {
+    let (c0, c1, c2) = (m.matrix3.x_axis, m.matrix3.y_axis, m.matrix3.z_axis);
+    let cof0 = c1.cross(c2);
+    let cof1 = c2.cross(c0);
+    let cof2 = c0.cross(c1);
+    let det_sign = if c0.dot(cof0) < 0.0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
+    let normal = glam::Mat3A::from_cols(cof0 * det_sign, cof1 * det_sign, cof2 * det_sign);
+    out.clear();
+    let verts = geom.vertices();
+    out.reserve(verts.len());
+    for v in verts {
+        let p = m.transform_point3(v.position.into());
+        out.push(Varying {
+            p,
+            clip: vp * p.extend(1.),
+            n: normal.mul_vec3(v.normal.into()).normalize_or_zero(),
+        });
     }
 }
 
@@ -471,13 +528,84 @@ pub fn rasterize(
     let step_y0 = d0x * 256;
     let step_y1 = d1x * 256;
     let step_y2 = d2x * 256;
+    let max_dx0 = (3 * step_x0).max(0) + bias0;
+    let max_dx1 = (3 * step_x1).max(0) + bias1;
+    let max_dx2 = (3 * step_x2).max(0) + bias2;
 
     for y in y_lo..y_hi {
         let mut e0 = row0;
         let mut e1 = row1;
         let mut e2 = row2;
         let row_idx = y * width;
-        for x in x_lo..x_hi {
+        let mut x = x_lo;
+        while x + 4 <= x_hi {
+            if (e0 + max_dx0) < 0 || (e1 + max_dx1) < 0 || (e2 + max_dx2) < 0 {
+                e0 += step_x0 * 4;
+                e1 += step_x1 * 4;
+                e2 += step_x2 * 4;
+                x += 4;
+                continue;
+            }
+            let e0_4 = [e0, e0 + step_x0, e0 + step_x0 * 2, e0 + step_x0 * 3];
+            let e1_4 = [e1, e1 + step_x1, e1 + step_x1 * 2, e1 + step_x1 * 3];
+            let e2_4 = [e2, e2 + step_x2, e2 + step_x2 * 2, e2 + step_x2 * 3];
+            let mut cov_mask = 0u8;
+            for lane in 0..4 {
+                if ((e0_4[lane] + bias0) | (e1_4[lane] + bias1) | (e2_4[lane] + bias2)) >= 0 {
+                    cov_mask |= 1u8 << lane;
+                }
+            }
+            if cov_mask != 0 {
+                let idx0 = row_idx + x;
+                let old_d = [
+                    depth[idx0],
+                    depth[idx0 + 1],
+                    depth[idx0 + 2],
+                    depth[idx0 + 3],
+                ];
+                let (w0, w1, w2, d4, gt_mask) = raster_depth_x4(
+                    [
+                        e0_4[0] as f32,
+                        e0_4[1] as f32,
+                        e0_4[2] as f32,
+                        e0_4[3] as f32,
+                    ],
+                    [
+                        e1_4[0] as f32,
+                        e1_4[1] as f32,
+                        e1_4[2] as f32,
+                        e1_4[3] as f32,
+                    ],
+                    [
+                        e2_4[0] as f32,
+                        e2_4[1] as f32,
+                        e2_4[2] as f32,
+                        e2_4[3] as f32,
+                    ],
+                    inv_area,
+                    z,
+                    &old_d,
+                );
+                let mut pass = cov_mask & gt_mask;
+                while pass != 0 {
+                    let lane = pass.trailing_zeros() as usize;
+                    pass &= pass - 1;
+                    let index = idx0 + lane;
+                    depth[index] = d4[lane];
+                    let w = Vec3::new(w0[lane], w1[lane], w2[lane]);
+                    let q = w * inv_w;
+                    let q = q / q.element_sum();
+                    let p = t[0].p * q.x + t[1].p * q.y + t[2].p * q.z;
+                    let n = t[0].n * q.x + t[1].n * q.y + t[2].n * q.z;
+                    fragment(index, p, n.normalize_or_zero());
+                }
+            }
+            e0 += step_x0 * 4;
+            e1 += step_x1 * 4;
+            e2 += step_x2 * 4;
+            x += 4;
+        }
+        while x < x_hi {
             if ((e0 + bias0) | (e1 + bias1) | (e2 + bias2)) >= 0 {
                 let w = Vec3::new(e0 as f32, e1 as f32, e2 as f32) * inv_area;
                 let index = row_idx + x;
@@ -494,9 +622,125 @@ pub fn rasterize(
             e0 += step_x0;
             e1 += step_x1;
             e2 += step_x2;
+            x += 1;
         }
         row0 += step_y0;
         row1 += step_y1;
         row2 += step_y2;
+    }
+}
+
+/// 4-wide SIMD barycentric interpolation and Reverse-Z early-Z depth compare (`d > old_d`).
+#[inline]
+pub fn raster_depth_x4(
+    e0: [f32; 4],
+    e1: [f32; 4],
+    e2: [f32; 4],
+    inv_area: f32,
+    z: Vec3,
+    old_d: &[f32; 4],
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on all AArch64 targets; all pointers come from 4-element arrays.
+        unsafe {
+            let ia = vdupq_n_f32(inv_area);
+            let vw0 = vmulq_f32(vld1q_f32(e0.as_ptr()), ia);
+            let vw1 = vmulq_f32(vld1q_f32(e1.as_ptr()), ia);
+            let vw2 = vmulq_f32(vld1q_f32(e2.as_ptr()), ia);
+            let vd = vfmaq_f32(
+                vfmaq_f32(vmulq_f32(vw0, vdupq_n_f32(z.x)), vw1, vdupq_n_f32(z.y)),
+                vw2,
+                vdupq_n_f32(z.z),
+            );
+            let vold = vld1q_f32(old_d.as_ptr());
+            let cmp = vcgtq_f32(vd, vold);
+            let bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let mask = vaddvq_u32(vandq_u32(cmp, bits)) as u8;
+            let (mut ow0, mut ow1, mut ow2, mut od) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            vst1q_f32(ow0.as_mut_ptr(), vw0);
+            vst1q_f32(ow1.as_mut_ptr(), vw1);
+            vst1q_f32(ow2.as_mut_ptr(), vw2);
+            vst1q_f32(od.as_mut_ptr(), vd);
+            (ow0, ow1, ow2, od, mask)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is mandatory on all x86_64 targets; `_mm_loadu_ps`/`_mm_storeu_ps` accept any alignment.
+        unsafe {
+            let ia = _mm_set1_ps(inv_area);
+            let vw0 = _mm_mul_ps(_mm_loadu_ps(e0.as_ptr()), ia);
+            let vw1 = _mm_mul_ps(_mm_loadu_ps(e1.as_ptr()), ia);
+            let vw2 = _mm_mul_ps(_mm_loadu_ps(e2.as_ptr()), ia);
+            let vd = _mm_add_ps(
+                _mm_add_ps(
+                    _mm_mul_ps(vw0, _mm_set1_ps(z.x)),
+                    _mm_mul_ps(vw1, _mm_set1_ps(z.y)),
+                ),
+                _mm_mul_ps(vw2, _mm_set1_ps(z.z)),
+            );
+            let vold = _mm_loadu_ps(old_d.as_ptr());
+            let mask = _mm_movemask_ps(_mm_cmpgt_ps(vd, vold)) as u8;
+            let (mut ow0, mut ow1, mut ow2, mut od) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            _mm_storeu_ps(ow0.as_mut_ptr(), vw0);
+            _mm_storeu_ps(ow1.as_mut_ptr(), vw1);
+            _mm_storeu_ps(ow2.as_mut_ptr(), vw2);
+            _mm_storeu_ps(od.as_mut_ptr(), vd);
+            (ow0, ow1, ow2, od, mask)
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use std::arch::wasm32::*;
+        // SAFETY: `simd128` target feature is enabled by cfg; arrays are 16 bytes.
+        unsafe {
+            let ia = f32x4_splat(inv_area);
+            let vw0 = f32x4_mul(v128_load(e0.as_ptr().cast()), ia);
+            let vw1 = f32x4_mul(v128_load(e1.as_ptr().cast()), ia);
+            let vw2 = f32x4_mul(v128_load(e2.as_ptr().cast()), ia);
+            let vd = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(vw0, f32x4_splat(z.x)),
+                    f32x4_mul(vw1, f32x4_splat(z.y)),
+                ),
+                f32x4_mul(vw2, f32x4_splat(z.z)),
+            );
+            let vold = v128_load(old_d.as_ptr().cast());
+            let mask = i32x4_bitmask(f32x4_gt(vd, vold)) as u8;
+            let (mut ow0, mut ow1, mut ow2, mut od) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            v128_store(ow0.as_mut_ptr().cast(), vw0);
+            v128_store(ow1.as_mut_ptr().cast(), vw1);
+            v128_store(ow2.as_mut_ptr().cast(), vw2);
+            v128_store(od.as_mut_ptr().cast(), vd);
+            (ow0, ow1, ow2, od, mask)
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        let mut ow0 = [0.0f32; 4];
+        let mut ow1 = [0.0f32; 4];
+        let mut ow2 = [0.0f32; 4];
+        let mut od = [0.0f32; 4];
+        let mut mask = 0u8;
+        for lane in 0..4 {
+            ow0[lane] = e0[lane] * inv_area;
+            ow1[lane] = e1[lane] * inv_area;
+            ow2[lane] = e2[lane] * inv_area;
+            od[lane] = z.x * ow0[lane] + z.y * ow1[lane] + z.z * ow2[lane];
+            if od[lane] > old_d[lane] {
+                mask |= 1u8 << lane;
+            }
+        }
+        (ow0, ow1, ow2, od, mask)
     }
 }

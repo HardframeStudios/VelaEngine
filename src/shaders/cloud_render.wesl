@@ -160,6 +160,9 @@ struct DepthFragOut {
 @fragment fn micro_fs(@builtin(position) pos: vec4f) -> DepthFragOut {
     let px = u32(pos.x);
     let py = u32(pos.y);
+    if px >= frame.config.x || py >= frame.config.y {
+        discard;
+    }
     let mv = micro_vis[py * frame.config.x + px];
     if mv == 0u {
         discard;

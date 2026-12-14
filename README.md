@@ -26,7 +26,9 @@
 
 Explore a procedurally seeded forest with a moving 14×14 grid of 12 m plots.
 WASD moves, left Shift accelerates, and holding Space climbs up to 36 m above eye level.
-Release Space to land. Drag with the left mouse button or use the arrow keys to look around.
+Release Space to land. Click once to capture the mouse for free look. Click again to walk toward the ground
+at the centre of the view. WASD or Space cancels the walk. Esc releases the mouse,
+then Esc exits. Dragging and arrow keys also work without capture.
 Q/E rotates the sun, P pauses animation and H hides the HUD.
 
 The default stress preset uses four 4096² shadow cascades and uncapped presentation.

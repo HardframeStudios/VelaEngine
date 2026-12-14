@@ -196,6 +196,7 @@ pub struct GardenDemo {
     pub paused: bool,
     pub keys: [bool; 10],
     pub altitude: f32,
+    pub destination: Option<Vec3>,
     pub last: Option<Instant>,
     pub time: Time,
     pub present_label: String,
@@ -252,6 +253,7 @@ impl GardenDemo {
             paused,
             keys: [false; 10],
             altitude: 0.,
+            destination: None,
             last: None,
             time: Time::default(),
             present_label: "Headless".into(),
@@ -278,6 +280,26 @@ impl GardenDemo {
 
     pub fn set_retained_table(&mut self, retained: bool) {
         self.view.table.force_rebuild = !retained;
+    }
+
+    pub fn turn(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx;
+        self.pitch = (self.pitch - dy).clamp(-1.48, 1.48);
+    }
+
+    /// Intersect the centre ray with the same height field used for landing.
+    pub fn walk_to_sight(&mut self) {
+        self.destination = None;
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let ray = Vec3::new(-sy * cp, sp, -cy * cp);
+        for step in 1..=240 {
+            let p = self.cam_pos + ray * (step as f32 * 0.25);
+            if p.y <= world::height(p.x, p.z) {
+                self.destination = Some(p);
+                break;
+            }
+        }
     }
 
     pub fn move_camera(&mut self, forward: f32, right: f32, up: f32) {
@@ -356,7 +378,25 @@ impl GardenDemo {
         if !self.opts.headless {
             let speed = seconds * (5. + k[9] * 12.);
             self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
-            self.move_camera((k[0] - k[1]) * speed, (k[3] - k[2]) * speed, 0.);
+            if self.keys[..5].contains(&true) {
+                self.destination = None;
+            }
+            if let Some(target) = self.destination {
+                let mut delta = target - self.cam_pos;
+                delta.y = 0.;
+                let distance = delta.length();
+                if distance <= speed {
+                    self.cam_pos += delta;
+                    self.destination = None;
+                } else {
+                    self.cam_pos += delta * (speed / distance);
+                }
+            } else {
+                let forward = k[0] - k[1];
+                let right = k[3] - k[2];
+                let stride = speed / (forward * forward + right * right).max(1.).sqrt();
+                self.move_camera(forward * stride, right * stride, 0.);
+            }
             self.cam_pos.y =
                 world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y + self.altitude;
         }
@@ -545,7 +585,7 @@ impl GardenDemo {
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
             self.settings.debug_view.label(),
         );
-        let line5 = "WASD move | Space fly / release land | Shift fast | Arrows look | Q/E sun | P pause | H HUD";
+        let line5 = "Click capture / walk | Esc release | WASD move | Space fly | Shift fast | Q/E sun | H HUD";
         let max_px = [
             (1.25_f32, line1.as_str()),
             (1.2, line2.as_str()),

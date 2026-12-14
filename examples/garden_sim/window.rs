@@ -12,10 +12,10 @@ use vela::{
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
-        event::WindowEvent,
+        event::{DeviceEvent, DeviceId, WindowEvent},
         event_loop::{ActiveEventLoop, EventLoop},
         keyboard::{Key, NamedKey},
-        window::{Window, WindowId},
+        window::{CursorGrabMode, Window, WindowId},
     },
 };
 
@@ -27,7 +27,8 @@ pub struct Session {
     pub demo: GardenDemo,
     pub report: Instant,
     pub rendered: u32,
-    pub dragging: bool,
+    pub captured: bool,
+    pub drag_distance: Option<f32>,
     pub cursor: Option<(f32, f32)>,
 }
 
@@ -38,7 +39,7 @@ impl Session {
                 Window::default_attributes()
                     .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
                     .with_title(
-                        "Vela · Garden · Wildwood | WASD move | Space fly | Drag to look | Q/E sun | H HUD",
+                        "Vela · Garden · Wildwood | WASD move | Space fly | Click to capture mouse | Esc release | Q/E sun | H HUD",
                     ),
             )?,
         );
@@ -75,7 +76,8 @@ impl Session {
             demo,
             report: Instant::now(),
             rendered: 0,
-            dragging: false,
+            captured: false,
+            drag_distance: None,
             cursor: None,
         })
     }
@@ -128,9 +130,52 @@ impl Session {
         Ok(())
     }
 
+    pub fn capture(&mut self) {
+        // Wayland offers Locked, X11 offers Confined with raw device motion.
+        match self
+            .window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+        {
+            Ok(()) => {
+                self.window.set_cursor_visible(false);
+                self.captured = true;
+            }
+            Err(err) => eprintln!("Mouse capture unavailable ({err}), drag to look."),
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.captured {
+            if let Err(err) = self.window.set_cursor_grab(CursorGrabMode::None) {
+                eprintln!("Mouse release failed: {err}");
+            }
+            self.window.set_cursor_visible(true);
+        }
+        self.captured = false;
+        self.drag_distance = None;
+        self.cursor = None;
+        self.demo.keys.fill(false);
+        self.demo.destination = None;
+    }
+
+    pub fn mouse_button(&mut self, pressed: bool) {
+        if self.captured {
+            if pressed {
+                self.demo.walk_to_sight();
+            }
+        } else if pressed {
+            self.drag_distance = Some(0.);
+        } else if self.drag_distance.take().is_some_and(|d| d < 6.) {
+            self.capture();
+        }
+    }
+
     pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) {
         let d = &mut self.demo;
         match key {
+            Key::Named(NamedKey::Escape) if repeat => {}
+            Key::Named(NamedKey::Escape) if self.captured => self.release(),
             Key::Named(NamedKey::Escape) => events.exit(),
             Key::Named(NamedKey::Tab) if !repeat => {
                 d.settings.debug_view = d.settings.debug_view.next();
@@ -211,6 +256,17 @@ impl ApplicationHandler for Host {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Some(s) = &mut self.session
+            && s.captured
+            && let DeviceEvent::MouseMotion { delta: (x, y) } = event
+            && x.abs() <= 400.
+            && y.abs() <= 400.
+        {
+            s.demo.turn(x as f32 * 0.0022, y as f32 * 0.0022);
+        }
+    }
+
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(s) = &mut self.session else {
             return;
@@ -218,23 +274,22 @@ impl ApplicationHandler for Host {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
-            WindowEvent::Focused(false) => {
-                s.demo.keys.fill(false);
-                s.dragging = false;
-                s.cursor = None;
-            }
+            WindowEvent::Focused(false) => s.release(),
             WindowEvent::MouseInput {
                 button: vela::winit::event::MouseButton::Left,
                 state,
                 ..
-            } => s.dragging = state.is_pressed(),
+            } => s.mouse_button(state.is_pressed()),
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);
                 if let Some((u, v)) = s.cursor.replace((x, y))
-                    && s.dragging
+                    && let Some(distance) = &mut s.drag_distance
                 {
-                    s.demo.yaw -= (x - u) * 0.004;
-                    s.demo.pitch = (s.demo.pitch - (y - v) * 0.004).clamp(-1.48, 1.48);
+                    let (dx, dy) = (x - u, y - v);
+                    *distance += dx.abs() + dy.abs();
+                    if *distance >= 6. {
+                        s.demo.turn(dx * 0.0042, dy * 0.0042);
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {

@@ -246,9 +246,11 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     }
     // Audit A/B (`VELA_AUDIT_VIRTUAL_CROWNS`): crowns as virtual geometry instead of whole meshes.
     let crown_dag = std::env::var_os("VELA_AUDIT_VIRTUAL_CROWNS").is_some();
+    let crown_flat = std::env::var_os("VELA_AUDIT_FLAT_CROWNS").is_some();
     let crown = |m: Mesh| -> Result<Mesh> {
         match cluster {
             Some(size) if crown_dag => Ok(m.with_virtual_geometry(size)?),
+            Some(size) if crown_flat => Ok(m.with_clusters(size)?),
             _ => Ok(m),
         }
     };

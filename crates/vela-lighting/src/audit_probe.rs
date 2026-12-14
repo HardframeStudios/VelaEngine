@@ -42,6 +42,100 @@ pub fn gap_mark(
     });
 }
 
+/// `VELA_AUDIT_FAR_EVERY=N`: movable layers of cascades 2 and 3 are culled and rasterized
+/// only every N-th frame (they keep the previous content otherwise).
+pub fn far_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VELA_AUDIT_FAR_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+pub fn skip_far(cascade: usize) -> bool {
+    let n = far_every();
+    // Stagger: cascade 2 on even phases, cascade 3 on odd phases.
+    n > 1 && cascade >= 2 && (FRAME.load(Ordering::Relaxed) + cascade as u64) % n != 0
+}
+
+pub fn dump_path() -> Option<&'static str> {
+    static P: OnceLock<Option<String>> = OnceLock::new();
+    P.get_or_init(|| std::env::var("VELA_AUDIT_DUMP").ok())
+        .as_deref()
+}
+
+static DUMP_READY: AtomicBool = AtomicBool::new(false);
+static DUMP: Mutex<Option<w::Buffer>> = Mutex::new(None);
+
+/// Copy all 4 layers of the active (movable) shadow array at [`CAPTURE_FRAME`].
+pub fn dump_capture(
+    device: &w::Device,
+    encoder: &mut w::CommandEncoder,
+    frame: u64,
+    texture: &w::Texture,
+    size: u32,
+) {
+    if dump_path().is_none() || frame != CAPTURE_FRAME {
+        return;
+    }
+    let Ok(mut slot) = DUMP.lock() else {
+        return;
+    };
+    let bytes = u64::from(size) * u64::from(size) * 4 * 4;
+    let buf = device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela audit shadow dump"),
+        size: bytes,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::DepthOnly,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(size),
+            },
+        },
+        w::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 4,
+        },
+    );
+    encoder.map_buffer_on_submit(&buf, w::MapMode::Read, .., |r| {
+        DUMP_READY.store(r.is_ok(), Ordering::Release);
+    });
+    *slot = Some(buf);
+}
+
+fn dump_write() {
+    if !DUMP_READY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let (Some(path), Ok(mut slot)) = (dump_path(), DUMP.lock()) else {
+        return;
+    };
+    if let Some(buf) = slot.take() {
+        if let Ok(view) = buf.get_mapped_range(..) {
+            match std::fs::write(path, &*view) {
+                Ok(()) => eprintln!("audit-dump wrote {} bytes to {path}", view.len()),
+                Err(e) => eprintln!("audit-dump failed: {e}"),
+            }
+        }
+        buf.unmap();
+    }
+}
+
 pub fn counts_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VELA_AUDIT_COUNTS").is_some())
@@ -66,6 +160,7 @@ static STATE: Mutex<CountsState> = Mutex::new(CountsState {
 /// Call once per frame before encoding: prints a completed readback.
 pub fn counts_begin_frame() -> u64 {
     let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    dump_write();
     if !READY.swap(false, Ordering::AcqRel) {
         return frame;
     }

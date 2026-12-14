@@ -931,3 +931,71 @@ fn poc_cone_cull_ortho_direction_convention() -> Result<()> {
     }
     Ok(())
 }
+
+/// `GeometryPool::repack` sizes the cluster-meta pool for flat clusters only (`c.dag.is_none()`),
+/// but rewrites DAG groups into the same buffer through `alloc_cluster_range`. A flat upload after
+/// a DAG upload then gets `alloc_range == None` and falls back to `unwrap_or(cluster_len)`,
+/// writing past the buffer end. Run on lavapipe:
+/// `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json cargo test --release --test audit_vg_gpu poc_pool -- --nocapture`
+#[test]
+fn poc_pool_repack_mixed_flat_and_dag_overruns() -> Result<()> {
+    use vela::gpu::{self, GeometryPool, wgpu as w};
+    let Ok(adapter) =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+    else {
+        println!("pool | no adapter");
+        return Ok(());
+    };
+    println!("pool | adapter {}", adapter.get_info().name);
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let mut pool = GeometryPool::new(&device);
+    let dag_geo = Geometry::sphere_geometry(2.5, 24, 16)?.virtualized(64)?;
+    pool.ensure(&device, &queue, &dag_geo)?;
+    let (len, cap) = (pool.cluster_len, pool.cluster_capacity);
+    // One flat cluster per triangle: pick a grid whose cluster count overflows `len + n > cap` but fits `n <= cap`.
+    let mut chosen = None;
+    for n in 2u32..64 {
+        let tris = u64::from(2 * n * n);
+        if len + tris > cap && tris <= cap {
+            chosen = Some(n);
+            break;
+        }
+    }
+    let Some(n) = chosen else {
+        println!("pool | no grid size fits len {len} cap {cap}");
+        return Ok(());
+    };
+    let flat =
+        Geometry::surface(n, n, |u, v| Vertex::new(Vec3::new(u, 0.0, v), Vec3::Y))?.clustered(1)?;
+    let flat_clusters = flat.clusters().map_or(0, |c| c.gpu_clusters.len());
+    println!(
+        "pool | after DAG upload: cluster_len {len}, cluster_capacity {cap}; flat geometry: {flat_clusters} clusters"
+    );
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.ensure(&device, &queue, &flat)
+    }));
+    match outcome {
+        Ok(Ok(())) => println!(
+            "pool | ensure returned Ok; cluster_len {} cluster_capacity {} (overrun if len > capacity: {})",
+            pool.cluster_len,
+            pool.cluster_capacity,
+            pool.cluster_len > pool.cluster_capacity
+        ),
+        Ok(Err(e)) => println!("pool | ensure returned Err: {e}"),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default();
+            println!(
+                "pool | ensure PANICKED: {}",
+                msg.lines()
+                    .filter(|l| l.contains("overrun") || l.contains("Copy at"))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            );
+        }
+    }
+    Ok(())
+}

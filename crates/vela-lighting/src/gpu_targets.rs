@@ -39,7 +39,12 @@ impl ShadowTargets {
             size,
             w::TextureUsages::RENDER_ATTACHMENT
                 | w::TextureUsages::TEXTURE_BINDING
-                | w::TextureUsages::COPY_DST,
+                | w::TextureUsages::COPY_DST
+                | if crate::audit_probe::dump_path().is_some() {
+                    w::TextureUsages::COPY_SRC
+                } else {
+                    w::TextureUsages::empty()
+                },
         );
         let active_array_view = active_texture.create_view(&w::TextureViewDescriptor {
             label: Some("vela-lighting active shadow array"),

@@ -124,6 +124,14 @@ impl LitRenderer {
             }
             crate::audit_probe::counts_capture(&self.device, encoder, frame, &slots);
         }
+        #[cfg(feature = "csm")]
+        crate::audit_probe::dump_capture(
+            &self.device,
+            encoder,
+            frame,
+            &self.shadow_targets.active_texture,
+            self.shadow_targets.size,
+        );
         if let Some(timers) = &mut self.timers {
             timers.finish(encoder);
         }
@@ -315,8 +323,11 @@ impl LitRenderer {
 
         // Cull and compact all active shadow cascade cluster/DAG slots in batched compute passes.
         if any_shadow_clusters {
-            let run_stage = |cpass: &mut w::ComputePass<'_>, stage: u8| {
+            let run_stage = |cpass: &mut w::ComputePass<'_>, stage: u8, only: Option<usize>| {
                 for i in 0..count {
+                    if only.is_some_and(|o| o != i) {
+                        continue;
+                    }
                     let mut run = |slot: &crate::gpu_cull::ClusterSlotBuffers| {
                         if !slot.has_any() {
                             return;
@@ -349,7 +360,9 @@ impl LitRenderer {
                             if (inputs.rebuild_static_mask & bit) != 0 {
                                 run(&self.culler.shadow_static_clusters[i]);
                             }
-                            run(&self.culler.shadow_movable_clusters[i]);
+                            if !crate::audit_probe::skip_far(i) {
+                                run(&self.culler.shadow_movable_clusters[i]);
+                            }
                         }
                         #[cfg(not(feature = "shadow-cache"))]
                         run(&self.culler.shadow_combined_clusters[i]);
@@ -387,48 +400,70 @@ impl LitRenderer {
                     }
                 }
             };
-            {
-                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting shadow cluster cull"),
-                    timestamp_writes: if crate::audit_probe::timers_on() {
-                        self.timers
-                            .as_mut()
-                            .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_SHADOW_CULL))
-                    } else {
-                        None
-                    },
-                });
-                run_stage(&mut cpass, 0);
-            }
-            copy_all(encoder);
-            if any_shadow_dag {
+            if crate::audit_probe::timers_on() {
+                for i in 0..count {
+                    for stage in 0..3u8 {
+                        if stage == 1 && !any_shadow_dag {
+                            continue;
+                        }
+                        let slot = crate::gpu_timers::AUD_SH_CASCADE + 3 * i + usize::from(stage);
+                        {
+                            let ts = self.timers.as_mut().and_then(|t| t.compute_writes(slot));
+                            let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                                label: Some("vela audit shadow cascade stage"),
+                                timestamp_writes: ts,
+                            });
+                            run_stage(&mut cpass, stage, Some(i));
+                        }
+                        if stage < 2 {
+                            copy_all(encoder);
+                        }
+                    }
+                }
+            } else {
                 {
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                        label: Some("vela-lighting shadow dag groups"),
+                        label: Some("vela-lighting shadow cluster cull"),
+                        timestamp_writes: if crate::audit_probe::timers_on() {
+                            self.timers
+                                .as_mut()
+                                .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_SHADOW_CULL))
+                        } else {
+                            None
+                        },
+                    });
+                    run_stage(&mut cpass, 0, None);
+                }
+                copy_all(encoder);
+                if any_shadow_dag {
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                            label: Some("vela-lighting shadow dag groups"),
+                            timestamp_writes: if crate::audit_probe::timers_on() {
+                                self.timers.as_mut().and_then(|t| {
+                                    t.compute_writes(crate::gpu_timers::AUD_SHADOW_GROUPS)
+                                })
+                            } else {
+                                None
+                            },
+                        });
+                        run_stage(&mut cpass, 1, None);
+                    }
+                    copy_all(encoder);
+                }
+                {
+                    let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                        label: Some("vela-lighting shadow cluster compact"),
                         timestamp_writes: if crate::audit_probe::timers_on() {
                             self.timers.as_mut().and_then(|t| {
-                                t.compute_writes(crate::gpu_timers::AUD_SHADOW_GROUPS)
+                                t.compute_writes(crate::gpu_timers::AUD_SHADOW_COMPACT)
                             })
                         } else {
                             None
                         },
                     });
-                    run_stage(&mut cpass, 1);
+                    run_stage(&mut cpass, 2, None);
                 }
-                copy_all(encoder);
-            }
-            {
-                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting shadow cluster compact"),
-                    timestamp_writes: if crate::audit_probe::timers_on() {
-                        self.timers
-                            .as_mut()
-                            .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_SHADOW_COMPACT))
-                    } else {
-                        None
-                    },
-                });
-                run_stage(&mut cpass, 2);
             }
         }
 
@@ -450,7 +485,11 @@ impl LitRenderer {
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
                 // and movable casters render into an independent array with `LoadOp::Clear(0.0)`.
                 if rebuild_static {
-                    let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
+                    let ts = if crate::audit_probe::timers_on() {
+                        None
+                    } else {
+                        shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes)
+                    };
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("vela-lighting shadow static"),
                         timestamp_writes: ts,
@@ -479,6 +518,49 @@ impl LitRenderer {
                     }
                 }
 
+                if has_movable && crate::audit_probe::skip_far(i) {
+                    continue;
+                }
+                if has_movable && crate::audit_probe::timers_on() {
+                    let slot_whole = crate::gpu_timers::AUD_SHADOW_PASS + 2 * i;
+                    for (k, slot) in [slot_whole, slot_whole + 1].into_iter().enumerate() {
+                        let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
+                        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                            label: Some("vela audit shadow movable split"),
+                            timestamp_writes: ts,
+                            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                                view: &self.shadow_targets.active_layer_views[i],
+                                depth_ops: Some(w::Operations {
+                                    load: if k == 0 {
+                                        w::LoadOp::Clear(0.0)
+                                    } else {
+                                        w::LoadOp::Load
+                                    },
+                                    store: w::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        pass.set_pipeline(&self.shadow_pipeline);
+                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                        if k == 0 {
+                            draw_mesh_stream(&mut pass, &inputs.movable_streams[i]);
+                        } else if movable_clusters
+                            && let Some(buffers) = inputs.movable_streams[i].buffers
+                        {
+                            pass.set_pipeline(&self.culler.shadow_virtual);
+                            pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                            pass.set_bind_group(1, buffers.instances, &[]);
+                            GpuClusterCuller::draw_virtual_slot(
+                                &mut pass,
+                                &self.culler.shadow_movable_clusters[i],
+                                false,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if has_movable {
                     let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {

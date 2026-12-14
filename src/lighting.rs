@@ -305,15 +305,25 @@ impl LightingPipeline {
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
         gpu.pool.tick_streaming(&device, queue);
+        #[cfg(feature = "audit-alloc")]
+        let _p9 = crate::audit_probe::span(9);
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p9);
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
         if self.bound_instances != gpu.instances.generation {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
             self.bound_instances = gpu.instances.generation;
         }
+        #[cfg(feature = "audit-alloc")]
+        let _p10 = crate::audit_probe::span(10);
         self.color
             .upload(&device, queue, view.into(), &mut gpu.pool)?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p10);
+        #[cfg(feature = "audit-alloc")]
+        let _p11 = crate::audit_probe::span(11);
 
         #[cfg(feature = "csm")]
         let (csm_count, csm_caching, csm_rebuild_mask) = if let Some(cascades) = &extracted.cascades
@@ -380,6 +390,10 @@ impl LightingPipeline {
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
 
+        #[cfg(feature = "audit-alloc")]
+        drop(_p11);
+        #[cfg(feature = "audit-alloc")]
+        let _p12 = crate::audit_probe::span(12);
         let ds = &view.table.double_sided;
         self.color
             .resolve_clusters_with(&device, queue, &gpu.pool, ds);
@@ -395,6 +409,10 @@ impl LightingPipeline {
             }
         }
 
+        #[cfg(feature = "audit-alloc")]
+        drop(_p12);
+        #[cfg(feature = "audit-alloc")]
+        let _p13 = crate::audit_probe::span(13);
         let inputs = gpu::FrameInputs {
             camera: camera_slice_from_view(view),
             sun,
@@ -411,6 +429,10 @@ impl LightingPipeline {
             _marker: std::marker::PhantomData,
         };
         self.renderer.upload_frame(queue, &inputs);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p13);
+        #[cfg(feature = "audit-alloc")]
+        let _p14 = crate::audit_probe::span(14);
 
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =

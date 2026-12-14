@@ -185,14 +185,22 @@ impl Stream {
             );
             self.buffer_generation = self.buffer_generation.wrapping_add(1);
         }
+        #[cfg(feature = "audit-alloc")]
+        let _p31 = crate::audit_probe::span(31);
         if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, bytes);
         }
+        #[cfg(feature = "audit-alloc")]
+        drop(_p31);
         let supports_indirect = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         for batch in batches {
+            #[cfg(feature = "audit-alloc")]
+            let _p30 = crate::audit_probe::span(30);
             pool.ensure(device, queue, &batch.geometry)?;
+            #[cfg(feature = "audit-alloc")]
+            drop(_p30);
             let key = batch.geometry.key();
             let bounds = batch.geometry.bounds();
             let local_bounds = (bounds.center.to_array(), bounds.half_size.to_array());

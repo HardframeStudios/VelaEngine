@@ -171,6 +171,20 @@ impl CasterList {
     }
 }
 
+/// Audit PoC knob: `VELA_AUDIT_MOVABLE_MASK` (bit per cascade, default all) limits
+/// which cascades receive movable casters on the movable fast path, to attribute
+/// shadow-pass GPU time per cascade. Not a fix.
+#[cfg(feature = "audit-alloc")]
+pub fn audit_movable_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("VELA_AUDIT_MOVABLE_MASK")
+            .ok()
+            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(u8::MAX)
+    })
+}
+
 /// The light-space cascade boxes in the layout of the batched slab kernel.
 #[cfg(feature = "csm")]
 pub fn cascade_slabs(bounds: &csm::CascadeBoundsSimd) -> simd::Slabs4 {
@@ -443,7 +457,13 @@ impl SceneLightingExtractor {
         height: u32,
     ) {
         let cam = camera_slice_from_view(view);
+        #[cfg(feature = "audit-alloc")]
+        let _p5 = crate::audit_probe::span(5);
         let static_rev = self.refresh_static_revision(scene);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p5);
+        #[cfg(feature = "audit-alloc")]
+        let _p6 = crate::audit_probe::span(6);
         let _ = (cam, static_rev, width, height, sun, settings);
 
         #[cfg(feature = "csm")]
@@ -456,6 +476,10 @@ impl SceneLightingExtractor {
             self.table = table;
         }
 
+        #[cfg(feature = "audit-alloc")]
+        drop(_p6);
+        #[cfg(feature = "audit-alloc")]
+        let _p7 = crate::audit_probe::span(7);
         #[cfg(feature = "clustered-lights")]
         self.extract_local_lights(scene, view, settings, width, height);
     }
@@ -580,7 +604,14 @@ impl SceneLightingExtractor {
                     mov_boxes,
                     &mut self.cascade_rows,
                 );
+                #[cfg(feature = "audit-alloc")]
+                let audit_mask = audit_movable_mask();
+                #[cfg(not(feature = "audit-alloc"))]
+                let audit_mask = u8::MAX;
                 for c in 0..count {
+                    if audit_mask & (1u8 << c) == 0 {
+                        continue;
+                    }
                     let movables = &mut self.movable_lists[c];
                     let valid = &self.mov_valid_rows;
                     simd::for_each_bit(&self.cascade_rows[c], |idx| {

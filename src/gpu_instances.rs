@@ -246,10 +246,16 @@ impl InstanceBuffer {
         if full || table.dirty.len() * 2 > table.instances.len() {
             self.write(queue, table, 0, table.instances.len());
         } else if table.version != self.version && !table.dirty.is_empty() {
+            #[cfg(feature = "audit-alloc")]
+            let _p26 = crate::audit_probe::span(26);
             self.rows.clear();
             self.rows.extend_from_slice(&table.dirty);
             self.rows.sort_unstable();
             self.rows.dedup();
+            #[cfg(feature = "audit-alloc")]
+            drop(_p26);
+            #[cfg(feature = "audit-alloc")]
+            let _p27 = crate::audit_probe::span(27);
             self.runs.clear();
             let mut cur: Option<(u32, u32)> = None;
             let mut run_rows = 0u64;
@@ -270,6 +276,8 @@ impl InstanceBuffer {
                 run_rows += u64::from(last - first) + 1;
                 self.runs.push((first, last));
             }
+            #[cfg(feature = "audit-alloc")]
+            drop(_p27);
             if let (Some(&(first, _)), Some(&(_, last))) = (self.runs.first(), self.runs.last()) {
                 let span_rows = u64::from(last - first) + 1;
                 if self.runs.len() <= MAX_UPLOAD_RUNS {
@@ -298,6 +306,12 @@ impl InstanceBuffer {
         queue: &w::Queue,
         table: &InstanceTable,
     ) -> Result<(), BufferTooLarge> {
+        #[cfg(feature = "audit-alloc")]
+        let _p28 = crate::audit_probe::span(28);
+        #[cfg(feature = "audit-alloc")]
+        if crate::audit_probe::direct_scatter() {
+            return self.upload_hybrid_scatter_direct(device, queue, table);
+        }
         let mut large_count = 0usize;
         let mut scatter_rows = 0u32;
         let mut row_cursor = 0usize;
@@ -385,8 +399,135 @@ impl InstanceBuffer {
             }));
             scatter.bound_dst_gen = self.generation;
         }
+        #[cfg(feature = "audit-alloc")]
+        drop(_p28);
+        #[cfg(feature = "audit-alloc")]
+        let _p29 = crate::audit_probe::span(29);
         queue.write_buffer(&scatter.staging, 0, &scatter.scratch);
         self.uploaded_bytes += scatter.scratch.len() as u64;
+        scatter.pending_count = scatter_rows;
+        Ok(())
+    }
+
+    /// Audit PoC (`VELA_AUDIT_DIRECT_SCATTER=1`): same output as
+    /// [`Self::upload_hybrid_scatter`], but scattered items are written straight into the
+    /// queue's mapped staging memory with `write_buffer_with`, skipping the `scratch` copy.
+    #[cfg(feature = "audit-alloc")]
+    pub fn upload_hybrid_scatter_direct(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        table: &InstanceTable,
+    ) -> Result<(), BufferTooLarge> {
+        let _p28 = crate::audit_probe::span(28);
+        let n_rows = self.rows.len();
+        // Pass 1: large runs go out directly; count the rows left for the scatter.
+        let (mut large_count, mut scatter_rows, mut row_cursor) = (0usize, 0u32, 0usize);
+        for idx in 0..self.runs.len() {
+            let (a, b) = self.runs[idx];
+            let len = b.saturating_sub(a) + 1;
+            if len >= LARGE_RUN_ROWS && large_count < MAX_UPLOAD_RUNS {
+                large_count += 1;
+                while row_cursor < n_rows && self.rows[row_cursor] <= b {
+                    row_cursor += 1;
+                }
+                let end = (b as usize + 1).min(table.instances.len());
+                if let Some(records) = table.instances.get(a as usize..end) {
+                    let bytes: &[u8] = bytemuck::cast_slice(records);
+                    queue.write_buffer(&self.buffer, u64::from(a) * Self::BYTES, bytes);
+                    self.uploaded_bytes += bytes.len() as u64;
+                }
+            } else {
+                while row_cursor < n_rows && self.rows[row_cursor] <= b {
+                    if (self.rows[row_cursor] as usize) < table.instances.len() {
+                        scatter_rows += 1;
+                    }
+                    row_cursor += 1;
+                }
+            }
+        }
+        if scatter_rows == 0 {
+            return Ok(());
+        }
+        let scatter = self
+            .scatter
+            .get_or_insert_with(|| InstanceScatterState::new(device));
+        let limit = GeometryPool::storage_limit(device);
+        let needed_bytes = InstanceScatterState::HEADER_BYTES
+            + u64::from(scatter_rows) * InstanceScatterState::ITEM_BYTES;
+        if needed_bytes > limit {
+            return Err(BufferTooLarge {
+                required: needed_bytes,
+                limit,
+            });
+        }
+        let max_items = ((limit - InstanceScatterState::HEADER_BYTES)
+            / InstanceScatterState::ITEM_BYTES) as u32;
+        if scatter_rows > scatter.staging_capacity {
+            scatter.staging_capacity = scatter_rows
+                .checked_next_power_of_two()
+                .unwrap_or(max_items)
+                .min(max_items);
+            scatter.staging =
+                InstanceScatterState::create_staging(device, scatter.staging_capacity);
+            scatter.bg = None;
+        }
+        if scatter.bg.is_none() || scatter.bound_dst_gen != self.generation {
+            scatter.bg = Some(device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("vela instance scatter bg"),
+                layout: &scatter.bgl,
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: scatter.staging.as_entire_binding(),
+                    },
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: self.buffer.as_entire_binding(),
+                    },
+                ],
+            }));
+            scatter.bound_dst_gen = self.generation;
+        }
+        let Some(size) = w::BufferSize::new(needed_bytes) else {
+            return Ok(());
+        };
+        let Some(mut view) = queue.write_buffer_with(&scatter.staging, 0, size) else {
+            return Ok(());
+        };
+        view.slice(..16)
+            .copy_from_slice(bytemuck::bytes_of(&[scatter_rows, 0u32, 0, 0]));
+        // Pass 2: the same walk, writing each scattered item into mapped memory.
+        let item_bytes = InstanceScatterState::ITEM_BYTES as usize;
+        let (mut large_count, mut row_cursor, mut off) = (0usize, 0usize, 16usize);
+        for idx in 0..self.runs.len() {
+            let (a, b) = self.runs[idx];
+            let len = b.saturating_sub(a) + 1;
+            if len >= LARGE_RUN_ROWS && large_count < MAX_UPLOAD_RUNS {
+                large_count += 1;
+                while row_cursor < n_rows && self.rows[row_cursor] <= b {
+                    row_cursor += 1;
+                }
+            } else {
+                while row_cursor < n_rows && self.rows[row_cursor] <= b {
+                    let row = self.rows[row_cursor];
+                    row_cursor += 1;
+                    if let Some(&inst) = table.instances.get(row as usize) {
+                        let item = GpuScatterItem {
+                            header: [row, 0, 0, 0],
+                            instance: inst,
+                        };
+                        view.slice(off..off + item_bytes)
+                            .copy_from_slice(bytemuck::bytes_of(&item));
+                        off += item_bytes;
+                    }
+                }
+            }
+        }
+        drop(_p28);
+        let _p29 = crate::audit_probe::span(29);
+        drop(view);
+        self.uploaded_bytes += needed_bytes;
         scatter.pending_count = scatter_rows;
         Ok(())
     }

@@ -451,6 +451,8 @@ impl TerrainDemo {
         self.cam_pos.y = ground(self.cam_pos.x, self.cam_pos.z) + 12.0;
     }
     pub fn draw(&mut self, target: &w::TextureView, width: u32, height: u32) -> Result<f64> {
+        #[cfg(feature = "audit-alloc")]
+        let _alloc_frame = alloc_counter::Frame::begin();
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
@@ -632,12 +634,12 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(
-        &w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        },
-    ))?;
+    // Audit PoC: honour WGPU_* env flags; identical to `Instance::default()` without them.
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle().with_env());
+    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        power_preference: w::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
@@ -671,6 +673,9 @@ pub fn run_headless(opts: Options) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "audit-alloc")]
+#[path = "../audit/frame_path/alloc_counter.rs"]
+pub mod alloc_counter;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
 

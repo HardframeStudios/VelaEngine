@@ -539,8 +539,18 @@ impl RenderList {
                 return Err(ViewError::TooManyInstances);
             }
             self.stats.considered = considered;
+            #[cfg(feature = "audit-alloc")]
+            let _p22 = crate::audit_probe::span(22);
             self.stats.refreshed = self.table.sync(scene);
+            #[cfg(feature = "audit-alloc")]
+            drop(_p22);
+            #[cfg(feature = "audit-alloc")]
+            let _p23 = crate::audit_probe::span(23);
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
+            #[cfg(feature = "audit-alloc")]
+            drop(_p23);
+            #[cfg(feature = "audit-alloc")]
+            let _p24 = crate::audit_probe::span(24);
             self.visible.reserve(found);
             let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             let ctx = MeshExtractCtx {
@@ -563,6 +573,10 @@ impl RenderList {
             } else {
                 self.classify_with_instanced(&ctx, meshes_col, instanced_col);
             }
+            #[cfg(feature = "audit-alloc")]
+            drop(_p24);
+            #[cfg(feature = "audit-alloc")]
+            let _p25 = crate::audit_probe::span(25);
             let mut offset = 0;
             if self.partial.is_empty() {
                 for b in &mut self.batches {
@@ -667,6 +681,10 @@ impl RenderList {
             } as usize;
             self.objects[dst] = meshes.ids[i];
             self.rows[dst] = i as u32;
+            #[cfg(feature = "audit-alloc")]
+            if crate::audit_probe::skip_instance_copy() {
+                continue;
+            }
             self.instances[dst] = self.table.instances[i];
         }
         for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {

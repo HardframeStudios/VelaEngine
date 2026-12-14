@@ -8,6 +8,9 @@ pub use glam;
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 ))]
 pub use winit;
+#[cfg(feature = "audit-alloc")]
+#[path = "../audit/frame_path/probe.rs"]
+pub mod audit_probe;
 pub mod cloud;
 pub mod clusters;
 pub mod dag;

@@ -1,6 +1,9 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
+#[cfg(feature = "audit-alloc")]
+#[path = "../audit/frame_path/alloc_counter.rs"]
+pub mod alloc_counter;
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;
 #[path = "garden_sim/bench.rs"]
@@ -369,6 +372,12 @@ impl GardenDemo {
     }
 
     pub fn draw(&mut self, target: &w::TextureView, width: u32, height: u32) -> Result<f64> {
+        #[cfg(feature = "audit-alloc")]
+        let _alloc_frame = alloc_counter::Frame::begin();
+        #[cfg(feature = "audit-alloc")]
+        let _p21 = vela::audit_probe::span(21);
+        #[cfg(feature = "audit-alloc")]
+        let _p20 = vela::audit_probe::span(20);
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
@@ -443,13 +452,23 @@ impl GardenDemo {
             step_world(&mut self.world, dt, self.opts.sun_move);
         }
         self.update_camera()?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p20);
 
         let cpu_start = Instant::now();
+        #[cfg(feature = "audit-alloc")]
+        let _p0 = vela::audit_probe::span(0);
         self.world.scene.update_world();
+        #[cfg(feature = "audit-alloc")]
+        drop(_p0);
+        #[cfg(feature = "audit-alloc")]
+        let _p1 = vela::audit_probe::span(1);
         let scene_light = Light::from_scene(&self.world.scene);
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
         self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p1);
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.cluster_group =
             if !self.view.gpu_clusters && self.pipeline.renderer.occlusion.is_some() {
@@ -457,9 +476,19 @@ impl GardenDemo {
             } else {
                 0
             };
+        #[cfg(feature = "audit-alloc")]
+        let _p2 = vela::audit_probe::span(2);
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p2);
+        #[cfg(feature = "audit-alloc")]
+        let _p3 = vela::audit_probe::span(3);
         self.pipeline.sync_shadow_cache(&mut self.extractor);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p3);
+        #[cfg(feature = "audit-alloc")]
+        let _p4 = vela::audit_probe::span(4);
         self.extractor.extract(
             &self.world.scene,
             &self.view,
@@ -468,6 +497,10 @@ impl GardenDemo {
             width,
             height,
         );
+        #[cfg(feature = "audit-alloc")]
+        drop(_p4);
+        #[cfg(feature = "audit-alloc")]
+        let _p8 = vela::audit_probe::span(8);
         self.pipeline.prepare(
             &self.queue,
             &self.view,
@@ -476,8 +509,71 @@ impl GardenDemo {
             self.settings,
             [width, height],
         )?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p8);
         let extract_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(feature = "audit-alloc")]
+        if alloc_counter::FRAME.load(std::sync::atomic::Ordering::Relaxed)
+            == alloc_counter::config().skip + 1
+        {
+            let x = &self.extractor;
+            for c in 0..4 {
+                eprintln!(
+                    "CASCADE {c}: static rows {} tris {} | movable rows {} tris {} batches {} partial {} | combined rows {} tris {}",
+                    x.static_lists[c].rows.len(),
+                    x.static_lists[c].triangles,
+                    x.movable_lists[c].rows.len(),
+                    x.movable_lists[c].triangles,
+                    x.movable_lists[c].batches.len(),
+                    x.movable_lists[c].partial.len(),
+                    x.combined_lists[c].rows.len(),
+                    x.combined_lists[c].triangles,
+                );
+            }
+            eprintln!("PLAN {:?}", x.cache_plan);
+            for c in [2usize, 3] {
+                let l = &x.movable_lists[c];
+                let (mut whole_tris, mut clustered_tris) = (0u64, 0u64);
+                for b in &l.batches {
+                    let n = (b.instances.end - b.instances.start) as u64;
+                    let t = (b.geometry.indices().len() / 3) as u64;
+                    let cl = u64::from(b.clustered);
+                    whole_tris += (n - cl) * t;
+                    clustered_tris += cl * t;
+                }
+                eprintln!(
+                    "CASCADE {c} movable: whole tris {whole_tris}, clustered(full-res) tris {clustered_tris}"
+                );
+                for b in l.batches.iter().take(60) {
+                    let n = b.instances.end - b.instances.start;
+                    eprintln!(
+                        "    batch key {:x} tris {} instances {} clustered {} has_clusters {} dag {}",
+                        b.geometry.key(),
+                        b.geometry.indices().len() / 3,
+                        n,
+                        b.clustered,
+                        b.geometry.clusters().is_some(),
+                        b.geometry.dag().is_some(),
+                    );
+                }
+            }
+            let meshes = self.world.scene.components.get::<vela::geometry::Mesh>();
+            if let Some(m) = meshes {
+                let (mut mov, mut mov_lod, mut mov_cl) = (0usize, 0usize, 0usize);
+                for mesh in &m.values {
+                    if !mesh.static_caster && mesh.cast_shadows {
+                        mov += 1;
+                        mov_lod += usize::from(mesh.has_lod());
+                        mov_cl +=
+                            usize::from(mesh.use_clusters && mesh.geometry().clusters().is_some());
+                    }
+                }
+                eprintln!("MOVABLE casters {mov}: with LOD levels {mov_lod}, clustered {mov_cl}");
+            }
+        }
 
+        #[cfg(feature = "audit-alloc")]
+        let _p15 = vela::audit_probe::span(15);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline.encode(
             &mut encoder,
@@ -486,6 +582,10 @@ impl GardenDemo {
             self.world.scene.background,
         );
 
+        #[cfg(feature = "audit-alloc")]
+        drop(_p15);
+        #[cfg(feature = "audit-alloc")]
+        let _p16 = vela::audit_probe::span(16);
         if self.opts.hud {
             self.build_hud(width, height, extract_ms);
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -511,7 +611,20 @@ impl GardenDemo {
             });
             self.hud.draw(&self.device, &self.queue, &mut pass);
         }
-        self.queue.submit([encoder.finish()]);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p16);
+        #[cfg(feature = "audit-alloc")]
+        let _p17 = vela::audit_probe::span(17);
+        let command_buffer = encoder.finish();
+        #[cfg(feature = "audit-alloc")]
+        drop(_p17);
+        #[cfg(feature = "audit-alloc")]
+        let _p18 = vela::audit_probe::span(18);
+        self.queue.submit([command_buffer]);
+        #[cfg(feature = "audit-alloc")]
+        drop(_p18);
+        #[cfg(feature = "audit-alloc")]
+        let _p19 = vela::audit_probe::span(19);
 
         self.format_status(extract_ms);
         self.dt_bridge.publish(
@@ -688,7 +801,9 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let instance = w::Instance::default();
+    // Audit PoC: honour WGPU_* env flags (e.g. WGPU_VALIDATION_INDIRECT_CALL=0); identical to
+    // `Instance::default()` when no such variable is set.
+    let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()

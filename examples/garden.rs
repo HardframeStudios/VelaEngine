@@ -7,6 +7,8 @@ pub mod bench;
 pub mod devtools;
 #[path = "garden_sim/flora.rs"]
 pub mod flora;
+#[path = "garden_sim/horizon.rs"]
+pub mod horizon;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -214,10 +216,11 @@ impl GardenDemo {
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings {
-            fog_density: 0.029,
+            fog_density: 0.,
             surface_grain: 1.,
             ..Default::default()
         };
+        settings.csm.max_distance = 108.;
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
         settings.clustered_shadows = opts.clustered_shadows;

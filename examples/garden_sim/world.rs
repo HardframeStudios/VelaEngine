@@ -1,5 +1,5 @@
 //! A fixed pool of forest plots, seeded by world coordinates.
-use super::flora::*;
+use super::{flora::*, horizon};
 use anyhow::Result;
 use std::f32::consts::{PI, TAU};
 use vela::{
@@ -43,6 +43,7 @@ pub struct GardenWorld {
     pub preset_index: usize,
     pub stats: WorldStats,
     pub plots: Vec<Plot>,
+    pub ridge: Object,
     pub center: [i32; 2],
 }
 
@@ -96,8 +97,8 @@ pub fn sun_from_angles(azimuth: f32, elevation: f32) -> SunLight {
     SunLight {
         direction: Vec3::new(ce * ca, se, ce * sa).normalize(),
         radiance: Vec3::new(4.5, 3.85, 3.15),
-        sky: Vec3::new(0.30, 0.44, 0.72),
-        ground: Vec3::new(0.15, 0.11, 0.08),
+        sky: Vec3::new(0.39, 0.55, 0.81),
+        ground: Vec3::new(0.21, 0.17, 0.11),
         source_radius: 1.0,
     }
 }
@@ -123,6 +124,7 @@ pub fn ground(x: f32, z: f32) -> Result<Geometry> {
 }
 pub struct Plant {
     pub parts: Vec<Object>,
+    pub name: &'static str,
     pub size: f32,
     pub sway: f32,
     pub yaw: Quat,
@@ -130,18 +132,27 @@ pub struct Plant {
 }
 pub struct Plot {
     pub tile: Object,
+    pub distant: [Object; 8],
     pub litter: Object,
     pub cell: [i32; 2],
     pub plants: Vec<Plant>,
 }
 impl Plot {
-    pub fn add(&mut self, scene: &mut Scene, name: &str, meshes: &[Mesh], size: f32, sway: f32) {
+    pub fn add(
+        &mut self,
+        scene: &mut Scene,
+        name: &'static str,
+        meshes: &[Mesh],
+        size: f32,
+        sway: f32,
+    ) {
         let mut parts = Vec::with_capacity(meshes.len());
         for mesh in meshes {
             parts.push(scene.add(name).with(mesh.clone()).id());
         }
         self.plants.push(Plant {
             parts,
+            name,
             size,
             sway,
             yaw: Quat::IDENTITY,
@@ -150,6 +161,7 @@ impl Plot {
     }
     pub fn place(&mut self, scene: &mut Scene, cell: [i32; 2]) -> Result<()> {
         self.cell = cell;
+        horizon::place(scene, &self.distant, cell)?;
         let [x, z] = cell;
         let origin = Vec3::new(x as f32 * SIZE, 0., z as f32 * SIZE);
         scene.transform_mut(self.tile)?.position = origin;
@@ -157,6 +169,10 @@ impl Plot {
         let mut rng = Rng(((x as u64).wrapping_mul(0x9e3779b97f4a7c15)
             ^ (z as u64).wrapping_mul(0xbf58476d1ce4e5b9))
             ^ 0xcafe8877);
+        // Stones come last. Keep their clusters clear of fungi and ant nests,
+        // without changing the seed sequence for the rest of the plot.
+        let mut protected = [(Vec3::ZERO, 0.); 4];
+        let mut used = 0;
         for plant in &mut self.plants {
             let mut p = origin + Vec3::new(rng.f32() * SIZE, 0., rng.f32() * SIZE);
             // Keep a winding deer trail through the undergrowth.
@@ -171,6 +187,28 @@ impl Plot {
             plant.yaw = Quat::from_rotation_y(rng.f32() * TAU);
             let scale =
                 Vec3::new(1., rng.range(0.82, 1.19), 1.) * rng.range(0.52, 1.36) * plant.size;
+            if matches!(plant.name, "stems" | "anthill") && used < protected.len() {
+                protected[used] = (p, scale.x * if plant.name == "stems" { 0.58 } else { 0.82 });
+                used += 1;
+            }
+            if plant.name == "stones" {
+                let mut candidates = Rng(rng.0 ^ 0x51ac);
+                for _ in 0..12 {
+                    if protected[..used].iter().all(|&(other, r)| {
+                        let delta = p - other;
+                        delta.x * delta.x + delta.z * delta.z > (r + scale.x * 0.8).powi(2)
+                    }) {
+                        break;
+                    }
+                    p = origin
+                        + Vec3::new(
+                            candidates.range(1., SIZE - 1.),
+                            0.,
+                            candidates.range(1., SIZE - 1.),
+                        );
+                }
+                p.y = height(p.x, p.z);
+            }
             for &id in &plant.parts {
                 let tr = scene.transform_mut(id)?;
                 tr.position = p;
@@ -181,11 +219,21 @@ impl Plot {
         Ok(())
     }
 }
+#[derive(Clone, Copy)]
+pub struct FarSoil;
 pub fn stream(world: &mut GardenWorld, eye: Vec3) -> Result<bool> {
+    let ridge = Vec3::new(eye.x, 0., eye.z);
+    if world.scene.transform(world.ridge)?.position != ridge {
+        world.scene.transform_mut(world.ridge)?.position = ridge;
+    }
     let center = [(eye.x / SIZE).floor() as i32, (eye.z / SIZE).floor() as i32];
     if center == world.center {
         return Ok(false);
     }
+    world.scene.animate::<FarSoil>(|_, tr, _| {
+        tr.position.x = center[0] as f32 * SIZE;
+        tr.position.z = center[1] as f32 * SIZE;
+    });
     for plot in &mut world.plots {
         let mut cell = plot.cell;
         for i in 0..2 {
@@ -208,7 +256,7 @@ pub fn build_world_with(
     let patches = PRESETS[preset_index].patches;
     let mut scene = Scene::new();
     let count = (SIDE * SIDE) as usize;
-    scene.reserve(count * (patches + 64) + light_count + 3);
+    scene.reserve(count * (patches + 88) + light_count + 3);
     let mut rng = Rng(0xbad5eed);
     let mut trees = Vec::with_capacity(12);
     for i in 0..12 {
@@ -266,6 +314,7 @@ pub fn build_world_with(
         }
         litter.push(shape.mesh([0.31, 0.132, 0.026], cluster)?.as_static());
     }
+    let groves = horizon::groves(cluster)?;
     let mut plots = Vec::with_capacity(count);
     let mut stats = WorldStats {
         static_meshes: 0,
@@ -283,9 +332,13 @@ pub fn build_world_with(
             let tile = scene.add("humus").with(floor.clone()).id();
             let mut plot = Plot {
                 tile,
+                distant: std::array::from_fn(|_| {
+                    let index = (plots.len() * 17) % groves.len();
+                    scene.add("distant trees").with(groves[index].clone()).id()
+                }),
                 litter: leaves,
                 cell: [x, z],
-                plants: Vec::with_capacity(patches + 40),
+                plants: Vec::with_capacity(patches + 46),
             };
             for i in 0..9 {
                 let kind = rng.next_u64() as usize % trees.len();
@@ -297,7 +350,7 @@ pub fn build_world_with(
                     size,
                     rng.range(0.006, 0.017),
                 );
-                stats.movable_meshes += 3;
+                stats.movable_meshes += trees[kind].len();
             }
             for i in 0..patches {
                 let grass = &grass_types[rng.next_u64() as usize % if i % 7 == 0 { 6 } else { 4 }];
@@ -308,28 +361,34 @@ pub fn build_world_with(
                     0 | 1 => 1,
                     2 => usize::from(rng.f32() < 0.18),
                     3 => 3,
-                    4 => 0,
+                    4 | 8 => 0,
+                    7 => 3,
+                    9 => 4,
                     5 => 8,
                     _ => 10,
                 };
                 for _ in 0..copies {
                     plot.add(&mut scene, name, std::slice::from_ref(mesh), 1., 0.);
-                    if i == 3
+                    if matches!(i, 3 | 7)
                         && let Some(group) = plot.plants.last_mut()
                     {
                         group.parts.reserve(1);
-                        group
-                            .parts
-                            .push(scene.add("caps").with(debris[4].1.clone()).id());
+                        group.parts.push(
+                            scene
+                                .add(debris[i + 1].0)
+                                .with(debris[i + 1].1.clone())
+                                .id(),
+                        );
                     }
                 }
             }
-            stats.static_meshes += 2 + plot
-                .plants
-                .iter()
-                .filter(|p| p.sway == 0.)
-                .map(|p| p.parts.len())
-                .sum::<usize>();
+            stats.static_meshes += 10
+                + plot
+                    .plants
+                    .iter()
+                    .filter(|p| p.sway == 0.)
+                    .map(|p| p.parts.len())
+                    .sum::<usize>();
             plot.place(&mut scene, [x, z])?;
             plots.push(plot);
         }
@@ -346,10 +405,28 @@ pub fn build_world_with(
             .with(LocalLight::point(Vec3::new(0.24, 0.32, 0.036), 1.25))
             .with(Firefly(p));
     }
+    let ridge = scene.add("mountains").with(horizon::ridge()?).id();
+    stats.movable_meshes += 1;
+    let floor = Mesh::new(
+        Geometry::box_geometry(500., 0.2, 500.)?,
+        Material {
+            color: Vec3::new(0.049, 0.082, 0.02),
+            roughness: 1.,
+            metalness: 0.,
+            emissive: Vec3::ZERO,
+        },
+    )
+    .with_shadows(false);
+    scene
+        .add("far soil")
+        .at(0., -1.3, 0.)
+        .with(floor)
+        .with(FarSoil);
+    stats.movable_meshes += 1;
     let camera = scene
         .add("camera")
         .at(0., START.y, 0.)
-        .with(Camera::perspective(68., 0.055, 108.))
+        .with(Camera::perspective(68., 0.055, 265.))
         .id();
     let sun_azimuth = -0.92;
     let sun_elevation = 0.82;
@@ -375,6 +452,7 @@ pub fn build_world_with(
         preset_index,
         stats,
         plots,
+        ridge,
         center: [0, 0],
     })
 }
@@ -390,7 +468,7 @@ pub fn step_world(world: &mut GardenWorld, dt: f32, move_sun: bool) {
                 * (a.sin() + 0.43 * (a * 2.35).sin() + 0.57 * (t * 0.72 + tree.phase * 0.35).cos());
             for (i, &id) in tree.parts.iter().enumerate() {
                 if let Ok(tr) = world.scene.transform_mut(id) {
-                    tr.rotation = Quat::from_rotation_z(bend * (1. + i as f32 * 0.13))
+                    tr.rotation = Quat::from_rotation_z(bend * (1. + (i % 3) as f32 * 0.13))
                         * Quat::from_rotation_x(0.45 * tree.sway * (a * 1.43).cos())
                         * tree.yaw;
                 }

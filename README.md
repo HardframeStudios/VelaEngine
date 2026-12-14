@@ -25,6 +25,7 @@
 ## Garden · Wildwood
 
 Explore a procedurally seeded forest with a moving 14×14 grid of 12 m plots.
+A surrounding belt of simplified trees extends the view to the mountain skyline without fog.
 WASD moves, left Shift accelerates, and holding Space climbs up to 36 m above eye level.
 Release Space to land. Click once to capture the mouse for free look. Click again to walk toward the ground
 at the centre of the view. WASD or Space cancels the walk. Esc releases the mouse,
@@ -36,7 +37,7 @@ Use `--scale 0 --shadow-size 2048` for lighter ground cover and smaller shadows.
 Earlier sanctuary benchmark results use different geometry and camera settings.
 
 ```sh
-cargo run --release --example garden                                             # ~47k meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden                                             # ~51k meshes, 1,024 local lights + DevTools/MCP
 cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline

@@ -1,0 +1,38 @@
+test checked_instance_stretch_bounds_max_singular_value ... stretch | min(instance_stretch / sigma_max) over 200k random 3x3: 1.000324 (>= 1 means conservative)
+test checked_root_group_is_zero ... dag | sphere 24x16: 4 groups, 19 clusters, 12 leaves, root error 3.4028235e38
+test poc_cone_cull_center_without_radius ... cone | terrain 96x96 / 200 m  | identity       | shader (center, no radius)  | tested  198528 culled  64604 culled-but-front-facing  1453 (2.25% of culls) front tris lost 6939
+cone | terrain 96x96 / 200 m  | identity       | meshopt center + radius     | tested  198528 culled  28028 culled-but-front-facing     0 (0.00% of culls) front tris lost 0
+cone | terrain 96x96 / 200 m  | scale (4,1,1)  | shader (center, no radius)  | tested  198528 culled  64856 culled-but-front-facing  1013 (1.56% of culls) front tris lost 3471
+cone | terrain 96x96 / 200 m  | scale (4,1,1)  | meshopt center + radius     | tested  198528 culled  11581 culled-but-front-facing     4 (0.03% of culls) front tris lost 4
+cone | sphere r=2.5           | identity       | shader (center, no radius)  | tested   33792 culled   7952 culled-but-front-facing     2 (0.03% of culls) front tris lost 2
+cone | sphere r=2.5           | identity       | meshopt center + radius     | tested   33792 culled   2982 culled-but-front-facing     0 (0.00% of culls) front tris lost 0
+cone | sphere r=2.5           | scale (4,1,1)  | shader (center, no radius)  | tested   33792 culled   7954 culled-but-front-facing   126 (1.58% of culls) front tris lost 599
+cone | sphere r=2.5           | scale (4,1,1)  | meshopt center + radius     | tested   33792 culled   1111 culled-but-front-facing    22 (1.98% of culls) front tris lost 125
+test poc_cone_cull_first_person_terrain ... cone-fp | terrain leaves within 60 m of 256 eyes at 1.7 m: tested 19693 culled 1919 culled-but-front-facing 38 front tris lost 923; eyes with >=1 hole: 28/256
+test poc_hiz_pyramid_footprint_is_conservative ... hiz | 1920x1080 (10 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
+hiz | 1366x768 (10 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
+hiz | 1001x777 (9 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
+hiz | 37x23 (5 levels): 0/200000 footprints where sampled farthest > true farthest (max excess 0)
+hiz | 7x5 (2 levels): 0/200000 footprints where sampled farthest > true farthest (max excess 0)
+test poc_lod_prune_not_monotone_in_f32 ... lod | terrain 96x96 / 200 m: 69 groups, 3 tiles, max_child_error 46.7655
+lod | terrain 96x96 / 200 m  | translation (      0,0,      0) | fma false | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (      0,0,      0) | fma true  | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (    100,0,    100) | fma false | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (    100,0,    100) | fma true  | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (   1000,0,   1000) | fma false | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (   1000,0,   1000) | fma true  | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (  10000,0,  10000) | fma false | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | terrain 96x96 / 200 m  | translation (  10000,0,  10000) | fma true  | tile:     0/   2997 refines(G)&&!refines(tile) | root shortcut:     0/   5508 refines(G)&&!refines(root)
+lod | sphere r=2.5: 15 groups, 1 tiles, max_child_error 0.3812
+lod | sphere r=2.5           | translation (      0,0,      0) | fma false | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (      0,0,      0) | fma true  | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (    100,0,    100) | fma false | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (    100,0,    100) | fma true  | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (   1000,0,   1000) | fma false | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (   1000,0,   1000) | fma true  | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (  10000,0,  10000) | fma false | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+lod | sphere r=2.5           | translation (  10000,0,  10000) | fma true  | tile:     0/      0 refines(G)&&!refines(tile) | root shortcut:     0/   1134 refines(G)&&!refines(root)
+test poc_stream_request_stamp_wraps_under_atomic_max ... stream | stamp wrapped at frame Some(32767); group needed again from frame 32867
+stream | group requested before the wrap: first accepted request at frame Some(65535) -> starved 32668 frames (9.1 min at 60 fps)
+stream | control group never requested before: accepted at frame Some(32869) -> 2 frames
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.27s

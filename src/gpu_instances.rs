@@ -284,6 +284,21 @@ impl InstanceBuffer {
                 }
             }
         }
+        if std::env::var_os("VELA_AUDIT_UPLOAD").is_some() {
+            let mut uniq = table.dirty.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            eprintln!(
+                "audit-upload rows={} dirty_raw={} dirty_uniq={} runs={} full={} uploaded={} minimal={}",
+                table.instances.len(),
+                table.dirty.len(),
+                uniq.len(),
+                self.runs.len(),
+                full || table.dirty.len() * 2 > table.instances.len(),
+                self.uploaded_bytes,
+                uniq.len() as u64 * Self::BYTES
+            );
+        }
         (self.table_id, self.scene_id) = (table.id, table.scene_id);
         (self.version, self.rebuilds) = (table.version, table.rebuilds);
         Ok(())

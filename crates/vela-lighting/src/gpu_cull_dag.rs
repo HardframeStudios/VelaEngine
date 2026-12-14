@@ -237,6 +237,29 @@ pub fn prepare_dag_slot(
         jobs.total_tiles,
     );
     queue.write_buffer(&slot.dag_jobs_buf, 0, bytemuck::cast_slice(jobs.jobs));
+    if std::env::var_os("VELA_AUDIT_UPLOAD").is_some() {
+        eprintln!(
+            "audit-dag slot={:p} hash={:016x} jobs={} job_bytes={} params_bytes={} tiles={} groups={} vis_cap={} indices_cap={} cand_cap={} rej_cap={} tile_rej_cap={} has_late={}",
+            &raw const slot.dag_jobs_buf,
+            jobs.jobs
+                .iter()
+                .flatten()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ u64::from(v))
+                    .wrapping_mul(0x0100_0000_01b3)),
+            jobs.jobs.len() / 2,
+            std::mem::size_of_val(jobs.jobs),
+            size_of::<DagCullParams>() * (1 + usize::from(slot.has_late))
+                + size_of::<CompactParams>() * (1 + usize::from(slot.has_late)),
+            jobs.total_tiles,
+            jobs.total_groups,
+            slot.vis_cap,
+            slot.indices_cap,
+            slot.dag_cand_cap,
+            slot.dag_reject_cap,
+            slot.dag_tile_reject_cap,
+            slot.has_late
+        );
+    }
 
     let planes = frustum_planes(cam.clip);
     let test_hiz = pyramid.is_some();

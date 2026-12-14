@@ -210,7 +210,8 @@ impl LightingPipeline {
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
         gpu.pool.tick_streaming(&device, queue);
-        gpu.instances.upload(&device, queue, &view.table)?;
+        gpu.instances
+            .upload_scattered(&device, queue, &view.table)?;
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
         if self.bound_instances != gpu.instances.generation {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
@@ -665,6 +666,7 @@ impl LightingPipeline {
     ) {
         let shared = std::sync::Arc::clone(&self.scene_gpu);
         let mut gpu = lock_scene(&shared);
+        gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
             let mut draws = std::mem::take(&mut self.draws);

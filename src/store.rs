@@ -123,21 +123,26 @@ impl<T> Column<T> {
         self.epoch = self.epoch.wrapping_add(1);
         self.last_all_epoch = self.epoch;
     }
-    /// Record an edit of one row's value. Readers refresh just that row.
-    #[inline]
-    pub fn touch(&mut self, row: u32) {
+    /// Record an edit of one valid dense row without an `ALL_ROWS` sentinel check.
+    #[inline(always)]
+    pub fn touch_row(&mut self, row: u32) {
         let idx = (self.epoch as usize) & RING_MASK;
         self.epoch = self.epoch.wrapping_add(1);
-        if row == ALL_ROWS {
-            self.last_all_epoch = self.epoch;
-            return;
-        }
         if self.changes.len() != RING_CAP {
             self.changes.resize(RING_CAP, 0);
         }
         // SAFETY: `self.changes.len() == RING_CAP` (a power of two) and `idx = _ & RING_MASK < RING_CAP`.
         unsafe {
             *self.changes.get_unchecked_mut(idx) = row;
+        }
+    }
+    /// Record an edit of one row's value (or [`ALL_ROWS`] for a bulk edit).
+    #[inline]
+    pub fn touch(&mut self, row: u32) {
+        if row == ALL_ROWS {
+            self.bump_epoch();
+        } else {
+            self.touch_row(row);
         }
     }
     /// The rows whose values changed after `epoch`, oldest first as up to two
@@ -176,7 +181,7 @@ impl<T> Column<T> {
     }
     pub fn get_mut(&mut self, id: Object) -> Option<&mut T> {
         let i = self.index(id)?;
-        self.touch(i as u32);
+        self.touch_row(i as u32);
         self.values.get_mut(i)
     }
     /// Returns the replaced value. The caller vouches that `id` is live.

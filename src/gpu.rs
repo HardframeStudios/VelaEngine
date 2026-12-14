@@ -566,6 +566,10 @@ impl Renderer {
             self.depth = Some((view, extent));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut gpu = lock_scene(&self.scene_gpu);
+            gpu.instances.flush_scatter(&mut encoder);
+        }
         if let Some((depth, _)) = &self.depth {
             let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
             self.draw(&mut pass);

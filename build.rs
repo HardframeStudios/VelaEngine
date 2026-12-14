@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         compile("scene")?;
+        compile("instance_scatter")?;
         compile("cloud_compute")?;
         compile("cloud_render")?;
         #[cfg(feature = "hud")]

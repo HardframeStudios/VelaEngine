@@ -6,10 +6,14 @@
 //! Cosine-domain GTAO + World Bent Normals, Early-out Contact Shadows,
 //! and 64-lane Cooperative Forward+ Clustered Local Lights.
 
+#[path = "garden_sim/bench.rs"]
+pub mod bench;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
+#[path = "garden_sim/report.rs"]
+pub mod report;
 #[path = "garden_sim/window.rs"]
 pub mod window;
 #[path = "garden_sim/world.rs"]
@@ -25,13 +29,13 @@ use vela::{
     gpu::wgpu as w,
     hud::Hud,
     lighting::{
-        LightingPipeline, LightingSettings, PassTimings, STAGE_BENT_NORMAL, STAGE_CLUSTERED_LIGHTS,
-        STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GTAO, STAGE_HDR, STAGE_SHADOW_CACHE,
-        SceneLightingExtractor,
+        LightingPipeline, LightingSettings, STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS,
+        STAGE_CSM, STAGE_GTAO, STAGE_HDR, STAGE_SHADOW_CACHE, SceneLightingExtractor,
+        gpu::Occlusion,
     },
     prelude::*,
 };
-use world::{GardenWorld, PRESETS, build_world, step_world, sun_from_angles};
+use world::{GardenWorld, PRESETS, build_world_with, step_world, sun_from_angles};
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
@@ -43,6 +47,16 @@ pub struct Options {
     pub lights: usize,
     pub cascades: usize,
     pub shadow_size: u32,
+    pub warmup: u32,
+    pub clustered: bool,
+    pub cluster_triangles: u32,
+    pub clustered_shadows: bool,
+    pub shadows: bool,
+    pub occlusion: bool,
+    pub retained_table: bool,
+    pub single: bool,
+    pub micro: bool,
+    pub save: bool,
     pub vsync: bool,
     pub hud: bool,
     pub headless: bool,
@@ -52,6 +66,8 @@ pub struct Options {
     pub sun_move: bool,
     pub frames: Option<u32>,
     pub output: Option<String>,
+    pub json: Option<String>,
+    pub compare: Option<String>,
     pub port: Option<u16>,
 }
 
@@ -62,6 +78,16 @@ impl Default for Options {
             lights: 1024,
             cascades: 4,
             shadow_size: 2048,
+            warmup: 30,
+            clustered: false,
+            cluster_triangles: 64,
+            clustered_shadows: false,
+            shadows: true,
+            occlusion: false,
+            retained_table: true,
+            single: false,
+            micro: false,
+            save: false,
             vsync: false,
             hud: true,
             headless: false,
@@ -71,6 +97,8 @@ impl Default for Options {
             sun_move: false,
             frames: None,
             output: None,
+            json: None,
+            compare: None,
             port: None,
         }
     }
@@ -110,8 +138,34 @@ pub fn parse_args() -> Result<Options> {
                     .clamp(256, 4096)
             }
             "--frames" => o.frames = Some(it.next().context("--frames requires count")?.parse()?),
+            "--warmup" => o.warmup = it.next().context("--warmup requires count")?.parse()?,
+            "--cluster" => {
+                o.cluster_triangles = it
+                    .next()
+                    .context("--cluster requires triangle count")?
+                    .parse::<u32>()?
+                    .max(1)
+            }
             "--output" => o.output = Some(it.next().context("--output requires path")?),
+            "--json" => o.json = Some(it.next().context("--json requires path")?),
+            "--compare" => o.compare = Some(it.next().context("--compare requires path")?),
             "--port" => o.port = Some(it.next().context("--port requires port")?.parse()?),
+            "--clusters" => o.clustered = true,
+            "--no-clusters" => o.clustered = false,
+            "--clustered-shadows" => o.clustered_shadows = true,
+            "--no-clustered-shadows" => o.clustered_shadows = false,
+            "--shadows" => o.shadows = true,
+            "--no-shadows" => o.shadows = false,
+            "--occlusion" => o.occlusion = true,
+            "--no-occlusion" => o.occlusion = false,
+            "--retained-table" => o.retained_table = true,
+            "--no-retained-table" => o.retained_table = false,
+            "--single" => o.single = true,
+            "--save" => o.save = true,
+            "--micro" => {
+                o.micro = true;
+                o.headless = true;
+            }
             "--headless" => o.headless = true,
             "--benchmark" => {
                 o.benchmark = true;
@@ -162,12 +216,21 @@ impl GardenDemo {
         let mut settings = LightingSettings::default();
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
-        let pipeline =
+        settings.clustered_shadows = opts.clustered_shadows;
+        settings.set_stage(STAGE_CSM, opts.shadows);
+        let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
+        pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
         let hud = Hud::new(&device, format);
-        let world = build_world(opts.scale, opts.lights)?;
+        let world = build_world_with(
+            opts.scale,
+            opts.lights,
+            opts.clustered.then_some(opts.cluster_triangles),
+        )?;
         let dt_bridge = devtools::GardenDevtools::start(opts.port, opts.headless);
         let paused = opts.frozen;
+        let mut view = RenderList::new();
+        view.table.force_rebuild = !opts.retained_table;
 
         Ok(Self {
             opts,
@@ -177,7 +240,7 @@ impl GardenDemo {
             extractor: SceneLightingExtractor::new(),
             hud,
             world,
-            view: RenderList::new(),
+            view,
             settings,
             frames: FrameTimes::default(),
             cam_pos: Vec3::new(-12.6, 5.5, 17.6),
@@ -195,9 +258,21 @@ impl GardenDemo {
     pub fn rebuild_world(&mut self, scale: usize, lights: usize) -> Result<()> {
         self.opts.scale = scale.min(PRESETS.len() - 1);
         self.opts.lights = lights.clamp(1, 4096);
-        self.world = build_world(self.opts.scale, self.opts.lights)?;
+        self.world = build_world_with(
+            self.opts.scale,
+            self.opts.lights,
+            self.opts.clustered.then_some(self.opts.cluster_triangles),
+        )?;
         self.extractor.invalidate_static_shadows();
         Ok(())
+    }
+
+    pub fn set_occlusion(&mut self, on: bool) {
+        self.pipeline.renderer.occlusion = on.then(|| Occlusion::new(&self.device));
+    }
+
+    pub fn set_retained_table(&mut self, retained: bool) {
+        self.view.table.force_rebuild = !retained;
     }
 
     pub fn move_camera(&mut self, forward: f32, right: f32, up: f32) {
@@ -274,6 +349,11 @@ impl GardenDemo {
 
         let cpu_start = Instant::now();
         self.world.scene.update_world();
+        self.view.cluster_group = if self.pipeline.renderer.occlusion.is_some() {
+            vela::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
         self.extractor.extract(
@@ -377,7 +457,6 @@ impl GardenDemo {
 
     pub fn build_hud(&mut self, width: u32, height: u32, extract_ms: f64) {
         self.hud.begin(width, height);
-        self.hud.rect([12.0, 12.0, 900.0, 122.0], [8, 12, 22, 200]);
         let sum = self.frames.summary();
         let st = self.view.stats();
         let t = self.extractor.telemetry;
@@ -390,7 +469,7 @@ impl GardenDemo {
             }
         };
         let line1 = format!(
-            "VELA GARDEN BENCHMARK ({})   {:5.1} FPS  mean {:4.2}ms  p95 {:4.2}ms  GPU {}  CPU {:4.2}ms",
+            "VELA GARDEN ({})  {:5.1} FPS  mean {:4.2}ms  p95 {:4.2}ms  GPU {}  CPU {:4.2}ms",
             PRESETS[self.world.preset_index].name,
             sum.fps,
             sum.mean_ms,
@@ -399,7 +478,7 @@ impl GardenDemo {
             extract_ms,
         );
         let line2 = format!(
-            "MESHES {} vis / {} tot  CULL {} sync {} up {}K  TRIS {}  SHD static {} mov {}  CACHE HIT {}/{}  LIGHTS {} vis / {}",
+            "MESHES {}/{}  CULL {} sync {} up {}K  TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
             self.view.instances().len(),
             st.considered,
             vela::simd::level().name(),
@@ -434,6 +513,18 @@ impl GardenDemo {
             self.settings.debug_view.label(),
         );
         let line5 = "Keys: 1-6 stages | M view | WASD/Arrows move | Q/E sun | [/] lights | -/= meshes | V vsync";
+        let max_px = [
+            (1.25_f32, line1.as_str()),
+            (1.2, line2.as_str()),
+            (1.2, line3.as_str()),
+            (1.15, line4.as_str()),
+            (1.1, line5),
+        ]
+        .into_iter()
+        .map(|(scale, text)| text.chars().count() as f32 * scale * 8.0)
+        .fold(0.0_f32, f32::max);
+        let box_w = (max_px + 20.0).min(width.saturating_sub(24) as f32);
+        self.hud.rect([12.0, 12.0, box_w, 122.0], [8, 12, 22, 200]);
         self.hud
             .text([22.0, 22.0], 1.25, [245, 250, 255, 255], &line1);
         self.hud
@@ -481,90 +572,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
         let view = tex.create_view(&Default::default());
         let frames = opts.frames.unwrap_or(60).max(8);
 
-        if opts.benchmark {
-            println!(
-                "Vela Garden GPU Benchmark | Adapter: {} ({:?}) | {}x{} | Meshes: {} ({} static, {} movable) | Lights: {} | Shadow: {}x{}x{}",
-                info.name,
-                info.backend,
-                WIDTH,
-                HEIGHT,
-                demo.world.stats.static_meshes + demo.world.stats.movable_meshes,
-                demo.world.stats.static_meshes,
-                demo.world.stats.movable_meshes,
-                demo.world.stats.local_lights,
-                opts.shadow_size,
-                opts.shadow_size,
-                opts.cascades,
-            );
-            println!(
-                "{:<28} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
-                "Stage Config",
-                "CPU ms",
-                "Shd ms",
-                "Pre ms",
-                "Grd ms",
-                "AO ms",
-                "Cnt ms",
-                "Lit ms",
-                "Ton ms",
-                "GPU ms",
-                "GPU FPS",
-                "Wall FPS"
-            );
-            let configs: [(&str, u32); 6] = [
-                ("0: LDR No Shadows", 0),
-                ("1: CSM Uncached (4x2K)", STAGE_CSM),
-                ("1+2: CSM + Shadow Cache", STAGE_CSM | STAGE_SHADOW_CACHE),
-                (
-                    "1-3: + HDR + Prepass Split",
-                    STAGE_CSM | STAGE_SHADOW_CACHE | STAGE_HDR,
-                ),
-                (
-                    "1-5: + GTAO/Bent + Contact",
-                    STAGE_CSM
-                        | STAGE_SHADOW_CACHE
-                        | STAGE_HDR
-                        | STAGE_GTAO
-                        | STAGE_BENT_NORMAL
-                        | STAGE_CONTACT_SHADOWS,
-                ),
-                (
-                    "1-6: FULL + 1024 F+ Lights",
-                    STAGE_CSM
-                        | STAGE_SHADOW_CACHE
-                        | STAGE_HDR
-                        | STAGE_GTAO
-                        | STAGE_BENT_NORMAL
-                        | STAGE_CONTACT_SHADOWS
-                        | STAGE_CLUSTERED_LIGHTS,
-                ),
-            ];
-            for (label, mask) in configs {
-                demo.settings.stages = mask;
-                demo.extractor.invalidate_static_shadows();
-                let (cpu_avg, wall_fps, tm) = measure_config(&mut demo, &view, frames)?;
-                let gpu_tot = tm.total_ms().unwrap_or(0.0);
-                let fps = if gpu_tot > 0.01 {
-                    1000.0 / gpu_tot
-                } else {
-                    0.0
-                };
-                println!(
-                    "{:<28} {:>7.2} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7.2} {:>8.1} {:>8.1}",
-                    label,
-                    cpu_avg,
-                    fmt_num(tm.shadows_ms),
-                    fmt_num(tm.prepass_ms),
-                    fmt_num(tm.light_grid_ms),
-                    fmt_num(tm.gtao_ms),
-                    fmt_num(tm.contact_ms),
-                    fmt_num(tm.lighting_ms),
-                    fmt_num(tm.tonemap_ms),
-                    gpu_tot,
-                    fps,
-                    wall_fps,
-                );
-            }
+        if opts.benchmark || opts.micro {
+            bench::run(&mut demo, &info, &view)?;
         } else {
             for _ in 0..frames {
                 demo.draw(&view, WIDTH, HEIGHT)?;
@@ -583,82 +592,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
     Ok(())
 }
 
-pub fn measure_config(
-    demo: &mut GardenDemo,
-    view: &w::TextureView,
-    frames: u32,
-) -> Result<(f64, f64, PassTimings)> {
-    // Warm up static shadow cache + shader pipelines at sustained GPU boost clock.
-    for _ in 0..12 {
-        demo.draw(view, WIDTH, HEIGHT)?;
-        let _ = demo.device.poll(w::PollType::Poll);
-    }
-    let _ = demo.device.poll(w::PollType::wait_indefinitely());
-    let mut last_seq = demo.pipeline.renderer.poll_timings().sample_seq;
-
-    let mut cpu_sum = 0.0;
-    let mut samples = 0u32;
-    let mut acc = [0.0_f64; 7];
-    let mut cnt = [0u32; 7];
-    let mut record_sample = |tm: PassTimings| {
-        if tm.sample_seq == last_seq || tm.total_ms().is_none() {
-            return;
-        }
-        last_seq = tm.sample_seq;
-        let vals = [
-            tm.shadows_ms,
-            tm.prepass_ms,
-            tm.light_grid_ms,
-            tm.gtao_ms,
-            tm.contact_ms,
-            tm.lighting_ms,
-            tm.tonemap_ms,
-        ];
-        for (i, v) in vals.into_iter().enumerate() {
-            if let Some(ms) = v {
-                acc[i] += ms;
-                cnt[i] += 1;
-            }
-        }
-    };
-
-    let n = frames.max(90);
-    let wall_start = Instant::now();
-    for _ in 0..n {
-        cpu_sum += demo.draw(view, WIDTH, HEIGHT)?;
-        let _ = demo.device.poll(w::PollType::Poll);
-        record_sample(demo.extractor.telemetry.timings);
-        samples += 1;
-    }
-    let _ = demo.device.poll(w::PollType::wait_indefinitely());
-    record_sample(demo.pipeline.renderer.poll_timings());
-    let wall_fps = samples as f64 / wall_start.elapsed().as_secs_f64().max(1e-9);
-    let avg = |i: usize| (cnt[i] > 0).then(|| acc[i] / cnt[i] as f64);
-    Ok((
-        cpu_sum / samples.max(1) as f64,
-        wall_fps,
-        PassTimings {
-            shadows_ms: avg(0),
-            prepass_ms: avg(1),
-            light_grid_ms: avg(2),
-            gtao_ms: avg(3),
-            contact_ms: avg(4),
-            lighting_ms: avg(5),
-            tonemap_ms: avg(6),
-            sample_seq: last_seq,
-        },
-    ))
-}
-
-pub fn fmt_num(v: Option<f64>) -> String {
-    match v {
-        Some(ms) => format!("{ms:.2}"),
-        None => "--".into(),
-    }
-}
-
 pub fn run_software(opts: Options) -> Result<()> {
-    let mut world = build_world(0, opts.lights.min(256))?;
+    let mut world = build_world_with(0, opts.lights.min(256), None)?;
     let mut canvas = Canvas::new(640, 360)?;
     world.scene.background = CLEAR;
     canvas.render(&mut world.scene, world.camera)?;

@@ -1,9 +1,11 @@
 //! Two-phase GPU occlusion culling of indirect draws against the depth pyramid.
-use crate::gpu_pyramid::DepthPyramid;
+use crate::{OcclusionStats, gpu_pyramid::DepthPyramid};
 use glam::Mat4;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
 pub const OCCLUSION_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/occlusion.wgsl"));
+pub const COUNTS_BYTES: u64 = 8;
 
 /// Draw candidates of one frame: tightly packed `DrawIndexedIndirectArgs` with
 /// instance count 1, and the world box of each as two `vec4f` (center, half size).
@@ -51,6 +53,17 @@ pub struct Occlusion {
     pub count: u32,
     /// View-projection of the prepared frame.
     pub clip: Mat4,
+    /// GPU atomic counters `[early_drawn, late_drawn]` and async readback staging buffer.
+    pub counts: w::Buffer,
+    pub counts_staging: w::Buffer,
+    pub stats_tx: SyncSender<bool>,
+    pub stats_rx: Receiver<bool>,
+    pub stats_pending: bool,
+    pub inflight_candidates: u32,
+    pub frame_ran: bool,
+    pub last_encoded_ran: bool,
+    pub sample_seq: u64,
+    pub latest_stats: OcclusionStats,
 }
 impl Occlusion {
     pub fn new(device: &w::Device) -> Self {
@@ -95,6 +108,7 @@ impl Occlusion {
                     },
                     count: None,
                 },
+                storage(6, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -118,6 +132,19 @@ impl Occlusion {
                 mapped_at_creation: false,
             })
         });
+        let counts = device.create_buffer(&w::BufferDescriptor {
+            label: Some("vela-lighting occlusion counts"),
+            size: COUNTS_BYTES,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let counts_staging = device.create_buffer(&w::BufferDescriptor {
+            label: Some("vela-lighting occlusion counts staging"),
+            size: COUNTS_BYTES,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let (stats_tx, stats_rx) = mpsc::sync_channel(1);
         Self {
             pyramid: DepthPyramid::new(device),
             pipeline,
@@ -128,6 +155,16 @@ impl Occlusion {
             groups: None,
             count: 0,
             clip: Mat4::IDENTITY,
+            counts,
+            counts_staging,
+            stats_tx,
+            stats_rx,
+            stats_pending: false,
+            inflight_candidates: 0,
+            frame_ran: false,
+            last_encoded_ran: false,
+            sample_seq: 0,
+            latest_stats: OcclusionStats::default(),
         }
     }
     /// Set up both phases for the candidates of a frame drawn with `clip` into a
@@ -201,6 +238,7 @@ impl Occlusion {
                         binding: 5,
                         resource: w::BindingResource::TextureView(&view),
                     },
+                    entry(6, &self.counts),
                 ],
             })
         };
@@ -220,17 +258,79 @@ impl Occlusion {
         let draws = self.draws.as_ref()?;
         self.active().then_some((&draws[phase], self.count))
     }
+    /// Clear GPU drawn-range counters before encoding phase 0 of a frame.
+    pub fn begin_frame(&mut self, encoder: &mut w::CommandEncoder) {
+        self.frame_ran = true;
+        encoder.clear_buffer(&self.counts, 0, None);
+    }
     /// Run one phase: 0 early, 1 late.
     pub fn cull(&self, encoder: &mut w::CommandEncoder, phase: usize) {
+        self.cull_timed(encoder, phase, None);
+    }
+    /// Run one phase with optional GPU timestamp writes: 0 early, 1 late.
+    pub fn cull_timed(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        phase: usize,
+        timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
         let Some(groups) = &self.groups else {
             return;
         };
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("vela-lighting occlusion"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &groups[phase], &[]);
         pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
+    }
+    /// Schedule non-blocking readback of the frame's early/late drawn range counts.
+    pub fn finish_stats(&mut self, encoder: &mut w::CommandEncoder) {
+        let ran = std::mem::replace(&mut self.frame_ran, false);
+        self.last_encoded_ran = ran;
+        if !ran {
+            if !self.stats_pending {
+                self.latest_stats = OcclusionStats::default();
+            }
+            return;
+        }
+        if self.stats_pending {
+            return;
+        }
+        encoder.copy_buffer_to_buffer(&self.counts, 0, &self.counts_staging, 0, COUNTS_BYTES);
+        let tx = self.stats_tx.clone();
+        encoder.map_buffer_on_submit(&self.counts_staging, w::MapMode::Read, .., move |r| {
+            let _ = tx.try_send(r.is_ok());
+        });
+        self.inflight_candidates = self.count;
+        self.stats_pending = true;
+    }
+    /// Consume any completed async GPU readback of skipped/drawn range counts.
+    pub fn poll_stats(&mut self) -> OcclusionStats {
+        if let Ok(mapped) = self.stats_rx.try_recv() {
+            self.stats_pending = false;
+            if mapped {
+                if let Ok(bytes) = self.counts_staging.get_mapped_range(..) {
+                    let [early_drawn, late_drawn] =
+                        bytemuck::pod_read_unaligned::<[u32; 2]>(&bytes);
+                    let candidates = self.inflight_candidates;
+                    let skipped = candidates.saturating_sub(early_drawn.saturating_add(late_drawn));
+                    self.sample_seq = self.sample_seq.wrapping_add(1);
+                    self.latest_stats = OcclusionStats {
+                        sample_seq: self.sample_seq,
+                        candidates,
+                        early_drawn,
+                        late_drawn,
+                        skipped,
+                    };
+                }
+                self.counts_staging.unmap();
+            }
+        }
+        if !self.last_encoded_ran {
+            self.latest_stats = OcclusionStats::default();
+        }
+        self.latest_stats
     }
 }

@@ -5,6 +5,11 @@
 //! do, and `O` adds GPU occlusion culling: ranges of clusters hidden behind the
 //! mountains in front of them are not drawn either. `C` switches clusters off.
 
+#[path = "terrain_sim/bench.rs"]
+pub mod bench;
+#[path = "garden_sim/report.rs"]
+pub mod report;
+
 use anyhow::{Context, Result};
 use std::{
     fmt::Write,
@@ -16,7 +21,7 @@ use vela::{
     diagnostics::FrameTimes,
     gpu::{self, pick_present_mode, wgpu as w},
     hud::Hud,
-    lighting::{LightingPipeline, PassTimings, gpu::Occlusion, sun_from_light},
+    lighting::{LightingPipeline, OcclusionStats, PassTimings, gpu::Occlusion, sun_from_light},
     prelude::*,
     winit::{
         application::ApplicationHandler,
@@ -38,17 +43,25 @@ pub struct Options {
     /// Quads per side: `size * size * 2` triangles.
     pub size: u32,
     pub cluster_triangles: u32,
+    pub warmup: u32,
     pub clustered: bool,
+    pub clustered_shadows: bool,
     /// Cull cluster ranges against the depth pyramid on the GPU.
     pub occlusion: bool,
     /// Whether the terrain casts shadows. The cascades draw it whole.
     pub shadows: bool,
+    pub retained_table: bool,
+    pub single: bool,
+    pub micro: bool,
+    pub save: bool,
     pub vsync: bool,
     pub hud: bool,
     pub headless: bool,
     pub benchmark: bool,
     pub frames: Option<u32>,
     pub output: Option<String>,
+    pub json: Option<String>,
+    pub compare: Option<String>,
     pub port: Option<u16>,
 }
 impl Default for Options {
@@ -56,15 +69,23 @@ impl Default for Options {
         Self {
             size: 1500,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
+            warmup: 30,
             clustered: true,
+            clustered_shadows: false,
             occlusion: true,
             shadows: true,
+            retained_table: true,
+            single: false,
+            micro: false,
+            save: false,
             vsync: false,
             hud: true,
             headless: false,
             benchmark: false,
             frames: None,
             output: None,
+            json: None,
+            compare: None,
             port: None,
         }
     }
@@ -77,12 +98,25 @@ pub fn parse_args() -> Result<Options> {
         match arg.as_str() {
             "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
             "--cluster" => o.cluster_triangles = value("--cluster")?.parse::<u32>()?.max(1),
+            "--warmup" => o.warmup = value("--warmup")?.parse()?,
             "--frames" => o.frames = Some(value("--frames")?.parse()?),
             "--output" => o.output = Some(value("--output")?),
+            "--json" => o.json = Some(value("--json")?),
+            "--compare" => o.compare = Some(value("--compare")?),
             "--port" => o.port = Some(value("--port")?.parse()?),
-            "--whole" => o.clustered = false,
+            "--whole" | "--no-clusters" => o.clustered = false,
+            "--clusters" => o.clustered = true,
+            "--clustered-shadows" => o.clustered_shadows = true,
+            "--no-clustered-shadows" => o.clustered_shadows = false,
+            "--occlusion" => o.occlusion = true,
             "--no-occlusion" => o.occlusion = false,
+            "--shadows" => o.shadows = true,
             "--no-shadows" => o.shadows = false,
+            "--retained-table" => o.retained_table = true,
+            "--no-retained-table" => o.retained_table = false,
+            "--single" => o.single = true,
+            "--save" => o.save = true,
+            "--micro" => (o.micro, o.headless) = (true, true),
             "--headless" => o.headless = true,
             "--benchmark" => (o.benchmark, o.headless) = (true, true),
             "--vsync" => o.vsync = true,
@@ -193,13 +227,21 @@ impl Devtools {
                         .metric("Drawn by clusters", demo.clustered)
                         .metric("GPU occlusion culling", demo.occlusion)
                         .metric("Occlusion candidates", demo.view.cluster_boxes.len())
+                        .metric("Occlusion early drawn", demo.occlusion_stats.early_drawn)
+                        .metric("Occlusion late drawn", demo.occlusion_stats.late_drawn)
+                        .metric("Occlusion skipped", demo.occlusion_stats.skipped)
                         .metric("Triangles in the mesh", demo.triangles)
                         .metric("Triangles drawn", stats.triangles)
                         .metric("Clusters tested", stats.clusters)
                         .metric("Clusters in view", stats.clusters_visible)
                         .metric("Cluster index ranges", demo.view.clusters.len())
                         .metric("Culling kernel", vela::simd::level().name())
+                        .metric("GPU Shadows ms", demo.timings.shadows_ms)
+                        .metric("GPU Occl Early ms", demo.timings.occlusion_early_ms)
                         .metric("GPU Prepass ms", demo.timings.prepass_ms)
+                        .metric("GPU Pyramid ms", demo.timings.pyramid_ms)
+                        .metric("GPU Occl Late ms", demo.timings.occlusion_late_ms)
+                        .metric("GPU Prepass Late ms", demo.timings.prepass_late_ms)
                         .metric("GPU Lit ms", demo.timings.lighting_ms)
                         .metric("GPU Total ms", demo.timings.total_ms());
                     self.inspector.recorder.publish(frame, demo.paused);
@@ -232,6 +274,7 @@ pub struct TerrainStats<'a> {
     pub occlusion: bool,
     pub triangles: usize,
     pub timings: PassTimings,
+    pub occlusion_stats: OcclusionStats,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -297,6 +340,8 @@ impl TerrainDemo {
             .id();
         let devtools = Devtools::start(opts.port, opts.headless);
         let mut pipeline = pipeline;
+        pipeline.settings.clustered_shadows = opts.clustered_shadows;
+        pipeline.list.table.force_rebuild = !opts.retained_table;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
         Ok(Self {
             clustered: opts.clustered,
@@ -342,6 +387,9 @@ impl TerrainDemo {
     }
     pub fn occlusion(&self) -> bool {
         self.pipeline.renderer.occlusion.is_some()
+    }
+    pub fn set_retained_table(&mut self, retained: bool) {
+        self.pipeline.list.table.force_rebuild = !retained;
     }
     pub fn walk(&mut self, forward: f32, right: f32) {
         let (sin, cos) = self.yaw.sin_cos();
@@ -409,39 +457,69 @@ impl TerrainDemo {
             occlusion: self.occlusion(),
             triangles: self.whole.indices().len() / 3,
             timings: extractor.telemetry.timings,
+            occlusion_stats: extractor.telemetry.occlusion,
             wall_ms: wall.as_secs_f64() * 1000.0,
             cpu_ms,
         };
         self.status.clear();
-        let (st, tm, sum) = (view.stats(), stats.timings, self.frames.summary());
-        let _ = write!(
-            self.status,
-            "Terrain [{}{}] {:6.1} FPS | cpu {:4.2}ms | gpu {} pre {} lit {} | in frustum {} of {} tris | clusters {}/{} in {} ranges | cull {}",
+        let (st, tm, occ, sum) = (
+            view.stats(),
+            stats.timings,
+            stats.occlusion_stats,
+            self.frames.summary(),
+        );
+        let line1 = format!(
+            "Terrain [{}{}] {:6.1} FPS | cpu {:4.2}ms | gpu {} (shd {} pre {}+{} pyr {} occ {} lit {})",
             if self.clustered { "clusters" } else { "whole" },
-            if stats.occlusion { " + occlusion" } else { "" },
+            if stats.occlusion { " + occ" } else { "" },
             sum.fps,
             cpu_ms,
             fmt_ms(tm.total_ms()),
+            fmt_ms(tm.shadows_ms),
             fmt_ms(tm.prepass_ms),
+            fmt_ms(tm.prepass_late_ms),
+            fmt_ms(tm.pyramid_ms),
+            fmt_ms(tm.occlusion_ms()),
             fmt_ms(tm.lighting_ms),
+        );
+        let skip_info = if occ.candidates > 0 {
+            format!(
+                "skip {}/{} (e{} l{})",
+                occ.skipped, occ.candidates, occ.early_drawn, occ.late_drawn
+            )
+        } else {
+            "skip --".into()
+        };
+        let line2 = format!(
+            "Tris {}/{} | clusters {}/{} | ranges {} {} | cull {}",
             st.triangles,
             stats.triangles,
             st.clusters_visible,
             st.clusters,
             view.clusters.len(),
+            skip_info,
             vela::simd::level().name(),
         );
+        let _ = write!(self.status, "{line1} | {line2}");
         if self.opts.hud {
+            let line3 = "Keys: C clusters/whole | O occlusion | WASD walk | Arrows look | Space pause | V vsync | H hud";
+            let max_px = [
+                (1.15_f32, line1.as_str()),
+                (1.15, line2.as_str()),
+                (1.1, line3),
+            ]
+            .into_iter()
+            .map(|(scale, text)| text.chars().count() as f32 * scale * 8.0)
+            .fold(0.0_f32, f32::max);
+            let box_w = (max_px + 20.0).min(width.saturating_sub(24) as f32);
             self.hud.begin(width, height);
-            self.hud.rect([12.0, 12.0, 1130.0, 62.0], [8, 12, 22, 200]);
+            self.hud.rect([12.0, 12.0, box_w, 84.0], [8, 12, 22, 200]);
             self.hud
-                .text([22.0, 22.0], 1.2, [245, 250, 255, 255], &self.status);
-            self.hud.text(
-                [22.0, 44.0],
-                1.1,
-                [175, 190, 215, 255],
-                "Keys: C clusters/whole | O occlusion culling | WASD walk | Arrows look | Space pause | V vsync | H hud",
-            );
+                .text([22.0, 22.0], 1.15, [245, 250, 255, 255], &line1);
+            self.hud
+                .text([22.0, 44.0], 1.15, [190, 225, 255, 255], &line2);
+            self.hud
+                .text([22.0, 66.0], 1.1, [175, 190, 215, 255], line3);
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela terrain hud"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -499,53 +577,9 @@ pub fn run_headless(opts: Options) -> Result<()> {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let frames = opts.frames.unwrap_or(200).max(60);
-    if opts.benchmark {
-        println!(
-            "Vela Terrain Benchmark | {} | {WIDTH}x{HEIGHT} | {} triangles in one mesh, {} clusters of <= {}",
-            adapter.get_info().name,
-            demo.whole.indices().len() / 3,
-            demo.clusters.clusters().map_or(0, |c| c.len()),
-            opts.cluster_triangles,
-        );
-        println!(
-            "{:<22} {:>12} {:>15} {:>7} {:>8} {:>9}",
-            "Mode", "In frustum", "Clusters", "Ranges", "CPU ms", "Frame ms"
-        );
-        // Frame ms is submit to completion: every pass of the frame, shadows included.
-        for (label, clustered, occlusion) in [
-            ("whole", false, false),
-            ("clusters", true, false),
-            ("clusters + occlusion", true, true),
-        ] {
-            demo.set_clustered(clustered)?;
-            demo.set_occlusion(occlusion);
-            let (mut cpu, mut frame_ms) = (vec![], vec![]);
-            for frame in 0..frames + 30 {
-                // The same walk and turn for every mode.
-                let step = frame as f32;
-                demo.yaw = 0.4 + step * 0.01;
-                demo.cam_pos = Vec3::new(step * 1.5, 0.0, step * -1.1);
-                demo.walk(0.0, 0.0);
-                let start = Instant::now();
-                let ms = demo.draw(&view, WIDTH, HEIGHT)?;
-                demo.device.poll(w::PollType::wait_indefinitely())?;
-                if frame >= 30 {
-                    cpu.push(ms);
-                    frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-            let st = demo.pipeline.list.stats();
-            println!(
-                "{:<22} {:>12} {:>15} {:>7} {:>8.3} {:>9.3}",
-                label,
-                st.triangles,
-                format!("{}/{}", st.clusters_visible, st.clusters),
-                demo.pipeline.list.clusters.len(),
-                median(&mut cpu),
-                median(&mut frame_ms),
-            );
-        }
+    let frames = opts.frames.unwrap_or(120).max(20);
+    if opts.benchmark || opts.micro {
+        bench::run(&mut demo, &adapter.get_info(), &view)?;
     } else {
         for _ in 0..frames {
             demo.draw(&view, WIDTH, HEIGHT)?;
@@ -558,10 +592,6 @@ pub fn run_headless(opts: Options) -> Result<()> {
         readback::save(&demo.device, &demo.queue, &texture, path)?;
     }
     Ok(())
-}
-pub fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied().unwrap_or(f64::NAN)
 }
 #[path = "atom_sim/readback.rs"]
 pub mod readback;

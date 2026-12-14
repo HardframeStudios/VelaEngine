@@ -637,6 +637,7 @@ impl LightingPipeline {
         extent: [u32; 2],
     ) -> Result<(), BufferTooLarge> {
         extracted.telemetry.timings = self.renderer.poll_timings();
+        extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
         let device = self.renderer.device.clone();
         self.frame_clip = view.view_projection();
         self.pool.release_dead();

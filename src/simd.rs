@@ -5,7 +5,7 @@
 //! multiply-add and the evaluation order is fixed, so every path returns the
 //! same bits as the scalar reference on every CPU. A NaN coordinate fails every
 //! test: retained tables use a NaN center for rows that must never draw.
-use glam::{Vec3, Vec4};
+use glam::{Affine3A, Vec3, Vec4};
 
 /// Instruction set behind the dispatching kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +90,32 @@ impl Boxes<'_> {
     }
 }
 
+/// Mutable axis-aligned boxes as six parallel streams: centers and half sizes.
+#[derive(Debug)]
+pub struct BoxesMut<'a> {
+    pub cx: &'a mut [f32],
+    pub cy: &'a mut [f32],
+    pub cz: &'a mut [f32],
+    pub hx: &'a mut [f32],
+    pub hy: &'a mut [f32],
+    pub hz: &'a mut [f32],
+}
+impl BoxesMut<'_> {
+    /// Number of complete boxes: the shortest stream.
+    pub fn len(&self) -> usize {
+        self.cx
+            .len()
+            .min(self.cy.len())
+            .min(self.cz.len())
+            .min(self.hx.len())
+            .min(self.hy.len())
+            .min(self.hz.len())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Up to four boxes that share one basis, as per-axis intervals: the light-space
 /// boxes of shadow cascades. `abs` holds the component-wise absolute `rows`.
 #[derive(Clone, Copy, Debug)]
@@ -143,6 +169,29 @@ pub fn box_in_slabs(s: &Slabs4, c: [f32; 3], h: [f32; 3]) -> u8 {
     }
     mask & s.active
 }
+/// Scalar reference of [`transform_boxes`]: transform one box `(c, h)` by `world`.
+#[inline]
+pub fn transform_box(world: &Affine3A, c: [f32; 3], h: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let (x, y, z, t) = (
+        world.matrix3.x_axis,
+        world.matrix3.y_axis,
+        world.matrix3.z_axis,
+        world.translation,
+    );
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    (
+        [
+            (((x.x * c[0]) + (y.x * c[1])) + (z.x * c[2])) + t.x,
+            (((x.y * c[0]) + (y.y * c[1])) + (z.y * c[2])) + t.y,
+            (((x.z * c[0]) + (y.z * c[1])) + (z.z * c[2])) + t.z,
+        ],
+        [
+            ((ax.x * h[0]) + (ay.x * h[1])) + (az.x * h[2]),
+            ((ax.y * h[0]) + (ay.y * h[1])) + (az.y * h[2]),
+            ((ax.z * h[0]) + (ay.z * h[1])) + (az.z * h[2]),
+        ],
+    )
+}
 
 /// One register of `N` floats.
 ///
@@ -157,6 +206,9 @@ pub trait Lanes: Copy {
     /// # Safety
     /// See [`Lanes`]. `src` must point to `N` readable floats.
     unsafe fn load(src: *const f32) -> Self;
+    /// # Safety
+    /// See [`Lanes`]. `dst` must point to `N` writable floats.
+    unsafe fn store(self, dst: *mut f32);
     /// # Safety
     /// See [`Lanes`].
     unsafe fn add(self, o: Self) -> Self;
@@ -185,6 +237,11 @@ impl Lanes for f32 {
         unsafe { *src }
     }
     #[inline(always)]
+    unsafe fn store(self, dst: *mut f32) {
+        // SAFETY: the caller provides one writable float.
+        unsafe { *dst = self }
+    }
+    #[inline(always)]
     unsafe fn add(self, o: Self) -> Self {
         self + o
     }
@@ -206,8 +263,9 @@ pub mod x86 {
     use super::Lanes;
     use core::arch::x86_64::{
         __m128, __m256, _CMP_GE_OQ, _mm_add_ps, _mm_cmpge_ps, _mm_loadu_ps, _mm_movemask_ps,
-        _mm_mul_ps, _mm_set1_ps, _mm_sub_ps, _mm256_add_ps, _mm256_cmp_ps, _mm256_loadu_ps,
-        _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_sub_ps,
+        _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps, _mm256_add_ps, _mm256_cmp_ps,
+        _mm256_loadu_ps, _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
     };
     impl Lanes for __m128 {
         const N: usize = 4;
@@ -220,6 +278,11 @@ pub mod x86 {
         unsafe fn load(src: *const f32) -> Self {
             // SAFETY: SSE2 as above; the caller provides four readable floats; unaligned load.
             unsafe { _mm_loadu_ps(src) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, dst: *mut f32) {
+            // SAFETY: SSE2 as above; the caller provides four writable floats; unaligned store.
+            unsafe { _mm_storeu_ps(dst, self) }
         }
         #[inline(always)]
         unsafe fn add(self, o: Self) -> Self {
@@ -255,6 +318,11 @@ pub mod x86 {
             unsafe { _mm256_loadu_ps(src) }
         }
         #[inline(always)]
+        unsafe fn store(self, dst: *mut f32) {
+            // SAFETY: AVX as above; the caller provides eight writable floats; unaligned store.
+            unsafe { _mm256_storeu_ps(dst, self) }
+        }
+        #[inline(always)]
         unsafe fn add(self, o: Self) -> Self {
             // SAFETY: the caller guarantees AVX2, which includes AVX.
             unsafe { _mm256_add_ps(self, o) }
@@ -281,7 +349,7 @@ pub mod neon {
     use super::Lanes;
     use core::arch::aarch64::{
         float32x4_t, vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vdupq_n_f32, vld1q_f32,
-        vld1q_u32, vmulq_f32, vsubq_f32,
+        vld1q_u32, vmulq_f32, vst1q_f32, vsubq_f32,
     };
     pub const LANE_BITS: [u32; 4] = [1, 2, 4, 8];
     impl Lanes for float32x4_t {
@@ -295,6 +363,11 @@ pub mod neon {
         unsafe fn load(src: *const f32) -> Self {
             // SAFETY: the caller provides four readable floats.
             unsafe { vld1q_f32(src) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, dst: *mut f32) {
+            // SAFETY: NEON is mandatory on aarch64; the caller provides four writable floats.
+            unsafe { vst1q_f32(dst, self) }
         }
         #[inline(always)]
         unsafe fn add(self, o: Self) -> Self {
@@ -455,6 +528,80 @@ pub unsafe fn cull_boxes_slabs_lanes<V: Lanes>(
         i += 1;
     }
 }
+/// Generic body of [`transform_boxes`]: move every box of `src` into `dst` by `world`.
+///
+/// # Safety
+/// The CPU must support the instruction set of `V`.
+#[inline(always)]
+pub unsafe fn transform_boxes_lanes<V: Lanes>(world: &Affine3A, src: Boxes<'_>, dst: BoxesMut<'_>) {
+    let n = src.len().min(dst.len());
+    let (x, y, z, t) = (
+        world.matrix3.x_axis,
+        world.matrix3.y_axis,
+        world.matrix3.z_axis,
+        world.translation,
+    );
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let mut i = 0;
+    // SAFETY: the caller vouches for the instruction set. Every load/store accesses
+    // `V::N` floats starting at `i`, and `i + V::N <= n <=` every stream length.
+    // `src` and `dst` are disjoint borrows (shared vs mutable slices).
+    unsafe {
+        let (xx, xy, xz) = (V::splat(x.x), V::splat(x.y), V::splat(x.z));
+        let (yx, yy, yz) = (V::splat(y.x), V::splat(y.y), V::splat(y.z));
+        let (zx, zy, zz) = (V::splat(z.x), V::splat(z.y), V::splat(z.z));
+        let (tx, ty, tz) = (V::splat(t.x), V::splat(t.y), V::splat(t.z));
+        let (axx, axy, axz) = (V::splat(ax.x), V::splat(ax.y), V::splat(ax.z));
+        let (ayx, ayy, ayz) = (V::splat(ay.x), V::splat(ay.y), V::splat(ay.z));
+        let (azx, azy, azz) = (V::splat(az.x), V::splat(az.y), V::splat(az.z));
+        while i + V::N <= n {
+            let (cx, cy, cz) = (
+                V::load(src.cx.as_ptr().add(i)),
+                V::load(src.cy.as_ptr().add(i)),
+                V::load(src.cz.as_ptr().add(i)),
+            );
+            let (hx, hy, hz) = (
+                V::load(src.hx.as_ptr().add(i)),
+                V::load(src.hy.as_ptr().add(i)),
+                V::load(src.hz.as_ptr().add(i)),
+            );
+            xx.mul(cx)
+                .add(yx.mul(cy))
+                .add(zx.mul(cz))
+                .add(tx)
+                .store(dst.cx.as_mut_ptr().add(i));
+            xy.mul(cx)
+                .add(yy.mul(cy))
+                .add(zy.mul(cz))
+                .add(ty)
+                .store(dst.cy.as_mut_ptr().add(i));
+            xz.mul(cx)
+                .add(yz.mul(cy))
+                .add(zz.mul(cz))
+                .add(tz)
+                .store(dst.cz.as_mut_ptr().add(i));
+            axx.mul(hx)
+                .add(ayx.mul(hy))
+                .add(azx.mul(hz))
+                .store(dst.hx.as_mut_ptr().add(i));
+            axy.mul(hx)
+                .add(ayy.mul(hy))
+                .add(azy.mul(hz))
+                .store(dst.hy.as_mut_ptr().add(i));
+            axz.mul(hx)
+                .add(ayz.mul(hy))
+                .add(azz.mul(hz))
+                .store(dst.hz.as_mut_ptr().add(i));
+            i += V::N;
+        }
+    }
+    while i < n {
+        let (c, h) = transform_box(world, src.center(i), src.half(i));
+        [dst.cx[i], dst.cy[i], dst.cz[i]] = c;
+        [dst.hx[i], dst.hy[i], dst.hz[i]] = h;
+        i += 1;
+    }
+}
 
 /// [`cull_boxes`] on eight boxes per step.
 ///
@@ -475,6 +622,16 @@ pub fn cull_boxes_avx2(planes: &[Vec4; 6], boxes: Boxes<'_>, bits: &mut Vec<u64>
 pub fn cull_boxes_slabs_avx2(slabs: &Slabs4, boxes: Boxes<'_>, bits: &mut [Vec<u64>; 4]) {
     // SAFETY: this function is compiled for, and only reachable with, AVX2.
     unsafe { cull_boxes_slabs_lanes::<core::arch::x86_64::__m256>(slabs, boxes, bits) }
+}
+/// [`transform_boxes`] on eight boxes per step.
+///
+/// # Safety
+/// The CPU must support AVX2 (see [`avx2`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn transform_boxes_avx2(world: &Affine3A, src: Boxes<'_>, dst: BoxesMut<'_>) {
+    // SAFETY: this function is compiled for, and only reachable with, AVX2.
+    unsafe { transform_boxes_lanes::<core::arch::x86_64::__m256>(world, src, dst) }
 }
 
 /// Run [`cull_boxes`] at one specific level. `None` when this CPU lacks it.
@@ -535,6 +692,40 @@ pub fn cull_boxes_slabs_with(
         _ => return false,
     }
     true
+}
+/// Run [`transform_boxes`] at one specific level. `false` when this CPU lacks it.
+pub fn transform_boxes_with(
+    level: Level,
+    world: &Affine3A,
+    src: Boxes<'_>,
+    dst: BoxesMut<'_>,
+) -> bool {
+    if !level.available() {
+        return false;
+    }
+    match level {
+        // SAFETY: scalar lanes need no instruction set.
+        Level::Scalar => unsafe { transform_boxes_lanes::<f32>(world, src, dst) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Level::Sse2 => unsafe {
+            transform_boxes_lanes::<core::arch::x86_64::__m128>(world, src, dst)
+        },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` detected AVX2 on this CPU.
+        Level::Avx2 => unsafe { transform_boxes_avx2(world, src, dst) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64.
+        Level::Neon => unsafe {
+            transform_boxes_lanes::<core::arch::aarch64::float32x4_t>(world, src, dst)
+        },
+        _ => return false,
+    }
+    true
+}
+/// Transform object-space boxes into world-space boxes with the widest instruction set.
+pub fn transform_boxes(world: &Affine3A, src: Boxes<'_>, dst: BoxesMut<'_>) {
+    transform_boxes_with(level(), world, src, dst);
 }
 /// Frustum-cull boxes with the widest instruction set of this CPU. Bit `i` of
 /// `bits` (resized to fit) is set for every box that touches the inside of all

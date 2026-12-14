@@ -215,11 +215,11 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
     Ok(())
 }
 
-/// Read back an `Rgba8UnormSrgb` texture whose row size needs no padding.
+/// Read back an `Rgba8UnormSrgb` texture (handling row-alignment padding for any width).
 pub fn read_pixels(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Result<Vec<u8>> {
     let size = texture.size();
-    let stride = size.width * 4;
-    anyhow::ensure!(stride.is_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let row = size.width * 4;
+    let stride = row.next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: None,
         size: u64::from(stride) * u64::from(size.height),
@@ -242,7 +242,12 @@ pub fn read_pixels(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -
     queue.submit([encoder.finish()]);
     buffer.slice(..).map_async(w::MapMode::Read, |_| ());
     device.poll(w::PollType::wait_indefinitely())?;
-    let bytes = buffer.slice(..).get_mapped_range()?.to_vec();
+    let mapped = buffer.slice(..).get_mapped_range()?;
+    let mut bytes = Vec::with_capacity((row * size.height) as usize);
+    for y in 0..size.height as usize {
+        let start = y * stride as usize;
+        bytes.extend_from_slice(&mapped[start..start + row as usize]);
+    }
     Ok(bytes)
 }
 
@@ -685,5 +690,186 @@ fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
         "behind the wall: {hidden} of {count}, all poses {skipped:?}"
     );
     assert!(skipped[5].1 > 0, "behind the ridges: {skipped:?}");
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+pub fn occlusion_test_scene() -> Result<(Scene, Object)> {
+    let ridge = |x: f32, z: f32| 9. * (z * 0.35).sin() + 1.5 * (x * 0.5).cos();
+    let ground = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120., (v - 0.5) * 120.);
+        let slope = Vec3::new(0.75 * (x * 0.5).sin(), 1., -3.15 * (z * 0.35).cos());
+        Vertex::new(Vec3::new(x, ridge(x, z), z), slope.normalize())
+    })?
+    .clustered(32)?;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x204060);
+    scene
+        .add("sun")
+        .at(2., 4., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    scene.add("ground").with(Mesh::new(ground, 0x80a060));
+    scene
+        .add("wall")
+        .at(0., 10., 30.)
+        .with(Mesh::new(Geometry::box_geometry(90., 40., 1.)?, 0xb0b0b0));
+    let camera = scene
+        .add("camera")
+        .at(0., 12., 55.)
+        .rotate(Quat::from_rotation_x(-0.1))
+        .with(Camera::perspective(50., 0.2, 400.))
+        .id();
+    Ok((scene, camera))
+}
+
+#[cfg(feature = "lighting")]
+pub fn offscreen_target(
+    device: &w::Device,
+    format: w::TextureFormat,
+    width: u32,
+    height: u32,
+) -> (w::Texture, w::TextureView) {
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_HDR, gpu::Occlusion};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (mut scene, camera) = occlusion_test_scene()?;
+
+    // 1. Skipped-range GPU readback, occlusion PassTimings slots, and resize edge paths (including odd sizes).
+    {
+        let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+        let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        let mut culled = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        culled.renderer.occlusion = Some(Occlusion::new(&device));
+
+        let sizes = [
+            (192u32, 96u32),
+            (192, 96),
+            (240, 128),
+            (240, 128),
+            (193, 97),
+            (193, 97),
+        ];
+        let mut saw_skipped = false;
+        let mut saw_occ_timers = false;
+        for (idx, (width, height)) in sizes.into_iter().enumerate() {
+            let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+            let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+            plain.render(&queue, &mut scene, camera, &view_a)?;
+            culled.render(&queue, &mut scene, camera, &view_b)?;
+            device.poll(w::PollType::wait_indefinitely())?;
+            let stats = culled.renderer.poll_occlusion_stats();
+            let tm = culled.renderer.poll_timings();
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates,
+                "resize step {idx} ({width}x{height}): exact range accounting"
+            );
+            if idx % 2 == 1 {
+                assert!(
+                    stats.candidates > 10 && stats.skipped > 0,
+                    "step {idx} ({width}x{height}) should skip ranges behind wall: {stats:?}"
+                );
+                saw_skipped = true;
+            }
+            if device.features().contains(w::Features::TIMESTAMP_QUERY)
+                && tm.occlusion_early_ms.is_some()
+                && tm.pyramid_ms.is_some()
+                && tm.occlusion_late_ms.is_some()
+                && tm.prepass_late_ms.is_some()
+            {
+                saw_occ_timers = true;
+            }
+            let px_a = read_pixels(&device, &queue, &tex_a)?;
+            let px_b = read_pixels(&device, &queue, &tex_b)?;
+            assert!(
+                px_a == px_b,
+                "resize step {idx} ({width}x{height}) pixels differ with occlusion"
+            );
+        }
+        assert!(
+            saw_skipped,
+            "GPU occlusion readback reported skipped ranges"
+        );
+        if device.features().contains(w::Features::TIMESTAMP_QUERY) {
+            assert!(
+                saw_occ_timers,
+                "PassTimings recorded occlusion early/late, pyramid, and late prepass"
+            );
+        }
+
+        // 2. LDR edge path: STAGE_HDR disabled with Occlusion attached silently bypasses occlusion.
+        plain.settings.set_stage(STAGE_HDR, false);
+        culled.settings.set_stage(STAGE_HDR, false);
+        let (tex_a, view_a) = offscreen_target(&device, format, 192, 96);
+        let (tex_b, view_b) = offscreen_target(&device, format, 192, 96);
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "LDR validation clean"
+        );
+        let ldr_stats = culled.renderer.poll_occlusion_stats();
+        assert_eq!(ldr_stats.candidates, 0);
+        assert_eq!(ldr_stats.skipped, 0);
+        assert!(
+            read_pixels(&device, &queue, &tex_a)? == read_pixels(&device, &queue, &tex_b)?,
+            "LDR with occlusion attached matches LDR without occlusion"
+        );
+    }
+
+    // 3. Device without INDIRECT_FIRST_INSTANCE: Stream::candidates() is None, direct fallback draws cleanly.
+    {
+        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            label: Some("vela no indirect first instance"),
+            required_features: w::Features::empty(),
+            required_limits: w::Limits::default(),
+            ..Default::default()
+        }))?;
+        let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        let mut with_occ = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        with_occ.renderer.occlusion = Some(Occlusion::new(&device));
+        let (tex_a, view_a) = offscreen_target(&device, format, 192, 96);
+        let (tex_b, view_b) = offscreen_target(&device, format, 192, 96);
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        with_occ.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "no-INDIRECT_FIRST_INSTANCE validation clean"
+        );
+        assert!(with_occ.color.candidates().is_none());
+        let stats = with_occ.renderer.poll_occlusion_stats();
+        assert_eq!(stats.candidates, 0);
+        assert!(
+            read_pixels(&device, &queue, &tex_a)? == read_pixels(&device, &queue, &tex_b)?,
+            "no-INDIRECT_FIRST_INSTANCE fallback matches reference"
+        );
+    }
     Ok(())
 }

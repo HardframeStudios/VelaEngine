@@ -210,7 +210,11 @@ impl CameraSliceInput {
 pub struct PassTimings {
     pub sample_seq: u64,
     pub shadows_ms: Option<f64>,
+    pub occlusion_early_ms: Option<f64>,
     pub prepass_ms: Option<f64>,
+    pub pyramid_ms: Option<f64>,
+    pub occlusion_late_ms: Option<f64>,
+    pub prepass_late_ms: Option<f64>,
     pub light_grid_ms: Option<f64>,
     pub gtao_ms: Option<f64>,
     pub contact_ms: Option<f64>,
@@ -219,11 +223,49 @@ pub struct PassTimings {
 }
 
 impl PassTimings {
+    /// Combined duration of the early and late occlusion compute dispatches.
+    pub fn occlusion_ms(&self) -> Option<f64> {
+        let mut any = false;
+        let mut sum = 0.0;
+        for t in [self.occlusion_early_ms, self.occlusion_late_ms]
+            .into_iter()
+            .flatten()
+        {
+            any = true;
+            sum += t;
+        }
+        any.then_some(sum)
+    }
+
+    /// Combined duration of every extra GPU pass added by two-phase occlusion
+    /// (early cull, depth pyramid build, late cull, and late prepass).
+    pub fn occlusion_overhead_ms(&self) -> Option<f64> {
+        let mut any = false;
+        let mut sum = 0.0;
+        for t in [
+            self.occlusion_early_ms,
+            self.pyramid_ms,
+            self.occlusion_late_ms,
+            self.prepass_late_ms,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            any = true;
+            sum += t;
+        }
+        any.then_some(sum)
+    }
+
     /// Sum of all active pass timings measured in the most recent resolved GPU sample.
     pub fn total_ms(&self) -> Option<f64> {
         let slots = [
             self.shadows_ms,
+            self.occlusion_early_ms,
             self.prepass_ms,
+            self.pyramid_ms,
+            self.occlusion_late_ms,
+            self.prepass_late_ms,
             self.light_grid_ms,
             self.gtao_ms,
             self.contact_ms,
@@ -240,10 +282,21 @@ impl PassTimings {
     }
 }
 
+/// Non-blocking GPU readback of two-phase occlusion culling range counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OcclusionStats {
+    pub sample_seq: u64,
+    pub candidates: u32,
+    pub early_drawn: u32,
+    pub late_drawn: u32,
+    pub skipped: u32,
+}
+
 /// Per-frame runtime statistics across all active lighting stages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LightingTelemetry {
     pub timings: PassTimings,
+    pub occlusion: OcclusionStats,
     pub active_cascades: u32,
     pub cache_hits_frame: u32,
     pub cache_misses_frame: u32,
@@ -261,6 +314,8 @@ pub struct LightingSettings {
     pub stages: u32,
     pub debug_view: DebugView,
     pub exposure: f32,
+    /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
+    pub clustered_shadows: bool,
     #[cfg(feature = "csm")]
     pub csm: csm::CascadeConfig,
     #[cfg(feature = "shadow-cache")]
@@ -281,6 +336,7 @@ impl Default for LightingSettings {
             stages: Self::compiled_stage_mask(),
             debug_view: DebugView::Lit,
             exposure: 1.0,
+            clustered_shadows: false,
             #[cfg(feature = "csm")]
             csm: csm::CascadeConfig::default(),
             #[cfg(feature = "shadow-cache")]

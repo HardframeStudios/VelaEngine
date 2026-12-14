@@ -32,6 +32,9 @@ struct Draw {
 @group(0) @binding(3) var<storage, read> earlier: array<Draw>;
 @group(0) @binding(4) var<storage, read_write> result: array<Draw>;
 @group(0) @binding(5) var pyramid: texture_2d<f32>;
+// Per-phase count of drawn candidates: [early_drawn, late_drawn].
+@group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>, 2>;
+var<workgroup> wg_shown: atomic<u32>;
 
 // Whether the whole box lies behind the farthest depth over its footprint.
 fn hidden(box: Box) -> bool {
@@ -77,19 +80,35 @@ fn hidden(box: Box) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn cull(@builtin(global_invocation_id) id: vec3u) {
+fn cull(
+    @builtin(global_invocation_id) id: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if lid == 0u {
+        atomicStore(&wg_shown, 0u);
+    }
+    workgroupBarrier();
     let i = id.x;
-    if i >= params.state.x {
-        return;
+    if i < params.state.x {
+        var draw = source[i];
+        var shown = true;
+        if params.state.y == 1u && earlier[i].instance_count != 0u {
+            // Drawn in the early phase already.
+            shown = false;
+        } else if params.state.z == 1u && hidden(boxes[i]) {
+            shown = false;
+        }
+        draw.instance_count = select(0u, 1u, shown);
+        result[i] = draw;
+        if shown {
+            atomicAdd(&wg_shown, 1u);
+        }
     }
-    var draw = source[i];
-    var shown = true;
-    if params.state.y == 1u && earlier[i].instance_count != 0u {
-        // Drawn in the early phase already.
-        shown = false;
-    } else if params.state.z == 1u && hidden(boxes[i]) {
-        shown = false;
+    workgroupBarrier();
+    if lid == 0u {
+        let shown_count = atomicLoad(&wg_shown);
+        if shown_count > 0u {
+            atomicAdd(&counts[params.state.y], shown_count);
+        }
     }
-    draw.instance_count = select(0u, 1u, shown);
-    result[i] = draw;
 }

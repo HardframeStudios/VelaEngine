@@ -79,8 +79,8 @@ impl DepthPyramid {
             pipeline,
             layout,
             texture: None,
-            levels: Vec::new(),
-            groups: Vec::new(),
+            levels: Vec::with_capacity(16),
+            groups: Vec::with_capacity(16),
             source: [0; 2],
             clip: Mat4::IDENTITY,
             valid: false,
@@ -157,6 +157,17 @@ impl DepthPyramid {
         (depth, source): (&w::TextureView, [u32; 2]),
         clip: Mat4,
     ) {
+        self.build_timed(device, encoder, (depth, source), clip, None);
+    }
+    /// Reduce `depth` into every level with optional GPU timestamp writes.
+    pub fn build_timed(
+        &mut self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        (depth, source): (&w::TextureView, [u32; 2]),
+        clip: Mat4,
+        timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
         if source.contains(&0) {
             return;
         }
@@ -170,7 +181,7 @@ impl DepthPyramid {
         let first = self.group(device, depth, first_level);
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("vela-lighting depth pyramid"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
         for (level, group) in std::iter::once(&first).chain(&self.groups).enumerate() {

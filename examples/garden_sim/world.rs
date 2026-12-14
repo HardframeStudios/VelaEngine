@@ -138,21 +138,38 @@ pub fn tapered_spire(segments: u32) -> Result<Geometry> {
     Ok(geom)
 }
 
+pub fn maybe_cluster(geom: Geometry, cluster_triangles: Option<u32>) -> Result<Geometry> {
+    match cluster_triangles {
+        Some(max_tris) if geom.indices().len() / 3 > max_tris as usize => {
+            Ok(geom.clustered(max_tris)?)
+        }
+        _ => Ok(geom),
+    }
+}
+
 pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorld> {
+    build_world_with(preset_index, light_count, None)
+}
+
+pub fn build_world_with(
+    preset_index: usize,
+    light_count: usize,
+    cluster_triangles: Option<u32>,
+) -> Result<GardenWorld> {
     let preset = PRESETS[preset_index.min(PRESETS.len() - 1)];
     let mut scene = Scene::new();
     scene.reserve(130_000);
     let mut rng = Rng(0x5EED_CAFE_BAAD_F00D);
 
-    let box_geo = Geometry::box_geometry(1.0, 1.0, 1.0)?;
-    let sphere_hi = Geometry::sphere_geometry(0.5, 24, 12)?;
-    let sphere_mid = Geometry::sphere_geometry(0.5, 12, 6)?;
-    let sphere_lo = Geometry::sphere_geometry(0.5, 6, 3)?;
-    let col_hi = fluted_cylinder(24, 0.06)?;
-    let col_mid = fluted_cylinder(10, 0.0)?;
-    let col_lo = fluted_cylinder(6, 0.0)?;
-    let tree_hi = tapered_spire(14)?;
-    let tree_lo = tapered_spire(6)?;
+    let box_geo = maybe_cluster(Geometry::box_geometry(1.0, 1.0, 1.0)?, cluster_triangles)?;
+    let sphere_hi = maybe_cluster(Geometry::sphere_geometry(0.5, 24, 12)?, cluster_triangles)?;
+    let sphere_mid = maybe_cluster(Geometry::sphere_geometry(0.5, 12, 6)?, cluster_triangles)?;
+    let sphere_lo = maybe_cluster(Geometry::sphere_geometry(0.5, 6, 3)?, cluster_triangles)?;
+    let col_hi = maybe_cluster(fluted_cylinder(24, 0.06)?, cluster_triangles)?;
+    let col_mid = maybe_cluster(fluted_cylinder(10, 0.0)?, cluster_triangles)?;
+    let col_lo = maybe_cluster(fluted_cylinder(6, 0.0)?, cluster_triangles)?;
+    let tree_hi = maybe_cluster(tapered_spire(14)?, cluster_triangles)?;
+    let tree_lo = maybe_cluster(tapered_spire(6)?, cluster_triangles)?;
 
     let stone_light = Material {
         color: Vec3::new(0.76, 0.72, 0.64),

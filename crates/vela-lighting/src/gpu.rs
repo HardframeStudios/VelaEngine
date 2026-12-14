@@ -11,7 +11,7 @@ use crate::cluster::GpuLocalLight;
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::HDR_FORMAT;
 use crate::{
-    LightingSettings, PassTimings,
+    LightingSettings, OcclusionStats, PassTimings,
     gpu_targets::{FallbackResources, ScreenTargets, ShadowTargets},
     gpu_timers::StageTimers,
 };
@@ -581,6 +581,12 @@ impl LitRenderer {
         self.timers
             .as_mut()
             .map_or_else(PassTimings::default, StageTimers::poll)
+    }
+
+    pub fn poll_occlusion_stats(&mut self) -> OcclusionStats {
+        self.occlusion
+            .as_mut()
+            .map_or_else(OcclusionStats::default, Occlusion::poll_stats)
     }
 
     pub fn rebuild_bind_groups(&mut self) {

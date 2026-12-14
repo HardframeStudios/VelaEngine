@@ -31,6 +31,9 @@ pub struct InstanceTable {
     /// Unique among the live tables of the process once synced; zero before.
     /// Readers that mirror a table (the GPU instance buffer) key their state on it.
     pub id: u32,
+    /// When `false` (default), [`InstanceTable::sync`] refreshes only moved/edited rows.
+    /// Set to `true` to force a full rebuild every sync (e.g. A/B benchmarking).
+    pub force_rebuild: bool,
     /// Scene of the last sync. Zero before the first one.
     pub scene_id: u32,
     pub mesh_epoch: u64,
@@ -55,6 +58,29 @@ pub struct InstanceTable {
     pub rebuilds: u64,
     /// Rows written by the last sync.
     pub refreshed: usize,
+}
+impl InstanceTable {
+    /// Pre-allocate all row streams for `rows` meshes.
+    pub fn with_capacity(rows: usize) -> Self {
+        Self {
+            id: 0,
+            force_rebuild: false,
+            scene_id: 0,
+            mesh_epoch: 0,
+            graph_epoch: 0,
+            cx: Vec::with_capacity(rows),
+            cy: Vec::with_capacity(rows),
+            cz: Vec::with_capacity(rows),
+            hx: Vec::with_capacity(rows),
+            hy: Vec::with_capacity(rows),
+            hz: Vec::with_capacity(rows),
+            instances: Vec::with_capacity(rows),
+            dirty: Vec::with_capacity(rows.min(4096)),
+            version: 0,
+            rebuilds: 0,
+            refreshed: 0,
+        }
+    }
 }
 /// Disjoint mutable row ranges of one table for a rebuild worker.
 pub struct Rows<'a> {
@@ -148,7 +174,9 @@ impl InstanceTable {
             return 0;
         };
         let graph = &scene.graph;
-        let same_rows = self.scene_id == scene.id.get() && self.len() == meshes.ids.len();
+        let same_rows = !self.force_rebuild
+            && self.scene_id == scene.id.get()
+            && self.len() == meshes.ids.len();
         let moved: Option<&[u32]> = if self.graph_epoch == graph.epoch {
             Some(&[])
         } else if graph.epoch == self.graph_epoch.wrapping_add(1) {

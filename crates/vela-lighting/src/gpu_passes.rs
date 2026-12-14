@@ -3,7 +3,10 @@
 //! zero-overdraw HDR lighting, and ACES tonemap resolve).
 
 #[cfg(feature = "hdr")]
-use crate::gpu_timers::{SLOT_PREPASS, SLOT_TONEMAP};
+use crate::gpu_timers::{
+    SLOT_OCCLUSION_EARLY, SLOT_OCCLUSION_LATE, SLOT_PREPASS, SLOT_PREPASS_LATE, SLOT_PYRAMID,
+    SLOT_TONEMAP,
+};
 #[cfg(feature = "clustered-lights")]
 use crate::{STAGE_CLUSTERED_LIGHTS, gpu_timers::SLOT_LIGHT_GRID};
 #[cfg(feature = "contact-shadows")]
@@ -88,7 +91,7 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         let mut occlusion = self.occlusion.take();
         #[cfg(not(feature = "hdr"))]
-        let occlusion = self.occlusion.take();
+        let mut occlusion = self.occlusion.take();
         let phases = occlusion
             .as_ref()
             .filter(|_| hdr_on && main_stream.candidates.is_some())
@@ -117,13 +120,30 @@ impl LitRenderer {
         if hdr_on {
             match (&mut occlusion, &late_stream) {
                 (Some(occlusion), Some(late)) => {
-                    occlusion.cull(encoder, 0);
+                    occlusion.begin_frame(encoder);
+                    let ts_early = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY));
+                    occlusion.cull_timed(encoder, 0, ts_early);
                     self.encode_prepass(encoder, main_stream);
                     let clip = occlusion.clip;
-                    occlusion
-                        .pyramid
-                        .build(&self.device, encoder, (&depth.0, depth.1), clip);
-                    occlusion.cull(encoder, 1);
+                    let ts_pyr = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_PYRAMID));
+                    occlusion.pyramid.build_timed(
+                        &self.device,
+                        encoder,
+                        (&depth.0, depth.1),
+                        clip,
+                        ts_pyr,
+                    );
+                    let ts_late = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_LATE));
+                    occlusion.cull_timed(encoder, 1, ts_late);
                     self.encode_prepass_part(encoder, late, true);
                 }
                 _ => self.encode_prepass(encoder, main_stream),
@@ -152,6 +172,9 @@ impl LitRenderer {
         );
         // The pyramid built between the two parts stays for the next frame's early
         // phase. It lacks the few late draws, which can only make that phase draw more.
+        if let Some(occ) = &mut occlusion {
+            occ.finish_stats(encoder);
+        }
         self.occlusion = occlusion;
 
         #[cfg(feature = "hdr")]
@@ -291,13 +314,19 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         late: bool,
     ) {
-        let ts = self
-            .timers
-            .as_mut()
-            .and_then(|t| t.render_writes(SLOT_PREPASS));
+        let slot = if late {
+            SLOT_PREPASS_LATE
+        } else {
+            SLOT_PREPASS
+        };
+        let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("vela-lighting prepass"),
-            timestamp_writes: if late { None } else { ts },
+            label: Some(if late {
+                "vela-lighting prepass late"
+            } else {
+                "vela-lighting prepass"
+            }),
+            timestamp_writes: ts,
             color_attachments: &[Some(w::RenderPassColorAttachment {
                 view: &self.screen.normal_view,
                 depth_slice: None,

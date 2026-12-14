@@ -1,11 +1,11 @@
-//! Non-blocking multi-stage GPU timestamp profiler (14 queries = 7 pass pairs).
+//! Non-blocking multi-stage GPU timestamp profiler (22 queries = 11 pass pairs).
 //! Never polls the device or stalls submission.
 
 use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const STAGE_SLOTS: usize = 7;
+pub const STAGE_SLOTS: usize = 11;
 pub const QUERY_COUNT: u32 = (STAGE_SLOTS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
 
@@ -16,6 +16,10 @@ pub const SLOT_GTAO: usize = 3;
 pub const SLOT_CONTACT: usize = 4;
 pub const SLOT_LIGHTING: usize = 5;
 pub const SLOT_TONEMAP: usize = 6;
+pub const SLOT_OCCLUSION_EARLY: usize = 7;
+pub const SLOT_PYRAMID: usize = 8;
+pub const SLOT_OCCLUSION_LATE: usize = 9;
+pub const SLOT_PREPASS_LATE: usize = 10;
 
 pub struct StageTimers {
     pub queries: w::QuerySet,
@@ -24,8 +28,8 @@ pub struct StageTimers {
     pub tx: SyncSender<bool>,
     pub rx: Receiver<bool>,
     pub pending: bool,
-    pub inflight_mask: u8,
-    pub frame_mask: u8,
+    pub inflight_mask: u16,
+    pub frame_mask: u16,
     pub ms_per_tick: f64,
     pub sample_seq: u64,
     pub latest: PassTimings,
@@ -77,21 +81,28 @@ impl StageTimers {
             self.pending = false;
             if mapped {
                 if let Ok(bytes) = self.staging.get_mapped_range(..) {
-                    let ticks = bytemuck::pod_read_unaligned::<[u64; 14]>(&bytes);
+                    let ticks = bytemuck::pod_read_unaligned::<[u64; STAGE_SLOTS * 2]>(&bytes);
                     let mask = self.inflight_mask;
                     let slot_ms = |slot: usize| -> Option<f64> {
-                        if (mask & (1u8 << slot)) == 0 {
+                        if (mask & (1u16 << slot)) == 0 {
                             return None;
                         }
                         let start = ticks[slot * 2];
                         let end = ticks[slot * 2 + 1];
+                        if start == 0 || end == 0 {
+                            return None;
+                        }
                         end.checked_sub(start).map(|n| n as f64 * self.ms_per_tick)
                     };
                     self.sample_seq = self.sample_seq.wrapping_add(1);
                     self.latest = PassTimings {
                         sample_seq: self.sample_seq,
                         shadows_ms: slot_ms(SLOT_SHADOWS),
+                        occlusion_early_ms: slot_ms(SLOT_OCCLUSION_EARLY),
                         prepass_ms: slot_ms(SLOT_PREPASS),
+                        pyramid_ms: slot_ms(SLOT_PYRAMID),
+                        occlusion_late_ms: slot_ms(SLOT_OCCLUSION_LATE),
+                        prepass_late_ms: slot_ms(SLOT_PREPASS_LATE),
                         light_grid_ms: slot_ms(SLOT_LIGHT_GRID),
                         gtao_ms: slot_ms(SLOT_GTAO),
                         contact_ms: slot_ms(SLOT_CONTACT),
@@ -110,7 +121,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u8 << slot;
+        self.frame_mask |= 1u16 << slot;
         let base = (slot * 2) as u32;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
@@ -123,7 +134,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u8 << slot;
+        self.frame_mask |= 1u16 << slot;
         let base = (slot * 2) as u32;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
@@ -150,7 +161,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u8 << slot;
+        self.frame_mask |= 1u16 << slot;
         let base = (slot * 2) as u32;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
@@ -177,7 +188,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u8 << slot;
+        self.frame_mask |= 1u16 << slot;
         let base = (slot * 2) as u32;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,

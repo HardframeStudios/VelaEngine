@@ -1,7 +1,5 @@
 # Vela
 
-Single-crate Rust `f32` scene graph, fixed-step runtime, frustum/LOD extractor, and rendering engine (`use vela::prelude::*`).
-
 ## Architecture & Invariants
 
 - **Coordinates & depth:** right-handed, `+Y` up, `-Z` camera forward, radians, linear RGB, Reverse-Z `[1..0]`.
@@ -45,20 +43,25 @@ Single-crate Rust `f32` scene graph, fixed-step runtime, frustum/LOD extractor, 
 ## Garden Lighting Benchmark
 
 ```sh
-cargo run --release --example garden                                                  # 55k+ meshes, 1,024 local lights + DevTools/MCP
-cargo run --release --example garden -- --headless --benchmark --frames 60            # A/B per-stage GPU ms benchmark sweep
-cargo run --release --example garden -- --scale 2 --lights 4096                       # 110k+ meshes, 4,096 Forward+ lights
+cargo run --release --example garden                                             # 55k+ meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
+cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
+cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline
+cargo run --release --example garden -- --scale 2 --lights 4096                  # 110k+ meshes, 4,096 Forward+ lights
 ```
+
+Benchmark runs are stored under `benchmarks/` (`benchmarks/<date>_<commit>_<hardware>.{json,md}`). Commit code changes before running `--benchmark --save` so the tested commit hash is recorded in the filename. Per-feature toggles: `--clusters`, `--clustered-shadows`, `--occlusion`, `--retained-table`, `--shadows`, `--warmup`, `--single`, `--micro`.
 
 **Controls:** `1`–`6` toggle Stages 1–6 live (CSM, Shadow Cache, HDR Split, GTAO+Bent Normals, Contact Shadows, Forward+ Local Lights), `M`/`Tab` cycles diagnostic visualizers, `WASD`/Arrows fly and look, `Q`/`E` rotates the sun (triggering Stage 2 cache rebuild/hit), `[`/`]` scales local lights (`64`–`4,096`), `-`/`=` switches mesh density (`15k`/`55k`/`110k`), `V` toggles VSync, `H` toggles the HUD, `Space` pauses.
 
 ## Terrain Clusters
 
 ```sh
-cargo run --release --example terrain                               # 4.5M-triangle mountain range in one mesh + DevTools/MCP
-cargo run --release --example terrain -- --headless --benchmark     # whole mesh vs clusters vs clusters + occlusion: CPU and frame ms
-cargo run --release --example terrain -- --size 3000 --cluster 256  # 18M triangles, clusters of 256
-cargo run --release --example terrain -- --headless --benchmark --no-shadows  # main view only: without the cascades that draw the mesh whole
+cargo run --release --example terrain                                            # 4.5M-triangle mountain range in one mesh + DevTools/MCP
+cargo run --release --example terrain -- --benchmark --save                      # whole vs clusters vs clusters + occlusion (+ GPU pass timers & skipped readback)
+cargo run --release --example terrain -- --benchmark --no-shadows --save         # main view only, saved into benchmarks/<date>_<commit>_<hardware>.{json,md}
+cargo run --release --example terrain -- --benchmark --compare benchmarks        # compare against latest saved baseline in benchmarks/
+cargo run --release --example terrain -- --size 3000 --cluster 256               # 18M triangles, clusters of 256
 ```
 
 **Controls:** `C` switches between drawing the mesh whole and cluster by cluster, `O` toggles GPU occlusion culling of the cluster ranges, `WASD` walks, arrows look, `Space` pauses, `V` toggles VSync, `H` toggles the HUD. The HUD shows triangles in the frustum, clusters in view and the index ranges they form. Shadow cascades still draw the mesh whole.

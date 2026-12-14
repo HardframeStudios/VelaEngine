@@ -160,13 +160,19 @@ impl GardenDevtools {
                         .metric("Shadow static instances", t.static_shadow_instances)
                         .metric("Shadow movable instances", t.movable_shadow_instances)
                         .metric("GPU Shadows ms", t.timings.shadows_ms)
+                        .metric("GPU Occl Early ms", t.timings.occlusion_early_ms)
                         .metric("GPU Prepass ms", t.timings.prepass_ms)
+                        .metric("GPU Pyramid ms", t.timings.pyramid_ms)
+                        .metric("GPU Occl Late ms", t.timings.occlusion_late_ms)
+                        .metric("GPU Prepass Late ms", t.timings.prepass_late_ms)
                         .metric("GPU LightGrid ms", t.timings.light_grid_ms)
                         .metric("GPU GTAO+Bent ms", t.timings.gtao_ms)
                         .metric("GPU Contact ms", t.timings.contact_ms)
                         .metric("GPU Forward+ Lit ms", t.timings.lighting_ms)
                         .metric("GPU Tonemap ms", t.timings.tonemap_ms)
-                        .metric("GPU Total ms", gpu_total);
+                        .metric("GPU Total ms", gpu_total)
+                        .metric("Occlusion candidates", t.occlusion.candidates)
+                        .metric("Occlusion skipped", t.occlusion.skipped);
                     self.inspector.recorder.publish(frame, paused);
                 }
                 Err(e) => {

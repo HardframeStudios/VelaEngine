@@ -4,7 +4,7 @@
 //! same pipelines as a whole mesh: the first step of GPU-driven virtual geometry.
 use crate::{
     geometry::{Data, Geometry, GeometryError},
-    simd::{self, Boxes},
+    simd::{self, Boxes, BoxesMut},
 };
 use glam::{Affine3A, Vec3, Vec4};
 use std::sync::Arc;
@@ -30,6 +30,17 @@ pub struct Clusters {
     pub hz: Vec<f32>,
 }
 impl Clusters {
+    pub fn with_capacity(count: usize) -> Self {
+        Self {
+            ranges: Vec::with_capacity(count),
+            cx: Vec::with_capacity(count),
+            cy: Vec::with_capacity(count),
+            cz: Vec::with_capacity(count),
+            hx: Vec::with_capacity(count),
+            hy: Vec::with_capacity(count),
+            hz: Vec::with_capacity(count),
+        }
+    }
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
@@ -51,7 +62,8 @@ impl Clusters {
 /// consecutive entries is compact in space: split at the median of the longest
 /// axis, at a multiple of `run`, and recurse into both halves.
 pub fn partition(triangles: &mut [(Vec3, u32)], run: usize) {
-    let mut pending = vec![triangles];
+    let mut pending = Vec::with_capacity(64);
+    pending.push(triangles);
     while let Some(part) = pending.pop() {
         if part.len() <= run.max(1) {
             continue;
@@ -94,7 +106,7 @@ impl Geometry {
             .collect();
         partition(&mut order, max_triangles as usize);
         let mut indices = Vec::with_capacity(self.indices().len());
-        let mut clusters = Clusters::default();
+        let mut clusters = Clusters::with_capacity(order.len().div_ceil(max_triangles as usize));
         for run in order.chunks(max_triangles as usize) {
             let first = indices.len() as u32;
             let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
@@ -137,6 +149,17 @@ pub struct ClusterCull {
     pub mask: Vec<u64>,
 }
 impl ClusterCull {
+    pub fn with_capacity(count: usize) -> Self {
+        Self {
+            cx: Vec::with_capacity(count),
+            cy: Vec::with_capacity(count),
+            cz: Vec::with_capacity(count),
+            hx: Vec::with_capacity(count),
+            hy: Vec::with_capacity(count),
+            hz: Vec::with_capacity(count),
+            mask: Vec::with_capacity(count.div_ceil(64)),
+        }
+    }
     /// Move every cluster box of an instance into the world and cull it against
     /// six inward planes with the batched kernel. Returns the clusters in view.
     pub fn run(&mut self, planes: &[Vec4; 6], world: &Affine3A, clusters: &Clusters) -> usize {
@@ -151,24 +174,18 @@ impl ClusterCull {
         ] {
             stream.resize(n, 0.);
         }
-        let (x, y, z, t) = (
-            world.matrix3.x_axis,
-            world.matrix3.y_axis,
-            world.matrix3.z_axis,
-            world.translation,
+        simd::transform_boxes(
+            world,
+            clusters.boxes(),
+            BoxesMut {
+                cx: &mut self.cx,
+                cy: &mut self.cy,
+                cz: &mut self.cz,
+                hx: &mut self.hx,
+                hy: &mut self.hy,
+                hz: &mut self.hz,
+            },
         );
-        let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
-        // Plain loops over parallel streams: the compiler vectorizes them.
-        for i in 0..n {
-            let (cx, cy, cz) = (clusters.cx[i], clusters.cy[i], clusters.cz[i]);
-            let (hx, hy, hz) = (clusters.hx[i], clusters.hy[i], clusters.hz[i]);
-            self.cx[i] = x.x * cx + y.x * cy + z.x * cz + t.x;
-            self.cy[i] = x.y * cx + y.y * cy + z.y * cz + t.y;
-            self.cz[i] = x.z * cx + y.z * cy + z.z * cz + t.z;
-            self.hx[i] = ax.x * hx + ay.x * hy + az.x * hz;
-            self.hy[i] = ax.y * hx + ay.y * hy + az.y * hz;
-            self.hz[i] = ax.z * hx + ay.z * hy + az.z * hz;
-        }
         let boxes = Boxes {
             cx: &self.cx,
             cy: &self.cy,

@@ -501,3 +501,87 @@ fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
     assert!(expected.len() > 100 && expected.len() < rows);
     Ok(())
 }
+
+#[test]
+fn simd_box_transform_matches_scalar_reference_bit_for_bit() -> anyhow::Result<()> {
+    use vela::simd::{self, Boxes, BoxesMut, Level};
+    let n = 131usize;
+    let mut seed = 17u64;
+    let mut make_stream = |scale: f32, positive: bool| -> Vec<f32> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let v = lcg(&mut seed) * scale;
+            out.push(if positive { v.abs() + 0.05 } else { v });
+        }
+        out
+    };
+    let mut cx = make_stream(40.0, false);
+    let cy = make_stream(40.0, false);
+    let cz = make_stream(40.0, false);
+    let hx = make_stream(6.0, true);
+    let hy = make_stream(6.0, true);
+    let hz = make_stream(6.0, true);
+    cx[13] = f32::NAN;
+    cx[129] = f32::NAN;
+    let src = Boxes {
+        cx: &cx,
+        cy: &cy,
+        cz: &cz,
+        hx: &hx,
+        hy: &hy,
+        hz: &hz,
+    };
+    let world = glam::Affine3A::from_scale_rotation_translation(
+        Vec3::new(-1.75, 2.25, 0.5),
+        Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.25),
+        Vec3::new(12.5, -7.25, 31.0),
+    );
+    let mut ref_cx = Vec::with_capacity(n);
+    let mut ref_cy = Vec::with_capacity(n);
+    let mut ref_cz = Vec::with_capacity(n);
+    let mut ref_hx = Vec::with_capacity(n);
+    let mut ref_hy = Vec::with_capacity(n);
+    let mut ref_hz = Vec::with_capacity(n);
+    for i in 0..n {
+        let (c, h) = simd::transform_box(&world, src.center(i), src.half(i));
+        ref_cx.push(c[0]);
+        ref_cy.push(c[1]);
+        ref_cz.push(c[2]);
+        ref_hx.push(h[0]);
+        ref_hy.push(h[1]);
+        ref_hz.push(h[2]);
+    }
+    let same_bits = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    let mut ran = 0usize;
+    for level in Level::ALL {
+        let mut out_cx = vec![0.0_f32; n];
+        let mut out_cy = vec![0.0_f32; n];
+        let mut out_cz = vec![0.0_f32; n];
+        let mut out_hx = vec![0.0_f32; n];
+        let mut out_hy = vec![0.0_f32; n];
+        let mut out_hz = vec![0.0_f32; n];
+        let dst = BoxesMut {
+            cx: &mut out_cx,
+            cy: &mut out_cy,
+            cz: &mut out_cz,
+            hx: &mut out_hx,
+            hy: &mut out_hy,
+            hz: &mut out_hz,
+        };
+        if !simd::transform_boxes_with(level, &world, src, dst) {
+            assert!(!level.available());
+            continue;
+        }
+        assert!(same_bits(&out_cx, &ref_cx), "{} cx", level.name());
+        assert!(same_bits(&out_cy, &ref_cy), "{} cy", level.name());
+        assert!(same_bits(&out_cz, &ref_cz), "{} cz", level.name());
+        assert!(same_bits(&out_hx, &ref_hx), "{} hx", level.name());
+        assert!(same_bits(&out_hy, &ref_hy), "{} hy", level.name());
+        assert!(same_bits(&out_hz, &ref_hz), "{} hz", level.name());
+        ran += 1;
+    }
+    assert!(ran >= 1 && simd::level().available());
+    Ok(())
+}

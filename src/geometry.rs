@@ -67,12 +67,24 @@ impl fmt::Display for GeometryError {
 }
 impl std::error::Error for GeometryError {}
 
+/// Optional SoA vertex attributes stored alongside [`Data::vertices`] so the GPU
+/// `Vertex` buffer stays 24 bytes/vertex while three.js `BufferGeometry` UV/color/tangent
+/// streams remain available for tools, importers, and custom shaders.
+#[derive(Clone, Debug, Default)]
+pub struct VertexAttributes {
+    pub uvs: Option<Arc<[[f32; 2]]>>,
+    pub colors: Option<Arc<[[f32; 4]]>>,
+    pub tangents: Option<Arc<[[f32; 4]]>>,
+}
+
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
 /// renderers index `vertices` with `indices` and cull with `bounds` unchecked.
 pub struct Data {
     pub vertices: Arc<[Vertex]>,
     pub indices: Arc<[u32]>,
     pub bounds: Bounds,
+    /// Optional SoA UV / vertex-color / tangent streams matching `vertices.len()`.
+    pub attributes: VertexAttributes,
     /// Runs of `indices` that are culled one by one when an instance is only
     /// partly in view. Set by [`Geometry::clustered`].
     pub clusters: Option<crate::clusters::Clusters>,
@@ -81,6 +93,13 @@ pub struct Data {
 pub struct Geometry(pub Arc<Data>);
 impl Geometry {
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, GeometryError> {
+        Self::new_with_attributes(vertices, indices, VertexAttributes::default())
+    }
+    pub fn new_with_attributes(
+        vertices: Vec<Vertex>,
+        indices: Vec<u32>,
+        attributes: VertexAttributes,
+    ) -> Result<Self, GeometryError> {
         if vertices.is_empty() || indices.is_empty() {
             return Err(GeometryError::Empty);
         }
@@ -92,6 +111,22 @@ impl Geometry {
         }
         if indices.iter().any(|&i| i as usize >= vertices.len()) {
             return Err(GeometryError::IndexOutOfRange);
+        }
+        let n = vertices.len();
+        if let Some(uvs) = &attributes.uvs
+            && (uvs.len() != n || uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite()))
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        if let Some(colors) = &attributes.colors
+            && (colors.len() != n || colors.iter().any(|c| c.iter().any(|x| !x.is_finite())))
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        if let Some(tangents) = &attributes.tangents
+            && (tangents.len() != n || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite())))
+        {
+            return Err(GeometryError::InvalidVertex);
         }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
@@ -107,8 +142,69 @@ impl Geometry {
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
             bounds: Bounds::from_min_max(min, max),
+            attributes,
             clusters: None,
         })))
+    }
+    pub fn with_uvs(&self, uvs: Vec<[f32; 2]>) -> Result<Self, GeometryError> {
+        if uvs.len() != self.0.vertices.len()
+            || uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite())
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let mut attrs = self.0.attributes.clone();
+        attrs.uvs = Some(Arc::from(uvs));
+        Ok(Self(Arc::new(Data {
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds: self.0.bounds,
+            attributes: attrs,
+            clusters: None,
+        })))
+    }
+    pub fn with_colors(&self, colors: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
+        if colors.len() != self.0.vertices.len()
+            || colors.iter().any(|c| c.iter().any(|x| !x.is_finite()))
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let mut attrs = self.0.attributes.clone();
+        attrs.colors = Some(Arc::from(colors));
+        Ok(Self(Arc::new(Data {
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds: self.0.bounds,
+            attributes: attrs,
+            clusters: None,
+        })))
+    }
+    pub fn with_tangents(&self, tangents: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
+        if tangents.len() != self.0.vertices.len()
+            || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite()))
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let mut attrs = self.0.attributes.clone();
+        attrs.tangents = Some(Arc::from(tangents));
+        Ok(Self(Arc::new(Data {
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds: self.0.bounds,
+            attributes: attrs,
+            clusters: None,
+        })))
+    }
+    pub fn uvs(&self) -> Option<&[[f32; 2]]> {
+        self.0.attributes.uvs.as_deref()
+    }
+    pub fn colors(&self) -> Option<&[[f32; 4]]> {
+        self.0.attributes.colors.as_deref()
+    }
+    pub fn tangents(&self) -> Option<&[[f32; 4]]> {
+        self.0.attributes.tangents.as_deref()
+    }
+    pub fn attributes(&self) -> &VertexAttributes {
+        &self.0.attributes
     }
     pub fn vertices(&self) -> &[Vertex] {
         &self.0.vertices
@@ -162,17 +258,31 @@ impl Geometry {
             return Err(GeometryError::InvalidDimension);
         }
         let mut v = Vec::with_capacity(24);
+        let mut uvs = Vec::with_capacity(24);
         let mut i = Vec::with_capacity(36);
         for n in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
             let a = if n.y == 0. { Vec3::Y } else { Vec3::X };
             let b = n.cross(a);
             let k = v.len() as u32;
-            for p in [n - a - b, n + a - b, n + a + b, n - a + b] {
-                v.push(Vertex::new(p * half, n))
+            for (p, uv) in [
+                (n - a - b, [0., 0.]),
+                (n + a - b, [1., 0.]),
+                (n + a + b, [1., 1.]),
+                (n - a + b, [0., 1.]),
+            ] {
+                v.push(Vertex::new(p * half, n));
+                uvs.push(uv);
             }
             i.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
         }
-        Self::new(v, i)
+        Self::new_with_attributes(
+            v,
+            i,
+            VertexAttributes {
+                uvs: Some(Arc::from(uvs)),
+                ..Default::default()
+            },
+        )
     }
     /// A rectangle in the XY plane facing +Z, like three.js `PlaneGeometry(width, height)`.
     pub fn plane_geometry(width: f32, height: f32) -> Result<Self, GeometryError> {
@@ -181,7 +291,7 @@ impl Geometry {
             return Err(GeometryError::InvalidDimension);
         }
         let corner = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.) * half, Vec3::Z);
-        Self::new(
+        Self::new_with_attributes(
             vec![
                 corner(-1., -1.),
                 corner(1., -1.),
@@ -189,6 +299,10 @@ impl Geometry {
                 corner(-1., 1.),
             ],
             vec![0, 1, 2, 0, 2, 3],
+            VertexAttributes {
+                uvs: Some(Arc::from([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])),
+                ..Default::default()
+            },
         )
     }
     /// A capped cylinder or cone around the Y axis, centered on the origin, like
@@ -212,20 +326,23 @@ impl Geometry {
         let n = radial_segments;
         let slope = (radius_bottom - radius_top) / height;
         let mut vertices = Vec::new();
+        let mut uvs = Vec::new();
         let mut indices = Vec::new();
         // Side: a top and a bottom ring with a duplicated seam column.
         for column in 0..=n {
+            let u = column as f32 / n as f32;
             let (sin, cos) = if column == n {
                 (0., 1.)
             } else {
-                (column as f32 / n as f32 * std::f32::consts::TAU).sin_cos()
+                (u * std::f32::consts::TAU).sin_cos()
             };
             let normal = Vec3::new(sin, slope, cos).normalize();
-            for (radius, y) in [(radius_top, 0.5), (radius_bottom, -0.5)] {
+            for (radius, y, v_coord) in [(radius_top, 0.5, 1.0), (radius_bottom, -0.5, 0.0)] {
                 vertices.push(Vertex::new(
                     Vec3::new(sin * radius, y * height, cos * radius),
                     normal,
                 ));
+                uvs.push([u, v_coord]);
             }
             if column < n {
                 let (top, bottom) = (column * 2, column * 2 + 1);
@@ -245,12 +362,14 @@ impl Geometry {
             }
             let center = vertices.len() as u32;
             vertices.push(Vertex::new(Vec3::Y * (y * height), normal));
+            uvs.push([0.5, 0.5]);
             for column in 0..n {
                 let (sin, cos) = (column as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
                 vertices.push(Vertex::new(
                     Vec3::new(sin * radius, y * height, cos * radius),
                     normal,
                 ));
+                uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin]);
                 let (a, b) = (center + 1 + column, center + 1 + (column + 1) % n);
                 indices.extend(if y > 0. {
                     [center, a, b]
@@ -259,7 +378,14 @@ impl Geometry {
                 });
             }
         }
-        Self::new(vertices, indices)
+        Self::new_with_attributes(
+            vertices,
+            indices,
+            VertexAttributes {
+                uvs: Some(Arc::from(uvs)),
+                ..Default::default()
+            },
+        )
     }
     /// A regular grid on [0,1]². `du × dv` is the outward winding.
     pub fn surface(
@@ -273,17 +399,24 @@ impl Geometry {
         if u as u64 * v as u64 > u32::MAX as u64 / 6 {
             return Err(GeometryError::TooLarge);
         }
+        let vert_count = ((u + 1) * (v + 1)) as usize;
         let mut vertices = Vec::new();
+        let mut uvs = Vec::new();
         let mut indices = Vec::new();
         vertices
-            .try_reserve_exact(((u + 1) * (v + 1)) as usize)
+            .try_reserve_exact(vert_count)
+            .map_err(|_| GeometryError::TooLarge)?;
+        uvs.try_reserve_exact(vert_count)
             .map_err(|_| GeometryError::TooLarge)?;
         indices
             .try_reserve_exact((u * v * 6) as usize)
             .map_err(|_| GeometryError::TooLarge)?;
         for y in 0..=v {
+            let vf = y as f32 / v as f32;
             for x in 0..=u {
-                vertices.push(sample(x as f32 / u as f32, y as f32 / v as f32));
+                let uf = x as f32 / u as f32;
+                vertices.push(sample(uf, vf));
+                uvs.push([uf, vf]);
                 if x < u && y < v {
                     let a = y * (u + 1) + x;
                     let b = a + u + 1;
@@ -291,7 +424,14 @@ impl Geometry {
                 }
             }
         }
-        Self::new(vertices, indices)
+        Self::new_with_attributes(
+            vertices,
+            indices,
+            VertexAttributes {
+                uvs: Some(Arc::from(uvs)),
+                ..Default::default()
+            },
+        )
     }
     /// A sphere centered on the origin, like three.js
     /// `SphereGeometry(radius, widthSegments, heightSegments)`. Positive finite
@@ -335,7 +475,7 @@ impl Geometry {
                 quad[start..end].iter().copied()
             })
             .collect();
-        Self::new(grid.vertices().to_vec(), indices)
+        Self::new_with_attributes(grid.vertices().to_vec(), indices, grid.0.attributes.clone())
     }
 }
 
@@ -513,8 +653,12 @@ impl Mesh {
     pub fn bounds(&self) -> Bounds {
         self.bounds
     }
-    /// Add an alternative with a positive object-space geometric error. Order is irrelevant.
-    pub fn with_lod(mut self, geometry: Geometry, error: f32) -> Result<Self, GeometryError> {
+    /// Mutable three.js-style `LOD.addLevel(geometry, error)` helper on [`Mesh`].
+    pub fn add_level(
+        &mut self,
+        geometry: Geometry,
+        error: f32,
+    ) -> Result<&mut Self, GeometryError> {
         if !(error.is_finite() && error > 0.) {
             return Err(GeometryError::InvalidLodError);
         }
@@ -532,6 +676,11 @@ impl Mesh {
                 sphere,
             },
         );
+        Ok(self)
+    }
+    /// Add an alternative with a positive object-space geometric error. Order is irrelevant.
+    pub fn with_lod(mut self, geometry: Geometry, error: f32) -> Result<Self, GeometryError> {
+        self.add_level(geometry, error)?;
         Ok(self)
     }
     pub fn lods(&self) -> impl Iterator<Item = (f32, &Geometry)> {

@@ -34,19 +34,22 @@ pub mod software;
 pub mod store;
 #[cfg(feature = "gpu")]
 pub mod streaming;
+pub mod three;
 pub mod view;
 
 pub mod prelude {
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
     pub use crate::{
-        cloud::{CloudData, CloudInstance, Orbital, Sphere, SphereCloud},
+        cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},
-        geometry::{Bounds, Color, ColorHex, Geometry, Material, Mesh, Vertex},
+        geometry::{Bounds, Color, ColorHex, Geometry, Material, Mesh, Vertex, VertexAttributes},
         large_world::WorldPos,
-        lights::{DirectionalLight, HemisphereLight},
+        lights::{DirectionalLight, HemisphereLight, PointLight, SpotLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
+        simd::BoundingSphere,
+        three::{Clock, Group, InstancedMesh, Lod, Raycaster},
         view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},
     };
     pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};

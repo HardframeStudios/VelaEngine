@@ -543,7 +543,11 @@ impl Scene {
         self.node(id)
             .is_ok_and(|n| !n.dirty && self.graph.inherited[id.index()] != 0)
     }
-    pub fn insert<T: 'static>(&mut self, id: Object, value: T) -> Result<Option<T>, SceneError> {
+    pub fn insert<T: Send + Sync + 'static>(
+        &mut self,
+        id: Object,
+        value: T,
+    ) -> Result<Option<T>, SceneError> {
         self.node(id)?;
         Ok(self.components.insert(id, value))
     }
@@ -618,7 +622,7 @@ impl Builder<'_> {
         }
         self
     }
-    pub fn with<T: 'static>(self, component: T) -> Self {
+    pub fn with<T: Send + Sync + 'static>(self, component: T) -> Self {
         if self.id.slot != Object::NO_SLOT {
             self.scene.components.insert(self.id, component);
         }

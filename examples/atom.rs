@@ -329,8 +329,9 @@ pub fn build_atom_scene(
     cloud: Arc<CloudData>,
 ) -> (Scene, Object, Vec<Object>, f32) {
     let mut scene = Scene::new();
+    scene.background = CLEAR;
     let atoms = crystal.positions.len();
-    scene.reserve(atoms + 1);
+    scene.reserve(atoms + 3);
     let sigma = crystal.element.sigma_angstrom;
     let extent = crystal
         .positions
@@ -345,6 +346,14 @@ pub fn build_atom_scene(
         .look_at(Vec3::ZERO)
         .with(Camera::perspective(FOV, 0.1, 600.0))
         .id();
+    let light = default_light();
+    scene
+        .add("sun")
+        .at(light.direction.x, light.direction.y, light.direction.z)
+        .with(DirectionalLight::new(light.radiance, 1.0));
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(light.sky, light.ground, 1.0));
     let mut atom_ids = Vec::with_capacity(atoms);
     let mut rng = Rng::new(0x5645_4C41_4B52_8401);
     for &site in &crystal.positions {
@@ -568,6 +577,7 @@ impl AtomDemo {
         }
 
         self.scene.update_world();
+        self.light = Light::from_scene(&self.scene);
         self.view.extract(&self.scene, self.camera, width, height)?;
 
         if let Some(ms) = self.timer.as_mut().and_then(PassTimer::take_ms) {
@@ -593,7 +603,8 @@ impl AtomDemo {
         self.update_hud(width, height)?;
         {
             let ts = self.timer.as_ref().and_then(PassTimer::writes);
-            let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, CLEAR, ts);
+            let mut pass =
+                gpu::begin_pass_fast(&mut encoder, target, &self.depth, self.scene.background, ts);
             self.cloud.draw(&mut pass);
             if self.opts.hud {
                 self.hud.draw(&self.device, &self.queue, &mut pass);
@@ -850,7 +861,6 @@ pub fn run_software(opts: Options) -> Result<()> {
     let mut list = RenderList::new();
     let mut canvas = Canvas::new(WIDTH, HEIGHT)?;
     canvas.cloud_scratch.threads = opts.threads;
-    let light = default_light();
     let frames = opts.frames.unwrap_or(5);
     let t0 = Instant::now();
     for _ in 0..frames {
@@ -864,8 +874,9 @@ pub fn run_software(opts: Options) -> Result<()> {
             sync_positions(&mut scene, &ids, &crystal)?;
         }
         scene.update_world();
+        let light = Light::from_scene(&scene);
         list.extract(&scene, camera, WIDTH, HEIGHT)?;
-        canvas.render_list(&list, light, CLEAR);
+        canvas.render_list(&list, light, scene.background);
     }
     let elapsed = t0.elapsed().as_secs_f64();
     println!(

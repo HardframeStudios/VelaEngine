@@ -5,10 +5,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub type ResourceWatch = Box<dyn Fn(&World) -> Option<Value>>;
-pub type Watch = Box<dyn Fn(&Scene, Object) -> Option<Value>>;
+pub type ResourceWatch = Box<dyn Fn(&World) -> Option<Value> + Send + Sync>;
+pub type Watch = Box<dyn Fn(&Scene, Object) -> Option<Value> + Send + Sync>;
 
 pub type DrawRecord = (u32, usize, usize, usize);
+
+/// Cache key identifying an unchanged pickable snapshot of a [`RenderList`].
+pub type PickKey = (u32, u64, u64, u64, usize, usize, [u32; 16]);
+
+/// Pool of recycled [`RenderList`] buffers reused across DevTools captures to avoid per-frame allocations.
+#[derive(Default)]
+pub struct PickPool(pub Mutex<Vec<RenderList>>);
+
+/// Pooled picking snapshot that returns its [`RenderList`] backing buffers to [`PickPool`] on drop.
+pub struct PooledPick {
+    pub list: Option<RenderList>,
+    pub pool: Arc<PickPool>,
+}
+
+impl Drop for PooledPick {
+    fn drop(&mut self) {
+        if let Some(list) = self.list.take()
+            && let Ok(mut guard) = self.pool.0.lock()
+            && guard.len() < 8
+        {
+            guard.push(list);
+        }
+    }
+}
 
 /// Cached per-slot `Arc<Node>` entry reused across frames whenever node state is unchanged.
 pub struct CachedNode {
@@ -28,6 +52,8 @@ pub struct CaptureCache {
     pub cam_layers: u32,
     pub drawn: Vec<Option<DrawRecord>>,
     pub slots: Vec<Option<CachedNode>>,
+    pub last_pick_key: PickKey,
+    pub last_pick: Option<Arc<PooledPick>>,
 }
 
 /// The host chooses what custom component values may leave its thread.
@@ -37,13 +63,14 @@ pub struct Probe {
     pub resources: Vec<(&'static str, ResourceWatch)>,
     pub watches: Vec<(&'static str, Watch)>,
     pub cache: Mutex<CaptureCache>,
+    pub pick_pool: Arc<PickPool>,
 }
 
 impl Probe {
     /// Opt in to exposing a world resource without requiring it to implement Serialize.
     pub fn watch_resource<T: 'static>(
         &mut self,
-        read: impl Fn(&T) -> Value + 'static,
+        read: impl Fn(&T) -> Value + Send + Sync + 'static,
     ) -> &mut Self {
         self.resources.push((
             std::any::type_name::<T>(),
@@ -52,7 +79,10 @@ impl Probe {
         self
     }
 
-    pub fn watch<T: 'static>(&mut self, read: impl Fn(&T) -> Value + 'static) -> &mut Self {
+    pub fn watch<T: 'static>(
+        &mut self,
+        read: impl Fn(&T) -> Value + Send + Sync + 'static,
+    ) -> &mut Self {
         self.watches.push((
             std::any::type_name::<T>(),
             Box::new(move |scene, id| scene.get::<T>(id).map(&read)),
@@ -250,11 +280,45 @@ impl Probe {
             }
             nodes.push(arc_node);
         }
+        let pick_key: PickKey = (
+            view.scene_id,
+            view.graph_epoch,
+            view.mesh_epoch,
+            view.instanced_epoch,
+            view.objects().len(),
+            view.cloud_objects().len(),
+            view.view_projection().to_cols_array().map(f32::to_bits),
+        );
+        let pooled = if cache.last_pick_key == pick_key
+            && let Some(existing) = &cache.last_pick
+        {
+            Arc::clone(existing)
+        } else {
+            // Release prior cached ref first so an unheld RenderList returns to `pick_pool`.
+            cache.last_pick = None;
+            let mut recycled = self
+                .pick_pool
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut g| g.pop())
+                .unwrap_or_default();
+            recycled.copy_pick_from(view);
+            let next = Arc::new(PooledPick {
+                list: Some(recycled),
+                pool: Arc::clone(&self.pick_pool),
+            });
+            cache.last_pick_key = pick_key;
+            cache.last_pick = Some(Arc::clone(&next));
+            next
+        };
         drop(cache);
 
         let stats = view.stats();
-        let frozen = view.snapshot();
         let pick = Box::new(move |x, y| {
+            let Some(frozen) = pooled.list.as_ref() else {
+                return Value::Null;
+            };
             let Some(hit) = frozen.pick(Vec2::new(x, y)) else {
                 return Value::Null;
             };
@@ -272,9 +336,14 @@ impl Probe {
                     "area": 4.0 * std::f32::consts::PI * radius * radius,
                 });
             }
-            // Resolve the actual submitted LOD, not the object's source geometry.
-            let Some(index) = frozen.objects().iter().position(|id| *id == hit.object) else {
-                return Value::Null;
+            // Resolve the actual submitted LOD and exact instance (including InstancedMesh).
+            let index = if frozen.objects().get(hit.instance) == Some(&hit.object) {
+                hit.instance
+            } else {
+                let Some(pos) = frozen.objects().iter().position(|id| *id == hit.object) else {
+                    return Value::Null;
+                };
+                pos
             };
             let Some(batch) = frozen
                 .batches()
@@ -337,6 +406,9 @@ pub fn lens(camera: &Camera) -> Lens {
     let (projection, fov_degrees, height) = match camera.projection {
         Projection::Perspective { fov } => ("perspective", Some(fov), None),
         Projection::Orthographic { height } => ("orthographic", None, Some(height)),
+        Projection::OrthographicOffCenter { top, bottom, .. } => {
+            ("orthographic", None, Some((top - bottom).abs()))
+        }
     };
     Lens {
         projection,

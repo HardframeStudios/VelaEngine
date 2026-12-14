@@ -6,13 +6,12 @@ use std::{
     time::Duration,
 };
 
-/// Host and plugin state, including thread-affine native objects. Each value
-/// is keyed by its own `TypeId`; an entry planted under a foreign key through
-/// the public map reads as absent.
+/// Host and plugin state. Each value is keyed by its own `TypeId`; an entry
+/// planted under a foreign key through the public map reads as absent.
 #[derive(Default)]
-pub struct Resources(pub TypeMap<Box<dyn Any>>);
+pub struct Resources(pub TypeMap<Box<dyn Any + Send>>);
 impl Resources {
-    pub fn insert<T: 'static>(&mut self, value: T) -> Option<T> {
+    pub fn insert<T: Send + 'static>(&mut self, value: T) -> Option<T> {
         let old = self.0.insert(TypeId::of::<T>(), Box::new(value))?;
         old.downcast().ok().map(|v| *v)
     }
@@ -26,7 +25,7 @@ impl Resources {
         let old = self.0.remove(&TypeId::of::<T>())?;
         old.downcast().ok().map(|v| *v)
     }
-    pub fn init<T: Default + 'static>(&mut self) -> &mut T {
+    pub fn init<T: Default + Send + 'static>(&mut self) -> &mut T {
         let slot = self
             .0
             .entry(TypeId::of::<T>())
@@ -149,8 +148,8 @@ pub struct Handler<F> {
     #[cfg(feature = "devtools")]
     pub source: &'static std::panic::Location<'static>,
 }
-pub type System = Box<dyn FnMut(&mut World)>;
-pub type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>)>;
+pub type System = Box<dyn FnMut(&mut World) + Send>;
+pub type Callback<H> = Box<dyn for<'a> FnMut(&mut World, &mut <H as Hook>::Data<'a>) + Send>;
 /// The wrapper keeps hook identities distinct even for identical payloads.
 pub struct List<H: Hook>(pub Vec<Handler<Callback<H>>>);
 impl<H: Hook> Default for List<H> {
@@ -209,7 +208,7 @@ impl App {
     pub fn add_system(
         &mut self,
         stage: Stage,
-        system: impl FnMut(&mut World) + 'static,
+        system: impl FnMut(&mut World) + Send + 'static,
     ) -> HandlerId {
         self.add_system_at(stage, 0, system)
     }
@@ -220,7 +219,7 @@ impl App {
         &mut self,
         stage: Stage,
         priority: i32,
-        system: impl FnMut(&mut World) + 'static,
+        system: impl FnMut(&mut World) + Send + 'static,
     ) -> HandlerId {
         let id = self.next_id();
         ordered(
@@ -248,7 +247,7 @@ impl App {
     pub fn on<H: Hook>(
         &mut self,
         priority: i32,
-        run: impl for<'a> FnMut(&mut World, &mut H::Data<'a>) + 'static,
+        run: impl for<'a> FnMut(&mut World, &mut H::Data<'a>) + Send + 'static,
     ) -> HandlerId {
         let id = self.next_id();
         ordered(
@@ -351,3 +350,13 @@ impl App {
         stats
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<Scene>();
+    assert_sync::<Scene>();
+    assert_send::<Resources>();
+    assert_send::<World>();
+    assert_send::<App>();
+};

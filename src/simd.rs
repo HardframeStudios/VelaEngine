@@ -99,6 +99,18 @@ impl Boxes<'_> {
     pub fn half(&self, i: usize) -> [f32; 3] {
         [self.hx[i], self.hy[i], self.hz[i]]
     }
+    /// Borrow a sub-range `[range.start..range.end]` of all six streams.
+    #[inline]
+    pub fn slice(&self, range: core::ops::Range<usize>) -> Boxes<'_> {
+        Boxes {
+            cx: &self.cx[range.clone()],
+            cy: &self.cy[range.clone()],
+            cz: &self.cz[range.clone()],
+            hx: &self.hx[range.clone()],
+            hy: &self.hy[range.clone()],
+            hz: &self.hz[range],
+        }
+    }
 }
 
 /// Mutable axis-aligned boxes as six parallel streams: centers and half sizes.
@@ -219,20 +231,20 @@ pub fn sphere_in_planes(planes: &[Vec4; 6], c: [f32; 3], r: f32) -> bool {
 pub mod lanes;
 pub use lanes::*;
 
-/// Generic body of [`cull_boxes`]. Sets bit `i` of `bits` for every box inside
-/// all six planes and returns their number.
+/// Minimum box count to split [`cull_boxes`] and [`cull_boxes_slabs`] across scoped threads.
+pub const PARALLEL_CULL_BOXES: usize = 65_536;
+
+/// Generic body of [`cull_boxes`] writing into a pre-zeroed `bits` slice (`bits.len() >= boxes.len().div_ceil(64)`).
 ///
 /// # Safety
 /// The CPU must support the instruction set of `V`.
 #[inline(always)]
-pub unsafe fn cull_boxes_lanes<V: Lanes>(
+pub unsafe fn cull_boxes_slice_lanes<V: Lanes>(
     planes: &[Vec4; 6],
     boxes: Boxes<'_>,
-    bits: &mut Vec<u64>,
+    bits: &mut [u64],
 ) -> usize {
-    let n = boxes.len();
-    bits.clear();
-    bits.resize(n.div_ceil(64), 0);
+    let n = boxes.len().min(bits.len().saturating_mul(64));
     let mut count = 0;
     let mut i = 0;
     // SAFETY: the caller vouches for the instruction set. Every load reads `V::N`
@@ -284,6 +296,24 @@ pub unsafe fn cull_boxes_lanes<V: Lanes>(
     }
     count
 }
+
+/// Generic body of [`cull_boxes`]. Sets bit `i` of `bits` for every box inside
+/// all six planes and returns their number.
+///
+/// # Safety
+/// The CPU must support the instruction set of `V`.
+#[inline(always)]
+pub unsafe fn cull_boxes_lanes<V: Lanes>(
+    planes: &[Vec4; 6],
+    boxes: Boxes<'_>,
+    bits: &mut Vec<u64>,
+) -> usize {
+    let n = boxes.len();
+    bits.clear();
+    bits.resize(n.div_ceil(64), 0);
+    // SAFETY: caller upholds `V`.
+    unsafe { cull_boxes_slice_lanes::<V>(planes, boxes, bits) }
+}
 /// Generic body of [`cull_spheres`]. Sets bit `i` of `bits` for every sphere
 /// overlapping all six normalized inward planes and returns their number.
 ///
@@ -333,21 +363,18 @@ pub unsafe fn cull_spheres_lanes<V: Lanes>(
     }
     count
 }
-/// Generic body of [`cull_boxes_slabs`]. `bits[k]` receives the boxes that overlap slab box `k`.
+/// Generic body of [`cull_boxes_slabs`] writing into four pre-zeroed `bits` slices.
 ///
 /// # Safety
 /// The CPU must support the instruction set of `V`.
 #[inline(always)]
-pub unsafe fn cull_boxes_slabs_lanes<V: Lanes>(
+pub unsafe fn cull_boxes_slabs_slice_lanes<V: Lanes>(
     slabs: &Slabs4,
     boxes: Boxes<'_>,
-    bits: &mut [Vec<u64>; 4],
+    bits: &mut [&mut [u64]; 4],
 ) {
-    let n = boxes.len();
-    for b in bits.iter_mut() {
-        b.clear();
-        b.resize(n.div_ceil(64), 0);
-    }
+    let min_words = bits.iter().map(|b| b.len()).min().unwrap_or(0);
+    let n = boxes.len().min(min_words.saturating_mul(64));
     let mut i = 0;
     // SAFETY: the caller vouches for the instruction set. Every load reads `V::N`
     // floats starting at `i`, and `i + V::N <= n <=` the length of each stream.
@@ -419,6 +446,32 @@ pub unsafe fn cull_boxes_slabs_lanes<V: Lanes>(
         }
         i += 1;
     }
+}
+
+/// Generic body of [`cull_boxes_slabs`]. `bits[k]` receives the boxes that overlap slab box `k`.
+///
+/// # Safety
+/// The CPU must support the instruction set of `V`.
+#[inline(always)]
+pub unsafe fn cull_boxes_slabs_lanes<V: Lanes>(
+    slabs: &Slabs4,
+    boxes: Boxes<'_>,
+    bits: &mut [Vec<u64>; 4],
+) {
+    let n = boxes.len();
+    for b in bits.iter_mut() {
+        b.clear();
+        b.resize(n.div_ceil(64), 0);
+    }
+    let [b0, b1, b2, b3] = bits;
+    let mut slices: [&mut [u64]; 4] = [
+        b0.as_mut_slice(),
+        b1.as_mut_slice(),
+        b2.as_mut_slice(),
+        b3.as_mut_slice(),
+    ];
+    // SAFETY: caller upholds `V`.
+    unsafe { cull_boxes_slabs_slice_lanes::<V>(slabs, boxes, &mut slices) }
 }
 /// Generic body of [`transform_boxes`]: move every box of `src` into `dst` by `world`.
 ///
@@ -683,11 +736,128 @@ pub fn transform_boxes_with(
 pub fn transform_boxes(world: &Affine3A, src: Boxes<'_>, dst: BoxesMut<'_>) {
     transform_boxes_with(level(), world, src, dst);
 }
-/// Frustum-cull boxes with the widest instruction set of this CPU. Bit `i` of
-/// `bits` (resized to fit) is set for every box that touches the inside of all
-/// six inward-facing planes. Returns the number of set bits.
+/// [`cull_boxes_slice_lanes`] on eight boxes per step.
+///
+/// # Safety
+/// The CPU must support AVX2 (see [`avx2`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn cull_boxes_slice_avx2(planes: &[Vec4; 6], boxes: Boxes<'_>, bits: &mut [u64]) -> usize {
+    // SAFETY: this function is compiled for, and only reachable with, AVX2.
+    unsafe { cull_boxes_slice_lanes::<core::arch::x86_64::__m256>(planes, boxes, bits) }
+}
+/// [`cull_boxes_slabs_slice_lanes`] on eight boxes per step.
+///
+/// # Safety
+/// The CPU must support AVX2 (see [`avx2`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn cull_boxes_slabs_slice_avx2(slabs: &Slabs4, boxes: Boxes<'_>, bits: &mut [&mut [u64]; 4]) {
+    // SAFETY: this function is compiled for, and only reachable with, AVX2.
+    unsafe { cull_boxes_slabs_slice_lanes::<core::arch::x86_64::__m256>(slabs, boxes, bits) }
+}
+/// Run [`cull_boxes_slice_lanes`] at one specific level into a pre-zeroed slice.
+pub fn cull_boxes_slice_with(
+    level: Level,
+    planes: &[Vec4; 6],
+    boxes: Boxes<'_>,
+    bits: &mut [u64],
+) -> Option<usize> {
+    if !level.available() {
+        return None;
+    }
+    match level {
+        // SAFETY: scalar lanes need no instruction set.
+        Level::Scalar => Some(unsafe { cull_boxes_slice_lanes::<f32>(planes, boxes, bits) }),
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Level::Sse2 => Some(unsafe {
+            cull_boxes_slice_lanes::<core::arch::x86_64::__m128>(planes, boxes, bits)
+        }),
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` detected AVX2 on this CPU.
+        Level::Avx2 => Some(unsafe { cull_boxes_slice_avx2(planes, boxes, bits) }),
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64.
+        Level::Neon => Some(unsafe {
+            cull_boxes_slice_lanes::<core::arch::aarch64::float32x4_t>(planes, boxes, bits)
+        }),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: compiled with wasm32 `simd128`.
+        Level::Wasm128 => {
+            Some(unsafe { cull_boxes_slice_lanes::<core::arch::wasm32::v128>(planes, boxes, bits) })
+        }
+        _ => None,
+    }
+}
+/// Run [`cull_boxes_slabs_slice_lanes`] at one specific level into four pre-zeroed slices.
+pub fn cull_boxes_slabs_slice_with(
+    level: Level,
+    slabs: &Slabs4,
+    boxes: Boxes<'_>,
+    bits: &mut [&mut [u64]; 4],
+) -> bool {
+    if !level.available() {
+        return false;
+    }
+    match level {
+        // SAFETY: scalar lanes need no instruction set.
+        Level::Scalar => unsafe { cull_boxes_slabs_slice_lanes::<f32>(slabs, boxes, bits) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Level::Sse2 => unsafe {
+            cull_boxes_slabs_slice_lanes::<core::arch::x86_64::__m128>(slabs, boxes, bits)
+        },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` detected AVX2 on this CPU.
+        Level::Avx2 => unsafe { cull_boxes_slabs_slice_avx2(slabs, boxes, bits) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64.
+        Level::Neon => unsafe {
+            cull_boxes_slabs_slice_lanes::<core::arch::aarch64::float32x4_t>(slabs, boxes, bits)
+        },
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: compiled with wasm32 `simd128`.
+        Level::Wasm128 => unsafe {
+            cull_boxes_slabs_slice_lanes::<core::arch::wasm32::v128>(slabs, boxes, bits)
+        },
+        _ => return false,
+    }
+    true
+}
+/// Frustum-cull boxes with the widest instruction set of this CPU, splitting across
+/// scoped threads on 512-box (8 `u64`-word) boundaries from [`PARALLEL_CULL_BOXES`] boxes.
 pub fn cull_boxes(planes: &[Vec4; 6], boxes: Boxes<'_>, bits: &mut Vec<u64>) -> usize {
-    cull_boxes_with(level(), planes, boxes, bits).unwrap_or(0)
+    let n = boxes.len();
+    let lvl = level();
+    if n >= PARALLEL_CULL_BOXES {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .min(8);
+        if workers > 1 {
+            let words = n.div_ceil(64);
+            bits.clear();
+            bits.resize(words, 0);
+            let chunk_words = words.div_ceil(workers).div_ceil(8) * 8;
+            let mut counts = [0usize; 8];
+            std::thread::scope(|scope| {
+                for ((ci, dst), out_count) in bits
+                    .chunks_mut(chunk_words)
+                    .enumerate()
+                    .zip(counts.iter_mut())
+                {
+                    let start = ci * chunk_words * 64;
+                    let end = (start + dst.len() * 64).min(n);
+                    let sub = boxes.slice(start..end);
+                    scope.spawn(move || {
+                        *out_count = cull_boxes_slice_with(lvl, planes, sub, dst).unwrap_or(0);
+                    });
+                }
+            });
+            return counts.iter().sum();
+        }
+    }
+    cull_boxes_with(lvl, planes, boxes, bits).unwrap_or(0)
 }
 /// Frustum-cull bounding spheres against six normalized inward-facing planes with
 /// the widest instruction set of this CPU. Returns the number of set bits.
@@ -699,9 +869,45 @@ pub fn cull_spheres(
     cull_spheres_with(level(), planes, spheres, bits).unwrap_or(0)
 }
 /// Test boxes against up to four slab boxes at once with the widest instruction
-/// set of this CPU. `bits[k]` (resized to fit) receives the boxes overlapping box `k`.
+/// set of this CPU, splitting across scoped threads from [`PARALLEL_CULL_BOXES`] boxes.
 pub fn cull_boxes_slabs(slabs: &Slabs4, boxes: Boxes<'_>, bits: &mut [Vec<u64>; 4]) {
-    cull_boxes_slabs_with(level(), slabs, boxes, bits);
+    let n = boxes.len();
+    let lvl = level();
+    if n >= PARALLEL_CULL_BOXES {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .min(8);
+        if workers > 1 {
+            let words = n.div_ceil(64);
+            for b in bits.iter_mut() {
+                b.clear();
+                b.resize(words, 0);
+            }
+            let chunk_words = words.div_ceil(workers).div_ceil(8) * 8;
+            let [b0, b1, b2, b3] = bits;
+            let mut c0 = b0.chunks_mut(chunk_words);
+            let mut c1 = b1.chunks_mut(chunk_words);
+            let mut c2 = b2.chunks_mut(chunk_words);
+            let mut c3 = b3.chunks_mut(chunk_words);
+            std::thread::scope(|scope| {
+                let mut ci = 0usize;
+                while let (Some(d0), Some(d1), Some(d2), Some(d3)) =
+                    (c0.next(), c1.next(), c2.next(), c3.next())
+                {
+                    let start = ci * chunk_words * 64;
+                    let end = (start + d0.len() * 64).min(n);
+                    let sub = boxes.slice(start..end);
+                    scope.spawn(move || {
+                        let mut dst = [d0, d1, d2, d3];
+                        cull_boxes_slabs_slice_with(lvl, slabs, sub, &mut dst);
+                    });
+                    ci += 1;
+                }
+            });
+            return;
+        }
+    }
+    cull_boxes_slabs_with(lvl, slabs, boxes, bits);
 }
 /// Visit the indices of the set bits in ascending order.
 #[inline]

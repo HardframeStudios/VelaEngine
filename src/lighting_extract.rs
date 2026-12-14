@@ -251,8 +251,9 @@ pub struct SceneLightingExtractor {
     pub light_cz: Vec<f32>,
     #[cfg(feature = "clustered-lights")]
     pub light_r: Vec<f32>,
+    /// `(kind, row)` where `kind`: `0 = LocalLight`, `1 = PointLight`, `2 = SpotLight`.
     #[cfg(feature = "clustered-lights")]
-    pub light_rows: Vec<u32>,
+    pub light_sources: Vec<(u8, u32)>,
     #[cfg(feature = "clustered-lights")]
     pub light_mask: Vec<u64>,
     pub movable_cascade_mask: u8,
@@ -516,10 +517,15 @@ impl SceneLightingExtractor {
             self.combined_lists[i].clear();
         }
 
-        let Some(meshes) = scene.components.get::<Mesh>() else {
+        let meshes = scene.components.get::<Mesh>();
+        let instanced = scene
+            .components
+            .get::<crate::three::InstancedMesh>()
+            .filter(|c| !c.ids.is_empty());
+        if meshes.is_none() && instanced.is_none() {
             self.cascades = Some(set);
             return;
-        };
+        }
 
         let cascade_bounds = set.simd;
         let texels = [
@@ -534,9 +540,11 @@ impl SceneLightingExtractor {
             && rebuild_static_mask == 0
             && self.initialized
             && self.last_scene_id == Some(scene.id)
-            && self.last_mesh_epoch == meshes.epoch;
+            && instanced.is_none()
+            && table.instanced_meta.is_empty()
+            && meshes.is_some_and(|m| self.last_mesh_epoch == m.epoch);
 
-        if use_movable_fast_path {
+        if use_movable_fast_path && let Some(meshes) = meshes {
             if self.movable_rows.len() >= 16 {
                 self.mov_cx.clear();
                 self.mov_cy.clear();
@@ -622,6 +630,7 @@ impl SceneLightingExtractor {
                 table.boxes(),
                 &mut self.cascade_rows,
             );
+            let base_rows = table.base_mesh_rows;
             for c in 0..count {
                 let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
                 let (statics, movables, combined) = (
@@ -630,16 +639,33 @@ impl SceneLightingExtractor {
                     &mut self.combined_lists[c],
                 );
                 simd::for_each_bit(&self.cascade_rows[c], |row| {
-                    let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
-                    else {
-                        return;
+                    let (mesh, id) = if row < base_rows {
+                        let Some(meshes) = meshes else {
+                            return;
+                        };
+                        let (Some(m), Some(&id)) = (meshes.values.get(row), meshes.ids.get(row))
+                        else {
+                            return;
+                        };
+                        (m, id)
+                    } else {
+                        let Some(inst) = instanced else {
+                            return;
+                        };
+                        let Some(&(id, im_row)) = table.instanced_meta.get(row - base_rows) else {
+                            return;
+                        };
+                        let Some(im) = inst.values.get(im_row) else {
+                            return;
+                        };
+                        (&im.mesh, id)
                     };
                     if !mesh.cast_shadows
                         || (caching_active && mesh.static_caster && !rebuild_static)
                     {
                         return;
                     }
-                    let geom = match shadow_lod_scale(scene, mesh, *id) {
+                    let geom = match shadow_lod_scale(scene, mesh, id) {
                         Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
                         _ => mesh.geometry(),
                     };
@@ -696,10 +722,13 @@ impl SceneLightingExtractor {
             self.telemetry.visible_local_lights = 0;
             return;
         }
-        let Some(lights) = scene.components.get::<cluster::LocalLight>() else {
+        let local_col = scene.components.get::<cluster::LocalLight>();
+        let point_col = scene.components.get::<crate::lights::PointLight>();
+        let spot_col = scene.components.get::<crate::lights::SpotLight>();
+        if local_col.is_none() && point_col.is_none() && spot_col.is_none() {
             self.telemetry.visible_local_lights = 0;
             return;
-        };
+        }
         let clip = view.view_projection();
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let raw_planes = [w + x, w - x, w + y, w - y, z, w - z];
@@ -713,17 +742,45 @@ impl SceneLightingExtractor {
         self.light_cy.clear();
         self.light_cz.clear();
         self.light_r.clear();
-        self.light_rows.clear();
-        for (row, (&id, light)) in lights.ids.iter().zip(&lights.values).enumerate() {
-            let Some(&world) = scene.slot_visible_world(id) else {
-                continue;
-            };
-            let pos = world.translation;
-            self.light_cx.push(pos.x);
-            self.light_cy.push(pos.y);
-            self.light_cz.push(pos.z);
-            self.light_r.push(light.radius);
-            self.light_rows.push(row as u32);
+        self.light_sources.clear();
+        if let Some(lights) = local_col {
+            for (row, (&id, light)) in lights.ids.iter().zip(&lights.values).enumerate() {
+                let Some(&world) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                let pos = world.translation;
+                self.light_cx.push(pos.x);
+                self.light_cy.push(pos.y);
+                self.light_cz.push(pos.z);
+                self.light_r.push(light.radius);
+                self.light_sources.push((0, row as u32));
+            }
+        }
+        if let Some(points) = point_col {
+            for (row, (&id, pt)) in points.ids.iter().zip(&points.values).enumerate() {
+                let Some(&world) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                let pos = world.translation;
+                self.light_cx.push(pos.x);
+                self.light_cy.push(pos.y);
+                self.light_cz.push(pos.z);
+                self.light_r.push(pt.effective_radius());
+                self.light_sources.push((1, row as u32));
+            }
+        }
+        if let Some(spots) = spot_col {
+            for (row, (&id, sp)) in spots.ids.iter().zip(&spots.values).enumerate() {
+                let Some(&world) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                let pos = world.translation;
+                self.light_cx.push(pos.x);
+                self.light_cy.push(pos.y);
+                self.light_cz.push(pos.z);
+                self.light_r.push(sp.effective_radius());
+                self.light_sources.push((2, row as u32));
+            }
         }
         light_simd::cull_spheres(
             &planes,
@@ -736,22 +793,67 @@ impl SceneLightingExtractor {
             &mut self.light_mask,
         );
         let out = &mut self.local_lights;
-        let rows = &self.light_rows;
+        let sources = &self.light_sources;
         light_simd::for_each_bit(&self.light_mask, |idx| {
-            let row = rows[idx] as usize;
-            let (Some(&id), Some(light)) = (lights.ids.get(row), lights.values.get(row)) else {
-                return;
-            };
-            let Some(&world) = scene.slot_world(id) else {
-                return;
-            };
-            let pos = Vec3::from(world.translation);
-            let dir = if light.is_spot() && light.spot_direction.is_none() {
-                -Vec3::from(world.matrix3.z_axis)
-            } else {
-                Vec3::NEG_Y
-            };
-            out.push(light.pack_gpu(pos, dir, view_affine));
+            let (kind, row_u32) = sources[idx];
+            let row = row_u32 as usize;
+            match kind {
+                0 => {
+                    if let Some(lights) = local_col
+                        && let (Some(&id), Some(light)) =
+                            (lights.ids.get(row), lights.values.get(row))
+                        && let Some(&world) = scene.slot_world(id)
+                    {
+                        let pos = Vec3::from(world.translation);
+                        let dir = if light.is_spot() && light.spot_direction.is_none() {
+                            -Vec3::from(world.matrix3.z_axis)
+                        } else {
+                            Vec3::NEG_Y
+                        };
+                        out.push(light.pack_gpu(pos, dir, view_affine));
+                    }
+                }
+                1 => {
+                    if let Some(points) = point_col
+                        && let (Some(&id), Some(pt)) = (points.ids.get(row), points.values.get(row))
+                        && let Some(&world) = scene.slot_world(id)
+                    {
+                        let pos = Vec3::from(world.translation);
+                        let mut ll = cluster::LocalLight::point(
+                            pt.color * pt.intensity.max(0.0),
+                            pt.effective_radius(),
+                        );
+                        if (pt.decay - 2.0).abs() > 1e-4 {
+                            ll = ll.with_falloff_exponent(pt.decay);
+                        }
+                        out.push(ll.pack_gpu(pos, Vec3::NEG_Y, view_affine));
+                    }
+                }
+                _ => {
+                    if let Some(spots) = spot_col
+                        && let (Some(&id), Some(sp)) = (spots.ids.get(row), spots.values.get(row))
+                        && let Some(&world) = scene.slot_world(id)
+                    {
+                        let pos = Vec3::from(world.translation);
+                        let outer = sp.angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01);
+                        let inner = (outer * (1.0 - sp.penumbra.clamp(0.0, 1.0))).max(0.0);
+                        let mut ll = cluster::LocalLight::spot(
+                            sp.color * sp.intensity.max(0.0),
+                            sp.effective_radius(),
+                            inner,
+                            outer,
+                        );
+                        if (sp.decay - 2.0).abs() > 1e-4 {
+                            ll = ll.with_falloff_exponent(sp.decay);
+                        }
+                        let dir = match sp.target {
+                            Some(target) => target - pos,
+                            None => -Vec3::from(world.matrix3.z_axis),
+                        };
+                        out.push(ll.pack_gpu(pos, dir, view_affine));
+                    }
+                }
+            }
         });
         self.telemetry.visible_local_lights = self.local_lights.len() as u32;
     }

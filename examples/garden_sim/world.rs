@@ -569,12 +569,13 @@ pub fn build_world_with(
         .id();
 
     // The sun and sky are scene objects, as in three.js: `render(scene, camera)` reads them.
+    scene.background = Vec3::new(0.015, 0.022, 0.042);
     let sun_azimuth = 0.68_f32;
     let sun_elevation = 0.44_f32;
     let sun = sun_from_angles(sun_azimuth, sun_elevation);
     let sun_object = scene
         .add("sun")
-        .with(DirectionalLight::new(sun.radiance, 1.0))
+        .with(DirectionalLight::new(sun.radiance, 1.0).with_source_radius(sun.source_radius))
         .id();
     scene
         .add("sky")
@@ -603,6 +604,11 @@ pub fn build_world_with(
 pub fn place_sun(scene: &mut Scene, sun_object: Object, sun: &SunLight) {
     if let Ok(transform) = scene.transform_mut(sun_object) {
         transform.position = sun.direction;
+    }
+    if let Some(dir_light) = scene.get_mut::<DirectionalLight>(sun_object) {
+        dir_light.color = sun.radiance;
+        dir_light.intensity = 1.0;
+        dir_light.source_radius = sun.source_radius;
     }
 }
 

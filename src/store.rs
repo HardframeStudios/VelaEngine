@@ -56,7 +56,7 @@ pub type KeyMap<V> = HashMap<usize, V, BuildHasherDefault<KeyHasher>>;
 /// One boxed [`Column<T>`] per component type, keyed by `TypeId::of::<T>()`.
 #[derive(Default)]
 pub struct Stores(pub TypeMap<Box<dyn Erased>>);
-pub trait Erased: Any {
+pub trait Erased: Any + Send + Sync {
     fn erase(&mut self, id: Object);
     fn component_name(&self, id: Object) -> Option<&'static str>;
     fn compact(&mut self);
@@ -102,7 +102,7 @@ impl<T> Default for Column<T> {
         }
     }
 }
-impl<T: 'static> Erased for Column<T> {
+impl<T: Send + Sync + 'static> Erased for Column<T> {
     fn component_name(&self, id: Object) -> Option<&'static str> {
         self.index(id).map(|_| std::any::type_name::<T>())
     }
@@ -262,7 +262,7 @@ impl Stores {
     }
     /// Returns the replaced value. A column stored under a foreign key through
     /// the public map is left alone and the value is dropped.
-    pub fn insert<T: 'static>(&mut self, id: Object, value: T) -> Option<T> {
+    pub fn insert<T: Send + Sync + 'static>(&mut self, id: Object, value: T) -> Option<T> {
         let col: &mut dyn Any = self
             .0
             .entry(TypeId::of::<T>())

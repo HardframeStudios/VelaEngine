@@ -378,6 +378,7 @@ fn large_world_floating_origin_eliminates_f32_jitter_and_invalidates_shadow_cach
     // Verify `RenderList::world_hit_position` reconstructs exact f64 world coordinates.
     let fake_hit = vela::view::Hit {
         object: prop,
+        instance: 0,
         triangle: 0,
         raw_triangle: 0,
         position: rel_prop,

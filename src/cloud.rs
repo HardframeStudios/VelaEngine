@@ -163,7 +163,7 @@ pub fn unpack4x8unorm(v: u32) -> [f32; 4] {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
-pub struct Sphere {
+pub struct CloudSphere {
     pub center: [f32; 3],
     pub radius: f32,
     /// `unpack4x8unorm`: linear RGB albedo and roughness `[0.08..1.0]`.
@@ -175,7 +175,9 @@ pub struct Sphere {
     /// `[0..8]` extent ratio `(1 + u8/16)`, `[8..16]` peak opacity, `[16..20]` `Orbital`, `[20..32]` phase.
     pub orbital: u32,
 }
-impl Sphere {
+/// Compatibility alias for [`CloudSphere`].
+pub type Sphere = CloudSphere;
+impl CloudSphere {
     pub fn new(center: Vec3, radius: f32, material: impl Into<Material>) -> Self {
         let m = material.into();
         Self {

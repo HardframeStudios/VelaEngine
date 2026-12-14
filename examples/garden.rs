@@ -349,6 +349,10 @@ impl GardenDemo {
 
         let cpu_start = Instant::now();
         self.world.scene.update_world();
+        let scene_light = Light::from_scene(&self.world.scene);
+        let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
+            .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
+        self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.cluster_group =
             if !self.view.gpu_clusters && self.pipeline.renderer.occlusion.is_some() {
@@ -378,8 +382,12 @@ impl GardenDemo {
         let extract_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.pipeline
-            .encode(&mut encoder, target, &mut self.extractor, CLEAR);
+        self.pipeline.encode(
+            &mut encoder,
+            target,
+            &mut self.extractor,
+            self.world.scene.background,
+        );
 
         if self.opts.hud {
             self.build_hud(width, height, extract_ms);

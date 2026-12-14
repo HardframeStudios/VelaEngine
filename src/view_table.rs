@@ -9,9 +9,10 @@
 use super::Instance;
 use crate::{
     geometry::{Bounds, Mesh},
-    scene::{Graph, Scene},
+    scene::{Graph, Object, Scene},
     simd::Boxes,
     store::{Column, VACANT},
+    three::InstancedMesh,
 };
 use glam::{Affine3A, Vec3};
 use std::{
@@ -38,6 +39,11 @@ pub struct InstanceTable {
     pub scene_id: u32,
     pub mesh_epoch: u64,
     pub graph_epoch: u64,
+    pub instanced_epoch: u64,
+    /// Number of rows belonging to the `Mesh` column; rows `base_mesh_rows..` belong to [`InstancedMesh`].
+    pub base_mesh_rows: usize,
+    /// `(object, instanced_column_row)` for each expanded [`InstancedMesh`] row (`len == len() - base_mesh_rows`).
+    pub instanced_meta: Vec<(Object, usize)>,
     /// World box centers. NaN in `cx` marks a row that must never draw:
     /// hidden, non-finite or with a singular world matrix.
     pub cx: Vec<f32>,
@@ -76,6 +82,9 @@ impl InstanceTable {
             scene_id: 0,
             mesh_epoch: 0,
             graph_epoch: 0,
+            instanced_epoch: 0,
+            base_mesh_rows: 0,
+            instanced_meta: Vec::new(),
             cx: Vec::with_capacity(rows),
             cy: Vec::with_capacity(rows),
             cz: Vec::with_capacity(rows),
@@ -183,23 +192,38 @@ impl InstanceTable {
     /// Whether the table already mirrors the clean state of `scene`.
     pub fn is_current(&self, scene: &Scene) -> bool {
         let meshes = scene.components.get::<Mesh>();
+        let instanced = scene.components.get::<InstancedMesh>();
         self.scene_id == scene.id.get()
             && self.graph_epoch == scene.graph.epoch
             && self.mesh_epoch == meshes.map_or(0, |m| m.epoch)
-            && self.len() == meshes.map_or(0, |m| m.ids.len())
+            && self.instanced_epoch == instanced.map_or(0, |c| c.epoch)
+            && self.base_mesh_rows == meshes.map_or(0, |m| m.ids.len())
+            && self.len()
+                == meshes.map_or(0, |m| m.ids.len())
+                    + instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum())
     }
     /// Mirror a clean scene (see [`Scene::update_world`]). Returns the rows written.
     pub fn sync(&mut self, scene: &Scene) -> usize {
         while self.id == 0 {
             self.id = NEXT_TABLE.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(meshes) = scene.components.get::<Mesh>() else {
+        let meshes = scene.components.get::<Mesh>();
+        let instanced = scene
+            .components
+            .get::<InstancedMesh>()
+            .filter(|c| !c.ids.is_empty());
+        if instanced.is_some() || !self.instanced_meta.is_empty() {
+            return self.sync_with_instanced(scene, meshes, instanced);
+        }
+        let Some(meshes) = meshes else {
             if !self.is_empty() {
                 self.dirty.clear();
                 self.rebuilds += 1;
                 self.version = self.version.wrapping_add(1);
             }
             self.resize(0);
+            self.base_mesh_rows = 0;
+            self.instanced_epoch = 0;
             self.any_clustered = false;
             self.any_lod = false;
             self.stamp(scene, 0);
@@ -230,8 +254,99 @@ impl InstanceTable {
                 self.rebuild(meshes, &graph.worlds, &graph.inherited)
             }
         };
+        self.base_mesh_rows = self.len();
+        self.instanced_epoch = 0;
         self.stamp(scene, meshes.epoch);
         self.refreshed
+    }
+    /// Full-table sync path used only when the scene contains [`InstancedMesh`] components.
+    pub fn sync_with_instanced(
+        &mut self,
+        scene: &Scene,
+        meshes: Option<&Column<Mesh>>,
+        instanced: Option<&Column<InstancedMesh>>,
+    ) -> usize {
+        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
+        let inst_epoch = instanced.map_or(0, |c| c.epoch);
+        let base_rows = meshes.map_or(0, |m| m.ids.len());
+        let extra_rows: usize =
+            instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
+        let total = base_rows + extra_rows;
+        if !self.force_rebuild
+            && self.scene_id == scene.id.get()
+            && self.graph_epoch == scene.graph.epoch
+            && self.mesh_epoch == mesh_epoch
+            && self.instanced_epoch == inst_epoch
+            && self.base_mesh_rows == base_rows
+            && self.len() == total
+        {
+            self.refreshed = 0;
+            return 0;
+        }
+        let graph = &scene.graph;
+        self.resize(total);
+        self.dirty.clear();
+        self.instanced_meta.clear();
+        self.instanced_meta.reserve(extra_rows);
+        self.rebuilds += 1;
+        self.version = self.version.wrapping_add(1);
+        let (mut any_clustered, mut any_lod) = (false, false);
+        if let Some(meshes) = meshes {
+            let part = Rows {
+                first: 0,
+                boxes: [
+                    &mut self.cx[..base_rows],
+                    &mut self.cy[..base_rows],
+                    &mut self.cz[..base_rows],
+                    &mut self.hx[..base_rows],
+                    &mut self.hy[..base_rows],
+                    &mut self.hz[..base_rows],
+                ],
+                instances: &mut self.instances[..base_rows],
+                double_sided: &mut self.double_sided[..base_rows],
+            };
+            (any_clustered, any_lod) = part.fill(meshes, &graph.worlds, &graph.inherited);
+        }
+        let mut cursor = base_rows;
+        if let Some(col) = instanced {
+            for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
+                let slot = id.index();
+                let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);
+                let parent_world = graph
+                    .worlds
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(Affine3A::IDENTITY);
+                let ds = u8::from(im.mesh.double_sided);
+                any_clustered |= im.mesh.use_clusters && im.mesh.geometry.clusters().is_some();
+                any_lod |= im.mesh.has_lod();
+                for (inst_idx, &local) in im.transforms.iter().enumerate() {
+                    let world = parent_world * local;
+                    let (bounds, mut packed) = pack_row(&im.mesh, world, visible);
+                    if let Some(colors) = &im.colors
+                        && let Some(&c) = colors.get(inst_idx)
+                    {
+                        packed.color_metallic[0] = c.x;
+                        packed.color_metallic[1] = c.y;
+                        packed.color_metallic[2] = c.z;
+                    }
+                    [self.cx[cursor], self.cy[cursor], self.cz[cursor]] = bounds.center.to_array();
+                    [self.hx[cursor], self.hy[cursor], self.hz[cursor]] =
+                        bounds.half_size.to_array();
+                    self.instances[cursor] = packed;
+                    self.double_sided[cursor] = ds;
+                    self.instanced_meta.push((id, im_row));
+                    cursor += 1;
+                }
+            }
+        }
+        self.base_mesh_rows = base_rows;
+        self.instanced_epoch = inst_epoch;
+        self.any_clustered = any_clustered;
+        self.any_lod = any_lod;
+        self.stamp(scene, mesh_epoch);
+        self.refreshed = total;
+        total
     }
     pub fn stamp(&mut self, scene: &Scene, mesh_epoch: u64) {
         self.scene_id = scene.id.get();

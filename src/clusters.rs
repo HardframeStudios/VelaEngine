@@ -303,6 +303,7 @@ impl Geometry {
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(indices),
             bounds: self.bounds(),
+            attributes: self.0.attributes.clone(),
             clusters: Some(clusters),
         })))
     }
@@ -332,6 +333,7 @@ impl Geometry {
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(reordered),
             bounds: self.bounds(),
+            attributes: self.0.attributes.clone(),
             clusters: Some(clusters),
         })))
     }

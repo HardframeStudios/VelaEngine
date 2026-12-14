@@ -1,20 +1,58 @@
 //! Scene lights with the names and meaning of three.js. Add them to objects
 //! like any component; `render(scene, camera)` on every backend reads them.
 use crate::{scene::Scene, view::Light};
-use glam::Vec3;
+use glam::{Affine3A, Vec3};
 
-/// A sun. Its rays travel from the object's world position toward the origin,
-/// like a three.js `DirectionalLight` with the default target. Linear RGB.
+/// A directional sun light. Its rays travel from the object's world position
+/// toward [`DirectionalLight::target`] (origin by default), matching three.js `DirectionalLight`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLight {
     pub color: Vec3,
     pub intensity: f32,
+    /// World-space point the light shines toward (default `Vec3::ZERO`).
+    pub target: Vec3,
+    /// Enable directional shadows in [`crate::gpu::Renderer::render`] (default `false`).
+    pub cast_shadow: bool,
+    /// Half-extent in meters for `gpu::Renderer::render`'s single shadow map (`0.0` = auto-fit).
+    pub shadow_extent: f32,
+    /// Angular source radius for penumbra / PCSS / contact shadows in `LightingPipeline`.
+    pub source_radius: f32,
 }
 impl DirectionalLight {
     pub fn new(color: Vec3, intensity: f32) -> Self {
-        Self { color, intensity }
+        Self {
+            color,
+            intensity,
+            target: Vec3::ZERO,
+            cast_shadow: false,
+            shadow_extent: 0.0,
+            source_radius: 1.0,
+        }
+    }
+    pub fn with_target(mut self, target: Vec3) -> Self {
+        self.target = target;
+        self
+    }
+    pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+    pub fn with_shadow_extent(mut self, half_extent: f32) -> Self {
+        self.shadow_extent = half_extent.max(0.0);
+        self
+    }
+    pub fn with_source_radius(mut self, source_radius: f32) -> Self {
+        self.source_radius = source_radius.max(0.0);
+        self
+    }
+    /// First visible [`DirectionalLight`] in a clean scene along with its world transform.
+    pub fn primary_from_scene(scene: &Scene) -> Option<(Affine3A, Self)> {
+        scene
+            .iter::<Self>()
+            .find_map(|(id, sun)| Some((*scene.slot_visible_world(id)?, *sun)))
     }
 }
+
 /// Ambient light that fades from `sky_color` on surfaces facing up to
 /// `ground_color` on surfaces facing down, like three.js `HemisphereLight`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +70,104 @@ impl HemisphereLight {
         }
     }
 }
+
+/// Omnidirectional local light matching three.js `PointLight(color, intensity, distance, decay)`.
+///
+/// Extracted by `LightingPipeline`'s Forward+ froxel grid alongside `LocalLight`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLight {
+    pub color: Vec3,
+    pub intensity: f32,
+    /// Maximum range in meters (`0.0` = automatic energy-based cutoff for froxel culling).
+    pub distance: f32,
+    /// Radial decay exponent (`2.0` = physically based inverse-square, default).
+    pub decay: f32,
+}
+impl Default for PointLight {
+    fn default() -> Self {
+        Self::new(Vec3::ONE, 1.0, 0.0)
+    }
+}
+impl PointLight {
+    pub fn new(color: Vec3, intensity: f32, distance: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            distance: distance.max(0.0),
+            decay: 2.0,
+        }
+    }
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay.max(0.0);
+        self
+    }
+    /// Effective finite culling radius in meters (explicit `distance` or energy-derived when `0`).
+    #[inline]
+    pub fn effective_radius(&self) -> f32 {
+        if self.distance > 0.0 {
+            self.distance.max(0.05)
+        } else {
+            let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
+            (energy * 100.0).sqrt().clamp(1.0, 500.0)
+        }
+    }
+}
+
+/// Directional cone spotlight matching three.js `SpotLight(color, intensity, distance, angle, penumbra, decay)`.
+///
+/// Shines along local `-Z` unless [`SpotLight::target`] is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotLight {
+    pub color: Vec3,
+    pub intensity: f32,
+    /// Maximum range in meters (`0.0` = automatic energy-based cutoff for froxel culling).
+    pub distance: f32,
+    /// Outer cone half-angle in radians (clamped to `(0.02, PI / 2 - 0.01)`).
+    pub angle: f32,
+    /// Soft cone edge fraction in `[0, 1]` (`0` = sharp edge, `1` = full inner falloff).
+    pub penumbra: f32,
+    /// Radial decay exponent (`2.0` = physically based inverse-square, default).
+    pub decay: f32,
+    /// Optional world-space target point; when `None`, shines along the node's local `-Z`.
+    pub target: Option<Vec3>,
+}
+impl Default for SpotLight {
+    fn default() -> Self {
+        Self::new(Vec3::ONE, 1.0, 0.0, std::f32::consts::FRAC_PI_3, 0.2)
+    }
+}
+impl SpotLight {
+    pub fn new(color: Vec3, intensity: f32, distance: f32, angle: f32, penumbra: f32) -> Self {
+        Self {
+            color,
+            intensity,
+            distance: distance.max(0.0),
+            angle: angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01),
+            penumbra: penumbra.clamp(0.0, 1.0),
+            decay: 2.0,
+            target: None,
+        }
+    }
+    pub fn with_target(mut self, target: Vec3) -> Self {
+        self.target = Some(target);
+        self
+    }
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay.max(0.0);
+        self
+    }
+    /// Effective finite culling radius in meters (explicit `distance` or energy-derived when `0`).
+    #[inline]
+    pub fn effective_radius(&self) -> f32 {
+        if self.distance > 0.0 {
+            self.distance.max(0.05)
+        } else {
+            let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
+            (energy * 100.0).sqrt().clamp(1.0, 500.0)
+        }
+    }
+}
+
 impl Light {
     /// No light at all: what a scene without light objects renders with.
     pub const BLACK: Self = Self {
@@ -40,23 +176,19 @@ impl Light {
         sky: Vec3::ZERO,
         ground: Vec3::ZERO,
     };
-    /// The first visible [`DirectionalLight`] and [`HemisphereLight`] of a clean
-    /// scene (see [`Scene::update_world`]). A light at the origin shines straight down.
+    /// Primary visible [`DirectionalLight`] (aimed toward [`DirectionalLight::target`])
+    /// and the sum of all visible [`HemisphereLight`]s in a clean scene.
     pub fn from_scene(scene: &Scene) -> Self {
         let mut light = Self::BLACK;
-        if let Some((world, sun)) = scene
-            .iter::<DirectionalLight>()
-            .find_map(|(id, sun)| Some((scene.slot_visible_world(id)?, sun)))
-        {
-            light.direction = Vec3::from(world.translation).normalize_or(Vec3::Y);
+        if let Some((world, sun)) = DirectionalLight::primary_from_scene(scene) {
+            light.direction = (Vec3::from(world.translation) - sun.target).normalize_or(Vec3::Y);
             light.radiance = sun.color * sun.intensity;
         }
-        if let Some(sky) = scene
-            .iter::<HemisphereLight>()
-            .find_map(|(id, sky)| scene.slot_visible_world(id).map(|_| sky))
-        {
-            light.sky = sky.sky_color * sky.intensity;
-            light.ground = sky.ground_color * sky.intensity;
+        for (id, sky) in scene.iter::<HemisphereLight>() {
+            if scene.slot_visible_world(id).is_some() {
+                light.sky += sky.sky_color * sky.intensity;
+                light.ground += sky.ground_color * sky.intensity;
+            }
         }
         light
     }

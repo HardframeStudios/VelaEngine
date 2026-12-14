@@ -9,6 +9,9 @@ use glam::{Vec2, Vec3};
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
     pub object: Object,
+    /// Instance index (position in [`RenderList::instances`] / [`RenderList::cloud_instances`],
+    /// or per-[`crate::three::InstancedMesh`] instance index in [`crate::three::Raycaster::intersect_scene`]).
+    pub instance: usize,
     /// Original triangle index in the source geometry (remapped through
     /// [`crate::clusters::Clusters::source_triangles`] when clustered/virtualized),
     /// or sphere index for [`crate::cloud::SphereCloud`] hits.
@@ -219,6 +222,7 @@ pub struct PickRay {
     pub world_start: Vec3,
     pub world_ray: Vec3,
     pub object: Object,
+    pub instance: usize,
 }
 
 /// Exact scalar two-sided Möller–Trumbore test for one triangle.
@@ -259,6 +263,7 @@ pub fn pick_triangle_scalar(
             .map_or(raw_triangle, |orig| orig as usize);
         *hit = Some(Hit {
             object: ray.object,
+            instance: ray.instance,
             triangle,
             raw_triangle,
             position: ray.world_start + t * ray.world_ray,
@@ -663,6 +668,7 @@ impl RenderList {
                     world_start: start,
                     world_ray: ray,
                     object: self.objects[index as usize],
+                    instance: index as usize,
                 };
                 if let Some(clusters) = clusters {
                     let boxes = clusters.boxes();
@@ -745,6 +751,7 @@ impl RenderList {
                         let w_radius = r * inst.scale().abs();
                         hit = Some(Hit {
                             object: self.cloud_objects[index as usize],
+                            instance: index as usize,
                             triangle: idx,
                             raw_triangle: idx,
                             position: start + t * ray,

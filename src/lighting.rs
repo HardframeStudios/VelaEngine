@@ -56,6 +56,10 @@ pub struct LightingPipeline {
     pub extractor: SceneLightingExtractor,
     pub settings: LightingSettings,
     pub sun_radius: f32,
+    /// Lazily constructed QAVR sphere-cloud renderer used when a scene has [`crate::cloud::SphereCloud`]s.
+    pub cloud: Option<crate::gpu::CloudRenderer>,
+    /// True when [`Self::encode_clouds`] encoded active sphere-cloud draws for the current frame.
+    pub cloud_active: bool,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
 }
@@ -119,6 +123,8 @@ impl LightingPipeline {
             extractor: SceneLightingExtractor::new(),
             settings: LightingSettings::default(),
             sun_radius: SunLight::default().source_radius,
+            cloud: None,
+            cloud_active: false,
             frame_clip: glam::Mat4::IDENTITY,
         }
     }
@@ -171,20 +177,105 @@ impl LightingPipeline {
             .capture(scene, camera, width, height)
             .map_err(RenderError::from)
             .and_then(|()| {
-                let sun = sun_from_light(Light::from_scene(scene), self.sun_radius);
+                let light = Light::from_scene(scene);
+                let default_r = SunLight::default().source_radius;
+                let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
+                    self.sun_radius,
+                    |(_, s)| {
+                        if (self.sun_radius - default_r).abs() > 1e-6
+                            && (s.source_radius - default_r).abs() <= 1e-6
+                        {
+                            self.sun_radius
+                        } else {
+                            s.source_radius
+                        }
+                    },
+                );
+                let sun = sun_from_light(light, radius);
                 extractor.extract(scene, &list, sun, &settings, width, height);
-                Ok(self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?)
+                self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
+                Ok(light)
             });
-        if prepared.is_ok() {
+        let mut cloud_res = Ok(());
+        if let Ok(light) = prepared {
             let mut encoder = self
                 .renderer
                 .device
                 .create_command_encoder(&Default::default());
-            self.encode(&mut encoder, target, &mut extractor, scene.background);
-            queue.submit([encoder.finish()]);
+            cloud_res = self
+                .encode_clouds(queue, &mut encoder, &list, light, [width, height])
+                .map_err(RenderError::from);
+            if cloud_res.is_ok() {
+                self.encode(&mut encoder, target, &mut extractor, scene.background);
+                self.draw_clouds(&mut encoder, target);
+                queue.submit([encoder.finish()]);
+            }
         }
         (self.list, self.extractor) = (list, extractor);
-        prepared
+        prepared.map(|_| ()).and(cloud_res)
+    }
+
+    /// Encode QAVR sphere-cloud compute passes when `view` contains [`crate::cloud::SphereCloud`]s.
+    /// Zero-cost no-op when `view.has_clouds()` is `false`.
+    pub fn encode_clouds(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        view: &RenderList,
+        light: Light,
+        extent: [u32; 2],
+    ) -> Result<(), BufferTooLarge> {
+        if !view.has_clouds() {
+            self.cloud_active = false;
+            return Ok(());
+        }
+        let cloud = self.cloud.get_or_insert_with(|| {
+            crate::gpu::CloudRenderer::new(&self.renderer.device, self.renderer.surface_format)
+        });
+        cloud.encode(
+            queue,
+            encoder,
+            crate::gpu::CloudEncode {
+                list: view,
+                light,
+                width: extent[0],
+                height: extent[1],
+            },
+        )?;
+        self.cloud_active = cloud.active_batches > 0;
+        Ok(())
+    }
+
+    /// Composite previously encoded sphere clouds over `target` using the pipeline's depth buffer.
+    pub fn draw_clouds(&self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        if !self.cloud_active {
+            return;
+        }
+        let Some(cloud) = &self.cloud else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("vela-lighting clouds"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: self.renderer.depth_view(),
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        cloud.draw(&mut pass);
     }
 
     pub fn depth_view(&self) -> &w::TextureView {

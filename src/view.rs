@@ -1,12 +1,13 @@
 //! Backend-neutral, owned snapshots. Nothing in the extracted list borrows the
 //! scene. Multiple cameras (or a renderer thread) can keep independent lists.
 use crate::{
-    cloud::{self, CloudInstance, SphereCloud},
+    cloud::{CloudInstance, SphereCloud},
     clusters::{ClusterCull, Clusters},
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
     simd,
     store::{Column, KeyMap},
+    three::InstancedMesh,
 };
 use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::{collections::HashMap, fmt, ops::Range};
@@ -23,6 +24,13 @@ pub enum Projection {
     },
     Orthographic {
         height: f32,
+    },
+    /// Asymmetric orthographic bounds matching three.js `OrthographicCamera(left, right, top, bottom, near, far)`.
+    OrthographicOffCenter {
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
     },
 }
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +66,25 @@ impl Camera {
             ..Self::perspective(0., near, far)
         }
     }
+    /// Asymmetric orthographic camera matching three.js `OrthographicCamera(left, right, top, bottom, near, far)`.
+    pub fn orthographic_off_center(
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
+        near: f32,
+        far: f32,
+    ) -> Self {
+        Self {
+            projection: Projection::OrthographicOffCenter {
+                left,
+                right,
+                top,
+                bottom,
+            },
+            ..Self::perspective(0., near, far)
+        }
+    }
     /// Finite reverse-Z (near = 1, far = 0) for WebGPU, Vulkan and Metal.
     pub fn projection_matrix(&self, aspect: f32) -> Result<Mat4, ViewError> {
         let (n, f) = (self.near, self.far);
@@ -71,25 +98,53 @@ impl Camera {
         {
             return Err(ViewError::InvalidCamera);
         }
-        let (y, z, w, t, b) = match self.projection {
-            Projection::Perspective { fov } if fov > 0. && fov < 180. => (
-                1. / (fov.to_radians() * 0.5).tan(),
-                n / (f - n),
-                -1.,
-                n * (f / (f - n)),
-                0.,
-            ),
+        let matrix = match self.projection {
+            Projection::Perspective { fov } if fov > 0. && fov < 180. => {
+                let y = 1. / (fov.to_radians() * 0.5).tan();
+                Mat4::from_cols(
+                    Vec4::X * (y / aspect),
+                    Vec4::Y * y,
+                    Vec4::new(0., 0., n / (f - n), -1.),
+                    Vec4::new(0., 0., n * (f / (f - n)), 0.),
+                )
+            }
             Projection::Orthographic { height } if height > 0. && height.is_finite() => {
-                (2. / height, 1. / (f - n), 0., f / (f - n), 1.)
+                let y = 2. / height;
+                Mat4::from_cols(
+                    Vec4::X * (y / aspect),
+                    Vec4::Y * y,
+                    Vec4::new(0., 0., 1. / (f - n), 0.),
+                    Vec4::new(0., 0., f / (f - n), 1.),
+                )
+            }
+            Projection::OrthographicOffCenter {
+                left,
+                right,
+                top,
+                bottom,
+            } if left.is_finite()
+                && right.is_finite()
+                && top.is_finite()
+                && bottom.is_finite()
+                && right != left
+                && top != bottom =>
+            {
+                let inv_w = 1. / (right - left);
+                let inv_h = 1. / (top - bottom);
+                Mat4::from_cols(
+                    Vec4::new(2. * inv_w, 0., 0., 0.),
+                    Vec4::new(0., 2. * inv_h, 0., 0.),
+                    Vec4::new(0., 0., 1. / (f - n), 0.),
+                    Vec4::new(
+                        -(right + left) * inv_w,
+                        -(top + bottom) * inv_h,
+                        f / (f - n),
+                        1.,
+                    ),
+                )
             }
             _ => return Err(ViewError::InvalidCamera),
         };
-        let matrix = Mat4::from_cols(
-            Vec4::X * (y / aspect),
-            Vec4::Y * y,
-            Vec4::new(0., 0., z, w),
-            Vec4::new(0., 0., t, b),
-        );
         if !matrix.is_finite() || matrix.determinant() == 0. {
             return Err(ViewError::InvalidCamera);
         }
@@ -222,6 +277,7 @@ pub struct RenderList {
     pub scene_id: u32,
     pub graph_epoch: u64,
     pub mesh_epoch: u64,
+    pub instanced_epoch: u64,
     pub clip: Mat4,
     pub view: Affine3A,
     pub projection: Mat4,
@@ -284,6 +340,7 @@ impl RenderList {
             scene_id: self.scene_id,
             graph_epoch: self.graph_epoch,
             mesh_epoch: self.mesh_epoch,
+            instanced_epoch: self.instanced_epoch,
             clip: self.clip,
             view: self.view,
             projection: self.projection,
@@ -379,6 +436,34 @@ impl RenderList {
     ) -> Result<(), ViewError> {
         self.extract_filtered(scene, camera, width, height, false)
     }
+    /// Extract multiple camera views from one clean `Scene` concurrently across scoped threads.
+    pub fn extract_many(
+        scene: &Scene,
+        views: &mut [(&mut RenderList, Object, u32, u32)],
+    ) -> Result<(), ViewError> {
+        if scene.is_dirty() {
+            return Err(ViewError::DirtyScene);
+        }
+        if views.len() <= 1 {
+            if let Some((list, cam, w, h)) = views.first_mut() {
+                list.extract(scene, *cam, *w, *h)?;
+            }
+            return Ok(());
+        }
+        let mut results: Vec<Result<(), ViewError>> = vec![Ok(()); views.len()];
+        std::thread::scope(|scope| {
+            for ((list, cam, w, h), out) in views.iter_mut().zip(results.iter_mut()) {
+                let (cam, w, h) = (*cam, *w, *h);
+                scope.spawn(move || {
+                    *out = list.extract(scene, cam, w, h);
+                });
+            }
+        });
+        for res in results {
+            res?;
+        }
+        Ok(())
+    }
     /// Extract only meshes with `Mesh::cast_shadows == true` for core shadow-map passes.
     pub fn extract_casters(
         &mut self,
@@ -418,9 +503,15 @@ impl RenderList {
             return Err(ViewError::InvalidCamera);
         }
         let perspective = matches!(cam.projection, Projection::Perspective { .. });
+        let meshes_col = scene.components.get::<Mesh>();
+        let instanced_col = scene
+            .components
+            .get::<InstancedMesh>()
+            .filter(|c| !c.ids.is_empty());
         self.scene_id = scene.id.get();
         self.graph_epoch = scene.graph.epoch;
-        self.mesh_epoch = scene.components.get::<Mesh>().map_or(0, |m| m.epoch);
+        self.mesh_epoch = meshes_col.map_or(0, |m| m.epoch);
+        self.instanced_epoch = instanced_col.map_or(0, |c| c.epoch);
         self.clip = clip;
         self.view = view_affine;
         self.projection = projection;
@@ -441,11 +532,13 @@ impl RenderList {
         self.stats = ViewStats::default();
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let planes = [w + x, w - x, w + y, w - y, z, w - z];
-        if let Some(meshes) = scene.components.get::<Mesh>() {
-            if meshes.ids.len() > u32::MAX as usize {
+        if meshes_col.is_some() || instanced_col.is_some() {
+            let considered = meshes_col.map_or(0, |m| m.ids.len())
+                + instanced_col.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
+            if considered > u32::MAX as usize {
                 return Err(ViewError::TooManyInstances);
             }
-            self.stats.considered = meshes.ids.len();
+            self.stats.considered = considered;
             self.stats.refreshed = self.table.sync(scene);
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             self.visible.reserve(found);
@@ -463,7 +556,13 @@ impl RenderList {
                 perspective,
                 casters_only,
             };
-            self.classify(&ctx, meshes);
+            if self.table.instanced_meta.is_empty() {
+                if let Some(meshes) = meshes_col {
+                    self.classify(&ctx, meshes);
+                }
+            } else {
+                self.classify_with_instanced(&ctx, meshes_col, instanced_col);
+            }
             let mut offset = 0;
             if self.partial.is_empty() {
                 for b in &mut self.batches {
@@ -489,16 +588,26 @@ impl RenderList {
             self.objects.resize(self.visible.len(), camera);
             self.rows.resize(self.visible.len(), 0);
             if self.partial.is_empty() {
-                for &(batch, i) in &self.visible {
-                    let end = &mut self.batches[batch].instances.end;
-                    let dst = *end as usize;
-                    *end += 1;
-                    self.objects[dst] = meshes.ids[i];
-                    self.rows[dst] = i as u32;
-                    self.instances[dst] = self.table.instances[i];
+                if self.table.instanced_meta.is_empty() {
+                    if let Some(meshes) = meshes_col {
+                        for &(batch, i) in &self.visible {
+                            let end = &mut self.batches[batch].instances.end;
+                            let dst = *end as usize;
+                            *end += 1;
+                            self.objects[dst] = meshes.ids[i];
+                            self.rows[dst] = i as u32;
+                            self.instances[dst] = self.table.instances[i];
+                        }
+                    }
+                } else {
+                    self.place_whole_with_instanced(meshes_col, camera);
+                }
+            } else if self.table.instanced_meta.is_empty() {
+                if let Some(meshes) = meshes_col {
+                    self.place_with_clusters(meshes);
                 }
             } else {
-                self.place_with_clusters(meshes);
+                self.place_with_clusters_instanced(meshes_col, camera);
             }
         } else {
             self.table.sync(scene);
@@ -506,113 +615,12 @@ impl RenderList {
             self.rows.clear();
             self.instances.clear();
         }
-        if let Some(clouds) = scene.components.get::<SphereCloud>() {
-            if clouds.ids.len() > u32::MAX as usize {
-                return Err(ViewError::TooManyInstances);
-            }
-            let mut last = (usize::MAX, 0usize);
-            for (i, (&id, c)) in clouds.ids.iter().zip(&clouds.values).enumerate() {
-                self.stats.spheres_considered += c.spheres().len();
-                if c.layers & cam.layers == 0 || c.spheres().is_empty() {
-                    continue;
-                }
-                let Some(&model) = scene.slot_visible_world(id) else {
-                    continue;
-                };
-                if !model.is_finite() || model.matrix3.determinant() == 0. {
-                    continue;
-                }
-                if c.bounds().half_size.max_element() > 0.0
-                    && !in_frustum(c.bounds().transformed(model), &planes)
-                {
-                    continue;
-                }
-                let key = c.key();
-                let batch = if last.0 == key {
-                    last.1
-                } else {
-                    let b = *self.cloud_groups.entry(key).or_insert_with(|| {
-                        self.cloud_batches.push(CloudBatch {
-                            cloud: c.clone(),
-                            instances: 0..0,
-                        });
-                        self.cloud_batches.len() - 1
-                    });
-                    last = (key, b);
-                    b
-                };
-                self.cloud_batches[batch].instances.end += 1;
-                self.cloud_visible.push((batch, i));
-            }
-            let mut offset = 0u32;
-            for b in &mut self.cloud_batches {
-                let count = b.instances.end;
-                b.instances = offset..offset;
-                offset += count;
-            }
-            self.cloud_instances
-                .resize(self.cloud_visible.len(), CloudInstance::default());
-            self.cloud_objects.resize(self.cloud_visible.len(), camera);
-            for &(batch, i) in &self.cloud_visible {
-                let end = &mut self.cloud_batches[batch].instances.end;
-                let id = clouds.ids[i];
-                let dst = *end as usize;
-                *end += 1;
-                self.cloud_objects[dst] = id;
-                if let Some(&world) = scene.slot_world(id) {
-                    self.cloud_instances[dst] = CloudInstance::from_affine(world);
-                }
-            }
-            self.stats.cloud_instances_visible = self.cloud_visible.len();
-            let norm_planes = cloud::normalize_planes(&planes);
-            for b in &self.cloud_batches {
-                let n_inst = b.instances.len();
-                let spheres = b.cloud.spheres();
-                if n_inst.saturating_mul(spheres.len()) <= 4096 {
-                    let mut vis = 0usize;
-                    for inst_idx in b.instances.clone() {
-                        let inst = self.cloud_instances[inst_idx as usize];
-                        let scale = inst.scale().abs();
-                        if inst.position() == Vec3::ZERO
-                            && inst.quat() == glam::Quat::IDENTITY
-                            && (inst.scale() - 1.0).abs() < 1e-6
-                        {
-                            let mut kept = Vec::new();
-                            cloud::extract_cloud(
-                                &b.cloud,
-                                Affine3A::IDENTITY,
-                                1.0,
-                                &norm_planes,
-                                &mut kept,
-                            );
-                            vis += kept.len();
-                        } else {
-                            for s in spheres {
-                                let r = s.outer_radius() * scale;
-                                if r > 0.0
-                                    && cloud::sphere_in_frustum(
-                                        inst.transform_point(s.center_vec()),
-                                        r,
-                                        &norm_planes,
-                                    )
-                                {
-                                    vis += 1;
-                                }
-                            }
-                        }
-                    }
-                    self.stats.spheres_visible += vis;
-                } else {
-                    self.stats.spheres_visible += n_inst * spheres.len();
-                }
-            }
-        } else {
-            self.cloud_instances.clear();
-            self.cloud_objects.clear();
-        }
-        Ok(())
+        self.extract_clouds(scene, camera, cam.layers, &planes)
     }
 }
+
+#[path = "view_extract.rs"]
+pub mod extract;
 
 #[path = "view_pick.rs"]
 pub mod pick;

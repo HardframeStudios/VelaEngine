@@ -1,0 +1,35 @@
+diff --git a/src/dag_hierarchy.rs b/src/dag_hierarchy.rs
+index ad66036..1c4bbeb 100644
+--- a/src/dag_hierarchy.rs
++++ b/src/dag_hierarchy.rs
+@@ -97,6 +97,7 @@ pub fn simplify_one_group(
+                 let cv = ctx.pos_remap[gi as usize];
+                 let v = ctx.vertices[gi as usize];
+                 let mut h = (cv.wrapping_mul(0x9E37_79B9) as usize) & mask;
++                let mut seam = false;
+                 let lv = loop {
+                     let k_cur = ws.g_to_l_keys[h];
+                     if k_cur == cv {
+@@ -106,6 +107,10 @@ pub fn simplify_one_group(
+                         {
+                             break cand;
+                         }
++                        // AUDIT PoC fix A: a normal seam splits one position into several local
++                        // vertices; lock every copy so the two sides cannot move apart.
++                        ws.local_locked[cand as usize] = true;
++                        seam = true;
+                     } else if k_cur == u32::MAX {
+                         let next_idx = ws.local_pos.len();
+                         let next = next_idx as u32;
+@@ -115,9 +120,9 @@ pub fn simplify_one_group(
+                         ws.local_nrm
+                             .push(Vec3::from(v.normal).normalize_or(Vec3::Y));
+                         ws.local_locked
+-                            .push(!ctx.unlock_all && ctx.locked_canon[cv as usize]);
++                            .push(seam || (!ctx.unlock_all && ctx.locked_canon[cv as usize]));
+                         ws.local_open
+-                            .push(!ctx.unlock_all && ctx.open_canon[cv as usize]);
++                            .push(ctx.open_canon[cv as usize]); // AUDIT PoC fix B: keep open borders in the root merge
+                         ws.local_rep.push(next);
+                         ws.local_quadrics.push(Quadric::default());
+                         if next_idx < ws.local_vtris.len() {

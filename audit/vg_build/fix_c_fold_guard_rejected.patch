@@ -1,0 +1,19 @@
+diff --git a/src/dag_simplify.rs b/src/dag_simplify.rs
+index 2f90eec..c54b443 100644
+--- a/src/dag_simplify.rs
++++ b/src/dag_simplify.rs
+@@ -632,6 +632,14 @@ pub fn can_collapse_topological(ws: &SimplifyWorkspace, u: usize, v: usize, p_op
+             if d <= 0.0 || d * d < 0.04 * len2 {
+                 return false;
+             }
++            // AUDIT PoC fix C: also refuse to turn a triangle past 90 degrees from its normal at
++            // the start of this group's simplification (stops step-by-step 78-degree drift).
++            let ot = ws.orig_tris[ti];
++            let o0 = ws.orig_pos[ot[0] as usize];
++            let n0 = (ws.orig_pos[ot[1] as usize] - o0).cross(ws.orig_pos[ot[2] as usize] - o0);
++            if cross.dot(n0) <= 0.0 {
++                return false;
++            }
+         }
+     }
+     true

@@ -309,6 +309,7 @@ pub fn original_open_positions(geo: &Geometry, dag: &ClusterDag) -> HashSet<BitP
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct CutStats {
+    /// Number of clusters in the cut (printed through `Debug`).
     pub clusters: usize,
     pub tris: usize,
     /// Unmatched directed half-edges with at least one endpoint off the original open border.

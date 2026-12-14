@@ -1,0 +1,173 @@
+   Compiling vela v0.1.0 (/mnt/data1/projects/VelaEngine/.panefold/worktrees/audit-vg-build)
+311 | pub struct CutStats {
+312 |     pub clusters: usize,
+    Finished `release` profile [optimized] target(s) in 5.49s
+     Running audit/vg_build/audit_vg_build.rs (target/release/build/vela/5c6f39f677611afe/out/audit_vg_build-5c6f39f677611afe)
+running 4 tests
+test a_dag_invariants ... 
+== garden_ground(0,0) 56x56: 6272 tris, build 10.8 ms, 16 groups, 100 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:2 3:1 4:1 5:1 6:1 8:10
+  L0: groups     9 clusters     62 tris     6272 tris/cluster  101.2 verts/cluster   67.6 clusters<64 tris  21.0%
+  L1: groups     3 clusters     24 tris     2394 tris/cluster   99.8 verts/cluster   74.3 clusters<64 tris  20.8%
+  L2: groups     2 clusters      9 tris      906 tris/cluster  100.7 verts/cluster   82.0 clusters<64 tris  22.2%
+  L3: groups     1 clusters      4 tris      352 tris/cluster   88.0 verts/cluster   64.2 clusters<64 tris  25.0%
+  L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   80.0 clusters<64 tris   0.0%
+== garden_ground(12,12) 56x56: 6272 tris, build 9.3 ms, 15 groups, 95 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:2 2:1 4:1 7:1 8:10
+  L0: groups     8 clusters     57 tris     6272 tris/cluster  110.0 verts/cluster   73.6 clusters<64 tris  15.8%
+  L1: groups     3 clusters     24 tris     2382 tris/cluster   99.2 verts/cluster   74.9 clusters<64 tris  20.8%
+  L2: groups     2 clusters      9 tris      901 tris/cluster  100.1 verts/cluster   79.2 clusters<64 tris  22.2%
+  L3: groups     1 clusters      4 tris      350 tris/cluster   87.5 verts/cluster   62.0 clusters<64 tris  25.0%
+  L4: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   80.0 clusters<64 tris   0.0%
+== garden_outcrop(seed 0) 40x40: 3200 tris, build 4.2 ms, 8 groups, 46 clusters, 4 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 4:2 5:1 8:4
+  L0: groups     4 clusters     29 tris     3200 tris/cluster  110.3 verts/cluster   75.2 clusters<64 tris  13.8%
+  L1: groups     2 clusters     12 tris     1213 tris/cluster  101.1 verts/cluster   73.1 clusters<64 tris  25.0%
+  L2: groups     1 clusters      4 tris      458 tris/cluster  114.5 verts/cluster   87.0 clusters<64 tris   0.0%
+  L3: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   73.0 clusters<64 tris   0.0%
+== garden_outcrop(seed 41.1) 40x40: 3200 tris, build 3.9 ms, 10 groups, 48 clusters, 4 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:3 4:1 5:1 8:4
+  L0: groups     6 clusters     30 tris     3200 tris/cluster  106.7 verts/cluster   73.2 clusters<64 tris  20.0%
+  L1: groups     2 clusters     13 tris     1220 tris/cluster   93.8 verts/cluster   69.3 clusters<64 tris  30.8%
+  L2: groups     1 clusters      4 tris      463 tris/cluster  115.8 verts/cluster   81.2 clusters<64 tris   0.0%
+  L3: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   73.0 clusters<64 tris   0.0%
+== terrain 300x300: 180000 tris, build 89.2 ms, 371 groups, 2729 clusters, 8 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 4; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:21 3:7 4:11 5:4 6:7 7:1 8:319
+  L0: groups   227 clusters   1662 tris   180000 tris/cluster  108.3 verts/cluster   76.2 clusters<64 tris  16.1%
+  L1: groups    86 clusters    645 tris    68214 tris/cluster  105.8 verts/cluster   87.3 clusters<64 tris  15.0%
+  L2: groups    34 clusters    248 tris    26278 tris/cluster  106.0 verts/cluster  101.5 clusters<64 tris  15.7%
+  L3: groups    13 clusters    101 tris    11119 tris/cluster  110.1 verts/cluster  113.9 clusters<64 tris   6.9%
+  L4: groups     6 clusters     42 tris     4665 tris/cluster  111.1 verts/cluster  118.7 clusters<64 tris   4.8%
+  L5: groups     3 clusters     22 tris     2115 tris/cluster   96.1 verts/cluster  102.5 clusters<64 tris  22.7%
+  L6: groups     1 clusters      8 tris      822 tris/cluster  102.8 verts/cluster  104.6 clusters<64 tris  12.5%
+  L7: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   76.0 clusters<64 tris   0.0%
+== sphere r2.5 48x32: 2976 tris, build 3.9 ms, 8 groups, 45 clusters, 4 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 4:3 8:4
+  L0: groups     4 clusters     28 tris     2976 tris/cluster  106.3 verts/cluster   73.2 clusters<64 tris  17.9%
+  L1: groups     2 clusters     12 tris     1134 tris/cluster   94.5 verts/cluster   70.1 clusters<64 tris  25.0%
+  L2: groups     1 clusters      4 tris      428 tris/cluster  107.0 verts/cluster   78.5 clusters<64 tris   0.0%
+  L3: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
+== flat-shaded outcrop(seed 0): 3200 tris, build 3.8 ms, 10 groups, 58 clusters, 4 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 3:1 6:2 8:5
+  L0: groups     5 clusters     38 tris     3200 tris/cluster   84.2 verts/cluster  252.6 clusters<64 tris   2.6%
+  L1: groups     3 clusters     13 tris     1213 tris/cluster   93.3 verts/cluster  130.0 clusters<64 tris  23.1%
+  L2: groups     1 clusters      6 tris      460 tris/cluster   76.7 verts/cluster  113.7 clusters<64 tris  33.3%
+  L3: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  162.0 clusters<64 tris   0.0%
+== flat-shaded sphere 32x24: 1472 tris, build 2.3 ms, 5 groups, 26 clusters, 3 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 1; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 7:1 8:2
+  L0: groups     3 clusters     18 tris     1472 tris/cluster   81.8 verts/cluster  245.3 clusters<64 tris   5.6%
+  L1: groups     1 clusters      7 tris      566 tris/cluster   80.9 verts/cluster   61.3 clusters<64 tris  42.9%
+  L2: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
+== hard-edged box 24x24/face: 6912 tris, build 7.7 ms, 17 groups, 100 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:4 4:1 7:1 8:10
+  L0: groups     9 clusters     60 tris     6912 tris/cluster  115.2 verts/cluster   78.4 clusters<64 tris   8.3%
+  L1: groups     4 clusters     25 tris     2622 tris/cluster  104.9 verts/cluster   82.4 clusters<64 tris  16.0%
+  L2: groups     2 clusters     10 tris      993 tris/cluster   99.3 verts/cluster   85.7 clusters<64 tris  10.0%
+  L3: groups     1 clusters      4 tris      375 tris/cluster   93.8 verts/cluster   91.8 clusters<64 tris  25.0%
+  L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  118.0 clusters<64 tris   0.0%
+== cards 64x64: 8192 tris, build 6.4 ms, 20 groups, 139 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:2 5:2 7:1 8:15
+  L0: groups    11 clusters     87 tris     8192 tris/cluster   94.2 verts/cluster  188.3 clusters<64 tris   1.1%
+  L1: groups     5 clusters     33 tris     3106 tris/cluster   94.1 verts/cluster  188.5 clusters<64 tris   3.0%
+  L2: groups     2 clusters     13 tris     1179 tris/cluster   90.7 verts/cluster  181.6 clusters<64 tris   7.7%
+  L3: groups     1 clusters      5 tris      447 tris/cluster   89.4 verts/cluster  179.4 clusters<64 tris  20.0%
+  L4: groups     1 clusters      1 tris      120 tris/cluster  120.0 verts/cluster  256.0 clusters<64 tris   0.0%
+ok
+test b_cut_cracks ... == garden_ground(0,0) 56x56: 44 cuts, tris 128..5821, cuts with cracks 16 (max 30 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+   worst cut at distance 6 R: 1 clusters, CutStats { clusters: 1, tris: 128, crack_half_edges: 30, dup_half_edges: 0, area: 120.52616283297539 }
+== garden_ground(12,12) 56x56: 44 cuts, tris 127..6272, cuts with cracks 16 (max 31 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+   worst cut at distance 6 R: 1 clusters, CutStats { clusters: 1, tris: 127, crack_half_edges: 31, dup_half_edges: 0, area: 119.54035145044327 }
+== garden_outcrop(seed 0) 40x40: 44 cuts, tris 458..3200, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== garden_outcrop(seed 41.1) 40x40: 44 cuts, tris 463..3115, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== terrain 300x300: 44 cuts, tris 6572..132141, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 4; LOD0-only crack half-edges 0
+== sphere r2.5 48x32: 44 cuts, tris 128..2976, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== flat-shaded outcrop(seed 0): 44 cuts, tris 128..3200, cuts with cracks 20 (max 953 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+   worst cut at distance 6 R: 13 clusters, CutStats { clusters: 13, tris: 1213, crack_half_edges: 953, dup_half_edges: 0, area: 9.340463863038735 }
+== flat-shaded sphere 32x24: 44 cuts, tris 128..1472, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== hard-edged box 24x24/face: 44 cuts, tris 128..6830, cuts with cracks 31 (max 261 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+   worst cut at distance 12 R: 5 clusters, CutStats { clusters: 5, tris: 453, crack_half_edges: 261, dup_half_edges: 0, area: 20.08669517891576 }
+== cards 64x64: 44 cuts, tris 120..8192, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+ok
+test c_error_honesty ... == garden_ground(0,0) 56x56: 15 groups sampled; H(members->outputs)/error median 1.12 p90 1.58 max 38.95; H(outputs->members)/error median 1.15 p90 1.46 max 1.54; H/local-error median 1.39 p90 1.90; groups with H>error 10 (66.7%), H>2*error 1
+   worst group 1 (lod 3): H(m->o) 1.2544e0 H(o->m) 1.5622e-2 claimed error 3.2202e-2 ratio 38.95
+== garden_ground(12,12) 56x56: 14 groups sampled; H(members->outputs)/error median 1.15 p90 1.48 max 51.31; H(outputs->members)/error median 1.15 p90 1.40 max 1.52; H/local-error median 1.34 p90 1.87; groups with H>error 9 (64.3%), H>2*error 1
+   worst group 1 (lod 3): H(m->o) 1.6923e0 H(o->m) 1.4330e-2 claimed error 3.2982e-2 ratio 51.31
+== garden_outcrop(seed 0) 40x40: 7 groups sampled; H(members->outputs)/error median 0.82 p90 0.99 max 2.36; H(outputs->members)/error median 0.53 p90 0.89 max 0.94; H/local-error median 0.95 p90 1.09; groups with H>error 1 (14.3%), H>2*error 1
+   worst group 1 (lod 2): H(m->o) 4.8328e-1 H(o->m) 6.1110e-2 claimed error 2.0481e-1 ratio 2.36
+== garden_outcrop(seed 41.1) 40x40: 9 groups sampled; H(members->outputs)/error median 1.08 p90 1.32 max 2.23; H(outputs->members)/error median 0.31 p90 0.87 max 1.04; H/local-error median 1.08 p90 1.32; groups with H>error 5 (55.6%), H>2*error 1
+   worst group 1 (lod 2): H(m->o) 5.8007e-1 H(o->m) 6.7485e-2 claimed error 2.5991e-1 ratio 2.23
+== terrain 300x300: 370 groups sampled; H(members->outputs)/error median 1.19 p90 1.59 max 2.38; H(outputs->members)/error median 1.22 p90 1.66 max 2.38; H/local-error median 1.36 p90 1.72; groups with H>error 245 (66.2%), H>2*error 5
+   worst group 186 (lod 0): H(m->o) 2.3842e-5 H(o->m) 2.3842e-5 claimed error 1.0000e-5 ratio 2.38
+== sphere r2.5 48x32: 7 groups sampled; H(members->outputs)/error median 1.14 p90 1.27 max 1.28; H(outputs->members)/error median 1.03 p90 1.19 max 1.25; H/local-error median 1.28 p90 1.38; groups with H>error 4 (57.1%), H>2*error 0
+   worst group 6 (lod 0): H(m->o) 1.6849e-2 H(o->m) 1.5720e-2 claimed error 1.3202e-2 ratio 1.28
+== flat-shaded outcrop(seed 0): 9 groups sampled; H(members->outputs)/error median 45.00 p90 91.59 max 117.37; H(outputs->members)/error median 2.23 p90 5.34 max 14.99; H/local-error median 45.00 p90 91.59; groups with H>error 9 (100.0%), H>2*error 9
+   worst group 8 (lod 0): H(m->o) 5.7682e-1 H(o->m) 2.2129e-2 claimed error 4.9144e-3 ratio 117.37
+== flat-shaded sphere 32x24: 4 groups sampled; H(members->outputs)/error median 1.20 p90 1.38 max 1.38; H(outputs->members)/error median 1.18 p90 1.38 max 1.38; H/local-error median 1.38 p90 1.91; groups with H>error 2 (50.0%), H>2*error 0
+   worst group 3 (lod 0): H(m->o) 1.5309e-2 H(o->m) 1.5245e-2 claimed error 1.1061e-2 ratio 1.38
+== hard-edged box 24x24/face: 16 groups sampled; H(members->outputs)/error median 424.81 p90 980.67 max 1339.58; H(outputs->members)/error median 0.00 p90 0.56 max 0.96; H/local-error median 593.55 p90 980.67; groups with H>error 12 (75.0%), H>2*error 12
+   worst group 10 (lod 0): H(m->o) 1.3820e-1 H(o->m) 5.9605e-8 claimed error 1.0317e-4 ratio 1339.58
+== cards 64x64: 19 groups sampled; H(members->outputs)/error median 10.43 p90 15.22 max 18.94; H(outputs->members)/error median 0.00 p90 0.00 max 0.00; H/local-error median 15.12 p90 21.17; groups with H>error 19 (100.0%), H>2*error 19
+   worst group 13 (lod 0): H(m->o) 8.2706e0 H(o->m) 4.2716e-6 claimed error 4.3657e-1 ratio 18.94
+ok
+test m_level_uniform_cracks ... == garden_ground(0,0) 56x56: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9951A L2:0cr/0dup/145.9976A L3:0cr/0dup/146.0005A L4:30cr/0dup/120.5262A
+== garden_ground(12,12) 56x56: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9953A L2:0cr/0dup/145.9963A L3:0cr/0dup/145.9993A L4:31cr/0dup/119.5404A
+== garden_outcrop(seed 0) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:0cr/0dup/17.7263A L2:0cr/0dup/17.3777A L3:17cr/0dup/15.3902A
+== garden_outcrop(seed 41.1) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.9164A L1:0cr/0dup/17.8594A L2:0cr/0dup/17.4939A L3:17cr/0dup/15.7052A
+== terrain 300x300: fallback per level [0, 0, 0, 0, 0, 0, 0]
+   L0:0cr/0dup/3354311.6133A L1:0cr/0dup/3356896.4596A L2:0cr/0dup/3367366.7206A L3:0cr/2dup/3348775.9242A L4:0cr/2dup/3261249.1997A L5:0cr/2dup/3165743.8985A L6:0cr/2dup/3060639.6369A L7:19cr/2dup/2752138.1733A
+== sphere r2.5 48x32: fallback per level [0, 0, 0]
+   L0:0cr/0dup/78.3333A L1:0cr/0dup/78.2579A L2:0cr/0dup/78.0525A L3:0cr/0dup/77.5941A
+== flat-shaded outcrop(seed 0): fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:953cr/0dup/9.3405A L2:556cr/0dup/7.9850A L3:193cr/0dup/5.3224A
+== flat-shaded sphere 32x24: fallback per level [0, 0]
+   L0:0cr/0dup/12.4992A L1:0cr/0dup/12.4693A L2:0cr/0dup/12.3424A
+== hard-edged box 24x24/face: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/24.0000A L1:252cr/0dup/21.7552A L2:257cr/0dup/21.1884A L3:241cr/0dup/20.1297A L4:112cr/0dup/15.2855A
+== cards 64x64: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/3317.7605A L1:0cr/0dup/1257.9527A L2:0cr/0dup/477.5102A L3:0cr/0dup/181.0421A L4:0cr/0dup/48.6018A
+ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 6.09s

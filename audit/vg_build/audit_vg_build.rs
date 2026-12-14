@@ -47,6 +47,7 @@ fn meshes() -> Result<Vec<(String, Geometry)>> {
         unweld_flat(&Geometry::sphere_geometry(1.0, 32, 24)?)?,
     ));
     v.push(("hard-edged box 24x24/face".into(), hard_box(24)?));
+    v.push(("cards 64x64".into(), cards(64)?));
     Ok(v)
 }
 
@@ -108,7 +109,7 @@ fn a_dag_invariants() -> Result<()> {
                     par_missing += 1;
                 }
                 let pg = &dag.groups[p as usize];
-                if !(pg.error > gg.error) {
+                if pg.error.partial_cmp(&gg.error) != Some(std::cmp::Ordering::Greater) {
                     err_viol += 1;
                 }
                 let ex = sphere_excess(pg.sphere, gg.sphere);
@@ -257,7 +258,7 @@ fn b_cut_cracks() -> Result<()> {
                     crack_cuts += 1;
                     if s.crack_half_edges > max_crack {
                         max_crack = s.crack_half_edges;
-                        worst = Some((k, c.len(), s));
+                        worst = Some((k, s.clusters, s));
                     }
                 }
                 if s.dup_half_edges > 0 {
@@ -417,6 +418,8 @@ struct LevelProf {
     clusters_out: usize,
     fallback: u8,
     stuck_groups: usize,
+    locked_frac: f64,
+    open_frac: f64,
     ms_weld: f64,
     ms_open: f64,
     ms_group: f64,
@@ -461,6 +464,8 @@ fn profile_levels(geo: &Geometry, cfg: DagBuildConfig) -> (f64, Vec<LevelProf>, 
         let locked = dag::lock_group_boundaries(&groups, &cur, &remap, canon as usize);
         p.ms_lock = t.elapsed().as_secs_f64() * 1e3;
         p.groups = groups.len();
+        p.locked_frac = locked.iter().filter(|&&x| x).count() as f64 / f64::from(canon.max(1));
+        p.open_frac = open.iter().filter(|&&x| x).count() as f64 / f64::from(canon.max(1));
         let is_final = groups.len() == 1 && cur.len() <= target_g;
         let inp = LevelSimplifyInputs {
             cur_clusters: &cur,
@@ -589,8 +594,8 @@ fn f_build_perf() -> Result<()> {
             bytes.extend((geo.vertices().len() as u32).to_le_bytes());
             bytes.extend((geo.indices().len() as u32).to_le_bytes());
             for v in geo.vertices() {
-                for k in 0..3 {
-                    bytes.extend(v.position[k].to_le_bytes());
+                for c in v.position {
+                    bytes.extend(c.to_le_bytes());
                 }
             }
             for &i in geo.indices() {
@@ -672,6 +677,8 @@ fn g_lattice_idempotence() -> Result<()> {
     Ok(())
 }
 
+type EdgeOwners = std::collections::HashMap<(BitPos, BitPos), Vec<(usize, [Vec3; 3])>>;
+
 fn dag_hash(dag: &vela::dag::ClusterDag) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     let mut eat = |x: u32| {
@@ -730,8 +737,7 @@ fn i_duplicate_edges() -> Result<()> {
         ] {
             let eye = b.center + d.normalize() * (k * r);
             let c = cut(dag, eye, 935.0, 1e-3 * r);
-            let mut owners: std::collections::HashMap<(BitPos, BitPos), Vec<(usize, [Vec3; 3])>> =
-                std::collections::HashMap::with_capacity(c.len() * 400);
+            let mut owners: EdgeOwners = std::collections::HashMap::with_capacity(c.len() * 400);
             for &ci in &c {
                 for t in decode_cluster(dag, &dag.clusters[ci]) {
                     let p = t.map(bits);
@@ -948,14 +954,14 @@ fn l_parent_truncation_residency() -> Result<()> {
                     if !refines(g) || nr[g] {
                         continue;
                     }
-                    for ci in gg.first_cluster as usize
-                        ..(gg.first_cluster + gg.cluster_count as u32) as usize
-                    {
-                        let ch = dag.clusters[ci].generating_group;
+                    let first = gg.first_cluster as usize;
+                    let members = &dag.clusters[first..first + gg.cluster_count as usize];
+                    for (off, cl) in members.iter().enumerate() {
+                        let ch = cl.generating_group;
                         if ch != INVALID_GROUP && refines(ch as usize) && !nr[ch as usize] {
                             continue;
                         }
-                        drawn.push(ci);
+                        drawn.push(first + off);
                     }
                 }
                 drawn
@@ -983,5 +989,294 @@ fn l_parent_truncation_residency() -> Result<()> {
             control.1
         );
     }
+    Ok(())
+}
+
+/// Disconnected 2-triangle cards (foliage-like), `n` of them on a jittered grid.
+fn cards(n: u32) -> Result<Geometry> {
+    let mut verts = Vec::with_capacity((n * n * 4) as usize);
+    let mut idx = Vec::with_capacity((n * n * 6) as usize);
+    for j in 0..n {
+        for i in 0..n {
+            let c = Vec3::new(
+                i as f32,
+                noise(i as f32 * 0.37, j as f32 * 0.41) * 2.0,
+                j as f32,
+            );
+            let a = noise(i as f32 * 1.3, j as f32 * 0.7) * std::f32::consts::TAU;
+            let (s, co) = a.sin_cos();
+            let u = Vec3::new(co, 0.0, s) * 0.45;
+            let v = Vec3::Y * 0.9;
+            let nrm = u.cross(v).normalize_or(Vec3::Z);
+            let b = verts.len() as u32;
+            for p in [c - u, c + u, c + u + v, c - u + v] {
+                verts.push(Vertex::new(p, nrm));
+            }
+            idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+    }
+    Ok(Geometry::new(verts, idx)?)
+}
+
+/// M. Every DAG level is a complete re-mesh of the input, so the set of all clusters of one
+/// level must be crack-free on its own; the unlock-all fallback breaks that.
+#[test]
+fn m_level_uniform_cracks() -> Result<()> {
+    for (name, geo) in meshes()? {
+        let vg = geo.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        let allowed = original_open_positions(&geo, dag);
+        let (_, prof, _) = profile_levels(
+            &geo,
+            DagBuildConfig {
+                max_triangles: CLUSTER,
+                ..Default::default()
+            },
+        );
+        let fb: Vec<u8> = prof.iter().map(|p| p.fallback).collect();
+        let mut row = Vec::with_capacity(dag.max_lod as usize + 1);
+        for l in 0..=dag.max_lod {
+            let set: Vec<usize> = (0..dag.clusters.len())
+                .filter(|&ci| dag.clusters[ci].lod_level == l)
+                .collect();
+            let s = cut_stats(dag, &set, &allowed);
+            row.push(format!(
+                "L{l}:{}cr/{}dup/{:.4}A",
+                s.crack_half_edges, s.dup_half_edges, s.area
+            ));
+        }
+        println!("== {name}: fallback per level {fb:?}\n   {}", row.join(" "));
+    }
+    Ok(())
+}
+
+fn med_p(v: &mut [f64]) -> (f64, f64, f64) {
+    (pct(v, 0.1), pct(v, 0.5), pct(v, 0.9))
+}
+
+/// N. Level-0 phase micro-benchmarks on terrain 1500 (30 samples each, interleaved), allocation
+/// counts per call, the 8-worker cap and the static group chunking makespan.
+#[test]
+fn n_perf_phases() -> Result<()> {
+    let geo = terrain(1500)?;
+    let cfg = DagBuildConfig {
+        max_triangles: CLUSTER,
+        ..Default::default()
+    };
+    let bounds = geo.bounds();
+    let lattice = DyadicLattice::from_bounds(bounds);
+    let (cur, _r, _f) = dag::build_lod0_meshlets(geo.vertices(), geo.indices(), bounds, cfg);
+    let verts = geo.vertices().to_vec();
+    let (remap, canon) = dag::weld_positions(&verts, &lattice);
+    let open = dag::detect_open_border_verts(&cur, &remap, canon as usize);
+    let groups = dag::group_level_clusters(&cur, &remap, canon as usize, bounds, 8);
+    let locked = dag::lock_group_boundaries(&groups, &cur, &remap, canon as usize);
+    let samples = 30;
+    let (mut tw, mut to, mut tg, mut tl) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..samples {
+        let t = Instant::now();
+        let r = dag::weld_positions(&verts, &lattice);
+        tw.push(t.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(r);
+        let t = Instant::now();
+        let r = dag::detect_open_border_verts(&cur, &remap, canon as usize);
+        to.push(t.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(r);
+        let t = Instant::now();
+        let r = dag::group_level_clusters(&cur, &remap, canon as usize, bounds, 8);
+        tg.push(t.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(r);
+        let t = Instant::now();
+        let r = dag::lock_group_boundaries(&groups, &cur, &remap, canon as usize);
+        tl.push(t.elapsed().as_secs_f64() * 1e3);
+        std::hint::black_box(r);
+    }
+    let allocs = |f: &dyn Fn()| {
+        count_reset();
+        COUNT_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        f();
+        COUNT_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        count_read()
+    };
+    let ag = allocs(&|| {
+        std::hint::black_box(dag::group_level_clusters(
+            &cur,
+            &remap,
+            canon as usize,
+            bounds,
+            8,
+        ));
+    });
+    let al = allocs(&|| {
+        std::hint::black_box(dag::lock_group_boundaries(
+            &groups,
+            &cur,
+            &remap,
+            canon as usize,
+        ));
+    });
+    for (name, v, a) in [
+        ("weld_positions", &mut tw, None),
+        ("detect_open_border_verts", &mut to, None),
+        ("group_level_clusters", &mut tg, Some(ag)),
+        ("lock_group_boundaries", &mut tl, Some(al)),
+    ] {
+        let (p10, p50, p90) = med_p(v);
+        println!(
+            "L0 {name}: {samples} samples median {p50:.1} ms (p10 {p10:.1} p90 {p90:.1}); allocs/reallocs/bytes {a:?}"
+        );
+    }
+
+    // Worker cap: simplify level 0 with the shipped cap (8) vs all available cores, interleaved.
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mk = |w: usize| LevelSimplifyInputs {
+        cur_clusters: &cur,
+        level_verts: &verts,
+        pos_remap: &remap,
+        locked_canon: &locked,
+        open_canon: &open,
+        lattice: &lattice,
+        cfg,
+        workers: w,
+        max_t: 128,
+    };
+    let (mut t8, mut tn) = (Vec::new(), Vec::new());
+    let mut parity = true;
+    for _ in 0..15 {
+        let t = Instant::now();
+        let a = dag::simplify_level_groups(&groups, &mk(8), false, None);
+        t8.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        let b = dag::simplify_level_groups(&groups, &mk(avail), false, None);
+        tn.push(t.elapsed().as_secs_f64() * 1e3);
+        parity &= a.len() == b.len()
+            && a.iter().zip(&b).all(|(x, y)| {
+                x.local_error.to_bits() == y.local_error.to_bits()
+                    && x.vertices.len() == y.vertices.len()
+                    && x.clusters.len() == y.clusters.len()
+            });
+    }
+    let (a10, a50, a90) = med_p(&mut t8);
+    let (b10, b50, b90) = med_p(&mut tn);
+    println!(
+        "L0 simplify_level_groups: workers 8 median {a50:.1} ms (p10 {a10:.1} p90 {a90:.1}); workers {avail} median {b50:.1} ms (p10 {b10:.1} p90 {b90:.1}); x{:.2}; per-group outputs identical {parity}",
+        a50 / b50
+    );
+
+    // Static chunking makespan from per-group single-thread costs.
+    let mut cost = Vec::with_capacity(groups.len());
+    for g in groups.chunks(1) {
+        let t = Instant::now();
+        std::hint::black_box(dag::simplify_level_groups(g, &mk(1), false, None));
+        cost.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let total: f64 = cost.iter().sum();
+    for w in [8usize, 16] {
+        let chunk = cost.len().div_ceil(w);
+        let makespan = cost
+            .chunks(chunk)
+            .map(|c| c.iter().sum::<f64>())
+            .fold(0.0, f64::max);
+        println!(
+            "L0 static chunks, {w} workers: makespan {makespan:.1} ms vs ideal {:.1} ms ({:.2}x); per-group cost p50 {:.3} p99 {:.3} ms",
+            total / w as f64,
+            makespan / (total / w as f64),
+            pct(&mut cost.clone(), 0.5),
+            pct(&mut cost.clone(), 0.99)
+        );
+    }
+    Ok(())
+}
+
+/// O. Stuck groups vs mesh scale: grouping/meshlet scores mix vertex counts with world-unit
+/// distances (`shared * 4 - d * 0.5`, `- dist_sq * 0.05`).
+#[test]
+fn o_stuck_vs_scale() -> Result<()> {
+    let base = terrain(1000)?;
+    let scales: &[f32] = if std::env::var("AUDIT_ONE_SCALE").is_ok() {
+        &[1.0]
+    } else {
+        &[1.0, 0.01, 0.001]
+    };
+    for &s in scales {
+        let g = scaled(&base, s, Vec3::ZERO)?;
+        let (_, prof, root) = profile_levels(
+            &g,
+            DagBuildConfig {
+                max_triangles: CLUSTER,
+                ..Default::default()
+            },
+        );
+        let row: Vec<String> = prof
+            .iter()
+            .map(|p| {
+                format!(
+                    "L{}:x{:.2}/{}%stuck/{:.0}%locked",
+                    p.level,
+                    p.tris_out as f64 / p.tris_in.max(1) as f64,
+                    100 * p.stuck_groups / p.groups.max(1),
+                    100.0 * p.locked_frac
+                )
+            })
+            .collect();
+        let total: usize = prof.iter().map(|p| p.tris_in).sum();
+        println!(
+            "terrain 1000 x{s}: levels {} root clusters {root} sum tris over levels {total}\n   {}",
+            prof.len() + 1,
+            row.join(" ")
+        );
+    }
+    Ok(())
+}
+
+/// P. Parallel paths vs serial references: radix sort, sharded weld, sharded open-border scan.
+#[test]
+fn p_parallel_parity() -> Result<()> {
+    let mut x = 0x1234_5678_u32;
+    let mut items: Vec<(u32, u32)> = (0..1_000_000u32)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x & 0x3FFF_FFFF, i)
+        })
+        .collect();
+    let mut reference = items.clone();
+    reference.sort_by_key(|&(k, _)| k); // stable, like LSB radix
+    dag::radix_sort_morton(&mut items);
+    println!(
+        "radix_sort_morton 1M keys == stable sort: {}",
+        items == reference
+    );
+
+    let geo = terrain(400)?;
+    let lattice = DyadicLattice::from_bounds(geo.bounds());
+    let (par, pc) = dag::weld_positions(geo.vertices(), &lattice);
+    let (ser, sc) = dag::weld_positions_small(geo.vertices(), &lattice);
+    // Same partition <=> a bijection between canonical ids.
+    let mut map = vec![u32::MAX; pc as usize];
+    let mut same = pc == sc;
+    for (a, b) in par.iter().zip(&ser) {
+        let m = &mut map[*a as usize];
+        if *m == u32::MAX {
+            *m = *b;
+        } else if *m != *b {
+            same = false;
+        }
+    }
+    println!(
+        "weld_positions (sharded, {} verts) partition == serial: {same} ({pc} vs {sc} classes)",
+        geo.vertices().len()
+    );
+    let cfg = DagBuildConfig::default();
+    let (cl, _, _) = dag::build_lod0_meshlets(geo.vertices(), geo.indices(), geo.bounds(), cfg);
+    let a = dag::detect_open_border_verts(&cl, &par, pc as usize);
+    let tris: usize = cl.iter().map(|c| c.tris.len()).sum();
+    let b = dag::detect_open_border_small(&cl, &par, pc as usize, tris);
+    println!(
+        "detect_open_border_verts (sharded) == serial: {} ({} open verts)",
+        a == b,
+        a.iter().filter(|&&v| v).count()
+    );
     Ok(())
 }

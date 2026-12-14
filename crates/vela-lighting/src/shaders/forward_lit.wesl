@@ -12,6 +12,7 @@ import package::common::{
     eval_pbr_split,
     specular_ao,
     tonemap,
+    unpack_oct_normal,
 };
 
 const STAGE_CSM: u32 = 1u;
@@ -27,10 +28,14 @@ const DEBUG_CASCADES: u32 = 1u;
 const DEBUG_CACHE_STATUS: u32 = 2u;
 const DEBUG_DIRECT_ONLY: u32 = 3u;
 const DEBUG_INDIRECT_ONLY: u32 = 4u;
+const DEBUG_GTAO: u32 = 5u;
+const DEBUG_BENT_NORMALS: u32 = 6u;
+const DEBUG_CONTACT_SHADOWS: u32 = 7u;
 const DEBUG_LIGHT_CLUSTERS: u32 = 8u;
 
 struct LitFrame {
     clip: mat4x4f,
+    inv_clip_rel: mat4x4f,
     cascade_vp: array<mat4x4f, 4>,
     cascade_end: vec4f,
     cascade_fade_plane: vec4f,
@@ -81,6 +86,9 @@ struct Instance {
 @group(2) @binding(0) var<storage, read> v_pool_verts: array<f32>;
 @group(2) @binding(1) var<storage, read> v_cluster_verts: array<u32>;
 @group(2) @binding(2) var<storage, read> v_vis_clusters: array<vec4u>;
+
+@group(2) @binding(10) var vis_tex: texture_2d<u32>;
+@group(2) @binding(11) var vis_depth_tex: texture_2d<f32>;
 
 struct Input {
     @location(0) p: vec3f,
@@ -481,4 +489,46 @@ fn shade(i: Surface) -> vec4f {
         return vec4f(tonemap(hdr * frame.eye.w), 1.0);
     }
     return vec4f(hdr, 1.0);
+}
+
+@vertex fn vis_resolve_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32((vid >> 1u) & 1u) * 4 - 1);
+    return vec4f(x, y, 0.0, 1.0);
+}
+
+// Single-pass Visibility Buffer resolve calling `shade(Surface)` with fused ACES tonemap.
+@fragment fn vis_resolve_fs(@builtin(position) clip_pos: vec4f) -> @location(0) vec4f {
+    let debug_mode = frame.flags.z;
+    let screen_uv = clip_pos.xy * frame.viewport.zw;
+    if debug_mode == DEBUG_GTAO {
+        let ao = textureSampleLevel(gtao_tex, linear_sampler, screen_uv, 0.0).a;
+        return vec4f(vec3f(ao), 1.0);
+    }
+    if debug_mode == DEBUG_BENT_NORMALS {
+        let bn = textureSampleLevel(gtao_tex, linear_sampler, screen_uv, 0.0).rgb;
+        return vec4f(bn, 1.0);
+    }
+    if debug_mode == DEBUG_CONTACT_SHADOWS {
+        let cs = textureSampleLevel(contact_tex, linear_sampler, screen_uv, 0.0).r;
+        return vec4f(vec3f(cs), 1.0);
+    }
+
+    let px = vec2i(clip_pos.xy);
+    let vis = textureLoad(vis_tex, px, 0);
+    if vis.x == 0u {
+        discard;
+    }
+    let row = (vis.x & 0x7FFFFFFFu) - 1u;
+    let inst = instances[row];
+    let n = unpack_oct_normal(vis.y);
+    let z_ndc = textureLoad(vis_depth_tex, px, 0).r;
+    let ndc = vec2f(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
+    let h = frame.inv_clip_rel * vec4f(ndc.x, ndc.y, z_ndc, 1.0);
+    let world_p = frame.eye.xyz + h.xyz * (1.0 / h.w);
+
+    // `n` was already oriented against `ng = cross(dpdx(p), dpdy(p))` in `prepass_fs`,
+    // so passing `ng = n` preserves smooth grazing silhouette normals without double-flipping.
+    let hdr = shade(Surface(world_p, n, n, inst.base, inst.glow, clip_pos.xy));
+    return vec4f(tonemap(hdr.rgb * frame.eye.w), 1.0);
 }

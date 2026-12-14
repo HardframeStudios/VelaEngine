@@ -15,7 +15,8 @@ use crate::{
     dag::{
         ClusterDag, DAG_GROUP_SIZE, DagBuildConfig, DagCluster, DagGroup, DyadicLattice,
         INVALID_GROUP, MAX_CLUSTER_VERTICES, MeshletRaw, build_dag_tiles, build_lod0_meshlets,
-        morton3d_10bit, pack_dag_cluster_from_meshlet, radix_sort_morton,
+        morton_coarse_to_fine_order, morton3d_10bit, pack_dag_cluster_from_meshlet,
+        radix_sort_morton,
     },
     geometry::{Bounds, Vertex},
     simd::{self, BoundingSphere, merge_spheres},
@@ -795,13 +796,17 @@ pub fn build_cluster_dag(
         });
     }
 
-    // Reverse into coarse-to-fine order so `groups[0]` is ALWAYS the pinned 1-cluster root!
+    // Order coarse-to-fine with intra-level 30-bit 3D Morton sorting so `groups[0]` is ALWAYS the
+    // pinned 1-cluster root, `parent_gid < child_gid`, and 32-group tiles have tight 3D bounds.
     let ng = bu_groups.len();
+    let bu_spheres: Vec<BoundingSphere> = bu_groups.iter().map(|g| g.sphere).collect();
+    let bu_levels: Vec<u16> = bu_groups.iter().map(|g| g.lod_level).collect();
+    let (order, old_to_new) = morton_coarse_to_fine_order(&bu_spheres, &bu_levels, bounds);
     let remap_gid = |old: u32| -> u32 {
         if old == INVALID_GROUP {
             INVALID_GROUP
         } else {
-            (ng - 1 - old as usize) as u32
+            old_to_new[old as usize]
         }
     };
 
@@ -813,8 +818,12 @@ pub fn build_cluster_dag(
     let mut final_vw = Vec::with_capacity(total_vw);
     let mut final_lt = Vec::with_capacity(total_lt);
     let mut max_child_error = 0.0_f32;
+    let mut bu_slots: Vec<Option<BottomUpGroup>> = bu_groups.into_iter().map(Some).collect();
 
-    for (new_gid, bu) in bu_groups.into_iter().rev().enumerate() {
+    for (new_gid, &old_idx) in order.iter().enumerate() {
+        let Some(bu) = bu_slots[old_idx].take() else {
+            continue;
+        };
         let first_cluster = final_clusters.len() as u32;
         let vw_base = final_vw.len() as u32;
         let lt_base = final_lt.len() as u32;

@@ -1,0 +1,216 @@
+//! Single-pass `Rg32Uint` Visibility Buffer resolve pipeline with fused ACES tonemapping.
+
+use crate::{
+    gpu::{LitRenderer, MeshStreamRef},
+    gpu_layouts::INSTANCE_STRIDE,
+    gpu_timers::SLOT_LIGHTING,
+};
+use glam::Vec3;
+use wgpu as w;
+
+/// Exact CPU match of `common.wesl::tonemap` for zero-cost `LoadOp::Clear` sky background.
+#[inline]
+pub fn tonemap_aces_cpu(radiance: Vec3) -> Vec3 {
+    let c = radiance.max(Vec3::ZERO);
+    (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
+}
+
+/// Bind group layout (`@group(2)`) for `vis_resolve_fs` in `forward_lit.wesl`.
+pub fn create_vis_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting vis resolve bgl"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Uint,
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: false },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+/// Bind group binding the `Rg32Uint` visibility buffer and `Depth32Float` depth buffer.
+pub fn build_vis_resolve_bg(
+    device: &w::Device,
+    layout: &w::BindGroupLayout,
+    vis_view: &w::TextureView,
+    depth_view: &w::TextureView,
+) -> w::BindGroup {
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting vis resolve bg"),
+        layout,
+        entries: &[
+            w::BindGroupEntry {
+                binding: 10,
+                resource: w::BindingResource::TextureView(vis_view),
+            },
+            w::BindGroupEntry {
+                binding: 11,
+                resource: w::BindingResource::TextureView(depth_view),
+            },
+        ],
+    })
+}
+
+/// Create the fullscreen single-pass Visibility Buffer resolve + fused ACES tonemap pipeline.
+pub fn create_vis_resolve_pipeline(
+    device: &w::Device,
+    lit_bgl: &w::BindGroupLayout,
+    instances_bgl: &w::BindGroupLayout,
+    vis_bgl: &w::BindGroupLayout,
+    shader: &w::ShaderModule,
+    surface_format: w::TextureFormat,
+) -> w::RenderPipeline {
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some("vela-lighting vis resolve pl"),
+        bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting vis resolve"),
+        layout: Some(&layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("vis_resolve_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("vis_resolve_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(surface_format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Visibility buffer resolve resources owned by [`LitRenderer`].
+pub struct VisResolveState {
+    pub bgl: w::BindGroupLayout,
+    pub bg: w::BindGroup,
+    pub pipeline: w::RenderPipeline,
+    pub dummy_instances: w::Buffer,
+    pub dummy_instances_bg: w::BindGroup,
+    pub last_exposure: f32,
+}
+
+impl VisResolveState {
+    pub fn new(
+        device: &w::Device,
+        lit_bgl: &w::BindGroupLayout,
+        instances_bgl: &w::BindGroupLayout,
+        lit_mod: &w::ShaderModule,
+        surface_format: w::TextureFormat,
+        vis_view: &w::TextureView,
+        depth_view: &w::TextureView,
+    ) -> Self {
+        let bgl = create_vis_resolve_bgl(device);
+        let bg = build_vis_resolve_bg(device, &bgl, vis_view, depth_view);
+        let pipeline = create_vis_resolve_pipeline(
+            device,
+            lit_bgl,
+            instances_bgl,
+            &bgl,
+            lit_mod,
+            surface_format,
+        );
+        let dummy_instances = device.create_buffer(&w::BufferDescriptor {
+            label: Some("vela-lighting vis dummy instances"),
+            size: INSTANCE_STRIDE,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_instances_bg = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("vela-lighting vis dummy instances bg"),
+            layout: instances_bgl,
+            entries: &[w::BindGroupEntry {
+                binding: 0,
+                resource: dummy_instances.as_entire_binding(),
+            }],
+        });
+        Self {
+            bgl,
+            bg,
+            pipeline,
+            dummy_instances,
+            dummy_instances_bg,
+            last_exposure: 1.0,
+        }
+    }
+
+    pub fn rebuild_bg(
+        &mut self,
+        device: &w::Device,
+        vis_view: &w::TextureView,
+        depth_view: &w::TextureView,
+    ) {
+        self.bg = build_vis_resolve_bg(device, &self.bgl, vis_view, depth_view);
+    }
+}
+
+impl LitRenderer {
+    /// Encode single-pass Visibility Buffer shading + fused ACES tonemapping directly into `target`.
+    #[cfg(feature = "hdr")]
+    pub fn encode_vis_resolve(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+    ) {
+        let tc = tonemap_aces_cpu(clear * self.vis_resolve.last_exposure);
+        let clear_color = w::Color {
+            r: tc.x as f64,
+            g: tc.y as f64,
+            b: tc.z as f64,
+            a: 1.0,
+        };
+        let ts = self
+            .timers
+            .as_mut()
+            .and_then(|t| t.render_writes(SLOT_LIGHTING));
+        let inst_bg = stream
+            .buffers
+            .map_or(&self.vis_resolve.dummy_instances_bg, |b| b.instances);
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("vela-lighting vis resolve"),
+            timestamp_writes: ts,
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(clear_color),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.vis_resolve.pipeline);
+        pass.set_bind_group(0, &self.lit_bg, &[]);
+        pass.set_bind_group(1, inst_bg, &[]);
+        pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}

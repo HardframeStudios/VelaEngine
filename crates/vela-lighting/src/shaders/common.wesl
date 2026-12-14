@@ -112,3 +112,62 @@ public fn eval_pbr_split(
     let spec = f * (d * smith * nl);
     return BrdfSplit(diff, spec);
 }
+
+// Branchless octahedral unit-normal encoding to snorm16x2 (Cigolle et al. 2014).
+public fn pack_oct_normal(n: vec3f) -> u32 {
+    let inv_l1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-7);
+    var oct = n.xy * inv_l1;
+    if n.z < 0.0 {
+        oct = (vec2f(1.0) - abs(oct.yx)) * vec2f(
+            select(-1.0, 1.0, oct.x >= 0.0),
+            select(-1.0, 1.0, oct.y >= 0.0),
+        );
+    }
+    return pack2x16snorm(oct);
+}
+
+// Branchless octahedral unit-normal decoding from snorm16x2 (0 divisions, 1 inverseSqrt).
+public fn unpack_oct_normal(packed: u32) -> vec3f {
+    let oct = unpack2x16snorm(packed);
+    let nz = 1.0 - abs(oct.x) - abs(oct.y);
+    let t = max(-nz, 0.0);
+    return normalize(vec3f(
+        oct.x + select(t, -t, oct.x >= 0.0),
+        oct.y + select(t, -t, oct.y >= 0.0),
+        nz,
+    ));
+}
+
+public struct Barycentrics1Rcp {
+    lambda: vec3f,
+    ddx: vec3f,
+    ddy: vec3f,
+}
+
+// Projective cross-product perspective-correct barycentrics & analytic screen-space derivatives
+// using ONE single reciprocal (`1 / sum(e)` vs 4 reciprocals in NDC/w division formulations),
+// singularity-free across the w = 0 near-clip plane.
+public fn eval_barycentrics_1rcp(
+    c0: vec4f,
+    c1: vec4f,
+    c2: vec4f,
+    ndc: vec2f,
+    inv_viewport: vec2f,
+) -> Barycentrics1Rcp {
+    let xc = vec3f(c0.x, c1.x, c2.x);
+    let yc = vec3f(c0.y, c1.y, c2.y);
+    let wc = vec3f(c0.w, c1.w, c2.w);
+    let u = fma(-wc, vec3f(ndc.x), xc);
+    let v = fma(-wc, vec3f(ndc.y), yc);
+    let e = cross(u, v);
+    let s = e.x + e.y + e.z;
+    let inv_s = select(0.0, 1.0 / s, abs(s) > 1e-20);
+    let lambda = e * inv_s;
+    let ex = -cross(wc, v);
+    let ey = cross(wc, u);
+    let sx = ex.x + ex.y + ex.z;
+    let sy = ey.x + ey.y + ey.z;
+    let ddx = (ex - lambda * sx) * (inv_s * 2.0 * inv_viewport.x);
+    let ddy = (ey - lambda * sy) * (inv_s * -2.0 * inv_viewport.y);
+    return Barycentrics1Rcp(lambda, ddx, ddy);
+}

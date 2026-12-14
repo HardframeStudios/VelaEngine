@@ -57,6 +57,9 @@ pub mod gpu_timers;
 #[cfg(feature = "gpu")]
 pub mod gpu_upload;
 
+#[cfg(all(feature = "gpu", feature = "hdr"))]
+pub mod gpu_vis;
+
 use glam::{Affine3A, Mat4, Vec3};
 
 /// Stage enablement bitmask shared between CPU orchestration and GPU shaders.

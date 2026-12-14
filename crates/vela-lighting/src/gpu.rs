@@ -9,13 +9,13 @@ pub use crate::gpu_pyramid::*;
 
 #[cfg(feature = "clustered-lights")]
 use crate::cluster::GpuLocalLight;
-#[cfg(feature = "hdr")]
-use crate::gpu_targets::HDR_FORMAT;
 use crate::{
     LightingSettings, OcclusionStats, PassTimings,
     gpu_targets::{FallbackResources, ScreenTargets, ShadowTargets},
     gpu_timers::StageTimers,
 };
+#[cfg(feature = "hdr")]
+use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
 use wgpu as w;
 
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
@@ -69,6 +69,8 @@ pub struct LitRenderer {
     pub resolve_bg: w::BindGroup,
     #[cfg(feature = "hdr")]
     pub resolve_pipeline: w::RenderPipeline,
+    #[cfg(feature = "hdr")]
+    pub vis_resolve: VisResolveState,
     #[cfg(feature = "gtao")]
     pub gtao_uniform: w::Buffer,
     #[cfg(feature = "gtao")]
@@ -301,6 +303,16 @@ impl LitRenderer {
             let pipe = create_resolve_pipeline(device, &pl, &sm, surface_format);
             (buf, bgl, pipe)
         };
+        #[cfg(feature = "hdr")]
+        let vis_resolve = VisResolveState::new(
+            device,
+            &lit_bgl,
+            &instances_bgl,
+            &lit_mod,
+            surface_format,
+            &screen.vis_view,
+            &screen.depth_view,
+        );
 
         #[cfg(feature = "gtao")]
         let (gtao_uniform, gtao_bgl, gtao_filter_bgl, gtao_pipeline, gtao_filter_pipeline) = {
@@ -398,7 +410,7 @@ impl LitRenderer {
                 &gtao_bgl,
                 &gtao_uniform,
                 &screen.depth_view,
-                &screen.normal_view,
+                &screen.vis_view,
                 &screen.gtao_raw_view,
                 None,
             ),
@@ -407,7 +419,7 @@ impl LitRenderer {
                 &gtao_filter_bgl,
                 &gtao_uniform,
                 &screen.depth_view,
-                &screen.normal_view,
+                &screen.vis_view,
                 &screen.gtao_filtered_view,
                 Some(&screen.gtao_raw_view),
             ),
@@ -419,7 +431,7 @@ impl LitRenderer {
             &contact_bgl,
             &contact_uniform,
             &screen.depth_view,
-            &screen.normal_view,
+            &screen.vis_view,
             &screen.contact_view,
             None,
         );
@@ -552,6 +564,8 @@ impl LitRenderer {
             resolve_bg,
             #[cfg(feature = "hdr")]
             resolve_pipeline,
+            #[cfg(feature = "hdr")]
+            vis_resolve,
             #[cfg(feature = "gtao")]
             gtao_uniform,
             #[cfg(feature = "gtao")]
@@ -642,7 +656,7 @@ impl LitRenderer {
                 &self.gtao_bgl,
                 &self.gtao_uniform,
                 &self.screen.depth_view,
-                &self.screen.normal_view,
+                &self.screen.vis_view,
                 &self.screen.gtao_raw_view,
                 None,
             );
@@ -651,7 +665,7 @@ impl LitRenderer {
                 &self.gtao_filter_bgl,
                 &self.gtao_uniform,
                 &self.screen.depth_view,
-                &self.screen.normal_view,
+                &self.screen.vis_view,
                 &self.screen.gtao_filtered_view,
                 Some(&self.screen.gtao_raw_view),
             );
@@ -663,7 +677,7 @@ impl LitRenderer {
                 &self.contact_bgl,
                 &self.contact_uniform,
                 &self.screen.depth_view,
-                &self.screen.normal_view,
+                &self.screen.vis_view,
                 &self.screen.contact_view,
                 None,
             );
@@ -734,6 +748,11 @@ impl LitRenderer {
                 gtao_v,
                 contact_v,
                 &self.linear_sampler,
+            );
+            self.vis_resolve.rebuild_bg(
+                &self.device,
+                &self.screen.vis_view,
+                &self.screen.depth_view,
             );
         }
     }

@@ -8,7 +8,7 @@ use crate::csm::CascadeSet;
 use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
 #[cfg(feature = "hdr")]
-use crate::gpu_targets::NORMAL_FORMAT;
+use crate::gpu_targets::VIS_FORMAT;
 use crate::{CameraSliceInput, LightingSettings, SunLight};
 use std::ops::Range;
 use wgpu as w;
@@ -132,6 +132,7 @@ pub struct FrameInputs<'a> {
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LitFrameUniform {
     pub clip: [[f32; 4]; 4],
+    pub inv_clip_rel: [[f32; 4]; 4],
     pub cascade_vp: [[[f32; 4]; 4]; 4],
     pub cascade_end: [f32; 4],
     pub cascade_fade_plane: [f32; 4],
@@ -327,7 +328,7 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
         label: Some("vela-lighting instances bgl"),
         entries: &[w::BindGroupLayoutEntry {
             binding: 0,
-            visibility: w::ShaderStages::VERTEX,
+            visibility: w::ShaderStages::VERTEX_FRAGMENT,
             ty: w::BindingType::Buffer {
                 ty: w::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
@@ -519,7 +520,7 @@ pub fn create_prepass_pipeline(
             module: shader,
             entry_point: Some("prepass_fs"),
             compilation_options: Default::default(),
-            targets: &[Some(NORMAL_FORMAT.into())],
+            targets: &[Some(VIS_FORMAT.into())],
         }),
         multiview_mask: None,
         cache: None,
@@ -659,7 +660,7 @@ pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroup
             binding: 2,
             visibility: w::ShaderStages::COMPUTE,
             ty: w::BindingType::Texture {
-                sample_type: w::TextureSampleType::Float { filterable: false },
+                sample_type: w::TextureSampleType::Uint,
                 view_dimension: w::TextureViewDimension::D2,
                 multisampled: false,
             },

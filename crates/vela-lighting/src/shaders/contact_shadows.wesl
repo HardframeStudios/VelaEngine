@@ -1,10 +1,12 @@
 // Stage 5 — Early-out screen-space Reverse-Z depth-window contact shadows.
-// Immediately exits on sky pixels or surfaces facing away from the sun (nl <= 0),
-// skipping ~40-50% of screen pixels with zero ray steps.
+// Reads the Rg32Uint Visibility Buffer directly (zero Rgba8/Rgb10a2 normal pass)
+// and exits entire 8x8 workgroup tiles immediately when all pixels are sky or
+// facing away from the sun (nl <= 0.005).
 
 import package::common::{
     reconstruct_view_pos,
     spatial_noise,
+    unpack_oct_normal,
     view_depth_from_ndc,
 };
 
@@ -21,29 +23,47 @@ struct ContactUniform {
 
 @group(0) @binding(0) var<uniform> u: ContactUniform;
 @group(0) @binding(1) var depth_tex: texture_2d<f32>;
-@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(2) var vis_tex: texture_2d<u32>;
 @group(0) @binding(3) var contact_out: texture_storage_2d<rgba8unorm, write>;
 
+var<workgroup> wg_active: atomic<u32>;
+
 @compute @workgroup_size(8, 8, 1)
-fn contact_shadows_cs(@builtin(global_invocation_id) gid: vec3u) {
+fn contact_shadows_cs(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if lid == 0u {
+        atomicStore(&wg_active, 0u);
+    }
+    workgroupBarrier();
+
     let size = vec2u(u32(u.viewport.x), u32(u.viewport.y));
-    if gid.x >= size.x || gid.y >= size.y {
-        return;
-    }
-
+    let in_bounds = gid.x < size.x && gid.y < size.y;
     let px = vec2i(gid.xy);
-    let start_depth = textureLoad(depth_tex, px, 0).r;
-    if start_depth <= 0.0 {
-        textureStore(contact_out, px, vec4f(1.0));
-        return;
-    }
-
-    let n_sample = textureLoad(normal_tex, px, 0);
-    let n_world = normalize(n_sample.xyz * 2.0 - vec3f(1.0));
     let sun = u.sun_dir.xyz;
-    // Fast early-out: surfaces facing away from the sun are already in self-shadow.
-    if dot(n_world, sun) <= 0.005 {
-        textureStore(contact_out, px, vec4f(1.0));
+
+    var is_active = false;
+    var start_depth = 0.0;
+    if in_bounds {
+        let vis = textureLoad(vis_tex, px, 0);
+        if vis.x != 0u {
+            let n_world = unpack_oct_normal(vis.y);
+            if dot(n_world, sun) > 0.005 {
+                start_depth = textureLoad(depth_tex, px, 0).r;
+                if start_depth > 0.0 {
+                    is_active = true;
+                    atomicStore(&wg_active, 1u);
+                }
+            }
+        }
+        if !is_active {
+            textureStore(contact_out, px, vec4f(1.0));
+        }
+    }
+    workgroupBarrier();
+
+    if atomicLoad(&wg_active) == 0u || !is_active {
         return;
     }
 
@@ -62,8 +82,6 @@ fn contact_shadows_cs(@builtin(global_invocation_id) gid: vec3u) {
 
     let start_clip = u.view_proj * vec4f(world_pos, 1.0);
     let end_clip = start_clip + u.view_proj * vec4f(sun * ray_len, 0.0);
-    // In Vela right-handed view space, -Z points away from camera, so moving -ray_len
-    // calibrates the exact Reverse-Z depth span corresponding to `ray_len` at this pixel.
     let depth_clip = start_clip + u.proj * vec4f(0.0, 0.0, -ray_len, 0.0);
 
     let ray_start = start_clip.xyz / max(abs(start_clip.w), 1e-6);
@@ -94,8 +112,8 @@ fn contact_shadows_cs(@builtin(global_invocation_id) gid: vec3u) {
         let sample_px = clamp(vec2i(cur_uv * u.viewport.xy), vec2i(0), max_coord);
         let sample_z = textureLoad(depth_tex, sample_px, 0).r;
         if sample_z > 0.0 && sample_z != start_depth && abs(cur_z - sample_z) < tolerance {
-            let hit_meta = textureLoad(normal_tex, sample_px, 0);
-            let occ = select(u.intensities.y, u.intensities.x, hit_meta.w >= 0.5);
+            let hit_meta = textureLoad(vis_tex, sample_px, 0).x;
+            let occ = select(u.intensities.y, u.intensities.x, (hit_meta & 0x80000000u) != 0u);
             visibility = clamp(1.0 - occ, 0.0, 1.0);
             break;
         }

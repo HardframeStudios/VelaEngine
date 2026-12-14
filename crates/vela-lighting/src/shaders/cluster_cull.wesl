@@ -180,7 +180,7 @@ fn world_sphere_of_cluster(inst: Instance, cmeta: GpuClusterMeta) -> vec4f {
 
 @compute @workgroup_size(1)
 fn reset_cull() {
-    for (var i = 0u; i < 40u; i = i + 1u) {
+    for (var i = 0u; i < 48u; i = i + 1u) {
         atomicStore(&ctrl[i], 0u);
     }
     atomicStore(&ctrl[1], 1u);
@@ -195,6 +195,10 @@ fn reset_cull() {
     atomicStore(&ctrl[30], 1u);
     atomicStore(&ctrl[33], 1u);
     atomicStore(&ctrl[34], 1u);
+    atomicStore(&ctrl[41], 1u);
+    atomicStore(&ctrl[42], 1u);
+    atomicStore(&ctrl[45], 1u);
+    atomicStore(&ctrl[46], 1u);
 }
 
 @compute @workgroup_size(64)
@@ -205,10 +209,12 @@ fn cull_clusters_early(@builtin(global_invocation_id) id: vec3u) {
     }
     let j = find_job(idx, params.state.y);
     let job = jobs[j];
+    let inst_row = job.x & 0x7FFFFFFFu;
+    let double_sided = (job.x & 0x80000000u) != 0u;
     let prev_prefix = job.w - job.z;
     let local_c = idx - prev_prefix;
     let cmeta = cluster_meta[job.y + local_c];
-    let inst = instances[job.x];
+    let inst = instances[inst_row];
 
     let hxy = unpack2x16float(cmeta.half_xy_f16);
     let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
@@ -240,7 +246,12 @@ fn cull_clusters_early(@builtin(global_invocation_id) id: vec3u) {
     let vslot = atomicAdd(&ctrl[14], 1u);
     if vslot < params.state.w {
         let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
-        vis_clusters[vslot] = vec4u(job.x, cmeta.vert_offset, cmeta.tri_offset, tris);
+        vis_clusters[vslot] = vec4u(
+            inst_row,
+            cmeta.vert_offset,
+            cmeta.tri_offset,
+            tris | select(0u, 256u, double_sided),
+        );
     }
     if record_stats {
         atomicAdd(&stats_counts[0], 1u);
@@ -257,10 +268,12 @@ fn cull_clusters_late(@builtin(global_invocation_id) id: vec3u) {
     let idx = reject_clusters[r];
     let j = find_job(idx, params.state.y);
     let job = jobs[j];
+    let inst_row = job.x & 0x7FFFFFFFu;
+    let double_sided = (job.x & 0x80000000u) != 0u;
     let prev_prefix = job.w - job.z;
     let local_c = idx - prev_prefix;
     let cmeta = cluster_meta[job.y + local_c];
-    let inst = instances[job.x];
+    let inst = instances[inst_row];
 
     let ws = world_sphere_of_cluster(inst, cmeta);
     if hidden_sphere_hiz(ws.xyz, ws.w) {
@@ -270,7 +283,12 @@ fn cull_clusters_late(@builtin(global_invocation_id) id: vec3u) {
     let vslot = atomicAdd(&ctrl[26], 1u);
     if vslot < params.state.w {
         let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
-        vis_clusters[vslot] = vec4u(job.x, cmeta.vert_offset, cmeta.tri_offset, tris);
+        vis_clusters[vslot] = vec4u(
+            inst_row,
+            cmeta.vert_offset,
+            cmeta.tri_offset,
+            tris | select(0u, 256u, double_sided),
+        );
     }
     if (params.state.z & 4u) != 0u {
         atomicAdd(&stats_counts[1], 1u);

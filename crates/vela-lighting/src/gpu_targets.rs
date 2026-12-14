@@ -8,6 +8,7 @@ pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm;
+pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 pub const SHADOW_ARRAY_LAYERS: u32 = 4;
@@ -93,6 +94,10 @@ pub struct ScreenTargets {
     #[cfg(feature = "hdr")]
     pub normal_view: w::TextureView,
     #[cfg(feature = "hdr")]
+    pub vis_texture: w::Texture,
+    #[cfg(feature = "hdr")]
+    pub vis_view: w::TextureView,
+    #[cfg(feature = "hdr")]
     pub hdr_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub hdr_view: w::TextureView,
@@ -131,7 +136,7 @@ impl ScreenTargets {
         let depth_view = depth_texture.create_view(&Default::default());
 
         #[cfg(feature = "hdr")]
-        let (normal_texture, normal_view, hdr_texture, hdr_view) = {
+        let (normal_texture, normal_view, vis_texture, vis_view, hdr_texture, hdr_view) = {
             let nt = create_2d(
                 device,
                 "vela-lighting prepass normal",
@@ -141,6 +146,15 @@ impl ScreenTargets {
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
             );
             let nv = nt.create_view(&Default::default());
+            let vt = create_2d(
+                device,
+                "vela-lighting vis buffer",
+                width,
+                height,
+                VIS_FORMAT,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let vv = vt.create_view(&Default::default());
             let ht = create_2d(
                 device,
                 "vela-lighting hdr color",
@@ -150,7 +164,7 @@ impl ScreenTargets {
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
             );
             let hv = ht.create_view(&Default::default());
-            (nt, nv, ht, hv)
+            (nt, nv, vt, vv, ht, hv)
         };
 
         #[cfg(feature = "gtao")]
@@ -204,6 +218,10 @@ impl ScreenTargets {
             normal_texture,
             #[cfg(feature = "hdr")]
             normal_view,
+            #[cfg(feature = "hdr")]
+            vis_texture,
+            #[cfg(feature = "hdr")]
+            vis_view,
             #[cfg(feature = "hdr")]
             hdr_texture,
             #[cfg(feature = "hdr")]

@@ -21,6 +21,8 @@ struct DagCullParams {
     state: vec4u,
     // (frame_stamp, max_cand_groups, max_reject_clusters, reject_offset)
     stream_info: vec4u,
+    // (reject_tile_offset, max_reject_tiles, 0, 0)
+    tile_reject_info: vec4u,
 }
 
 struct Instance {
@@ -56,11 +58,12 @@ struct GpuClusterMeta {
 // bit 31 = 0 -> non-resident (`bits 0..30 = (frame_stamp << 16) | prio` via atomicMax).
 @group(0) @binding(5) var<storage, read_write> group_residency: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> vis_clusters: array<vec4u>;
-// Dual work queue:
-//   [0 .. max_cand_groups)            = candidate `(job_idx, local_gid)`
-//   [reject_offset .. +max_rejects)   = Pass-0 Hi-Z rejected `(cluster_pool_idx, instance_row)`
+// Dual/Triple work queue (all in one storage buffer to stay <= 8 storage bindings):
+//   [0 .. max_cand_groups)                       = Pass-0 / Pass-1 candidate `(job_idx, local_gid)`
+//   [reject_offset .. +max_reject_clusters)      = Pass-0 Hi-Z rejected `(cluster_pool_idx, inst_row | ds<<31)`
+//   [reject_tile_offset .. +max_reject_tiles)    = Pass-0 Hi-Z rejected `(job_idx, local_tile)`
 @group(0) @binding(7) var<storage, read_write> work_queues: array<vec2u>;
-// Unified 40-u32 Early+Late+DAG control & stats block (160 bytes):
+// Unified 48-u32 Early+Late+DAG control & stats block (192 bytes):
 //   [0..2]   early compact_dispatch (offset 0)
 //   [4..6]   flat reject cull_late_dispatch (offset 16)
 //   [8..12]  early DrawIndexedIndirectArgs (offset 32)
@@ -73,7 +76,11 @@ struct GpuClusterMeta {
 //   [28..30] cut_and_cull_dag_groups dispatch (offset 112)
 //   [31]     dag_reject_count
 //   [32..34] cull_dag_late dispatch (offset 128)
+//   [35]     dag_tile_reject_count
 //   [36..39] dag stats: [early_drawn, late_drawn, candidates, 0] (offset 144)
+//   [40..42] cull_dag_tiles_late dispatch (offset 160)
+//   [43]     dag_late_cand_group_count
+//   [44..46] cut_and_cull_dag_groups_late dispatch (offset 176)
 @group(0) @binding(8) var<storage, read_write> ctrl: array<atomic<u32>>;
 @group(0) @binding(9) var pyramid: texture_2d<f32>;
 
@@ -266,7 +273,7 @@ fn request_group_stream(res_idx: u32, scaled_err: f32) {
 
 @compute @workgroup_size(1)
 fn reset_dag_cull() {
-    for (var i = 0u; i < 40u; i = i + 1u) {
+    for (var i = 0u; i < 48u; i = i + 1u) {
         atomicStore(&ctrl[i], 0u);
     }
     atomicStore(&ctrl[1], 1u);
@@ -281,6 +288,10 @@ fn reset_dag_cull() {
     atomicStore(&ctrl[30], 1u);
     atomicStore(&ctrl[33], 1u);
     atomicStore(&ctrl[34], 1u);
+    atomicStore(&ctrl[41], 1u);
+    atomicStore(&ctrl[42], 1u);
+    atomicStore(&ctrl[45], 1u);
+    atomicStore(&ctrl[46], 1u);
 }
 
 @compute @workgroup_size(64)
@@ -328,6 +339,18 @@ fn cull_dag_tiles(@builtin(global_invocation_id) id: vec3u) {
     }
     if tile_max_err < 1e29 && !group_refines(inst, stretch, tile_sphere, tile_max_err) {
         return;
+    }
+    let flags = params.state.z;
+    if (flags & 10u) == 10u && local_tile > 0u {
+        let twc = transform_point(inst, tile_sphere.xyz);
+        let twr = tile_sphere.w * stretch;
+        if hidden_sphere_hiz(twc, twr) {
+            let rslot = atomicAdd(&ctrl[35], 1u);
+            if rslot < params.tile_reject_info.y {
+                work_queues[params.tile_reject_info.x + rslot] = vec2u(j, local_tile);
+            }
+            return;
+        }
     }
     let g_start = tw3.x;
     let g_count = tw3.y;
@@ -440,7 +463,8 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
             if hidden_sphere_hiz(wc, wr) {
                 let rslot = atomicAdd(&ctrl[31], 1u);
                 if rslot < params.stream_info.z {
-                    work_queues[params.stream_info.w + rslot] = vec2u(c_idx, job0.x);
+                    let row_ds = job0.x | select(0u, 0x80000000u, double_sided);
+                    work_queues[params.stream_info.w + rslot] = vec2u(c_idx, row_ds);
                 }
                 continue;
             }
@@ -448,7 +472,12 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
         let vslot = atomicAdd(&ctrl[14], 1u);
         if vslot < params.state.w {
             let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
-            vis_clusters[vslot] = vec4u(job0.x, cmeta.vert_offset, cmeta.tri_offset, tris);
+            vis_clusters[vslot] = vec4u(
+                job0.x,
+                cmeta.vert_offset,
+                cmeta.tri_offset,
+                tris | select(0u, 256u, double_sided),
+            );
         }
         if record_stats {
             atomicAdd(&ctrl[36], 1u);
@@ -477,6 +506,156 @@ fn prepare_dag_early_compact() {
     atomicStore(&ctrl[32], (dag_rc + 63u) / 64u);
     atomicStore(&ctrl[33], 1u);
     atomicStore(&ctrl[34], 1u);
+
+    let tile_rc = min(atomicLoad(&ctrl[35]), params.tile_reject_info.y);
+    atomicStore(&ctrl[35], tile_rc);
+    atomicStore(&ctrl[40], (tile_rc + 63u) / 64u);
+    atomicStore(&ctrl[41], 1u);
+    atomicStore(&ctrl[42], 1u);
+}
+
+@compute @workgroup_size(64)
+fn cull_dag_tiles_late(@builtin(global_invocation_id) id: vec3u) {
+    let r = id.x;
+    let tcount = min(atomicLoad(&ctrl[35]), params.tile_reject_info.y);
+    if r >= tcount {
+        return;
+    }
+    let item = work_queues[params.tile_reject_info.x + r];
+    let j = item.x;
+    let local_tile = item.y;
+    let job0 = jobs[j * 2u];
+    let inst = instances[job0.x];
+    let stretch = instance_stretch(inst);
+    let base = job0.y + local_tile * 4u;
+    let tile_sphere = bitcast<vec4f>(dag_hierarchy[base]);
+    let tw3 = dag_hierarchy[base + 3u];
+
+    let twc = transform_point(inst, tile_sphere.xyz);
+    let twr = tile_sphere.w * stretch;
+    if hidden_sphere_hiz(twc, twr) {
+        if (params.state.z & 4u) != 0u {
+            atomicAdd(&ctrl[38], 1u);
+        }
+        return;
+    }
+    let g_start = tw3.x;
+    let g_count = tw3.y;
+    let dst = atomicAdd(&ctrl[43], g_count);
+    let max_cands = params.stream_info.y;
+    for (var k = 0u; k < g_count; k = k + 1u) {
+        if dst + k < max_cands {
+            work_queues[dst + k] = vec2u(j, g_start + k);
+        }
+    }
+}
+
+@compute @workgroup_size(1)
+fn prepare_dag_late_groups() {
+    let gcount = min(atomicLoad(&ctrl[43]), params.stream_info.y);
+    atomicStore(&ctrl[43], gcount);
+    atomicStore(&ctrl[44], (gcount + 7u) / 8u);
+    atomicStore(&ctrl[45], 1u);
+    atomicStore(&ctrl[46], 1u);
+}
+
+@compute @workgroup_size(64)
+fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
+    let g_slot = id.x >> 3u;
+    let lane = id.x & 7u;
+    let total_groups = min(atomicLoad(&ctrl[43]), params.stream_info.y);
+    if g_slot >= total_groups {
+        return;
+    }
+    let item = work_queues[g_slot];
+    let j = item.x;
+    let local_gid = item.y;
+    let job0 = jobs[j * 2u];
+    let job1 = jobs[j * 2u + 1u];
+    let inst = instances[job0.x];
+    let stretch = instance_stretch(inst);
+
+    let g_base = job1.x + local_gid * 2u;
+    let gw0 = dag_hierarchy[g_base];
+    let gw1 = dag_hierarchy[g_base + 1u];
+    let g_sphere = bitcast<vec4f>(gw0);
+    let g_err = bitcast<f32>(gw1.x);
+    let g_clusters = gw1.y;
+
+    let refines = (local_gid == 0u) || group_refines(inst, stretch, g_sphere, g_err);
+    if !refines {
+        return;
+    }
+
+    let res_idx = job1.y + local_gid;
+    let res = atomicLoad(&group_residency[res_idx]);
+    if (res & 0x80000000u) == 0u {
+        if lane == 0u {
+            request_group_stream(res_idx, g_err * stretch * params.eye_lod.w);
+        }
+        return;
+    }
+    if lane == 0u && (res & 1u) == 0u {
+        atomicOr(&group_residency[res_idx], 1u);
+    }
+
+    let c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
+    let double_sided = (job1.w & 1u) != 0u;
+    let record_stats = (params.state.z & 4u) != 0u;
+
+    for (var c_lane = lane; c_lane < g_clusters; c_lane = c_lane + 8u) {
+        let c_idx = c_pool_base + c_lane;
+        let cmeta = cluster_meta[c_idx];
+        let child_gid = cmeta.group_id;
+        if child_gid != 0xFFFFFFFFu {
+            let cg_base = job1.x + child_gid * 2u;
+            let cgw0 = dag_hierarchy[cg_base];
+            let cgw1 = dag_hierarchy[cg_base + 1u];
+            let cg_sphere = bitcast<vec4f>(cgw0);
+            let cg_err = bitcast<f32>(cgw1.x);
+            if group_refines(inst, stretch, cg_sphere, cg_err) {
+                let child_res_idx = job1.y + child_gid;
+                let child_res = atomicLoad(&group_residency[child_res_idx]);
+                if (child_res & 0x80000000u) != 0u {
+                    if (child_res & 1u) == 0u {
+                        atomicOr(&group_residency[child_res_idx], 1u);
+                    }
+                    continue;
+                }
+                request_group_stream(child_res_idx, cg_err * stretch * params.eye_lod.w);
+            }
+        }
+
+        let hxy = unpack2x16float(cmeta.half_xy_f16);
+        let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
+        if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {
+            continue;
+        }
+        let wc = transform_point(inst, cmeta.center_radius.xyz);
+        if !double_sided && is_backface_cone(inst, wc, cmeta.cone) {
+            continue;
+        }
+        if record_stats {
+            atomicAdd(&ctrl[38], 1u);
+        }
+        let wr = cmeta.center_radius.w * stretch;
+        if hidden_sphere_hiz(wc, wr) {
+            continue;
+        }
+        let vslot = atomicAdd(&ctrl[26], 1u);
+        if vslot < params.state.w {
+            let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
+            vis_clusters[vslot] = vec4u(
+                job0.x,
+                cmeta.vert_offset,
+                cmeta.tri_offset,
+                tris | select(0u, 256u, double_sided),
+            );
+        }
+        if record_stats {
+            atomicAdd(&ctrl[37], 1u);
+        }
+    }
 }
 
 @compute @workgroup_size(64)
@@ -488,7 +667,9 @@ fn cull_dag_late(@builtin(global_invocation_id) id: vec3u) {
     }
     let item = work_queues[params.stream_info.w + r];
     let cmeta = cluster_meta[item.x];
-    let inst = instances[item.y];
+    let inst_row = item.y & 0x7FFFFFFFu;
+    let double_sided = (item.y & 0x80000000u) != 0u;
+    let inst = instances[inst_row];
     let stretch = instance_stretch(inst);
     let wc = transform_point(inst, cmeta.center_radius.xyz);
     let wr = cmeta.center_radius.w * stretch;
@@ -498,7 +679,12 @@ fn cull_dag_late(@builtin(global_invocation_id) id: vec3u) {
     let vslot = atomicAdd(&ctrl[26], 1u);
     if vslot < params.state.w {
         let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
-        vis_clusters[vslot] = vec4u(item.y, cmeta.vert_offset, cmeta.tri_offset, tris);
+        vis_clusters[vslot] = vec4u(
+            inst_row,
+            cmeta.vert_offset,
+            cmeta.tri_offset,
+            tris | select(0u, 256u, double_sided),
+        );
     }
     if (params.state.z & 4u) != 0u {
         atomicAdd(&ctrl[37], 1u);

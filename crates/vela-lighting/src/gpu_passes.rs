@@ -99,11 +99,6 @@ impl LitRenderer {
             self.encode_main_legacy(encoder, target, main_stream, clear, hdr_on);
         }
 
-        #[cfg(feature = "hdr")]
-        if hdr_on {
-            self.encode_tonemap(encoder, target);
-        }
-
         if let Some(timers) = &mut self.timers {
             timers.finish(encoder);
         }
@@ -191,12 +186,25 @@ impl LitRenderer {
             self.encode_contact_shadows(encoder);
         }
 
+        #[cfg(feature = "hdr")]
+        if hdr_on {
+            self.encode_vis_resolve(encoder, target, main_stream, clear);
+        } else {
+            self.encode_forward_lit(
+                encoder,
+                target,
+                (main_stream, late_stream.as_ref()),
+                clear,
+                false,
+            );
+        }
+        #[cfg(not(feature = "hdr"))]
         self.encode_forward_lit(
             encoder,
             target,
             (main_stream, late_stream.as_ref()),
             clear,
-            hdr_on,
+            false,
         );
         if let Some(occ) = &mut occlusion {
             occ.finish_stats(encoder);
@@ -504,7 +512,7 @@ impl LitRenderer {
             }),
             timestamp_writes: ts,
             color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: &self.screen.normal_view,
+                view: &self.screen.vis_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: w::Operations {

@@ -24,6 +24,71 @@ use crate::{
 use glam::{Mat4, Vec3};
 use wgpu as w;
 
+/// Compute `(proj * view_rel).inverse()` in `f64` where `view_rel * (p - eye, 1) == view * (p, 1)`.
+pub fn inv_clip_rel_f64(proj: Mat4, view: Mat4, eye: Vec3) -> Mat4 {
+    let p = proj.to_cols_array().map(f64::from);
+    let mut v = view.to_cols_array().map(f64::from);
+    let (ex, ey, ez) = (f64::from(eye.x), f64::from(eye.y), f64::from(eye.z));
+    for r in 0..4 {
+        v[12 + r] += v[r] * ex + v[4 + r] * ey + v[8 + r] * ez;
+    }
+    let mut m = [0.0_f64; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            m[c * 4 + r] = p[r] * v[c * 4]
+                + p[4 + r] * v[c * 4 + 1]
+                + p[8 + r] * v[c * 4 + 2]
+                + p[12 + r] * v[c * 4 + 3];
+        }
+    }
+    // Gauss-Jordan 4x4 inversion in f64 with partial pivoting (runs once per frame).
+    let mut aug = [[0.0_f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = m[c * 4 + r];
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = aug[col][col].abs();
+        for (r, row) in aug.iter().enumerate().skip(col + 1) {
+            let val = row[col].abs();
+            if val > best {
+                best = val;
+                pivot = r;
+            }
+        }
+        if best <= 1e-30 {
+            return Mat4::IDENTITY;
+        }
+        if pivot != col {
+            aug.swap(col, pivot);
+        }
+        let inv_p = 1.0 / aug[col][col];
+        for entry in aug[col].iter_mut().skip(col) {
+            *entry *= inv_p;
+        }
+        for r in 0..4 {
+            if r != col {
+                let f = aug[r][col];
+                if f != 0.0 {
+                    for j in col..8 {
+                        aug[r][j] -= f * aug[col][j];
+                    }
+                }
+            }
+        }
+    }
+    let mut out = [0.0_f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = aug[r][4 + c] as f32;
+        }
+    }
+    Mat4::from_cols_array(&out)
+}
+
 impl LitRenderer {
     /// Upload all per-frame uniforms and local light buffers to the GPU queue.
     pub fn upload_frame(&mut self, queue: &w::Queue, inputs: &FrameInputs<'_>) {
@@ -72,6 +137,11 @@ impl LitRenderer {
         let cam = &inputs.camera;
         let view_mat = Mat4::from(cam.view);
         let clip = cam.projection * view_mat;
+        let inv_clip_rel = inv_clip_rel_f64(cam.projection, view_mat, cam.eye);
+        #[cfg(feature = "hdr")]
+        {
+            self.vis_resolve.last_exposure = exposure;
+        }
         let inv_fx = 1.0 / cam.projection.x_axis.x.abs().max(1e-6);
         let inv_fy = 1.0 / cam.projection.y_axis.y.abs().max(1e-6);
         let _ = inv_fy;
@@ -86,6 +156,7 @@ impl LitRenderer {
 
         let mut lit = LitFrameUniform {
             clip: clip.to_cols_array_2d(),
+            inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
             cascade_end: [f32::MAX; 4],
             cascade_fade_plane: [f32::MAX; 4],

@@ -7,6 +7,7 @@ import package::common::{
     reconstruct_view_pos,
     rotation_between,
     spatial_noise,
+    unpack_oct_normal,
     view_depth_from_ndc,
 };
 
@@ -25,7 +26,7 @@ struct GtaoUniform {
 
 @group(0) @binding(0) var<uniform> u: GtaoUniform;
 @group(0) @binding(1) var depth_tex: texture_2d<f32>;
-@group(0) @binding(2) var normal_tex: texture_2d<f32>;
+@group(0) @binding(2) var vis_tex: texture_2d<u32>;
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(4) var raw_gtao: texture_2d<f32>;
 
@@ -74,7 +75,7 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     let uv = (vec2f(src_px) + vec2f(0.5)) / u.viewport.xy;
-    let world_n = normalize(textureLoad(normal_tex, src_px, 0).xyz * 2.0 - vec3f(1.0));
+    let world_n = unpack_oct_normal(textureLoad(vis_tex, src_px, 0).y);
     let pos_v = uv_to_posz_view(uv, z_ndc);
     let view_depth = pos_v.z;
     let view_vec = normalize(-pos_v);
@@ -82,6 +83,7 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
 
     let inv_thickness = 1.0 / max(view_depth * u.tuning.y, 0.05);
     let reject_pow = u.tuning.z;
+    let pow_is_two = abs(reject_pow - 2.0) < 1e-3;
     let slices = max(u.counts.x, 1u);
     let steps = max(u.counts.y, 1u);
     let step_norm = 1.0 / f32(steps);
@@ -128,10 +130,11 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
                 let d0 = load_depth_clamped(uv0);
                 if d0 > 0.0 {
                     let delta0 = uv_to_posz_view(uv0, d0) - pos_v;
-                    let len0 = length(delta0);
-                    if len0 > 1e-4 {
-                        let raw_c0 = dot(delta0, view_vec) / len0;
-                        let atten0 = clamp(pow(abs(delta0.z) * inv_thickness, reject_pow), 0.0, 1.0);
+                    let d2_0 = dot(delta0, delta0);
+                    if d2_0 > 1e-8 {
+                        let raw_c0 = dot(delta0, view_vec) * inverseSqrt(d2_0);
+                        let t0 = abs(delta0.z) * inv_thickness;
+                        let atten0 = clamp(select(pow(t0, reject_pow), t0 * t0, pow_is_two), 0.0, 1.0);
                         cos_h0 = max(cos_h0, mix(raw_c0, low_h0, atten0));
                     }
                 }
@@ -142,10 +145,11 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
                 let d1 = load_depth_clamped(uv1);
                 if d1 > 0.0 {
                     let delta1 = uv_to_posz_view(uv1, d1) - pos_v;
-                    let len1 = length(delta1);
-                    if len1 > 1e-4 {
-                        let raw_c1 = dot(delta1, view_vec) / len1;
-                        let atten1 = clamp(pow(abs(delta1.z) * inv_thickness, reject_pow), 0.0, 1.0);
+                    let d2_1 = dot(delta1, delta1);
+                    if d2_1 > 1e-8 {
+                        let raw_c1 = dot(delta1, view_vec) * inverseSqrt(d2_1);
+                        let t1 = abs(delta1.z) * inv_thickness;
+                        let atten1 = clamp(select(pow(t1, reject_pow), t1 * t1, pow_is_two), 0.0, 1.0);
                         cos_h1 = max(cos_h1, mix(raw_c1, low_h1, atten1));
                     }
                 }
@@ -194,10 +198,10 @@ fn gtao_filter_cs(@builtin(global_invocation_id) gid: vec3u) {
     let ds = max(i32(u.counts.z), 1);
     let is_ortho = u.tuning.w > 0.5;
     let center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
-    let center_n = normalize(textureLoad(normal_tex, center_px, 0).xyz * 2.0 - vec3f(1.0));
-    let depth_scale = 1.0 / max(center_d * 0.06, 0.03);
+    let center_n = unpack_oct_normal(textureLoad(vis_tex, center_px, 0).y);
+    let depth_scale = 1.44269504 / max(center_d * 0.06, 0.03);
     let base_p = clamp(center_px / ds, vec2i(0), raw_size - vec2i(1));
-    let inv_sigma2 = 0.5 / max(f32(ds) * f32(ds) * 2.25, 1.0);
+    let inv_sigma2 = 0.72134752 / max(f32(ds) * f32(ds) * 2.25, 1.0);
 
     var sum_bn = vec3f(0.0);
     var sum_ao = 0.0;
@@ -212,11 +216,14 @@ fn gtao_filter_cs(@builtin(global_invocation_id) gid: vec3u) {
                 continue;
             }
             let sd = view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho);
-            let sn = normalize(textureLoad(normal_tex, fpx, 0).xyz * 2.0 - vec3f(1.0));
-            let w_d = exp(-abs(sd - center_d) * depth_scale);
-            let w_n = pow(max(dot(center_n, sn), 0.0), 8.0);
+            let sn = unpack_oct_normal(textureLoad(vis_tex, fpx, 0).y);
+            let w_d = exp2(-abs(sd - center_d) * depth_scale);
+            let nd = max(dot(center_n, sn), 0.0);
+            let nd2 = nd * nd;
+            let nd4 = nd2 * nd2;
+            let w_n = nd4 * nd4;
             let dxy = vec2f(fpx - center_px);
-            let w_s = exp(-dot(dxy, dxy) * inv_sigma2);
+            let w_s = exp2(-dot(dxy, dxy) * inv_sigma2);
             let w = w_d * w_n * w_s;
             let sample = textureLoad(raw_gtao, p, 0);
             sum_bn = sum_bn + (sample.rgb * 2.0 - vec3f(1.0)) * w;

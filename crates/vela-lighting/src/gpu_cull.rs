@@ -460,8 +460,15 @@ impl GpuClusterCuller {
             bytemuck::bytes_of(&early_params),
         );
 
+        let vp = [
+            cam.size[0].max(1) as f32,
+            cam.size[1].max(1) as f32,
+            0.0,
+            0.0,
+        ];
         let early_compact = CompactParams {
             clip: cam.clip.to_cols_array_2d(),
+            viewport: vp,
             limits: [slot.indices_cap, 0, 0, 0],
         };
         queue.write_buffer(
@@ -496,6 +503,7 @@ impl GpuClusterCuller {
             queue.write_buffer(&slot.cull_params_late, 0, bytemuck::bytes_of(&late_params));
             let late_compact = CompactParams {
                 clip: cam.clip.to_cols_array_2d(),
+                viewport: vp,
                 limits: [slot.indices_cap, 1, 0, 0],
             };
             queue.write_buffer(

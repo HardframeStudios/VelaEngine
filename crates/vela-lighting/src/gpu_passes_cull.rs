@@ -80,18 +80,14 @@ impl LitRenderer {
 
         if has_gpu_clusters || has_whole_occ {
             #[cfg(feature = "hdr")]
-            let ts_e0 = if run_two_phase {
-                if has_gpu_clusters {
-                    self.timers
-                        .as_mut()
-                        .and_then(|t| t.compute_begin_only(SLOT_OCCLUSION_EARLY))
-                } else {
-                    self.timers
-                        .as_mut()
-                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY))
-                }
+            let ts_e0 = if has_gpu_clusters {
+                self.timers
+                    .as_mut()
+                    .and_then(|t| t.compute_begin_only(SLOT_OCCLUSION_EARLY))
             } else {
-                None
+                self.timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY))
             };
             #[cfg(not(feature = "hdr"))]
             let ts_e0: Option<w::ComputePassTimestampWrites<'_>> = None;
@@ -136,13 +132,10 @@ impl LitRenderer {
             }
             if has_gpu_clusters {
                 #[cfg(feature = "hdr")]
-                let ts_ec = if run_two_phase {
-                    self.timers
-                        .as_mut()
-                        .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_EARLY))
-                } else {
-                    None
-                };
+                let ts_ec = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_EARLY));
                 #[cfg(not(feature = "hdr"))]
                 let ts_ec: Option<w::ComputePassTimestampWrites<'_>> = None;
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
@@ -204,6 +197,16 @@ impl LitRenderer {
                         self.culler.encode_whole_late_into(&mut cpass);
                     }
                 }
+                if has_dag_occ {
+                    GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
+                    let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                        label: Some("vela-lighting gpu dag groups late"),
+                        timestamp_writes: None,
+                    });
+                    self.culler
+                        .dag
+                        .encode_late_group_pass(&mut cpass, &self.culler.main_clusters);
+                }
                 if has_cluster_occ {
                     GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
                     let ts_lc = self
@@ -234,7 +237,14 @@ impl LitRenderer {
             self.encode_contact_shadows(encoder);
         }
 
-        self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, hdr_on);
+        #[cfg(feature = "hdr")]
+        if hdr_on {
+            self.encode_vis_resolve(encoder, target, main_stream, clear);
+        } else {
+            self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
+        }
+        #[cfg(not(feature = "hdr"))]
+        self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
         self.culler.finish_stats(encoder);
     }
 
@@ -260,7 +270,7 @@ impl LitRenderer {
             }),
             timestamp_writes: ts,
             color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: &self.screen.normal_view,
+                view: &self.screen.vis_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: w::Operations {

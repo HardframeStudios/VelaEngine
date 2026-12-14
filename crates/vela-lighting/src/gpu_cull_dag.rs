@@ -26,6 +26,9 @@ pub struct DagCullPipelines {
     pub cut_groups: w::ComputePipeline,
     pub prepare_early: w::ComputePipeline,
     pub cull_late: w::ComputePipeline,
+    pub cull_tiles_late: w::ComputePipeline,
+    pub prepare_late_groups: w::ComputePipeline,
+    pub cut_groups_late: w::ComputePipeline,
     pub prepare_late: w::ComputePipeline,
 }
 
@@ -102,6 +105,27 @@ impl DagCullPipelines {
                 "prepare_dag_early_compact",
             ),
             cull_late: make_compute(device, "cull_dag_late", &pl, &module, "cull_dag_late"),
+            cull_tiles_late: make_compute(
+                device,
+                "cull_dag_tiles_late",
+                &pl,
+                &module,
+                "cull_dag_tiles_late",
+            ),
+            prepare_late_groups: make_compute(
+                device,
+                "prepare_dag_late_groups",
+                &pl,
+                &module,
+                "prepare_dag_late_groups",
+            ),
+            cut_groups_late: make_compute(
+                device,
+                "cut_and_cull_dag_groups_late",
+                &pl,
+                &module,
+                "cut_and_cull_dag_groups_late",
+            ),
             prepare_late: make_compute(
                 device,
                 "prepare_dag_late_compact",
@@ -159,6 +183,22 @@ impl DagCullPipelines {
         pass.set_bind_group(0, bg, &[]);
         pass.set_pipeline(&self.cull_late);
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 128);
+        pass.set_pipeline(&self.cull_tiles_late);
+        pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 160);
+        pass.set_pipeline(&self.prepare_late_groups);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    pub fn encode_late_group_pass(&self, pass: &mut w::ComputePass<'_>, slot: &ClusterSlotBuffers) {
+        let Some(bg) = &slot.dag_bg_late else {
+            return;
+        };
+        if slot.active_dag_tiles == 0 || !slot.has_late {
+            return;
+        }
+        pass.set_bind_group(0, bg, &[]);
+        pass.set_pipeline(&self.cut_groups_late);
+        pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 176);
         pass.set_pipeline(&self.prepare_late);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -194,6 +234,7 @@ pub fn prepare_dag_slot(
         jobs.jobs.len() as u32,
         jobs.total_groups,
         jobs.max_cut_clusters,
+        jobs.total_tiles,
     );
     queue.write_buffer(&slot.dag_jobs_buf, 0, bytemuck::cast_slice(jobs.jobs));
 
@@ -230,6 +271,12 @@ pub fn prepare_dag_slot(
         slot.dag_reject_cap,
         slot.dag_cand_cap,
     ];
+    let tile_reject_info = [
+        slot.dag_cand_cap + slot.dag_reject_cap,
+        slot.dag_tile_reject_cap,
+        0,
+        0,
+    ];
 
     let early_params = DagCullParams {
         clip: cam.clip.to_cols_array_2d(),
@@ -252,12 +299,20 @@ pub fn prepare_dag_slot(
             slot.vis_cap,
         ],
         stream_info,
+        tile_reject_info,
     };
     queue.write_buffer(&slot.dag_params_early, 0, bytemuck::bytes_of(&early_params));
 
     // Also keep compact uniforms current even when flat `active_clusters == 0`.
+    let vp = [
+        cam.size[0].max(1) as f32,
+        cam.size[1].max(1) as f32,
+        0.0,
+        0.0,
+    ];
     let early_compact = CompactParams {
         clip: cam.clip.to_cols_array_2d(),
+        viewport: vp,
         limits: [slot.indices_cap, 0, 0, 0],
     };
     queue.write_buffer(
@@ -294,10 +349,12 @@ pub fn prepare_dag_slot(
                 slot.vis_cap,
             ],
             stream_info,
+            tile_reject_info,
         };
         queue.write_buffer(&slot.dag_params_late, 0, bytemuck::bytes_of(&late_params));
         let late_compact = CompactParams {
             clip: cam.clip.to_cols_array_2d(),
+            viewport: vp,
             limits: [slot.indices_cap, 1, 0, 0],
         };
         queue.write_buffer(

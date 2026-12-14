@@ -1,4 +1,12 @@
-// Stage 3 — Fast Reverse-Z Depth + World-Normal/Roughness/ContactMask prepass.
+// Stage 3 — Fast Reverse-Z Depth + Rg32Uint Visibility Buffer Prepass.
+// Encodes `(instance_row + 1) | (contact_caster << 31)` in `.x` and 32-bit
+// branchless snorm16x2 octahedral world normal in `.y`, eliminating the second
+// full geometry rasterization pass while preserving exact indexed vertex cache hits.
+
+import package::common::{
+    pack_oct_normal,
+    unpack_oct_normal,
+};
 
 struct PrepassUniform {
     clip: mat4x4f,
@@ -31,14 +39,14 @@ struct PrepassVsOut {
     @invariant @builtin(position) clip: vec4f,
     @location(0) p: vec3f,
     @location(1) n: vec3f,
-    @location(2) @interpolate(flat) rough_signed: f32,
+    @location(2) @interpolate(flat) vis_meta: u32,
 }
 
 struct PrepassFsIn {
     @builtin(position) clip: vec4f,
     @location(0) p: vec3f,
     @location(1) n: vec3f,
-    @location(2) @interpolate(flat) rough_signed: f32,
+    @location(2) @interpolate(flat) vis_meta: u32,
 }
 
 @vertex fn prepass_vs(i: Input) -> PrepassVsOut {
@@ -49,7 +57,8 @@ struct PrepassFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
-    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, inst.glow.w);
+    let vis_meta = (i.row + 1u) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
 }
 
 @vertex fn prepass_vs_virtual(@builtin(vertex_index) vid: u32) -> PrepassVsOut {
@@ -71,14 +80,7 @@ struct PrepassFsIn {
         let dy = f32((w0 >> 21u) | ((w1 & 0x3FFu) << 11u));
         let dz = f32((w1 >> 10u) & 0x1FFFFFu);
         vp = fma(vec3f(dx, dy, dz), vec3f(q), vec3f(ox, oy, oz));
-        let oct = unpack2x16snorm(w2);
-        let nz = 1.0 - abs(oct.x) - abs(oct.y);
-        let t = max(-nz, 0.0);
-        vn = normalize(vec3f(
-            oct.x + select(t, -t, oct.x >= 0.0),
-            oct.y + select(t, -t, oct.y >= 0.0),
-            nz,
-        ));
+        vn = unpack_oct_normal(w2);
     } else {
         let gv = v_cluster_verts[vis.y + local_v] * 6u;
         vp = vec3f(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
@@ -91,15 +93,16 @@ struct PrepassFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, inst.glow.w);
+    let vis_meta = (vis.x + 1u) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
 }
 
-@fragment fn prepass_fs(i: PrepassFsIn) -> @location(0) vec4f {
+@fragment fn prepass_fs(i: PrepassFsIn) -> @location(0) vec2u {
     let v = normalize(select(prepass.eye.xyz - i.p, prepass.parallel.xyz, prepass.parallel.w > 0.0));
     let front = normalize(i.n);
     let raw_ng = cross(dpdx(i.p), dpdy(i.p));
     let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
     let flip_n = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
     let n = select(front, -front, flip_n);
-    return vec4f(n * 0.5 + vec3f(0.5), select(0.0, 1.0, i.rough_signed >= 0.0));
+    return vec2u(i.vis_meta, pack_oct_normal(n));
 }

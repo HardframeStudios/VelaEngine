@@ -292,12 +292,14 @@ impl Stream {
                         ds_bit,
                     ]);
                 } else if slot.cluster_count > 0 {
+                    let ds_bit =
+                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
                     self.total_gpu_clusters =
                         self.total_gpu_clusters.saturating_add(slot.cluster_count);
                     self.total_gpu_tris =
                         self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
                     self.cluster_jobs.push([
-                        row,
+                        row | (ds_bit << 31),
                         slot.cluster_offset,
                         slot.cluster_count,
                         self.total_gpu_clusters,

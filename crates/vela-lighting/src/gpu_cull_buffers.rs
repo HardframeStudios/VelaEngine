@@ -2,12 +2,12 @@
 //! for [`crate::gpu_cull::GpuClusterCuller`].
 
 #[cfg(feature = "hdr")]
-use crate::gpu_targets::NORMAL_FORMAT;
+use crate::gpu_targets::VIS_FORMAT;
 use crate::{gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
 use glam::Mat4;
 use wgpu as w;
 
-pub const CTRL_BYTES: u64 = 40 * 4;
+pub const CTRL_BYTES: u64 = 48 * 4;
 pub const INST_CTRL_BYTES: u64 = 8 * 4;
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
@@ -27,6 +27,7 @@ pub struct DagCullParams {
     pub hiz_size: [f32; 4],
     pub state: [u32; 4],
     pub stream_info: [u32; 4],
+    pub tile_reject_info: [u32; 4],
 }
 
 /// Uniform payload matching `ClusterCullParams` in `cluster_cull.wesl`.
@@ -48,6 +49,7 @@ pub struct ClusterCullParams {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CompactParams {
     pub clip: [[f32; 4]; 4],
+    pub viewport: [f32; 4],
     pub limits: [u32; 4],
 }
 
@@ -206,6 +208,7 @@ pub struct ClusterSlotBuffers {
     pub dag_queues_buf: w::Buffer,
     pub dag_cand_cap: u32,
     pub dag_reject_cap: u32,
+    pub dag_tile_reject_cap: u32,
     pub dag_params_early: w::Buffer,
     pub dag_params_late: w::Buffer,
     pub self_gen: u64,
@@ -313,9 +316,10 @@ impl ClusterSlotBuffers {
             ),
             dag_jobs_buf: storage("vela dag jobs", 32 * 16, w::BufferUsages::COPY_DST),
             dag_jobs_cap: 32,
-            dag_queues_buf: storage("vela dag queues", 256 * 8, w::BufferUsages::empty()),
+            dag_queues_buf: storage("vela dag queues", 320 * 8, w::BufferUsages::empty()),
             dag_cand_cap: 128,
             dag_reject_cap: 128,
+            dag_tile_reject_cap: 64,
             dag_params_early: uniform("vela dag params e", size_of::<DagCullParams>() as u64),
             dag_params_late: uniform("vela dag params l", size_of::<DagCullParams>() as u64),
             self_gen: 1,
@@ -349,6 +353,7 @@ impl ClusterSlotBuffers {
         job_vec4s: u32,
         cand_groups: u32,
         reject_clusters: u32,
+        reject_tiles: u32,
     ) {
         let limits = device.limits();
         let max_bytes = limits
@@ -369,24 +374,40 @@ impl ClusterSlotBuffers {
             grew = true;
         }
         let max_q_entries = (max_bytes / 8) as u32;
-        let need_cand = cand_groups.max(128).min(max_q_entries / 2);
+        let max_third = (max_q_entries / 3).max(64);
+        let need_cand = cand_groups.max(128).min(max_third);
         let need_rej = if self.has_late {
-            reject_clusters.max(128).min(max_q_entries / 2)
+            reject_clusters.max(128).min(max_third)
         } else {
             64
         };
-        if need_cand > self.dag_cand_cap || need_rej > self.dag_reject_cap {
+        let need_tile_rej = if self.has_late {
+            reject_tiles.max(64).min(max_third)
+        } else {
+            64
+        };
+        if need_cand > self.dag_cand_cap
+            || need_rej > self.dag_reject_cap
+            || need_tile_rej > self.dag_tile_reject_cap
+        {
             self.dag_cand_cap = need_cand
                 .max(self.dag_cand_cap)
                 .checked_next_power_of_two()
-                .unwrap_or(max_q_entries / 2)
-                .min(max_q_entries / 2);
+                .unwrap_or(max_third)
+                .min(max_third);
             self.dag_reject_cap = need_rej
                 .max(self.dag_reject_cap)
                 .checked_next_power_of_two()
-                .unwrap_or(max_q_entries / 2)
-                .min(max_q_entries / 2);
-            let total_entries = u64::from(self.dag_cand_cap) + u64::from(self.dag_reject_cap);
+                .unwrap_or(max_third)
+                .min(max_third);
+            self.dag_tile_reject_cap = need_tile_rej
+                .max(self.dag_tile_reject_cap)
+                .checked_next_power_of_two()
+                .unwrap_or(max_third)
+                .min(max_third);
+            let total_entries = u64::from(self.dag_cand_cap)
+                + u64::from(self.dag_reject_cap)
+                + u64::from(self.dag_tile_reject_cap);
             self.dag_queues_buf = device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela dag queues"),
                 size: (total_entries * 8).min(max_bytes),
@@ -766,7 +787,7 @@ pub fn create_prepass_pipeline_virtual(
             module: shader,
             entry_point: Some("prepass_fs"),
             compilation_options: Default::default(),
-            targets: &[Some(NORMAL_FORMAT.into())],
+            targets: &[Some(VIS_FORMAT.into())],
         }),
         multiview_mask: None,
         cache: None,

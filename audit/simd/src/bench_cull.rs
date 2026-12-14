@@ -132,11 +132,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let sl_t = bench(2000, 61, 2000, || {
                 simd::cull_boxes_slabs_with(lvl, &sl, b, &mut sb)
             });
+            let sp = bench(2000, 61, 2000, || {
+                simd::cull_spheres_with(
+                    lvl,
+                    &planes,
+                    (&soa.c[0], &soa.c[1], &soa.c[2], &soa.h[0]),
+                    &mut bits,
+                )
+            });
             println!(
-                "  fixed cost n {n:>3} {:>8}: boxes {:>7.1} ns  slabs {:>7.1} ns",
+                "  fixed cost n {n:>3} {:>8}: boxes {:>7.1} ns  slabs {:>7.1} ns  spheres {:>7.1} ns",
                 lvl.name(),
                 t.med,
-                sl_t.med
+                sl_t.med,
+                sp.med
             );
         }
     }

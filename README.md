@@ -21,24 +21,6 @@
 | `software` | Reverse-Z triangle + analytical sphere and orbital rasterizer. Scoped standard-library threads project cloud spans in parallel, then shade disjoint `16×16` tile rows. |
 | `devtools` | Optional `vela-devtools` loopback inspector (`127.0.0.1:53353`) + stateless JSON-RPC 2.0 MCP (`/mcp`). |
 
-## three.js Names
-
-| three.js | Vela |
-| --- | --- |
-| `new PerspectiveCamera(fov, aspect, near, far)` | `Camera::perspective(fov_degrees, near, far)`; the aspect comes from the viewport |
-| `new BoxGeometry(w, h, d)`, `SphereGeometry(r, ws, hs)`, `PlaneGeometry(w, h)`, `CylinderGeometry(rt, rb, h, n)` | `Geometry::box_geometry`, `sphere_geometry`, `plane_geometry`, `cylinder_geometry` |
-| `new MeshStandardMaterial({ color, roughness, metalness, emissive })` | `Material { color, roughness, metalness, emissive }`; `Mesh::new(geometry, 0x00ff00)` takes an sRGB hex color |
-| `new Color(0xff8800)` | `Color::hex(0xff8800)` (linear `Vec3`) |
-| `scene.getObjectByName(name)`, `object.traverse(f)` | `scene.get_object_by_name(name)`, `scene.traverse(object, f)` |
-| `scene.background = new Color(0x204060)` | `scene.background = Color::hex(0x204060)` |
-| `new DirectionalLight(color, intensity)` at a position, `new HemisphereLight(sky, ground, intensity)` | `DirectionalLight::new(color, intensity)`, `HemisphereLight::new(sky, ground, intensity)` as components of scene objects |
-| `renderer.render(scene, camera)` | `canvas.render(&mut scene, camera)` (software), `renderer.render(&queue, &mut scene, camera, &target)` (`gpu::Renderer`, `lighting::LightingPipeline`) |
-
-## Cargo Features
-
-- `--no-default-features`: core only (`glam`, `scene`, `store`, `geometry`, `view`, `cloud`, `runtime`).
-- `default`: `software`, `desktop`, `hud`, `diagnostics`, `obj`, `devtools`, `lighting`.
-- Additive: `gpu` (`wgpu`, `bytemuck`, `wesl`), `desktop` (`gpu`, `winit`), `hud` (`gpu`, `font8x8`), `obj` (`tobj`), `atom`, `devtools`, `csm`, `shadow-cache`, `hdr`, `gtao`, `contact-shadows`, `clustered-lights`, `lighting`.
 
 ## Garden Lighting Benchmark
 
@@ -50,45 +32,3 @@ cargo run --release --example garden -- --benchmark --compare benchmarks        
 cargo run --release --example garden -- --scale 2 --lights 4096                  # 110k+ meshes, 4,096 Forward+ lights
 ```
 
-Benchmark runs are stored under `benchmarks/` (`benchmarks/<date>_<commit>_<hardware>.{json,md}`). Commit code changes before running `--benchmark --save` so the tested commit hash is recorded in the filename. Per-feature toggles: `--clusters`, `--clustered-shadows`, `--occlusion`, `--retained-table`, `--shadows`, `--warmup`, `--single`, `--micro`.
-
-**Controls:** `1`–`6` toggle Stages 1–6 live (CSM, Shadow Cache, HDR Split, GTAO+Bent Normals, Contact Shadows, Forward+ Local Lights), `M`/`Tab` cycles diagnostic visualizers, `WASD`/Arrows fly and look, `Q`/`E` rotates the sun (triggering Stage 2 cache rebuild/hit), `[`/`]` scales local lights (`64`–`4,096`), `-`/`=` switches mesh density (`15k`/`55k`/`110k`), `V` toggles VSync, `H` toggles the HUD, `Space` pauses.
-
-## Terrain Clusters
-
-```sh
-cargo run --release --example terrain                                            # 4.5M-triangle mountain range in one mesh + DevTools/MCP
-cargo run --release --example terrain -- --benchmark --save                      # whole vs clusters vs clusters + occlusion (+ GPU pass timers & skipped readback)
-cargo run --release --example terrain -- --benchmark --no-shadows --save         # main view only, saved into benchmarks/<date>_<commit>_<hardware>.{json,md}
-cargo run --release --example terrain -- --benchmark --compare benchmarks        # compare against latest saved baseline in benchmarks/
-cargo run --release --example terrain -- --size 3000 --cluster 256               # 18M triangles, clusters of 256
-```
-
-**Controls:** `C` switches between drawing the mesh whole and cluster by cluster, `O` toggles GPU occlusion culling of the cluster ranges, `WASD` walks, arrows look, `Space` pauses, `V` toggles VSync, `H` toggles the HUD. The HUD shows triangles in the frustum, clusters in view and the index ranges they form. Shadow cascades still draw the mesh whole.
-
-## Atom
-
-```sh
-cargo run --release --example atom                                  # 1,024 Kr-84 atoms + DevTools/MCP
-cargo run --release --example atom -- --atoms 1                     # full electron density
-cargo run --release --example atom -- --element Ar --temperature 25 --atoms 256
-cargo check --no-default-features
-cargo test
-```
-
-**Controls:** arrows orbit and zoom, `1`–`4` select 1/64/1,024/4,096 atoms, `[` and `]` halve/double the count (1–16,384). `C` switches between crystal surfaces and full density clouds, `Space` pauses, `H` toggles the HUD and `V` toggles VSync. Changing the count starts a new crystal.
-
-**Physics:** `--element Ne|Ar|Kr|Xe` selects a pure Ne-20, Ar-40, Kr-84 or Xe-132 crystallite. Centers start on a face-centered cubic (FCC) lattice with free surfaces, not springs or fixed sites. A 12–6 Lennard-Jones pair potential, shifted to zero energy and force at 2.5σ, drives velocity Verlet integration at 10 fs/step. `--temperature` sets the **initial** kinetic temperature (0–300 K, default 0.2 ε/kB). The simulation removes initial rigid motion and then conserves energy without a thermostat. Temperature changes as energy moves between vibrations and potential energy. A lone atom has no internal lattice motion.
-
-**Visualization:** every atom renders the full valence electron density cloud and enlarged nucleus by default (14,336 dots per atom sampling a shared, normalized s + p valence density, not 14,336 electrons). Press `C` when viewing multiple atoms to toggle solid interaction-diameter (σ) surface spheres. The enlarged nuclei and four-orbital field are illustrative and run independently of the classical crystal. This is not an all-electron quantum calculation or a model for chemically bonded solids.
-
-## Choosing a sphere-cloud rasterizer
-
-```sh
-cargo build --release --example atom
-# Pause physics and motion for repeatable GPU captures. Omit --frozen for live simulation.
-target/release/examples/atom --atoms 1000 --cloud --headless --frozen --no-hud --frames 800 --output gpu.ppm
-# Both offline modes advance one lattice step per frame unless frozen.
-# Software reuses one density snapshot. Compare images within each backend.
-target/release/examples/atom --atoms 1000 --cloud --frozen --software --threads 8 --frames 80 --output cpu.ppm
-```

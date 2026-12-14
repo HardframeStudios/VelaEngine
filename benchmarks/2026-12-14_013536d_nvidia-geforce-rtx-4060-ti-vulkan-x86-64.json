@@ -1,0 +1,75 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.507,
+        "cpu_ms_p95": 4.389,
+        "features": {
+          "clustered_shadows": false,
+          "clusters": false,
+          "edit_meshes": 0,
+          "occlusion": false,
+          "retained_table": true
+        },
+        "frame_ms_p50": 34.156,
+        "frame_ms_p95": 37.765,
+        "frames": 16,
+        "gpu_ms_p50": {
+          "contact": 0.052,
+          "gtao": 0.22,
+          "light_grid": 0.138,
+          "lighting": 0.174,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 5.644,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 23.179,
+          "tonemap": null,
+          "total": 29.579
+        },
+        "label": "custom",
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "stages_mask": 127,
+        "total_meshes": 50995,
+        "triangles": 33237392,
+        "uploaded_bytes": 564112,
+        "visible_meshes": 15508,
+        "wall_fps": 28.6,
+        "warmup": 4
+      }
+    ],
+    "micro": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "013536df09379aa99c13c1f163b57982a3052fbbbe9203ef78ce6c698f5fc28c",
+    "commit_short": "013536d",
+    "date": "2026-12-14",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

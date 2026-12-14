@@ -2,7 +2,10 @@
 //! file encoder dependency, readback or GPU adapter needed.
 #[path = "software_cloud.rs"]
 pub mod cloud;
-use crate::view::{Instance, Light, RenderList};
+use crate::{
+    scene::{Object, Scene},
+    view::{Instance, Light, RenderList, ViewError},
+};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::{
     fmt,
@@ -28,6 +31,8 @@ pub struct Canvas {
     pub depth: Depth,
     pub pixels: Vec<u8>,
     pub cloud_scratch: cloud::CloudScratch,
+    /// The view of the last [`Canvas::render`], retained between frames.
+    pub list: RenderList,
 }
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Result<Self, CanvasError> {
@@ -41,6 +46,7 @@ impl Canvas {
             depth,
             pixels: vec![0; bytes],
             cloud_scratch: cloud::CloudScratch::default(),
+            list: RenderList::new(),
         })
     }
     pub fn width(&self) -> u32 {
@@ -57,8 +63,20 @@ impl Canvas {
         write!(out, "P6\n{} {}\n255\n", self.width(), self.height())?;
         out.write_all(&self.pixels)
     }
-    /// `clear` is display-linear like a wgpu clear color.
-    pub fn render(&mut self, list: &RenderList, light: Light, clear: Vec3) {
+    /// Draw the scene as `camera` sees it, like three.js `renderer.render(scene, camera)`:
+    /// world matrices are updated, lights are the scene's [`crate::lights`] objects
+    /// and the clear color is `scene.background`.
+    pub fn render(&mut self, scene: &mut Scene, camera: Object) -> Result<(), ViewError> {
+        let mut list = std::mem::take(&mut self.list);
+        let captured = list.capture(scene, camera, self.width(), self.height());
+        if captured.is_ok() {
+            self.render_list(&list, Light::from_scene(scene), scene.background);
+        }
+        self.list = list;
+        captured
+    }
+    /// Draw an extracted view. `clear` is display-linear like a wgpu clear color.
+    pub fn render_list(&mut self, list: &RenderList, light: Light, clear: Vec3) {
         self.render_lit(list, light, clear, None)
     }
     pub fn render_lit(
@@ -213,6 +231,8 @@ pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> V
     let [r, g, b, metal] = i.color_metallic;
     let base = Vec3::new(r, g, b);
     let [r, g, b, rough] = i.emission_roughness;
+    // The sign carries the contact-shadow flag of the instance table.
+    let rough = rough.abs();
     let emission = Vec3::new(r, g, b);
     let l = light.direction;
     let h = (v + l).normalize_or_zero();

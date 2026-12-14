@@ -100,7 +100,7 @@ fn plugins_clock_and_borrowed_native_hooks() {
 fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene.add("camera").with(Camera::default()).id();
-    let cube = Geometry::cube(1.)?;
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
     let mesh = Mesh::new(cube.clone(), Vec3::ONE);
     let target = scene
         .add("target")
@@ -113,7 +113,7 @@ fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
     scene
         .add("far")
         .at(0., 0., -80.)
-        .with(Mesh::new(Geometry::sphere(1., 16)?, Vec3::ONE).with_lod(cube, 0.02)?);
+        .with(Mesh::new(Geometry::sphere_geometry(1., 16, 8)?, Vec3::ONE).with_lod(cube, 0.02)?);
     let mut list = RenderList::new();
     assert_eq!(
         list.extract(&scene, camera, 640, 480),
@@ -149,15 +149,15 @@ fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
     let mat = Material {
         color: Vec3::new(0.2, 0.6, 1.0),
         roughness: 0.3,
-        metallic: 0.5,
-        emission: Vec3::new(1.5, 0.25, 0.75),
+        metalness: 0.5,
+        emissive: Vec3::new(1.5, 0.25, 0.75),
     };
     let s = Sphere::new(Vec3::new(0., 0., -4.), 0.5, mat).with_orbital(Orbital::Dz2, 3.0, 0.5, 1.0);
     let roundtrip = s.material();
     assert!((roundtrip.color - mat.color).length() < 0.02);
-    assert!((roundtrip.emission - mat.emission).length() < 0.02);
+    assert!((roundtrip.emissive - mat.emissive).length() < 0.02);
     assert!((roundtrip.roughness - mat.roughness).abs() < 0.02);
-    assert!((roundtrip.metallic - mat.metallic).abs() < 0.02);
+    assert!((roundtrip.metalness - mat.metalness).abs() < 0.02);
     assert!((s.outer_radius() - 1.5).abs() < 0.05);
     assert_eq!(s.decode_orbital().0, Orbital::Dz2);
     assert!((Orbital::Dz2.harmonic(Vec3::Z) - 1.936).abs() < 0.01);
@@ -188,7 +188,7 @@ fn near_plane_clip_and_reverse_depth() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene
         .add("cam")
-        .with(Camera::perspective(1.2, 0.5, 10.))
+        .with(Camera::perspective(1.2_f32.to_degrees(), 0.5, 10.))
         .id();
     let vertices = [
         Vec3::new(-1., -1., -2.),
@@ -200,14 +200,14 @@ fn near_plane_clip_and_reverse_depth() -> anyhow::Result<()> {
     scene
         .add("near")
         .with(Mesh::new(tri, Material::glow(Vec3::X)));
-    scene
-        .add("far")
-        .at(0., 0., -4.)
-        .with(Mesh::new(Geometry::cube(2.)?, Material::glow(Vec3::Y)));
+    scene.add("far").at(0., 0., -4.).with(Mesh::new(
+        Geometry::box_geometry(2., 2., 2.)?,
+        Material::glow(Vec3::Y),
+    ));
     let mut view = RenderList::new();
     view.capture(&mut scene, camera, 65, 65)?;
     let mut canvas = Canvas::new(65, 65)?;
-    canvas.render(&view, Light::default(), Vec3::ZERO);
+    canvas.render_list(&view, Light::default(), Vec3::ZERO);
     let i = (32 * 65 + 32) * 3;
     assert!(canvas.pixels()[i] > canvas.pixels()[i + 1]);
     Ok(())
@@ -245,4 +245,259 @@ fn timing_window_wraps_and_ignores_zero_intervals() {
     assert_eq!(stats.p95_ms, 22.);
     assert_eq!(stats.max_ms, 23.);
     assert!((stats.fps - 1000. / 13.5).abs() < 1e-6);
+}
+
+/// Deterministic values in `[-1, 1)` for the kernel and table contracts.
+pub fn lcg(state: &mut u64) -> f32 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ((*state >> 40) as f32) * (1.0 / 8388608.0) - 1.0
+}
+
+#[test]
+fn simd_box_culling_matches_scalar_reference_bit_for_bit() -> anyhow::Result<()> {
+    use vela::simd::{self, Boxes, Level};
+    let camera = Camera::perspective(1.0_f32.to_degrees(), 0.1, 400.0);
+    let mut eye = Transform::from_xyz(3., 9., 20.);
+    eye.look_at(Vec3::ZERO, Vec3::Y);
+    let clip = camera.projection_matrix(1.6)? * Mat4::from(eye.affine().inverse());
+    let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
+    let planes = [w + x, w - x, w + y, w - y, z, w - z];
+    let mut seed = 7;
+    // Lengths around every lane and word boundary, plus poisoned rows that must never pass.
+    for n in [0, 1, 3, 4, 7, 8, 9, 63, 64, 65, 1021] {
+        let mut streams: [Vec<f32>; 6] = Default::default();
+        for i in 0..n {
+            for (axis, stream) in streams.iter_mut().enumerate() {
+                let value = lcg(&mut seed);
+                stream.push(if axis < 3 {
+                    value * 60.
+                } else {
+                    value.abs() * 4.
+                });
+            }
+            match i % 97 {
+                13 => streams[0][i] = f32::NAN,
+                29 => streams[2][i] = f32::INFINITY,
+                41 => streams[4][i] = f32::NAN,
+                _ => {}
+            }
+        }
+        let [cx, cy, cz, hx, hy, hz] = &streams;
+        let boxes = Boxes {
+            cx,
+            cy,
+            cz,
+            hx,
+            hy,
+            hz,
+        };
+        let mut expected = vec![0u64; n.div_ceil(64)];
+        for i in 0..n {
+            let inside = simd::box_in_planes(&planes, boxes.center(i), boxes.half(i));
+            assert!(!inside || i % 97 != 13, "a NaN center never passes");
+            expected[i / 64] |= u64::from(inside) << (i % 64);
+        }
+        let count = expected.iter().map(|w| w.count_ones() as usize).sum();
+        let mut ran = 0;
+        for level in Level::ALL {
+            let mut bits = vec![u64::MAX; 3];
+            let Some(found) = simd::cull_boxes_with(level, &planes, boxes, &mut bits) else {
+                assert!(!level.available());
+                continue;
+            };
+            assert_eq!((found, &bits), (count, &expected), "{} n={n}", level.name());
+            ran += 1;
+        }
+        assert!(ran >= 1 && simd::level().available());
+        let mut bits = Vec::new();
+        assert_eq!(simd::cull_boxes(&planes, boxes, &mut bits), count);
+        assert_eq!(bits, expected);
+        let mut rows = Vec::new();
+        simd::for_each_bit(&bits, |row| rows.push(row));
+        assert!(rows.len() == count && rows.is_sorted());
+    }
+    Ok(())
+}
+
+/// What a view must contain, recomputed from the scene without any retained state.
+pub fn reference_view(
+    scene: &Scene,
+    list: &RenderList,
+) -> Option<Vec<(Object, vela::view::Instance)>> {
+    let [x, y, z, w] = list
+        .view_projection()
+        .transpose()
+        .to_cols_array_2d()
+        .map(Vec4::from);
+    let planes = [w + x, w - x, w + y, w - y, z, w - z];
+    let mut rows = Vec::new();
+    for (id, mesh) in scene.iter::<Mesh>() {
+        let world = scene.world_matrix(id)?;
+        if scene.is_visible(id)
+            && world.is_finite()
+            && world.matrix3.determinant() != 0.
+            && vela::view::in_frustum(mesh.bounds().transformed(world), &planes)
+        {
+            rows.push((id, vela::view::Instance::new(world, mesh.material)));
+        }
+    }
+    Some(rows)
+}
+
+#[test]
+fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 30.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 200.))
+        .id();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let root = scene.add("root").id();
+    let mut seed = 3;
+    let mut ids = Vec::new();
+    for i in 0..300 {
+        let (x, y, z) = (lcg(&mut seed), lcg(&mut seed), lcg(&mut seed));
+        let id = scene
+            .child(root, "cube")?
+            .at(x * 60., y * 40., z * 60.)
+            .with(Mesh::new(cube.clone(), Vec3::splat(i as f32 / 300.)))
+            .id();
+        ids.push(id);
+    }
+    let mut list = RenderList::new();
+    let mut check = |scene: &mut Scene, step: &str| -> anyhow::Result<(usize, u64)> {
+        list.capture(scene, camera, 320, 200)?;
+        let mut expected = reference_view(scene, &list).context("clean scene")?;
+        let mut got: Vec<_> = list
+            .objects()
+            .iter()
+            .copied()
+            .zip(list.instances().iter().copied())
+            .collect();
+        expected.sort_by_key(|(id, _)| id.slot);
+        got.sort_by_key(|(id, _)| id.slot);
+        assert_eq!(got.len(), expected.len(), "{step}: visible count");
+        for ((a, x), (b, y)) in got.iter().zip(&expected) {
+            assert_eq!(a, b, "{step}: object");
+            assert_eq!(
+                (x.rows, x.color_metallic, x.emission_roughness),
+                (y.rows, y.color_metallic, y.emission_roughness),
+                "{step}: instance of {a:?}"
+            );
+        }
+        assert!(list.table.is_current(scene), "{step}: table mirrors scene");
+        assert!(!got.is_empty() && got.len() < 300, "{step}: partial view");
+        Ok((list.stats().refreshed, list.table.rebuilds))
+    };
+    assert_eq!(check(&mut scene, "first")?, (300, 1));
+    assert_eq!(check(&mut scene, "idle")?, (0, 1));
+    // One moved node refreshes one row; a moved parent refreshes its subtree.
+    scene.transform_mut(ids[5])?.position = Vec3::new(1., 2., 3.);
+    assert_eq!(check(&mut scene, "move")?, (1, 1));
+    scene.transform_mut(root)?.rotation = Quat::from_rotation_y(0.7);
+    assert_eq!(check(&mut scene, "move root")?, (300, 1));
+    scene.set_visible(ids[5], false)?;
+    assert_eq!(check(&mut scene, "hide")?, (1, 1));
+    scene.transform_mut(ids[6])?.scale = Vec3::new(1., 0., 1.);
+    scene.transform_mut(ids[7])?.position.x = f32::NAN;
+    assert_eq!(check(&mut scene, "singular and NaN")?, (2, 1));
+    // Two syncs between extractions lose the first dirty set: rebuild.
+    scene.transform_mut(ids[8])?.position = Vec3::ZERO;
+    scene.update_world();
+    scene.transform_mut(ids[9])?.position = Vec3::X;
+    assert_eq!(check(&mut scene, "skipped sync")?, (300, 2));
+    // An edited mesh refreshes its row; with a moved node in the same frame both are written.
+    scene
+        .get_mut::<Mesh>(ids[10])
+        .context("mesh")?
+        .material
+        .color = Vec3::X;
+    assert_eq!(check(&mut scene, "material")?, (1, 2));
+    scene.get_mut::<Mesh>(ids[11]).context("mesh")?.bounds = Bounds {
+        center: Vec3::ZERO,
+        half_size: Vec3::splat(500.),
+    };
+    scene.transform_mut(ids[12])?.position = Vec3::Y;
+    assert_eq!(check(&mut scene, "bounds and move")?, (2, 2));
+    // Bulk edits and added, removed or reordered rows rebuild.
+    for (_, mesh) in scene.iter_mut::<Mesh>() {
+        mesh.material.roughness = 0.3;
+    }
+    assert_eq!(check(&mut scene, "bulk edit")?, (300, 3));
+    scene.remove(ids[0])?;
+    scene.remove(ids[150])?;
+    assert_eq!(check(&mut scene, "remove")?, (298, 4));
+    scene
+        .add("late")
+        .at(0., 0., 5.)
+        .with(Mesh::new(cube.clone(), Vec3::Y));
+    assert_eq!(check(&mut scene, "spawn")?, (299, 5));
+    // More single edits than the column remembers also rebuild, with the right result.
+    for _ in 0..=2 * vela::store::CHANGE_LOG {
+        scene
+            .get_mut::<Mesh>(ids[20])
+            .context("mesh")?
+            .material
+            .metalness = 1.;
+    }
+    assert_eq!(check(&mut scene, "log overflow")?, (299, 6));
+    // A list reused for another scene starts over.
+    let mut other = Scene::new();
+    let other_camera = other
+        .add("camera")
+        .at(0., 0., 30.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 200.))
+        .id();
+    other.add("only").with(Mesh::new(cube, Vec3::ONE));
+    list.capture(&mut other, other_camera, 320, 200)?;
+    assert_eq!((list.instances().len(), list.table.len()), (1, 1));
+    assert!(list.table.is_current(&other) && !list.table.is_current(&scene));
+    Ok(())
+}
+
+#[test]
+fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
+    // Above PARALLEL_ROWS the rebuild runs on scoped threads; the rows must not depend on it.
+    let rows = vela::view::table::PARALLEL_ROWS + 1_234;
+    let mut scene = Scene::new();
+    scene.reserve(rows + 1);
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 60.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 500.))
+        .id();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let mut seed = 11;
+    for _ in 0..rows {
+        let (x, y, z) = (lcg(&mut seed), lcg(&mut seed), lcg(&mut seed));
+        scene
+            .add("cube")
+            .at(x * 200., y * 200., z * 200.)
+            .with(Mesh::new(cube.clone(), Vec3::new(x, y, z).abs()));
+    }
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 640, 360)?;
+    let meshes = scene.components.get::<Mesh>().context("mesh column")?;
+    let (worlds, inherited) = (&scene.graph.worlds, &scene.graph.inherited);
+    let mut serial = vela::view::InstanceTable::default();
+    serial.resize(rows);
+    let all: Vec<u32> = meshes.ids.iter().map(|id| id.slot).collect();
+    assert_eq!(serial.refresh(meshes, &all, worlds, inherited), rows);
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (a, b) = (list.table.boxes(), serial.boxes());
+    assert!(same(a.cx, b.cx) && same(a.cy, b.cy) && same(a.cz, b.cz));
+    assert!(same(a.hx, b.hx) && same(a.hy, b.hy) && same(a.hz, b.hz));
+    for (x, y) in list.table.instances.iter().zip(&serial.instances) {
+        assert_eq!(
+            (x.rows, x.color_metallic, x.emission_roughness),
+            (y.rows, y.color_metallic, y.emission_roughness)
+        );
+    }
+    let expected = reference_view(&scene, &list).context("clean scene")?;
+    assert_eq!(list.instances().len(), expected.len());
+    assert!(expected.len() > 100 && expected.len() < rows);
+    Ok(())
 }

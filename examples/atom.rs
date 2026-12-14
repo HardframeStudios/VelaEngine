@@ -45,7 +45,8 @@ use vela::{
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
 pub const CLEAR: Vec3 = Vec3::new(0.008, 0.014, 0.030);
-pub const FOV: f32 = 40_f32.to_radians();
+/// Vertical field of view in degrees.
+pub const FOV: f32 = 40.;
 pub const ATOM_RADIUS: f32 = 0.55; // σ
 pub const ORBIT: f32 = 0.52;
 pub const ORBIT_SPEED: f32 = 0.25; // rad/s
@@ -336,7 +337,7 @@ pub fn build_atom_scene(
         .iter()
         .map(|p| p.length())
         .fold(0.0, f32::max);
-    let zoom = 1.09 * sigma * (extent + ATOM_RADIUS) / (0.5 * FOV).sin();
+    let zoom = 1.09 * sigma * (extent + ATOM_RADIUS) / (0.5 * FOV.to_radians()).sin();
     let eye = camera_eye(zoom, ORBIT);
     let camera = scene
         .add("camera")
@@ -418,11 +419,7 @@ impl AtomDemo {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let features = adapter.features() & w::Features::TIMESTAMP_QUERY;
-        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        }))?;
+        let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
         let depth = gpu::depth_texture(&device, width, height);
         let mut cloud = CloudRenderer::new(&device, format);
         if let Some(split) = opts.split_px {
@@ -868,7 +865,7 @@ pub fn run_software(opts: Options) -> Result<()> {
         }
         scene.update_world();
         list.extract(&scene, camera, WIDTH, HEIGHT)?;
-        canvas.render(&list, light, CLEAR);
+        canvas.render_list(&list, light, CLEAR);
     }
     let elapsed = t0.elapsed().as_secs_f64();
     println!(

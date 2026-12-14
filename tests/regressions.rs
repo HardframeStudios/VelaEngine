@@ -19,7 +19,7 @@ fn ambient_ignores_sun_direction() -> anyhow::Result<()> {
         let camera = scene.add("cam").at(0., 0., 4.).with(Camera::default()).id();
         scene
             .add("ball")
-            .with(Mesh::new(Geometry::sphere(1., 48)?, Vec3::ONE));
+            .with(Mesh::new(Geometry::sphere_geometry(1., 48, 24)?, Vec3::ONE));
         let mut list = RenderList::new();
         list.capture(&mut scene, camera, 129, 129)?;
         let mut canvas = Canvas::new(129, 129)?;
@@ -29,7 +29,7 @@ fn ambient_ignores_sun_direction() -> anyhow::Result<()> {
             sky: Vec3::splat(0.5),
             ground: Vec3::splat(0.5),
         };
-        canvas.render(&list, light, Vec3::ZERO);
+        canvas.render_list(&list, light, Vec3::ZERO);
         center(&canvas)
     };
     let behind_camera = render(Vec3::Z)?;
@@ -65,7 +65,7 @@ fn back_faces_are_lit_from_their_own_side() -> anyhow::Result<()> {
             sky: Vec3::ZERO,
             ground: Vec3::ZERO,
         };
-        canvas.render(&list, light, Vec3::ZERO);
+        canvas.render_list(&list, light, Vec3::ZERO);
         center(&canvas)
     };
     assert_eq!(render(Vec3::new(0.3, 0.2, 1.).normalize())?, [0, 0, 0]);
@@ -77,7 +77,7 @@ fn back_faces_are_lit_from_their_own_side() -> anyhow::Result<()> {
 #[test]
 fn sphere_is_closed_without_degenerate_triangles() -> anyhow::Result<()> {
     for segments in [3u32, 5, 12, 16, 36] {
-        let sphere = Geometry::sphere(1., segments)?;
+        let sphere = Geometry::sphere_geometry(1., segments, segments.div_ceil(2))?;
         let v = sphere.vertices();
         let triangles = sphere.indices().as_chunks::<3>().0;
         let rings = segments.div_ceil(2);
@@ -91,9 +91,9 @@ fn sphere_is_closed_without_degenerate_triangles() -> anyhow::Result<()> {
             assert_eq!(row[0].position, row[segments as usize].position);
         }
     }
-    assert!(Geometry::sphere(0., 8).is_err());
-    assert!(Geometry::sphere(1., 2).is_err());
-    assert!(Geometry::cube(f32::NAN).is_err());
+    assert!(Geometry::sphere_geometry(0., 8, 4).is_err());
+    assert!(Geometry::sphere_geometry(1., 2, 1).is_err());
+    assert!(Geometry::box_geometry(f32::NAN, f32::NAN, f32::NAN).is_err());
     Ok(())
 }
 
@@ -133,7 +133,7 @@ fn sphere_cloud_software_raster_matches_pick() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene
         .add("cam")
-        .with(Camera::perspective(1.0, 0.2, 40.0))
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.2, 40.0))
         .id();
     let front = Sphere::new(Vec3::new(0.0, 0.0, -4.0), 0.7, Material::glow(Vec3::X));
     let back = Sphere::new(Vec3::new(0.0, 0.0, -7.0), 1.4, Material::glow(Vec3::Y));
@@ -156,7 +156,7 @@ fn sphere_cloud_software_raster_matches_pick() -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut canvas = Canvas::new(129, 129)?;
-    canvas.render(&list, dark, Vec3::ZERO);
+    canvas.render_list(&list, dark, Vec3::ZERO);
     let c = center(&canvas)?;
     assert!(
         c[0] > 180 && c[1] < 30,
@@ -174,11 +174,11 @@ fn smooth_sphere_silhouette_keeps_outward_normal() -> anyhow::Result<()> {
         .add("cam")
         .at(0.0, 0.0, 3.2)
         .look_at(Vec3::ZERO)
-        .with(Camera::perspective(1.0, 0.1, 20.0))
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 20.0))
         .id();
     scene
         .add("ball")
-        .with(Mesh::new(Geometry::sphere(1.0, 10)?, Vec3::ONE));
+        .with(Mesh::new(Geometry::sphere_geometry(1.0, 10, 5)?, Vec3::ONE));
     let mut list = RenderList::new();
     list.capture(&mut scene, camera, 97, 97)?;
     let mut canvas = Canvas::new(97, 97)?;
@@ -190,7 +190,7 @@ fn smooth_sphere_silhouette_keeps_outward_normal() -> anyhow::Result<()> {
         sky: Vec3::ZERO,
         ground: Vec3::ZERO,
     };
-    canvas.render(&list, light, Vec3::ZERO);
+    canvas.render_list(&list, light, Vec3::ZERO);
     let y = 48usize;
     let mut lit_right = 0usize;
     for x in 55..85 {
@@ -216,7 +216,7 @@ fn extract_casters_excludes_non_casting_meshes() -> anyhow::Result<()> {
         .look_at(Vec3::ZERO)
         .with(Camera::default())
         .id();
-    let cube = Geometry::cube(1.0)?;
+    let cube = Geometry::box_geometry(1.0, 1.0, 1.0)?;
     let caster = scene
         .add("caster")
         .with(Mesh::new(cube.clone(), Vec3::ONE))
@@ -261,5 +261,39 @@ fn devtools_probe_pick_returns_sphere_cloud_hit() -> anyhow::Result<()> {
     assert_eq!(hit["id"].as_str(), Some(id.debug_id().as_str()));
     assert_eq!(hit["sphere"].as_u64(), Some(0));
     assert!((hit["radius"].as_f64().unwrap_or(0.0) - 0.5).abs() < 1e-4);
+    Ok(())
+}
+
+/// The cloud rasterizer writes through raw pointers. A canvas whose public
+/// buffers no longer cover the frame used to be written out of bounds (SIGSEGV).
+#[cfg(feature = "software")]
+#[test]
+fn cloud_raster_rejects_a_canvas_with_resized_buffers() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 5.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 50.))
+        .id();
+    scene
+        .add("cloud")
+        .with(SphereCloud::from_spheres(vec![Sphere::new(
+            Vec3::ZERO,
+            1.,
+            Vec3::ONE,
+        )]));
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 64, 64)?;
+    let mut canvas = Canvas::new(64, 64)?;
+    canvas.render_list(&list, Light::default(), Vec3::ZERO);
+    assert_ne!(center(&canvas)?, [0, 0, 0], "the sphere is drawn");
+    let mut cut = Canvas::new(64, 64)?;
+    cut.pixels = Vec::new();
+    vela::software::cloud::render_spheres(&mut cut, &list, Light::default(), None, 0.);
+    assert!(cut.pixels.is_empty());
+    let mut short = Canvas::new(64, 64)?;
+    short.depth.values.truncate(100);
+    vela::software::cloud::render_spheres(&mut short, &list, Light::default(), None, 0.);
+    assert!(short.pixels.iter().all(|&b| b == 0), "nothing is written");
     Ok(())
 }

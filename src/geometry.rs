@@ -73,6 +73,9 @@ pub struct Data {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub bounds: Bounds,
+    /// Runs of `indices` that are culled one by one when an instance is only
+    /// partly in view. Set by [`Geometry::clustered`].
+    pub clusters: Option<crate::clusters::Clusters>,
 }
 #[derive(Clone)]
 pub struct Geometry(pub Arc<Data>);
@@ -104,6 +107,7 @@ impl Geometry {
             vertices,
             indices,
             bounds: Bounds::from_min_max(min, max),
+            clusters: None,
         })))
     }
     pub fn vertices(&self) -> &[Vertex] {
@@ -115,13 +119,19 @@ impl Geometry {
     pub fn bounds(&self) -> Bounds {
         self.0.bounds
     }
+    /// The clusters of a geometry built by [`Geometry::clustered`].
+    pub fn clusters(&self) -> Option<&crate::clusters::Clusters> {
+        self.0.clusters.as_ref()
+    }
     /// Only meaningful while this allocation is alive. Caches must hold an Arc or Weak.
     pub fn key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
-    /// Edge length must be positive and finite.
-    pub fn cube(size: f32) -> Result<Self, GeometryError> {
-        if !(size.is_finite() && size > 0.0) {
+    /// A box centered on the origin, like three.js `BoxGeometry(width, height, depth)`.
+    /// Every size must be positive and finite.
+    pub fn box_geometry(width: f32, height: f32, depth: f32) -> Result<Self, GeometryError> {
+        let half = Vec3::new(width, height, depth) * 0.5;
+        if !(half.is_finite() && half.min_element() > 0.0) {
             return Err(GeometryError::InvalidDimension);
         }
         let mut v = Vec::with_capacity(24);
@@ -131,11 +141,98 @@ impl Geometry {
             let b = n.cross(a);
             let k = v.len() as u32;
             for p in [n - a - b, n + a - b, n + a + b, n - a + b] {
-                v.push(Vertex::new(p * (size * 0.5), n))
+                v.push(Vertex::new(p * half, n))
             }
             i.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
         }
         Self::new(v, i)
+    }
+    /// A rectangle in the XY plane facing +Z, like three.js `PlaneGeometry(width, height)`.
+    pub fn plane_geometry(width: f32, height: f32) -> Result<Self, GeometryError> {
+        let half = Vec3::new(width, height, 0.) * 0.5;
+        if !(half.is_finite() && width > 0. && height > 0.) {
+            return Err(GeometryError::InvalidDimension);
+        }
+        let corner = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.) * half, Vec3::Z);
+        Self::new(
+            vec![
+                corner(-1., -1.),
+                corner(1., -1.),
+                corner(1., 1.),
+                corner(-1., 1.),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+    /// A capped cylinder or cone around the Y axis, centered on the origin, like
+    /// three.js `CylinderGeometry(radiusTop, radiusBottom, height, radialSegments)`.
+    /// One radius may be zero; `radial_segments` is at least three.
+    pub fn cylinder_geometry(
+        radius_top: f32,
+        radius_bottom: f32,
+        height: f32,
+        radial_segments: u32,
+    ) -> Result<Self, GeometryError> {
+        let radii = [radius_top, radius_bottom];
+        if !(radii.iter().all(|r| r.is_finite() && *r >= 0.)
+            && radius_top + radius_bottom > 0.
+            && height.is_finite()
+            && height > 0.
+            && (3..=1 << 20).contains(&radial_segments))
+        {
+            return Err(GeometryError::InvalidDimension);
+        }
+        let n = radial_segments;
+        let slope = (radius_bottom - radius_top) / height;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        // Side: a top and a bottom ring with a duplicated seam column.
+        for column in 0..=n {
+            let (sin, cos) = if column == n {
+                (0., 1.)
+            } else {
+                (column as f32 / n as f32 * std::f32::consts::TAU).sin_cos()
+            };
+            let normal = Vec3::new(sin, slope, cos).normalize();
+            for (radius, y) in [(radius_top, 0.5), (radius_bottom, -0.5)] {
+                vertices.push(Vertex::new(
+                    Vec3::new(sin * radius, y * height, cos * radius),
+                    normal,
+                ));
+            }
+            if column < n {
+                let (top, bottom) = (column * 2, column * 2 + 1);
+                // A zero radius collapses one triangle of the quad: emit only the other.
+                if radius_bottom > 0. {
+                    indices.extend([top, bottom, bottom + 2]);
+                }
+                if radius_top > 0. {
+                    indices.extend([top, bottom + 2, top + 2]);
+                }
+            }
+        }
+        // Caps: a center and one vertex per column, with flat normals.
+        for (radius, y, normal) in [(radius_top, 0.5, Vec3::Y), (radius_bottom, -0.5, -Vec3::Y)] {
+            if radius == 0. {
+                continue;
+            }
+            let center = vertices.len() as u32;
+            vertices.push(Vertex::new(Vec3::Y * (y * height), normal));
+            for column in 0..n {
+                let (sin, cos) = (column as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+                vertices.push(Vertex::new(
+                    Vec3::new(sin * radius, y * height, cos * radius),
+                    normal,
+                ));
+                let (a, b) = (center + 1 + column, center + 1 + (column + 1) % n);
+                indices.extend(if y > 0. {
+                    [center, a, b]
+                } else {
+                    [center, b, a]
+                });
+            }
+        }
+        Self::new(vertices, indices)
     }
     /// A regular grid on [0,1]². `du × dv` is the outward winding.
     pub fn surface(
@@ -169,13 +266,19 @@ impl Geometry {
         }
         Self::new(vertices, indices)
     }
-    /// Positive finite radius and at least three longitudinal subdivisions. The
+    /// A sphere centered on the origin, like three.js
+    /// `SphereGeometry(radius, widthSegments, heightSegments)`. Positive finite
+    /// radius, at least three segments around and two from pole to pole. The
     /// seam and both poles are closed exactly and no zero-area triangle is emitted.
-    pub fn sphere(radius: f32, segments: u32) -> Result<Self, GeometryError> {
-        if !(radius.is_finite() && radius > 0. && segments >= 3) {
+    pub fn sphere_geometry(
+        radius: f32,
+        width_segments: u32,
+        height_segments: u32,
+    ) -> Result<Self, GeometryError> {
+        let (segments, rings) = (width_segments, height_segments);
+        if !(radius.is_finite() && radius > 0. && segments >= 3 && rings >= 2) {
             return Err(GeometryError::InvalidDimension);
         }
-        let rings = segments.div_ceil(2);
         let grid = Self::surface(segments, rings, |u, v| {
             // sin(TAU) and sin(PI) are not zero in f32: pin the last column and row.
             let (s, c) = if u == 1. {
@@ -210,19 +313,20 @@ impl Geometry {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// The fields of three.js `MeshStandardMaterial`, in linear RGB.
 pub struct Material {
     pub color: Vec3,
     pub roughness: f32,
-    pub metallic: f32,
-    pub emission: Vec3,
+    pub metalness: f32,
+    pub emissive: Vec3,
 }
 impl Default for Material {
     fn default() -> Self {
         Self {
             color: Vec3::ONE,
             roughness: 0.55,
-            metallic: 0.,
-            emission: Vec3::ZERO,
+            metalness: 0.,
+            emissive: Vec3::ZERO,
         }
     }
 }
@@ -234,19 +338,44 @@ impl From<Vec3> for Material {
         }
     }
 }
+/// `Mesh::new(geometry, 0xff8800)`: an sRGB hex color, as in three.js.
+impl From<u32> for Material {
+    fn from(hex: u32) -> Self {
+        Color::hex(hex).into()
+    }
+}
+/// Linear RGB. `Color::hex(0xff8800)` converts an sRGB hex triplet like three.js `Color`.
+pub type Color = Vec3;
+pub trait ColorHex {
+    /// `0xRRGGBB` in sRGB to linear RGB.
+    fn hex(rgb: u32) -> Self;
+}
+impl ColorHex for Vec3 {
+    fn hex(rgb: u32) -> Self {
+        let channel = |shift: u32| {
+            let c = ((rgb >> shift) & 0xFF) as f32 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Vec3::new(channel(16), channel(8), channel(0))
+    }
+}
 impl Material {
     pub fn metal(color: Vec3, roughness: f32) -> Self {
         Self {
             color,
             roughness,
-            metallic: 1.,
+            metalness: 1.,
             ..Default::default()
         }
     }
-    pub fn glow(emission: Vec3) -> Self {
+    pub fn glow(emissive: Vec3) -> Self {
         Self {
             color: Vec3::ZERO,
-            emission,
+            emissive,
             ..Default::default()
         }
     }
@@ -292,6 +421,13 @@ impl Mesh {
     pub fn as_static(mut self) -> Self {
         self.static_caster = true;
         self
+    }
+    /// Replace the geometry by its clustered form (see [`Geometry::clustered`]):
+    /// a view that sees only part of the mesh then draws only the clusters in
+    /// its frustum. Worth it for meshes far larger than a cluster.
+    pub fn with_clusters(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
+        self.geometry = self.geometry.clustered(max_triangles)?;
+        Ok(self)
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {
         self.cast_shadows = cast;

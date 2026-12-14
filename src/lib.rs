@@ -9,6 +9,7 @@ pub use glam;
 ))]
 pub use winit;
 pub mod cloud;
+pub mod clusters;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 #[cfg(feature = "diagnostics")]
@@ -20,10 +21,12 @@ pub mod gpu;
 pub mod hud;
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub mod lighting;
+pub mod lights;
 #[cfg(feature = "obj")]
 pub mod obj;
 pub mod runtime;
 pub mod scene;
+pub mod simd;
 #[cfg(feature = "software")]
 pub mod software;
 pub mod store;
@@ -34,7 +37,8 @@ pub mod prelude {
     pub use crate::software::Canvas;
     pub use crate::{
         cloud::{CloudData, CloudInstance, Orbital, Sphere, SphereCloud},
-        geometry::{Bounds, Geometry, Material, Mesh, Vertex},
+        geometry::{Bounds, Color, ColorHex, Geometry, Material, Mesh, Vertex},
+        lights::{DirectionalLight, HemisphereLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
         view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},

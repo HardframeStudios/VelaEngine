@@ -1,0 +1,747 @@
+//! cargo run --release --example terrain
+//! cargo run --release --example terrain -- --headless --benchmark
+//! A mountain range of millions of triangles in one mesh. Drawn whole, every
+//! triangle goes to the GPU; drawn by clusters, only the parts in the frustum
+//! do, and `O` adds GPU occlusion culling: ranges of clusters hidden behind the
+//! mountains in front of them are not drawn either. `C` switches clusters off.
+
+use anyhow::{Context, Result};
+use std::{
+    fmt::Write,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use vela::{
+    devtools::{Action, Command, Error, Inspector, Reply, edit, json, web},
+    diagnostics::FrameTimes,
+    gpu::{self, pick_present_mode, wgpu as w},
+    hud::Hud,
+    lighting::{LightingPipeline, PassTimings, gpu::Occlusion, sun_from_light},
+    prelude::*,
+    winit::{
+        application::ApplicationHandler,
+        dpi::PhysicalSize,
+        event::WindowEvent,
+        event_loop::{ActiveEventLoop, EventLoop},
+        keyboard::{Key, NamedKey},
+        window::{Window, WindowId},
+    },
+};
+
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
+/// Side of the square terrain in meters.
+pub const EXTENT: f32 = 1600.0;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Quads per side: `size * size * 2` triangles.
+    pub size: u32,
+    pub cluster_triangles: u32,
+    pub clustered: bool,
+    /// Cull cluster ranges against the depth pyramid on the GPU.
+    pub occlusion: bool,
+    /// Whether the terrain casts shadows. The cascades draw it whole.
+    pub shadows: bool,
+    pub vsync: bool,
+    pub hud: bool,
+    pub headless: bool,
+    pub benchmark: bool,
+    pub frames: Option<u32>,
+    pub output: Option<String>,
+    pub port: Option<u16>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            size: 1500,
+            cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
+            clustered: true,
+            occlusion: true,
+            shadows: true,
+            vsync: false,
+            hud: true,
+            headless: false,
+            benchmark: false,
+            frames: None,
+            output: None,
+            port: None,
+        }
+    }
+}
+pub fn parse_args() -> Result<Options> {
+    let mut o = Options::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
+            "--cluster" => o.cluster_triangles = value("--cluster")?.parse::<u32>()?.max(1),
+            "--frames" => o.frames = Some(value("--frames")?.parse()?),
+            "--output" => o.output = Some(value("--output")?),
+            "--port" => o.port = Some(value("--port")?.parse()?),
+            "--whole" => o.clustered = false,
+            "--no-occlusion" => o.occlusion = false,
+            "--no-shadows" => o.shadows = false,
+            "--headless" => o.headless = true,
+            "--benchmark" => (o.benchmark, o.headless) = (true, true),
+            "--vsync" => o.vsync = true,
+            "--no-hud" => o.hud = false,
+            other => anyhow::bail!("unknown option: {other}"),
+        }
+    }
+    Ok(o)
+}
+
+/// Height of the range at a ground position: long ridges with smaller folds on top.
+pub fn ground(x: f32, z: f32) -> f32 {
+    70.0 * (x * 0.011).sin() * (z * 0.009).cos()
+        + 22.0 * (x * 0.031 + z * 0.027).sin()
+        + 5.0 * (x * 0.09).cos() * (z * 0.11).sin()
+}
+pub fn build_terrain(size: u32) -> Result<Geometry> {
+    Ok(Geometry::surface(size, size, |u, v| {
+        let (x, z) = ((u - 0.5) * EXTENT, (v - 0.5) * EXTENT);
+        let e = 0.5;
+        let slope = Vec3::new(
+            ground(x - e, z) - ground(x + e, z),
+            2.0 * e,
+            ground(x, z - e) - ground(x, z + e),
+        );
+        Vertex::new(Vec3::new(x, ground(x, z), z), slope.normalize())
+    })?)
+}
+
+/// Loopback inspector and MCP endpoint: the scene, the view and the cluster statistics.
+pub struct Devtools {
+    pub inspector: Inspector,
+    pub server: Option<web::Server>,
+    pub last_publish: Instant,
+    pub pending_reply: Option<mpsc::SyncSender<Reply>>,
+    pub force_publish: bool,
+}
+impl Devtools {
+    pub fn start(port: Option<u16>, headless: bool) -> Self {
+        let inspector = Inspector::new(90);
+        let server = (!headless)
+            .then(|| web::listen_with_fallback(inspector.hub(), port))
+            .and_then(|server| match server {
+                Ok(server) => {
+                    eprintln!("DevTools UI: http://{}/", server.addr);
+                    eprintln!("DevTools MCP: http://{}/mcp", server.addr);
+                    Some(server)
+                }
+                Err(error) => {
+                    eprintln!("DevTools listener skipped: {error}");
+                    None
+                }
+            });
+        Self {
+            inspector,
+            server,
+            last_publish: Instant::now() - Duration::from_secs(1),
+            pending_reply: None,
+            force_publish: false,
+        }
+    }
+    /// Apply at most one queued command. Returns whether the camera was edited.
+    pub fn poll(&mut self, scene: &mut Scene, camera: Object, paused: &mut bool) -> bool {
+        let Some(request) = self.inspector.recorder.pending() else {
+            return false;
+        };
+        let mut edited = false;
+        match request.command {
+            Command::Control(Action::Pause | Action::Step) => *paused = true,
+            Command::Control(Action::Resume) => *paused = false,
+            Command::Edit(patch) => match edit(scene, &patch) {
+                Ok(id) => edited = id == camera,
+                Err(message) => {
+                    let _ = request.reply.send(Err(Error::msg(message)));
+                    return false;
+                }
+            },
+        }
+        self.force_publish = true;
+        self.pending_reply = Some(request.reply);
+        edited
+    }
+    pub fn publish(&mut self, demo: &TerrainStats<'_>) {
+        let reply = self.pending_reply.take();
+        if self.server.is_none() && reply.is_none() {
+            self.force_publish = false;
+            return;
+        }
+        let due = self.force_publish
+            || reply.is_some()
+            || self.inspector.recorder.sequence == 0
+            || (!demo.paused && self.last_publish.elapsed() >= Duration::from_millis(250));
+        self.force_publish = false;
+        if due {
+            self.last_publish = Instant::now();
+            let captured =
+                self.inspector
+                    .probe
+                    .capture_scene(demo.scene, demo.time, demo.camera, demo.view);
+            match captured {
+                Ok(mut frame) => {
+                    let stats = demo.view.stats();
+                    frame.sample.wall_ms = demo.wall_ms;
+                    frame.sample.extract_ms = demo.cpu_ms;
+                    frame.sample.render_ms = demo.timings.total_ms().unwrap_or(demo.cpu_ms);
+                    frame
+                        .metric("Application", "Terrain · clustered geometry")
+                        .metric("Drawn by clusters", demo.clustered)
+                        .metric("GPU occlusion culling", demo.occlusion)
+                        .metric("Occlusion candidates", demo.view.cluster_boxes.len())
+                        .metric("Triangles in the mesh", demo.triangles)
+                        .metric("Triangles drawn", stats.triangles)
+                        .metric("Clusters tested", stats.clusters)
+                        .metric("Clusters in view", stats.clusters_visible)
+                        .metric("Cluster index ranges", demo.view.clusters.len())
+                        .metric("Culling kernel", vela::simd::level().name())
+                        .metric("GPU Prepass ms", demo.timings.prepass_ms)
+                        .metric("GPU Lit ms", demo.timings.lighting_ms)
+                        .metric("GPU Total ms", demo.timings.total_ms());
+                    self.inspector.recorder.publish(frame, demo.paused);
+                }
+                Err(error) => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(Error::msg(error.to_string())));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(Ok(json!({
+                "paused": demo.paused,
+                "capture": self.inspector.recorder.sequence,
+                "frame": demo.time.frame()
+            })));
+        }
+    }
+}
+/// What one frame shows in the HUD, the status line and DevTools.
+pub struct TerrainStats<'a> {
+    pub scene: &'a Scene,
+    pub view: &'a RenderList,
+    pub camera: Object,
+    pub time: Time,
+    pub paused: bool,
+    pub clustered: bool,
+    pub occlusion: bool,
+    pub triangles: usize,
+    pub timings: PassTimings,
+    pub wall_ms: f64,
+    pub cpu_ms: f64,
+}
+
+pub struct TerrainDemo {
+    pub opts: Options,
+    pub device: w::Device,
+    pub queue: w::Queue,
+    pub pipeline: LightingPipeline,
+    pub hud: Hud,
+    pub scene: Scene,
+    pub camera: Object,
+    pub terrain: Object,
+    /// The same triangles in source order and reordered into clusters.
+    pub whole: Geometry,
+    pub clusters: Geometry,
+    pub clustered: bool,
+    pub cam_pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub paused: bool,
+    pub frames: FrameTimes<120>,
+    pub last: Option<Instant>,
+    pub time: Time,
+    pub status: String,
+    pub devtools: Devtools,
+}
+impl TerrainDemo {
+    pub fn new(
+        opts: Options,
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        (width, height): (u32, u32),
+    ) -> Result<Self> {
+        let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        let pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
+        let hud = Hud::new(&device, format);
+        let whole = build_terrain(opts.size)?;
+        let clusters = whole.clustered(opts.cluster_triangles)?;
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x7fa6d8);
+        scene
+            .add("sun")
+            .at(0.5, 0.75, 0.35)
+            .with(DirectionalLight::new(Color::hex(0xfff2dc), 3.6));
+        scene.add("sky").with(HemisphereLight::new(
+            Color::hex(0x8fb4ff),
+            Color::hex(0x4a3c28),
+            1.0,
+        ));
+        let geometry = if opts.clustered { &clusters } else { &whole };
+        let terrain = scene
+            .add("terrain")
+            .with(
+                Mesh::new(geometry.clone(), 0x6f9a52)
+                    .as_static()
+                    .with_shadows(opts.shadows),
+            )
+            .id();
+        let camera = scene
+            .add("camera")
+            .with(Camera::perspective(55.0, 0.3, 2400.0))
+            .id();
+        let devtools = Devtools::start(opts.port, opts.headless);
+        let mut pipeline = pipeline;
+        pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
+        Ok(Self {
+            clustered: opts.clustered,
+            opts,
+            device,
+            queue,
+            pipeline,
+            hud,
+            scene,
+            camera,
+            terrain,
+            whole,
+            clusters,
+            cam_pos: Vec3::new(0.0, ground(0.0, 0.0) + 12.0, 0.0),
+            yaw: 0.4,
+            pitch: -0.08,
+            paused: false,
+            frames: FrameTimes::default(),
+            last: None,
+            time: Time::default(),
+            status: String::with_capacity(256),
+            devtools,
+        })
+    }
+    /// Draw the terrain whole or cluster by cluster. Both geometries stay loaded.
+    pub fn set_clustered(&mut self, clustered: bool) -> Result<()> {
+        let geometry = if clustered {
+            &self.clusters
+        } else {
+            &self.whole
+        };
+        let mesh = self
+            .scene
+            .get_mut::<Mesh>(self.terrain)
+            .context("terrain mesh")?;
+        mesh.geometry = geometry.clone();
+        self.clustered = clustered;
+        Ok(())
+    }
+    /// Switch GPU occlusion culling of the cluster ranges.
+    pub fn set_occlusion(&mut self, on: bool) {
+        self.pipeline.renderer.occlusion = on.then(|| Occlusion::new(&self.device));
+    }
+    pub fn occlusion(&self) -> bool {
+        self.pipeline.renderer.occlusion.is_some()
+    }
+    pub fn walk(&mut self, forward: f32, right: f32) {
+        let (sin, cos) = self.yaw.sin_cos();
+        self.cam_pos += Vec3::new(-sin, 0.0, -cos) * forward + Vec3::new(cos, 0.0, -sin) * right;
+        let limit = EXTENT * 0.48;
+        self.cam_pos = self.cam_pos.clamp(Vec3::splat(-limit), Vec3::splat(limit));
+        self.cam_pos.y = ground(self.cam_pos.x, self.cam_pos.z) + 12.0;
+    }
+    pub fn draw(&mut self, target: &w::TextureView, width: u32, height: u32) -> Result<f64> {
+        let now = Instant::now();
+        let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
+        self.last = Some(now);
+        self.frames.record(wall);
+        self.time.frame += 1;
+        self.time.delta = wall;
+        self.time.elapsed += wall;
+        if self
+            .devtools
+            .poll(&mut self.scene, self.camera, &mut self.paused)
+            && let Ok(transform) = self.scene.transform(self.camera)
+        {
+            self.cam_pos = transform.position;
+            let forward = (transform.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+            self.pitch = forward.y.clamp(-0.99, 0.99).asin();
+            self.yaw = (-forward.x).atan2(-forward.z);
+        }
+        let transform = self.scene.transform_mut(self.camera)?;
+        transform.position = self.cam_pos;
+        transform.rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
+
+        // The explicit form of `pipeline.render`, so the HUD shares the frame's encoder.
+        let cpu_start = Instant::now();
+        let (mut view, mut extractor) = (
+            std::mem::take(&mut self.pipeline.list),
+            std::mem::take(&mut self.pipeline.extractor),
+        );
+        view.cluster_group = if self.occlusion() {
+            vela::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
+        view.capture(&mut self.scene, self.camera, width, height)?;
+        let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
+        let settings = self.pipeline.settings;
+        extractor.extract(&self.scene, &view, sun, &settings, width, height);
+        self.pipeline.prepare(
+            &self.queue,
+            &view,
+            &mut extractor,
+            sun,
+            settings,
+            [width, height],
+        )?;
+        let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.pipeline
+            .encode(&mut encoder, target, &extractor, self.scene.background);
+        let stats = TerrainStats {
+            scene: &self.scene,
+            view: &view,
+            camera: self.camera,
+            time: self.time,
+            paused: self.paused,
+            clustered: self.clustered,
+            occlusion: self.occlusion(),
+            triangles: self.whole.indices().len() / 3,
+            timings: extractor.telemetry.timings,
+            wall_ms: wall.as_secs_f64() * 1000.0,
+            cpu_ms,
+        };
+        self.status.clear();
+        let (st, tm, sum) = (view.stats(), stats.timings, self.frames.summary());
+        let _ = write!(
+            self.status,
+            "Terrain [{}{}] {:6.1} FPS | cpu {:4.2}ms | gpu {} pre {} lit {} | in frustum {} of {} tris | clusters {}/{} in {} ranges | cull {}",
+            if self.clustered { "clusters" } else { "whole" },
+            if stats.occlusion { " + occlusion" } else { "" },
+            sum.fps,
+            cpu_ms,
+            fmt_ms(tm.total_ms()),
+            fmt_ms(tm.prepass_ms),
+            fmt_ms(tm.lighting_ms),
+            st.triangles,
+            stats.triangles,
+            st.clusters_visible,
+            st.clusters,
+            view.clusters.len(),
+            vela::simd::level().name(),
+        );
+        if self.opts.hud {
+            self.hud.begin(width, height);
+            self.hud.rect([12.0, 12.0, 1130.0, 62.0], [8, 12, 22, 200]);
+            self.hud
+                .text([22.0, 22.0], 1.2, [245, 250, 255, 255], &self.status);
+            self.hud.text(
+                [22.0, 44.0],
+                1.1,
+                [175, 190, 215, 255],
+                "Keys: C clusters/whole | O occlusion culling | WASD walk | Arrows look | Space pause | V vsync | H hud",
+            );
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("vela terrain hud"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Load,
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: self.pipeline.depth_view(),
+                    depth_ops: Some(w::Operations {
+                        load: w::LoadOp::Load,
+                        store: w::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            self.hud.draw(&self.device, &self.queue, &mut pass);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.devtools.publish(&stats);
+        (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
+        Ok(cpu_ms)
+    }
+}
+pub fn fmt_ms(v: Option<f64>) -> String {
+    v.map_or_else(|| "--".into(), |ms| format!("{ms:.2}ms"))
+}
+
+pub fn run_headless(opts: Options) -> Result<()> {
+    let adapter = pollster::block_on(w::Instance::default().request_adapter(
+        &w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
+    ))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
+    let texture = demo.device.create_texture(&w::TextureDescriptor {
+        label: Some("vela terrain offscreen"),
+        size: w::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let frames = opts.frames.unwrap_or(200).max(60);
+    if opts.benchmark {
+        println!(
+            "Vela Terrain Benchmark | {} | {WIDTH}x{HEIGHT} | {} triangles in one mesh, {} clusters of <= {}",
+            adapter.get_info().name,
+            demo.whole.indices().len() / 3,
+            demo.clusters.clusters().map_or(0, |c| c.len()),
+            opts.cluster_triangles,
+        );
+        println!(
+            "{:<22} {:>12} {:>15} {:>7} {:>8} {:>9}",
+            "Mode", "In frustum", "Clusters", "Ranges", "CPU ms", "Frame ms"
+        );
+        // Frame ms is submit to completion: every pass of the frame, shadows included.
+        for (label, clustered, occlusion) in [
+            ("whole", false, false),
+            ("clusters", true, false),
+            ("clusters + occlusion", true, true),
+        ] {
+            demo.set_clustered(clustered)?;
+            demo.set_occlusion(occlusion);
+            let (mut cpu, mut frame_ms) = (vec![], vec![]);
+            for frame in 0..frames + 30 {
+                // The same walk and turn for every mode.
+                let step = frame as f32;
+                demo.yaw = 0.4 + step * 0.01;
+                demo.cam_pos = Vec3::new(step * 1.5, 0.0, step * -1.1);
+                demo.walk(0.0, 0.0);
+                let start = Instant::now();
+                let ms = demo.draw(&view, WIDTH, HEIGHT)?;
+                demo.device.poll(w::PollType::wait_indefinitely())?;
+                if frame >= 30 {
+                    cpu.push(ms);
+                    frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let st = demo.pipeline.list.stats();
+            println!(
+                "{:<22} {:>12} {:>15} {:>7} {:>8.3} {:>9.3}",
+                label,
+                st.triangles,
+                format!("{}/{}", st.clusters_visible, st.clusters),
+                demo.pipeline.list.clusters.len(),
+                median(&mut cpu),
+                median(&mut frame_ms),
+            );
+        }
+    } else {
+        for _ in 0..frames {
+            demo.draw(&view, WIDTH, HEIGHT)?;
+            let _ = demo.device.poll(w::PollType::Poll);
+        }
+        println!("{}", demo.status);
+    }
+    if let Some(path) = &opts.output {
+        demo.draw(&view, WIDTH, HEIGHT)?;
+        readback::save(&demo.device, &demo.queue, &texture, path)?;
+    }
+    Ok(())
+}
+pub fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(f64::NAN)
+}
+#[path = "atom_sim/readback.rs"]
+pub mod readback;
+
+pub struct Session {
+    pub window: Arc<Window>,
+    pub surface: w::Surface<'static>,
+    pub config: w::SurfaceConfiguration,
+    pub modes: Vec<w::PresentMode>,
+    pub demo: TerrainDemo,
+    pub report: Instant,
+    pub rendered: u32,
+}
+impl Session {
+    pub fn new(events: &ActiveEventLoop, opts: Options) -> Result<Self> {
+        let attributes = Window::default_attributes()
+            .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+            .with_title(
+                "Vela · Terrain clusters | C: clusters/whole | O: occlusion | WASD | Arrows",
+            );
+        let window = Arc::new(events.create_window(attributes)?);
+        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
+            events.owned_display_handle(),
+        )));
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .context("no surface config")?;
+        config.format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(w::TextureFormat::is_srgb)
+            .context("sRGB surface needed")?;
+        config.present_mode = pick_present_mode(&caps.present_modes, opts.vsync);
+        let demo = TerrainDemo::new(opts, &adapter, config.format, (config.width, config.height))?;
+        surface.configure(&demo.device, &config);
+        window.request_redraw();
+        Ok(Self {
+            window,
+            surface,
+            config,
+            modes: caps.present_modes,
+            demo,
+            report: Instant::now(),
+            rendered: 0,
+        })
+    }
+    pub fn resize(&mut self) {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        (self.config.width, self.config.height) = (size.width, size.height);
+        self.surface.configure(&self.demo.device, &self.config);
+        self.window.request_redraw();
+    }
+    pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        use w::CurrentSurfaceTexture::*;
+        let frame = match self.surface.get_current_texture() {
+            Success(frame) | Suboptimal(frame) => frame,
+            Outdated | Lost => {
+                self.resize();
+                return Ok(());
+            }
+            Timeout | Occluded => {
+                self.window.request_redraw();
+                return Ok(());
+            }
+            Validation => anyhow::bail!("surface validation failed"),
+        };
+        let view = frame.texture.create_view(&Default::default());
+        self.demo
+            .draw(&view, self.config.width, self.config.height)?;
+        self.window.pre_present_notify();
+        self.demo.queue.present(frame);
+        self.rendered += 1;
+        let done = self.demo.opts.frames == Some(self.rendered);
+        if self.report.elapsed().as_secs() >= 2 || done {
+            println!("{}", self.demo.status);
+            self.report = Instant::now();
+        }
+        if done {
+            events.exit();
+        } else {
+            self.window.request_redraw();
+        }
+        Ok(())
+    }
+    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) -> Result<()> {
+        let d = &mut self.demo;
+        match key {
+            Key::Named(NamedKey::Escape) => events.exit(),
+            Key::Named(NamedKey::ArrowLeft) => d.yaw += 0.05,
+            Key::Named(NamedKey::ArrowRight) => d.yaw -= 0.05,
+            Key::Named(NamedKey::ArrowUp) => d.pitch = (d.pitch + 0.04).min(1.2),
+            Key::Named(NamedKey::ArrowDown) => d.pitch = (d.pitch - 0.04).max(-1.2),
+            Key::Named(NamedKey::Space) if !repeat => d.paused = !d.paused,
+            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                "w" => d.walk(6.0, 0.0),
+                "s" => d.walk(-6.0, 0.0),
+                "a" => d.walk(0.0, -6.0),
+                "d" => d.walk(0.0, 6.0),
+                _ if repeat => {}
+                "c" => d.set_clustered(!d.clustered)?,
+                "o" => d.set_occlusion(!d.occlusion()),
+                "h" => d.opts.hud = !d.opts.hud,
+                "v" => {
+                    d.opts.vsync = !d.opts.vsync;
+                    self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
+                    self.surface.configure(&d.device, &self.config);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+pub struct Host {
+    pub initial: Option<Options>,
+    pub session: Option<Session>,
+    pub error: Option<anyhow::Error>,
+}
+impl ApplicationHandler for Host {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        let Some(opts) = self.initial.take() else {
+            return;
+        };
+        match Session::new(events, opts) {
+            Ok(session) => self.session = Some(session),
+            Err(error) => {
+                self.error = Some(error);
+                events.exit();
+            }
+        }
+    }
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let result = match event {
+            WindowEvent::CloseRequested => {
+                events.exit();
+                Ok(())
+            }
+            WindowEvent::Resized(_) => {
+                session.resize();
+                Ok(())
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                session.key(events, event.logical_key, event.repeat)
+            }
+            WindowEvent::RedrawRequested => session.draw(events),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            self.error = Some(error);
+            events.exit();
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let opts = parse_args()?;
+    if opts.headless {
+        return run_headless(opts);
+    }
+    let mut host = Host {
+        initial: Some(opts),
+        session: None,
+        error: None,
+    };
+    EventLoop::new()?.run_app(&mut host)?;
+    host.error.map_or(Ok(()), Err)
+}

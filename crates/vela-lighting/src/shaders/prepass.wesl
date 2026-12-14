@@ -8,14 +8,19 @@ struct PrepassUniform {
 
 @group(0) @binding(0) var<uniform> prepass: PrepassUniform;
 
+struct Instance {
+    a: vec4f,
+    b: vec4f,
+    c: vec4f,
+    base: vec4f,
+    glow: vec4f,
+}
+@group(1) @binding(0) var<storage, read> instances: array<Instance>;
+
 struct Input {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
-    @location(2) a: vec4f,
-    @location(3) b: vec4f,
-    @location(4) c: vec4f,
-    @location(5) base: vec4f,
-    @location(6) glow: vec4f,
+    @location(2) row: u32,
 }
 
 struct PrepassVsOut {
@@ -33,13 +38,14 @@ struct PrepassFsIn {
 }
 
 @vertex fn prepass_vs(i: Input) -> PrepassVsOut {
+    let inst = instances[i.row];
     let p4 = vec4f(i.p, 1.0);
-    let world = vec3f(dot(i.a, p4), dot(i.b, p4), dot(i.c, p4));
-    let x = cross(i.b.xyz, i.c.xyz);
-    let y = cross(i.c.xyz, i.a.xyz);
-    let z = cross(i.a.xyz, i.b.xyz);
-    let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, i.a.xyz));
-    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, i.glow.w);
+    let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
+    let x = cross(inst.b.xyz, inst.c.xyz);
+    let y = cross(inst.c.xyz, inst.a.xyz);
+    let z = cross(inst.a.xyz, inst.b.xyz);
+    let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
+    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, inst.glow.w);
 }
 
 @fragment fn prepass_fs(i: PrepassFsIn) -> @location(0) vec4f {

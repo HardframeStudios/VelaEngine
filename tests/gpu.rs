@@ -1,0 +1,689 @@
+//! GPU contracts of the shared mesh buffers. Every test passes trivially on a machine without an adapter.
+#![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+use anyhow::{Context, Result};
+use vela::{
+    gpu::{self, GeometryPool, InstanceBuffer, wgpu as w},
+    prelude::*,
+};
+
+pub fn adapter() -> Option<w::Adapter> {
+    pollster::block_on(w::Instance::default().request_adapter(&Default::default())).ok()
+}
+/// Whether binding `buffer` as a read-only storage buffer of a compute stage is valid.
+pub fn binds_as_storage(device: &w::Device, buffer: &w::Buffer) -> bool {
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[w::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let _group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    pollster::block_on(scope.pop()).is_none()
+}
+pub fn creates_buffer(device: &w::Device, size: u64) -> bool {
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let _buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size,
+        usage: w::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    pollster::block_on(scope.pop()).is_none()
+}
+
+#[test]
+fn device_setup_lifts_the_default_buffer_limits() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let offered = adapter.limits();
+    let descriptor = gpu::device_descriptor(&adapter);
+    assert!(adapter.features().contains(descriptor.required_features));
+    assert_eq!(
+        descriptor.required_limits.max_buffer_size,
+        offered.max_buffer_size
+    );
+    let (plain, _) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (device, _) = pollster::block_on(gpu::request_device(&adapter))?;
+    assert_eq!(plain.limits().max_buffer_size, 256 << 20);
+    assert_eq!(device.limits().max_buffer_size, offered.max_buffer_size);
+    assert_eq!(
+        device.limits().max_storage_buffer_binding_size,
+        offered.max_storage_buffer_binding_size
+    );
+    // A pool just past the default limit: rejected by a default device, fine with Vela's.
+    let size = (256 << 20) + 4096;
+    assert!(!creates_buffer(&plain, size));
+    if offered.max_buffer_size >= size {
+        assert!(creates_buffer(&device, size));
+    }
+    Ok(())
+}
+
+#[test]
+fn geometry_pool_shares_two_shader_readable_buffers() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let mut pool = GeometryPool::with_capacity(&device, 64, 64);
+    let (cube, ball) = (
+        Geometry::box_geometry(1., 1., 1.)?,
+        Geometry::sphere_geometry(1., 8, 4)?,
+    );
+    pool.ensure(&device, &queue, &cube)?;
+    let first = pool.generation;
+    pool.ensure(&device, &queue, &cube)?;
+    let slot = pool.slot(cube.key()).context("cube slot")?.clone();
+    assert_eq!((slot.base_vertex, slot.first_index), (0, 0));
+    assert_eq!((slot.vertex_count, slot.index_count), (24, 36));
+    assert_eq!(
+        (pool.generation, pool.vertex_len, pool.index_len),
+        (first, 24, 36)
+    );
+    // The second geometry follows the first; both stay inside the capacity.
+    pool.ensure(&device, &queue, &ball)?;
+    let slot = pool.slot(ball.key()).context("sphere slot")?.clone();
+    assert_eq!((slot.base_vertex, slot.first_index), (24, 36));
+    assert!(pool.vertex_len <= pool.vertex_capacity && pool.index_len <= pool.index_capacity);
+    // Outgrowing the pool repacks it: dead geometry is dropped, live geometry moves down.
+    let key = cube.key();
+    drop(cube);
+    pool.release_dead();
+    assert!(pool.slot(key).is_none());
+    let big = Geometry::sphere_geometry(1., 64, 32)?;
+    pool.ensure(&device, &queue, &big)?;
+    assert!(pool.generation > first);
+    assert_eq!(pool.slot(ball.key()).context("moved")?.base_vertex, 0);
+    let slot = pool.slot(big.key()).context("big slot")?;
+    assert_eq!(slot.base_vertex as usize, ball.vertices().len());
+    assert_eq!(
+        pool.index_len as usize,
+        ball.indices().len() + big.indices().len()
+    );
+    // Both pool buffers bind as storage. A vertex-only buffer, as before the pool, does not.
+    assert!(binds_as_storage(&device, &pool.vertices));
+    assert!(binds_as_storage(&device, &pool.indices));
+    let vertex_only = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 1024,
+        usage: w::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    assert!(!binds_as_storage(&device, &vertex_only));
+    Ok(())
+}
+
+#[test]
+fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 50.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 500.))
+        .id();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let ids: Vec<Object> = (0..200)
+        .map(|i| {
+            scene
+                .add("cube")
+                .at(i as f32 * 0.1, 0., 0.)
+                .with(Mesh::new(cube.clone(), Vec3::ONE))
+                .id()
+        })
+        .collect();
+    let mut list = RenderList::new();
+    let mut buffer = InstanceBuffer::new(&device);
+    let frame =
+        |scene: &mut Scene, list: &mut RenderList, buffer: &mut InstanceBuffer| -> Result<u64> {
+            list.capture(scene, camera, 64, 64)?;
+            buffer.upload(&device, &queue, &list.table)?;
+            Ok(buffer.uploaded_bytes / InstanceBuffer::BYTES)
+        };
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        200,
+        "first upload is complete"
+    );
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        0,
+        "an idle frame uploads nothing"
+    );
+    scene.transform_mut(ids[7])?.position.y = 1.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    for i in [0, 100, 199] {
+        scene.transform_mut(ids[i])?.position.y = 2.;
+    }
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        3,
+        "distant rows stay separate"
+    );
+    for i in [10, 12] {
+        scene.transform_mut(ids[i])?.position.y = 2.;
+    }
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        3,
+        "near rows merge into one run"
+    );
+    scene
+        .get_mut::<Mesh>(ids[50])
+        .context("mesh")?
+        .material
+        .roughness = 0.2;
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        1,
+        "a material edit is one row"
+    );
+    // A reader that missed a table version starts over. So does one that sees a rebuild.
+    scene.transform_mut(ids[1])?.position.y = 3.;
+    list.capture(&mut scene, camera, 64, 64)?;
+    scene.transform_mut(ids[2])?.position.y = 3.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
+    scene.add("late").with(Mesh::new(cube.clone(), Vec3::ONE));
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 201);
+    // Growing past the capacity replaces the buffer: holders must rebind.
+    let generation = buffer.generation;
+    for _ in 0..1024 {
+        scene.add("more").with(Mesh::new(cube.clone(), Vec3::ONE));
+    }
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1225);
+    assert!(buffer.generation > generation && buffer.capacity >= 1225);
+    assert_eq!(list.rows().len(), list.instances().len());
+    Ok(())
+}
+
+/// Read back an `Rgba8UnormSrgb` texture whose row size needs no padding.
+pub fn read_pixels(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Result<Vec<u8>> {
+    let size = texture.size();
+    let stride = size.width * 4;
+    anyhow::ensure!(stride.is_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(size.height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    let bytes = buffer.slice(..).get_mapped_range()?.to_vec();
+    Ok(bytes)
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn one_call_render_agrees_on_every_backend() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (width, height) = (128u32, 64u32);
+    let build = || -> Result<(Scene, Object)> {
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        scene.add("sky").with(HemisphereLight::new(
+            Color::hex(0x8fb4ff),
+            Color::hex(0x40301c),
+            1.,
+        ));
+        scene
+            .add("box")
+            .with(Mesh::new(Geometry::box_geometry(2., 2., 2.)?, 0xd0d0d0));
+        let camera = scene
+            .add("camera")
+            .at(0., 0., 6.)
+            .with(Camera::perspective(50., 0.1, 100.))
+            .id();
+        Ok((scene, camera))
+    };
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = || {
+        device.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let (mut scene, camera) = build()?;
+    let mut canvas = Canvas::new(width, height)?;
+    canvas.render(&mut scene, camera)?;
+    let pixel = |bytes: &[u8], step: usize, x: u32, y: u32| -> [i32; 3] {
+        let i = (y * width + x) as usize * step;
+        [bytes[i], bytes[i + 1], bytes[i + 2]].map(i32::from)
+    };
+    let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 3);
+    let (sw_box, sw_sky) = (
+        pixel(canvas.pixels(), 3, 64, 32),
+        pixel(canvas.pixels(), 3, 2, 2),
+    );
+    assert_eq!(sw_sky, [0x20, 0x40, 0x60]);
+
+    // renderer.render(scene, camera) on the forward renderer.
+    let texture = target();
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    renderer.render(
+        &queue,
+        &mut scene,
+        camera,
+        &texture.create_view(&Default::default()),
+    )?;
+    let bytes = read_pixels(&device, &queue, &texture)?;
+    let (box_px, sky_px) = (pixel(&bytes, 4, 64, 32), pixel(&bytes, 4, 2, 2));
+    assert!(
+        near(box_px, sw_box) && near(sky_px, sw_sky),
+        "forward {box_px:?} {sky_px:?} vs {sw_box:?}"
+    );
+
+    // The same call on the lighting pipeline, with every stage off for a like-for-like frame.
+    #[cfg(feature = "lighting")]
+    {
+        let (mut scene, camera) = build()?;
+        let texture = target();
+        let mut pipeline =
+            vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+        pipeline.settings.stages = 0;
+        let view = texture.create_view(&Default::default());
+        pipeline.render(&queue, &mut scene, camera, &view)?;
+        let bytes = read_pixels(&device, &queue, &texture)?;
+        let (box_px, sky_px) = (pixel(&bytes, 4, 64, 32), pixel(&bytes, 4, 2, 2));
+        assert!(
+            near(box_px, sw_box) && near(sky_px, sw_sky),
+            "lit {box_px:?} {sky_px:?} vs {sw_box:?}"
+        );
+        // With every stage on, the frame still renders the lit box over the background.
+        pipeline.settings.stages = vela::lighting::STAGE_ALL;
+        pipeline.render(&queue, &mut scene, camera, &view)?;
+        let bytes = read_pixels(&device, &queue, &texture)?;
+        assert!(pixel(&bytes, 4, 64, 32).iter().all(|&c| c > 0x40));
+    }
+    Ok(())
+}
+
+#[test]
+fn cluster_draws_render_the_same_frame_as_the_whole_mesh() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (width, height) = (128u32, 64u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let hills = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 60., (v - 0.5) * 60.);
+        let normal = Vec3::new(-(x * 0.4).cos() * 0.4, 1., (z * 0.3).sin() * 0.3).normalize();
+        Vertex::new(Vec3::new(x, (x * 0.4).sin() + (z * 0.3).cos(), z), normal)
+    })?;
+    // One multi-draw for all cluster runs, then one draw call per run without the feature.
+    let mut frames = Vec::new();
+    for (clustered, multi_draw) in [(false, true), (true, true), (true, false)] {
+        let mut descriptor = gpu::device_descriptor(&adapter);
+        if !multi_draw {
+            descriptor
+                .required_features
+                .remove(w::Features::INDIRECT_FIRST_INSTANCE);
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))?;
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        let mesh = Mesh::new(hills.clone(), 0x80a060);
+        let mesh = if clustered {
+            mesh.with_clusters(32)?
+        } else {
+            mesh
+        };
+        scene.add("ground").with(mesh);
+        let camera = scene
+            .add("camera")
+            .at(0., 5., 0.)
+            .with(Camera::perspective(50., 0.1, 200.))
+            .id();
+        let texture = device.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut forward = gpu::Renderer::new(&device, format, 1);
+        forward.render(&queue, &mut scene, camera, &view)?;
+        let runs = forward.list.clusters.len();
+        assert_eq!(runs > 0, clustered, "the camera sees part of the ground");
+        assert_eq!(
+            forward.color.multi_draw().is_some(),
+            clustered && multi_draw
+        );
+        frames.push(read_pixels(&device, &queue, &texture)?);
+        #[cfg(feature = "lighting")]
+        {
+            let mut pipeline =
+                vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+            pipeline.render(&queue, &mut scene, camera, &view)?;
+            frames.push(read_pixels(&device, &queue, &texture)?);
+        }
+    }
+    let per_device = frames.len() / 3;
+    for i in 0..per_device {
+        assert!(
+            frames[i].chunks(4).any(|px| px[1] > px[2]),
+            "the ground is in the frame"
+        );
+        assert!(
+            frames[i] == frames[per_device + i],
+            "multi-draw clusters, renderer {i}"
+        );
+        assert!(
+            frames[i] == frames[2 * per_device + i],
+            "per-run clusters, renderer {i}"
+        );
+    }
+    Ok(())
+}
+
+/// One level of an `R32Float` texture as floats, row by row.
+#[cfg(feature = "lighting")]
+pub fn read_level(
+    device: &w::Device,
+    queue: &w::Queue,
+    texture: &w::Texture,
+    level: u32,
+    [width, height]: [u32; 2],
+) -> Result<Vec<f32>> {
+    let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    let bytes = buffer.slice(..).get_mapped_range()?;
+    Ok(bytes
+        .chunks(stride as usize)
+        .flat_map(|row| row[..width as usize * 4].as_chunks::<4>().0)
+        .map(|texel| f32::from_le_bytes(*texel))
+        .collect())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn depth_pyramid_keeps_the_farthest_depth_of_every_footprint() -> Result<()> {
+    use vela::lighting::gpu::{DepthPyramid, halved};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    // A synthetic depth image with odd sizes, so three-texel footprints occur at every level.
+    let source = [37u32, 21];
+    let mut seed = 0x9E37_79B9_u32;
+    let depth: Vec<f32> = (0..source[0] * source[1])
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.
+        })
+        .collect();
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: source[0],
+            height: source[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::R32Float,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &depth
+            .iter()
+            .flat_map(|d| d.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(source[0] * 4),
+            rows_per_image: None,
+        },
+        texture.size(),
+    );
+    let mut pyramid = DepthPyramid::new(&device);
+    let clip = Mat4::from_scale(Vec3::splat(2.));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let view = texture.create_view(&Default::default());
+    pyramid.build(&device, &mut encoder, (&view, source), clip);
+    queue.submit([encoder.finish()]);
+    assert!(pyramid.valid && pyramid.clip == clip);
+    assert_eq!(pyramid.levels.len(), 5, "18x10, 9x5, 4x2, 2x1, 1x1");
+    let target = pyramid.texture.as_ref().context("pyramid texture")?;
+    let (mut below, mut below_size) = (depth, source);
+    for level in 0..pyramid.levels.len() {
+        let size = pyramid.level_size(level);
+        assert_eq!(size, halved(below_size));
+        let got = read_level(&device, &queue, target, level as u32, size)?;
+        let mut expected = Vec::with_capacity(got.len());
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                // The last texel of an odd row or column also covers the leftover one.
+                let reach = |i: u32, n: u32, m: u32| if n % 2 == 1 && i == m - 1 { 3 } else { 2 };
+                let mut far = 1f32;
+                for dy in 0..reach(y, below_size[1], size[1]) {
+                    for dx in 0..reach(x, below_size[0], size[0]) {
+                        let sx = (x * 2 + dx).min(below_size[0] - 1);
+                        let sy = (y * 2 + dy).min(below_size[1] - 1);
+                        far = far.min(below[(sy * below_size[0] + sx) as usize]);
+                    }
+                }
+                expected.push(far);
+            }
+        }
+        assert_eq!(got, expected, "level {level}");
+        (below, below_size) = (got, size);
+    }
+    assert_eq!(below_size, [1, 1]);
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // Steep ridges across the view: the valleys behind each one are hidden.
+    let ridge = |x: f32, z: f32| 9. * (z * 0.35).sin() + 1.5 * (x * 0.5).cos();
+    let ground = Geometry::surface(160, 160, |u, v| {
+        let (x, z) = ((u - 0.5) * 120., (v - 0.5) * 120.);
+        let slope = Vec3::new(0.75 * (x * 0.5).sin(), 1., -3.15 * (z * 0.35).cos());
+        Vertex::new(Vec3::new(x, ridge(x, z), z), slope.normalize())
+    })?
+    .clustered(32)?;
+    // A still camera, a small step, a cut to the far side, and a turn.
+    let poses = [
+        (Vec3::new(0., 12., 55.), 0.0f32),
+        (Vec3::new(0., 12., 55.), 0.0),
+        (Vec3::new(1.5, 12., 53.), 0.05),
+        (Vec3::new(-20., 13., -50.), 3.0),
+        (Vec3::new(-20., 13., -50.), 2.6),
+        (Vec3::new(-20., 13., -50.), 2.6),
+    ];
+    let mut frames: [Vec<Vec<u8>>; 2] = Default::default();
+    let mut skipped = Vec::new();
+    for (pass, shots) in frames.iter_mut().enumerate() {
+        let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        scene
+            .add("ground")
+            .with(Mesh::new(ground.clone(), 0x80a060));
+        // A wall across the first view: most of the ground lies behind it.
+        scene
+            .add("wall")
+            .at(0., 10., 30.)
+            .with(Mesh::new(Geometry::box_geometry(90., 40., 1.)?, 0xb0b0b0));
+        let camera = scene
+            .add("camera")
+            .with(Camera::perspective(50., 0.2, 400.))
+            .id();
+        let texture = device.create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 256);
+        if pass == 1 {
+            pipeline.renderer.occlusion = Some(Occlusion::new(&device));
+        }
+        for (position, yaw) in poses {
+            let transform = scene.transform_mut(camera)?;
+            transform.position = position;
+            transform.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-0.1);
+            pipeline.render(&queue, &mut scene, camera, &view)?;
+            shots.push(read_pixels(&device, &queue, &texture)?);
+            let Some(occlusion) = &pipeline.renderer.occlusion else {
+                continue;
+            };
+            let (draws, count) = (
+                occlusion.draws.as_ref().context("draws")?,
+                occlusion.count as usize,
+            );
+            assert_eq!(count, pipeline.list.clusters.len());
+            assert_eq!(count, pipeline.list.cluster_boxes.len());
+            let mut shown = vec![0u32; count];
+            for buffer in draws {
+                let staging = device.create_buffer(&w::BufferDescriptor {
+                    label: None,
+                    size: count as u64 * 20,
+                    usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, count as u64 * 20);
+                queue.submit([encoder.finish()]);
+                staging.slice(..).map_async(w::MapMode::Read, |_| ());
+                device.poll(w::PollType::wait_indefinitely())?;
+                let bytes = staging.slice(..).get_mapped_range()?;
+                for (slot, draw) in shown.iter_mut().zip(bytes.chunks(20)) {
+                    *slot += u32::from_le_bytes([draw[4], draw[5], draw[6], draw[7]]);
+                }
+            }
+            assert!(shown.iter().all(|&n| n <= 1), "no range is drawn twice");
+            skipped.push((count, shown.iter().filter(|&&n| n == 0).count()));
+        }
+    }
+    for (i, (plain, culled)) in frames[0].iter().zip(&frames[1]).enumerate() {
+        assert!(plain == culled, "pose {i} differs with occlusion culling");
+    }
+    assert!(frames[0][0] != frames[0][3], "the cut shows another view");
+    // The first frame has no pyramid to test against: everything is drawn early.
+    // Once the camera rests, the ranges behind the ridges are skipped.
+    assert_eq!(skipped[0].1, 0);
+    let (count, hidden) = skipped[1];
+    assert!(
+        count > 20 && hidden * 2 > count && hidden < count,
+        "behind the wall: {hidden} of {count}, all poses {skipped:?}"
+    );
+    assert!(skipped[5].1 > 0, "behind the ridges: {skipped:?}");
+    Ok(())
+}

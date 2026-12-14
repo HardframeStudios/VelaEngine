@@ -12,14 +12,29 @@ Single-crate Rust `f32` scene graph, fixed-step runtime, frustum/LOD extractor, 
 
 | Module | Implementation |
 | --- | --- |
-| `scene`, `store` | Generational `Object` handles, sparse-set `TypeIdHasher` columns, iterative dirty-subtree `Affine3A` sync. |
+| `scene`, `store` | Generational `Object` handles, sparse-set `TypeIdHasher` columns with a per-row change log, iterative dirty-subtree `Affine3A` sync. |
 | `runtime` | Deterministic integer-ns `Schedule` (`Startup` → `PreUpdate` → bounded `FixedUpdate` → `Update` → `PostUpdate` → sync → `Extract`), `Plugin`, borrowed native `Hook`. |
-| `view` | Reverse-Z `Camera`, count/prefix/scatter `RenderList` batching (`80 B` `Instance`), Jacobian singular-value `lod_pixels` bound, Möller–Trumbore + analytical sphere `pick`. |
+| `view` | Reverse-Z `Camera`, count/prefix/scatter `RenderList` batching (`80 B` `Instance`), retained `InstanceTable` (structure-of-arrays world boxes + packed instances per mesh row, refreshed from `Graph::last_synced` and the `Column` change log), Jacobian singular-value `lod_pixels` bound, Möller–Trumbore + analytical sphere `pick`. |
+| `clusters` | `Geometry::clustered` / `Mesh::with_clusters`: triangles reordered by median splits into compact runs with their own boxes. A clustered instance that crosses the frustum is culled cluster by cluster with the `simd` kernel and drawn as merged index ranges of the geometry pool, in one indirect multi-draw when the device allows it. Same shaders and depth as whole meshes. |
+| `simd` | Box-vs-frustum and box-vs-cascade culling kernels, 8 boxes per step with AVX2 (detected at run time), 4 with SSE2 or NEON, scalar elsewhere. All paths return identical bits. |
 | `cloud`, `gpu::cloud` | `32 B` `Sphere`, `Arc<CloudData>` instanced `SphereCloud` (`32 B` `CloudInstance`), stochastic prefix LOD, `aarch64` NEON 4-sphere culling, **QAVR v3** GPU pipeline (`dispatch_workgroups_indirect` `256`-particle `WorkTile`s, Mara–McGuire bounds, RGB565 + 16-bit IEEE Reverse-Z compute micro-splats `≤ 7 px`, exact ray-sphere macro quads with analytical `frag_depth`). |
-| `gpu`, `hud`, `diagnostics` | `wgpu 30` forward + comparison shadow `Renderer`, TBDR `StoreOp::Discard` passes (`begin_pass_fast`), single-draw bit-packed `Hud`, async `PassTimer`, ring-buffered `FrameTimes<N>`. |
-| `lighting` (`vela-lighting`) | Additive multi-stage UE-class lighting pipeline: Stage 1 closed-form CSM + dyadic circumsphere + texel snapping + NEON 4-wide light-box culling + tangential normal offset + 4-tap bilinear tent PCF (`csm`); Stage 2 dual-state static/movable shadow caching (`shadow-cache`); Stage 3 `Rgba16Float` HDR target + zero-overdraw prepass + orthogonal direct/indirect split (`hdr`); Stage 4 cosine-domain GTAO + analytical world Bent Normals + cross-bilateral filter (`gtao`); Stage 5 early-out Reverse-Z screen-space contact shadows (`contact-shadows`); Stage 6 64-lane zero-contention Forward+ froxel light grid (`clustered-lights`). |
+| `gpu`, `hud`, `diagnostics` | `gpu::request_device` (adapter-sized buffer limits, optional features), shared `GeometryPool` (one vertex and one index buffer for all geometry, also bindable as `STORAGE`), persistent `InstanceBuffer` (one record per mesh row, only changed rows uploaded; draws carry `u32` rows), `wgpu 30` forward + comparison shadow `Renderer`, TBDR `StoreOp::Discard` passes (`begin_pass_fast`), single-draw bit-packed `Hud`, async `PassTimer`, ring-buffered `FrameTimes<N>`. |
+| `lighting` (`vela-lighting`) | `LightingPipeline::render(&queue, &mut scene, camera, &target)`; `forward_lit.wesl` shades through one `shade(Surface)`; optional `gpu::Occlusion` (`renderer.occlusion = Some(Occlusion::new(&device))`): two-phase GPU occlusion culling of cluster ranges against a `gpu::DepthPyramid` (`R32Float` farthest-depth mip chain of the reverse-Z depth). A compute pass writes the indirect draws: first what the previous frame's depth does not hide, then, after a pyramid of that depth, whatever else is in sight, so no visible range is ever skipped. Additive multi-stage UE-class lighting pipeline: Stage 1 closed-form CSM + dyadic circumsphere + texel snapping + NEON 4-wide light-box culling + tangential normal offset + 4-tap bilinear tent PCF (`csm`); Stage 2 dual-state static/movable shadow caching (`shadow-cache`); Stage 3 `Rgba16Float` HDR target + zero-overdraw prepass + orthogonal direct/indirect split (`hdr`); Stage 4 cosine-domain GTAO + analytical world Bent Normals + cross-bilateral filter (`gtao`); Stage 5 early-out Reverse-Z screen-space contact shadows (`contact-shadows`); Stage 6 64-lane zero-contention Forward+ froxel light grid (`clustered-lights`). |
 | `software` | Reverse-Z triangle + analytical sphere and orbital rasterizer. Scoped standard-library threads project cloud spans in parallel, then shade disjoint `16×16` tile rows. |
 | `devtools` | Optional `vela-devtools` loopback inspector (`127.0.0.1:53353`) + stateless JSON-RPC 2.0 MCP (`/mcp`). |
+
+## three.js Names
+
+| three.js | Vela |
+| --- | --- |
+| `new PerspectiveCamera(fov, aspect, near, far)` | `Camera::perspective(fov_degrees, near, far)`; the aspect comes from the viewport |
+| `new BoxGeometry(w, h, d)`, `SphereGeometry(r, ws, hs)`, `PlaneGeometry(w, h)`, `CylinderGeometry(rt, rb, h, n)` | `Geometry::box_geometry`, `sphere_geometry`, `plane_geometry`, `cylinder_geometry` |
+| `new MeshStandardMaterial({ color, roughness, metalness, emissive })` | `Material { color, roughness, metalness, emissive }`; `Mesh::new(geometry, 0x00ff00)` takes an sRGB hex color |
+| `new Color(0xff8800)` | `Color::hex(0xff8800)` (linear `Vec3`) |
+| `scene.getObjectByName(name)`, `object.traverse(f)` | `scene.get_object_by_name(name)`, `scene.traverse(object, f)` |
+| `scene.background = new Color(0x204060)` | `scene.background = Color::hex(0x204060)` |
+| `new DirectionalLight(color, intensity)` at a position, `new HemisphereLight(sky, ground, intensity)` | `DirectionalLight::new(color, intensity)`, `HemisphereLight::new(sky, ground, intensity)` as components of scene objects |
+| `renderer.render(scene, camera)` | `canvas.render(&mut scene, camera)` (software), `renderer.render(&queue, &mut scene, camera, &target)` (`gpu::Renderer`, `lighting::LightingPipeline`) |
 
 ## Cargo Features
 
@@ -36,6 +51,17 @@ cargo run --release --example garden -- --scale 2 --lights 4096                 
 ```
 
 **Controls:** `1`–`6` toggle Stages 1–6 live (CSM, Shadow Cache, HDR Split, GTAO+Bent Normals, Contact Shadows, Forward+ Local Lights), `M`/`Tab` cycles diagnostic visualizers, `WASD`/Arrows fly and look, `Q`/`E` rotates the sun (triggering Stage 2 cache rebuild/hit), `[`/`]` scales local lights (`64`–`4,096`), `-`/`=` switches mesh density (`15k`/`55k`/`110k`), `V` toggles VSync, `H` toggles the HUD, `Space` pauses.
+
+## Terrain Clusters
+
+```sh
+cargo run --release --example terrain                               # 4.5M-triangle mountain range in one mesh + DevTools/MCP
+cargo run --release --example terrain -- --headless --benchmark     # whole mesh vs clusters vs clusters + occlusion: CPU and frame ms
+cargo run --release --example terrain -- --size 3000 --cluster 256  # 18M triangles, clusters of 256
+cargo run --release --example terrain -- --headless --benchmark --no-shadows  # main view only: without the cascades that draw the mesh whole
+```
+
+**Controls:** `C` switches between drawing the mesh whole and cluster by cluster, `O` toggles GPU occlusion culling of the cluster ranges, `WASD` walks, arrows look, `Space` pauses, `V` toggles VSync, `H` toggles the HUD. The HUD shows triangles in the frustum, clusters in view and the index ranges they form. Shadow cascades still draw the mesh whole.
 
 ## Atom
 

@@ -1,24 +1,21 @@
 //! Optional wgpu backend. The caller owns the device, queue, command encoder,
 //! main pass and presentation. No polling or CPU readback in the render path.
 use crate::{
-    geometry::{Data, Geometry, Vertex},
-    view::{Instance, Light, RenderList},
+    geometry::Vertex,
+    scene::{Object, Scene},
+    view::{Batch, ClusterDraw, Light, RenderList, ViewError},
 };
 use glam::{Mat4, Vec3};
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{Arc, Weak},
-};
+use std::ops::Range;
 pub use wgpu;
-use wgpu::{self as w, util::DeviceExt};
+use wgpu as w;
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =
     w::vertex_attr_array![0=>Float32x3,1=>Float32x3];
-pub const INSTANCE_ATTRIBUTES: [w::VertexAttribute; 5] =
-    w::vertex_attr_array![2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4];
+/// Per-instance vertex stream: the row of the instance in the [`InstanceBuffer`].
+pub const ROW_ATTRIBUTES: [w::VertexAttribute; 1] = w::vertex_attr_array![2=>Uint32];
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BufferTooLarge {
@@ -36,133 +33,245 @@ impl std::fmt::Display for BufferTooLarge {
 }
 impl std::error::Error for BufferTooLarge {}
 
-/// Native buffers for custom pipelines. Geometry lives until all its owners
-/// disappear, then is reclaimed on the next prepare (even if not visible).
-pub struct Buffers {
-    pub vertices: w::Buffer,
-    pub indices: w::Buffer,
-    /// Keeps the allocation behind the cache key from being reused while cached.
-    pub owner: Weak<Data>,
+/// What can stop a one-call `render(scene, camera)`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RenderError {
+    View(ViewError),
+    Buffer(BufferTooLarge),
 }
-impl Buffers {
-    pub fn new(device: &w::Device, g: &Geometry) -> Self {
-        let create = |label, usage, contents| {
-            device.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some(label),
-                usage,
-                contents,
-            })
-        };
-        Self {
-            vertices: create(
-                "vela vertices",
-                w::BufferUsages::VERTEX,
-                bytemuck::cast_slice(g.vertices()),
-            ),
-            indices: create(
-                "vela indices",
-                w::BufferUsages::INDEX,
-                bytemuck::cast_slice(g.indices()),
-            ),
-            owner: Arc::downgrade(&g.0),
+impl From<ViewError> for RenderError {
+    fn from(error: ViewError) -> Self {
+        Self::View(error)
+    }
+}
+impl From<BufferTooLarge> for RenderError {
+    fn from(error: BufferTooLarge) -> Self {
+        Self::Buffer(error)
+    }
+}
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::View(error) => error.fmt(f),
+            Self::Buffer(error) => error.fmt(f),
         }
     }
 }
+impl std::error::Error for RenderError {}
+
 pub struct Draw {
-    /// [`Geometry::key`] into the renderer's cache.
+    /// [`Geometry::key`](crate::geometry::Geometry::key) of a [`GeometryPool`] slot.
     pub key: usize,
-    pub indices: u32,
+    /// Range in the row stream.
     pub instances: Range<u32>,
 }
-/// One view's instance buffer and its draw calls.
+/// What [`Stream::upload`] takes from a view or a caster list: instance rows
+/// grouped by `batches`, the cluster ranges of partly visible instances, and
+/// (empty or one per range) their world boxes.
+#[derive(Clone, Copy)]
+pub struct StreamInput<'a> {
+    pub rows: &'a [u32],
+    pub batches: &'a [Batch],
+    pub clusters: &'a [ClusterDraw],
+    pub boxes: &'a [[f32; 8]],
+}
+impl<'a> From<&'a RenderList> for StreamInput<'a> {
+    fn from(list: &'a RenderList) -> Self {
+        Self {
+            rows: list.rows(),
+            batches: list.batches(),
+            clusters: &list.clusters,
+            boxes: &list.cluster_boxes,
+        }
+    }
+}
+
+/// One view's draw calls and its row stream: a `u32` instance row per drawn instance.
 #[derive(Default)]
 pub struct Stream {
     pub buffer: Option<w::Buffer>,
+    /// Whole-mesh draws: one per batch with instances that are entirely in view.
     pub draws: Vec<Draw>,
-    pub uploaded_scene: u32,
-    pub uploaded_graph_epoch: u64,
-    pub uploaded_mesh_epoch: u64,
-    pub uploaded_clip: [[f32; 4]; 4],
-    pub uploaded_count: usize,
+    /// Cluster runs of partly visible instances and the geometry key of every batch.
+    pub clusters: Vec<ClusterDraw>,
+    pub keys: Vec<usize>,
+    /// `clusters` as `DrawIndexedIndirectArgs` (index count, 1, first index, base
+    /// vertex, first instance) for the pool generation they were resolved against.
+    pub args: Vec<[u32; 5]>,
+    pub indirect: Option<w::Buffer>,
+    /// World box of every cluster run (see [`RenderList::cluster_boxes`]) and its
+    /// GPU copy: with `indirect`, the candidates of a GPU occlusion test.
+    pub boxes: Vec<[f32; 8]>,
+    pub box_buffer: Option<w::Buffer>,
+    /// Whether one multi-draw replaces a draw call per cluster run: needs
+    /// [`w::Features::INDIRECT_FIRST_INSTANCE`].
+    pub multi_draw: bool,
 }
 impl Stream {
+    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
+    /// [`Stream::resolve_clusters`] once every stream of the frame is uploaded.
     pub fn upload(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
-        list: &RenderList,
-        cache: &mut HashMap<usize, Buffers>,
-    ) {
-        let count = list.instances().len();
-        if count == 0 {
-            self.draws.clear();
-            self.uploaded_count = 0;
-            return;
-        }
-        let clip = list.view_projection().to_cols_array_2d();
-        let unchanged = self.buffer.is_some()
-            && self.uploaded_count == count
-            && self.uploaded_scene == list.scene_id
-            && self.uploaded_graph_epoch == list.graph_epoch
-            && self.uploaded_mesh_epoch == list.mesh_epoch
-            && self.uploaded_clip == clip
-            && self.draws.len() == list.batches().len()
-            && self
-                .draws
-                .iter()
-                .zip(list.batches())
-                .all(|(d, b)| d.key == b.geometry.key() && d.instances == b.instances);
-        if unchanged {
-            return;
-        }
+        StreamInput {
+            rows,
+            batches,
+            clusters,
+            boxes,
+        }: StreamInput<'_>,
+        pool: &mut GeometryPool,
+    ) -> Result<(), BufferTooLarge> {
         self.draws.clear();
-        let bytes = bytemuck::cast_slice(list.instances());
-        let size = bytes.len() as u64;
-        if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
-            self.buffer = Some(
-                device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela instances"),
-                    size: size
-                        .next_power_of_two()
-                        .min(device.limits().max_buffer_size),
-                    usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            );
+        self.keys.clear();
+        self.clusters.clear();
+        self.args.clear();
+        self.boxes.clear();
+        if rows.is_empty() {
+            return Ok(());
         }
-        let Some(buffer) = &self.buffer else {
-            return;
-        };
-        queue.write_buffer(buffer, 0, bytes);
-        for batch in list.batches() {
-            let g = &batch.geometry;
-            cache
-                .entry(g.key())
-                .or_insert_with(|| Buffers::new(device, g));
-            self.draws.push(Draw {
-                key: g.key(),
-                indices: g.indices().len() as u32,
-                instances: batch.instances.clone(),
+        let bytes: &[u8] = bytemuck::cast_slice(rows);
+        let size = bytes.len() as u64;
+        let limit = device.limits().max_buffer_size;
+        if size > limit {
+            return Err(BufferTooLarge {
+                required: size,
+                limit,
             });
         }
-        self.uploaded_scene = list.scene_id;
-        self.uploaded_graph_epoch = list.graph_epoch;
-        self.uploaded_mesh_epoch = list.mesh_epoch;
-        self.uploaded_clip = clip;
-        self.uploaded_count = count;
+        if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.buffer = Some(device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela instance rows"),
+                size: size.next_power_of_two().min(limit & !3),
+                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = &self.buffer {
+            queue.write_buffer(buffer, 0, bytes);
+        }
+        for batch in batches {
+            pool.ensure(device, queue, &batch.geometry)?;
+            self.keys.push(batch.geometry.key());
+            let whole = batch.instances.start..batch.instances.end - batch.clustered;
+            if !whole.is_empty() {
+                self.draws.push(Draw {
+                    key: batch.geometry.key(),
+                    instances: whole,
+                });
+            }
+        }
+        self.clusters.extend_from_slice(clusters);
+        if boxes.len() == clusters.len() {
+            self.boxes.extend_from_slice(boxes);
+        }
+        Ok(())
     }
-    pub fn draw(&self, pass: &mut w::RenderPass<'_>, cache: &HashMap<usize, Buffers>) {
-        let Some(instances) = &self.buffer else {
-            return;
-        };
-        pass.set_vertex_buffer(1, instances.slice(..));
-        for d in &self.draws {
-            let Some(g) = cache.get(&d.key) else {
+    /// Turn the cluster runs into indirect draw arguments against the final
+    /// layout of the pool and upload them. Pooling more geometry afterwards may
+    /// move slots: resolve last.
+    pub fn resolve_clusters(&mut self, device: &w::Device, queue: &w::Queue, pool: &GeometryPool) {
+        self.args.clear();
+        self.multi_draw = device
+            .features()
+            .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        for c in &self.clusters {
+            let Some(slot) = self
+                .keys
+                .get(c.batch as usize)
+                .and_then(|&key| pool.slot(key))
+            else {
+                // An empty draw keeps the arguments aligned with the boxes.
+                self.args.push([0; 5]);
                 continue;
             };
-            pass.set_vertex_buffer(0, g.vertices.slice(..));
-            pass.set_index_buffer(g.indices.slice(..), w::IndexFormat::Uint32);
-            pass.draw_indexed(0..d.indices, 0, d.instances.clone());
+            self.args.push([
+                c.index_count,
+                1,
+                slot.first_index + c.first_index,
+                slot.base_vertex,
+                c.instance,
+            ]);
+        }
+        if self.args.is_empty() || !self.multi_draw {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.args);
+        let size = bytes.len() as u64;
+        if self.indirect.as_ref().is_none_or(|b| b.size() < size) {
+            self.indirect = Some(device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela cluster draws"),
+                size: size.next_power_of_two(),
+                usage: w::BufferUsages::INDIRECT
+                    | w::BufferUsages::STORAGE
+                    | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = &self.indirect {
+            queue.write_buffer(buffer, 0, bytes);
+        }
+        if self.boxes.len() != self.args.len() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.boxes);
+        let size = bytes.len() as u64;
+        if self.box_buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.box_buffer = Some(device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela cluster boxes"),
+                size: size.next_power_of_two(),
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = &self.box_buffer {
+            queue.write_buffer(buffer, 0, bytes);
+        }
+    }
+    /// The cluster draws with their world boxes as buffers for a GPU occlusion
+    /// test, when the view recorded boxes and one multi-draw can issue the result.
+    pub fn candidates(&self) -> Option<(&w::Buffer, &w::Buffer, u32)> {
+        let (draws, count) = self.multi_draw()?;
+        let boxes = self.box_buffer.as_ref()?;
+        (self.boxes.len() == self.args.len()).then_some((draws, boxes, count))
+    }
+    /// The indirect buffer and draw count of the cluster runs, when one multi-draw can issue them.
+    pub fn multi_draw(&self) -> Option<(&w::Buffer, u32)> {
+        let buffer = self.indirect.as_ref()?;
+        (self.multi_draw && !self.args.is_empty()).then_some((buffer, self.args.len() as u32))
+    }
+    /// Draw with the pool bound once. The pipeline's instance storage buffer
+    /// must already be bound.
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>, pool: &GeometryPool) {
+        let Some(rows) = &self.buffer else {
+            return;
+        };
+        if self.draws.is_empty() && self.args.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, pool.vertices.slice(..));
+        pass.set_vertex_buffer(1, rows.slice(..));
+        pass.set_index_buffer(pool.indices.slice(..), w::IndexFormat::Uint32);
+        for d in &self.draws {
+            let Some(slot) = pool.slot(d.key) else {
+                continue;
+            };
+            pass.draw_indexed(
+                slot.first_index..slot.first_index + slot.index_count,
+                slot.base_vertex as i32,
+                d.instances.clone(),
+            );
+        }
+        if let Some((buffer, count)) = self.multi_draw() {
+            pass.multi_draw_indexed_indirect(buffer, 0, count);
+        } else {
+            for &[count, instances, first, base, instance] in &self.args {
+                pass.draw_indexed(
+                    first..first + count,
+                    base as i32,
+                    instance..instance + instances,
+                );
+            }
         }
     }
 }
@@ -176,10 +285,19 @@ pub struct Renderer {
     pub shadow: w::RenderPipeline,
     pub shadow_group: w::BindGroup,
     pub map: w::TextureView,
-    /// Uploaded geometry by [`Geometry::key`].
-    pub cache: HashMap<usize, Buffers>,
+    pub sampler: w::Sampler,
+    /// Every uploaded geometry, by [`Geometry::key`](crate::geometry::Geometry::key).
+    pub pool: GeometryPool,
+    /// GPU mirror of the instance table of the last prepared view.
+    pub instances: InstanceBuffer,
+    /// [`InstanceBuffer::generation`] the bind groups were built for.
+    pub bound_instances: u64,
     pub color: Stream,
     pub casters: Stream,
+    /// The view of the last [`Renderer::render`], retained between frames.
+    pub list: RenderList,
+    /// Depth target of [`Renderer::render`] and the size it was created for.
+    pub depth: Option<(w::TextureView, [u32; 2])>,
     /// Whether the last `prepare` received a light view.
     pub shadows: bool,
     /// Dimension of the square light depth texture in texels.
@@ -223,30 +341,13 @@ impl Renderer {
             mag_filter: w::FilterMode::Linear,
             ..Default::default()
         });
-        let entries = [
-            w::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 1,
-                resource: w::BindingResource::TextureView(&map),
-            },
-            w::BindGroupEntry {
-                binding: 2,
-                resource: w::BindingResource::Sampler(&sampler),
-            },
-        ];
-        let group = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("vela scene"),
-            layout: &main.get_bind_group_layout(0),
-            entries: &entries,
-        });
-        let shadow_group = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("vela depth"),
-            layout: &shadow.get_bind_group_layout(0),
-            entries: &entries[..1],
-        });
+        let instances = InstanceBuffer::new(device);
+        let (group, shadow_group) = bind_groups(
+            device,
+            (&main, &shadow),
+            (&uniform, &instances.buffer),
+            (&map, &sampler),
+        );
         Self {
             device: device.clone(),
             uniform,
@@ -255,14 +356,51 @@ impl Renderer {
             shadow,
             shadow_group,
             map,
-            cache: HashMap::new(),
+            sampler,
+            pool: GeometryPool::new(device),
+            bound_instances: instances.generation,
+            instances,
             color: Stream::default(),
             casters: Stream::default(),
+            list: RenderList::new(),
+            depth: None,
             shadows: false,
             shadow_size: shadow_size.max(1),
             shadow_bias: 0.0008,
             time_seconds: 0.,
         }
+    }
+    /// Draw the meshes of the scene into `target` as `camera` sees them and submit,
+    /// like three.js `renderer.render(scene, camera)`: world matrices are updated,
+    /// lights are the scene's [`crate::lights`] objects, the clear color is
+    /// `scene.background`. Shadows and sphere clouds need the explicit calls below.
+    pub fn render(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+    ) -> Result<(), RenderError> {
+        let size = target.texture().size();
+        let extent = [size.width, size.height];
+        let mut list = std::mem::take(&mut self.list);
+        let prepared = list
+            .capture(scene, camera, size.width, size.height)
+            .map_err(RenderError::from)
+            .and_then(|()| Ok(self.prepare(queue, &list, Light::from_scene(scene), None)?));
+        self.list = list;
+        prepared?;
+        if self.depth.as_ref().is_none_or(|(_, made)| *made != extent) {
+            let view = depth_texture(&self.device, size.width, size.height);
+            self.depth = Some((view, extent));
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some((depth, _)) = &self.depth {
+            let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
+            self.draw(&mut pass);
+        }
+        queue.submit([encoder.finish()]);
+        Ok(())
     }
     /// Upload one frame. Submit the previous draws **before** calling again:
     /// queue writes precede the next submission. Use one renderer per in-flight view.
@@ -273,25 +411,32 @@ impl Renderer {
         light: Light,
         shadow: Option<&RenderList>,
     ) -> Result<(), BufferTooLarge> {
-        let limit = self.device.limits().max_buffer_size;
-        for list in std::iter::once(view).chain(shadow) {
-            let mut required = size_of_val(list.instances()) as u64;
-            for b in list.batches() {
-                required = required
-                    .max(size_of_val(b.geometry.vertices()) as u64)
-                    .max(size_of_val(b.geometry.indices()) as u64);
-            }
-            if required > limit {
-                return Err(BufferTooLarge { required, limit });
-            }
+        // A light view extracted from another scene state has rows of another table.
+        let shadow = shadow.filter(|s| {
+            (s.scene_id, s.graph_epoch, s.mesh_epoch)
+                == (view.scene_id, view.graph_epoch, view.mesh_epoch)
+        });
+        self.pool.release_dead();
+        self.instances.upload(&self.device, queue, &view.table)?;
+        if self.bound_instances != self.instances.generation {
+            (self.group, self.shadow_group) = bind_groups(
+                &self.device,
+                (&self.main, &self.shadow),
+                (&self.uniform, &self.instances.buffer),
+                (&self.map, &self.sampler),
+            );
+            self.bound_instances = self.instances.generation;
         }
-        self.cache.retain(|_, g| g.owner.strong_count() > 0);
         self.color
-            .upload(&self.device, queue, view, &mut self.cache);
+            .upload(&self.device, queue, view.into(), &mut self.pool)?;
         self.shadows = shadow.is_some();
         if let Some(s) = shadow {
-            self.casters.upload(&self.device, queue, s, &mut self.cache)
+            self.casters
+                .upload(&self.device, queue, s.into(), &mut self.pool)?;
+            self.casters
+                .resolve_clusters(&self.device, queue, &self.pool);
         }
+        self.color.resolve_clusters(&self.device, queue, &self.pool);
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
         data[4..8].copy_from_slice(
@@ -322,10 +467,8 @@ impl Renderer {
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
         Ok(())
     }
-    pub fn geometry_buffers(&self, g: &Geometry) -> Option<&Buffers> {
-        self.cache.get(&g.key())
-    }
-    pub fn instance_buffer(&self) -> Option<&w::Buffer> {
+    /// The row stream of the main view: one `u32` instance row per drawn instance.
+    pub fn row_buffer(&self) -> Option<&w::Buffer> {
         self.color.buffer.as_ref()
     }
     pub fn shadow_map(&self) -> &w::TextureView {
@@ -343,14 +486,53 @@ impl Renderer {
         });
         pass.set_pipeline(&self.shadow);
         pass.set_bind_group(0, &self.shadow_group, &[]);
-        self.casters.draw(&mut pass, &self.cache);
+        self.casters.draw(&mut pass, &self.pool);
     }
     /// Add scene draws to a caller-owned single-sample, reverse-Z pass.
     pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
         pass.set_pipeline(&self.main);
         pass.set_bind_group(0, &self.group, &[]);
-        self.color.draw(pass, &self.cache);
+        self.color.draw(pass, &self.pool);
     }
+}
+
+/// The scene bind group of the main pipeline and the depth-only one of the
+/// shadow pipeline, both over the frame uniform and the instance storage buffer.
+pub fn bind_groups(
+    device: &w::Device,
+    (main, shadow): (&w::RenderPipeline, &w::RenderPipeline),
+    (uniform, instances): (&w::Buffer, &w::Buffer),
+    (map, sampler): (&w::TextureView, &w::Sampler),
+) -> (w::BindGroup, w::BindGroup) {
+    let entries = [
+        w::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 3,
+            resource: instances.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 1,
+            resource: w::BindingResource::TextureView(map),
+        },
+        w::BindGroupEntry {
+            binding: 2,
+            resource: w::BindingResource::Sampler(sampler),
+        },
+    ];
+    let group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela scene"),
+        layout: &main.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let shadow_group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela depth"),
+        layout: &shadow.get_bind_group_layout(0),
+        entries: &entries[..2],
+    });
+    (group, shadow_group)
 }
 
 pub fn depth_texture(device: &w::Device, width: u32, height: u32) -> w::TextureView {
@@ -482,9 +664,9 @@ pub fn pipeline(
                     attributes: &VERTEX_ATTRIBUTES,
                 }),
                 Some(w::VertexBufferLayout {
-                    array_stride: size_of::<Instance>() as u64,
+                    array_stride: 4,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &INSTANCE_ATTRIBUTES,
+                    attributes: &ROW_ATTRIBUTES,
                 }),
             ],
         },
@@ -527,6 +709,12 @@ pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMod
     }
     modes.first().copied().unwrap_or(w::PresentMode::Fifo)
 }
+
+#[path = "gpu_pool.rs"]
+pub mod pool;
+pub use pool::{
+    GeometryPool, InstanceBuffer, OPTIONAL_FEATURES, Slot, device_descriptor, request_device,
+};
 
 #[path = "gpu_cloud.rs"]
 pub mod cloud;

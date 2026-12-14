@@ -64,6 +64,10 @@ required-features = ["desktop", "hud", "diagnostics", "devtools"]
 name = "garden"
 required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 
+[[example]]
+name = "terrain"
+required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
+
 [lints]
 workspace = true
 

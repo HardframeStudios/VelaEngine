@@ -217,6 +217,8 @@ impl Graph {
 pub static NEXT_SCENE: AtomicU32 = AtomicU32::new(1);
 
 pub struct Scene {
+    /// Linear RGB behind everything `render(scene, camera)` draws, like three.js `scene.background`.
+    pub background: Vec3,
     pub id: NonZeroU32,
     pub graph: Graph,
     /// Retired slots ready for reuse.
@@ -239,6 +241,7 @@ impl Scene {
             }
         };
         Self {
+            background: Vec3::ZERO,
             id,
             graph: Graph::default(),
             free: vec![],
@@ -376,7 +379,8 @@ impl Scene {
     pub fn component_names(&self, id: Object) -> impl Iterator<Item = &'static str> {
         self.components.component_names(id)
     }
-    pub fn find(&self, name: &str) -> Option<Object> {
+    /// The first live object with this name, in slot order, like three.js `getObjectByName`.
+    pub fn get_object_by_name(&self, name: &str) -> Option<Object> {
         self.graph
             .nodes
             .iter()
@@ -387,6 +391,18 @@ impl Scene {
                 generation: n.generation,
                 scene: self.id,
             })
+    }
+    /// Visit `id` and then all of its descendants, parents first, like three.js `traverse`.
+    pub fn traverse(&self, id: Object, mut visit: impl FnMut(Object)) -> Result<(), SceneError> {
+        self.node(id)?;
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            visit(id);
+            if let Some(node) = self.graph.node(id) {
+                stack.extend(node.children.iter().rev());
+            }
+        }
+        Ok(())
     }
     pub fn parent(&self, id: Object) -> Result<Option<Object>, SceneError> {
         Ok(self.node(id)?.parent)

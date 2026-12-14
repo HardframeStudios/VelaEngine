@@ -40,19 +40,28 @@ pub fn shadow_pass_ts<'a>(
     }
 }
 
-/// Emit all indexed instanced draws in a [`MeshStreamRef`].
+/// Emit all indexed instanced draws in a [`MeshStreamRef`]: shared buffers are
+/// bound once, every draw is a range of the pooled index buffer.
 pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>) {
-    let Some(instances) = stream.instance_buffer else {
+    let (Some(buffers), Some(rows)) = (stream.buffers, stream.rows) else {
         return;
     };
-    if stream.draws.is_empty() {
+    if stream.is_empty() {
         return;
     }
-    pass.set_vertex_buffer(1, instances.slice(..));
+    pass.set_bind_group(1, buffers.instances, &[]);
+    pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+    pass.set_vertex_buffer(1, rows.slice(..));
+    pass.set_index_buffer(buffers.indices.slice(..), w::IndexFormat::Uint32);
     for d in stream.draws {
-        pass.set_vertex_buffer(0, d.vertices.slice(..));
-        pass.set_index_buffer(d.indices.slice(..), w::IndexFormat::Uint32);
-        pass.draw_indexed(0..d.index_count, 0, d.instances.clone());
+        pass.draw_indexed(
+            d.first_index..d.first_index + d.index_count,
+            d.base_vertex,
+            d.instances.clone(),
+        );
+    }
+    if let Some((buffer, count)) = stream.indirect {
+        pass.multi_draw_indexed_indirect(buffer, 0, count);
     }
 }
 
@@ -73,9 +82,52 @@ impl LitRenderer {
 
         let hdr_on = cfg!(feature = "hdr") && (self.active_stages & STAGE_HDR) != 0;
 
+        // With occlusion culling the candidates of the main stream are drawn in two
+        // parts: what the previous frame's depth does not hide, then, after a
+        // pyramid of that depth, whatever else turns out to be in sight.
+        #[cfg(feature = "hdr")]
+        let mut occlusion = self.occlusion.take();
+        #[cfg(not(feature = "hdr"))]
+        let occlusion = self.occlusion.take();
+        let phases = occlusion
+            .as_ref()
+            .filter(|_| hdr_on && main_stream.candidates.is_some())
+            .and_then(|o| Some((o.draws(0)?, o.draws(1)?)))
+            .map(|((early, count), (late, _))| (early.clone(), late.clone(), count));
+        let early_stream = MeshStreamRef {
+            indirect: phases
+                .as_ref()
+                .map(|(early, _, count)| (early, *count))
+                .or(main_stream.indirect),
+            ..*main_stream
+        };
+        let late_stream = phases.as_ref().map(|(_, late, count)| MeshStreamRef {
+            draws: &[],
+            indirect: Some((late, *count)),
+            ..*main_stream
+        });
+        let main_stream = &early_stream;
+        #[cfg(feature = "hdr")]
+        let depth = (
+            self.screen.depth_view.clone(),
+            [self.screen.width, self.screen.height],
+        );
+
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_prepass(encoder, main_stream);
+            match (&mut occlusion, &late_stream) {
+                (Some(occlusion), Some(late)) => {
+                    occlusion.cull(encoder, 0);
+                    self.encode_prepass(encoder, main_stream);
+                    let clip = occlusion.clip;
+                    occlusion
+                        .pyramid
+                        .build(&self.device, encoder, (&depth.0, depth.1), clip);
+                    occlusion.cull(encoder, 1);
+                    self.encode_prepass_part(encoder, late, true);
+                }
+                _ => self.encode_prepass(encoder, main_stream),
+            }
         }
 
         #[cfg(feature = "clustered-lights")]
@@ -91,7 +143,16 @@ impl LitRenderer {
             self.encode_contact_shadows(encoder);
         }
 
-        self.encode_forward_lit(encoder, target, main_stream, clear, hdr_on);
+        self.encode_forward_lit(
+            encoder,
+            target,
+            (main_stream, late_stream.as_ref()),
+            clear,
+            hdr_on,
+        );
+        // The pyramid built between the two parts stays for the next frame's early
+        // phase. It lacks the few late draws, which can only make that phase draw more.
+        self.occlusion = occlusion;
 
         #[cfg(feature = "hdr")]
         if hdr_on {
@@ -219,26 +280,45 @@ impl LitRenderer {
 
     #[cfg(feature = "hdr")]
     pub fn encode_prepass(&mut self, encoder: &mut w::CommandEncoder, stream: &MeshStreamRef<'_>) {
+        self.encode_prepass_part(encoder, stream, false);
+    }
+    /// The prepass, or with `late` a second part that keeps what the first drew
+    /// and adds the draws the occlusion test released afterwards.
+    #[cfg(feature = "hdr")]
+    pub fn encode_prepass_part(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        stream: &MeshStreamRef<'_>,
+        late: bool,
+    ) {
         let ts = self
             .timers
             .as_mut()
             .and_then(|t| t.render_writes(SLOT_PREPASS));
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("vela-lighting prepass"),
-            timestamp_writes: ts,
+            timestamp_writes: if late { None } else { ts },
             color_attachments: &[Some(w::RenderPassColorAttachment {
                 view: &self.screen.normal_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: w::Operations {
-                    load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                    load: if late {
+                        w::LoadOp::Load
+                    } else {
+                        w::LoadOp::Clear(w::Color::TRANSPARENT)
+                    },
                     store: w::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {
-                    load: w::LoadOp::Clear(0.0),
+                    load: if late {
+                        w::LoadOp::Load
+                    } else {
+                        w::LoadOp::Clear(0.0)
+                    },
                     store: w::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -349,7 +429,7 @@ impl LitRenderer {
         &mut self,
         encoder: &mut w::CommandEncoder,
         target: &w::TextureView,
-        stream: &MeshStreamRef<'_>,
+        (stream, late): (&MeshStreamRef<'_>, Option<&MeshStreamRef<'_>>),
         clear: Vec3,
         hdr_on: bool,
     ) {
@@ -405,6 +485,9 @@ impl LitRenderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         draw_mesh_stream(&mut pass, stream);
+        if let Some(late) = late {
+            draw_mesh_stream(&mut pass, late);
+        }
     }
 
     #[cfg(feature = "hdr")]

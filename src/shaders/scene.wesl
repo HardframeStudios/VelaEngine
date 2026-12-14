@@ -14,14 +14,20 @@ struct Frame {
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 
+// One record per mesh row: three affine rows, base color + metalness, emission + signed roughness.
+struct Instance {
+    a: vec4f,
+    b: vec4f,
+    c: vec4f,
+    base: vec4f,
+    glow: vec4f,
+}
+@group(0) @binding(3) var<storage, read> instances: array<Instance>;
+
 struct Input {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
-    @location(2) a: vec4f,
-    @location(3) b: vec4f,
-    @location(4) c: vec4f,
-    @location(5) base: vec4f,
-    @location(6) glow: vec4f,
+    @location(2) row: u32,
 }
 struct Fragment {
     @builtin(position) clip: vec4f,
@@ -30,21 +36,22 @@ struct Fragment {
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
 }
-fn world(i: Input) -> vec3f {
+fn world(i: Input, inst: Instance) -> vec3f {
     let p = vec4f(i.p, 1.0);
-    return vec3f(dot(i.a,p), dot(i.b,p), dot(i.c,p));
+    return vec3f(dot(inst.a,p), dot(inst.b,p), dot(inst.c,p));
 }
 @vertex fn depth(i: Input) -> @builtin(position) vec4f {
-    return frame.shadow * vec4f(world(i), 1.0);
+    return frame.shadow * vec4f(world(i, instances[i.row]), 1.0);
 }
 @vertex fn vertex(i: Input) -> Fragment {
-    let p = world(i);
+    let inst = instances[i.row];
+    let p = world(i, inst);
     // Rows of the cofactor matrix; the sign also handles reflected transforms.
-    let x = cross(i.b.xyz, i.c.xyz);
-    let y = cross(i.c.xyz, i.a.xyz);
-    let z = cross(i.a.xyz, i.b.xyz);
-    let n = normalize(vec3f(dot(x,i.n),dot(y,i.n),dot(z,i.n))) * sign(dot(x,i.a.xyz));
-    return Fragment(frame.clip * vec4f(p,1.0), p, n, i.base, i.glow);
+    let x = cross(inst.b.xyz, inst.c.xyz);
+    let y = cross(inst.c.xyz, inst.a.xyz);
+    let z = cross(inst.a.xyz, inst.b.xyz);
+    let n = normalize(vec3f(dot(x,i.n),dot(y,i.n),dot(z,i.n))) * sign(dot(x,inst.a.xyz));
+    return Fragment(frame.clip * vec4f(p,1.0), p, n, inst.base, inst.glow);
 }
 fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     // radiance.w enables shadows; sky.w stores world shadow texel scale per light clip w.
@@ -64,7 +71,8 @@ fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
 }
 @fragment fn fragment(i: Fragment) -> @location(0) vec4f {
     let metal = i.base.w;
-    let rough = i.glow.w;
+    // The sign carries the contact-shadow flag of the instance table.
+    let rough = abs(i.glow.w);
     let v = normalize(select(frame.eye.xyz - i.p, frame.parallel.xyz, frame.parallel.w > 0.0));
     let front = normalize(i.n);
     let raw_ng = cross(dpdx(i.p), dpdy(i.p));

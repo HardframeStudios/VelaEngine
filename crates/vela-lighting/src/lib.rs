@@ -40,6 +40,12 @@ pub mod gpu_layouts;
 pub mod gpu_passes;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_occlusion;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_pyramid;
+
+#[cfg(feature = "gpu")]
 pub mod gpu_targets;
 
 #[cfg(feature = "gpu")]

@@ -1,0 +1,185 @@
+//! Depth pyramid (hierarchical Z) for occlusion tests against the previous frame.
+use glam::Mat4;
+use wgpu as w;
+
+pub const DEPTH_PYRAMID_SHADER: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/depth_pyramid.wgsl"));
+pub const PYRAMID_FORMAT: w::TextureFormat = w::TextureFormat::R32Float;
+
+/// Size of the level below one of `size`: half, rounded down, at least one texel.
+pub fn halved(size: [u32; 2]) -> [u32; 2] {
+    size.map(|n| (n / 2).max(1))
+}
+
+/// An `R32Float` mip chain over a reverse-Z depth texture. Level 0 is half the
+/// size of the depth; every texel holds the farthest (smallest) depth of the
+/// texels it covers, so a box whose nearest depth is smaller than the texel
+/// over its screen footprint is hidden.
+pub struct DepthPyramid {
+    pub pipeline: w::ComputePipeline,
+    pub layout: w::BindGroupLayout,
+    pub texture: Option<w::Texture>,
+    /// One view per level.
+    pub levels: Vec<w::TextureView>,
+    /// Bind groups reducing level `i` into level `i + 1`.
+    pub groups: Vec<w::BindGroup>,
+    /// Size of the depth texture the levels were made for.
+    pub source: [u32; 2],
+    /// View-projection of the depth the pyramid was last built from: project
+    /// boxes with it, not with the camera of the frame being culled.
+    pub clip: Mat4,
+    /// Whether the pyramid has been built since the levels were made.
+    pub valid: bool,
+}
+impl DepthPyramid {
+    pub fn new(device: &w::Device) -> Self {
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            source: w::ShaderSource::Wgsl(DEPTH_PYRAMID_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            entries: &[
+                w::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: w::ShaderStages::COMPUTE,
+                    ty: w::BindingType::Texture {
+                        sample_type: w::TextureSampleType::Float { filterable: false },
+                        view_dimension: w::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                w::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: w::ShaderStages::COMPUTE,
+                    ty: w::BindingType::StorageTexture {
+                        access: w::StorageTextureAccess::WriteOnly,
+                        format: PYRAMID_FORMAT,
+                        view_dimension: w::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("reduce"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            layout,
+            texture: None,
+            levels: Vec::new(),
+            groups: Vec::new(),
+            source: [0; 2],
+            clip: Mat4::IDENTITY,
+            valid: false,
+        }
+    }
+    /// Size of a level. Level 0 is half the source.
+    pub fn level_size(&self, level: usize) -> [u32; 2] {
+        (0..=level).fold(self.source, |size, _| halved(size))
+    }
+    pub fn group(
+        &self,
+        device: &w::Device,
+        src: &w::TextureView,
+        dst: &w::TextureView,
+    ) -> w::BindGroup {
+        device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            layout: &self.layout,
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::TextureView(src),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::TextureView(dst),
+                },
+            ],
+        })
+    }
+    /// Make the levels for a depth texture of `source` texels, down to one texel.
+    pub fn resize(&mut self, device: &w::Device, source: [u32; 2]) {
+        let size = halved(source);
+        let count = 32 - size[0].max(size[1]).leading_zeros();
+        let texture = device.create_texture(&w::TextureDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            size: w::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: PYRAMID_FORMAT,
+            usage: w::TextureUsages::STORAGE_BINDING
+                | w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.levels = (0..count)
+            .map(|level| {
+                texture.create_view(&w::TextureViewDescriptor {
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        self.groups = self
+            .levels
+            .windows(2)
+            .map(|pair| self.group(device, &pair[0], &pair[1]))
+            .collect();
+        self.texture = Some(texture);
+        self.source = source;
+        self.valid = false;
+    }
+    /// Reduce `depth` (reverse-Z, `source` texels, drawn with `clip`) into every level.
+    pub fn build(
+        &mut self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        (depth, source): (&w::TextureView, [u32; 2]),
+        clip: Mat4,
+    ) {
+        if source.contains(&0) {
+            return;
+        }
+        if self.source != source || self.texture.is_none() {
+            self.resize(device, source);
+        }
+        let Some(first_level) = self.levels.first() else {
+            return;
+        };
+        // The depth view may have been replaced at the same size: bind it anew every time.
+        let first = self.group(device, depth, first_level);
+        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        for (level, group) in std::iter::once(&first).chain(&self.groups).enumerate() {
+            let [width, height] = self.level_size(level);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        drop(pass);
+        self.clip = clip;
+        self.valid = true;
+    }
+}

@@ -12,17 +12,14 @@ impl Renderer {
     /// Counts retained color and shadow streams and unique cached geometry.
     pub fn buffer_stats(&self) -> BufferStats {
         BufferStats {
-            geometries: self.cache.len(),
-            geometry_bytes: self
-                .cache
-                .values()
-                .map(|b| b.vertices.size() + b.indices.size())
-                .sum(),
-            instance_bytes: [&self.color, &self.casters]
-                .into_iter()
-                .filter_map(|s| s.buffer.as_ref())
-                .map(w::Buffer::size)
-                .sum(),
+            geometries: self.pool.slots.len(),
+            geometry_bytes: self.pool.vertices.size() + self.pool.indices.size(),
+            instance_bytes: self.instances.buffer.size()
+                + [&self.color, &self.casters]
+                    .into_iter()
+                    .filter_map(|s| s.buffer.as_ref())
+                    .map(w::Buffer::size)
+                    .sum::<u64>(),
         }
     }
 }

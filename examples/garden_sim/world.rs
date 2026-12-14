@@ -83,6 +83,8 @@ pub struct GardenWorld {
     pub scene: Scene,
     pub camera: Object,
     pub sun: SunLight,
+    /// The scene object carrying the `DirectionalLight` that mirrors `sun`.
+    pub sun_object: Object,
     pub sun_azimuth: f32,
     pub sun_elevation: f32,
     pub time: f32,
@@ -142,10 +144,10 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
     scene.reserve(130_000);
     let mut rng = Rng(0x5EED_CAFE_BAAD_F00D);
 
-    let box_geo = Geometry::cube(1.0)?;
-    let sphere_hi = Geometry::sphere(0.5, 24)?;
-    let sphere_mid = Geometry::sphere(0.5, 12)?;
-    let sphere_lo = Geometry::sphere(0.5, 6)?;
+    let box_geo = Geometry::box_geometry(1.0, 1.0, 1.0)?;
+    let sphere_hi = Geometry::sphere_geometry(0.5, 24, 12)?;
+    let sphere_mid = Geometry::sphere_geometry(0.5, 12, 6)?;
+    let sphere_lo = Geometry::sphere_geometry(0.5, 6, 3)?;
     let col_hi = fluted_cylinder(24, 0.06)?;
     let col_mid = fluted_cylinder(10, 0.0)?;
     let col_lo = fluted_cylinder(6, 0.0)?;
@@ -155,46 +157,46 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
     let stone_light = Material {
         color: Vec3::new(0.76, 0.72, 0.64),
         roughness: 0.78,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
     let stone_warm = Material {
         color: Vec3::new(0.62, 0.55, 0.46),
         roughness: 0.84,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
     let basalt = Material {
         color: Vec3::new(0.24, 0.25, 0.27),
         roughness: 0.72,
-        metallic: 0.08,
-        emission: Vec3::ZERO,
+        metalness: 0.08,
+        emissive: Vec3::ZERO,
     };
     let bronze = Material::metal(Vec3::new(0.84, 0.62, 0.32), 0.24);
     let chrome = Material::metal(Vec3::new(0.86, 0.88, 0.92), 0.16);
     let grass = Material {
         color: Vec3::new(0.16, 0.30, 0.14),
         roughness: 0.92,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
     let cypress = Material {
         color: Vec3::new(0.09, 0.24, 0.11),
         roughness: 0.88,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
     let olive = Material {
         color: Vec3::new(0.22, 0.33, 0.16),
         roughness: 0.85,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
     let bark = Material {
         color: Vec3::new(0.22, 0.15, 0.10),
         roughness: 0.95,
-        metallic: 0.0,
-        emission: Vec3::ZERO,
+        metalness: 0.0,
+        emissive: Vec3::ZERO,
     };
 
     let make_col = |mat: Material| -> Result<Mesh> {
@@ -546,18 +548,28 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
         .add("camera")
         .at(-12.6, 5.5, 17.6)
         .look_at(Vec3::new(4.0, 2.6, -12.0))
-        .with(Camera::perspective(55_f32.to_radians(), 0.12, 950.0))
+        .with(Camera::perspective(55., 0.12, 950.0))
         .id();
-    scene.update_world();
 
+    // The sun and sky are scene objects, as in three.js: `render(scene, camera)` reads them.
     let sun_azimuth = 0.68_f32;
     let sun_elevation = 0.44_f32;
     let sun = sun_from_angles(sun_azimuth, sun_elevation);
+    let sun_object = scene
+        .add("sun")
+        .with(DirectionalLight::new(sun.radiance, 1.0))
+        .id();
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(sun.sky, sun.ground, 1.0));
+    place_sun(&mut scene, sun_object, &sun);
+    scene.update_world();
 
     Ok(GardenWorld {
         scene,
         camera,
         sun,
+        sun_object,
         sun_azimuth,
         sun_elevation,
         time: 0.0,
@@ -568,6 +580,13 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
             local_lights: light_count,
         },
     })
+}
+
+/// Move the scene's sun object to where `sun` shines from.
+pub fn place_sun(scene: &mut Scene, sun_object: Object, sun: &SunLight) {
+    if let Ok(transform) = scene.transform_mut(sun_object) {
+        transform.position = sun.direction;
+    }
 }
 
 pub fn sun_from_angles(azimuth: f32, elevation: f32) -> SunLight {
@@ -614,5 +633,6 @@ pub fn step_world(world: &mut GardenWorld, dt: f32, move_sun: bool) {
     if move_sun {
         world.sun_azimuth = (world.sun_azimuth + dt * 0.18) % TAU;
         world.sun = sun_from_angles(world.sun_azimuth, world.sun_elevation);
+        place_sun(&mut world.scene, world.sun_object, &world.sun);
     }
 }

@@ -20,7 +20,7 @@ fn captures_survive_reuse_and_report_all_components() -> Result<()> {
     let parent = scene.spawn("empty");
     let cube = scene
         .child(parent, "box")?
-        .with(Mesh::new(Geometry::cube(1.)?, Vec3::ONE))
+        .with(Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE))
         .with(Weight(42))
         .id();
     let id = cube.debug_id();

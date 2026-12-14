@@ -3,6 +3,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         compile("forward_lit")?;
+        compile("depth_pyramid")?;
+        compile("occlusion")?;
         #[cfg(feature = "csm")]
         compile("shadow_depth")?;
         #[cfg(feature = "hdr")]

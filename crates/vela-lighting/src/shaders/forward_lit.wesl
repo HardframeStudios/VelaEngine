@@ -69,14 +69,19 @@ struct GpuLocalLight {
 @group(0) @binding(8) var<storage, read> cell_indices: array<u32>;
 @group(0) @binding(9) var static_shadow_array: texture_depth_2d_array;
 
+struct Instance {
+    a: vec4f,
+    b: vec4f,
+    c: vec4f,
+    base: vec4f,
+    glow: vec4f,
+}
+@group(1) @binding(0) var<storage, read> instances: array<Instance>;
+
 struct Input {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
-    @location(2) a: vec4f,
-    @location(3) b: vec4f,
-    @location(4) c: vec4f,
-    @location(5) base: vec4f,
-    @location(6) glow: vec4f,
+    @location(2) row: u32,
 }
 
 struct LitVsOut {
@@ -96,13 +101,14 @@ struct LitFsIn {
 }
 
 @vertex fn vertex(i: Input) -> LitVsOut {
+    let inst = instances[i.row];
     let p4 = vec4f(i.p, 1.0);
-    let world = vec3f(dot(i.a, p4), dot(i.b, p4), dot(i.c, p4));
-    let x = cross(i.b.xyz, i.c.xyz);
-    let y = cross(i.c.xyz, i.a.xyz);
-    let z = cross(i.a.xyz, i.b.xyz);
-    let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, i.a.xyz));
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, i.base, i.glow);
+    let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
+    let x = cross(inst.b.xyz, inst.c.xyz);
+    let y = cross(inst.c.xyz, inst.a.xyz);
+    let z = cross(inst.a.xyz, inst.b.xyz);
+    let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow);
 }
 
 fn select_cascade(view_depth: f32, count: u32) -> u32 {
@@ -286,14 +292,32 @@ fn heatmap_color(norm: f32) -> vec3f {
     return vec3f(r, g, b);
 }
 
+// One visible point, whatever produced it: a rasterized mesh or cluster today,
+// a visibility-buffer resolve later. `ng` is the unnormalized geometric normal
+// (zero when unknown) and `pixel` the framebuffer position of the point.
+struct Surface {
+    p: vec3f,
+    n: vec3f,
+    ng: vec3f,
+    base: vec4f,
+    glow: vec4f,
+    pixel: vec2f,
+}
+
 @fragment fn fragment(i: LitFsIn) -> @location(0) vec4f {
+    return shade(Surface(i.p, i.n, cross(dpdx(i.p), dpdy(i.p)), i.base, i.glow, i.clip.xy));
+}
+
+// All lighting of one surface point: sun with cascaded and contact shadows,
+// clustered local lights, ambient with occlusion, and the debug views.
+fn shade(i: Surface) -> vec4f {
     let metal = clamp(i.base.w, 0.0, 1.0);
     let rough = clamp(abs(i.glow.w), 0.08, 1.0);
     let to_eye = frame.eye.xyz - i.p;
     let cam_dist = length(to_eye);
     let v = select(to_eye / max(cam_dist, 1e-5), frame.parallel.xyz, frame.parallel.w > 0.0);
     let front = normalize(i.n);
-    let raw_ng = cross(dpdx(i.p), dpdy(i.p));
+    let raw_ng = i.ng;
     let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
     let flip_n = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
     let n = select(front, -front, flip_n);
@@ -309,7 +333,7 @@ fn heatmap_color(norm: f32) -> vec3f {
     var sun_vis = csm.x;
     let cascade_idx = u32(csm.y);
 
-    let screen_uv = i.clip.xy * frame.viewport.zw;
+    let screen_uv = i.pixel * frame.viewport.zw;
     if (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u {
         let contact = textureSampleLevel(contact_tex, linear_sampler, screen_uv, 0.0).r;
         sun_vis = min(sun_vis, contact);
@@ -322,7 +346,7 @@ fn heatmap_color(norm: f32) -> vec3f {
 
     var cell_light_count = 0u;
     if (frame.flags.x & STAGE_CLUSTERED_LIGHTS) != 0u && frame.grid_dims.x > 0u {
-        let px = vec2u(i.clip.xy);
+        let px = vec2u(i.pixel);
         let tile_xy = min(px >> vec2u(frame.grid_dims.w), frame.grid_dims.xy - vec2u(1u));
         let z_arg = max(view_depth * frame.z_params.x + frame.z_params.y, 1.0);
         let z_slice = min(u32(max(log2(z_arg) * frame.z_params.z, 0.0)), frame.grid_dims.z - 1u);

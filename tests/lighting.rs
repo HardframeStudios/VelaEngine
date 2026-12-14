@@ -37,7 +37,7 @@ fn csm_closed_form_splits_circumsphere_and_texel_snapping() -> Result<()> {
     assert!((cascade_split_depth(0.1, 85.1, 4.0, 4, 4) - 85.1).abs() < 1e-4);
 
     // Frustum slice circumsphere contains all 8 corners and its radius is rotation-invariant.
-    let cam_def = Camera::perspective(60_f32.to_radians(), 0.1, 500.0);
+    let cam_def = Camera::perspective(60., 0.1, 500.0);
     let proj = cam_def.projection_matrix(16.0 / 9.0)?;
     let tx = 1.0 / proj.x_axis.x;
     let ty = 1.0 / proj.y_axis.y;
@@ -92,7 +92,7 @@ fn csm_closed_form_splits_circumsphere_and_texel_snapping() -> Result<()> {
 
 #[test]
 fn simd_cascade_culler_matches_scalar_reference() -> Result<()> {
-    let cam_def = Camera::perspective(55_f32.to_radians(), 0.1, 600.0);
+    let cam_def = Camera::perspective(55., 0.1, 600.0);
     let proj = cam_def.projection_matrix(16.0 / 9.0)?;
     let input =
         CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 600.0, false);
@@ -124,8 +124,85 @@ fn simd_cascade_culler_matches_scalar_reference() -> Result<()> {
 }
 
 #[test]
+fn batched_cascade_culling_matches_scalar_reference_bit_for_bit() -> Result<()> {
+    use vela::{
+        lighting::cascade_slabs,
+        simd::{self, Boxes, Level},
+    };
+    let cam_def = Camera::perspective(55., 0.1, 600.0);
+    let proj = cam_def.projection_matrix(16.0 / 9.0)?;
+    let input =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 600.0, false);
+    let mut state = 0x0BAD_5EED_u64;
+    let mut next_f = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((state >> 40) as f32) * (1.0 / 16777216.0) * 2.0 - 1.0
+    };
+    for cascade_count in [1, 3, 4] {
+        let config = CascadeConfig {
+            cascade_count,
+            ..CascadeConfig::default()
+        };
+        let set = build_cascades(&input, Vec3::new(0.35, 0.82, -0.45), &config);
+        let slabs = cascade_slabs(&set.simd);
+        let n = 1003;
+        let mut streams: [Vec<f32>; 6] = Default::default();
+        for i in 0..n {
+            for (axis, stream) in streams.iter_mut().enumerate() {
+                let scale = [450.0, 120.0, 450.0, 12.0, 12.0, 12.0][axis];
+                let value = next_f();
+                stream.push(if axis < 3 {
+                    value * scale
+                } else {
+                    value.abs() * scale
+                });
+            }
+            if i % 89 == 17 {
+                streams[0][i] = f32::NAN;
+            }
+        }
+        let [cx, cy, cz, hx, hy, hz] = &streams;
+        let boxes = Boxes {
+            cx,
+            cy,
+            cz,
+            hx,
+            hy,
+            hz,
+        };
+        let mut expected: [Vec<u64>; 4] = std::array::from_fn(|_| vec![0; n.div_ceil(64)]);
+        let mut hits = 0;
+        for i in 0..n {
+            let (c, h) = (Vec3::from(boxes.center(i)), Vec3::from(boxes.half(i)));
+            let mask = set.simd.cull_aabb_scalar(c, h);
+            assert_eq!(mask, simd::box_in_slabs(&slabs, c.to_array(), h.to_array()));
+            assert_eq!(mask, set.simd.cull_aabb_mask(c, h));
+            assert!(mask == 0 || i % 89 != 17, "a NaN center never casts");
+            assert_eq!(mask >> cascade_count, 0, "inactive cascades stay empty");
+            hits += mask.count_ones();
+            for (k, bits) in expected.iter_mut().enumerate() {
+                bits[i / 64] |= u64::from((mask >> k) & 1) << (i % 64);
+            }
+        }
+        assert!(hits > 50, "the sample must exercise the cascades");
+        for level in Level::ALL {
+            let mut bits: [Vec<u64>; 4] = std::array::from_fn(|_| vec![u64::MAX; 2]);
+            if simd::cull_boxes_slabs_with(level, &slabs, boxes, &mut bits) {
+                assert_eq!(bits, expected, "{} cascades={cascade_count}", level.name());
+            } else {
+                assert!(!level.available());
+            }
+        }
+        let mut bits: [Vec<u64>; 4] = Default::default();
+        simd::cull_boxes_slabs(&slabs, boxes, &mut bits);
+        assert_eq!(bits, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
-    let cam_def = Camera::perspective(55_f32.to_radians(), 0.1, 400.0);
+    let cam_def = Camera::perspective(55., 0.1, 400.0);
     let proj = cam_def.projection_matrix(16.0 / 9.0)?;
     let cfg = CascadeConfig::default();
     let cache_cfg = CascadeCacheConfig::default();
@@ -166,7 +243,7 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
         .look_at(Vec3::ZERO)
         .with(cam_def)
         .id();
-    let cube = Geometry::cube(1.0)?;
+    let cube = Geometry::box_geometry(1.0, 1.0, 1.0)?;
     let static_obj = scene
         .add("pillar")
         .at(0.0, 1.0, 0.0)

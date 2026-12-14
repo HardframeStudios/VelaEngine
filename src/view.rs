@@ -2,16 +2,28 @@
 //! scene. Multiple cameras (or a renderer thread) can keep independent lists.
 use crate::{
     cloud::{self, CloudInstance, SphereCloud},
+    clusters::{ClusterCull, Clusters},
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
+    simd,
+    store::{Column, KeyMap},
 };
 use glam::{Affine3A, Mat3A, Mat4, Vec2, Vec3, Vec4};
-use std::{collections::HashMap, fmt, ops::Range, thread};
+use std::{collections::HashMap, fmt, ops::Range};
+
+#[path = "view_table.rs"]
+pub mod table;
+pub use table::InstanceTable;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Projection {
-    Perspective { fov_y: f32 },
-    Orthographic { height: f32 },
+    /// Vertical field of view in degrees, as in three.js.
+    Perspective {
+        fov: f32,
+    },
+    Orthographic {
+        height: f32,
+    },
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -24,13 +36,16 @@ pub struct Camera {
 }
 impl Default for Camera {
     fn default() -> Self {
-        Self::perspective(55_f32.to_radians(), 0.05, 1000.)
+        Self::perspective(55., 0.05, 1000.)
     }
 }
 impl Camera {
-    pub fn perspective(fov_y: f32, near: f32, far: f32) -> Self {
+    /// `fov` is the vertical field of view in degrees, like three.js
+    /// `PerspectiveCamera(fov, aspect, near, far)`. The aspect ratio comes from
+    /// the viewport of each extraction.
+    pub fn perspective(fov: f32, near: f32, far: f32) -> Self {
         Self {
-            projection: Projection::Perspective { fov_y },
+            projection: Projection::Perspective { fov },
             near,
             far,
             layers: u32::MAX,
@@ -57,8 +72,8 @@ impl Camera {
             return Err(ViewError::InvalidCamera);
         }
         let (y, z, w, t, b) = match self.projection {
-            Projection::Perspective { fov_y } if fov_y > 0. && fov_y < std::f32::consts::PI => (
-                1. / (fov_y * 0.5).tan(),
+            Projection::Perspective { fov } if fov > 0. && fov < 180. => (
+                1. / (fov.to_radians() * 0.5).tan(),
                 n / (f - n),
                 -1.,
                 n * (f / (f - n)),
@@ -136,10 +151,10 @@ impl Instance {
             ],
             color_metallic: material
                 .color
-                .extend(material.metallic.clamp(0., 1.))
+                .extend(material.metalness.clamp(0., 1.))
                 .to_array(),
             emission_roughness: material
-                .emission
+                .emissive
                 .extend(material.roughness.clamp(0.08, 1.))
                 .to_array(),
         }
@@ -155,6 +170,19 @@ impl Instance {
 pub struct Batch {
     pub geometry: Geometry,
     pub instances: Range<u32>,
+    /// How many instances at the end of the range are only partly in view and
+    /// are drawn cluster by cluster (see [`RenderList::clusters`]) on the GPU.
+    pub clustered: u32,
+}
+/// One run of consecutive clusters of a partly visible instance: an index range
+/// of the batch geometry drawn for one instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterDraw {
+    pub batch: u32,
+    /// Position of the instance in `rows`, `instances` and `objects`.
+    pub instance: u32,
+    pub first_index: u32,
+    pub index_count: u32,
 }
 #[derive(Clone)]
 pub struct CloudBatch {
@@ -170,11 +198,17 @@ pub struct ViewStats {
     pub spheres_considered: usize,
     pub spheres_visible: usize,
     pub cloud_instances_visible: usize,
+    /// Rows of the retained [`InstanceTable`] rewritten by this extraction.
+    pub refreshed: usize,
+    /// Clusters of partly visible instances that were tested, and those in view.
+    pub clusters: usize,
+    pub clusters_visible: usize,
 }
 
 /// `instances` and `objects` are parallel and grouped by `batches`.
 /// `cloud_instances` and `cloud_objects` are parallel and grouped by `cloud_batches`.
-/// `groups`, `visible`, `cloud_groups`, and `cloud_visible` are extraction scratch space.
+/// `groups`, `visible`, `mask`, `cloud_groups`, and `cloud_visible` are extraction scratch space.
+/// `table` is retained between extractions of the same scene.
 #[derive(Default)]
 pub struct RenderList {
     pub scene_id: u32,
@@ -188,15 +222,37 @@ pub struct RenderList {
     pub eye: Vec3,
     pub parallel: Option<Vec3>,
     pub instances: Vec<Instance>,
+    /// Mesh column row (and record of the GPU instance buffer) of every instance.
+    pub rows: Vec<u32>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
     pub cloud_batches: Vec<CloudBatch>,
     pub cloud_instances: Vec<CloudInstance>,
     pub cloud_objects: Vec<Object>,
     /// Geometry key to batch index.
-    pub groups: HashMap<usize, usize>,
+    pub groups: KeyMap<usize>,
     /// (batch, mesh column row) of every accepted mesh.
     pub visible: Vec<(usize, usize)>,
+    /// World boxes and packed instances of every mesh row.
+    pub table: InstanceTable,
+    /// One bit per mesh row: set when its world box touches the frustum.
+    pub mask: Vec<u64>,
+    /// Index ranges of the clustered instances that are only partly in view,
+    /// ordered by instance. Consecutive clusters are merged into one range.
+    pub clusters: Vec<ClusterDraw>,
+    /// Set to a number of clusters to stop merging at multiples of it and record
+    /// the world box of every range in `cluster_boxes`: small ranges that a GPU
+    /// occlusion test can reject one by one. Zero merges freely and records no boxes.
+    pub cluster_group: u32,
+    /// World box of every entry of `clusters` as center and half size (`xyz` of
+    /// two `vec4`), filled when `cluster_group` is not zero.
+    pub cluster_boxes: Vec<[f32; 8]>,
+    /// Indices into `visible` of the partly visible clustered instances, ascending.
+    pub partial: Vec<u32>,
+    /// Next slot of every batch's clustered tail while instances are placed.
+    pub tails: Vec<u32>,
+    /// Cluster culling workspace.
+    pub cluster_cull: ClusterCull,
     /// SphereCloud key to cloud batch index.
     pub cloud_groups: HashMap<usize, usize>,
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
@@ -207,7 +263,9 @@ impl RenderList {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Retain exactly the draw streams for historical picking, not extraction scratch space.
+    /// Retain exactly the draw streams for historical picking and software
+    /// rendering, not extraction scratch space. A snapshot has no `rows` and no
+    /// `table`, so the GPU renderers draw none of its meshes.
     pub fn snapshot(&self) -> Self {
         Self {
             scene_id: self.scene_id,
@@ -223,6 +281,7 @@ impl RenderList {
             instances: self.instances.clone(),
             objects: self.objects.clone(),
             batches: self.batches.clone(),
+            clusters: self.clusters.clone(),
             cloud_batches: self.cloud_batches.clone(),
             cloud_instances: self.cloud_instances.clone(),
             cloud_objects: self.cloud_objects.clone(),
@@ -232,6 +291,11 @@ impl RenderList {
     }
     pub fn instances(&self) -> &[Instance] {
         &self.instances
+    }
+    /// Mesh rows of `instances`, in the same order. They index `table` and the
+    /// GPU instance buffer uploaded from it.
+    pub fn rows(&self) -> &[u32] {
+        &self.rows
     }
     pub fn objects(&self) -> &[Object] {
         &self.objects
@@ -353,6 +417,9 @@ impl RenderList {
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();
+        self.clusters.clear();
+        self.cluster_boxes.clear();
+        self.partial.clear();
         self.cloud_groups.clear();
         self.cloud_batches.clear();
         self.cloud_visible.clear();
@@ -363,105 +430,54 @@ impl RenderList {
             if meshes.ids.len() > u32::MAX as usize {
                 return Err(ViewError::TooManyInstances);
             }
-            let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             self.stats.considered = meshes.ids.len();
+            self.stats.refreshed = self.table.sync(scene);
+            let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
+            self.visible.reserve(found);
             let ctx = MeshExtractCtx {
                 worlds: &scene.graph.worlds,
-                inherited: &scene.graph.inherited,
                 view_affine,
                 view3: view_affine.matrix3,
                 planes,
                 clip_w: w,
                 cam_layers: cam.layers,
                 cam_near: cam.near,
-                budget,
+                budget: 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y),
                 perspective,
                 casters_only,
-                disordered: meshes.disordered,
             };
-            let workers = if meshes.ids.len() >= 32_768 {
-                thread::available_parallelism()
-                    .map_or(1, |n| n.get())
-                    .min(8)
-            } else {
-                1
-            };
-            if workers <= 1 {
-                classify_mesh_serial(
-                    &ctx,
-                    &meshes.ids,
-                    &meshes.values,
-                    &mut self.groups,
-                    &mut self.batches,
-                    &mut self.visible,
-                    &mut self.stats.simplified,
-                );
-            } else {
-                let chunk_len = meshes.ids.len().div_ceil(workers);
-                let mut chunks: Vec<MeshChunkResult> = thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for wi in 0..workers {
-                        let start = wi * chunk_len;
-                        if start >= meshes.ids.len() {
-                            break;
-                        }
-                        let end = (start + chunk_len).min(meshes.ids.len());
-                        let ids = &meshes.ids[start..end];
-                        let vals = &meshes.values[start..end];
-                        let ctx_ref = &ctx;
-                        handles.push(
-                            scope.spawn(move || classify_mesh_chunk(ctx_ref, ids, vals, start)),
-                        );
-                    }
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
-                let total_vis: usize = chunks.iter().map(|c| c.visible.len()).sum();
-                self.visible.reserve(total_vis);
-                for chunk in &mut chunks {
-                    self.stats.simplified += chunk.simplified;
-                    let mut remap = Vec::with_capacity(chunk.batches.len());
-                    for b in &chunk.batches {
-                        let key = b.geometry.key();
-                        let global = *self.groups.entry(key).or_insert_with(|| {
-                            self.batches.push(Batch {
-                                geometry: b.geometry.clone(),
-                                instances: 0..0,
-                            });
-                            self.batches.len() - 1
-                        });
-                        self.batches[global].instances.end += b.instances.end;
-                        remap.push(global);
-                    }
-                    for &(local_b, row) in &chunk.visible {
-                        self.visible.push((remap[local_b], row));
-                    }
-                }
-            }
+            self.classify(&ctx, meshes);
             let mut offset = 0;
+            self.tails.clear();
             for b in &mut self.batches {
-                self.stats.triangles +=
-                    b.instances.end as u64 * (b.geometry.indices().len() / 3) as u64;
                 let count = b.instances.end;
+                let whole = count - b.clustered;
+                self.stats.triangles += whole as u64 * (b.geometry.indices().len() / 3) as u64;
                 b.instances = offset..offset;
+                self.tails.push(offset + whole);
                 offset += count;
             }
             self.stats.culled = self.stats.considered - self.visible.len();
             self.instances
                 .resize(self.visible.len(), Instance::default());
             self.objects.resize(self.visible.len(), camera);
-            let worlds = &scene.graph.worlds;
-            for &(batch, i) in &self.visible {
-                let end = &mut self.batches[batch].instances.end;
-                let id = meshes.ids[i];
-                let dst = *end as usize;
-                *end += 1;
-                self.objects[dst] = id;
-                if let Some(&world) = worlds.get(id.index()) {
-                    self.instances[dst] = Instance::new(world, meshes.values[i].material);
+            self.rows.resize(self.visible.len(), 0);
+            if self.partial.is_empty() {
+                for &(batch, i) in &self.visible {
+                    let end = &mut self.batches[batch].instances.end;
+                    let dst = *end as usize;
+                    *end += 1;
+                    self.objects[dst] = meshes.ids[i];
+                    self.rows[dst] = i as u32;
+                    self.instances[dst] = self.table.instances[i];
                 }
+            } else {
+                self.place_with_clusters(meshes);
             }
         } else {
+            self.table.sync(scene);
             self.objects.clear();
+            self.rows.clear();
             self.instances.clear();
         }
         if let Some(clouds) = scene.components.get::<SphereCloud>() {
@@ -677,10 +693,10 @@ pub struct Hit {
     pub cloud_sphere: Option<(Vec3, f32)>,
 }
 
-/// Shared immutable context for single- and multi-threaded mesh frustum/LOD classification.
+/// Camera state shared by mesh classification and LOD selection.
 pub struct MeshExtractCtx<'a> {
+    /// Slot-indexed world matrices of the scene graph.
     pub worlds: &'a [Affine3A],
-    pub inherited: &'a [u8],
     pub view_affine: Affine3A,
     pub view3: Mat3A,
     pub planes: [Vec4; 6],
@@ -690,148 +706,161 @@ pub struct MeshExtractCtx<'a> {
     pub budget: f32,
     pub perspective: bool,
     pub casters_only: bool,
-    pub disordered: bool,
 }
 
-/// Per-chunk classification result merged deterministically in slice order.
-#[derive(Default)]
-pub struct MeshChunkResult {
-    pub batches: Vec<Batch>,
-    pub visible: Vec<(usize, usize)>,
-    pub simplified: usize,
-}
-
-/// Non-faulting software cache prefetch for disordered world-transform gathers.
-#[inline]
-pub fn prefetch_world(worlds: &[Affine3A], slot: usize) {
-    if let Some(target) = worlds.get(slot) {
-        let ptr = core::ptr::from_ref(target).cast::<u8>();
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: `_mm_prefetch` is a non-faulting read hint on a valid reference into `worlds`.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+impl RenderList {
+    /// Place the visible instances when some are drawn by clusters: whole
+    /// instances fill each batch from its start, clustered ones its tail, and
+    /// the cluster runs learn the final position of their instance.
+    pub fn place_with_clusters(&mut self, meshes: &Column<Mesh>) {
+        let (mut partial, mut cluster) = (0, 0);
+        for (v, &(batch, i)) in self.visible.iter().enumerate() {
+            let dst = if self.partial.get(partial) == Some(&(v as u32)) {
+                partial += 1;
+                let dst = self.tails[batch];
+                self.tails[batch] += 1;
+                while let Some(c) = self.clusters.get_mut(cluster)
+                    && c.instance == v as u32
+                {
+                    c.instance = dst;
+                    cluster += 1;
+                }
+                dst
+            } else {
+                let end = &mut self.batches[batch].instances.end;
+                *end += 1;
+                *end - 1
+            } as usize;
+            self.objects[dst] = meshes.ids[i];
+            self.rows[dst] = i as u32;
+            self.instances[dst] = self.table.instances[i];
         }
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `prfm pldl1keep` is a non-faulting read-only cache hint with no flag or stack effects.
-        unsafe {
-            core::arch::asm!(
-                "prfm pldl1keep, [{p}]",
-                p = in(reg) ptr,
-                options(nostack, preserves_flags, readonly),
-            );
+        for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
+            b.instances.end = tail;
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = ptr;
     }
-}
-
-pub fn classify_mesh_chunk(
-    ctx: &MeshExtractCtx<'_>,
-    ids: &[Object],
-    meshes: &[Mesh],
-    base_row: usize,
-) -> MeshChunkResult {
-    let mut out = MeshChunkResult::default();
-    let mut groups: HashMap<usize, usize> = HashMap::new();
-    let mut last = (usize::MAX, 0usize);
-    for (local_i, (&id, mesh)) in ids.iter().zip(meshes).enumerate() {
-        if ctx.disordered
-            && let Some(&next_id) = ids.get(local_i + 16)
-        {
-            prefetch_world(ctx.worlds, next_id.index());
+    /// Cull the clusters of one visible instance unless its box lies entirely in
+    /// the frustum, and record the runs in view. Kept out of line: the per-mesh
+    /// loop of [`RenderList::classify`] stays small for scenes without clusters.
+    #[inline(never)]
+    pub fn classify_clusters(
+        &mut self,
+        ctx: &MeshExtractCtx<'_>,
+        (clusters, world): (&Clusters, &Affine3A),
+        row: usize,
+        batch: usize,
+    ) {
+        let bounds = self.table.bounds(row);
+        let (center, half) = (bounds.center.to_array(), bounds.half_size.to_array());
+        if simd::box_inside_planes(&ctx.planes, center, half) {
+            return;
         }
-        if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
-            continue;
-        }
-        let slot = id.index();
-        if ctx.inherited.get(slot).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        let Some(&model) = ctx.worlds.get(slot) else {
-            continue;
-        };
-        let bounds = mesh.bounds().transformed(model);
-        if !in_frustum(bounds, &ctx.planes)
-            || !model.is_finite()
-            || model.matrix3.determinant() == 0.
-        {
-            continue;
-        }
-        let g = select_mesh_lod(ctx, mesh, model, bounds);
-        if g.key() != mesh.geometry().key() {
-            out.simplified += 1;
-        }
-        let batch = if last.0 == g.key() {
-            last.1
-        } else {
-            let b = *groups.entry(g.key()).or_insert_with(|| {
-                out.batches.push(Batch {
-                    geometry: g.clone(),
-                    instances: 0..0,
-                });
-                out.batches.len() - 1
-            });
-            last = (g.key(), b);
-            b
-        };
-        out.batches[batch].instances.end += 1;
-        out.visible.push((batch, base_row + local_i));
+        let instance = self.visible.len() as u32;
+        self.stats.clusters += clusters.len();
+        self.stats.clusters_visible += self.cluster_cull.run(&ctx.planes, world, clusters);
+        let (draws, triangles) = (&mut self.clusters, &mut self.stats.triangles);
+        let (group, boxes, cull) = (
+            self.cluster_group as usize,
+            &mut self.cluster_boxes,
+            &self.cluster_cull,
+        );
+        // Corners of the range being grown, and the group of clusters it belongs to.
+        let (mut low, mut high, mut current) = (Vec3::ZERO, Vec3::ZERO, usize::MAX);
+        simd::for_each_bit(&cull.mask, |cluster| {
+            let [first_index, index_count] = clusters.ranges[cluster];
+            *triangles += u64::from(index_count / 3);
+            let same_group = group == 0 || cluster / group == current;
+            let grown = match draws.last_mut() {
+                Some(run)
+                    if same_group
+                        && run.instance == instance
+                        && run.first_index + run.index_count == first_index =>
+                {
+                    run.index_count += index_count;
+                    true
+                }
+                _ => {
+                    draws.push(ClusterDraw {
+                        batch: batch as u32,
+                        instance,
+                        first_index,
+                        index_count,
+                    });
+                    false
+                }
+            };
+            if group == 0 {
+                return;
+            }
+            current = cluster / group;
+            let center = Vec3::new(cull.cx[cluster], cull.cy[cluster], cull.cz[cluster]);
+            let half = Vec3::new(cull.hx[cluster], cull.hy[cluster], cull.hz[cluster]);
+            if grown {
+                (low, high) = (low.min(center - half), high.max(center + half));
+            } else {
+                (low, high) = (center - half, center + half);
+                boxes.push([0.; 8]);
+            }
+            if let Some(slot) = boxes.last_mut() {
+                let (c, h) = (low * 0.5 + high * 0.5, high * 0.5 - low * 0.5);
+                *slot = [c.x, c.y, c.z, 0., h.x, h.y, h.z, 0.];
+            }
+        });
+        self.partial.push(instance);
+        self.batches[batch].clustered += 1;
     }
-    out
-}
-
-pub fn classify_mesh_serial(
-    ctx: &MeshExtractCtx<'_>,
-    ids: &[Object],
-    meshes: &[Mesh],
-    groups: &mut HashMap<usize, usize>,
-    batches: &mut Vec<Batch>,
-    visible: &mut Vec<(usize, usize)>,
-    simplified: &mut usize,
-) {
-    let mut last = (usize::MAX, 0usize);
-    for (i, (&id, mesh)) in ids.iter().zip(meshes).enumerate() {
-        if ctx.disordered
-            && let Some(&next_id) = ids.get(i + 16)
-        {
-            prefetch_world(ctx.worlds, next_id.index());
-        }
-        if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
-            continue;
-        }
-        let slot = id.index();
-        if ctx.inherited.get(slot).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        let Some(&model) = ctx.worlds.get(slot) else {
-            continue;
-        };
-        let bounds = mesh.bounds().transformed(model);
-        if !in_frustum(bounds, &ctx.planes)
-            || !model.is_finite()
-            || model.matrix3.determinant() == 0.
-        {
-            continue;
-        }
-        let g = select_mesh_lod(ctx, mesh, model, bounds);
-        if g.key() != mesh.geometry().key() {
-            *simplified += 1;
-        }
-        let batch = if last.0 == g.key() {
-            last.1
-        } else {
-            let b = *groups.entry(g.key()).or_insert_with(|| {
-                batches.push(Batch {
-                    geometry: g.clone(),
-                    instances: 0..0,
+    /// Filter the rows set in `mask` by layer and caster flag, select their level
+    /// of detail and count them into `batches` in order of first appearance.
+    /// `visible` receives `(batch, row)` in ascending row order. A clustered mesh
+    /// whose box crosses the frustum is culled cluster by cluster into `clusters`,
+    /// which name the instance by its index in `visible` until instances are placed.
+    pub fn classify(&mut self, ctx: &MeshExtractCtx<'_>, meshes: &Column<Mesh>) {
+        let mask = std::mem::take(&mut self.mask);
+        let mut last = (usize::MAX, 0usize, false);
+        simd::for_each_bit(&mask, |row| {
+            let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
+                return;
+            };
+            if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
+                return;
+            }
+            let g = match ctx.worlds.get(id.index()) {
+                Some(&model) if mesh.has_lod() && ctx.budget > 0. => {
+                    select_mesh_lod(ctx, mesh, model, self.table.bounds(row))
+                }
+                _ => mesh.geometry(),
+            };
+            let key = g.key();
+            if key != mesh.geometry().key() {
+                self.stats.simplified += 1;
+            }
+            // The memo also remembers whether the geometry has clusters, so a run
+            // of one geometry never touches its shared data.
+            let (batch, clustered) = if last.0 == key {
+                (last.1, last.2)
+            } else {
+                let batches = &mut self.batches;
+                let b = *self.groups.entry(key).or_insert_with(|| {
+                    batches.push(Batch {
+                        geometry: g.clone(),
+                        instances: 0..0,
+                        clustered: 0,
+                    });
+                    batches.len() - 1
                 });
-                batches.len() - 1
-            });
-            last = (g.key(), b);
-            b
-        };
-        batches[batch].instances.end += 1;
-        visible.push((batch, i));
+                last = (key, b, g.clusters().is_some());
+                (b, last.2)
+            };
+            if clustered
+                && let Some(clusters) = g.clusters()
+                && let Some(world) = ctx.worlds.get(id.index())
+            {
+                self.classify_clusters(ctx, (clusters, world), row, batch);
+            }
+            self.batches[batch].instances.end += 1;
+            self.visible.push((batch, row));
+        });
+        self.mask = mask;
     }
 }
 
@@ -862,11 +891,10 @@ pub fn select_mesh_lod<'a>(
         mesh.geometry()
     }
 }
-/// Conservative box test against six inward-facing clip planes.
+/// Conservative box test against six inward-facing clip planes. Same result
+/// as the batched [`simd::cull_boxes`] on every CPU.
 pub fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {
-    planes
-        .iter()
-        .all(|p| p.dot(b.center.extend(1.)) + p.truncate().abs().dot(b.half_size) >= 0.)
+    simd::box_in_planes(planes, b.center.to_array(), b.half_size.to_array())
 }
 /// Slab test of the ray `p + t·d`, `t` in `[0, far]`, against a centered box of half size `h`.
 pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {

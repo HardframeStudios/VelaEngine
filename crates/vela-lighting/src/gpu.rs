@@ -3,6 +3,8 @@
 //! cosine-domain GTAO + bent normals, early-out contact shadows, and Forward+ clusters).
 
 pub use crate::gpu_layouts::*;
+pub use crate::gpu_occlusion::*;
+pub use crate::gpu_pyramid::*;
 
 #[cfg(feature = "clustered-lights")]
 use crate::cluster::GpuLocalLight;
@@ -25,7 +27,12 @@ pub struct LitRenderer {
     pub shadow_sampler: w::Sampler,
     pub linear_sampler: w::Sampler,
     pub lit_uniform: w::Buffer,
+    /// Set to `Some(Occlusion::new(&device))` to cull the draw candidates of the
+    /// main stream against the depth pyramid. Needs the HDR prepass stage.
+    pub occlusion: Option<Occlusion>,
     pub lit_bgl: w::BindGroupLayout,
+    /// Layout of group 1 of every mesh pipeline: the caller's instance storage buffer.
+    pub instances_bgl: w::BindGroupLayout,
     pub lit_bg: w::BindGroup,
     pub lit_ldr_pipeline: w::RenderPipeline,
     #[cfg(feature = "hdr")]
@@ -148,10 +155,11 @@ impl LitRenderer {
             size_of::<LitFrameUniform>() as u64,
         );
         let lit_bgl = create_lit_bgl(device);
+        let instances_bgl = create_instances_bgl(device);
         let lit_mod = shader_module(device, "vela-lighting forward_lit", FORWARD_LIT_SHADER);
         let lit_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting lit layout"),
-            bind_group_layouts: &[Some(&lit_bgl)],
+            bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
         let lit_ldr_pipeline = create_lit_pipeline(
@@ -204,7 +212,7 @@ impl LitRenderer {
             });
             let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting shadow pl"),
-                bind_group_layouts: &[Some(&bgl)],
+                bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
                 immediate_size: 0,
             });
             let sm = shader_module(device, "vela-lighting shadow_depth", SHADOW_DEPTH_SHADER);
@@ -220,10 +228,28 @@ impl LitRenderer {
                 size_of::<PrepassUniform>() as u64,
             );
             let sm = shader_module(device, "vela-lighting prepass", PREPASS_SHADER);
-            let pipe = create_prepass_pipeline(device, &sm);
+            let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+                label: Some("vela-lighting prepass bgl"),
+                entries: &[w::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                    ty: w::BindingType::Buffer {
+                        ty: w::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some("vela-lighting prepass pl"),
+                bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
+                immediate_size: 0,
+            });
+            let pipe = create_prepass_pipeline(device, &pl, &sm);
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting prepass bg"),
-                layout: &pipe.get_bind_group_layout(0),
+                layout: &bgl,
                 entries: &[w::BindGroupEntry {
                     binding: 0,
                     resource: buf.as_entire_binding(),
@@ -458,7 +484,9 @@ impl LitRenderer {
             shadow_sampler,
             linear_sampler,
             lit_uniform,
+            occlusion: None,
             lit_bgl,
+            instances_bgl,
             lit_bg,
             lit_ldr_pipeline,
             #[cfg(feature = "hdr")]

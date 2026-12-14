@@ -28,35 +28,59 @@ pub const CONTACT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/contact
 pub const LIGHT_GRID_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/light_grid.wgsl"));
 
 pub const VERTEX_STRIDE: u64 = 24;
+/// Size of one record of the instance storage buffer (`Instance` in the mesh shaders).
 pub const INSTANCE_STRIDE: u64 = 80;
 pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =
     w::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-pub const INSTANCE_ATTRIBUTES: [w::VertexAttribute; 5] = w::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
+/// Per-instance vertex stream: the row of the instance in the instance storage buffer.
+pub const ROW_ATTRIBUTES: [w::VertexAttribute; 1] = w::vertex_attr_array![2 => Uint32];
 
-/// One indexed instanced mesh draw bound to caller-owned vertex/index buffers.
-#[derive(Clone)]
-pub struct IndexedDraw<'a> {
+/// One indexed instanced mesh draw out of the shared geometry buffers.
+#[derive(Clone, Debug)]
+pub struct IndexedDraw {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+    /// Range in the row stream of the pass.
+    pub instances: Range<u32>,
+}
+
+/// Caller-owned buffers shared by every mesh pass of a frame: pooled geometry
+/// and the bind group (see [`create_instances_bgl`]) of the instance storage buffer.
+#[derive(Clone, Copy)]
+pub struct MeshBuffers<'a> {
     pub vertices: &'a w::Buffer,
     pub indices: &'a w::Buffer,
-    pub index_count: u32,
-    pub instances: Range<u32>,
+    pub instances: &'a w::BindGroup,
 }
 
 /// Caller-owned GPU stream for one view or shadow cascade pass.
 #[derive(Clone, Copy)]
 pub struct MeshStreamRef<'a> {
-    pub instance_buffer: Option<&'a w::Buffer>,
-    pub draws: &'a [IndexedDraw<'a>],
+    pub buffers: Option<MeshBuffers<'a>>,
+    /// One `u32` instance row per drawn instance.
+    pub rows: Option<&'a w::Buffer>,
+    pub draws: &'a [IndexedDraw],
+    /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
+    /// index ranges of the shared buffers for single instances (clusters).
+    pub indirect: Option<(&'a w::Buffer, u32)>,
+    /// The draws of `indirect` with their world boxes, for [`crate::gpu::Occlusion`].
+    pub candidates: Option<crate::gpu_occlusion::Candidates<'a>>,
 }
 
 impl<'a> MeshStreamRef<'a> {
     pub const EMPTY: Self = Self {
-        instance_buffer: None,
+        buffers: None,
+        rows: None,
         draws: &[],
+        indirect: None,
+        candidates: None,
     };
 
     pub fn is_empty(&self) -> bool {
-        self.instance_buffer.is_none() || self.draws.is_empty()
+        self.buffers.is_none()
+            || self.rows.is_none()
+            || (self.draws.is_empty() && self.indirect.is_none())
     }
 }
 
@@ -290,11 +314,28 @@ pub fn mesh_vertex_buffers() -> [Option<w::VertexBufferLayout<'static>>; 2] {
             attributes: &VERTEX_ATTRIBUTES,
         }),
         Some(w::VertexBufferLayout {
-            array_stride: INSTANCE_STRIDE,
+            array_stride: 4,
             step_mode: w::VertexStepMode::Instance,
-            attributes: &INSTANCE_ATTRIBUTES,
+            attributes: &ROW_ATTRIBUTES,
         }),
     ]
+}
+
+/// Group 1 of every mesh pipeline: the read-only instance storage buffer.
+pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting instances bgl"),
+        entries: &[w::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: w::ShaderStages::VERTEX,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: w::BufferSize::new(INSTANCE_STRIDE),
+            },
+            count: None,
+        }],
+    })
 }
 
 pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
@@ -450,11 +491,15 @@ pub fn create_shadow_pipeline(
 }
 
 #[cfg(feature = "hdr")]
-pub fn create_prepass_pipeline(device: &w::Device, shader: &w::ShaderModule) -> w::RenderPipeline {
+pub fn create_prepass_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting prepass"),
-        layout: None,
+        layout: Some(layout),
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("prepass_vs"),

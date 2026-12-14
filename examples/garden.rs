@@ -27,7 +27,7 @@ use vela::{
     lighting::{
         LightingPipeline, LightingSettings, PassTimings, STAGE_BENT_NORMAL, STAGE_CLUSTERED_LIGHTS,
         STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GTAO, STAGE_HDR, STAGE_SHADOW_CACHE,
-        SceneLightingExtractor, tag_contact_shadow_casters,
+        SceneLightingExtractor,
     },
     prelude::*,
 };
@@ -158,11 +158,7 @@ impl GardenDemo {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let features = adapter.features() & w::Features::TIMESTAMP_QUERY;
-        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        }))?;
+        let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings::default();
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
@@ -215,6 +211,11 @@ impl GardenDemo {
     pub fn rotate_sun(&mut self, delta: f32) {
         self.world.sun_azimuth = (self.world.sun_azimuth + delta).rem_euclid(std::f32::consts::TAU);
         self.world.sun = sun_from_angles(self.world.sun_azimuth, self.world.sun_elevation);
+        world::place_sun(
+            &mut self.world.scene,
+            self.world.sun_object,
+            &self.world.sun,
+        );
     }
 
     pub fn update_camera(&mut self) -> Result<()> {
@@ -275,7 +276,6 @@ impl GardenDemo {
         self.world.scene.update_world();
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
-        tag_contact_shadow_casters(&self.world.scene, &mut self.view);
         self.extractor.extract(
             &self.world.scene,
             &self.view,
@@ -349,7 +349,7 @@ impl GardenDemo {
         self.status.clear();
         let _ = write!(
             self.status,
-            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/lit/ton {}/{}/{}/{}/{}/{}/{}",
+            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/lit/ton {}/{}/{}/{}/{}/{}/{}",
             PRESETS[self.world.preset_index].name,
             sum.fps,
             sum.mean_ms,
@@ -357,6 +357,9 @@ impl GardenDemo {
             fmt_ms(tm.total_ms()),
             self.view.instances().len(),
             st.considered,
+            vela::simd::level().name(),
+            st.refreshed,
+            self.pipeline.instances.uploaded_bytes,
             st.triangles,
             t.visible_local_lights,
             self.world.stats.local_lights,
@@ -374,7 +377,7 @@ impl GardenDemo {
 
     pub fn build_hud(&mut self, width: u32, height: u32, extract_ms: f64) {
         self.hud.begin(width, height);
-        self.hud.rect([12.0, 12.0, 770.0, 122.0], [8, 12, 22, 200]);
+        self.hud.rect([12.0, 12.0, 900.0, 122.0], [8, 12, 22, 200]);
         let sum = self.frames.summary();
         let st = self.view.stats();
         let t = self.extractor.telemetry;
@@ -396,9 +399,12 @@ impl GardenDemo {
             extract_ms,
         );
         let line2 = format!(
-            "MESHES {} vis / {} tot  TRIS {}  SHD static {} mov {}  CACHE HIT {}/{}  LIGHTS {} vis / {}",
+            "MESHES {} vis / {} tot  CULL {} sync {} up {}K  TRIS {}  SHD static {} mov {}  CACHE HIT {}/{}  LIGHTS {} vis / {}",
             self.view.instances().len(),
             st.considered,
+            vela::simd::level().name(),
+            st.refreshed,
+            self.pipeline.instances.uploaded_bytes / 1024,
             st.triangles,
             t.static_shadow_instances,
             t.movable_shadow_instances,
@@ -653,19 +659,15 @@ pub fn fmt_num(v: Option<f64>) -> String {
 
 pub fn run_software(opts: Options) -> Result<()> {
     let mut world = build_world(0, opts.lights.min(256))?;
-    let mut view = RenderList::new();
-    view.capture(&mut world.scene, world.camera, 640, 360)?;
     let mut canvas = Canvas::new(640, 360)?;
-    let light = Light {
-        direction: world.sun.direction,
-        radiance: world.sun.radiance,
-        sky: world.sun.sky,
-        ground: world.sun.ground,
-    };
-    canvas.render(&view, light, CLEAR);
+    world.scene.background = CLEAR;
+    canvas.render(&mut world.scene, world.camera)?;
     let path = opts.output.as_deref().unwrap_or("garden_cpu.ppm");
     canvas.write_ppm(std::fs::File::create(path)?)?;
-    println!("wrote {path} ({} visible meshes)", view.instances().len());
+    println!(
+        "wrote {path} ({} visible meshes)",
+        canvas.list.instances().len()
+    );
     Ok(())
 }
 

@@ -181,18 +181,18 @@ impl Probe {
                 let mat = m.material;
                 let bounds = m.bounds().transformed(matrix);
                 if !mat.color.is_finite()
-                    || !mat.emission.is_finite()
+                    || !mat.emissive.is_finite()
                     || !mat.roughness.is_finite()
-                    || !mat.metallic.is_finite()
+                    || !mat.metalness.is_finite()
                 {
                     slot_warnings.push(format!("{key} · non-finite material"));
                 }
                 Surface {
                     layers: m.layers,
                     color: mat.color.to_array(),
-                    metallic: mat.metallic,
+                    metallic: mat.metalness,
                     roughness: mat.roughness,
-                    emission: mat.emission.to_array(),
+                    emission: mat.emissive.to_array(),
                     vertices: m.geometry().vertices().len(),
                     triangles: m.geometry().indices().len() / 3,
                     lods: m.lods().map(|(e, g)| (e, g.indices().len() / 3)).collect(),
@@ -335,7 +335,7 @@ impl Probe {
 
 pub fn lens(camera: &Camera) -> Lens {
     let (projection, fov_degrees, height) = match camera.projection {
-        Projection::Perspective { fov_y } => ("perspective", Some(fov_y.to_degrees()), None),
+        Projection::Perspective { fov } => ("perspective", Some(fov), None),
         Projection::Orthographic { height } => ("orthographic", None, Some(height)),
     };
     Lens {

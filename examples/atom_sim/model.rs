@@ -72,9 +72,9 @@ pub fn electron_material(e: &ElectronState) -> Material {
     let intensity = core * core * (0.4 + 0.6 * e.density);
     Material {
         color: Vec3::new(0.025, 0.10, 0.48).lerp(Vec3::new(0.36, 0.94, 1.0), intensity),
-        emission: Vec3::new(0.002, 0.009, 0.065) + Vec3::new(0.12, 0.48, 0.68) * intensity,
+        emissive: Vec3::new(0.002, 0.009, 0.065) + Vec3::new(0.12, 0.48, 0.68) * intensity,
         roughness: 0.46,
-        metallic: 0.05,
+        metalness: 0.05,
     }
 }
 
@@ -91,23 +91,23 @@ pub fn pack_atom_cloud(
         0.048,
         Material {
             color: Vec3::new(1.0, 0.30, 0.08),
-            emission: Vec3::new(1.10, 0.25, 0.05),
+            emissive: Vec3::new(1.10, 0.25, 0.05),
             roughness: 0.35,
-            metallic: 0.10,
+            metalness: 0.10,
         },
     ));
 
     let proton_mat = Material {
         color: Vec3::new(0.98, 0.16, 0.05),
-        emission: Vec3::new(0.56, 0.08, 0.02),
+        emissive: Vec3::new(0.56, 0.08, 0.02),
         roughness: 0.25,
-        metallic: 0.15,
+        metalness: 0.15,
     };
     let neutron_mat = Material {
         color: Vec3::new(0.42, 0.68, 1.00),
-        emission: Vec3::new(0.08, 0.16, 0.36),
+        emissive: Vec3::new(0.08, 0.16, 0.36),
         roughness: 0.25,
-        metallic: 0.34,
+        metalness: 0.34,
     };
     // Stride 37 is coprime to each isotope mass number and interleaves protons and neutrons evenly in every LOD prefix.
     for k in 0..atom.nucleons.len() {
@@ -140,9 +140,9 @@ pub fn surface_cloud(data: &CloudData, element: Element, radius: f32) -> Arc<Clo
         radius,
         Material {
             color,
-            emission: color * 0.025,
+            emissive: color * 0.025,
             roughness: 0.32,
-            metallic: 0.23,
+            metalness: 0.23,
         },
     ));
     spheres.extend(

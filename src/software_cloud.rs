@@ -444,6 +444,14 @@ pub fn render_spheres(
     if width == 0 || height == 0 || !list.has_clouds() {
         return;
     }
+    // The tile workers write through raw pointers: both buffers must cover the
+    // whole frame. The fields are public, so a caller may have resized them.
+    let texels = (width as usize).checked_mul(height as usize);
+    if texels != Some(canvas.depth.values.len())
+        || texels.and_then(|n| n.checked_mul(3)) != Some(canvas.pixels.len())
+    {
+        return;
+    }
 
     let inv_view = list.view_matrix().inverse();
     let proj = list.projection_matrix();
@@ -491,7 +499,9 @@ pub fn render_spheres(
             width: width as usize,
         };
         for tid in 0..num_tiles {
-            rasterize_tile(&ctx, &shards[..1], tid, &canvas_acc, &mut scratch);
+            // SAFETY: the buffers behind `canvas_acc` cover `width * height` texels
+            // (checked above), `tid < num_tiles` and this is the only thread.
+            unsafe { rasterize_tile(&ctx, &shards[..1], tid, &canvas_acc, &mut scratch) };
         }
         return;
     }
@@ -547,7 +557,10 @@ pub fn render_spheres(
             let t0 = c * tile_chunk;
             let t1 = (t0 + tile_chunk).min(num_tiles);
             for tid in t0..t1 {
-                rasterize_tile(&ctx, ro_shards, tid, &canvas_acc, &mut scratch);
+                // SAFETY: the buffers behind `canvas_acc` cover `width * height` texels
+                // (checked above), `tid < num_tiles`, and each chunk of tiles is claimed
+                // by exactly one worker through `next_tile_chunk`.
+                unsafe { rasterize_tile(&ctx, ro_shards, tid, &canvas_acc, &mut scratch) };
             }
         }
     };
@@ -567,7 +580,13 @@ pub fn render_spheres(
 }
 
 /// Rasterize one 16×16 tile `tid` directly into its disjoint pixel rectangle in `canvas`.
-pub fn rasterize_tile(
+///
+/// # Safety
+/// `canvas.depth` must be valid for reads and writes of `ctx.width * ctx.height`
+/// floats and `canvas.pixels` for three bytes per texel, with `canvas.width ==
+/// ctx.width` and `tid < ctx.tiles_x * ctx.tiles_y`. No other thread may access
+/// the texels of tile `tid` during the call.
+pub unsafe fn rasterize_tile(
     ctx: &TileContext<'_>,
     shards: &[ProjectionShard],
     tid: usize,

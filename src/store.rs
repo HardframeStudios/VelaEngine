@@ -29,6 +29,30 @@ impl Hasher for TypeIdHasher {
 }
 pub type TypeMap<V> = HashMap<TypeId, V, BuildHasherDefault<TypeIdHasher>>;
 
+/// Multiply-fold hasher for pointer-sized keys such as [`crate::geometry::Geometry::key`].
+/// Aligned pointers have dead low bits, so the product is folded onto itself.
+/// Measured on batch grouping of 16.5k visible meshes: 0.19 ms with SipHash, 0.12 ms with this.
+#[derive(Default, Clone, Copy)]
+pub struct KeyHasher(pub u64);
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        let h = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 32);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+pub type KeyMap<V> = HashMap<usize, V, BuildHasherDefault<KeyHasher>>;
+
 /// One boxed [`Column<T>`] per component type, keyed by `TypeId::of::<T>()`.
 #[derive(Default)]
 pub struct Stores(pub TypeMap<Box<dyn Erased>>);
@@ -41,6 +65,10 @@ pub trait Erased: Any {
 
 /// Sentinel in [`Column::sparse`] for a slot without a row.
 pub const VACANT: u32 = u32::MAX;
+/// Entry of [`Column::changes`] for an edit that may have written or moved any row.
+pub const ALL_ROWS: u32 = u32::MAX;
+/// Epochs a [`Column`] remembers by row. A reader further behind starts over.
+pub const CHANGE_LOG: usize = 4096;
 
 pub struct Column<T> {
     /// Slot to dense row, or [`VACANT`].
@@ -51,6 +79,8 @@ pub struct Column<T> {
     pub epoch: u64,
     /// Set when `ids` may no longer be ordered by ascending `Object::slot`.
     pub disordered: bool,
+    /// The row written by each of the most recent epochs, oldest first, or [`ALL_ROWS`].
+    pub changes: Vec<u32>,
 }
 impl<T> Default for Column<T> {
     fn default() -> Self {
@@ -60,6 +90,7 @@ impl<T> Default for Column<T> {
             values: vec![],
             epoch: 0,
             disordered: false,
+            changes: vec![],
         }
     }
 }
@@ -78,9 +109,27 @@ impl<T: 'static> Erased for Column<T> {
     }
 }
 impl<T> Column<T> {
+    /// Record an edit that may have written or moved any row.
     #[inline]
     pub fn bump_epoch(&mut self) {
+        self.touch(ALL_ROWS);
+    }
+    /// Record an edit of one row's value. Readers refresh just that row.
+    #[inline]
+    pub fn touch(&mut self, row: u32) {
         self.epoch = self.epoch.wrapping_add(1);
+        if self.changes.len() >= 2 * CHANGE_LOG {
+            self.changes.drain(..CHANGE_LOG);
+        }
+        self.changes.push(row);
+    }
+    /// The rows whose values changed after `epoch`, oldest first and possibly
+    /// repeated. `None` when the log no longer reaches back that far or rows
+    /// were added, removed or reordered: the reader must start over.
+    pub fn changed_since(&self, epoch: u64) -> Option<&[u32]> {
+        let lag = usize::try_from(self.epoch.wrapping_sub(epoch)).ok()?;
+        let rows = self.changes.get(self.changes.len().checked_sub(lag)?..)?;
+        (!rows.contains(&ALL_ROWS)).then_some(rows)
     }
     pub fn index(&self, id: Object) -> Option<usize> {
         let i = *self.sparse.get(id.index())? as usize;
@@ -91,7 +140,7 @@ impl<T> Column<T> {
     }
     pub fn get_mut(&mut self, id: Object) -> Option<&mut T> {
         let i = self.index(id)?;
-        self.bump_epoch();
+        self.touch(i as u32);
         self.values.get_mut(i)
     }
     /// Returns the replaced value. The caller vouches that `id` is live.

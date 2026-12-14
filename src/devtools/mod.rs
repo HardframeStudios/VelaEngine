@@ -225,13 +225,13 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
             mat.color = v.into();
         }
         if let Some(v) = patch.emission {
-            mat.emission = v.into();
+            mat.emissive = v.into();
         }
         if let Some(v) = patch.roughness {
             mat.roughness = v;
         }
         if let Some(v) = patch.metallic {
-            mat.metallic = v;
+            mat.metalness = v;
         }
         if let Some(v) = patch.layers {
             m.layers = v;

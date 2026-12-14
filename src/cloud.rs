@@ -191,8 +191,8 @@ impl Sphere {
                 m.color.z,
                 m.roughness.clamp(0.08, 1.0),
             ]),
-            emission_rg: pack2x16f(m.emission.x.max(0.0), m.emission.y.max(0.0)),
-            emission_b_metallic: pack2x16f(m.emission.z.max(0.0), m.metallic.clamp(0.0, 1.0)),
+            emission_rg: pack2x16f(m.emissive.x.max(0.0), m.emissive.y.max(0.0)),
+            emission_b_metallic: pack2x16f(m.emissive.z.max(0.0), m.metalness.clamp(0.0, 1.0)),
             orbital: 0,
         }
     }
@@ -258,8 +258,8 @@ impl Sphere {
         Material {
             color: Vec3::new(r, g, b),
             roughness: rough.clamp(0.08, 1.0),
-            metallic: metal.clamp(0.0, 1.0),
-            emission: Vec3::new(er, eg, eb),
+            metalness: metal.clamp(0.0, 1.0),
+            emissive: Vec3::new(er, eg, eb),
         }
     }
     #[inline]
@@ -267,8 +267,8 @@ impl Sphere {
         let m = self.material();
         Instance {
             rows: [[0.0; 4]; 3],
-            color_metallic: [m.color.x, m.color.y, m.color.z, m.metallic],
-            emission_roughness: [m.emission.x, m.emission.y, m.emission.z, m.roughness],
+            color_metallic: [m.color.x, m.color.y, m.color.z, m.metalness],
+            emission_roughness: [m.emissive.x, m.emissive.y, m.emissive.z, m.roughness],
         }
     }
     #[inline]

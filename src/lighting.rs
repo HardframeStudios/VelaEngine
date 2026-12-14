@@ -7,7 +7,7 @@ use crate::{
     geometry::Mesh,
     scene::Scene,
     store::VACANT,
-    view::{Light, RenderList},
+    view::{InstanceTable, Light, RenderList},
 };
 #[cfg(any(feature = "clustered-lights", feature = "gpu"))]
 use glam::Vec3;
@@ -16,14 +16,9 @@ use glam::Vec4;
 use std::num::NonZeroU32;
 
 #[cfg(feature = "gpu")]
-use crate::gpu::{BufferTooLarge, Buffers, Stream, wgpu as w};
+use crate::gpu::{BufferTooLarge, GeometryPool, InstanceBuffer, RenderError, Stream, wgpu as w};
 #[cfg(feature = "csm")]
-use crate::{
-    geometry::Geometry,
-    view::{Batch, Instance},
-};
-#[cfg(any(feature = "csm", feature = "gpu"))]
-use std::collections::HashMap;
+use crate::{geometry::Geometry, simd, store::KeyMap, view::Batch};
 
 /// Convert Vela's core [`Light`] into a [`SunLight`] with explicit angular penumbra scale.
 pub fn sun_from_light(light: Light, source_radius: f32) -> SunLight {
@@ -48,59 +43,66 @@ pub fn camera_slice_from_view(view: &RenderList) -> CameraSliceInput {
     )
 }
 
-/// Encode per-mesh `cast_contact_shadows` flag in the roughness sign of an extracted view
-/// (consumed by `prepass.wesl`; `forward_lit.wesl` uses `abs(rough)`).
-pub fn tag_contact_shadow_casters(scene: &Scene, view: &mut RenderList) {
-    let Some(meshes) = scene.components.get::<Mesh>() else {
-        return;
-    };
-    for (inst, &id) in view.instances.iter_mut().zip(view.objects.iter()) {
-        if let Some(m) = meshes.get(id) {
-            let rough = inst.emission_roughness[3].abs().clamp(0.08, 1.0);
-            inst.emission_roughness[3] = if m.cast_contact_shadows {
-                rough
-            } else {
-                -rough
-            };
-        }
-    }
-}
-
 /// Extracted shadow caster list for one cascade bucket (static, movable, or combined).
 #[cfg(feature = "csm")]
-#[derive(Default)]
 pub struct CasterList {
-    pub instances: Vec<Instance>,
+    /// Mesh rows of the casters, grouped by `batches`: the row stream of the pass.
+    pub rows: Vec<u32>,
     pub batches: Vec<Batch>,
-    pub groups: HashMap<usize, usize>,
+    pub groups: KeyMap<usize>,
     pub visible: Vec<(usize, usize)>,
+    /// Geometry key and batch of the previous push: skips the hash for runs of one geometry.
+    pub last: (usize, usize),
     pub triangles: u64,
+}
+#[cfg(feature = "csm")]
+impl Default for CasterList {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            batches: Vec::new(),
+            groups: KeyMap::default(),
+            visible: Vec::new(),
+            last: (usize::MAX, 0),
+            triangles: 0,
+        }
+    }
 }
 
 #[cfg(feature = "csm")]
 impl CasterList {
     pub fn clear(&mut self) {
-        self.instances.clear();
+        self.rows.clear();
         self.batches.clear();
         self.groups.clear();
         self.visible.clear();
+        self.last = (usize::MAX, 0);
         self.triangles = 0;
     }
 
     pub fn push(&mut self, geometry: &Geometry, mesh_row: usize) {
         let key = geometry.key();
-        let batch = *self.groups.entry(key).or_insert_with(|| {
-            self.batches.push(Batch {
-                geometry: geometry.clone(),
-                instances: 0..0,
+        let batch = if self.last.0 == key {
+            self.last.1
+        } else {
+            let batches = &mut self.batches;
+            let batch = *self.groups.entry(key).or_insert_with(|| {
+                batches.push(Batch {
+                    geometry: geometry.clone(),
+                    instances: 0..0,
+                    clustered: 0,
+                });
+                batches.len() - 1
             });
-            self.batches.len() - 1
-        });
+            self.last = (key, batch);
+            batch
+        };
         self.batches[batch].instances.end += 1;
         self.visible.push((batch, mesh_row));
     }
 
-    pub fn finalize(&mut self, scene: &Scene, meshes: &crate::store::Column<Mesh>) {
+    /// Group the pushed rows by batch into `rows`.
+    pub fn finalize(&mut self) {
         let mut offset = 0u32;
         self.triangles = 0;
         for b in &mut self.batches {
@@ -109,17 +111,36 @@ impl CasterList {
             b.instances = offset..offset;
             offset += count;
         }
-        self.instances
-            .resize(self.visible.len(), Instance::default());
+        self.rows.resize(self.visible.len(), 0);
         for &(batch, row) in &self.visible {
             let dst = self.batches[batch].instances.end as usize;
             self.batches[batch].instances.end += 1;
-            let id = meshes.ids[row];
-            if let Some(&world) = scene.slot_world(id) {
-                self.instances[dst] = Instance::new(world, meshes.values[row].material);
-            }
+            self.rows[dst] = row as u32;
         }
     }
+}
+
+/// The light-space cascade boxes in the layout of the batched slab kernel.
+#[cfg(feature = "csm")]
+pub fn cascade_slabs(bounds: &csm::CascadeBoundsSimd) -> simd::Slabs4 {
+    simd::Slabs4 {
+        rows: [bounds.row_x, bounds.row_y, bounds.row_z],
+        abs: [bounds.abs_x, bounds.abs_y, bounds.abs_z],
+        min: [bounds.min_x, bounds.min_y, bounds.min_z],
+        max: [bounds.max_x, bounds.max_y, bounds.max_z],
+        active: bounds.active_mask,
+    }
+}
+
+/// Reciprocal world stretch of a mesh with levels of detail, for texel-based shadow LOD.
+#[cfg(feature = "csm")]
+#[inline]
+pub fn shadow_lod_scale(scene: &Scene, mesh: &Mesh, id: crate::scene::Object) -> Option<f32> {
+    if !mesh.has_lod() {
+        return None;
+    }
+    let model = scene.slot_world(id)?;
+    Some(1.0 / crate::view::stretch(model.matrix3).max(1e-6))
 }
 
 /// Single-pass SIMD multi-cascade caster extractor and frustum-culled local light extractor.
@@ -133,6 +154,11 @@ pub struct SceneLightingExtractor {
     pub last_static_count: usize,
     pub initialized: bool,
     pub movable_rows: Vec<u32>,
+    /// Used only when the view passed to `extract` does not mirror the scene.
+    pub table: InstanceTable,
+    /// One bitset of mesh rows per cascade: scratch of the batched caster cull.
+    #[cfg(feature = "csm")]
+    pub cascade_rows: [Vec<u64>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub cascades: Option<csm::CascadeSet>,
     #[cfg(feature = "csm")]
@@ -253,12 +279,20 @@ impl SceneLightingExtractor {
         let _ = (cam, static_rev, width, height, sun, settings);
 
         #[cfg(feature = "csm")]
-        self.extract_shadows(scene, &cam, sun, settings, static_rev);
+        if view.table.is_current(scene) {
+            self.extract_shadows(scene, &cam, sun, settings, static_rev, &view.table);
+        } else {
+            let mut table = std::mem::take(&mut self.table);
+            table.sync(scene);
+            self.extract_shadows(scene, &cam, sun, settings, static_rev, &table);
+            self.table = table;
+        }
 
         #[cfg(feature = "clustered-lights")]
         self.extract_local_lights(scene, view, settings, width, height);
     }
 
+    /// `table` must mirror `scene` (see [`InstanceTable::is_current`]): rows are mesh column rows.
     #[cfg(feature = "csm")]
     pub fn extract_shadows(
         &mut self,
@@ -267,6 +301,7 @@ impl SceneLightingExtractor {
         sun: SunLight,
         settings: &LightingSettings,
         static_rev: u64,
+        table: &InstanceTable,
     ) {
         if !settings.stage_enabled(STAGE_CSM) {
             self.cascades = None;
@@ -319,7 +354,7 @@ impl SceneLightingExtractor {
             return;
         };
 
-        let simd = set.simd;
+        let cascade_bounds = set.simd;
         let texels = [
             set.slices[0].texel_size,
             set.slices[1].texel_size,
@@ -337,81 +372,64 @@ impl SceneLightingExtractor {
             // O(movable) fast path: all 4 static shadow layers hit cache, so skip every static mesh.
             for &row_u32 in &self.movable_rows {
                 let row = row_u32 as usize;
-                let id = meshes.ids[row];
-                let mesh = &meshes.values[row];
-                let Some(&model) = scene.slot_visible_world(id) else {
+                let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
                     continue;
                 };
-                let bounds = mesh.bounds().transformed(model);
-                let mut mask = simd.cull_aabb_mask(bounds.center, bounds.half_size);
+                if row >= table.len() {
+                    continue;
+                }
+                let bounds = table.bounds(row);
+                let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
                 if mask == 0 {
                     continue;
                 }
-                let has_lod = mesh.has_lod();
-                let inv_scale = if has_lod {
-                    1.0 / crate::view::stretch(model.matrix3).max(1e-6)
-                } else {
-                    1.0
-                };
+                let inv_scale = shadow_lod_scale(scene, mesh, *id);
                 while mask != 0 {
                     let c = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let geom = if has_lod && c >= 1 {
-                        mesh.select(texels[c] * 1.5 * inv_scale)
-                    } else {
-                        mesh.geometry()
+                    let geom = match inv_scale {
+                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                        _ => mesh.geometry(),
                     };
                     self.movable_lists[c].push(geom, row);
                 }
             }
         } else {
-            // Single-pass extraction over all meshes with SIMD 4-cascade light-box culling.
-            for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-                if !mesh.cast_shadows {
-                    continue;
-                }
-                if caching_active && mesh.static_caster && rebuild_static_mask == 0 {
-                    continue;
-                }
-                let Some(&model) = scene.slot_visible_world(id) else {
-                    continue;
-                };
-                let bounds = mesh.bounds().transformed(model);
-                let mut mask = simd.cull_aabb_mask(bounds.center, bounds.half_size);
-                if mask == 0 {
-                    continue;
-                }
-                if caching_active && mesh.static_caster {
-                    mask &= rebuild_static_mask;
-                    if mask == 0 {
-                        continue;
-                    }
-                }
-
-                let has_lod = mesh.has_lod();
-                let inv_scale = if has_lod {
-                    1.0 / crate::view::stretch(model.matrix3).max(1e-6)
-                } else {
-                    1.0
-                };
-                while mask != 0 {
-                    let c = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let geom = if has_lod && c >= 1 {
-                        mesh.select(texels[c] * 1.5 * inv_scale)
-                    } else {
-                        mesh.geometry()
+            // Batched cull of every mesh row against all cascades, then one ordered walk per cascade.
+            simd::cull_boxes_slabs(
+                &cascade_slabs(&cascade_bounds),
+                table.boxes(),
+                &mut self.cascade_rows,
+            );
+            for c in 0..count {
+                let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
+                let (statics, movables, combined) = (
+                    &mut self.static_lists[c],
+                    &mut self.movable_lists[c],
+                    &mut self.combined_lists[c],
+                );
+                simd::for_each_bit(&self.cascade_rows[c], |row| {
+                    let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
+                    else {
+                        return;
                     };
-                    if caching_active {
-                        if mesh.static_caster {
-                            self.static_lists[c].push(geom, row);
-                        } else {
-                            self.movable_lists[c].push(geom, row);
-                        }
-                    } else {
-                        self.combined_lists[c].push(geom, row);
+                    if !mesh.cast_shadows
+                        || (caching_active && mesh.static_caster && !rebuild_static)
+                    {
+                        return;
                     }
-                }
+                    let geom = match shadow_lod_scale(scene, mesh, *id) {
+                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                        _ => mesh.geometry(),
+                    };
+                    if !caching_active {
+                        combined.push(geom, row);
+                    } else if mesh.static_caster {
+                        statics.push(geom, row);
+                    } else {
+                        movables.push(geom, row);
+                    }
+                });
             }
         }
 
@@ -421,18 +439,18 @@ impl SceneLightingExtractor {
         for i in 0..count {
             if caching_active {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
-                    self.static_lists[i].finalize(scene, meshes);
-                    static_total += self.static_lists[i].instances.len() as u32;
+                    self.static_lists[i].finalize();
+                    static_total += self.static_lists[i].rows.len() as u32;
                 }
-                self.movable_lists[i].finalize(scene, meshes);
-                let mov_len = self.movable_lists[i].instances.len() as u32;
+                self.movable_lists[i].finalize();
+                let mov_len = self.movable_lists[i].rows.len() as u32;
                 movable_total += mov_len;
                 if mov_len > 0 {
                     movable_mask |= 1u8 << i;
                 }
             } else {
-                self.combined_lists[i].finalize(scene, meshes);
-                movable_total += self.combined_lists[i].instances.len() as u32;
+                self.combined_lists[i].finalize();
+                movable_total += self.combined_lists[i].rows.len() as u32;
             }
         }
         #[cfg(feature = "shadow-cache")]
@@ -493,11 +511,18 @@ impl SceneLightingExtractor {
     }
 }
 
-/// High-level GPU lighting pipeline bridging Vela's `Buffers` cache with [`LitRenderer`].
+/// High-level GPU lighting pipeline: Vela's shared geometry pool, instance
+/// buffer and row streams feeding a [`gpu::LitRenderer`].
 #[cfg(feature = "gpu")]
 pub struct LightingPipeline {
     pub renderer: gpu::LitRenderer,
-    pub cache: HashMap<usize, Buffers>,
+    /// Every uploaded geometry, by [`crate::geometry::Geometry::key`].
+    pub pool: GeometryPool,
+    /// GPU mirror of the instance table of the prepared view.
+    pub instances: InstanceBuffer,
+    /// Group 1 of the mesh pipelines, and the buffer generation it was built for.
+    pub instances_group: w::BindGroup,
+    pub bound_instances: u64,
     pub color: Stream,
     #[cfg(feature = "csm")]
     pub static_streams: [Stream; csm::MAX_CASCADES],
@@ -505,6 +530,16 @@ pub struct LightingPipeline {
     pub movable_streams: [Stream; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub combined_streams: [Stream; csm::MAX_CASCADES],
+    /// Draws of the main, static, movable and combined streams, resolved against the pool.
+    pub draws: [Vec<gpu::IndexedDraw>; 13],
+    /// State of [`LightingPipeline::render`]: its retained view and extractor,
+    /// the stages it runs and the angular size of the scene's sun.
+    pub list: RenderList,
+    pub extractor: SceneLightingExtractor,
+    pub settings: LightingSettings,
+    pub sun_radius: f32,
+    /// View-projection of the view of the last `prepare`.
+    pub frame_clip: glam::Mat4,
 }
 
 #[cfg(feature = "gpu")]
@@ -517,16 +552,15 @@ impl LightingPipeline {
         height: u32,
         shadow_size: u32,
     ) -> Self {
+        let renderer =
+            gpu::LitRenderer::new(device, queue, surface_format, width, height, shadow_size);
+        let instances = InstanceBuffer::new(device);
         Self {
-            renderer: gpu::LitRenderer::new(
-                device,
-                queue,
-                surface_format,
-                width,
-                height,
-                shadow_size,
-            ),
-            cache: HashMap::new(),
+            instances_group: instances_group(device, &renderer, &instances),
+            bound_instances: instances.generation,
+            renderer,
+            pool: GeometryPool::new(device),
+            instances,
             color: Stream::default(),
             #[cfg(feature = "csm")]
             static_streams: std::array::from_fn(|_| Stream::default()),
@@ -534,7 +568,58 @@ impl LightingPipeline {
             movable_streams: std::array::from_fn(|_| Stream::default()),
             #[cfg(feature = "csm")]
             combined_streams: std::array::from_fn(|_| Stream::default()),
+            draws: Default::default(),
+            list: RenderList::new(),
+            extractor: SceneLightingExtractor::new(),
+            settings: LightingSettings::default(),
+            sun_radius: SunLight::default().source_radius,
+            frame_clip: glam::Mat4::IDENTITY,
         }
+    }
+
+    /// Draw the scene into `target` through every stage enabled in `settings` and
+    /// submit, like three.js `renderer.render(scene, camera)`: world matrices are
+    /// updated, the sun and sky are the scene's [`crate::lights`] objects, local
+    /// lights its [`cluster::LocalLight`] objects, the clear color `scene.background`.
+    pub fn render(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+    ) -> Result<(), RenderError> {
+        let size = target.texture().size();
+        let (width, height) = (size.width, size.height);
+        let (mut list, mut extractor) = (
+            std::mem::take(&mut self.list),
+            std::mem::take(&mut self.extractor),
+        );
+        let settings = self.settings;
+        // Occlusion culling tests small cluster ranges: have the view record them.
+        list.cluster_group = if self.renderer.occlusion.is_some() {
+            crate::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
+        let prepared = list
+            .capture(scene, camera, width, height)
+            .map_err(RenderError::from)
+            .and_then(|()| {
+                // Lights are read after the capture: it updates their world matrices.
+                let sun = sun_from_light(Light::from_scene(scene), self.sun_radius);
+                extractor.extract(scene, &list, sun, &settings, width, height);
+                Ok(self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?)
+            });
+        if prepared.is_ok() {
+            let mut encoder = self
+                .renderer
+                .device
+                .create_command_encoder(&Default::default());
+            self.encode(&mut encoder, target, &extractor, scene.background);
+            queue.submit([encoder.finish()]);
+        }
+        (self.list, self.extractor) = (list, extractor);
+        prepared
     }
 
     pub fn depth_view(&self) -> &w::TextureView {
@@ -552,14 +637,16 @@ impl LightingPipeline {
         extent: [u32; 2],
     ) -> Result<(), BufferTooLarge> {
         extracted.telemetry.timings = self.renderer.poll_timings();
-        self.cache.retain(|_, g| g.owner.strong_count() > 0);
-        let limit = self.renderer.device.limits().max_buffer_size;
-        let required = size_of_val(view.instances()) as u64;
-        if required > limit {
-            return Err(BufferTooLarge { required, limit });
+        let device = self.renderer.device.clone();
+        self.frame_clip = view.view_projection();
+        self.pool.release_dead();
+        self.instances.upload(&device, queue, &view.table)?;
+        if self.bound_instances != self.instances.generation {
+            self.instances_group = instances_group(&device, &self.renderer, &self.instances);
+            self.bound_instances = self.instances.generation;
         }
         self.color
-            .upload(&self.renderer.device, queue, view, &mut self.cache);
+            .upload(&device, queue, view.into(), &mut self.pool)?;
 
         #[cfg(feature = "csm")]
         if let Some(cascades) = &extracted.cascades {
@@ -575,29 +662,50 @@ impl LightingPipeline {
             for i in 0..count {
                 if caching {
                     if (rebuild_mask & (1u8 << i)) != 0 {
-                        upload_caster_stream(
-                            &mut self.static_streams[i],
-                            &self.renderer.device,
-                            queue,
-                            &extracted.static_lists[i],
-                            &mut self.cache,
-                        );
+                        {
+                            let list = &extracted.static_lists[i];
+                            self.static_streams[i].upload(
+                                &device,
+                                queue,
+                                crate::gpu::StreamInput {
+                                    rows: &list.rows,
+                                    batches: &list.batches,
+                                    clusters: &[],
+                                    boxes: &[],
+                                },
+                                &mut self.pool,
+                            )?;
+                        }
                     }
-                    upload_caster_stream(
-                        &mut self.movable_streams[i],
-                        &self.renderer.device,
-                        queue,
-                        &extracted.movable_lists[i],
-                        &mut self.cache,
-                    );
+                    {
+                        let list = &extracted.movable_lists[i];
+                        self.movable_streams[i].upload(
+                            &device,
+                            queue,
+                            crate::gpu::StreamInput {
+                                rows: &list.rows,
+                                batches: &list.batches,
+                                clusters: &[],
+                                boxes: &[],
+                            },
+                            &mut self.pool,
+                        )?;
+                    }
                 } else {
-                    upload_caster_stream(
-                        &mut self.combined_streams[i],
-                        &self.renderer.device,
-                        queue,
-                        &extracted.combined_lists[i],
-                        &mut self.cache,
-                    );
+                    {
+                        let list = &extracted.combined_lists[i];
+                        self.combined_streams[i].upload(
+                            &device,
+                            queue,
+                            crate::gpu::StreamInput {
+                                rows: &list.rows,
+                                batches: &list.batches,
+                                clusters: &[],
+                                boxes: &[],
+                            },
+                            &mut self.pool,
+                        )?;
+                    }
                 }
             }
         }
@@ -606,6 +714,20 @@ impl LightingPipeline {
         let hit_mask = extracted.cache_plan.hit_mask;
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
+
+        // Every geometry of the frame is pooled: cluster ranges can take their final offsets.
+        self.color.resolve_clusters(&device, queue, &self.pool);
+        if let Some(occlusion) = &mut self.renderer.occlusion {
+            let candidates = self
+                .color
+                .candidates()
+                .map(|(draws, boxes, count)| gpu::Candidates {
+                    draws,
+                    boxes,
+                    count,
+                });
+            occlusion.prepare(&device, queue, candidates, (self.frame_clip, extent));
+        }
 
         let inputs = gpu::FrameInputs {
             camera: camera_slice_from_view(view),
@@ -634,21 +756,22 @@ impl LightingPipeline {
         extracted: &SceneLightingExtractor,
         clear: Vec3,
     ) {
-        let main_draws = resolve_draws(&self.color, &self.cache);
-        let main_ref = gpu::MeshStreamRef {
-            instance_buffer: self.color.buffer.as_ref(),
-            draws: &main_draws,
-        };
-
+        // Resolve every stream against the pool once per frame, into retained storage.
+        let pool = &self.pool;
+        let mut draws = std::mem::take(&mut self.draws);
+        resolve_draws(&self.color, pool, &mut draws[0]);
         #[cfg(feature = "csm")]
-        let static_vecs: [Vec<gpu::IndexedDraw<'_>>; 4] =
-            std::array::from_fn(|i| resolve_draws(&self.static_streams[i], &self.cache));
-        #[cfg(feature = "csm")]
-        let movable_vecs: [Vec<gpu::IndexedDraw<'_>>; 4] =
-            std::array::from_fn(|i| resolve_draws(&self.movable_streams[i], &self.cache));
-        #[cfg(feature = "csm")]
-        let combined_vecs: [Vec<gpu::IndexedDraw<'_>>; 4] =
-            std::array::from_fn(|i| resolve_draws(&self.combined_streams[i], &self.cache));
+        for i in 0..csm::MAX_CASCADES {
+            resolve_draws(&self.static_streams[i], pool, &mut draws[1 + i]);
+            resolve_draws(&self.movable_streams[i], pool, &mut draws[5 + i]);
+            resolve_draws(&self.combined_streams[i], pool, &mut draws[9 + i]);
+        }
+        let buffers = Some(gpu::MeshBuffers {
+            vertices: &pool.vertices,
+            indices: &pool.indices,
+            instances: &self.instances_group,
+        });
+        let main_ref = stream_ref(buffers, &self.color, &draws[0]);
 
         #[cfg(feature = "csm")]
         let shadow_inputs = {
@@ -670,17 +793,14 @@ impl LightingPipeline {
                 rebuild_static_mask,
                 composite_clean_mask,
                 hit_mask,
-                static_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
-                    instance_buffer: self.static_streams[i].buffer.as_ref(),
-                    draws: &static_vecs[i],
+                static_streams: std::array::from_fn(|i| {
+                    stream_ref(buffers, &self.static_streams[i], &draws[1 + i])
                 }),
-                movable_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
-                    instance_buffer: self.movable_streams[i].buffer.as_ref(),
-                    draws: &movable_vecs[i],
+                movable_streams: std::array::from_fn(|i| {
+                    stream_ref(buffers, &self.movable_streams[i], &draws[5 + i])
                 }),
-                combined_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
-                    instance_buffer: self.combined_streams[i].buffer.as_ref(),
-                    draws: &combined_vecs[i],
+                combined_streams: std::array::from_fn(|i| {
+                    stream_ref(buffers, &self.combined_streams[i], &draws[9 + i])
                 }),
             }
         };
@@ -692,68 +812,74 @@ impl LightingPipeline {
 
         self.renderer
             .encode_frame(encoder, target, &main_ref, &shadow_inputs, clear);
+        self.draws = draws;
     }
 }
 
-#[cfg(all(feature = "gpu", feature = "csm"))]
-pub fn upload_caster_stream(
-    stream: &mut Stream,
+/// Group 1 of the mesh pipelines over the instance storage buffer.
+#[cfg(feature = "gpu")]
+pub fn instances_group(
     device: &w::Device,
-    queue: &w::Queue,
-    list: &CasterList,
-    cache: &mut HashMap<usize, Buffers>,
-) {
-    stream.draws.clear();
-    if list.instances.is_empty() {
-        return;
-    }
-    let bytes = bytemuck::cast_slice(&list.instances);
-    let size = bytes.len() as u64;
-    if stream.buffer.as_ref().is_none_or(|b| b.size() < size) {
-        stream.buffer = Some(
-            device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela-lighting shadow instances"),
-                size: size
-                    .next_power_of_two()
-                    .min(device.limits().max_buffer_size),
-                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+    renderer: &gpu::LitRenderer,
+    instances: &InstanceBuffer,
+) -> w::BindGroup {
+    device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("vela-lighting instances"),
+        layout: &renderer.instances_bgl,
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: instances.buffer.as_entire_binding(),
+        }],
+    })
+}
+
+/// One pass's stream over the shared buffers.
+#[cfg(feature = "gpu")]
+pub fn stream_ref<'a>(
+    buffers: Option<gpu::MeshBuffers<'a>>,
+    stream: &'a Stream,
+    draws: &'a [gpu::IndexedDraw],
+) -> gpu::MeshStreamRef<'a> {
+    gpu::MeshStreamRef {
+        buffers,
+        rows: stream.buffer.as_ref(),
+        draws,
+        indirect: stream.multi_draw(),
+        candidates: stream
+            .candidates()
+            .map(|(draws, boxes, count)| gpu::Candidates {
+                draws,
+                boxes,
+                count,
             }),
+    }
+}
+
+/// Resolve the draws of a stream into pooled index ranges.
+#[cfg(feature = "gpu")]
+pub fn resolve_draws(stream: &Stream, pool: &GeometryPool, out: &mut Vec<gpu::IndexedDraw>) {
+    out.clear();
+    out.extend(stream.draws.iter().filter_map(|d| {
+        let slot = pool.slot(d.key)?;
+        Some(gpu::IndexedDraw {
+            first_index: slot.first_index,
+            index_count: slot.index_count,
+            base_vertex: slot.base_vertex as i32,
+            instances: d.instances.clone(),
+        })
+    }));
+    // Without one multi-draw for the cluster runs, each becomes a draw of one instance.
+    if stream.multi_draw().is_none() {
+        out.extend(
+            stream
+                .args
+                .iter()
+                .map(|&[count, _, first, base, instance]| gpu::IndexedDraw {
+                    first_index: first,
+                    index_count: count,
+                    base_vertex: base as i32,
+                    instances: instance..instance + 1,
+                }),
         );
     }
-    let Some(buffer) = &stream.buffer else {
-        return;
-    };
-    queue.write_buffer(buffer, 0, bytes);
-    for batch in &list.batches {
-        let g = &batch.geometry;
-        cache
-            .entry(g.key())
-            .or_insert_with(|| Buffers::new(device, g));
-        stream.draws.push(crate::gpu::Draw {
-            key: g.key(),
-            indices: g.indices().len() as u32,
-            instances: batch.instances.clone(),
-        });
-    }
-}
-
-#[cfg(feature = "gpu")]
-pub fn resolve_draws<'a>(
-    stream: &Stream,
-    cache: &'a HashMap<usize, Buffers>,
-) -> Vec<gpu::IndexedDraw<'a>> {
-    stream
-        .draws
-        .iter()
-        .filter_map(|d| {
-            let g = cache.get(&d.key)?;
-            Some(gpu::IndexedDraw {
-                vertices: &g.vertices,
-                indices: &g.indices,
-                index_count: d.indices,
-                instances: d.instances.clone(),
-            })
-        })
-        .collect()
 }

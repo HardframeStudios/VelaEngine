@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 53353;
 pub const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -68,6 +68,34 @@ pub fn listen(hub: crate::Hub, port: u16) -> io::Result<Server> {
     })
 }
 
+/// Bind an explicit `port` if given, otherwise try [`DEFAULT_PORT`] and fall back to an ephemeral port.
+pub fn listen_with_fallback(hub: crate::Hub, port: Option<u16>) -> io::Result<Server> {
+    if let Some(p) = port {
+        return listen(hub, p);
+    }
+    listen(hub.clone(), DEFAULT_PORT).or_else(|_| listen(hub, 0))
+}
+
+/// Reader enforcing a total wall-clock deadline across all `read()` calls on one HTTP request,
+/// preventing slowloris trickle connections from holding worker threads past [`READ_TIMEOUT`].
+pub struct DeadlineReader<'a> {
+    pub stream: &'a mut TcpStream,
+    pub deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request read deadline exceeded",
+            ));
+        };
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        self.stream.read(buf)
+    }
+}
+
 /// Blocking accept; dropping the server wakes the listener with a local connection.
 pub fn accept_loop(listener: TcpListener, sender: SyncSender<TcpStream>, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
@@ -112,7 +140,10 @@ pub fn serve(hub: &crate::Hub, mut stream: TcpStream, addr: SocketAddr) {
     let _ = stream.set_nodelay(true);
     let mut allow_post = false;
     let reply = {
-        let mut reader = BufReader::new(&mut stream);
+        let mut reader = BufReader::new(DeadlineReader {
+            stream: &mut stream,
+            deadline: Instant::now() + READ_TIMEOUT,
+        });
         match read_request(&mut reader, addr) {
             Ok(request) => {
                 allow_post = request.target == "/mcp" && cfg!(feature = "devtools");
@@ -139,8 +170,8 @@ pub enum Fail {
 
 /// Parse a request. Host must be the exact bound address, a present Origin must
 /// match it, and cross-site requests are rejected.
-pub fn read_request(
-    reader: &mut BufReader<&mut TcpStream>,
+pub fn read_request<R: Read>(
+    reader: &mut BufReader<R>,
     addr: SocketAddr,
 ) -> Result<HttpRequest, Fail> {
     let line = read_line(reader)?.ok_or(Fail::Close)?;
@@ -269,7 +300,7 @@ pub fn read_request(
     })
 }
 
-pub fn read_line(reader: &mut BufReader<&mut TcpStream>) -> Result<Option<Vec<u8>>, Fail> {
+pub fn read_line<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Vec<u8>>, Fail> {
     let mut line = Vec::new();
     let read = reader
         .by_ref()

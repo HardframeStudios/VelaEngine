@@ -144,7 +144,7 @@ pub struct Frame {
     pub camera: String,
     pub eye: [f32; 3],
     pub clip: [f32; 16],
-    pub nodes: Vec<Node>,
+    pub nodes: Vec<Arc<Node>>,
     pub batches: Vec<Draw>,
     pub systems: Vec<Span>,
     pub metrics: BTreeMap<String, Value>,

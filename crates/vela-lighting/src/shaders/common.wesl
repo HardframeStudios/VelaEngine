@@ -11,7 +11,7 @@ public fn spatial_noise(pixel: vec2f, frame_phase: f32) -> f32 {
     return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 }
 
-// Fast polynomial arccos over [-1, 1] (< 1e-4 peak error).
+// Fast polynomial arccos over [-1, 1] (~9.0e-3 rad peak error).
 public fn acos_fast(in_x: f32) -> f32 {
     let x = clamp(in_x, -1.0, 1.0);
     let ax = abs(x);
@@ -60,12 +60,21 @@ public fn specular_ao(nv: f32, ao: f32, rough: f32) -> f32 {
     return clamp(pow(max(nv + ao, 0.0), exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
+// Karis analytical GGX split-sum directional albedo fit (F0 * ab.x + ab.y).
+public fn env_brdf_approx(nv: f32, rough: f32) -> vec2f {
+    let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return clamp(vec2f(-1.04, 1.04) * a004 + r.zw, vec2f(0.0), vec2f(1.0));
+}
+
 // Multi-bounce ambient occlusion approximation preserving colored inter-reflection.
 public fn ao_multibounce(ao: f32, albedo: vec3f) -> vec3f {
     let a = 2.0404 * albedo - 0.3324;
     let b = -4.7951 * albedo + 0.6417;
     let c = 2.7552 * albedo + 0.6903;
-    return clamp(ao * ((ao * a + b) * ao + c), vec3f(0.0), vec3f(1.0));
+    return clamp(max(vec3f(ao), ao * ((ao * a + b) * ao + c)), vec3f(0.0), vec3f(1.0));
 }
 
 public struct BrdfSplit {

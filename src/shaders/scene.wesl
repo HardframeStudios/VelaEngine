@@ -1,4 +1,4 @@
-import package::lighting::tonemap;
+import package::lighting::{env_brdf_approx, tonemap};
 
 struct Frame {
     clip: mat4x4f,
@@ -47,14 +47,15 @@ fn world(i: Input) -> vec3f {
     return Fragment(frame.clip * vec4f(p,1.0), p, n, i.base, i.glow);
 }
 fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
-    // radiance.w enables shadows; sun.w scales distance-proportional normal offset.
+    // radiance.w enables shadows; sky.w stores world shadow texel scale per light clip w.
     if frame.radiance.w == 0.0 { return 1.0; }
     let l = frame.sun.xyz;
     let perp = n - l * dot(n, l);
     let perp_len = length(perp);
     let n_perp = select(n, perp / max(perp_len, 1e-5), perp_len > 1e-4);
-    let dist = length(p - frame.eye.xyz);
-    let offset = max(0.0002, frame.sun.w * dist) * sqrt(max(1.0 - nl * nl, 0.0));
+    let q0 = frame.shadow * vec4f(p, 1.0);
+    let texel_world = frame.sky.w * max(abs(q0.w), 1e-5);
+    let offset = max(0.0002, texel_world * 1.35) * sqrt(max(1.0 - nl * nl, 0.0));
     let q = frame.shadow * vec4f(p + n_perp * offset, 1.0);
     let ndc = q.xyz / q.w;
     if any(abs(ndc.xy) > vec2f(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 { return 1.0; }
@@ -66,7 +67,10 @@ fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     let rough = i.glow.w;
     let v = normalize(select(frame.eye.xyz - i.p, frame.parallel.xyz, frame.parallel.w > 0.0));
     let front = normalize(i.n);
-    let n = select(front, -front, dot(front, v) < 0.0);
+    let raw_ng = cross(dpdx(i.p), dpdy(i.p));
+    let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
+    let flip = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
+    let n = select(front, -front, flip);
     let l = frame.sun.xyz;
     let h = normalize(v + l);
     let nl = max(dot(n,l), 0.0);
@@ -81,7 +85,11 @@ fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     let albedo = i.base.rgb * (1.0-metal);
     let diffuse = albedo * (1.0-f);
     let direct = (diffuse/3.14159265 + f*d*smith) * frame.radiance.rgb * nl * visibility(i.p,n,nl);
-    let hemi = mix(frame.ground.rgb,frame.sky.rgb,n.y*0.5+0.5);
-    let ambient = hemi * (albedo*(1.0-f0) + f0*(1.0-0.5*rough));
+    let ab = env_brdf_approx(nv, rough);
+    let f_env = clamp(f0 * ab.x + vec3f(ab.y), vec3f(0.0), vec3f(1.0));
+    let r_dir = reflect(-v, n);
+    let hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
+    let hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, r_dir.y * 0.5 + 0.5);
+    let ambient = hemi_diff * albedo * (vec3f(1.0) - f_env) + hemi_spec * f_env;
     return vec4f(tonemap(i.glow.rgb + ambient + direct), 1.0);
 }

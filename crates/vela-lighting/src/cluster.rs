@@ -9,7 +9,7 @@ pub struct LocalLight {
     pub color: Vec3,
     /// Maximum influence radius in meters (smooth window reaches 0 at `radius`).
     pub radius: f32,
-    /// `0.0` = physically-based inverse-square smooth window; `> 0.0` = radial exponent falloff.
+    /// `0.0` = damped non-singular inverse-square `win^2 / (d^2 + 1)`; `> 0.0` = radial exponent falloff.
     pub falloff_exponent: f32,
     /// Optional explicit world-space spot emission axis; if `None`, uses node local `-Z`.
     pub spot_direction: Option<Vec3>,
@@ -93,8 +93,8 @@ impl LocalLight {
     }
 }
 
-/// Cache-line-aligned (64 bytes) GPU local light structure shared by `light_grid.wesl`
-/// and `forward_lit.wesl`.
+/// 64-byte GPU local light record (1 cache line per storage element) shared by
+/// `light_grid.wesl` and `forward_lit.wesl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -167,10 +167,12 @@ impl LightGridConfig {
 /// `slice = floor(log2(depth * B + O) * S)` and `depth = (2^(slice / S) - O) / B`.
 #[inline]
 pub fn compute_z_params(z_slices: u32, log_z_scale: f32, max_distance: f32) -> Vec3 {
-    let s = log_z_scale.max(0.25);
-    let o = 1.0_f32;
-    let b = ((z_slices.max(1) as f32 / s).exp2() - o) / max_distance.max(1.0);
-    Vec3::new(b, o, s)
+    let n = z_slices.max(1) as f64;
+    let min_s = n / 80.0;
+    let s = f64::from(log_z_scale).max(0.25).max(min_s);
+    let o = 1.0_f64;
+    let b = ((n / s).exp2() - o) / f64::from(max_distance.max(1.0));
+    Vec3::new(b as f32, o as f32, s as f32)
 }
 
 /// Map a positive view depth into `[0, z_slices - 1]`.

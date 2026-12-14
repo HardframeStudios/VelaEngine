@@ -108,10 +108,10 @@ impl Rng {
     }
 }
 
-/// Fluted classical column along Y in `[-0.5, 0.5]`, radius `0.5`.
+/// Fluted classical column along Y in `[-0.5, 0.5]`, radius `0.5` (outward CCW winding).
 pub fn fluted_cylinder(segments: u32, flutes: f32) -> Result<Geometry> {
     let geom = Geometry::surface(segments.max(4), 2, |u, v| {
-        let a = u * TAU;
+        let a = (1.0 - u) * TAU;
         let flute = 1.0 + flutes * (a * 12.0).cos();
         let r = 0.5 * flute;
         let (s, c) = a.sin_cos();
@@ -122,10 +122,10 @@ pub fn fluted_cylinder(segments: u32, flutes: f32) -> Result<Geometry> {
     Ok(geom)
 }
 
-/// Tapered cypress / obelisk cone along Y in `[0.0, 1.0]`.
+/// Tapered cypress / obelisk cone along Y in `[0.0, 1.0]` (outward CCW winding).
 pub fn tapered_spire(segments: u32) -> Result<Geometry> {
     let geom = Geometry::surface(segments.max(4), 3, |u, v| {
-        let a = u * TAU;
+        let a = (1.0 - u) * TAU;
         let (s, c) = a.sin_cos();
         let profile = (1.0 - v).powf(0.75) * (0.25 + 0.75 * (v * PI).sin().max(0.08));
         let r = 0.5 * profile.max(0.02);
@@ -385,12 +385,15 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
         }
     }
 
-    // 4. Dense botanical cypress/olive groves & garden stone walls across 25 m .. 650 m.
+    // 4. Dense botanical cypress/olive groves & garden stone walls across 36 m .. 645 m
+    // (keeping the central sanctuary courtyard [0, 34 m] unobstructed).
+    let grove_step = 609.0 / preset.grove_rings.saturating_sub(1).max(1) as f32;
+    let grove_jitter = (0.42 * grove_step).min(10.0);
     for ring in 0..preset.grove_rings {
-        let base_r = 28.0 + ring as f32 * 31.0;
+        let base_r = 36.0 + ring as f32 * grove_step;
         for t in 0..preset.grove_per_ring {
             let theta = (t as f32 / preset.grove_per_ring as f32) * TAU + rng.range(-0.02, 0.02);
-            let r = base_r + rng.range(-11.0, 11.0);
+            let r = (base_r + rng.range(-grove_jitter, grove_jitter)).max(34.5);
             let x = theta.cos() * r;
             let z = theta.sin() * r;
             let scale = rng.range(0.75, 2.1);
@@ -541,7 +544,7 @@ pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorl
 
     let camera = scene
         .add("camera")
-        .at(-14.5, 5.2, 16.5)
+        .at(-12.6, 5.5, 17.6)
         .look_at(Vec3::new(4.0, 2.6, -12.0))
         .with(Camera::perspective(55_f32.to_radians(), 0.12, 950.0))
         .id();

@@ -3,7 +3,7 @@
 use wgpu as w;
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
-pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
+pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 pub const SHADOW_ARRAY_LAYERS: u32 = 4;
@@ -161,8 +161,8 @@ impl ScreenTargets {
             let flt = create_2d(
                 device,
                 "vela-lighting gtao filtered",
-                gw,
-                gh,
+                width,
+                height,
                 AO_FORMAT,
                 usage,
             );

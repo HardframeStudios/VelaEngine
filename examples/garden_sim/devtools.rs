@@ -1,10 +1,13 @@
 //! Non-blocking Vela DevTools + MCP bridge for `examples/garden.rs`.
-//! Uses a lightweight proxy scene so 55k-110k world meshes never stall frame pacing.
+//! Captures the real `Scene`, `RenderList`, and `Time` with incremental `Arc<Node>` caching.
 
 use crate::world::GardenWorld;
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use vela::{
-    devtools::{Action, Command, Inspector, json, web},
+    devtools::{Action, Command, Error, Inspector, Reply, edit, json, web},
     lighting::{
         LightingSettings, LightingTelemetry, STAGE_BENT_NORMAL, STAGE_CLUSTERED_LIGHTS,
         STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GTAO, STAGE_HDR, STAGE_SHADOW_CACHE,
@@ -14,6 +17,7 @@ use vela::{
 
 pub struct GardenSnapshot<'a> {
     pub world: &'a GardenWorld,
+    pub time: Time,
     pub view: &'a RenderList,
     pub settings: &'a LightingSettings,
     pub telemetry: &'a LightingTelemetry,
@@ -25,6 +29,8 @@ pub struct GardenDevtools {
     pub inspector: Inspector,
     pub server: Option<web::Server>,
     pub last_publish: Instant,
+    pub pending_reply: Option<mpsc::SyncSender<Reply>>,
+    pub force_publish: bool,
 }
 
 impl GardenDevtools {
@@ -33,15 +39,7 @@ impl GardenDevtools {
         let server = if headless {
             None
         } else {
-            let bind_port = port.unwrap_or(web::DEFAULT_PORT);
-            let started = web::listen(inspector.hub(), bind_port).or_else(|_| {
-                if port.is_none() {
-                    web::listen(inspector.hub(), 0)
-                } else {
-                    Err(std::io::Error::other("port busy"))
-                }
-            });
-            match started {
+            match web::listen_with_fallback(inspector.hub(), port) {
                 Ok(s) => {
                     eprintln!("DevTools UI: http://{}/", s.addr);
                     eprintln!("DevTools MCP: http://{}/mcp", s.addr);
@@ -57,112 +55,133 @@ impl GardenDevtools {
             inspector,
             server,
             last_publish: Instant::now() - Duration::from_secs(1),
+            pending_reply: None,
+            force_publish: false,
         }
     }
 
-    pub fn poll_and_publish(&mut self, paused: &mut bool, snap: &GardenSnapshot<'_>) {
-        let mut stepped = false;
-        let mut reply = None;
-        if let Some(req) = self.inspector.recorder.pending() {
-            match req.command {
-                Command::Control(Action::Pause) => *paused = true,
-                Command::Control(Action::Resume) => *paused = false,
-                Command::Control(Action::Step) => {
-                    *paused = true;
-                    stepped = true;
-                }
-                Command::Edit(_) => {}
+    /// Consume at most one queued DevTools command before stepping/extracting.
+    /// Returns `(step_once, edited_object)`.
+    pub fn poll_command(&mut self, scene: &mut Scene, paused: &mut bool) -> (bool, Option<Object>) {
+        let Some(req) = self.inspector.recorder.pending() else {
+            return (false, None);
+        };
+        match req.command {
+            Command::Control(Action::Pause) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
             }
-            reply = Some(req.reply);
+            Command::Control(Action::Resume) => {
+                *paused = false;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
+            }
+            Command::Control(Action::Step) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (true, None)
+            }
+            Command::Edit(patch) => match edit(scene, &patch) {
+                Ok(id) => {
+                    *paused = true;
+                    self.force_publish = true;
+                    self.pending_reply = Some(req.reply);
+                    (false, Some(id))
+                }
+                Err(msg) => {
+                    let _ = req.reply.send(Err(Error::msg(msg)));
+                    (false, None)
+                }
+            },
         }
-        let due = self.last_publish.elapsed() >= Duration::from_millis(100)
-            || stepped
+    }
+
+    /// Capture the real `Scene` & `RenderList` (throttled to 250 ms while running, immediate
+    /// on first frame, Pause, Step, or Edit) and acknowledge any pending command.
+    pub fn publish(&mut self, paused: bool, snap: &GardenSnapshot<'_>) {
+        let reply = self.pending_reply.take();
+        if self.server.is_none() && reply.is_none() {
+            self.force_publish = false;
+            return;
+        }
+        let due = self.force_publish
             || reply.is_some()
-            || self.inspector.recorder.sequence == 0;
+            || self.inspector.recorder.sequence == 0
+            || (!paused && self.last_publish.elapsed() >= Duration::from_millis(250));
+        self.force_publish = false;
         if due {
             self.last_publish = Instant::now();
-            let mut proxy = App::new();
-            let cam_comp = snap
-                .world
-                .scene
-                .get::<Camera>(snap.world.camera)
-                .copied()
-                .unwrap_or_default();
-            let cam = proxy.world.scene.add("camera").with(cam_comp).id();
-            if let Ok(tr) = snap.world.scene.transform(snap.world.camera)
-                && let Ok(dst) = proxy.world.scene.transform_mut(cam)
-            {
-                *dst = *tr;
-            }
-            proxy.world.scene.add("sanctuary_static");
-            proxy.world.scene.add("kinetic_movable");
-            proxy.world.scene.add("clustered_local_lights");
-            proxy.world.scene.update_world();
+            match self.inspector.probe.capture_scene(
+                &snap.world.scene,
+                snap.time,
+                snap.world.camera,
+                snap.view,
+            ) {
+                Ok(mut frame) => {
+                    let t = snap.telemetry;
+                    let gpu_total = t.timings.total_ms();
+                    frame.sample.wall_ms = snap.wall_ms;
+                    frame.sample.extract_ms = snap.extract_ms;
+                    frame.sample.render_ms = gpu_total.unwrap_or(snap.extract_ms);
 
-            let mut proxy_view = RenderList::new();
-            let _ = proxy_view.extract(&proxy.world.scene, cam, 1280, 720);
-            if let Ok(mut frame) = self.inspector.probe.capture(&proxy.world, cam, &proxy_view) {
-                let st = snap.view.stats();
-                let t = snap.telemetry;
-                let gpu_total = t.timings.total_ms();
-                frame.sample.wall_ms = snap.wall_ms;
-                frame.sample.extract_ms = snap.extract_ms;
-                frame.sample.render_ms = gpu_total.unwrap_or(snap.extract_ms);
-                frame.sample.objects = snap.world.scene.len();
-                frame.sample.considered = st.considered;
-                frame.sample.visible = snap.view.instances().len();
-                frame.sample.culled = st.culled;
-                frame.sample.simplified = st.simplified;
-                frame.sample.triangles = st.triangles;
-                frame.sample.draws = snap.view.batches().len();
-
-                frame
-                    .metric("Application", "Garden · UE Stages 1-6 Stress Benchmark")
-                    .metric("Debug view", snap.settings.debug_view.label())
-                    .metric("Static meshes", snap.world.stats.static_meshes)
-                    .metric("Movable meshes", snap.world.stats.movable_meshes)
-                    .metric("Local lights (total)", snap.world.stats.local_lights)
-                    .metric("Local lights (visible)", t.visible_local_lights)
-                    .metric("Froxel cells", t.grid_cells)
-                    .metric("Stage 1 CSM", snap.settings.stage_enabled(STAGE_CSM))
-                    .metric(
-                        "Stage 2 Shadow Cache",
-                        snap.settings.stage_enabled(STAGE_SHADOW_CACHE),
-                    )
-                    .metric("Stage 3 HDR Split", snap.settings.stage_enabled(STAGE_HDR))
-                    .metric("Stage 4 GTAO", snap.settings.stage_enabled(STAGE_GTAO))
-                    .metric(
-                        "Stage 4 Bent Normals",
-                        snap.settings.stage_enabled(STAGE_BENT_NORMAL),
-                    )
-                    .metric(
-                        "Stage 5 Contact Shadows",
-                        snap.settings.stage_enabled(STAGE_CONTACT_SHADOWS),
-                    )
-                    .metric(
-                        "Stage 6 Forward+ Lights",
-                        snap.settings.stage_enabled(STAGE_CLUSTERED_LIGHTS),
-                    )
-                    .metric("Shadow cache hits (frame)", t.cache_hits_frame)
-                    .metric("Shadow cache misses (frame)", t.cache_misses_frame)
-                    .metric("Shadow static instances", t.static_shadow_instances)
-                    .metric("Shadow movable instances", t.movable_shadow_instances)
-                    .metric("GPU Shadows ms", t.timings.shadows_ms)
-                    .metric("GPU Prepass ms", t.timings.prepass_ms)
-                    .metric("GPU LightGrid ms", t.timings.light_grid_ms)
-                    .metric("GPU GTAO+Bent ms", t.timings.gtao_ms)
-                    .metric("GPU Contact ms", t.timings.contact_ms)
-                    .metric("GPU Forward+ Lit ms", t.timings.lighting_ms)
-                    .metric("GPU Tonemap ms", t.timings.tonemap_ms)
-                    .metric("GPU Total ms", gpu_total);
-                self.inspector.recorder.publish(frame, *paused);
+                    frame
+                        .metric("Application", "Garden · UE Stages 1-6 Stress Benchmark")
+                        .metric("Debug view", snap.settings.debug_view.label())
+                        .metric("Static meshes", snap.world.stats.static_meshes)
+                        .metric("Movable meshes", snap.world.stats.movable_meshes)
+                        .metric("Local lights (total)", snap.world.stats.local_lights)
+                        .metric("Local lights (visible)", t.visible_local_lights)
+                        .metric("Froxel cells", t.grid_cells)
+                        .metric("Stage 1 CSM", snap.settings.stage_enabled(STAGE_CSM))
+                        .metric(
+                            "Stage 2 Shadow Cache",
+                            snap.settings.stage_enabled(STAGE_SHADOW_CACHE),
+                        )
+                        .metric("Stage 3 HDR Split", snap.settings.stage_enabled(STAGE_HDR))
+                        .metric("Stage 4 GTAO", snap.settings.stage_enabled(STAGE_GTAO))
+                        .metric(
+                            "Stage 4 Bent Normals",
+                            snap.settings.stage_enabled(STAGE_BENT_NORMAL),
+                        )
+                        .metric(
+                            "Stage 5 Contact Shadows",
+                            snap.settings.stage_enabled(STAGE_CONTACT_SHADOWS),
+                        )
+                        .metric(
+                            "Stage 6 Forward+ Lights",
+                            snap.settings.stage_enabled(STAGE_CLUSTERED_LIGHTS),
+                        )
+                        .metric("Shadow cache hits (frame)", t.cache_hits_frame)
+                        .metric("Shadow cache misses (frame)", t.cache_misses_frame)
+                        .metric("Shadow static instances", t.static_shadow_instances)
+                        .metric("Shadow movable instances", t.movable_shadow_instances)
+                        .metric("GPU Shadows ms", t.timings.shadows_ms)
+                        .metric("GPU Prepass ms", t.timings.prepass_ms)
+                        .metric("GPU LightGrid ms", t.timings.light_grid_ms)
+                        .metric("GPU GTAO+Bent ms", t.timings.gtao_ms)
+                        .metric("GPU Contact ms", t.timings.contact_ms)
+                        .metric("GPU Forward+ Lit ms", t.timings.lighting_ms)
+                        .metric("GPU Tonemap ms", t.timings.tonemap_ms)
+                        .metric("GPU Total ms", gpu_total);
+                    self.inspector.recorder.publish(frame, paused);
+                }
+                Err(e) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(Error::msg(e.to_string())));
+                    }
+                    return;
+                }
             }
         }
         if let Some(tx) = reply {
             let _ = tx.send(Ok(json!({
-                "paused": *paused,
+                "paused": paused,
                 "capture": self.inspector.recorder.sequence,
-                "frame": self.inspector.recorder.sequence
+                "frame": snap.time.frame()
             })));
         }
     }

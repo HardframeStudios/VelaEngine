@@ -97,7 +97,11 @@ impl Options {
         let kelvin = self
             .temperature
             .unwrap_or(0.20 * self.element.epsilon_kelvin);
-        Crystal::new(self.element, self.atoms, kelvin)
+        let mut crystal = Crystal::new(self.element, self.atoms, kelvin);
+        if self.atoms >= 4 && kelvin > 0.0 {
+            crystal.equilibrate(kelvin);
+        }
+        crystal
     }
 
     pub fn display_cloud(&self, data: Arc<CloudData>) -> Arc<CloudData> {
@@ -148,6 +152,7 @@ pub fn parse_args() -> Result<Options> {
                 o.lod_density = s.parse::<f32>()?.max(0.0);
             }
             "--cloud" => o.density_only = true,
+            "--surface" => o.density_only = false,
             "--vsync" => o.vsync = true,
             "--no-hud" => o.hud = false,
             "--headless" => o.headless = true,
@@ -175,7 +180,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: atom [--element Ne|Ar|Kr|Xe] [--temperature K] [--atoms N] [--cloud] [--lod F] [--split-px F] [--frozen] [--vsync] [--no-hud] [--headless] [--software] [--threads N] [--frames N] [--output FILE.ppm] [--port P]"
+                    "Usage: atom [--element Ne|Ar|Kr|Xe] [--temperature K] [--atoms N] [--cloud|--surface] [--lod F] [--split-px F] [--frozen] [--vsync] [--no-hud] [--headless] [--software] [--threads N] [--frames N] [--output FILE.ppm] [--port P]"
                 );
                 std::process::exit(0);
             }
@@ -394,8 +399,10 @@ pub struct AtomDemo {
     pub accumulator: Duration,
     pub orbit: f32,
     pub zoom: f32,
+    pub camera_override: bool,
     pub paused: bool,
     pub last: Option<Instant>,
+    pub time: Time,
     pub gpu_ms: Option<f64>,
     pub last_stats: CloudStats,
     pub present_label: String,
@@ -424,7 +431,8 @@ impl AtomDemo {
         let hud = Hud::new(&device, format);
         let timer = PassTimer::new(&device, &queue);
         let paused = opts.frozen;
-        let worker = TddftWorker::spawn(opts.element, opts.lod_density, paused);
+        // Pause background TDDFT worker in headless mode so benchmarks and `--output` are deterministic.
+        let worker = TddftWorker::spawn(opts.element, opts.lod_density, paused || opts.headless);
         let (physics_step, initial_data) = worker.current();
         let crystal = opts.crystal();
         let (scene, camera, atom_ids, zoom) =
@@ -451,8 +459,10 @@ impl AtomDemo {
             accumulator: Duration::ZERO,
             orbit: ORBIT,
             zoom,
+            camera_override: false,
             paused,
             last: None,
+            time: Time::default(),
             gpu_ms: None,
             last_stats: CloudStats::default(),
             present_label: "Offscreen".into(),
@@ -483,6 +493,7 @@ impl AtomDemo {
         self.atom_ids = atom_ids;
         self.zoom = zoom;
         self.orbit = ORBIT;
+        self.camera_override = false;
     }
 
     pub fn set_cloud(&mut self, (step, data): (u64, Arc<CloudData>)) {
@@ -507,11 +518,31 @@ impl AtomDemo {
         let dt = self.last.replace(now).map(|p| now - p);
         if let Some(d) = dt {
             self.frames.record(d);
+            self.time.delta = d;
+            self.time.elapsed += d;
         }
-        if !self.paused {
-            // Bound catch-up after window stalls. Headless renders advance by
+        self.time.frame += 1;
+
+        let was_paused = self.paused;
+        let (step_once, edited) = self
+            .dt_bridge
+            .poll_command(&mut self.scene, &mut self.paused);
+        if self.paused != was_paused && !self.opts.headless {
+            self.worker.paused.store(self.paused, Ordering::Relaxed);
+        }
+        if edited == Some(self.camera)
+            && let Ok(tr) = self.scene.transform(self.camera)
+        {
+            self.zoom = tr.position.length().max(0.5);
+            self.orbit = tr.position.x.atan2(tr.position.z).rem_euclid(TAU);
+            self.camera_override = true;
+        }
+
+        if !self.paused || step_once {
+            self.camera_override = false;
+            // Bound catch-up after window stalls. Headless renders and DevTools Step advance by
             // one physical step per frame, independent of machine throughput.
-            let step_dt = if self.opts.headless {
+            let step_dt = if self.opts.headless || step_once {
                 TICK
             } else {
                 dt.unwrap_or_default().min(5 * TICK)
@@ -529,10 +560,14 @@ impl AtomDemo {
                 self.set_cloud(snapshot);
             }
         }
-        let eye = camera_eye(self.zoom, self.orbit);
-        if let Ok(tr) = self.scene.transform_mut(self.camera) {
-            tr.position = eye;
-            tr.look_at(Vec3::ZERO, Vec3::Y);
+        self.time.tick = self.crystal.steps;
+
+        if !self.camera_override {
+            let eye = camera_eye(self.zoom, self.orbit);
+            if let Ok(tr) = self.scene.transform_mut(self.camera) {
+                tr.position = eye;
+                tr.look_at(Vec3::ZERO, Vec3::Y);
+            }
         }
 
         self.scene.update_world();
@@ -545,7 +580,7 @@ impl AtomDemo {
         self.cloud.time_seconds = self.crystal.steps as f32 * STEP_PS;
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.cloud.encode(
+        self.cloud.encode_timed(
             &self.queue,
             &mut encoder,
             CloudEncode {
@@ -554,6 +589,7 @@ impl AtomDemo {
                 width,
                 height,
             },
+            self.timer.as_mut(),
         )?;
         self.cloud.request_stats(&mut encoder);
 
@@ -579,6 +615,7 @@ impl AtomDemo {
         let logical = self.opts.logical_particles();
         let snap = devtools::AtomSnapshot {
             scene: &self.scene,
+            time: self.time,
             camera: self.camera,
             view: &self.view,
             crystal: &self.crystal,
@@ -589,11 +626,7 @@ impl AtomDemo {
             wall_ms: s.mean_ms,
             cpu_ms,
         };
-        let was_paused = self.paused;
-        self.dt_bridge.poll_and_publish(&mut self.paused, &snap);
-        if self.paused != was_paused {
-            self.worker.paused.store(self.paused, Ordering::Relaxed);
-        }
+        self.dt_bridge.publish(self.paused, &snap);
         Ok(())
     }
 
@@ -723,8 +756,33 @@ pub fn run_headless(opts: Options) -> Result<()> {
     }
     demo.device.poll(w::PollType::wait_indefinitely())?;
     demo.paused = demo.opts.frozen;
+    let mut det_tddft = if !demo.opts.frozen && output.is_some() {
+        let mut app = App::with_schedule(Schedule::new(
+            Duration::from_secs_f64(1.0 / 60.0),
+            Duration::from_millis(120),
+            2,
+        ));
+        app.world
+            .resources
+            .insert(TddftWorker::initial_atom(demo.opts.element));
+        app.add_plugin(TddftAtomPlugin);
+        Some((app, 0u64))
+    } else {
+        None
+    };
+    let fixed_dt = Duration::from_secs_f64(1.0 / 60.0);
     let t0 = Instant::now();
-    for _ in 0..total {
+    for frame_idx in 0..total {
+        if let Some((app, step)) = &mut det_tddft
+            && frame_idx % 4 == 0
+        {
+            app.step(fixed_dt);
+            *step += 1;
+            if let Some(atom) = app.world.resources.get::<TddftAtom>() {
+                let cloud = pack_atom_cloud(atom, demo.opts.lod_density, Vec::new());
+                demo.set_cloud((*step, cloud));
+            }
+        }
         demo.draw(&view, WIDTH, HEIGHT, false)?;
     }
     demo.device.poll(w::PollType::wait_indefinitely())?;

@@ -3,7 +3,7 @@
 
 #[cfg(feature = "hdr")]
 use crate::SunLight;
-use glam::Vec3;
+use glam::{Vec2, Vec3, Vec4};
 
 #[cfg(feature = "clustered-lights")]
 use crate::cluster::{LocalLight, evaluate_local_attenuation};
@@ -50,6 +50,16 @@ pub fn eval_brdf_split(surface: &SurfacePoint, l: Vec3) -> (Vec3, Vec3) {
     (diffuse, specular)
 }
 
+/// Karis analytical GGX split-sum directional albedo fit (`F0 * ab.x + ab.y`).
+#[inline]
+pub fn env_brdf_approx(nv: f32, rough: f32) -> Vec2 {
+    let c0 = Vec4::new(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = Vec4::new(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
+    (Vec2::new(-1.04, 1.04) * a004 + Vec2::new(r.z, r.w)).clamp(Vec2::ZERO, Vec2::ONE)
+}
+
 /// Evaluate orthogonal direct/indirect split on CPU (matching `forward_lit.wesl`).
 #[cfg(feature = "hdr")]
 pub fn shade_surface_split(
@@ -79,11 +89,17 @@ pub fn shade_surface_split(
     }
 
     let bn = bent_normal.try_normalize().unwrap_or(surface.normal);
-    let hemi = sun.ground.lerp(sun.sky, bn.y * 0.5 + 0.5);
+    let rough = surface.roughness.clamp(0.08, 1.0);
+    let nv = surface.normal.dot(surface.view_dir).max(0.001);
+    let ab = env_brdf_approx(nv, rough);
     let f0 = Vec3::splat(0.04).lerp(surface.base_color, surface.metallic.clamp(0.0, 1.0));
+    let f_env = (f0 * ab.x + Vec3::splat(ab.y)).clamp(Vec3::ZERO, Vec3::ONE);
     let albedo = surface.base_color * (1.0 - surface.metallic.clamp(0.0, 1.0));
-    split.indirect_diffuse = hemi * albedo * (Vec3::ONE - f0);
-    split.indirect_specular = hemi * f0 * (1.0 - 0.5 * surface.roughness.clamp(0.08, 1.0));
+    let r_dir = (-surface.view_dir).reflect(bn);
+    let hemi_diff = sun.ground.lerp(sun.sky, bn.y * 0.5 + 0.5);
+    let hemi_spec = sun.ground.lerp(sun.sky, r_dir.y * 0.5 + 0.5);
+    split.indirect_diffuse = hemi_diff * albedo * (Vec3::ONE - f_env);
+    split.indirect_specular = hemi_spec * f_env;
     split
 }
 

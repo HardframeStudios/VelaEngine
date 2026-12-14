@@ -24,9 +24,9 @@ pub struct CascadeConfig {
     pub normal_bias: f32,
     /// Minimum tangential offset expressed in cascade shadow texels.
     pub texel_normal_bias: f32,
-    /// Constant Reverse-Z receiver depth bias.
+    /// Receiver depth bias expressed in shadow texels (converted per-cascade to NDC).
     pub receiver_depth_bias: f32,
-    /// Filter width multiplier in shadow texels for the 4-tap bilinear tent kernel.
+    /// Filter width multiplier in shadow texels (`<= 1.15`: 4-tap 3x3 tent, `> 1.15`: 9-tap 5x5 tent).
     pub pcf_radius_texels: f32,
 }
 
@@ -41,7 +41,7 @@ impl Default for CascadeConfig {
             caster_back_distance: 360.0,
             normal_bias: 0.0032,
             texel_normal_bias: 1.35,
-            receiver_depth_bias: 0.00035,
+            receiver_depth_bias: 1.5,
             pcf_radius_texels: 1.4,
         }
     }
@@ -232,9 +232,10 @@ pub fn build_snapped_slice(
     );
     let sun_dir = params.basis.z_axis;
     let back = params.caster_back_distance.max(radius * 2.0);
+    let step_z = (texel_size * 16.0).max(0.25);
     let near = 0.05_f32;
-    let far = 2.0 * radius + back + near;
-    let eye_light = snapped_center + sun_dir * (radius + back + near);
+    let far = 2.0 * radius + back + near + step_z;
+    let eye_light = snapped_center + sun_dir * (radius + back + near + 0.5 * step_z);
     let view = Mat4::from(Affine3A::from_mat3_translation(params.basis, eye_light).inverse());
     let inv_span = 1.0 / (far - near);
     let proj = Mat4::from_cols(
@@ -259,8 +260,8 @@ pub fn build_snapped_slice(
         raw_far,
         fade_plane,
         fade_length,
-        min_z_ls: center_ls.z - radius,
-        max_z_ls: center_ls.z + radius + back,
+        min_z_ls: center_ls.z - radius - 0.5 * step_z,
+        max_z_ls: center_ls.z + radius + back + 0.5 * step_z,
     }
 }
 

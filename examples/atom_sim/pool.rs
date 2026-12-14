@@ -1,6 +1,6 @@
-//! Persistent multi-core worker pool and 3D Hartree atomic-unit PDE / Bohmian kernels.
+//! Persistent multi-core worker pool and 3D Hartree atomic-unit PDE / sampling kernels.
 use std::{
-    f32::consts::TAU,
+    f32::consts::{PI, TAU},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
 };
@@ -14,7 +14,8 @@ pub const WAVE_CELLS: usize = NUM_ORBITALS * GRID_CELLS;
 
 /// 3D Kohn-Sham grid half-extent in true Hartree Bohr radii (a_0 = 1, ħ = m_e = e = 1).
 pub const BOHR_HALF: f32 = 27.0;
-pub const BOHR_MAX: f32 = 25.8;
+/// Outer visual mapping radius calibrated to the converged 4-orbital valence ground state.
+pub const BOHR_MAX: f32 = 10.5;
 pub const WORLD_RADIUS: f32 = 3.06;
 pub const NUCLEAR_CAVITY_WORLD: f32 = 0.22;
 pub const RADIAL_GAMMA: f32 = 0.75;
@@ -25,7 +26,7 @@ pub const POISSON_SWEEPS: usize = 6;
 
 /// Monte Carlo samples of a normalized density, not individual electrons.
 pub const DENSITY_SAMPLES: usize = 14_336;
-/// Filled noble-gas valence shell: two electrons each in s, px, py, pz.
+/// Filled noble-gas valence shell: equal weights across s, px, py, pz orbitals.
 pub const OCCUPATIONS: [f32; NUM_ORBITALS] = [0.25; NUM_ORBITALS];
 
 #[derive(Clone, Copy, Debug)]
@@ -91,12 +92,11 @@ pub fn bohr_to_world(pos_bohr: Vec3) -> Vec3 {
 /// Radial compensation for display brightness only. Sampling uses the raw density.
 #[inline]
 pub fn shell_balance(r_bohr: f32) -> f32 {
-    1.0 + 0.085 * r_bohr * r_bohr
+    1.0 + 0.45 * r_bohr * r_bohr
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ElectronState {
-    pub prev_world: Vec3,
     pub pos_bohr: Vec3,
     pub world_pos: Vec3,
     pub density: f32,
@@ -105,48 +105,79 @@ pub struct ElectronState {
 
 #[derive(Clone, Copy, Debug)]
 pub struct NucleonBody {
-    pub prev_pos: Vec3,
     pub pos: Vec3,
     pub vel: Vec3,
     pub force: Vec3,
     pub is_proton: bool,
 }
 
+/// Sendable raw pointer to a uniquely-owned `Vec<f32>` grid written across disjoint Z-slabs.
+#[derive(Clone, Copy)]
+pub struct MutFieldPtr(pub *mut f32);
+// SAFETY: Callers verify unique ownership (`Arc::get_mut`) before dispatching jobs, assign
+// strictly disjoint Z-slabs (and opposite-parity neighbors in Red-Black SOR) to each worker,
+// and block on every worker's `replies.recv()` completion before reading or mutating the buffer.
+unsafe impl Send for MutFieldPtr {}
+
+impl MutFieldPtr {
+    /// # Safety
+    /// `index` must lie inside the caller's uniquely owned Z-slab within the target allocation.
+    #[inline]
+    pub unsafe fn read(self, index: usize) -> f32 {
+        // SAFETY: delegated to caller's bounds and synchronization invariant.
+        unsafe { *self.0.add(index) }
+    }
+
+    /// # Safety
+    /// `index` must lie inside the caller's exclusive Z-slab write range.
+    #[inline]
+    pub unsafe fn write(self, index: usize, value: f32) {
+        // SAFETY: delegated to caller's disjoint Z-slab write invariant.
+        unsafe { *self.0.add(index) = value }
+    }
+}
+
 pub enum WorkerJob {
-    Poisson {
-        worker_id: usize,
+    RedBlackSor {
         z_start: usize,
         z_end: usize,
+        color: usize,
         four_pi_dx2: f32,
         omega: f32,
+        phi: MutFieldPtr,
+        rho: Arc<Vec<f32>>,
+    },
+    KohnShamPotential {
+        z_start: usize,
+        z_end: usize,
+        cm_bohr: Vec3,
+        quad: [f32; 6],
+        em_field_au: Vec3,
         phi: Arc<Vec<f32>>,
         rho: Arc<Vec<f32>>,
-        out: Vec<f32>,
+        v_ks: MutFieldPtr,
     },
     HamiltonianStep {
-        worker_id: usize,
         z_start: usize,
         z_end: usize,
         dt_signed: f32,
         imaginary_time: bool,
         kin_coeff: f32,
-        target: Arc<Vec<f32>>,
+        target: MutFieldPtr,
         source: Arc<Vec<f32>>,
         v_ks: Arc<Vec<f32>>,
-        out: Vec<f32>,
     },
     DensityCurrent {
-        worker_id: usize,
         z_start: usize,
         z_end: usize,
         inv_2dx: f32,
         psi_re: Arc<Vec<f32>>,
         psi_im: Arc<Vec<f32>>,
-        out_rho: Vec<f32>,
-        out_vis: Vec<f32>,
-        out_jx: Vec<f32>,
-        out_jy: Vec<f32>,
-        out_jz: Vec<f32>,
+        out_rho: MutFieldPtr,
+        out_vis: MutFieldPtr,
+        out_jx: MutFieldPtr,
+        out_jy: MutFieldPtr,
+        out_jz: MutFieldPtr,
     },
     Electrons {
         worker_id: usize,
@@ -162,25 +193,9 @@ pub enum WorkerJob {
 }
 
 pub enum WorkerDone {
-    Poisson {
-        worker_id: usize,
-        z_start: usize,
-        out: Vec<f32>,
-    },
-    HamiltonianStep {
-        worker_id: usize,
-        z_start: usize,
-        out: Vec<f32>,
-    },
+    Ack,
     DensityCurrent {
-        worker_id: usize,
-        z_start: usize,
         max_vis: f32,
-        out_rho: Vec<f32>,
-        out_vis: Vec<f32>,
-        out_jx: Vec<f32>,
-        out_jy: Vec<f32>,
-        out_jz: Vec<f32>,
     },
     Electrons {
         worker_id: usize,
@@ -188,17 +203,15 @@ pub enum WorkerDone {
     },
 }
 
-pub type DcSlab = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
-
 pub struct WorkerPool {
     pub count: usize,
     pub senders: Vec<mpsc::Sender<WorkerJob>>,
     pub replies: mpsc::Receiver<WorkerDone>,
     pub handles: Vec<JoinHandle<()>>,
+    /// Interior Z-slabs partitioning `1..(GRID - 1)`.
     pub z_ranges: Vec<(usize, usize)>,
-    pub poisson_slabs: Vec<Vec<f32>>,
-    pub wave_slabs: Vec<Vec<f32>>,
-    pub dc_slabs: Vec<DcSlab>,
+    /// Full Z-slabs partitioning `0..GRID`.
+    pub full_z_ranges: Vec<(usize, usize)>,
 }
 
 impl Drop for WorkerPool {
@@ -218,25 +231,18 @@ impl WorkerPool {
         let mut senders = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count);
         let mut z_ranges = Vec::with_capacity(count);
-        let mut poisson_slabs = Vec::with_capacity(count);
-        let mut wave_slabs = Vec::with_capacity(count);
-        let mut dc_slabs = Vec::with_capacity(count);
+        let mut full_z_ranges = Vec::with_capacity(count);
 
         let per = interior.div_ceil(count);
+        let full_per = GRID.div_ceil(count);
         for wid in 0..count {
             let z0 = (1 + wid * per).min(GRID - 1);
             let z1 = (z0 + per).min(GRID - 1);
-            let cells = (z1 - z0) * GRID_SLICE;
             z_ranges.push((z0, z1));
-            poisson_slabs.push(vec![0.0; cells]);
-            wave_slabs.push(vec![0.0; NUM_ORBITALS * cells]);
-            dc_slabs.push((
-                vec![0.0; cells],
-                vec![0.0; cells],
-                vec![0.0; cells],
-                vec![0.0; cells],
-                vec![0.0; cells],
-            ));
+
+            let fz0 = (wid * full_per).min(GRID);
+            let fz1 = (fz0 + full_per).min(GRID);
+            full_z_ranges.push((fz0, fz1));
 
             let (tx, rx) = mpsc::channel::<WorkerJob>();
             let reply = done_tx.clone();
@@ -256,54 +262,100 @@ impl WorkerPool {
             replies,
             handles,
             z_ranges,
-            poisson_slabs,
-            wave_slabs,
-            dc_slabs,
+            full_z_ranges,
         }
     }
 }
 
 pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
     match job {
-        WorkerJob::Poisson {
-            worker_id,
+        WorkerJob::RedBlackSor {
             z_start,
             z_end,
+            color,
             four_pi_dx2,
             omega,
             phi,
             rho,
-            mut out,
         } => {
             let keep = 1.0 - omega;
             let scale = omega * (1.0 / 6.0);
             for iz in z_start..z_end {
-                let dz = iz - z_start;
                 for iy in 1..(GRID - 1) {
-                    let l_row = dz * GRID_SLICE + iy * GRID;
                     let g_row = iz * GRID_SLICE + iy * GRID;
-                    out[l_row] = 0.0;
-                    out[l_row + GRID - 1] = 0.0;
-                    for ix in 1..(GRID - 1) {
+                    let ix_start = 1 + ((1 + iy + iz + color) & 1);
+                    let mut ix = ix_start;
+                    while ix < GRID - 1 {
                         let g = g_row + ix;
-                        let nbr = phi[g - 1]
-                            + phi[g + 1]
-                            + phi[g - GRID]
-                            + phi[g + GRID]
-                            + phi[g - GRID_SLICE]
-                            + phi[g + GRID_SLICE];
-                        out[l_row + ix] = keep * phi[g] + scale * (nbr + four_pi_dx2 * rho[g]);
+                        // SAFETY: all 6 stencil neighbors have parity `color ^ 1` and are read-only
+                        // during this color sweep; `g` lies inside our exclusive Z-slab.
+                        unsafe {
+                            let nbr = phi.read(g - 1)
+                                + phi.read(g + 1)
+                                + phi.read(g - GRID)
+                                + phi.read(g + GRID)
+                                + phi.read(g - GRID_SLICE)
+                                + phi.read(g + GRID_SLICE);
+                            let cur = phi.read(g);
+                            phi.write(g, keep * cur + scale * (nbr + four_pi_dx2 * rho[g]));
+                        }
+                        ix += 2;
                     }
                 }
             }
-            WorkerDone::Poisson {
-                worker_id,
-                z_start,
-                out,
+            WorkerDone::Ack
+        }
+        WorkerJob::KohnShamPotential {
+            z_start,
+            z_end,
+            cm_bohr,
+            quad,
+            em_field_au,
+            phi,
+            rho,
+            v_ks,
+        } => {
+            let [qxx, qyy, qzz, qxy, qxz, qyz] = quad;
+            let slater_cx = 0.30 * (3.0 / PI).cbrt();
+            let has_field = em_field_au.length_squared() > 0.0;
+            const WALL_R2: f32 = 23.5 * 23.5;
+
+            for iz in z_start..z_end {
+                for iy in 0..GRID {
+                    let row = iz * GRID_SLICE + iy * GRID;
+                    for ix in 0..GRID {
+                        let p = index_to_bohr(ix, iy, iz);
+                        let d = p - cm_bohr;
+                        let r2 = d.length_squared();
+                        let soft2 = r2 + 0.85 * 0.85;
+                        let inv_soft = 1.0 / soft2.sqrt();
+                        let rq = d.x * d.x * qxx
+                            + d.y * d.y * qyy
+                            + d.z * d.z * qzz
+                            + 2.0 * (d.x * d.y * qxy + d.x * d.z * qxz + d.y * d.z * qyz);
+                        let inv_soft2 = inv_soft * inv_soft;
+                        let inv_soft5 = inv_soft2 * inv_soft2 * inv_soft;
+                        let v_nuc = -1.16 * inv_soft - 0.85 * rq * inv_soft5;
+                        let v_wall = if r2 > WALL_R2 {
+                            let wall_u = (r2.sqrt() - 23.5) * (1.0 / 3.5);
+                            let u2 = wall_u * wall_u;
+                            1.6 * u2 * u2
+                        } else {
+                            0.0
+                        };
+                        let g = row + ix;
+                        let v_hx = 0.14 * phi[g] - slater_cx * rho[g].max(0.0).cbrt();
+                        let v_laser = if has_field { p.dot(em_field_au) } else { 0.0 };
+                        // SAFETY: `g` belongs exclusively to this worker's `[z_start..z_end)` slab.
+                        unsafe {
+                            v_ks.write(g, (v_nuc + v_wall + v_hx + v_laser).clamp(-2.0, 2.0));
+                        }
+                    }
+                }
             }
+            WorkerDone::Ack
         }
         WorkerJob::HamiltonianStep {
-            worker_id,
             z_start,
             z_end,
             dt_signed,
@@ -312,17 +364,11 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
             target,
             source,
             v_ks,
-            mut out,
         } => {
-            let slab_cells = (z_end - z_start) * GRID_SLICE;
-            out.fill(0.0);
             for orb in 0..NUM_ORBITALS {
                 let g_base = orb * GRID_CELLS;
-                let l_base = orb * slab_cells;
                 for iz in z_start..z_end {
-                    let dz = iz - z_start;
                     for iy in 1..(GRID - 1) {
-                        let l_row = l_base + dz * GRID_SLICE + iy * GRID;
                         let g_row = g_base + iz * GRID_SLICE + iy * GRID;
                         let v_row = iz * GRID_SLICE + iy * GRID;
                         for ix in 1..(GRID - 1) {
@@ -336,47 +382,39 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                                 + source[g + GRID_SLICE]
                                 - 6.0 * sc;
                             let h_psi = -kin_coeff * lap + v_ks[v_row + ix] * sc;
-                            out[l_row + ix] = if imaginary_time {
-                                sc - dt_signed * h_psi
-                            } else {
-                                target[g] + dt_signed * h_psi
-                            };
+                            // SAFETY: `g` lies inside our exclusive Z-slab of `target`, and `target`
+                            // is never aliased with `source` (separate `psi_re`/`psi_im` or `wave_scratch`).
+                            unsafe {
+                                let next = if imaginary_time {
+                                    sc - dt_signed * h_psi
+                                } else {
+                                    target.read(g) + dt_signed * h_psi
+                                };
+                                target.write(g, next);
+                            }
                         }
                     }
                 }
             }
-            WorkerDone::HamiltonianStep {
-                worker_id,
-                z_start,
-                out,
-            }
+            WorkerDone::Ack
         }
         WorkerJob::DensityCurrent {
-            worker_id,
             z_start,
             z_end,
             inv_2dx,
             psi_re,
             psi_im,
-            mut out_rho,
-            mut out_vis,
-            mut out_jx,
-            mut out_jy,
-            mut out_jz,
+            out_rho,
+            out_vis,
+            out_jx,
+            out_jy,
+            out_jz,
         } => {
-            out_rho.fill(0.0);
-            out_vis.fill(0.0);
-            out_jx.fill(0.0);
-            out_jy.fill(0.0);
-            out_jz.fill(0.0);
             let mut max_vis = 1e-9_f32;
             for iz in z_start..z_end {
-                let dz = iz - z_start;
                 for iy in 1..(GRID - 1) {
-                    let l_row = dz * GRID_SLICE + iy * GRID;
                     let v_row = iz * GRID_SLICE + iy * GRID;
                     for ix in 1..(GRID - 1) {
-                        let li = l_row + ix;
                         let vi = v_row + ix;
                         let r_bohr = index_to_bohr(ix, iy, iz).length();
                         let sb = shell_balance(r_bohr);
@@ -400,27 +438,21 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
                             cz += f * (pr * gpi_z - pi * gpr_z);
                         }
                         let vis = d_sum * sb;
-                        out_rho[li] = d_sum;
-                        out_vis[li] = vis;
-                        out_jx[li] = cx;
-                        out_jy[li] = cy;
-                        out_jz[li] = cz;
+                        // SAFETY: `vi` belongs exclusively to this worker's `[z_start..z_end)` slab.
+                        unsafe {
+                            out_rho.write(vi, d_sum);
+                            out_vis.write(vi, vis);
+                            out_jx.write(vi, cx);
+                            out_jy.write(vi, cy);
+                            out_jz.write(vi, cz);
+                        }
                         if vis > max_vis {
                             max_vis = vis;
                         }
                     }
                 }
             }
-            WorkerDone::DensityCurrent {
-                worker_id,
-                z_start,
-                max_vis,
-                out_rho,
-                out_vis,
-                out_jx,
-                out_jy,
-                out_jz,
-            }
+            WorkerDone::DensityCurrent { max_vis }
         }
         WorkerJob::Electrons {
             worker_id,
@@ -437,7 +469,6 @@ pub fn run_worker_job(job: WorkerJob) -> WorkerDone {
             let inv_peak = 1.0 / vis_peak.max(1e-9);
             let stride = (0.24 * dt_au).sqrt();
             for e in &mut shard {
-                e.prev_world = e.world_pos;
                 let sample = |field: &[f32]| sample_scalar_trilinear(e.pos_bohr, inv_dx, field);
                 let current = Vec3::new(sample(&jx), sample(&jy), sample(&jz));
                 // Advect by the probability current, then locally resample with a

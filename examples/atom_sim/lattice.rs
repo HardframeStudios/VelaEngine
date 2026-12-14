@@ -200,6 +200,44 @@ impl Crystal {
         }
     }
 
+    /// Run a brief velocity-rescaled equilibration burst so kinetic and potential energy
+    /// partition across lattice modes before microcanonical integration begins.
+    pub fn equilibrate(&mut self, kelvin: f32) {
+        if self.degrees_of_freedom() == 0 || kelvin <= 0.0 {
+            return;
+        }
+        for _ in 0..3 {
+            for _ in 0..15 {
+                self.step();
+            }
+            remove_mean(&mut self.velocities);
+            if self.positions.len() > 2 {
+                let mut inertia = Mat3::ZERO;
+                let mut angular = Vec3::ZERO;
+                for (&p, &v) in self.positions.iter().zip(&self.velocities) {
+                    angular += p.cross(v);
+                    inertia += Mat3::IDENTITY * p.length_squared()
+                        - Mat3::from_cols(p * p.x, p * p.y, p * p.z);
+                }
+                let det = inertia.determinant();
+                if det.is_finite() && det.abs() > 1e-8 {
+                    let omega = inertia.inverse() * angular;
+                    for (&p, v) in self.positions.iter().zip(&mut self.velocities) {
+                        *v -= omega.cross(p);
+                    }
+                }
+            }
+            let cur_t = self.temperature();
+            if cur_t > 1e-6 {
+                let scale = (kelvin / cur_t).sqrt();
+                for v in &mut self.velocities {
+                    *v *= scale;
+                }
+            }
+        }
+        self.steps = 0;
+    }
+
     pub fn kinetic(&self) -> f64 {
         0.5 * self
             .velocities

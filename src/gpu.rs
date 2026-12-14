@@ -79,6 +79,11 @@ pub struct Draw {
 pub struct Stream {
     pub buffer: Option<w::Buffer>,
     pub draws: Vec<Draw>,
+    pub uploaded_scene: u32,
+    pub uploaded_graph_epoch: u64,
+    pub uploaded_mesh_epoch: u64,
+    pub uploaded_clip: [[f32; 4]; 4],
+    pub uploaded_count: usize,
 }
 impl Stream {
     pub fn upload(
@@ -88,10 +93,29 @@ impl Stream {
         list: &RenderList,
         cache: &mut HashMap<usize, Buffers>,
     ) {
-        self.draws.clear();
-        if list.instances().is_empty() {
+        let count = list.instances().len();
+        if count == 0 {
+            self.draws.clear();
+            self.uploaded_count = 0;
             return;
         }
+        let clip = list.view_projection().to_cols_array_2d();
+        let unchanged = self.buffer.is_some()
+            && self.uploaded_count == count
+            && self.uploaded_scene == list.scene_id
+            && self.uploaded_graph_epoch == list.graph_epoch
+            && self.uploaded_mesh_epoch == list.mesh_epoch
+            && self.uploaded_clip == clip
+            && self.draws.len() == list.batches().len()
+            && self
+                .draws
+                .iter()
+                .zip(list.batches())
+                .all(|(d, b)| d.key == b.geometry.key() && d.instances == b.instances);
+        if unchanged {
+            return;
+        }
+        self.draws.clear();
         let bytes = bytemuck::cast_slice(list.instances());
         let size = bytes.len() as u64;
         if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
@@ -121,6 +145,11 @@ impl Stream {
                 instances: batch.instances.clone(),
             });
         }
+        self.uploaded_scene = list.scene_id;
+        self.uploaded_graph_epoch = list.graph_epoch;
+        self.uploaded_mesh_epoch = list.mesh_epoch;
+        self.uploaded_clip = clip;
+        self.uploaded_count = count;
     }
     pub fn draw(&self, pass: &mut w::RenderPass<'_>, cache: &HashMap<usize, Buffers>) {
         let Some(instances) = &self.buffer else {
@@ -153,6 +182,8 @@ pub struct Renderer {
     pub casters: Stream,
     /// Whether the last `prepare` received a light view.
     pub shadows: bool,
+    /// Dimension of the square light depth texture in texels.
+    pub shadow_size: u32,
     /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
     /// shadows are switched by `frame.radiance.w`, not by this value.
     pub shadow_bias: f32,
@@ -228,6 +259,7 @@ impl Renderer {
             color: Stream::default(),
             casters: Stream::default(),
             shadows: false,
+            shadow_size: shadow_size.max(1),
             shadow_bias: 0.0008,
             time_seconds: 0.,
         }
@@ -280,7 +312,12 @@ impl Renderer {
             .radiance
             .extend(if self.shadows { 1. } else { 0. })
             .to_array();
-        data[12] = light.sky.extend(0.).to_array();
+        let shadow_texel_per_w = shadow.map_or(0.0, |s| {
+            let p = s.projection_matrix();
+            let scale = p.x_axis.x.abs().min(p.y_axis.y.abs()).max(1e-6);
+            2.0 / (scale * self.shadow_size.max(1) as f32)
+        });
+        data[12] = light.sky.extend(shadow_texel_per_w).to_array();
         data[13] = light.ground.extend(0.).to_array();
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
         Ok(())
@@ -471,8 +508,30 @@ pub fn pipeline(
     })
 }
 
+/// Select a cross-platform surface present mode (`Fifo` with vsync, `Immediate`/`Mailbox`/`AutoNoVsync` unlocked).
+pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
+    if vsync {
+        if modes.contains(&w::PresentMode::Fifo) {
+            return w::PresentMode::Fifo;
+        }
+    } else {
+        for pref in [
+            w::PresentMode::Immediate,
+            w::PresentMode::Mailbox,
+            w::PresentMode::AutoNoVsync,
+        ] {
+            if modes.contains(&pref) {
+                return pref;
+            }
+        }
+    }
+    modes.first().copied().unwrap_or(w::PresentMode::Fifo)
+}
+
 #[path = "gpu_cloud.rs"]
 pub mod cloud;
+#[path = "gpu_cloud_layouts.rs"]
+pub mod cloud_layouts;
 pub use cloud::{
     CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFrame,
     CloudRenderer, CloudStats,

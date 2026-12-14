@@ -144,6 +144,7 @@ pub struct GardenDemo {
     pub pitch: f32,
     pub paused: bool,
     pub last: Option<Instant>,
+    pub time: Time,
     pub present_label: String,
     pub status: String,
     pub dt_bridge: devtools::GardenDevtools,
@@ -183,11 +184,12 @@ impl GardenDemo {
             view: RenderList::new(),
             settings,
             frames: FrameTimes::default(),
-            cam_pos: Vec3::new(-14.5, 5.2, 16.5),
-            yaw: -0.58,
-            pitch: -0.11,
+            cam_pos: Vec3::new(-12.6, 5.5, 17.6),
+            yaw: -0.52,
+            pitch: -0.12,
             paused,
             last: None,
+            time: Time::default(),
             present_label: "Headless".into(),
             status: String::with_capacity(512),
             dt_bridge,
@@ -230,12 +232,41 @@ impl GardenDemo {
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
         self.frames.record(wall);
-        let dt = if self.paused {
+        self.time.frame += 1;
+        self.time.delta = wall;
+        self.time.elapsed += wall;
+
+        let (step_once, edited) = self
+            .dt_bridge
+            .poll_command(&mut self.world.scene, &mut self.paused);
+        if let Some(id) = edited {
+            if id == self.world.camera
+                && let Ok(tr) = self.world.scene.transform(id)
+            {
+                self.cam_pos = tr.position;
+                let fwd = (tr.rotation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+                self.pitch = fwd.y.clamp(-0.99, 0.99).asin();
+                self.yaw = (-fwd.x).atan2(-fwd.z);
+            }
+            if self
+                .world
+                .scene
+                .get::<Mesh>(id)
+                .is_some_and(|m| m.static_caster)
+            {
+                self.extractor.invalidate_static_shadows();
+            }
+        }
+
+        let dt = if step_once {
+            1.0 / 60.0
+        } else if self.paused {
             0.0
         } else {
             wall.as_secs_f32().clamp(0.0, 0.05)
         };
         if dt > 0.0 {
+            self.time.tick += 1;
             step_world(&mut self.world, dt, self.opts.sun_move);
         }
         self.update_camera()?;
@@ -295,10 +326,11 @@ impl GardenDemo {
         self.queue.submit([encoder.finish()]);
 
         self.format_status(extract_ms);
-        self.dt_bridge.poll_and_publish(
-            &mut self.paused,
+        self.dt_bridge.publish(
+            self.paused,
             &devtools::GardenSnapshot {
                 world: &self.world,
+                time: self.time,
                 view: &self.view,
                 settings: &self.settings,
                 telemetry: &self.extractor.telemetry,
@@ -459,7 +491,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
                 opts.cascades,
             );
             println!(
-                "{:<28} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+                "{:<28} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
                 "Stage Config",
                 "CPU ms",
                 "Shd ms",
@@ -470,7 +502,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
                 "Lit ms",
                 "Ton ms",
                 "GPU ms",
-                "Est FPS"
+                "GPU FPS",
+                "Wall FPS"
             );
             let configs: [(&str, u32); 6] = [
                 ("0: LDR No Shadows", 0),
@@ -503,7 +536,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
             for (label, mask) in configs {
                 demo.settings.stages = mask;
                 demo.extractor.invalidate_static_shadows();
-                let (cpu_avg, tm) = measure_config(&mut demo, &view, frames)?;
+                let (cpu_avg, wall_fps, tm) = measure_config(&mut demo, &view, frames)?;
                 let gpu_tot = tm.total_ms().unwrap_or(0.0);
                 let fps = if gpu_tot > 0.01 {
                     1000.0 / gpu_tot
@@ -511,7 +544,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
                     0.0
                 };
                 println!(
-                    "{:<28} {:>7.2} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7.2} {:>7.1}",
+                    "{:<28} {:>7.2} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7.2} {:>8.1} {:>8.1}",
                     label,
                     cpu_avg,
                     fmt_num(tm.shadows_ms),
@@ -523,6 +556,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
                     fmt_num(tm.tonemap_ms),
                     gpu_tot,
                     fps,
+                    wall_fps,
                 );
             }
         } else {
@@ -547,47 +581,56 @@ pub fn measure_config(
     demo: &mut GardenDemo,
     view: &w::TextureView,
     frames: u32,
-) -> Result<(f64, PassTimings)> {
+) -> Result<(f64, f64, PassTimings)> {
     // Warm up static shadow cache + shader pipelines at sustained GPU boost clock.
     for _ in 0..12 {
         demo.draw(view, WIDTH, HEIGHT)?;
         let _ = demo.device.poll(w::PollType::Poll);
     }
     let _ = demo.device.poll(w::PollType::wait_indefinitely());
-    let _ = demo.pipeline.renderer.poll_timings();
+    let mut last_seq = demo.pipeline.renderer.poll_timings().sample_seq;
 
     let mut cpu_sum = 0.0;
     let mut samples = 0u32;
     let mut acc = [0.0_f64; 7];
     let mut cnt = [0u32; 7];
+    let mut record_sample = |tm: PassTimings| {
+        if tm.sample_seq == last_seq || tm.total_ms().is_none() {
+            return;
+        }
+        last_seq = tm.sample_seq;
+        let vals = [
+            tm.shadows_ms,
+            tm.prepass_ms,
+            tm.light_grid_ms,
+            tm.gtao_ms,
+            tm.contact_ms,
+            tm.lighting_ms,
+            tm.tonemap_ms,
+        ];
+        for (i, v) in vals.into_iter().enumerate() {
+            if let Some(ms) = v {
+                acc[i] += ms;
+                cnt[i] += 1;
+            }
+        }
+    };
+
     let n = frames.max(90);
+    let wall_start = Instant::now();
     for _ in 0..n {
         cpu_sum += demo.draw(view, WIDTH, HEIGHT)?;
         let _ = demo.device.poll(w::PollType::Poll);
-        let tm = demo.extractor.telemetry.timings;
-        if tm.total_ms().is_some() {
-            let vals = [
-                tm.shadows_ms,
-                tm.prepass_ms,
-                tm.light_grid_ms,
-                tm.gtao_ms,
-                tm.contact_ms,
-                tm.lighting_ms,
-                tm.tonemap_ms,
-            ];
-            for (i, v) in vals.into_iter().enumerate() {
-                if let Some(ms) = v {
-                    acc[i] += ms;
-                    cnt[i] += 1;
-                }
-            }
-        }
+        record_sample(demo.extractor.telemetry.timings);
         samples += 1;
     }
     let _ = demo.device.poll(w::PollType::wait_indefinitely());
+    record_sample(demo.pipeline.renderer.poll_timings());
+    let wall_fps = samples as f64 / wall_start.elapsed().as_secs_f64().max(1e-9);
     let avg = |i: usize| (cnt[i] > 0).then(|| acc[i] / cnt[i] as f64);
     Ok((
         cpu_sum / samples.max(1) as f64,
+        wall_fps,
         PassTimings {
             shadows_ms: avg(0),
             prepass_ms: avg(1),
@@ -596,6 +639,7 @@ pub fn measure_config(
             contact_ms: avg(4),
             lighting_ms: avg(5),
             tonemap_ms: avg(6),
+            sample_seq: last_seq,
         },
     ))
 }

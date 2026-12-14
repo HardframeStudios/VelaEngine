@@ -8,6 +8,7 @@
 
 import package::common::{
     ao_multibounce,
+    env_brdf_approx,
     eval_pbr_split,
     specular_ao,
     tonemap,
@@ -35,6 +36,7 @@ struct LitFrame {
     cascade_fade_plane: vec4f,
     cascade_fade_inv: vec4f,
     cascade_texel: vec4f,
+    cascade_depth_bias: vec4f,
     view_z_row: vec4f,
     eye: vec4f,           // xyz = eye, w = exposure
     parallel: vec4f,      // xyz = parallel view dir, w = is_ortho
@@ -77,7 +79,15 @@ struct Input {
     @location(6) glow: vec4f,
 }
 
-struct Fragment {
+struct LitVsOut {
+    @invariant @builtin(position) clip: vec4f,
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) @interpolate(flat) base: vec4f,
+    @location(3) @interpolate(flat) glow: vec4f,
+}
+
+struct LitFsIn {
     @builtin(position) clip: vec4f,
     @location(0) p: vec3f,
     @location(1) n: vec3f,
@@ -85,14 +95,14 @@ struct Fragment {
     @location(3) @interpolate(flat) glow: vec4f,
 }
 
-@vertex fn vertex(i: Input) -> Fragment {
+@vertex fn vertex(i: Input) -> LitVsOut {
     let p4 = vec4f(i.p, 1.0);
     let world = vec3f(dot(i.a, p4), dot(i.b, p4), dot(i.c, p4));
     let x = cross(i.b.xyz, i.c.xyz);
     let y = cross(i.c.xyz, i.a.xyz);
     let z = cross(i.a.xyz, i.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, i.a.xyz));
-    return Fragment(frame.clip * vec4f(world, 1.0), world, n, i.base, i.glow);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, i.base, i.glow);
 }
 
 fn select_cascade(view_depth: f32, count: u32) -> u32 {
@@ -122,8 +132,54 @@ fn tent4_static(base: vec2f, off0: vec2f, off1: vec2f, w0: vec2f, w1: vec2f, lay
     return ((w0.x * s00 + w1.x * s10) * w0.y + (w0.x * s01 + w1.x * s11) * w1.y) * 0.0625;
 }
 
-// 4-tap hardware-bilinear separable tent PCF: computes an exact 4x4 continuous
-// quadratic tent shadow filter in only 4 comparison texture fetches.
+fn tent9_active(
+    base: vec2f,
+    off0: vec2f,
+    off1: vec2f,
+    off2: vec2f,
+    w0: vec2f,
+    w1: vec2f,
+    w2: vec2f,
+    layer: i32,
+    ref_z: f32,
+) -> f32 {
+    let r0 = w0.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off0.x, off0.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off1.x, off0.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off2.x, off0.y), layer, ref_z);
+    let r1 = w0.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off0.x, off1.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off1.x, off1.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off2.x, off1.y), layer, ref_z);
+    let r2 = w0.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off0.x, off2.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off1.x, off2.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(shadow_array, shadow_sampler, base + vec2f(off2.x, off2.y), layer, ref_z);
+    return (w0.y * r0 + w1.y * r1 + w2.y * r2) * (1.0 / 81.0);
+}
+
+fn tent9_static(
+    base: vec2f,
+    off0: vec2f,
+    off1: vec2f,
+    off2: vec2f,
+    w0: vec2f,
+    w1: vec2f,
+    w2: vec2f,
+    layer: i32,
+    ref_z: f32,
+) -> f32 {
+    let r0 = w0.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off0.x, off0.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off1.x, off0.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off2.x, off0.y), layer, ref_z);
+    let r1 = w0.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off0.x, off1.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off1.x, off1.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off2.x, off1.y), layer, ref_z);
+    let r2 = w0.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off0.x, off2.y), layer, ref_z)
+        + w1.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off1.x, off2.y), layer, ref_z)
+        + w2.x * textureSampleCompareLevel(static_shadow_array, shadow_sampler, base + vec2f(off2.x, off2.y), layer, ref_z);
+    return (w0.y * r0 + w1.y * r1 + w2.y * r2) * (1.0 / 81.0);
+}
+
+// Exact hardware-bilinear separable Castaño tent PCF: 4-tap 3x3 (spread <= 1.15)
+// or 9-tap 5x5 (spread > 1.15) with strictly 1-texel-unit offsets for C0 monotonicity.
 fn sample_cascade_tent4(world_p: vec3f, n: vec3f, nl: f32, cam_dist: f32, cascade: u32) -> f32 {
     let texel_world = frame.cascade_texel[cascade];
     let dist_bias = max(0.0002, frame.sky.w * cam_dist * frame.shadow_tuning.z);
@@ -145,7 +201,7 @@ fn sample_cascade_tent4(world_p: vec3f, n: vec3f, nl: f32, cam_dist: f32, cascad
     }
 
     let uv = ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5);
-    let ref_z = min(ndc.z + frame.shadow_tuning.x, 1.0);
+    let ref_z = min(ndc.z + frame.cascade_depth_bias[cascade], 1.0);
 
     let size = frame.shadow_tuning.w;
     let inv_size = frame.radiance.w;
@@ -153,22 +209,40 @@ fn sample_cascade_tent4(world_p: vec3f, n: vec3f, nl: f32, cam_dist: f32, cascad
     let f = fract(tc);
     let base_center = (floor(tc) + vec2f(0.5)) * inv_size;
 
-    let w0 = vec2f(3.0) - 2.0 * f;
-    let w1 = vec2f(1.0) + 2.0 * f;
     let spread = frame.shadow_tuning.y * max(frame.sun.w, 0.25);
-    let off0 = (-(vec2f(1.0) - f) / w0) * (spread * inv_size);
-    let off1 = (vec2f(1.0) + f / w1) * (spread * inv_size);
-
     let layer = i32(cascade);
-    if (frame.flags.x & STAGE_SHADOW_CACHE) != 0u {
-        let vis_static = tent4_static(base_center, off0, off1, w0, w1, layer, ref_z);
-        let has_movable = ((frame.flags.w >> 8u) & (1u << cascade)) != 0u;
+    let use_cache = (frame.flags.x & STAGE_SHADOW_CACHE) != 0u;
+    let has_movable = ((frame.flags.w >> 8u) & (1u << cascade)) != 0u;
+
+    if spread <= 1.15 {
+        let w0 = vec2f(3.0) - 2.0 * f;
+        let w1 = vec2f(1.0) + 2.0 * f;
+        let off0 = (-(vec2f(1.0) - f) / w0) * inv_size;
+        let off1 = (vec2f(1.0) + f / w1) * inv_size;
+        if use_cache {
+            let vis_static = tent4_static(base_center, off0, off1, w0, w1, layer, ref_z);
+            if vis_static > 0.001 && has_movable {
+                return min(vis_static, tent4_active(base_center, off0, off1, w0, w1, layer, ref_z));
+            }
+            return vis_static;
+        }
+        return tent4_active(base_center, off0, off1, w0, w1, layer, ref_z);
+    }
+
+    let w0 = vec2f(3.0) - 2.0 * f;
+    let w1 = vec2f(5.0);
+    let w2 = vec2f(1.0) + 2.0 * f;
+    let off0 = (vec2f(-1.0) - (vec2f(1.0) - f) / w0) * inv_size;
+    let off1 = ((vec2f(2.0) + f) * 0.2) * inv_size;
+    let off2 = (vec2f(2.0) + f / w2) * inv_size;
+    if use_cache {
+        let vis_static = tent9_static(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z);
         if vis_static > 0.001 && has_movable {
-            return min(vis_static, tent4_active(base_center, off0, off1, w0, w1, layer, ref_z));
+            return min(vis_static, tent9_active(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z));
         }
         return vis_static;
     }
-    return tent4_active(base_center, off0, off1, w0, w1, layer, ref_z);
+    return tent9_active(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z);
 }
 
 fn evaluate_csm(world_p: vec3f, n: vec3f, nl: f32, view_depth: f32, cam_dist: f32) -> vec2f {
@@ -212,14 +286,17 @@ fn heatmap_color(norm: f32) -> vec3f {
     return vec3f(r, g, b);
 }
 
-@fragment fn fragment(i: Fragment) -> @location(0) vec4f {
+@fragment fn fragment(i: LitFsIn) -> @location(0) vec4f {
     let metal = clamp(i.base.w, 0.0, 1.0);
     let rough = clamp(abs(i.glow.w), 0.08, 1.0);
     let to_eye = frame.eye.xyz - i.p;
     let cam_dist = length(to_eye);
     let v = select(to_eye / max(cam_dist, 1e-5), frame.parallel.xyz, frame.parallel.w > 0.0);
     let front = normalize(i.n);
-    let n = select(front, -front, dot(front, v) < 0.0);
+    let raw_ng = cross(dpdx(i.p), dpdy(i.p));
+    let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
+    let flip_n = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
+    let n = select(front, -front, flip_n);
     let l_sun = frame.sun.xyz;
     let nl = max(dot(n, l_sun), 0.0);
     let nv = max(dot(n, v), 0.001);
@@ -301,10 +378,13 @@ fn heatmap_color(norm: f32) -> vec3f {
     }
 
     let hemi = mix(frame.ground.rgb, frame.sky.rgb, indirect_n.y * 0.5 + 0.5);
+    let refl = reflect(-v, indirect_n);
+    let env_spec = mix(frame.ground.rgb, frame.sky.rgb, refl.y * 0.5 + 0.5);
+    let env_brdf = env_brdf_approx(nv, rough);
     let diff_ao = ao_multibounce(gtao_vis, albedo);
     let spec_ao = specular_ao(nv, gtao_vis, rough);
     let indirect_diff = hemi * albedo * (vec3f(1.0) - f0) * diff_ao;
-    let indirect_spec = hemi * f0 * (1.0 - 0.5 * rough) * spec_ao;
+    let indirect_spec = env_spec * (f0 * env_brdf.x + vec3f(env_brdf.y)) * spec_ao;
 
     let direct_total = direct_diff + direct_spec;
     let indirect_total = indirect_diff + indirect_spec;

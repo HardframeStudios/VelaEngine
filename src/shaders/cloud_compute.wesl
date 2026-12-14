@@ -1,38 +1,21 @@
 // QAVR v3 Compute Stage:
-// 1. Instance-level frustum culling & stochastic prefix LOD -> 256-particle WorkTiles
+// 1. Instance-level frustum culling & area-conserving stochastic prefix LOD -> 128-particle WorkTiles
 // 2. Indirect workgroup expansion (`dispatch_workgroups_indirect`) over shared templates
-// 3. Unlimited-particle RGB565 + 16-bit IEEE Reverse-Z compute micro-splatting (`<= split_px`)
-//    and world-space macro sphere compaction (`> split_px`) for exact ray-sphere quads.
+// 3. Unlimited-particle RGB555 + 17-bit rounded IEEE Reverse-Z compute micro-splatting (`<= split_px`)
+//    with deterministic PCG32 sub-pixel coverage, macro ray-sphere compaction, and GTO orbital culling.
 
-import package::lighting::tonemap;
-
-struct CloudFrame {
-    view: mat4x4f,
-    inv_view: mat4x4f,
-    proj_params: vec4f,   // fx, fy, proj_z, proj_w
-    viewport: vec4f,      // width, height, near, far
-    sun_view: vec4f,
-    radiance: vec4f,
-    sky: vec4f,
-    ground: vec4f,
-    config: vec4u,        // width_u, height_u, max_tiles, max_macro
-    batch_u: vec4u,       // instance_offset, instance_count, template_count, pinned_prefix
-    batch_bounds: vec4f,  // local bounds center xyz, bounding sphere radius
-    tuning: vec4f,        // split_px, lod_density, time_seconds, ortho_flag
-}
-
-struct Sphere {
-    center_radius: vec4f,
-    albedo_roughness: u32,
-    emission_rg: u32,
-    emission_b_metallic: u32,
-    orbital: u32,
-}
-
-struct CloudInstance {
-    pos_scale: vec4f, // xyz translation, w uniform scale
-    rotation: vec4f,  // unit quaternion xyzw
-}
+import package::cloud_common::{
+    CloudFrame,
+    CloudInstance,
+    Sphere,
+    axis_bounds,
+    pack_depth_z17,
+    pack_micro_vis,
+    pack_rgb555,
+    shade_pbr,
+    subpixel_hash,
+    transform_cloud_point,
+};
 
 struct WorkTile {
     inst_idx: u32,
@@ -44,22 +27,24 @@ struct WorkTile {
 @group(0) @binding(0) var<uniform> frame: CloudFrame;
 @group(0) @binding(1) var<storage, read> template_spheres: array<Sphere>;
 @group(0) @binding(2) var<storage, read> instances: array<CloudInstance>;
-// 20 u32s (80 bytes):
-// [0..4]  macro_draw_indirect   : (4 verts = TriangleStrip quad, instance_count, 0, 0)
-// [4..8]  micro_draw_indirect   : (3 verts = fullscreen tri, 0 or 1, 0, 0)
-// [8..12] work_dispatch_indirect: (workgroup_x = clamped tiles, 1, 1, 0)
-// [12]    batch_tile_count
-// [13]    stat_micro_splats
-// [14]    stat_instances_visible
-// [15]    stat_instances_culled
-// [16]    stat_particles_scheduled
-// [17]    stat_work_tiles
-// [18]    reserved
-// [19]    stat_macro_overflow
+// 24 u32s (96 bytes):
+// [0..4]   macro_draw_indirect    : (4 verts = TriangleStrip quad, instance_count, 0, 0)
+// [4..8]   micro_draw_indirect    : (3 verts = fullscreen tri, 0 or 1, 0, 0)
+// [8..12]  work_dispatch_indirect : (workgroup_x = clamped tiles, 1, 1, 0)
+// [12]     batch_tile_count
+// [13]     stat_micro_splats
+// [14]     stat_instances_visible
+// [15]     stat_instances_culled
+// [16]     stat_particles_scheduled
+// [17]     stat_work_tiles
+// [18]     stat_orbital_overflow
+// [19]     stat_macro_overflow
+// [20..24] orbital_draw_indirect  : (4 verts = TriangleStrip quad, orbital_count, 0, 0)
 @group(0) @binding(3) var<storage, read_write> state: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> work_tiles: array<WorkTile>;
 @group(0) @binding(5) var<storage, read_write> macro_spheres: array<Sphere>;
 @group(0) @binding(6) var<storage, read_write> micro_vis: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> orbital_spheres: array<Sphere>;
 
 const MACRO_INST: u32 = 1u;
 const MICRO_INST: u32 = 5u;
@@ -70,83 +55,11 @@ const STAT_INST_VIS: u32 = 14u;
 const STAT_INST_CULLED: u32 = 15u;
 const STAT_PARTICLES: u32 = 16u;
 const STAT_WORK_TILES: u32 = 17u;
+const STAT_ORBITAL_OVERFLOW: u32 = 18u;
 const STAT_MACRO_OVERFLOW: u32 = 19u;
+const ORBITAL_INST: u32 = 21u;
 
 var<workgroup> wg_micro_count: atomic<u32>;
-
-fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
-    let t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
-
-fn axis_bounds(ca: f32, cz: f32, r: f32, near_z: f32) -> vec2f {
-    let d2 = ca * ca + cz * cz;
-    let r2 = r * r;
-    if d2 <= r2 {
-        return vec2f(-1e4, 1e4);
-    }
-    let t = sqrt(d2 - r2);
-    let inv_d2 = 1.0 / d2;
-    let near_dz = cz - near_z;
-    let h = sqrt(max(0.0, r2 - near_dz * near_dz));
-
-    let dx_l = (ca * t - cz * r) * inv_d2;
-    let dz_l = (cz * t + ca * r) * inv_d2;
-    let lo = select((ca - h) / near_z, dx_l / dz_l, t * dz_l > near_z);
-
-    let dx_r = (ca * t + cz * r) * inv_d2;
-    let dz_r = (cz * t - ca * r) * inv_d2;
-    let hi = select((ca + h) / near_z, dx_r / dz_r, t * dz_r > near_z);
-    return vec2f(lo, hi);
-}
-
-fn shade_pbr(
-    base: vec3f,
-    rough: f32,
-    emission: vec3f,
-    metal: f32,
-    n_view: vec3f,
-    v_view: vec3f,
-) -> vec3f {
-    let l = frame.sun_view.xyz;
-    let h = normalize(v_view + l);
-    let nl = max(dot(n_view, l), 0.0);
-    let nv = max(dot(n_view, v_view), 0.001);
-    let nh = max(dot(n_view, h), 0.0);
-    let a = rough * rough;
-    let cr = cross(n_view, h);
-    let nh_a = nh * a;
-    let k = min(a / max(dot(cr, cr) + nh_a * nh_a, 1e-6), 453.5);
-    let d_ggx = (k * k) / 3.14159265;
-    let smith = 0.5 / max(mix(2.0 * nl * nv, nl + nv, a), 1e-5);
-    let f0 = mix(vec3f(0.04), base, metal);
-    let vh = 1.0 - clamp(dot(v_view, h), 0.0, 1.0);
-    let vh2 = vh * vh;
-    let f = f0 + (vec3f(1.0) - f0) * (vh2 * vh2 * vh);
-    let albedo = base * (1.0 - metal);
-    let direct = (albedo * (1.0 - f) / 3.14159265 + f * d_ggx * smith) * frame.radiance.rgb * nl;
-
-    let n_world_y = (frame.inv_view * vec4f(n_view, 0.0)).y;
-    let hemi = mix(frame.ground.rgb, frame.sky.rgb, n_world_y * 0.5 + 0.5);
-    let rim = pow(1.0 - nv, 3.0);
-    let ao = 0.55 + 0.45 * nv;
-    let ambient = hemi * (albedo * (1.0 - f0) + f0 * (1.0 - 0.5 * rough)) * ao;
-    return tonemap(emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim);
-}
-
-fn pack_rgb565(linear_rgb: vec3f) -> u32 {
-    let s = sqrt(clamp(linear_rgb, vec3f(0.0), vec3f(1.0)));
-    let r = u32(round(s.r * 31.0));
-    let g = u32(round(s.g * 63.0));
-    let b = u32(round(s.b * 31.0));
-    return max((r << 11u) | (g << 5u) | b, 1u);
-}
-
-fn pack_micro_vis(rev_z: f32, linear_rgb: vec3f) -> u32 {
-    let z_clamped = clamp(rev_z, 1e-10, 1.0);
-    let z16 = bitcast<u32>(z_clamped) >> 14u;
-    return (z16 << 16u) | pack_rgb565(linear_rgb);
-}
 
 @compute @workgroup_size(64, 1, 1)
 fn reset_frame(@builtin(local_invocation_index) lid: u32) {
@@ -169,7 +82,12 @@ fn reset_frame(@builtin(local_invocation_index) lid: u32) {
         atomicStore(&state[STAT_INST_CULLED], 0u);
         atomicStore(&state[STAT_PARTICLES], 0u);
         atomicStore(&state[STAT_WORK_TILES], 0u);
+        atomicStore(&state[STAT_ORBITAL_OVERFLOW], 0u);
         atomicStore(&state[STAT_MACRO_OVERFLOW], 0u);
+        atomicStore(&state[20u], 4u); // orbital quad TriangleStrip
+        atomicStore(&state[ORBITAL_INST], 0u);
+        atomicStore(&state[22u], 0u);
+        atomicStore(&state[23u], 0u);
     }
 }
 
@@ -190,9 +108,9 @@ fn classify_instances(@builtin(global_invocation_id) gid: vec3u) {
     }
     let inst_idx = frame.batch_u.x + local_id;
     let inst = instances[inst_idx];
-    let scale = inst.pos_scale.w;
-    let r_world = frame.batch_bounds.w * scale;
-    let w_center = quat_rotate(inst.rotation, frame.batch_bounds.xyz * scale) + inst.pos_scale.xyz;
+    let abs_scale = abs(inst.pos_scale.w);
+    let r_world = frame.batch_bounds.w * abs_scale;
+    let w_center = transform_cloud_point(inst, frame.batch_bounds.xyz);
     let c_view = (frame.view * vec4f(w_center, 1.0)).xyz;
     let cz = -c_view.z;
     let near_z = frame.viewport.z;
@@ -257,14 +175,13 @@ fn classify_instances(@builtin(global_invocation_id) gid: vec3u) {
             shell_n = clamp(want, min(12u, shell_total), shell_total);
         }
         if shell_n > 0u && shell_n < shell_total {
-            boost = clamp(pow(f32(shell_total) / f32(shell_n), 0.36), 1.0, 2.4);
+            boost = clamp(sqrt(f32(shell_total) / f32(shell_n)), 1.0, 2.5);
         }
     }
 
-    // Pack both spans into the same work stream. A tile can straddle
-    // the LOD hole between the pinned prefix and the boosted shell.
+    // Pack both spans into 128-lane work tiles matching modern GPU wavefront occupancy.
     let count = pin_n + shell_n;
-    let num_tiles = (count + 255u) / 256u;
+    let num_tiles = (count + 127u) / 128u;
     let base = atomicAdd(&state[BATCH_TILES], num_tiles);
     atomicAdd(&state[STAT_INST_VIS], 1u);
     atomicAdd(&state[STAT_PARTICLES], count);
@@ -272,9 +189,9 @@ fn classify_instances(@builtin(global_invocation_id) gid: vec3u) {
     for (var t = 0u; t < num_tiles; t++) {
         let dst = base + t;
         if dst < frame.config.z {
-            let start = t * 256u;
-            let n = min(256u, count - start);
-            let pins = min(256u, max(pin_n, start) - start);
+            let start = t * 128u;
+            let n = min(128u, count - start);
+            let pins = min(128u, max(pin_n, start) - start);
             let first = select(start + (pin_total - pin_n), start, pins > 0u);
             work_tiles[dst] = WorkTile(inst_idx, first, (pins << 16u) | n, bitcast<u32>(boost));
         }
@@ -289,7 +206,7 @@ fn prepare_work_dispatch(@builtin(local_invocation_index) lid: u32) {
     }
 }
 
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn expand_cull_and_splat(
     @builtin(workgroup_id) wid: vec3u,
     @builtin(local_invocation_index) lid: u32,
@@ -306,19 +223,54 @@ fn expand_cull_and_splat(
         let shell_start = max(frame.batch_u.w, tile.start);
         let idx = select(shell_start + lid - pins, tile.start + lid, lid < pins);
         let s_local = template_spheres[idx];
-        let scale = inst.pos_scale.w;
+        let abs_scale = abs(inst.pos_scale.w);
         let boost = select(bitcast<f32>(tile.boost_bits), 1.0, lid < pins);
-        let r_core = max(s_local.center_radius.w, 0.0) * scale * boost;
+        let raw_r = s_local.center_radius.w;
+        let r_core = max(raw_r, 0.0) * abs_scale * boost;
+        let orb_op = (s_local.orbital >> 8u) & 0xFFu;
+        let orb_kind = (s_local.orbital >> 16u) & 0xFu;
+        let has_orbital = orb_op > 0u && orb_kind != 0u;
 
-        if r_core > 0.0 {
-            let w_pos = quat_rotate(inst.rotation, s_local.center_radius.xyz * scale) + inst.pos_scale.xyz;
+        if r_core > 0.0 || has_orbital {
+            let w_pos = transform_cloud_point(inst, s_local.center_radius.xyz);
             let c_view = (frame.view * vec4f(w_pos, 1.0)).xyz;
             let cz = -c_view.z;
             let near_z = frame.viewport.z;
             let far_z = frame.viewport.w;
+            let is_ortho = frame.tuning.w > 0.5;
+            let w = frame.viewport.x;
+            let h = frame.viewport.y;
 
-            if cz + r_core > near_z && cz - r_core < far_z {
-                let is_ortho = frame.tuning.w > 0.5;
+            // Emit volumetric / GTO orbital shell into additive indirect render stream.
+            if has_orbital && !is_ortho {
+                let ratio = 1.0 + f32(s_local.orbital & 0xFFu) * (1.0 / 16.0);
+                let r_outer = select(abs(raw_r), raw_r * ratio, raw_r >= 0.0) * abs_scale * boost;
+                if r_outer > 0.0 && cz + r_outer > near_z && cz - r_outer < far_z {
+                    let obx = axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x;
+                    let oby = axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y;
+                    let opx0 = (obx.x * 0.5 + 0.5) * w;
+                    let opx1 = (obx.y * 0.5 + 0.5) * w;
+                    let opy0 = (0.5 - oby.y * 0.5) * h;
+                    let opy1 = (0.5 - oby.x * 0.5) * h;
+                    if opx1 >= 0.0 && opx0 < w && opy1 >= 0.0 && opy0 < h {
+                        let oslot = atomicAdd(&state[ORBITAL_INST], 1u);
+                        if oslot < frame.extra_u.x {
+                            orbital_spheres[oslot] = Sphere(
+                                vec4f(w_pos, r_outer),
+                                s_local.albedo_roughness,
+                                s_local.emission_rg,
+                                s_local.emission_b_metallic,
+                                s_local.orbital,
+                            );
+                        } else {
+                            atomicMin(&state[ORBITAL_INST], frame.extra_u.x);
+                            atomicAdd(&state[STAT_ORBITAL_OVERFLOW], 1u);
+                        }
+                    }
+                }
+            }
+
+            if r_core > 0.0 && cz + r_core > near_z && cz - r_core < far_z {
                 let bx = select(
                     axis_bounds(c_view.x, cz, r_core, near_z) * frame.proj_params.x,
                     vec2f(c_view.x - r_core, c_view.x + r_core) * frame.proj_params.x,
@@ -329,8 +281,6 @@ fn expand_cull_and_splat(
                     vec2f(c_view.y - r_core, c_view.y + r_core) * frame.proj_params.y,
                     is_ortho,
                 );
-                let w = frame.viewport.x;
-                let h = frame.viewport.y;
                 let px0 = (bx.x * 0.5 + 0.5) * w;
                 let px1 = (bx.y * 0.5 + 0.5) * w;
                 let py0 = (0.5 - by.y * 0.5) * h;
@@ -338,40 +288,69 @@ fn expand_cull_and_splat(
 
                 if px1 >= 0.0 && px0 < w && py1 >= 0.0 && py0 < h {
                     let diam_px = max(px1 - px0, py1 - py0);
-                    if !is_ortho && diam_px <= frame.tuning.x {
-                        let ar = unpack4x8unorm(s_local.albedo_roughness);
-                        let erg = unpack2x16float(s_local.emission_rg);
-                        let ebm = unpack2x16float(s_local.emission_b_metallic);
-                        let base = ar.rgb;
-                        let rough = max(ar.w, 0.08);
-                        let emission = vec3f(erg.x, erg.y, ebm.x);
-                        let metal = clamp(ebm.y, 0.0, 1.0);
-
-                        let x0 = i32(floor(clamp(px0, 0.0, w - 1.0)));
-                        let x1 = i32(floor(clamp(px1, 0.0, w - 1.0)));
-                        let y0 = i32(floor(clamp(py0, 0.0, h - 1.0)));
-                        let y1 = i32(floor(clamp(py1, 0.0, h - 1.0)));
+                    if diam_px <= frame.tuning.x {
                         let wi = i32(frame.config.x);
+                        let hi = i32(frame.config.y);
+                        var wrote = false;
 
-                        if x0 == x1 && y0 == y1 {
-                            let z_front = max(cz - r_core, near_z);
-                            let rev_z = -frame.proj_params.z + frame.proj_params.w / z_front;
-                            let v_view = normalize(-c_view);
-                            let n_view = normalize(v_view + frame.sun_view.xyz * 0.25);
-                            let rgb = shade_pbr(base, rough, emission, metal, n_view, v_view);
-                            let cand = pack_micro_vis(rev_z, rgb);
-                            let pidx = u32(y0 * wi + x0);
-                            if cand > atomicLoad(&micro_vis[pidx]) {
-                                atomicMax(&micro_vis[pidx], cand);
+                        if diam_px <= 1.0 {
+                            // Unbiased deterministic PCG32 area-preserving sub-pixel coverage.
+                            let area_px = 0.7853982 * (px1 - px0) * (py1 - py0);
+                            if subpixel_hash(tile.inst_idx, idx) < area_px {
+                                let cx = clamp(i32(floor(0.5 * (px0 + px1))), 0, wi - 1);
+                                let cy = clamp(i32(floor(0.5 * (py0 + py1))), 0, hi - 1);
+                                let z_front = max(cz - r_core, near_z);
+                                let rev_z = select(
+                                    -frame.proj_params.z + frame.proj_params.w / z_front,
+                                    frame.proj_params.z * (-z_front) + frame.proj_params.w,
+                                    is_ortho,
+                                );
+                                let z17 = pack_depth_z17(rev_z);
+                                let pidx = u32(cy * wi + cx);
+                                if ((z17 << 15u) | 0x7FFFu) > atomicLoad(&micro_vis[pidx]) {
+                                    let ar = unpack4x8unorm(s_local.albedo_roughness);
+                                    let erg = unpack2x16float(s_local.emission_rg);
+                                    let ebm = unpack2x16float(s_local.emission_b_metallic);
+                                    let v_view = select(normalize(-c_view), vec3f(0.0, 0.0, 1.0), is_ortho);
+                                    let n_view = normalize(v_view + frame.sun_view.xyz * 0.25);
+                                    let rgb = shade_pbr(
+                                        frame.sun_view.xyz,
+                                        frame.radiance.rgb,
+                                        frame.sky.rgb,
+                                        frame.ground.rgb,
+                                        frame.inv_view,
+                                        ar.rgb,
+                                        max(ar.w, 0.08),
+                                        vec3f(erg.x, erg.y, ebm.x),
+                                        clamp(ebm.y, 0.0, 1.0),
+                                        n_view,
+                                        v_view,
+                                    );
+                                    let cand = (z17 << 15u) | pack_rgb555(rgb);
+                                    if cand > atomicLoad(&micro_vis[pidx]) {
+                                        atomicMax(&micro_vis[pidx], cand);
+                                    }
+                                    wrote = true;
+                                }
                             }
                         } else {
+                            let ar = unpack4x8unorm(s_local.albedo_roughness);
+                            let erg = unpack2x16float(s_local.emission_rg);
+                            let ebm = unpack2x16float(s_local.emission_b_metallic);
+                            let base = ar.rgb;
+                            let rough = max(ar.w, 0.08);
+                            let emission = vec3f(erg.x, erg.y, ebm.x);
+                            let metal = clamp(ebm.y, 0.0, 1.0);
+
+                            let x0 = i32(floor(clamp(px0, 0.0, w - 1.0)));
+                            let x1 = i32(floor(clamp(px1, 0.0, w - 1.0)));
+                            let y0 = i32(floor(clamp(py0, 0.0, h - 1.0)));
+                            let y1 = i32(floor(clamp(py1, 0.0, h - 1.0)));
                             let r2 = r_core * r_core;
                             let inv_fx = 1.0 / frame.proj_params.x;
                             let inv_fy = 1.0 / frame.proj_params.y;
                             let inv_w = 1.0 / w;
                             let inv_h = 1.0 / h;
-                            // Tight pixel-center coverage for multi-pixel splats. Keep
-                            // the single-cell rule above, including subpixel particles.
                             let guard = max(w, h) * 9.536743e-7; // 8 f32 epsilons
                             let start = max(vec2i(x0, y0), vec2i(ceil(vec2f(px0, py0) - 0.5 - guard)));
                             let end = min(vec2i(x1, y1), vec2i(floor(vec2f(px1, py1) - 0.5 + guard)));
@@ -379,25 +358,96 @@ fn expand_cull_and_splat(
                                 let ndc_y = 1.0 - ((f32(py) + 0.5) * inv_h) * 2.0;
                                 for (var px = start.x; px <= end.x; px++) {
                                     let ndc_x = ((f32(px) + 0.5) * inv_w) * 2.0 - 1.0;
-                                    let d = normalize(vec3f(ndc_x * inv_fx, ndc_y * inv_fy, -1.0));
-                                    let b = dot(c_view, d);
-                                    let o_perp = c_view - b * d;
-                                    let discrim = r2 - dot(o_perp, o_perp);
-                                    if discrim >= 0.0 {
-                                        let t = b - sqrt(discrim);
-                                        let p_view = t * d;
-                                        let z_dist = -p_view.z;
-                                        if z_dist >= near_z {
-                                            let rev_z = -frame.proj_params.z + frame.proj_params.w / z_dist;
-                                            let z16 = bitcast<u32>(clamp(rev_z, 1e-10, 1.0)) >> 14u;
-                                            let pidx = u32(py * wi + px);
-                                            if (z16 << 16u) + 0xFFFFu > atomicLoad(&micro_vis[pidx]) {
-                                                let n_raw = p_view - c_view;
-                                                let n_view = select(-d, normalize(n_raw), dot(n_raw, n_raw) > 1e-10);
-                                                let rgb = shade_pbr(base, rough, emission, metal, n_view, -d);
-                                                let cand = (z16 << 16u) | pack_rgb565(rgb);
-                                                if cand > atomicLoad(&micro_vis[pidx]) {
-                                                    atomicMax(&micro_vis[pidx], cand);
+                                    if is_ortho {
+                                        let dx = ndc_x * inv_fx - c_view.x;
+                                        let dy = ndc_y * inv_fy - c_view.y;
+                                        let discrim = r2 - (dx * dx + dy * dy);
+                                        if discrim >= 0.0 {
+                                            let dz = sqrt(discrim);
+                                            let z0 = c_view.z + dz;
+                                            let z1 = c_view.z - dz;
+                                            var z_hit = z0;
+                                            var n_view = normalize(vec3f(dx, dy, dz));
+                                            var valid = -z0 >= near_z;
+                                            if !valid && -z1 >= near_z {
+                                                z_hit = z1;
+                                                n_view = normalize(vec3f(-dx, -dy, dz));
+                                                valid = true;
+                                            }
+                                            if valid {
+                                                let rev_z = frame.proj_params.z * z_hit + frame.proj_params.w;
+                                                let z17 = pack_depth_z17(rev_z);
+                                                let pidx = u32(py * wi + px);
+                                                if ((z17 << 15u) | 0x7FFFu) > atomicLoad(&micro_vis[pidx]) {
+                                                    let rgb = shade_pbr(
+                                                        frame.sun_view.xyz,
+                                                        frame.radiance.rgb,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        vec3f(0.0, 0.0, 1.0),
+                                                    );
+                                                    let cand = (z17 << 15u) | pack_rgb555(rgb);
+                                                    if cand > atomicLoad(&micro_vis[pidx]) {
+                                                        atomicMax(&micro_vis[pidx], cand);
+                                                    }
+                                                    wrote = true;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let d = normalize(vec3f(ndc_x * inv_fx, ndc_y * inv_fy, -1.0));
+                                        let b = dot(c_view, d);
+                                        let o_perp = c_view - b * d;
+                                        let discrim = r2 - dot(o_perp, o_perp);
+                                        if discrim >= 0.0 {
+                                            let s = sqrt(discrim);
+                                            let p0 = (b - s) * d;
+                                            let z0 = -p0.z;
+                                            var p_view = p0;
+                                            var z_dist = z0;
+                                            var inside = false;
+                                            var valid = z0 >= near_z;
+                                            if !valid {
+                                                let p1 = (b + s) * d;
+                                                let z1 = -p1.z;
+                                                if z1 >= near_z {
+                                                    p_view = p1;
+                                                    z_dist = z1;
+                                                    inside = true;
+                                                    valid = true;
+                                                }
+                                            }
+                                            if valid {
+                                                let rev_z = -frame.proj_params.z + frame.proj_params.w / z_dist;
+                                                let z17 = pack_depth_z17(rev_z);
+                                                let pidx = u32(py * wi + px);
+                                                if ((z17 << 15u) | 0x7FFFu) > atomicLoad(&micro_vis[pidx]) {
+                                                    let n_raw = select(p_view - c_view, c_view - p_view, inside);
+                                                    let n_view = select(-d, normalize(n_raw), dot(n_raw, n_raw) > 1e-10);
+                                                    let rgb = shade_pbr(
+                                                        frame.sun_view.xyz,
+                                                        frame.radiance.rgb,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        -d,
+                                                    );
+                                                    let cand = (z17 << 15u) | pack_rgb555(rgb);
+                                                    if cand > atomicLoad(&micro_vis[pidx]) {
+                                                        atomicMax(&micro_vis[pidx], cand);
+                                                    }
+                                                    wrote = true;
                                                 }
                                             }
                                         }
@@ -405,7 +455,9 @@ fn expand_cull_and_splat(
                                 }
                             }
                         }
-                        atomicAdd(&wg_micro_count, 1u);
+                        if wrote {
+                            atomicAdd(&wg_micro_count, 1u);
+                        }
                     } else {
                         let slot = atomicAdd(&state[MACRO_INST], 1u);
                         if slot < frame.config.w {

@@ -35,6 +35,8 @@ pub struct Stores(pub TypeMap<Box<dyn Erased>>);
 pub trait Erased: Any {
     fn erase(&mut self, id: Object);
     fn component_name(&self, id: Object) -> Option<&'static str>;
+    fn compact(&mut self);
+    fn epoch(&self) -> u64;
 }
 
 /// Sentinel in [`Column::sparse`] for a slot without a row.
@@ -45,6 +47,10 @@ pub struct Column<T> {
     pub sparse: Vec<u32>,
     pub ids: Vec<Object>,
     pub values: Vec<T>,
+    /// Incremented whenever any entry is inserted, removed, or mutably accessed.
+    pub epoch: u64,
+    /// Set when `ids` may no longer be ordered by ascending `Object::slot`.
+    pub disordered: bool,
 }
 impl<T> Default for Column<T> {
     fn default() -> Self {
@@ -52,6 +58,8 @@ impl<T> Default for Column<T> {
             sparse: vec![],
             ids: vec![],
             values: vec![],
+            epoch: 0,
+            disordered: false,
         }
     }
 }
@@ -62,8 +70,18 @@ impl<T: 'static> Erased for Column<T> {
     fn erase(&mut self, id: Object) {
         self.remove(id);
     }
+    fn compact(&mut self) {
+        self.sort_by_slot();
+    }
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 impl<T> Column<T> {
+    #[inline]
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
     pub fn index(&self, id: Object) -> Option<usize> {
         let i = *self.sparse.get(id.index())? as usize;
         (self.ids.get(i) == Some(&id)).then_some(i)
@@ -73,6 +91,7 @@ impl<T> Column<T> {
     }
     pub fn get_mut(&mut self, id: Object) -> Option<&mut T> {
         let i = self.index(id)?;
+        self.bump_epoch();
         self.values.get_mut(i)
     }
     /// Returns the replaced value. The caller vouches that `id` is live.
@@ -83,9 +102,15 @@ impl<T> Column<T> {
         if self.sparse.len() <= id.index() {
             self.sparse.resize(id.index() + 1, VACANT);
         }
+        if let Some(last) = self.ids.last()
+            && id.slot < last.slot
+        {
+            self.disordered = true;
+        }
         self.sparse[id.index()] = self.ids.len() as u32;
         self.ids.push(id);
         self.values.push(value);
+        self.bump_epoch();
         None
     }
     pub fn remove(&mut self, id: Object) -> Option<T> {
@@ -94,8 +119,43 @@ impl<T> Column<T> {
         self.sparse[id.index()] = VACANT;
         if let Some(moved) = self.ids.get(i) {
             self.sparse[moved.index()] = i as u32;
+            self.disordered = true;
         }
+        self.bump_epoch();
         Some(self.values.swap_remove(i))
+    }
+    /// Restore deterministic ascending `Object::slot` order in place for sequential
+    /// memory access during scene extraction.
+    pub fn sort_by_slot(&mut self) {
+        let n = self.ids.len();
+        if !self.disordered || n <= 1 {
+            self.disordered = false;
+            return;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| self.ids[i].slot);
+        for start in 0..n {
+            if order[start] == start || order[start] == usize::MAX {
+                order[start] = usize::MAX;
+                continue;
+            }
+            let mut cur = start;
+            loop {
+                let next = order[cur];
+                order[cur] = usize::MAX;
+                if next == start || next == usize::MAX {
+                    break;
+                }
+                self.ids.swap(cur, next);
+                self.values.swap(cur, next);
+                cur = next;
+            }
+        }
+        for (row, &id) in self.ids.iter().enumerate() {
+            self.sparse[id.index()] = row as u32;
+        }
+        self.disordered = false;
+        self.bump_epoch();
     }
 }
 impl Stores {
@@ -124,5 +184,16 @@ impl Stores {
         for col in self.0.values_mut() {
             col.erase(id)
         }
+    }
+    pub fn compact(&mut self) {
+        for col in self.0.values_mut() {
+            col.compact()
+        }
+    }
+    /// Sum of all component column mutation epochs (O(number of component types)).
+    pub fn epoch(&self) -> u64 {
+        self.0
+            .values()
+            .fold(0u64, |acc, col| acc.wrapping_add(col.epoch()))
     }
 }

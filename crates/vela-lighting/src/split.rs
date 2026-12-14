@@ -67,7 +67,8 @@ pub fn ao_multibounce(visibility: f32, albedo: Vec3) -> Vec3 {
     let a = albedo * 2.0404 - Vec3::splat(0.3324);
     let b = albedo * -4.7951 + Vec3::splat(0.6417);
     let c = albedo * 2.7552 + Vec3::splat(0.6903);
-    (Vec3::splat(v) * ((Vec3::splat(v) * a + b) * Vec3::splat(v) + c)).clamp(Vec3::ZERO, Vec3::ONE)
+    let poly = Vec3::splat(v) * ((Vec3::splat(v) * a + b) * Vec3::splat(v) + c);
+    poly.max(Vec3::splat(v)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 /// ACES filmic tonemap curve matching Vela's core renderer.

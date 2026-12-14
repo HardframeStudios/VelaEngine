@@ -81,13 +81,20 @@ impl Canvas {
         let bg = srgb(clear);
         self.pixels.as_chunks_mut::<3>().0.fill(bg);
         light.direction = light.direction.normalize_or_zero();
-        self.depth.draw(list, |i, instance, p, n| {
+        self.depth.draw_with_geo(list, |i, instance, p, n, raw_ng| {
             let v = list
                 .parallel()
                 .unwrap_or_else(|| (list.eye() - p).normalize_or_zero());
-            // Two-sided: shade the side that is actually seen.
-            let n = if n.dot(v) < 0. { -n } else { n };
-            let visibility = shadow.map_or(1., |s| s.visibility(p, n.dot(light.direction)));
+            // Two-sided orientation against the triangle's geometric face normal avoids
+            // inverting smooth silhouette vertex normals on front-facing triangles.
+            let ng = if raw_ng.dot(v) < 0. { -raw_ng } else { raw_ng };
+            let flip = if ng.length_squared() > 1e-20 {
+                n.dot(ng) < 0.
+            } else {
+                n.dot(v) < 0.
+            };
+            let n = if flip { -n } else { n };
+            let visibility = shadow.map_or(1., |s| s.visibility_oriented(p, n, light.direction));
             let rgb = shade(instance, n, v, light, visibility);
             self.pixels[i * 3..i * 3 + 3].copy_from_slice(&srgb(rgb));
         });
@@ -102,6 +109,7 @@ pub struct ShadowMap {
     pub clip: Mat4,
     pub depth: Depth,
     pub bias: f32,
+    pub texel_per_w: f32,
 }
 impl ShadowMap {
     pub fn new(size: u32) -> Result<Self, CanvasError> {
@@ -109,11 +117,53 @@ impl ShadowMap {
             clip: Mat4::IDENTITY,
             depth: Depth::new(size, size)?,
             bias: 0.0008,
+            texel_per_w: 2.0 / size.max(1) as f32,
         })
     }
     pub fn update(&mut self, light_view: &RenderList) {
         self.clip = light_view.view_projection();
+        let proj = light_view.projection_matrix();
+        let scale = proj.x_axis.x.abs().min(proj.y_axis.y.abs()).max(1e-6);
+        self.texel_per_w = 2.0 / (scale * self.depth.width.max(1) as f32);
         self.depth.draw(light_view, |_, _, _, _| {});
+    }
+    /// Fraction of a 3×3 neighbourhood that is lit at a world position using
+    /// tangential normal offset matched to `scene.wesl`.
+    pub fn visibility_oriented(&self, position: Vec3, normal: Vec3, light_dir: Vec3) -> f32 {
+        let l = light_dir.normalize_or_zero();
+        let nl = normal.dot(l).clamp(0., 1.);
+        let perp = normal - l * normal.dot(l);
+        let perp_len = perp.length();
+        let n_perp = if perp_len > 1e-4 {
+            perp / perp_len
+        } else {
+            normal
+        };
+        let q0 = self.clip * position.extend(1.);
+        let texel_world = self.texel_per_w * q0.w.abs().max(1e-5);
+        let offset = (texel_world * 1.35).max(0.0002) * (1. - nl * nl).max(0.).sqrt();
+        let biased = position + n_perp * offset;
+        let q = self.clip * biased.extend(1.);
+        if q.w.abs() <= 1e-7 {
+            return 1.;
+        }
+        let ndc = q.truncate() / q.w;
+        if ndc.x.abs() > 1. || ndc.y.abs() > 1. || !(0. ..=1.).contains(&ndc.z) {
+            return 1.;
+        }
+        let size = self.depth.width as i32;
+        let x = ((ndc.x * 0.5 + 0.5) * size as f32) as i32;
+        let y = ((0.5 - ndc.y * 0.5) * size as f32) as i32;
+        let reference = (ndc.z + self.bias * 0.5).min(1.);
+        let mut lit = 0;
+        for j in y - 1..=y + 1 {
+            for i in x - 1..=x + 1 {
+                let idx =
+                    j.clamp(0, size - 1) as usize * size as usize + i.clamp(0, size - 1) as usize;
+                lit += (reference >= self.depth.values[idx]) as i32;
+            }
+        }
+        lit as f32 / 9.
     }
     /// Fraction of a 3×3 neighbourhood that is lit at a world position.
     pub fn visibility(&self, position: Vec3, cosine: f32) -> f32 {
@@ -137,6 +187,16 @@ impl ShadowMap {
     }
 }
 
+/// Karis analytical GGX split-sum directional albedo fit matching `lighting.wesl`.
+#[inline]
+pub fn env_brdf_approx(nv: f32, rough: f32) -> Vec2 {
+    let c0 = Vec4::new(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = Vec4::new(1.0, 0.0425, 1.04, -0.04);
+    let r = rough * c0 + c1;
+    let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
+    (Vec2::new(-1.04, 1.04) * a004 + Vec2::new(r.z, r.w)).clamp(Vec2::ZERO, Vec2::ONE)
+}
+
 pub fn srgb(c: Vec3) -> [u8; 3] {
     c.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| {
         let v = if v <= 0.0031308 {
@@ -148,7 +208,7 @@ pub fn srgb(c: Vec3) -> [u8; 3] {
     })
 }
 // GGX distribution, Schlick Fresnel, height-correlated Smith visibility.
-// Keep in sync with scene.wgsl. A hemisphere stands in for a diffuse probe.
+// Keep in sync with scene.wesl. A hemisphere stands in for a diffuse probe.
 pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
     let [r, g, b, metal] = i.color_metallic;
     let base = Vec3::new(r, g, b);
@@ -172,9 +232,13 @@ pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> V
     let direct = (diffuse * std::f32::consts::FRAC_1_PI + f * d * smith)
         * light.radiance
         * (nl * visibility);
-    let hemi = light.ground.lerp(light.sky, n.y * 0.5 + 0.5);
-    // Ambient is independent of the sun: its own energy split, not the sun's Fresnel.
-    let ambient = hemi * (albedo * (Vec3::ONE - f0) + f0 * (1. - 0.5 * rough));
+    let ab = env_brdf_approx(nv, rough);
+    let f_env = (f0 * ab.x + Vec3::splat(ab.y)).clamp(Vec3::ZERO, Vec3::ONE);
+    let r_dir = (-v).reflect(n);
+    let hemi_diff = light.ground.lerp(light.sky, n.y * 0.5 + 0.5);
+    let hemi_spec = light.ground.lerp(light.sky, r_dir.y * 0.5 + 0.5);
+    // Ambient is independent of the sun: split-sum Fresnel directional albedo.
+    let ambient = hemi_diff * albedo * (Vec3::ONE - f_env) + hemi_spec * f_env;
     let c = (emission + ambient + direct).max(Vec3::ZERO);
     (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
 }
@@ -224,6 +288,16 @@ impl Depth {
         list: &RenderList,
         mut fragment: impl FnMut(usize, &Instance, Vec3, Vec3),
     ) {
+        self.draw_with_geo(list, |index, instance, p, n, _| {
+            fragment(index, instance, p, n)
+        });
+    }
+    /// Like [`Depth::draw`], also passing the unnormalized world geometric triangle normal.
+    pub fn draw_with_geo(
+        &mut self,
+        list: &RenderList,
+        mut fragment: impl FnMut(usize, &Instance, Vec3, Vec3, Vec3),
+    ) {
         self.values.fill(0.);
         let size = Vec2::new(self.width as f32, self.height as f32);
         for batch in list.batches() {
@@ -244,9 +318,10 @@ impl Depth {
                     }));
                 for t in batch.geometry.indices().as_chunks::<3>().0 {
                     let tri = t.map(|i| self.vertices[i as usize]);
+                    let raw_ng = (tri[1].p - tri[0].p).cross(tri[2].p - tri[0].p);
                     clipped(tri, |t| {
                         rasterize(t, size, &mut self.values, |index, p, n| {
-                            fragment(index, instance, p, n)
+                            fragment(index, instance, p, n, raw_ng)
                         })
                     });
                 }
@@ -304,6 +379,7 @@ pub fn clipped(tri: [Varying; 3], mut emit: impl FnMut([Varying; 3])) {
         emit([a[0], a[i - 1], a[i]])
     }
 }
+/// Exact 8-bit subpixel top-left fill rule rasterizer.
 /// `depth` holds `size.x * size.y` reverse-Z values in row order.
 pub fn rasterize(
     t: [Varying; 3],
@@ -311,39 +387,96 @@ pub fn rasterize(
     depth: &mut [f32],
     mut fragment: impl FnMut(usize, Vec3, Vec3),
 ) {
+    const SUB: f32 = 256.0;
     let inv_w = Vec3::from_array(t.map(|v| v.clip.w.recip()));
     let [a, b, c] = t.map(|v| {
         let q = v.clip.truncate() / v.clip.w;
         let xy = (q.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * size;
         xy.extend(q.z)
     });
-    let lo = a.min(b).min(c).truncate().floor().max(Vec2::ZERO);
-    let hi = a.max(b).max(c).truncate().ceil().min(size);
-    let area = (b - a).truncate().perp_dot((c - a).truncate());
-    if !area.is_finite() || area.abs() < 1e-7 {
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
         return;
     }
-    let dx = Vec3::new(b.y - c.y, c.y - a.y, a.y - b.y) / area;
-    let dy = Vec3::new(c.x - b.x, a.x - c.x, b.x - a.x) / area;
+    let ax = (a.x * SUB).round() as i64;
+    let ay = (a.y * SUB).round() as i64;
+    let bx = (b.x * SUB).round() as i64;
+    let by = (b.y * SUB).round() as i64;
+    let cx = (c.x * SUB).round() as i64;
+    let cy = (c.y * SUB).round() as i64;
+    let area_fp = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if area_fp == 0 {
+        return;
+    }
+    let sign = if area_fp > 0 { 1i64 } else { -1i64 };
+    let area_pos = area_fp * sign;
+    let inv_area = 1.0 / area_pos as f32;
+
+    // Oriented edge deltas (dx, dy) for positive-area (CW in Y-down) top-left rule:
+    // edge 0 opposite a (b->c if sign>0 else c->b), edge 1 opposite b, edge 2 opposite c.
+    let (d0x, d0y) = ((cx - bx) * sign, (cy - by) * sign);
+    let (d1x, d1y) = ((ax - cx) * sign, (ay - cy) * sign);
+    let (d2x, d2y) = ((bx - ax) * sign, (by - ay) * sign);
+    let top_left_bias =
+        |dx: i64, dy: i64| -> i64 { if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 } };
+    let bias0 = top_left_bias(d0x, d0y);
+    let bias1 = top_left_bias(d1x, d1y);
+    let bias2 = top_left_bias(d2x, d2y);
+
+    let min_x = ax.min(bx).min(cx);
+    let max_x = ax.max(bx).max(cx);
+    let min_y = ay.min(by).min(cy);
+    let max_y = ay.max(by).max(cy);
+    let x_lo = ((min_x - 128).div_euclid(256).max(0)) as usize;
+    let y_lo = ((min_y - 128).div_euclid(256).max(0)) as usize;
+    let x_hi = (((max_x + 128).div_euclid(256) + 1)
+        .min(size.x as i64)
+        .max(0)) as usize;
+    let y_hi = (((max_y + 128).div_euclid(256) + 1)
+        .min(size.y as i64)
+        .max(0)) as usize;
+    if x_lo >= x_hi || y_lo >= y_hi {
+        return;
+    }
+
     let z = Vec3::new(a.z, b.z, c.z);
-    for y in lo.y as usize..hi.y as usize {
-        let row = Vec3::X + dy * (y as f32 + 0.5 - a.y);
-        for x in lo.x as usize..hi.x as usize {
-            let w = row + dx * (x as f32 + 0.5 - a.x);
-            if w.min_element() < -1e-6 {
-                continue;
+    let width = size.x as usize;
+    let px0 = x_lo as i64 * 256 + 128;
+    let py0 = y_lo as i64 * 256 + 128;
+    let mut row0 = ((cx - bx) * (py0 - by) - (cy - by) * (px0 - bx)) * sign;
+    let mut row1 = ((ax - cx) * (py0 - cy) - (ay - cy) * (px0 - cx)) * sign;
+    let mut row2 = ((bx - ax) * (py0 - ay) - (by - ay) * (px0 - ax)) * sign;
+    let step_x0 = -d0y * 256;
+    let step_x1 = -d1y * 256;
+    let step_x2 = -d2y * 256;
+    let step_y0 = d0x * 256;
+    let step_y1 = d1x * 256;
+    let step_y2 = d2x * 256;
+
+    for y in y_lo..y_hi {
+        let mut e0 = row0;
+        let mut e1 = row1;
+        let mut e2 = row2;
+        let row_idx = y * width;
+        for x in x_lo..x_hi {
+            if ((e0 + bias0) | (e1 + bias1) | (e2 + bias2)) >= 0 {
+                let w = Vec3::new(e0 as f32, e1 as f32, e2 as f32) * inv_area;
+                let index = row_idx + x;
+                let d = z.dot(w);
+                if d > depth[index] {
+                    depth[index] = d;
+                    let q = w * inv_w;
+                    let q = q / q.element_sum();
+                    let p = t[0].p * q.x + t[1].p * q.y + t[2].p * q.z;
+                    let n = t[0].n * q.x + t[1].n * q.y + t[2].n * q.z;
+                    fragment(index, p, n.normalize_or_zero());
+                }
             }
-            let index = y * size.x as usize + x;
-            let d = z.dot(w);
-            if d <= depth[index] {
-                continue;
-            }
-            depth[index] = d;
-            let q = w * inv_w;
-            let q = q / q.element_sum();
-            let p = t[0].p * q.x + t[1].p * q.y + t[2].p * q.z;
-            let n = t[0].n * q.x + t[1].n * q.y + t[2].n * q.z;
-            fragment(index, p, n.normalize_or_zero());
+            e0 += step_x0;
+            e1 += step_x1;
+            e2 += step_x2;
         }
+        row0 += step_y0;
+        row1 += step_y1;
+        row2 += step_y2;
     }
 }

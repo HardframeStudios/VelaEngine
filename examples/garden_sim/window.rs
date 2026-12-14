@@ -4,7 +4,7 @@ use super::{GardenDemo, HEIGHT, Options, WIDTH};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
-    gpu::wgpu as w,
+    gpu::{pick_present_mode, wgpu as w},
     lighting::{
         STAGE_BENT_NORMAL, STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GTAO,
         STAGE_HDR, STAGE_SHADOW_CACHE,
@@ -18,22 +18,6 @@ use vela::{
         window::{Window, WindowId},
     },
 };
-
-pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
-    if vsync {
-        return w::PresentMode::Fifo;
-    }
-    for pref in [
-        w::PresentMode::Immediate,
-        w::PresentMode::Mailbox,
-        w::PresentMode::AutoNoVsync,
-    ] {
-        if modes.contains(&pref) {
-            return pref;
-        }
-    }
-    w::PresentMode::Fifo
-}
 
 pub struct Session {
     pub window: Arc<Window>,

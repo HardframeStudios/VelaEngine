@@ -1,10 +1,11 @@
-//! Stage 2 — Dual-state page-pinned static/movable directional shadow cache.
+//! Stage 2 — Zero-blit dual-array page-pinned static/movable directional shadow cache.
 //!
 //! Static casters render into persistent `static_shadow_array` layers only when
-//! the sun rotates, a static caster changes, or the camera slice leaves its padded
-//! page-pinned ortho bounds. Movable casters composite cheaply via GPU slice copy
-//! with `LoadOp::Load`; cascades with zero movable casters and a clean composite
-//! skip GPU work completely.
+//! the sun rotates, a static caster changes, `caster_back_distance` changes, or
+//! the camera slice leaves (or shrinks far below) its padded page-pinned ortho bounds.
+//! Movable casters render independently into `active_shadow_array` with `LoadOp::Clear(0.0)`
+//! only for cascades with movable casters, and `forward_lit.wesl` composes the two
+//! layers with early-out when `vis_static <= 0.001`.
 
 use crate::csm::{
     CascadeBoundsSimd, CascadeConfig, CascadeSet, CascadeSlice, MAX_CASCADES, SliceBuildParams,
@@ -42,6 +43,7 @@ pub struct CascadeCacheEntry {
     pub sun_direction: Vec3,
     pub static_revision: u64,
     pub shadow_size: u32,
+    pub caster_back_distance: f32,
     pub cached_slice: CascadeSlice,
 }
 
@@ -53,6 +55,7 @@ impl Default for CascadeCacheEntry {
             sun_direction: Vec3::Y,
             static_revision: 0,
             shadow_size: 0,
+            caster_back_distance: 0.0,
             cached_slice: CascadeSlice::default(),
         }
     }
@@ -122,12 +125,21 @@ impl ShadowCache {
             let live = cascades.slices[i];
             let entry = &mut self.entries[i];
             let live_center_ls = live.basis.transpose() * live.snapped_center;
+            let live_back = csm_cfg.caster_back_distance.max(live.radius * 2.0);
+            let max_cached_radius = live.radius * padding * 1.25 + 0.25;
 
             let hit = entry.static_valid
                 && entry.static_revision == static_revision
                 && entry.shadow_size == csm_cfg.shadow_size
+                && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
+                && entry.cached_slice.radius <= max_cached_radius
                 && entry.sun_direction.dot(sun) >= cache_cfg.sun_cos_epsilon
-                && slice_contained_in_cache(&entry.cached_slice, live_center_ls, live.radius);
+                && slice_contained_in_cache(
+                    &entry.cached_slice,
+                    live_center_ls,
+                    live.radius,
+                    live_back,
+                );
 
             if hit {
                 let mut reused = entry.cached_slice;
@@ -144,6 +156,7 @@ impl ShadowCache {
                 plan.frame_hits += 1;
                 self.total_hits += 1;
             } else {
+                let extra_z_pad = (live.radius * (padding - 1.0)).max(0.5);
                 let padded = build_snapped_slice(
                     SliceBuildParams {
                         basis: cascades.basis,
@@ -151,7 +164,7 @@ impl ShadowCache {
                         radius: live.radius * padding,
                         shadow_size: csm_cfg.shadow_size,
                         snap_texels: cache_cfg.page_snap_texels.max(1),
-                        caster_back_distance: csm_cfg.caster_back_distance,
+                        caster_back_distance: csm_cfg.caster_back_distance + extra_z_pad,
                     },
                     live.split_near,
                     live.split_far,
@@ -164,6 +177,7 @@ impl ShadowCache {
                 entry.sun_direction = sun;
                 entry.static_revision = static_revision;
                 entry.shadow_size = csm_cfg.shadow_size;
+                entry.caster_back_distance = csm_cfg.caster_back_distance;
                 entry.cached_slice = padded;
                 cascades.slices[i] = padded;
                 plan.rebuild_static_mask |= 1u8 << i;
@@ -176,11 +190,10 @@ impl ShadowCache {
         plan
     }
 
-    /// Record whether movable casters dirtied each cascade's composite shadow layer this frame.
+    /// Record whether movable casters are active in each cascade layer this frame.
     ///
-    /// If cascade `i` had zero movable casters and its static layer was copied into the active
-    /// shadow array, `composite_clean` becomes `true`, allowing future static-hit frames with
-    /// zero movable casters to perform zero GPU work on layer `i`.
+    /// Under the zero-blit dual-array cache, `composite_clean` marks static-valid cascades
+    /// with zero movable casters so callers and telemetry can identify zero-work cascades.
     pub fn record_composite_state(&mut self, count: usize, movable_nonempty_mask: u8) {
         for (i, entry) in self
             .entries
@@ -194,17 +207,18 @@ impl ShadowCache {
     }
 }
 
-/// True iff the unpadded live sphere `(live_center_ls, live_radius)` fits inside the
-/// cached static cascade's light-space ortho volume.
+/// True iff the unpadded live sphere `(live_center_ls, live_radius)` and its sun-side
+/// caster extension `live_back` fit inside the cached static cascade's light-space ortho volume.
 #[inline]
 pub fn slice_contained_in_cache(
     cached: &CascadeSlice,
     live_center_ls: Vec3,
     live_radius: f32,
+    live_back: f32,
 ) -> bool {
     let dx = (live_center_ls.x - cached.center_ls.x).abs();
     let dy = (live_center_ls.y - cached.center_ls.y).abs();
     let z_ok = live_center_ls.z - live_radius >= cached.min_z_ls
-        && live_center_ls.z + live_radius <= cached.max_z_ls;
+        && live_center_ls.z + live_radius + live_back <= cached.max_z_ls;
     dx + live_radius <= cached.radius && dy + live_radius <= cached.radius && z_ok
 }

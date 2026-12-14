@@ -164,3 +164,102 @@ fn sphere_cloud_software_raster_matches_pick() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Smooth sphere silhouettes never flip interpolated normals into the dark back hemisphere (`X-1`).
+#[cfg(feature = "software")]
+#[test]
+fn smooth_sphere_silhouette_keeps_outward_normal() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("cam")
+        .at(0.0, 0.0, 3.2)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(1.0, 0.1, 20.0))
+        .id();
+    scene
+        .add("ball")
+        .with(Mesh::new(Geometry::sphere(1.0, 10)?, Vec3::ONE));
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 97, 97)?;
+    let mut canvas = Canvas::new(97, 97)?;
+    // Pure rim/side directional light from +X: the right silhouette edge must be brightly lit,
+    // never flipped away from +X into black.
+    let light = Light {
+        direction: Vec3::X,
+        radiance: Vec3::splat(4.0),
+        sky: Vec3::ZERO,
+        ground: Vec3::ZERO,
+    };
+    canvas.render(&list, light, Vec3::ZERO);
+    let y = 48usize;
+    let mut lit_right = 0usize;
+    for x in 55..85 {
+        let idx = (y * 97 + x) * 3;
+        if canvas.pixels()[idx] > 120 {
+            lit_right += 1;
+        }
+    }
+    assert!(
+        lit_right >= 10,
+        "expected brightly lit right hemisphere near silhouette, got {lit_right} lit pixels"
+    );
+    Ok(())
+}
+
+/// Core `extract_casters` excludes meshes marked `cast_shadows = false` (`C-6`).
+#[test]
+fn extract_casters_excludes_non_casting_meshes() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::default())
+        .id();
+    let cube = Geometry::cube(1.0)?;
+    let caster = scene
+        .add("caster")
+        .with(Mesh::new(cube.clone(), Vec3::ONE))
+        .id();
+    scene
+        .add("ghost")
+        .at(1.5, 0.0, 0.0)
+        .with(Mesh::new(cube, Vec3::ONE).with_shadows(false));
+    let mut full = RenderList::new();
+    full.capture(&mut scene, camera, 128, 128)?;
+    assert_eq!(full.objects().len(), 2);
+
+    let mut casters = RenderList::new();
+    casters.capture_casters(&mut scene, camera, 128, 128)?;
+    assert_eq!(casters.objects(), &[caster]);
+    Ok(())
+}
+
+/// DevTools `Probe::capture_scene` pick closure resolves `SphereCloud` hits (`C-4`).
+#[cfg(feature = "devtools")]
+#[test]
+fn devtools_probe_pick_returns_sphere_cloud_hit() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene.add("cam").with(Camera::default()).id();
+    let id = scene
+        .add("cloud")
+        .with(SphereCloud::from_spheres(vec![Sphere::new(
+            Vec3::new(0.0, 0.0, -4.0),
+            0.5,
+            Vec3::ONE,
+        )]))
+        .id();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 128, 128)?;
+    let probe = vela::devtools::Probe::default();
+    let frame = probe.capture_scene(&scene, Time::default(), camera, &list)?;
+    let picker = frame
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing picker"))?;
+    let hit = picker(0.0, 0.0);
+    assert_eq!(hit["id"].as_str(), Some(id.debug_id().as_str()));
+    assert_eq!(hit["sphere"].as_u64(), Some(0));
+    assert!((hit["radius"].as_f64().unwrap_or(0.0) - 0.5).abs() < 1e-4);
+    Ok(())
+}

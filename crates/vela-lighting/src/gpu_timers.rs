@@ -27,6 +27,7 @@ pub struct StageTimers {
     pub inflight_mask: u8,
     pub frame_mask: u8,
     pub ms_per_tick: f64,
+    pub sample_seq: u64,
     pub latest: PassTimings,
 }
 
@@ -65,6 +66,7 @@ impl StageTimers {
             inflight_mask: 0,
             frame_mask: 0,
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
+            sample_seq: 0,
             latest: PassTimings::default(),
         })
     }
@@ -85,7 +87,9 @@ impl StageTimers {
                         let end = ticks[slot * 2 + 1];
                         end.checked_sub(start).map(|n| n as f64 * self.ms_per_tick)
                     };
+                    self.sample_seq = self.sample_seq.wrapping_add(1);
                     self.latest = PassTimings {
+                        sample_seq: self.sample_seq,
                         shadows_ms: slot_ms(SLOT_SHADOWS),
                         prepass_ms: slot_ms(SLOT_PREPASS),
                         light_grid_ms: slot_ms(SLOT_LIGHT_GRID),

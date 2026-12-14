@@ -3,7 +3,7 @@ use super::{AtomDemo, HEIGHT, Options, WIDTH};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
-    gpu::{self, wgpu as w},
+    gpu::{self, pick_present_mode, wgpu as w},
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
@@ -13,22 +13,6 @@ use vela::{
         window::{Window, WindowId},
     },
 };
-
-pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
-    if vsync {
-        return w::PresentMode::Fifo;
-    }
-    for pref in [
-        w::PresentMode::Immediate,
-        w::PresentMode::Mailbox,
-        w::PresentMode::AutoNoVsync,
-    ] {
-        if modes.contains(&pref) {
-            return pref;
-        }
-    }
-    w::PresentMode::Fifo
-}
 
 pub struct Session {
     pub window: Arc<Window>,
@@ -140,12 +124,22 @@ impl Session {
         let d = &mut self.demo;
         match key {
             Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => d.orbit -= 0.08,
-            Key::Named(NamedKey::ArrowRight) => d.orbit += 0.08,
-            Key::Named(NamedKey::ArrowUp) => {
-                d.zoom = (d.zoom * 0.90).max(0.65 * d.opts.element.sigma_angstrom)
+            Key::Named(NamedKey::ArrowLeft) => {
+                d.camera_override = false;
+                d.orbit -= 0.08;
             }
-            Key::Named(NamedKey::ArrowDown) => d.zoom = (d.zoom * 1.11).min(440.0),
+            Key::Named(NamedKey::ArrowRight) => {
+                d.camera_override = false;
+                d.orbit += 0.08;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                d.camera_override = false;
+                d.zoom = (d.zoom * 0.90).max(0.65 * d.opts.element.sigma_angstrom);
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                d.camera_override = false;
+                d.zoom = (d.zoom * 1.11).min(440.0);
+            }
             _ if repeat => {}
             Key::Named(NamedKey::Space) => d.toggle_pause(),
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {

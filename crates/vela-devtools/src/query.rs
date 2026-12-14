@@ -1,7 +1,7 @@
 use crate::{Frame, Hub, Reply, Value, json};
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -195,7 +195,9 @@ pub fn diff(before: &Frame, after: &Frame) -> Value {
     let mut changed = Vec::new();
     for node in &after.nodes {
         match old.remove(&node.id) {
-            Some(previous) if previous != node => changed.push(&node.id),
+            Some(previous) if !Arc::ptr_eq(previous, node) && previous != node => {
+                changed.push(&node.id)
+            }
             None => added.push(&node.id),
             _ => (),
         }

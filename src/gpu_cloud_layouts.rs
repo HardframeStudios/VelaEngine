@@ -1,0 +1,327 @@
+//! Buffer, bind-group-layout, and pipeline factories for QAVR v3 [`crate::gpu::cloud::CloudRenderer`].
+
+use crate::{
+    cloud::{CloudInstance, Sphere},
+    gpu::{DEPTH_FORMAT, wgpu as w},
+};
+
+pub struct CloudPipelines {
+    pub comp_bgl: w::BindGroupLayout,
+    pub rend_bgl: w::BindGroupLayout,
+    pub reset_pipe: w::ComputePipeline,
+    pub reset_batch_pipe: w::ComputePipeline,
+    pub classify_pipe: w::ComputePipeline,
+    pub prepare_pipe: w::ComputePipeline,
+    pub expand_pipe: w::ComputePipeline,
+    pub macro_pipe: w::RenderPipeline,
+    pub micro_pipe: w::RenderPipeline,
+    pub orbital_pipe: w::RenderPipeline,
+}
+
+pub fn create_cloud_pipelines(
+    device: &w::Device,
+    format: w::TextureFormat,
+    comp_src: &str,
+    rend_src: &str,
+) -> CloudPipelines {
+    let comp_mod = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("vela cloud compute"),
+        source: w::ShaderSource::Wgsl(comp_src.into()),
+    });
+    let rend_mod = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("vela cloud render"),
+        source: w::ShaderSource::Wgsl(rend_src.into()),
+    });
+
+    let comp_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela cloud comp bgl"),
+        entries: &[
+            buf_entry_dyn(
+                0,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Uniform,
+                true,
+            ),
+            buf_entry(
+                1,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: true },
+            ),
+            buf_entry(
+                2,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: true },
+            ),
+            buf_entry(
+                3,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: false },
+            ),
+            buf_entry(
+                4,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: false },
+            ),
+            buf_entry(
+                5,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: false },
+            ),
+            buf_entry(
+                6,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: false },
+            ),
+            buf_entry(
+                7,
+                w::ShaderStages::COMPUTE,
+                w::BufferBindingType::Storage { read_only: false },
+            ),
+        ],
+    });
+    let comp_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some("vela cloud comp pl"),
+        bind_group_layouts: &[Some(&comp_bgl)],
+        immediate_size: 0,
+    });
+    let mk_comp = |label, entry| {
+        device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&comp_pl),
+            module: &comp_mod,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    let reset_pipe = mk_comp("vela cloud reset", "reset_frame");
+    let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles");
+    let classify_pipe = mk_comp("vela cloud classify", "classify_instances");
+    let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch");
+    let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat");
+
+    let rend_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela cloud rend bgl"),
+        entries: &[
+            buf_entry(
+                0,
+                w::ShaderStages::VERTEX_FRAGMENT,
+                w::BufferBindingType::Uniform,
+            ),
+            buf_entry(
+                1,
+                w::ShaderStages::VERTEX_FRAGMENT,
+                w::BufferBindingType::Storage { read_only: true },
+            ),
+            buf_entry(
+                2,
+                w::ShaderStages::FRAGMENT,
+                w::BufferBindingType::Storage { read_only: true },
+            ),
+            buf_entry(
+                3,
+                w::ShaderStages::VERTEX_FRAGMENT,
+                w::BufferBindingType::Storage { read_only: true },
+            ),
+        ],
+    });
+    let rend_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some("vela cloud rend pl"),
+        bind_group_layouts: &[Some(&rend_bgl)],
+        immediate_size: 0,
+    });
+
+    let macro_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela cloud macro"),
+        layout: Some(&rend_pl),
+        vertex: w::VertexState {
+            module: &rend_mod,
+            entry_point: Some("macro_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(w::FragmentState {
+            module: &rend_mod,
+            entry_point: Some("macro_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let micro_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela cloud micro"),
+        layout: Some(&rend_pl),
+        vertex: w::VertexState {
+            module: &rend_mod,
+            entry_point: Some("micro_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(w::FragmentState {
+            module: &rend_mod,
+            entry_point: Some("micro_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let orbital_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela cloud orbital"),
+        layout: Some(&rend_pl),
+        vertex: w::VertexState {
+            module: &rend_mod,
+            entry_point: Some("orbital_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(w::FragmentState {
+            module: &rend_mod,
+            entry_point: Some("orbital_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format,
+                blend: Some(w::BlendState {
+                    color: w::BlendComponent {
+                        src_factor: w::BlendFactor::One,
+                        dst_factor: w::BlendFactor::One,
+                        operation: w::BlendOperation::Add,
+                    },
+                    alpha: w::BlendComponent::OVER,
+                }),
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(w::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    CloudPipelines {
+        comp_bgl,
+        rend_bgl,
+        reset_pipe,
+        reset_batch_pipe,
+        classify_pipe,
+        prepare_pipe,
+        expand_pipe,
+        macro_pipe,
+        micro_pipe,
+        orbital_pipe,
+    }
+}
+
+pub fn buf_entry(
+    binding: u32,
+    visibility: w::ShaderStages,
+    ty: w::BufferBindingType,
+) -> w::BindGroupLayoutEntry {
+    buf_entry_dyn(binding, visibility, ty, false)
+}
+
+pub fn buf_entry_dyn(
+    binding: u32,
+    visibility: w::ShaderStages,
+    ty: w::BufferBindingType,
+    has_dynamic_offset: bool,
+) -> w::BindGroupLayoutEntry {
+    w::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: w::BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub fn create_uniform_buffer(device: &w::Device, stride: u32, capacity: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud uniform"),
+        size: u64::from(stride) * u64::from(capacity),
+        usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn create_instance_buffer(device: &w::Device, capacity: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud instances"),
+        size: u64::from(capacity) * size_of::<CloudInstance>() as u64,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn create_work_tiles(device: &w::Device, max_tiles: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud work tiles"),
+        size: u64::from(max_tiles.max(1)) * 16,
+        usage: w::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn create_macro_spheres(device: &w::Device, max_macro: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud macro spheres"),
+        size: u64::from(max_macro.max(1)) * size_of::<Sphere>() as u64,
+        usage: w::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn create_orbital_spheres(device: &w::Device, max_orbital: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud orbital spheres"),
+        size: u64::from(max_orbital.max(1)) * size_of::<Sphere>() as u64,
+        usage: w::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+pub fn create_micro_vis(device: &w::Device, width: u32, height: u32) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela cloud micro vis"),
+        size: u64::from(width) * u64::from(height) * 4,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}

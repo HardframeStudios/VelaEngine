@@ -300,13 +300,15 @@ impl LitRenderer {
                 .as_mut()
                 .and_then(|t| t.compute_end_only(SLOT_GTAO));
             {
+                let fw_x = self.screen.width.div_ceil(8);
+                let fw_y = self.screen.height.div_ceil(8);
                 let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting gtao filter"),
                     timestamp_writes: ts1,
                 });
                 pass.set_pipeline(&self.gtao_filter_pipeline);
                 pass.set_bind_group(0, &self.gtao_filter_bg, &[]);
-                pass.dispatch_workgroups(wx, wy, 1);
+                pass.dispatch_workgroups(fw_x, fw_y, 1);
             }
         } else {
             let ts = self

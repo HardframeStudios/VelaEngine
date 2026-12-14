@@ -45,6 +45,9 @@ pub mod gpu_targets;
 #[cfg(feature = "gpu")]
 pub mod gpu_timers;
 
+#[cfg(feature = "gpu")]
+pub mod gpu_upload;
+
 use glam::{Affine3A, Mat4, Vec3};
 
 /// Stage enablement bitmask shared between CPU orchestration and GPU shaders.
@@ -199,6 +202,7 @@ impl CameraSliceInput {
 /// Per-stage GPU execution durations in milliseconds (non-blocking timestamp readback).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimings {
+    pub sample_seq: u64,
     pub shadows_ms: Option<f64>,
     pub prepass_ms: Option<f64>,
     pub light_grid_ms: Option<f64>,

@@ -106,6 +106,12 @@ pub struct Node {
 #[derive(Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
+    /// Slot-indexed dense world transforms (64 B = 1 cache line per slot) for fast extraction.
+    pub worlds: Vec<Affine3A>,
+    /// Slot-indexed inherited visibility flags (`1` visible, `0` hidden or dead).
+    pub inherited: Vec<u8>,
+    /// Slots updated during the most recent non-empty [`Graph::sync`] call.
+    pub last_synced: Vec<u32>,
     pub dirty: Vec<Object>,
     pub stack: Vec<Object>,
     /// Incremented whenever [`Graph::sync`] updates one or more nodes.
@@ -165,6 +171,7 @@ impl Graph {
         }
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
+        self.last_synced.clear();
         let mut count = 0;
         for i in 0..self.dirty.len() {
             let mut next = Some(self.dirty[i]);
@@ -177,7 +184,8 @@ impl Graph {
                 self.stack.push(id);
             }
             while let Some(id) = self.stack.pop() {
-                let n = &self.nodes[id.index()];
+                let idx = id.index();
+                let n = &self.nodes[idx];
                 let mut world = n.local.affine();
                 let mut visible = n.visible;
                 if let Some(parent) = n.parent {
@@ -185,11 +193,18 @@ impl Graph {
                     world = p.world * world;
                     visible &= p.inherited;
                 }
-                let n = &mut self.nodes[id.index()];
+                let n = &mut self.nodes[idx];
                 n.world = world;
                 n.inherited = visible;
                 n.dirty = false;
                 n.epoch = epoch;
+                if let Some(slot_world) = self.worlds.get_mut(idx) {
+                    *slot_world = world;
+                }
+                if let Some(slot_vis) = self.inherited.get_mut(idx) {
+                    *slot_vis = u8::from(visible);
+                }
+                self.last_synced.push(id.slot);
                 count += 1;
             }
         }
@@ -238,9 +253,10 @@ impl Scene {
         self.len == 0
     }
     pub fn reserve(&mut self, additional: usize) {
-        self.graph
-            .nodes
-            .reserve(additional.saturating_sub(self.free.len()));
+        let grow = additional.saturating_sub(self.free.len());
+        self.graph.nodes.reserve(grow);
+        self.graph.worlds.reserve(grow);
+        self.graph.inherited.reserve(grow);
         self.graph.dirty.reserve(additional);
     }
     pub fn contains(&self, id: Object) -> bool {
@@ -260,12 +276,17 @@ impl Scene {
     pub fn spawn(&mut self, name: impl Into<String>) -> Object {
         let name = name.into();
         let slot = if let Some(slot) = self.free.pop() {
-            let n = &mut self.graph.nodes[slot as usize];
+            let idx = slot as usize;
+            let n = &mut self.graph.nodes[idx];
             n.live = true;
             n.name = name;
             n.visible = true;
+            n.inherited = true;
             n.local = Transform::IDENTITY;
+            n.world = Affine3A::IDENTITY;
             n.dirty = true;
+            self.graph.worlds[idx] = Affine3A::IDENTITY;
+            self.graph.inherited[idx] = 1;
             slot
         } else {
             let slot = match u32::try_from(self.graph.nodes.len()) {
@@ -292,6 +313,8 @@ impl Scene {
                 dirty: true,
                 epoch: 0,
             });
+            self.graph.worlds.push(Affine3A::IDENTITY);
+            self.graph.inherited.push(1);
             slot
         };
         let id = Object {
@@ -397,11 +420,16 @@ impl Scene {
         let before = self.len;
         self.graph.stack.push(id);
         while let Some(id) = self.graph.stack.pop() {
-            let n = &mut self.graph.nodes[id.index()];
+            let idx = id.index();
+            let n = &mut self.graph.nodes[idx];
             self.graph.stack.append(&mut n.children);
             n.parent = None;
             n.name = String::new();
             n.live = false;
+            n.inherited = false;
+            if let Some(vis) = self.graph.inherited.get_mut(idx) {
+                *vis = 0;
+            }
             self.len -= 1;
             if let Some(g) = n.generation.checked_add(1) {
                 n.generation = g;
@@ -427,8 +455,10 @@ impl Scene {
         }
         Ok(())
     }
-    /// Refresh inherited visibility and matrices. Returns number of recomputed nodes.
+    /// Refresh inherited visibility, matrices, and slot-ordered component compaction.
+    /// Returns number of recomputed nodes.
     pub fn update_world(&mut self) -> usize {
+        self.components.compact();
         self.graph.sync()
     }
     pub fn is_dirty(&self) -> bool {
@@ -444,13 +474,15 @@ impl Scene {
     /// taken from a component column of a clean scene (those are always live).
     #[inline]
     pub fn slot_world(&self, id: Object) -> Option<&Affine3A> {
-        self.graph.nodes.get(id.index()).map(|n| &n.world)
+        self.graph.worlds.get(id.index())
     }
     /// Like [`Scene::slot_world`], but `None` for an invisible node.
     #[inline]
     pub fn slot_visible_world(&self, id: Object) -> Option<&Affine3A> {
-        let n = self.graph.nodes.get(id.index())?;
-        n.inherited.then_some(&n.world)
+        let idx = id.index();
+        (*self.graph.inherited.get(idx)? != 0)
+            .then(|| self.graph.worlds.get(idx))
+            .flatten()
     }
     pub fn is_visible(&self, id: Object) -> bool {
         self.node(id).is_ok_and(|n| !n.dirty && n.inherited)
@@ -475,14 +507,17 @@ impl Scene {
             .flat_map(|c| c.ids.iter().copied().zip(&c.values))
     }
     pub fn iter_mut<T: 'static>(&mut self) -> impl Iterator<Item = (Object, &mut T)> {
-        self.components
-            .get_mut::<T>()
-            .into_iter()
-            .flat_map(|c| c.ids.iter().copied().zip(&mut c.values))
+        self.components.get_mut::<T>().into_iter().flat_map(|c| {
+            c.bump_epoch();
+            c.ids.iter().copied().zip(&mut c.values)
+        })
     }
     /// One type lookup for the entire loop; no per-object hash probes.
     pub fn animate<T: 'static>(&mut self, mut visit: impl FnMut(Object, &mut Transform, &mut T)) {
         if let Some(col) = self.components.get_mut::<T>() {
+            if !col.ids.is_empty() {
+                col.bump_epoch();
+            }
             for (&id, value) in col.ids.iter().zip(&mut col.values) {
                 self.graph.mark(id);
                 visit(id, &mut self.graph.nodes[id.index()].local, value);

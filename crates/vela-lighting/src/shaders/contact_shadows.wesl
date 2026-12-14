@@ -20,7 +20,7 @@ struct ContactUniform {
 }
 
 @group(0) @binding(0) var<uniform> u: ContactUniform;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var depth_tex: texture_2d<f32>;
 @group(0) @binding(2) var normal_tex: texture_2d<f32>;
 @group(0) @binding(3) var contact_out: texture_storage_2d<rgba8unorm, write>;
 
@@ -32,16 +32,17 @@ fn contact_shadows_cs(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     let px = vec2i(gid.xy);
-    let start_depth = textureLoad(depth_tex, px, 0);
+    let start_depth = textureLoad(depth_tex, px, 0).r;
     if start_depth <= 0.0 {
         textureStore(contact_out, px, vec4f(1.0));
         return;
     }
 
     let n_sample = textureLoad(normal_tex, px, 0);
+    let n_world = normalize(n_sample.xyz * 2.0 - vec3f(1.0));
     let sun = u.sun_dir.xyz;
     // Fast early-out: surfaces facing away from the sun are already in self-shadow.
-    if dot(n_sample.xyz, sun) <= 0.005 {
+    if dot(n_world, sun) <= 0.005 {
         textureStore(contact_out, px, vec4f(1.0));
         return;
     }
@@ -91,10 +92,10 @@ fn contact_shadows_cs(@builtin(global_invocation_id) gid: vec3u) {
             break;
         }
         let sample_px = clamp(vec2i(cur_uv * u.viewport.xy), vec2i(0), max_coord);
-        let sample_z = textureLoad(depth_tex, sample_px, 0);
+        let sample_z = textureLoad(depth_tex, sample_px, 0).r;
         if sample_z > 0.0 && sample_z != start_depth && abs(cur_z - sample_z) < tolerance {
             let hit_meta = textureLoad(normal_tex, sample_px, 0);
-            let occ = select(u.intensities.y, u.intensities.x, hit_meta.w >= 0.0);
+            let occ = select(u.intensities.y, u.intensities.x, hit_meta.w >= 0.5);
             visibility = clamp(1.0 - occ, 0.0, 1.0);
             break;
         }

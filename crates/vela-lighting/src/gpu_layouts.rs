@@ -113,6 +113,7 @@ pub struct LitFrameUniform {
     pub cascade_fade_plane: [f32; 4],
     pub cascade_fade_inv: [f32; 4],
     pub cascade_texel: [f32; 4],
+    pub cascade_depth_bias: [f32; 4],
     pub view_z_row: [f32; 4],
     pub eye: [f32; 4],
     pub parallel: [f32; 4],
@@ -603,7 +604,7 @@ pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroup
             binding: 1,
             visibility: w::ShaderStages::COMPUTE,
             ty: w::BindingType::Texture {
-                sample_type: w::TextureSampleType::Depth,
+                sample_type: w::TextureSampleType::Float { filterable: false },
                 view_dimension: w::TextureViewDimension::D2,
                 multisampled: false,
             },

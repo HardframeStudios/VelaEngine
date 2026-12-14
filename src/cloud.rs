@@ -58,7 +58,7 @@ impl Orbital {
     }
 }
 
-/// Convert `f32` to IEEE-754 binary16 bits (matching WGSL `pack2x16float`).
+/// Convert `f32` to IEEE-754 binary16 bits with round-to-nearest-even (matching WGSL `pack2x16float`).
 #[inline]
 pub fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -76,10 +76,38 @@ pub fn f32_to_f16(x: f32) -> u16 {
         if e < -10 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (14 - e);
+        let full = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let low = full & ((1u32 << shift) - 1);
+        let mut m = full >> shift;
+        if low > half || (low == half && (m & 1) != 0) {
+            m += 1;
+        }
         return sign | (m as u16);
     }
-    sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+    let low = mant & 0x1FFF;
+    let mut h = ((e as u32) << 10) | (mant >> 13);
+    if low > 0x1000 || (low == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    if h >= 0x7C00 {
+        return sign | 0x7C00;
+    }
+    sign | (h as u16)
+}
+
+/// Deterministic PCG32 per-particle hash in `[0, 1)` matching `cloud_common.wesl`.
+#[inline]
+pub fn subpixel_hash(inst_idx: u32, sphere_idx: u32) -> f32 {
+    let mut state = inst_idx
+        .wrapping_mul(747_796_405)
+        .wrapping_add(sphere_idx.wrapping_mul(2_891_336_453))
+        .wrapping_add(277_803_737);
+    let shift = (state >> 28).wrapping_add(4);
+    state = ((state >> shift) ^ state).wrapping_mul(277_803_737);
+    state = (state >> 22) ^ state;
+    (state & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
 }
 
 /// Convert IEEE-754 binary16 bits to `f32` (matching WGSL `unpack2x16float`).
@@ -255,7 +283,8 @@ impl Sphere {
 }
 
 /// Compact 32-byte rigid similarity transform for an instanced `SphereCloud`.
-/// `pos_scale = [tx, ty, tz, uniform_scale]`, `rotation = unit quaternion [x, y, z, w]`.
+/// `pos_scale = [tx, ty, tz, signed_scale]` (negative `signed_scale` mirrors local Z),
+/// `rotation = unit quaternion [x, y, z, w]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
@@ -277,7 +306,7 @@ impl CloudInstance {
         let sx = m.x_axis.length();
         let sy = m.y_axis.length();
         let sz = m.z_axis.length();
-        let scale = ((sx + sy + sz) * (1.0 / 3.0)).max(1e-7);
+        let abs_scale = ((sx + sy + sz) * (1.0 / 3.0)).max(1e-7);
         let x = if sx > 1e-7 {
             m.x_axis / sx
         } else {
@@ -293,16 +322,18 @@ impl CloudInstance {
         } else {
             glam::Vec3A::Z
         };
-        if x.cross(y).dot(z) < 0.0 {
+        let mirrored = x.cross(y).dot(z) < 0.0;
+        if mirrored {
             z = -z;
         }
         let q = Quat::from_mat3a(&Mat3A::from_cols(x, y, z)).normalize();
+        let signed_scale = if mirrored { -abs_scale } else { abs_scale };
         Self {
             pos_scale: [
                 world.translation.x,
                 world.translation.y,
                 world.translation.z,
-                scale,
+                signed_scale,
             ],
             rotation: q.to_array(),
         }
@@ -316,23 +347,37 @@ impl CloudInstance {
         self.pos_scale[3]
     }
     #[inline]
+    pub fn abs_scale(&self) -> f32 {
+        self.pos_scale[3].abs()
+    }
+    #[inline]
     pub fn quat(&self) -> Quat {
         Quat::from_array(self.rotation)
     }
     #[inline]
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
-        self.quat().mul_vec3(p * self.scale()) + self.position()
+        let s = self.scale();
+        let local = if s < 0.0 {
+            Vec3::new(p.x, p.y, -p.z) * (-s)
+        } else {
+            p * s
+        };
+        self.quat().mul_vec3(local) + self.position()
     }
     /// Transform a world-space ray `(origin, dir)` into the cloud's local frame,
     /// preserving exact parametric ray hit distance `t`.
     #[inline]
     pub fn inverse_ray(&self, origin: Vec3, dir: Vec3) -> (Vec3, Vec3) {
         let inv_q = self.quat().conjugate();
-        let inv_s = 1.0 / self.scale().max(1e-7);
-        (
-            inv_q.mul_vec3(origin - self.position()) * inv_s,
-            inv_q.mul_vec3(dir) * inv_s,
-        )
+        let s = self.scale();
+        let inv_abs = 1.0 / s.abs().max(1e-7);
+        let mut o = inv_q.mul_vec3(origin - self.position()) * inv_abs;
+        let mut d = inv_q.mul_vec3(dir) * inv_abs;
+        if s < 0.0 {
+            o.z = -o.z;
+            d.z = -d.z;
+        }
+        (o, d)
     }
 }
 
@@ -372,9 +417,14 @@ impl CloudData {
         data.recompute_bounds();
         data
     }
+    /// Configure stochastic prefix LOD.
+    ///
+    /// Spheres at indices `pinned_prefix..` should be stored in uniformly randomized
+    /// order so any contiguous prefix forms an unbiased subsample of the cloud.
     pub fn with_lod(mut self, pinned_prefix: u32, lod_density: f32) -> Self {
         self.pinned_prefix = pinned_prefix.min(self.spheres.len() as u32);
         self.lod_density = lod_density.max(0.0);
+        self.recompute_bounds();
         self
     }
     pub fn recompute_bounds(&mut self) -> Bounds {
@@ -386,18 +436,27 @@ impl CloudData {
             self.radius = 0.0;
             return self.bounds;
         }
+        let pin = (self.pinned_prefix as usize).min(self.spheres.len());
+        let shell_total = self.spheres.len().saturating_sub(pin);
+        let max_shell_boost = if self.lod_density > 0.0 && shell_total > 12 {
+            (shell_total as f32 / 12.0).sqrt().clamp(1.0, 2.5)
+        } else {
+            1.0
+        };
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for s in &self.spheres {
+        for (i, s) in self.spheres.iter().enumerate() {
             let c = s.center_vec();
-            let r = Vec3::splat(s.outer_radius());
+            let boost = if i < pin { 1.0 } else { max_shell_boost };
+            let r = Vec3::splat(s.outer_radius() * boost);
             lo = lo.min(c - r);
             hi = hi.max(c + r);
         }
         let center = (lo + hi) * 0.5;
         let mut radius = 0.0f32;
-        for s in &self.spheres {
-            radius = radius.max((s.center_vec() - center).length() + s.outer_radius());
+        for (i, s) in self.spheres.iter().enumerate() {
+            let boost = if i < pin { 1.0 } else { max_shell_boost };
+            radius = radius.max((s.center_vec() - center).length() + s.outer_radius() * boost);
         }
         self.bounds = Bounds {
             center,
@@ -435,10 +494,12 @@ impl SphereCloud {
     pub fn from_spheres(spheres: Vec<Sphere>) -> Self {
         Self::from_data(Arc::new(CloudData::new(spheres)))
     }
+    /// Configure stochastic prefix LOD (spheres at `pinned_prefix..` should be uniformly randomized).
     pub fn with_lod(mut self, pinned_prefix: u32, lod_density: f32) -> Self {
         let d = Arc::make_mut(&mut self.data);
         d.pinned_prefix = pinned_prefix.min(d.spheres.len() as u32);
         d.lod_density = lod_density.max(0.0);
+        d.recompute_bounds();
         self
     }
     pub fn with_layers(mut self, layers: u32) -> Self {
@@ -512,14 +573,17 @@ pub fn lod_counts(
         want.clamp(12.min(shell_total), shell_total)
     };
     let boost = if shell_drawn > 0 && shell_drawn < shell_total {
-        ((shell_total as f32 / shell_drawn as f32).powf(0.36)).clamp(1.0, 2.4)
+        (shell_total as f32 / shell_drawn as f32)
+            .sqrt()
+            .clamp(1.0, 2.5)
     } else {
         1.0
     };
     (pin_drawn, shell_drawn, boost)
 }
 
-/// Normalize six inward-facing clip planes so `dot(p.xyz, c) + p.w + r >= 0` tests spheres.
+/// Normalize six inward-facing frustum planes so `dot(p.xyz, c) + p.w + r >= 0`
+/// tests whether a world-space sphere intersects the frustum.
 #[inline]
 pub fn normalize_planes(planes: &[Vec4; 6]) -> [Vec4; 6] {
     planes.map(|p| {
@@ -537,7 +601,8 @@ pub fn sphere_in_frustum(center: Vec3, radius: f32, norm_planes: &[Vec4; 6]) -> 
 }
 
 /// Extract and frustum-cull visible spheres from a `SphereCloud` into `out`.
-/// Uses ARM NEON 4-sphere SIMD on `aarch64` with a portable scalar fallback.
+/// Uses ARM NEON 4-sphere SIMD on `aarch64` when `world == IDENTITY` and `scale == 1`,
+/// falling back to the portable scalar loop for transformed clouds and other architectures.
 pub fn extract_cloud(
     cloud: &SphereCloud,
     world: Affine3A,
@@ -586,7 +651,7 @@ pub fn extract_cloud_neon_identity(
     out: &mut Vec<Sphere>,
 ) {
     use core::arch::aarch64::{
-        vaddq_f32, vandq_u32, vcgeq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_u32,
+        vaddq_f32, vandq_u32, vcgeq_f32, vcgtq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_u32,
     };
     let (chunks, remainder) = spheres.as_chunks::<4>();
     // SAFETY: ARMv8-A aarch64 mandates NEON; all stack arrays have exact length 4 matching
@@ -632,7 +697,7 @@ pub fn extract_cloud_neon_identity(
             let vy = vld1q_f32(ys.as_ptr());
             let vz = vld1q_f32(zs.as_ptr());
             let vr = vld1q_f32(rs.as_ptr());
-            let mut mask = vcgeq_f32(vr, vdupq_n_f32(1e-7));
+            let mut mask = vcgtq_f32(vr, zero);
             for k in 0..6 {
                 let mut d = vaddq_f32(p_w[k], vr);
                 d = vfmaq_f32(d, p_x[k], vx);
@@ -657,8 +722,9 @@ pub fn extract_cloud_neon_identity(
     }
 }
 
-/// Mitsuba 3 origin-shifted analytical ray-sphere intersection without catastrophic cancellation.
-/// Works for both unit rays and non-unit segments `origin + t * dir`, returning earliest `t` in `[0, max_t)`.
+/// Mitsuba 3 origin-shifted + Citardauq analytical ray-sphere intersection without
+/// catastrophic cancellation. Works for both unit rays and non-unit segments
+/// `origin + t * dir`, returning earliest `t` in `[0, max_t)`.
 #[inline]
 pub fn intersect_sphere(
     origin: Vec3,
@@ -675,15 +741,30 @@ pub fn intersect_sphere(
         return None;
     }
     let l = origin - center;
-    let t_off = -l.dot(dir) / a;
+    let b = l.dot(dir);
+    let c = l.length_squared() - radius * radius;
+    if c >= 0.0 && b > 0.0 {
+        return None;
+    }
+    let t_off = -b / a;
     let o_perp = l + dir * t_off;
     let disc = radius * radius - o_perp.length_squared();
     if disc < 0.0 {
         return None;
     }
-    let dt = (disc / a).sqrt();
-    let t = t_off - dt;
-    if t >= 0.0 && t < max_t { Some(t) } else { None }
+    let s = (a * disc).sqrt();
+    // Citardauq root selection avoids catastrophic cancellation in `t_off - dt`.
+    let t0 = if b <= 0.0 {
+        let q = -b + s;
+        if q > 0.0 { c / q } else { 0.0 }
+    } else {
+        (-b - s) / a
+    };
+    if t0 >= 0.0 && t0 < max_t {
+        Some(t0)
+    } else {
+        None
+    }
 }
 
 /// Exact clipped 2D perspective projection bounds of a sphere on one view axis (Mara & McGuire 2013).

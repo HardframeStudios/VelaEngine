@@ -24,7 +24,7 @@ struct GtaoUniform {
 }
 
 @group(0) @binding(0) var<uniform> u: GtaoUniform;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var depth_tex: texture_2d<f32>;
 @group(0) @binding(2) var normal_tex: texture_2d<f32>;
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(4) var raw_gtao: texture_2d<f32>;
@@ -48,7 +48,7 @@ fn from_posz_view_dir(v: vec3f) -> vec3f {
 fn load_depth_clamped(uv: vec2f) -> f32 {
     let max_coord = vec2i(i32(u.viewport.x) - 1, i32(u.viewport.y) - 1);
     let px = clamp(vec2i(uv * u.viewport.xy), vec2i(0), max_coord);
-    return textureLoad(depth_tex, px, 0);
+    return textureLoad(depth_tex, px, 0).r;
 }
 
 fn uv_to_posz_view(uv: vec2f, z_ndc: f32) -> vec3f {
@@ -67,14 +67,14 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
 
     let full_size = vec2i(i32(u.viewport.x), i32(u.viewport.y));
     let src_px = min(vec2i(gid.xy * u.counts.z + (u.counts.z >> 1u)), full_size - vec2i(1));
-    let z_ndc = textureLoad(depth_tex, src_px, 0);
+    let z_ndc = textureLoad(depth_tex, src_px, 0).r;
     if z_ndc <= 0.0 {
         textureStore(out_tex, vec2i(gid.xy), vec4f(0.5, 1.0, 0.5, 1.0));
         return;
     }
 
     let uv = (vec2f(src_px) + vec2f(0.5)) / u.viewport.xy;
-    let world_n = normalize(textureLoad(normal_tex, src_px, 0).xyz);
+    let world_n = normalize(textureLoad(normal_tex, src_px, 0).xyz * 2.0 - vec3f(1.0));
     let pos_v = uv_to_posz_view(uv, z_ndc);
     let view_depth = pos_v.z;
     let view_vec = normalize(-pos_v);
@@ -180,22 +180,24 @@ fn gtao_cs(@builtin(global_invocation_id) gid: vec3u) {
 
 @compute @workgroup_size(8, 8, 1)
 fn gtao_filter_cs(@builtin(global_invocation_id) gid: vec3u) {
-    let out_size = vec2i(i32(u.viewport.z), i32(u.viewport.w));
-    if i32(gid.x) >= out_size.x || i32(gid.y) >= out_size.y {
-        return;
-    }
     let full_size = vec2i(i32(u.viewport.x), i32(u.viewport.y));
-    let ds = i32(u.counts.z);
-    let center_px = min(vec2i(gid.xy) * ds + vec2i(ds >> 1), full_size - vec2i(1));
-    let center_z = textureLoad(depth_tex, center_px, 0);
-    if center_z <= 0.0 {
-        textureStore(out_tex, vec2i(gid.xy), vec4f(0.5, 1.0, 0.5, 1.0));
+    let center_px = vec2i(gid.xy);
+    if center_px.x >= full_size.x || center_px.y >= full_size.y {
         return;
     }
+    let center_z = textureLoad(depth_tex, center_px, 0).r;
+    if center_z <= 0.0 {
+        textureStore(out_tex, center_px, vec4f(0.5, 1.0, 0.5, 1.0));
+        return;
+    }
+    let raw_size = vec2i(i32(u.viewport.z), i32(u.viewport.w));
+    let ds = max(i32(u.counts.z), 1);
     let is_ortho = u.tuning.w > 0.5;
     let center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
-    let center_n = normalize(textureLoad(normal_tex, center_px, 0).xyz);
+    let center_n = normalize(textureLoad(normal_tex, center_px, 0).xyz * 2.0 - vec3f(1.0));
     let depth_scale = 1.0 / max(center_d * 0.06, 0.03);
+    let base_p = clamp(center_px / ds, vec2i(0), raw_size - vec2i(1));
+    let inv_sigma2 = 0.5 / max(f32(ds) * f32(ds) * 2.25, 1.0);
 
     var sum_bn = vec3f(0.0);
     var sum_ao = 0.0;
@@ -203,17 +205,18 @@ fn gtao_filter_cs(@builtin(global_invocation_id) gid: vec3u) {
 
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let p = clamp(vec2i(gid.xy) + vec2i(dx, dy), vec2i(0), out_size - vec2i(1));
+            let p = clamp(base_p + vec2i(dx, dy), vec2i(0), raw_size - vec2i(1));
             let fpx = min(p * ds + vec2i(ds >> 1), full_size - vec2i(1));
-            let sz = textureLoad(depth_tex, fpx, 0);
+            let sz = textureLoad(depth_tex, fpx, 0).r;
             if sz <= 0.0 {
                 continue;
             }
             let sd = view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho);
-            let sn = normalize(textureLoad(normal_tex, fpx, 0).xyz);
+            let sn = normalize(textureLoad(normal_tex, fpx, 0).xyz * 2.0 - vec3f(1.0));
             let w_d = exp(-abs(sd - center_d) * depth_scale);
             let w_n = pow(max(dot(center_n, sn), 0.0), 8.0);
-            let w_s = select(select(0.5, 0.75, dx == 0 || dy == 0), 1.0, dx == 0 && dy == 0);
+            let dxy = vec2f(fpx - center_px);
+            let w_s = exp(-dot(dxy, dxy) * inv_sigma2);
             let w = w_d * w_n * w_s;
             let sample = textureLoad(raw_gtao, p, 0);
             sum_bn = sum_bn + (sample.rgb * 2.0 - vec3f(1.0)) * w;
@@ -222,9 +225,9 @@ fn gtao_filter_cs(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
 
-    let inv_w = 1.0 / max(w_sum, 1e-4);
-    let final_ao = clamp(sum_ao * inv_w, 0.04, 1.0);
+    let valid = w_sum > 1e-4;
+    let final_ao = select(1.0, clamp(sum_ao / max(w_sum, 1e-4), 0.04, 1.0), valid);
     let bn_len = length(sum_bn);
-    let final_bn = select(center_n, sum_bn / max(bn_len, 1e-5), bn_len > 1e-4);
-    textureStore(out_tex, vec2i(gid.xy), vec4f(final_bn * 0.5 + vec3f(0.5), final_ao));
+    let final_bn = select(center_n, sum_bn / max(bn_len, 1e-5), valid && bn_len > 1e-4);
+    textureStore(out_tex, center_px, vec4f(final_bn * 0.5 + vec3f(0.5), final_ao));
 }

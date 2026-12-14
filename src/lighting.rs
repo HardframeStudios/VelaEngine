@@ -6,12 +6,14 @@ pub use vela_lighting::*;
 use crate::{
     geometry::Mesh,
     scene::Scene,
+    store::VACANT,
     view::{Light, RenderList},
 };
 #[cfg(any(feature = "clustered-lights", feature = "gpu"))]
 use glam::Vec3;
 #[cfg(feature = "clustered-lights")]
 use glam::Vec4;
+use std::num::NonZeroU32;
 
 #[cfg(feature = "gpu")]
 use crate::gpu::{BufferTooLarge, Buffers, Stream, wgpu as w};
@@ -124,9 +126,13 @@ impl CasterList {
 #[derive(Default)]
 pub struct SceneLightingExtractor {
     pub static_revision: u64,
+    pub last_scene_id: Option<NonZeroU32>,
     pub last_graph_epoch: u64,
+    pub last_mesh_epoch: u64,
     pub last_removals: u64,
     pub last_static_count: usize,
+    pub initialized: bool,
+    pub movable_rows: Vec<u32>,
     #[cfg(feature = "csm")]
     pub cascades: Option<csm::CascadeSet>,
     #[cfg(feature = "csm")]
@@ -157,33 +163,78 @@ impl SceneLightingExtractor {
         self.shadow_cache.invalidate();
     }
 
-    /// O(1) fast-path check detecting whether any `static_caster` mesh changed in `scene`.
+    /// O(1) idle / O(moved) fast-path check detecting whether any `static_caster` mesh
+    /// changed in `scene` and maintaining the compact `movable_rows` index.
     pub fn refresh_static_revision(&mut self, scene: &Scene) -> u64 {
-        let mut static_count = 0usize;
-        let graph_changed = scene.graph.epoch != self.last_graph_epoch
-            || scene.graph.removals != self.last_removals;
-        if let Some(meshes) = scene.components.get::<Mesh>() {
-            let mut mutated = scene.graph.removals != self.last_removals;
-            if graph_changed || self.last_static_count == 0 {
-                for (&id, mesh) in meshes.ids.iter().zip(&meshes.values) {
-                    if mesh.static_caster {
-                        static_count += 1;
-                        if !mutated
-                            && let Some(node) = scene.graph.nodes.get(id.index())
-                            && node.epoch > self.last_graph_epoch
-                        {
-                            mutated = true;
-                        }
+        let meshes = scene.components.get::<Mesh>();
+        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
+        let scene_changed = self.last_scene_id != Some(scene.id);
+        let removals_changed = scene.graph.removals != self.last_removals;
+        let mesh_changed = mesh_epoch != self.last_mesh_epoch;
+        let graph_changed = scene.graph.epoch != self.last_graph_epoch;
+
+        if self.initialized
+            && !scene_changed
+            && !removals_changed
+            && !mesh_changed
+            && !graph_changed
+        {
+            return self.static_revision;
+        }
+
+        // Fast O(moved) path: single Graph::sync() with no mesh column mutations.
+        if self.initialized
+            && !scene_changed
+            && !removals_changed
+            && !mesh_changed
+            && graph_changed
+            && scene.graph.epoch == self.last_graph_epoch.wrapping_add(1)
+        {
+            if let Some(meshes) = meshes {
+                for &slot in &scene.graph.last_synced {
+                    let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
+                    if row != VACANT
+                        && let Some(mesh) = meshes.values.get(row as usize)
+                        && mesh.static_caster
+                    {
+                        self.static_revision = self.static_revision.wrapping_add(1);
+                        break;
                     }
                 }
-                if mutated || static_count != self.last_static_count {
-                    self.static_revision = self.static_revision.wrapping_add(1);
+            }
+            self.last_graph_epoch = scene.graph.epoch;
+            return self.static_revision;
+        }
+
+        // Full scan fallback: first frame, scene swap, removals, mesh column mutation,
+        // or multiple skipped Graph::sync() epochs.
+        let mut static_count = 0usize;
+        let mut mutated = self.initialized && (scene_changed || removals_changed || mesh_changed);
+        self.movable_rows.clear();
+        if let Some(meshes) = meshes {
+            for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
+                if mesh.static_caster {
+                    static_count += 1;
+                    if !mutated
+                        && let Some(node) = scene.graph.nodes.get(id.index())
+                        && node.epoch > self.last_graph_epoch
+                    {
+                        mutated = true;
+                    }
+                } else if mesh.cast_shadows {
+                    self.movable_rows.push(row as u32);
                 }
-                self.last_static_count = static_count;
-                self.last_graph_epoch = scene.graph.epoch;
-                self.last_removals = scene.graph.removals;
             }
         }
+        if mutated || (self.initialized && static_count != self.last_static_count) {
+            self.static_revision = self.static_revision.wrapping_add(1);
+        }
+        self.last_scene_id = Some(scene.id);
+        self.last_graph_epoch = scene.graph.epoch;
+        self.last_mesh_epoch = mesh_epoch;
+        self.last_removals = scene.graph.removals;
+        self.last_static_count = static_count;
+        self.initialized = true;
         self.static_revision
     }
 
@@ -276,48 +327,90 @@ impl SceneLightingExtractor {
             set.slices[3].texel_size,
         ];
 
-        // Single-pass extraction over all meshes with SIMD 4-cascade light-box culling.
-        for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-            if !mesh.cast_shadows {
-                continue;
-            }
-            // Fast path: when static shadow layers are cached and clean, skip all static
-            // geometry immediately before reading world matrices or computing bounds.
-            if caching_active && mesh.static_caster && rebuild_static_mask == 0 {
-                continue;
-            }
-            let Some(&model) = scene.slot_visible_world(id) else {
-                continue;
-            };
-            let bounds = mesh.bounds().transformed(model);
-            let mut mask = simd.cull_aabb_mask(bounds.center, bounds.half_size);
-            if mask == 0 {
-                continue;
-            }
-            if caching_active && mesh.static_caster {
-                mask &= rebuild_static_mask;
+        let use_movable_fast_path = caching_active
+            && rebuild_static_mask == 0
+            && self.initialized
+            && self.last_scene_id == Some(scene.id)
+            && self.last_mesh_epoch == meshes.epoch;
+
+        if use_movable_fast_path {
+            // O(movable) fast path: all 4 static shadow layers hit cache, so skip every static mesh.
+            for &row_u32 in &self.movable_rows {
+                let row = row_u32 as usize;
+                let id = meshes.ids[row];
+                let mesh = &meshes.values[row];
+                let Some(&model) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                let bounds = mesh.bounds().transformed(model);
+                let mut mask = simd.cull_aabb_mask(bounds.center, bounds.half_size);
                 if mask == 0 {
                     continue;
                 }
-            }
-
-            let has_lod = mesh.has_lod();
-            while mask != 0 {
-                let c = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let geom = if has_lod && c >= 1 {
-                    mesh.select(texels[c] * 1.5)
+                let has_lod = mesh.has_lod();
+                let inv_scale = if has_lod {
+                    1.0 / crate::view::stretch(model.matrix3).max(1e-6)
                 } else {
-                    mesh.geometry()
+                    1.0
                 };
-                if caching_active {
-                    if mesh.static_caster {
-                        self.static_lists[c].push(geom, row);
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let geom = if has_lod && c >= 1 {
+                        mesh.select(texels[c] * 1.5 * inv_scale)
                     } else {
-                        self.movable_lists[c].push(geom, row);
+                        mesh.geometry()
+                    };
+                    self.movable_lists[c].push(geom, row);
+                }
+            }
+        } else {
+            // Single-pass extraction over all meshes with SIMD 4-cascade light-box culling.
+            for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
+                if !mesh.cast_shadows {
+                    continue;
+                }
+                if caching_active && mesh.static_caster && rebuild_static_mask == 0 {
+                    continue;
+                }
+                let Some(&model) = scene.slot_visible_world(id) else {
+                    continue;
+                };
+                let bounds = mesh.bounds().transformed(model);
+                let mut mask = simd.cull_aabb_mask(bounds.center, bounds.half_size);
+                if mask == 0 {
+                    continue;
+                }
+                if caching_active && mesh.static_caster {
+                    mask &= rebuild_static_mask;
+                    if mask == 0 {
+                        continue;
                     }
+                }
+
+                let has_lod = mesh.has_lod();
+                let inv_scale = if has_lod {
+                    1.0 / crate::view::stretch(model.matrix3).max(1e-6)
                 } else {
-                    self.combined_lists[c].push(geom, row);
+                    1.0
+                };
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let geom = if has_lod && c >= 1 {
+                        mesh.select(texels[c] * 1.5 * inv_scale)
+                    } else {
+                        mesh.geometry()
+                    };
+                    if caching_active {
+                        if mesh.static_caster {
+                            self.static_lists[c].push(geom, row);
+                        } else {
+                            self.movable_lists[c].push(geom, row);
+                        }
+                    } else {
+                        self.combined_lists[c].push(geom, row);
+                    }
                 }
             }
         }

@@ -1,0 +1,274 @@
+//! Per-frame uniform and light-buffer uploads for [`crate::gpu::LitRenderer`].
+
+#[cfg(feature = "clustered-lights")]
+use crate::STAGE_CLUSTERED_LIGHTS;
+#[cfg(feature = "csm")]
+use crate::STAGE_CSM;
+#[cfg(feature = "shadow-cache")]
+use crate::STAGE_SHADOW_CACHE;
+#[cfg(feature = "contact-shadows")]
+use crate::gpu_layouts::ContactUniform;
+#[cfg(feature = "clustered-lights")]
+use crate::gpu_layouts::GridUniform;
+#[cfg(feature = "gtao")]
+use crate::gpu_layouts::GtaoUniform;
+#[cfg(feature = "csm")]
+use crate::gpu_layouts::ShadowViewUniform;
+#[cfg(feature = "hdr")]
+use crate::gpu_layouts::{PrepassUniform, ResolveUniform};
+use crate::{
+    LightingSettings, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO, STAGE_HDR,
+    gpu::LitRenderer,
+    gpu_layouts::{FrameInputs, LitFrameUniform},
+};
+use glam::{Mat4, Vec3};
+use wgpu as w;
+
+impl LitRenderer {
+    /// Upload all per-frame uniforms and local light buffers to the GPU queue.
+    pub fn upload_frame(&mut self, queue: &w::Queue, inputs: &FrameInputs<'_>) {
+        self.ensure_targets(inputs);
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let s = &inputs.settings;
+        #[cfg(feature = "hdr")]
+        let hdr_cfg_on = s.hdr.enabled;
+        #[cfg(not(feature = "hdr"))]
+        let hdr_cfg_on = false;
+        let hdr_on = cfg!(feature = "hdr") && hdr_cfg_on && s.stage_enabled(STAGE_HDR);
+        let mut mask = s.stages & LightingSettings::compiled_stage_mask();
+        if !hdr_on {
+            mask &= !(STAGE_HDR | STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS);
+        }
+        #[cfg(feature = "csm")]
+        if inputs.cascades.is_none() {
+            mask &= !STAGE_CSM;
+        }
+        #[cfg(feature = "shadow-cache")]
+        if !s.cache.enabled || (mask & STAGE_CSM) == 0 {
+            mask &= !STAGE_SHADOW_CACHE;
+        }
+        #[cfg(feature = "gtao")]
+        if !s.gtao.enabled {
+            mask &= !(STAGE_GTAO | STAGE_BENT_NORMAL);
+        } else if !s.gtao.bent_normals {
+            mask &= !STAGE_BENT_NORMAL;
+        }
+        #[cfg(feature = "contact-shadows")]
+        if !s.contact.enabled {
+            mask &= !STAGE_CONTACT_SHADOWS;
+        }
+        #[cfg(feature = "clustered-lights")]
+        if !s.light_grid.enabled || inputs.local_lights.is_empty() {
+            mask &= !STAGE_CLUSTERED_LIGHTS;
+        }
+        self.active_stages = mask;
+
+        #[cfg(feature = "hdr")]
+        let exposure = (s.exposure * s.hdr.exposure).max(0.01);
+        #[cfg(not(feature = "hdr"))]
+        let exposure = s.exposure.max(0.01);
+
+        let cam = &inputs.camera;
+        let view_mat = Mat4::from(cam.view);
+        let clip = cam.projection * view_mat;
+        let inv_fx = 1.0 / cam.projection.x_axis.x.abs().max(1e-6);
+        let inv_fy = 1.0 / cam.projection.y_axis.y.abs().max(1e-6);
+        let _ = inv_fy;
+        let sun_dir = inputs.sun.direction.try_normalize().unwrap_or(Vec3::Y);
+        let w = inputs.width.max(1) as f32;
+        let h = inputs.height.max(1) as f32;
+        let parallel_vec = if cam.orthographic {
+            (-cam.forward).extend(1.0).to_array()
+        } else {
+            [0.0; 4]
+        };
+
+        let mut lit = LitFrameUniform {
+            clip: clip.to_cols_array_2d(),
+            cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
+            cascade_end: [f32::MAX; 4],
+            cascade_fade_plane: [f32::MAX; 4],
+            cascade_fade_inv: [0.0; 4],
+            cascade_texel: [0.01; 4],
+            cascade_depth_bias: [0.0001; 4],
+            view_z_row: (-view_mat.row(2)).to_array(),
+            eye: cam.eye.extend(exposure).to_array(),
+            parallel: parallel_vec,
+            sun: sun_dir.extend(inputs.sun.source_radius).to_array(),
+            radiance: inputs
+                .sun
+                .radiance
+                .extend(1.0 / self.shadow_targets.size.max(1) as f32)
+                .to_array(),
+            sky: inputs.sun.sky.extend(0.003).to_array(),
+            ground: inputs.sun.ground.extend(1.25).to_array(),
+            shadow_tuning: [0.0, 1.4, inv_fx, self.shadow_targets.size.max(1) as f32],
+            viewport: [w, h, 1.0 / w, 1.0 / h],
+            z_params: [1.0, 1.0, 4.0, 0.0],
+            grid_dims: [0, 0, 1, 5],
+            flags: [
+                mask,
+                0,
+                s.debug_view.as_u32(),
+                u32::from(inputs.cache_hit_mask) | (u32::from(inputs.movable_cascade_mask) << 8),
+            ],
+        };
+        lit.flags[0] = mask;
+
+        #[cfg(feature = "csm")]
+        if let Some(cascades) = inputs.cascades {
+            let count = cascades.count.min(4);
+            lit.flags[1] = count as u32;
+            lit.sky[3] = s.csm.normal_bias;
+            lit.ground[3] = s.csm.texel_normal_bias;
+            lit.shadow_tuning[0] = s.csm.receiver_depth_bias;
+            lit.shadow_tuning[1] = s.csm.pcf_radius_texels;
+            for i in 0..count {
+                let sl = &cascades.slices[i];
+                let depth_span = (sl.max_z_ls - sl.min_z_ls).max(1.0);
+                lit.cascade_vp[i] = sl.view_projection.to_cols_array_2d();
+                lit.cascade_end[i] = sl.split_far;
+                lit.cascade_fade_plane[i] = sl.fade_plane;
+                lit.cascade_fade_inv[i] = if sl.fade_length > 1e-4 {
+                    1.0 / sl.fade_length
+                } else {
+                    0.0
+                };
+                lit.cascade_texel[i] = sl.texel_size;
+                lit.cascade_depth_bias[i] =
+                    (s.csm.receiver_depth_bias * sl.texel_size / depth_span).max(1e-6);
+                let sv = ShadowViewUniform {
+                    clip: sl.view_projection.to_cols_array_2d(),
+                };
+                queue.write_buffer(
+                    &self.shadow_uniform,
+                    (i as u32 * self.shadow_stride) as u64,
+                    bytemuck::bytes_of(&sv),
+                );
+            }
+        }
+
+        #[cfg(feature = "clustered-lights")]
+        {
+            let dims = s.light_grid.grid_dims(inputs.width, inputs.height);
+            let zp = s.light_grid.z_params(cam.far);
+            lit.z_params = [zp.x, zp.y, zp.z, 0.0];
+            lit.grid_dims = [
+                dims[0],
+                dims[1],
+                dims[2],
+                s.light_grid.pixel_size_shift.clamp(4, 6),
+            ];
+            self.active_grid_dims = dims;
+            self.active_local_lights = inputs.local_lights.len() as u32;
+            if !inputs.local_lights.is_empty() {
+                queue.write_buffer(
+                    &self.lights_buffer,
+                    0,
+                    bytemuck::cast_slice(inputs.local_lights),
+                );
+            }
+            let gu = GridUniform {
+                view_rot_x: view_mat.row(0).to_array(),
+                view_rot_y: view_mat.row(1).to_array(),
+                view_rot_z: view_mat.row(2).to_array(),
+                proj_params: [inv_fx, inv_fy, cam.near, cam.far],
+                viewport: [w, h, 1.0 / w, 1.0 / h],
+                z_params: [zp.x, zp.y, zp.z, if cam.orthographic { 1.0 } else { 0.0 }],
+                grid_dims: lit.grid_dims,
+                counts: [
+                    self.active_local_lights,
+                    s.light_grid.max_lights_per_cell.clamp(1, 256),
+                    self.indices_capacity,
+                    0,
+                ],
+            };
+            queue.write_buffer(&self.grid_uniform, 0, bytemuck::bytes_of(&gu));
+        }
+
+        queue.write_buffer(&self.lit_uniform, 0, bytemuck::bytes_of(&lit));
+
+        #[cfg(feature = "hdr")]
+        if hdr_on {
+            let pu = PrepassUniform {
+                clip: clip.to_cols_array_2d(),
+                eye: cam.eye.extend(0.0).to_array(),
+                parallel: parallel_vec,
+            };
+            queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));
+            let ru = ResolveUniform {
+                exposure,
+                debug_view: s.debug_view.as_u32(),
+                stage_mask: mask,
+                pad: 0,
+            };
+            queue.write_buffer(&self.resolve_uniform, 0, bytemuck::bytes_of(&ru));
+        }
+
+        #[cfg(feature = "gtao")]
+        if (mask & STAGE_GTAO) != 0 {
+            let inv_view = Mat4::from(cam.view.inverse());
+            let gu = GtaoUniform {
+                view_rot_x: view_mat.row(0).to_array(),
+                view_rot_y: view_mat.row(1).to_array(),
+                view_rot_z: view_mat.row(2).to_array(),
+                inv_view_x: inv_view.row(0).to_array(),
+                inv_view_y: inv_view.row(1).to_array(),
+                inv_view_z: inv_view.row(2).to_array(),
+                proj_params: [inv_fx, inv_fy, cam.near, cam.far],
+                viewport: [
+                    w,
+                    h,
+                    self.screen.gtao_width as f32,
+                    self.screen.gtao_height as f32,
+                ],
+                tuning: [
+                    s.gtao.max_screen_fraction,
+                    s.gtao.thickness_fraction,
+                    s.gtao.reject_power,
+                    if cam.orthographic { 1.0 } else { 0.0 },
+                ],
+                counts: [
+                    s.gtao.slice_count.clamp(1, 8),
+                    s.gtao.steps_per_slice.clamp(1, 12),
+                    self.gtao_downsample,
+                    self.frame_index & 7,
+                ],
+            };
+            queue.write_buffer(&self.gtao_uniform, 0, bytemuck::bytes_of(&gu));
+        }
+
+        #[cfg(feature = "contact-shadows")]
+        if (mask & STAGE_CONTACT_SHADOWS) != 0 {
+            let inv_view = Mat4::from(cam.view.inverse());
+            let cu = ContactUniform {
+                view_proj: clip.to_cols_array_2d(),
+                proj: cam.projection.to_cols_array_2d(),
+                inv_view: inv_view.to_cols_array_2d(),
+                proj_params: [inv_fx, inv_fy, cam.near, cam.far],
+                viewport: [w, h, 1.0 / w, 1.0 / h],
+                sun_dir: sun_dir
+                    .extend(if cam.orthographic { 1.0 } else { 0.0 })
+                    .to_array(),
+                params: [
+                    s.contact.ray_length,
+                    if s.contact.world_space_length {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    s.contact.compare_tolerance_scale,
+                    (self.frame_index & 7) as f32,
+                ],
+                intensities: [
+                    s.contact.casting_intensity,
+                    s.contact.non_casting_intensity,
+                    s.contact.num_steps.clamp(1, 24) as f32,
+                    0.0,
+                ],
+            };
+            queue.write_buffer(&self.contact_uniform, 0, bytemuck::bytes_of(&cu));
+        }
+    }
+}

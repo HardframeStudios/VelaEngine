@@ -2,6 +2,8 @@
 #![cfg(feature = "lighting")]
 
 use anyhow::Result;
+#[cfg(feature = "software")]
+use vela::lighting::software::{SurfacePoint, shade_surface_split};
 use vela::{
     lighting::{
         CameraSliceInput, LightingSettings, STAGE_CSM, STAGE_SHADOW_CACHE, SceneLightingExtractor,
@@ -15,7 +17,6 @@ use vela::{
             CascadeConfig, build_cascades, cascade_split_depth, fit_slice_bounding_sphere,
             geometric_split_fraction, light_basis, snap_cascade_to_texel_grid,
         },
-        software::{SurfacePoint, shade_surface_split},
         split::{ao_multibounce, compute_specular_occlusion},
     },
     prelude::*,
@@ -203,17 +204,48 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert_eq!(extractor.telemetry.static_shadow_instances, 0);
     assert!(extractor.telemetry.movable_shadow_instances > 0);
 
-    // Mutate static object -> automatic static_revision bump triggers rebuild.
+    // Mutate static object transform -> automatic static_revision bump triggers rebuild.
     scene.transform_mut(static_obj)?.position.y = 1.5;
     view.capture(&mut scene, cam, 640, 360)?;
     extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
     assert_eq!(extractor.telemetry.cache_misses_frame, 4);
     assert!(extractor.telemetry.static_shadow_instances > 0);
+
+    // In-place Mesh component mutation via get_mut::<Mesh> also bumps static_revision (`L-3`).
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_hits_frame, 4);
+    if let Some(m) = scene.get_mut::<Mesh>(static_obj) {
+        m.cast_shadows = false;
+        m.cast_shadows = true;
+    }
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
+
+    // Inner cascade blend band satisfies `fade_plane < split_far` (`L-1`) and `ShadowCache`
+    // invalidates when caster depth tail exceeds cached `max_z_ls` (`L-4`).
+    let mut cfg_long = cfg;
+    cfg_long.caster_back_distance = cfg.caster_back_distance + 120.0;
+    let mut c_base = build_cascades(&input, sun, &cfg);
+    for sl in c_base.slices.iter().take(c_base.count) {
+        assert!(
+            sl.fade_plane < sl.split_far,
+            "blend must start before split_far"
+        );
+    }
+    let mut cache2 = ShadowCache::new();
+    let _ = cache2.evaluate(&cache_cfg, &cfg, sun, 1, &mut c_base);
+    let mut c_long = build_cascades(&input, sun, &cfg_long);
+    let p_long = cache2.evaluate(&cache_cfg, &cfg_long, sun, 1, &mut c_long);
+    assert_eq!(
+        p_long.frame_misses, 4,
+        "longer sun-side caster back distance must invalidate cached cascades"
+    );
     Ok(())
 }
 
+#[cfg(feature = "software")]
 #[test]
-fn radiant_split_orthogonality_and_froxel_z_bijection() {
+fn radiant_split_orthogonality() {
     let surface = SurfacePoint {
         position: Vec3::ZERO,
         normal: Vec3::Y,
@@ -245,13 +277,24 @@ fn radiant_split_orthogonality_and_froxel_z_bijection() {
     // Contact shadow modulates only sun direct, leaving local light direct & indirect intact.
     assert!((split.direct(0.0) - (split.local_diffuse + split.local_specular)).length() < 1e-6);
     assert!(split.direct(1.0).length() > split.direct(0.0).length());
+}
 
-    // Logarithmic froxel Z-slicing bijection across all 32 slices.
-    let zp = compute_z_params(32, 4.0, 800.0);
-    for s in 0..32u32 {
-        let d_mid =
-            0.5 * (depth_from_z_slice(zp, s as f32) + depth_from_z_slice(zp, (s + 1) as f32));
-        assert_eq!(z_slice_from_depth(zp, d_mid, 32), s);
+#[test]
+fn froxel_z_bijection_multibounce_and_spot_attenuation() {
+    // Multi-bounce AO is never darker than single-bounce AO for any albedo.
+    let mb_dark = ao_multibounce(0.4, Vec3::ZERO);
+    assert!(mb_dark.x >= 0.4 && mb_dark.y >= 0.4 && mb_dark.z >= 0.4);
+    assert!(compute_specular_occlusion(0.6, 1.0, 0.4) > compute_specular_occlusion(0.6, 0.2, 0.4));
+
+    // Logarithmic froxel Z-slicing bijection across 32 and 64 slices (near = 0.5, far = 800).
+    for &(slices, near, far) in &[(32u32, 4.0f32, 800.0f32), (64, 0.5, 800.0)] {
+        let zp = compute_z_params(slices, near, far);
+        assert!(zp.x.is_finite() && zp.y.is_finite() && zp.z.is_finite());
+        for s in 0..slices {
+            let d_mid =
+                0.5 * (depth_from_z_slice(zp, s as f32) + depth_from_z_slice(zp, (s + 1) as f32));
+            assert_eq!(z_slice_from_depth(zp, d_mid, slices), s);
+        }
     }
 
     // Spot attenuation is strictly 0 outside outer cone and positive along axis.

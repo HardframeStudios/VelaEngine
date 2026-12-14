@@ -17,7 +17,6 @@ pub fn init_tddft_atom(threads: usize, element: Element) -> TddftAtom {
         let (s, c) = (golden * i as f32).sin_cos();
         let pos = Vec3::new(r_xy * c, y, r_xy * s) * (0.042 + 0.102 * shell);
         atom.nucleons.push(NucleonBody {
-            prev_pos: pos,
             pos,
             vel: rng.unit_dir() * 0.08,
             force: Vec3::ZERO,
@@ -56,7 +55,6 @@ pub fn init_tddft_atom(threads: usize, element: Element) -> TddftAtom {
         let world_pos = bohr_to_world(pos_bohr);
         let sub_seed = rng.next_u64() ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         atom.electron_shards[i % workers].push(ElectronState {
-            prev_world: world_pos,
             pos_bohr,
             world_pos,
             density: d,

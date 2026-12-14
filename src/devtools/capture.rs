@@ -1,9 +1,34 @@
 use super::*;
 use crate::view::{Projection, ViewError};
-use std::collections::HashMap;
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 pub type ResourceWatch = Box<dyn Fn(&World) -> Option<Value>>;
 pub type Watch = Box<dyn Fn(&Scene, Object) -> Option<Value>>;
+
+pub type DrawRecord = (u32, usize, usize, usize);
+
+/// Cached per-slot `Arc<Node>` entry reused across frames whenever node state is unchanged.
+pub struct CachedNode {
+    pub generation: u32,
+    pub node_epoch: u64,
+    pub parent: Option<Object>,
+    pub draw: Option<(usize, usize, usize)>,
+    pub node: Arc<Node>,
+    pub warnings: Vec<String>,
+}
+
+/// Reusable per-probe capture scratch and `Arc<Node>` cache.
+#[derive(Default)]
+pub struct CaptureCache {
+    pub scene_id: Option<NonZeroU32>,
+    pub store_epoch: u64,
+    pub cam_layers: u32,
+    pub drawn: Vec<Option<DrawRecord>>,
+    pub slots: Vec<Option<CachedNode>>,
+}
 
 /// The host chooses what custom component values may leave its thread.
 /// Type names (even for unregistered components) are always included.
@@ -11,7 +36,9 @@ pub type Watch = Box<dyn Fn(&Scene, Object) -> Option<Value>>;
 pub struct Probe {
     pub resources: Vec<(&'static str, ResourceWatch)>,
     pub watches: Vec<(&'static str, Watch)>,
+    pub cache: Mutex<CaptureCache>,
 }
+
 impl Probe {
     /// Opt in to exposing a world resource without requiring it to implement Serialize.
     pub fn watch_resource<T: 'static>(
@@ -24,6 +51,7 @@ impl Probe {
         ));
         self
     }
+
     pub fn watch<T: 'static>(&mut self, read: impl Fn(&T) -> Value + 'static) -> &mut Self {
         self.watches.push((
             std::any::type_name::<T>(),
@@ -31,6 +59,7 @@ impl Probe {
         ));
         self
     }
+
     /// Describe a synchronized world and its matching extracted view. Does not
     /// re-extract, render, read back the GPU, or borrow any data after return.
     pub fn capture(
@@ -39,23 +68,63 @@ impl Probe {
         camera: Object,
         view: &RenderList,
     ) -> Result<Frame, ViewError> {
+        let mut frame = self.capture_scene(&world.scene, world.time, camera, view)?;
+        frame.resources = self
+            .resources
+            .iter()
+            .filter_map(|(name, read)| Some((*name, read(world)?)))
+            .collect();
+        Ok(frame)
+    }
+
+    /// Describe a synchronized [`Scene`], [`Time`], and matching [`RenderList`] directly,
+    /// reusing unchanged `Arc<Node>` entries across frames.
+    pub fn capture_scene(
+        &self,
+        scene: &Scene,
+        time: Time,
+        camera: Object,
+        view: &RenderList,
+    ) -> Result<Frame, ViewError> {
         let start = Instant::now();
-        let scene = &world.scene;
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
         }
-        let cam = scene
-            .get::<Camera>(camera)
+        let meshes = scene.components.get::<Mesh>();
+        let cameras = scene.components.get::<Camera>();
+        let cam = cameras
+            .and_then(|c| c.get(camera))
             .ok_or(ViewError::MissingCamera)?;
-        let mut drawn = HashMap::with_capacity(view.objects().len());
+
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let num_slots = scene.graph.nodes.len();
+        let store_epoch = scene.components.epoch();
+        let can_reuse = self.watches.is_empty()
+            && cache.scene_id == Some(scene.id)
+            && cache.store_epoch == store_epoch
+            && cache.cam_layers == cam.layers;
+        if !can_reuse {
+            cache.slots.clear();
+            cache.scene_id = Some(scene.id);
+            cache.store_epoch = store_epoch;
+            cache.cam_layers = cam.layers;
+        }
+        if cache.slots.len() < num_slots {
+            cache.slots.resize_with(num_slots, || None);
+        }
+        cache.drawn.clear();
+        cache.drawn.resize(num_slots, None);
+
         let mut batches = Vec::with_capacity(view.batches().len());
+        let view_objects = view.objects();
         for (batch_id, b) in view.batches().iter().enumerate() {
             let g = &b.geometry;
+            let key = g.key();
             for index in b.instances.clone() {
-                drawn.insert(
-                    view.objects()[index as usize],
-                    (batch_id, index as usize, g.key()),
-                );
+                let id = view_objects[index as usize];
+                if let Some(slot) = cache.drawn.get_mut(id.index()) {
+                    *slot = Some((id.generation, batch_id, index as usize, key));
+                }
             }
             batches.push(Draw {
                 start: b.instances.start,
@@ -65,27 +134,58 @@ impl Probe {
                 bytes: std::mem::size_of_val(g.vertices()) + std::mem::size_of_val(g.indices()),
             });
         }
+
         let mut nodes = Vec::with_capacity(scene.len());
         let mut warnings = Vec::new();
-        for id in scene.objects() {
+        for (slot, raw) in scene.graph.nodes.iter().enumerate() {
+            if !raw.live {
+                cache.slots[slot] = None;
+                continue;
+            }
+            let id = Object {
+                scene: scene.id,
+                slot: slot as u32,
+                generation: raw.generation,
+            };
+            let draw = cache
+                .drawn
+                .get(slot)
+                .and_then(|d| *d)
+                .filter(|d| d.0 == raw.generation)
+                .map(|(_, b, i, k)| (b, i, k));
+
+            if can_reuse
+                && let Some(cached) = &cache.slots[slot]
+                && cached.generation == raw.generation
+                && cached.node_epoch == raw.epoch
+                && cached.parent == raw.parent
+                && cached.draw == draw
+            {
+                if !cached.warnings.is_empty() {
+                    warnings.extend(cached.warnings.iter().cloned());
+                }
+                nodes.push(Arc::clone(&cached.node));
+                continue;
+            }
+
             let key = id.debug_id();
-            let local = scene.transform(id).map_err(|_| ViewError::DirtyScene)?;
-            let matrix = scene.world_matrix(id).ok_or(ViewError::DirtyScene)?;
-            let inherited = scene.is_visible(id);
+            let local = raw.local;
+            let matrix = raw.world;
+            let inherited = raw.inherited;
+            let mut slot_warnings = Vec::new();
             let invalid = !matrix.is_finite() || matrix.matrix3.determinant() == 0.;
             if invalid {
-                warnings.push(format!("{key} · singular or non-finite transform"));
+                slot_warnings.push(format!("{key} · singular or non-finite transform"));
             }
-            let mesh = scene.get::<Mesh>(id).map(|m| {
+            let mesh = meshes.and_then(|col| col.get(id)).map(|m| {
                 let mat = m.material;
-                let draw = drawn.get(&id);
                 let bounds = m.bounds().transformed(matrix);
                 if !mat.color.is_finite()
                     || !mat.emission.is_finite()
                     || !mat.roughness.is_finite()
                     || !mat.metallic.is_finite()
                 {
-                    warnings.push(format!("{key} · non-finite material"));
+                    slot_warnings.push(format!("{key} · non-finite material"));
                 }
                 Surface {
                     layers: m.layers,
@@ -116,33 +216,62 @@ impl Probe {
             });
             let mut components: Vec<_> = scene.component_names(id).collect();
             components.sort_unstable();
-            nodes.push(Node {
+            let arc_node = Arc::new(Node {
                 id: key,
-                name: scene.name(id).unwrap_or_default().into(),
-                parent: scene.parent(id).ok().flatten().map(Object::debug_id),
+                name: raw.name.clone(),
+                parent: raw.parent.map(Object::debug_id),
                 components,
                 data: self
                     .watches
                     .iter()
                     .filter_map(|(name, read)| Some((*name, read(scene, id)?)))
                     .collect(),
-                visible: scene.local_visibility(id).unwrap_or(false),
+                visible: raw.visible,
                 inherited,
                 position: local.position.to_array(),
                 rotation: local.rotation.to_array(),
                 scale: local.scale.to_array(),
                 world: Mat4::from(matrix).to_cols_array(),
-                camera: scene.get::<Camera>(id).map(lens),
+                camera: cameras.and_then(|col| col.get(id)).map(lens),
                 mesh,
             });
+            if !slot_warnings.is_empty() {
+                warnings.extend(slot_warnings.iter().cloned());
+            }
+            if self.watches.is_empty() {
+                cache.slots[slot] = Some(CachedNode {
+                    generation: raw.generation,
+                    node_epoch: raw.epoch,
+                    parent: raw.parent,
+                    draw,
+                    node: Arc::clone(&arc_node),
+                    warnings: slot_warnings,
+                });
+            }
+            nodes.push(arc_node);
         }
+        drop(cache);
+
         let stats = view.stats();
-        let time = world.time;
         let frozen = view.snapshot();
         let pick = Box::new(move |x, y| {
             let Some(hit) = frozen.pick(Vec2::new(x, y)) else {
                 return Value::Null;
             };
+            if let Some((center, radius)) = hit.cloud_sphere {
+                let normal = (hit.position - center).normalize_or_zero();
+                let distance = (hit.position - frozen.eye()).length();
+                return json!({
+                    "id": hit.object.debug_id(),
+                    "sphere": hit.triangle,
+                    "position": hit.position.to_array(),
+                    "normal": normal.to_array(),
+                    "center": center.to_array(),
+                    "radius": radius,
+                    "distance": distance,
+                    "area": 4.0 * std::f32::consts::PI * radius * radius,
+                });
+            }
             // Resolve the actual submitted LOD, not the object's source geometry.
             let Some(index) = frozen.objects().iter().position(|id| *id == hit.object) else {
                 return Value::Null;
@@ -162,9 +291,14 @@ impl Probe {
             let [a, b, c] = vertices;
             let normal = (b - a).cross(c - a);
             json!({
-                "id":hit.object.debug_id(), "triangle":hit.triangle, "position":hit.position.to_array(),
-                "barycentric":hit.barycentric.to_array(), "indices":indices, "vertices":vertices.map(|v|v.to_array()),
-                "normal":normal.normalize_or_zero().to_array(), "area":0.5*normal.length()
+                "id": hit.object.debug_id(),
+                "triangle": hit.triangle,
+                "position": hit.position.to_array(),
+                "barycentric": hit.barycentric.to_array(),
+                "indices": indices,
+                "vertices": vertices.map(|v| v.to_array()),
+                "normal": normal.normalize_or_zero().to_array(),
+                "area": 0.5 * normal.length()
             })
         });
         Ok(Frame {
@@ -187,11 +321,6 @@ impl Probe {
                 capture_ms: ms(start.elapsed()),
                 ..Default::default()
             },
-            resources: self
-                .resources
-                .iter()
-                .filter_map(|(name, read)| Some((*name, read(world)?)))
-                .collect(),
             camera: camera.debug_id(),
             eye: view.eye().to_array(),
             clip: view.view_projection().to_cols_array(),

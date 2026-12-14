@@ -27,8 +27,9 @@ impl Renderer {
     }
 }
 
-/// Optional GPU timestamp pair for one render pass. Skips samples while a
-/// previous readback is in flight. Never polls the device or blocks submission.
+/// Optional GPU timestamp timer covering one render pass (queries 0..2) plus an optional
+/// compute pass span (queries 2..4). Skips samples while a previous readback is in flight.
+/// Never polls the device or blocks submission.
 pub struct PassTimer {
     pub queries: w::QuerySet,
     pub resolve: w::Buffer,
@@ -37,6 +38,8 @@ pub struct PassTimer {
     pub rx: Receiver<bool>,
     /// A readback is in flight; `writes` and `resolve` skip until `take_ms` sees it.
     pub pending: bool,
+    pub has_compute: bool,
+    pub pending_compute: bool,
     pub ms_per_tick: f64,
 }
 impl PassTimer {
@@ -47,12 +50,12 @@ impl PassTimer {
         let queries = device.create_query_set(&w::QuerySetDescriptor {
             label: Some("vela pass duration"),
             ty: w::QueryType::Timestamp,
-            count: 2,
+            count: 4,
         });
         let buffer = |usage| {
             device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela timestamp pair"),
-                size: 16,
+                label: Some("vela timestamp quad"),
+                size: 32,
                 usage,
                 mapped_at_creation: false,
             })
@@ -63,6 +66,8 @@ impl PassTimer {
             resolve: buffer(w::BufferUsages::QUERY_RESOLVE | w::BufferUsages::COPY_SRC),
             staging: buffer(w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ),
             pending: false,
+            has_compute: false,
+            pending_compute: false,
             tx,
             rx,
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
@@ -76,31 +81,78 @@ impl PassTimer {
             end_of_pass_write_index: Some(1),
         })
     }
-    /// Call after the instrumented pass on the same encoder, before submission.
+    /// Mark the start of a multi-pass compute span (`beginning_of_pass = 2`).
+    pub fn compute_begin(&mut self) -> Option<w::ComputePassTimestampWrites<'_>> {
+        if self.pending {
+            return None;
+        }
+        self.has_compute = true;
+        Some(w::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(2),
+            end_of_pass_write_index: None,
+        })
+    }
+    /// Mark the end of a multi-pass compute span (`end_of_pass = 3`).
+    pub fn compute_end(&self) -> Option<w::ComputePassTimestampWrites<'_>> {
+        (!self.pending && self.has_compute).then_some(w::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(3),
+        })
+    }
+    /// Instrument a single compute pass (`beginning = 2, end = 3`).
+    pub fn compute_writes(&mut self) -> Option<w::ComputePassTimestampWrites<'_>> {
+        if self.pending {
+            return None;
+        }
+        self.has_compute = true;
+        Some(w::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(2),
+            end_of_pass_write_index: Some(3),
+        })
+    }
+    /// Call after all instrumented passes on the same encoder, before submission.
     pub fn resolve(&mut self, encoder: &mut w::CommandEncoder) {
         if self.pending {
             return;
         }
-        encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, 16);
+        let count = if self.has_compute { 4u32 } else { 2u32 };
+        encoder.resolve_query_set(&self.queries, 0..count, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, u64::from(count) * 8);
         let tx = self.tx.clone();
         encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
             let _ = tx.try_send(r.is_ok());
         });
         self.pending = true;
+        self.pending_compute = self.has_compute;
+        self.has_compute = false;
     }
-    /// Consume a completed sample, if available, before starting another pass.
-    pub fn take_ms(&mut self) -> Option<f64> {
+    /// Consume a completed sample as `(compute_ms, render_ms)`.
+    pub fn take_breakdown_ms(&mut self) -> Option<(f64, f64)> {
         let mapped = self.rx.try_recv().ok()?;
+        let had_compute = self.pending_compute;
         self.pending = false;
+        self.pending_compute = false;
         if !mapped {
             return None;
         }
         let ticks = self.staging.get_mapped_range(..).ok().and_then(|bytes| {
-            let [start, end] = bytemuck::pod_read_unaligned::<[u64; 2]>(&bytes);
-            end.checked_sub(start)
+            let [r0, r1, c0, c1] = bytemuck::pod_read_unaligned::<[u64; 4]>(&bytes);
+            let render = r1.checked_sub(r0)?;
+            let compute = if had_compute {
+                c1.saturating_sub(c0)
+            } else {
+                0
+            };
+            Some((compute, render))
         });
         self.staging.unmap();
-        ticks.map(|n| n as f64 * self.ms_per_tick)
+        ticks.map(|(c, r)| (c as f64 * self.ms_per_tick, r as f64 * self.ms_per_tick))
+    }
+    /// Consume a completed total GPU sample (`compute_ms + render_ms`), if available.
+    pub fn take_ms(&mut self) -> Option<f64> {
+        self.take_breakdown_ms().map(|(c, r)| c + r)
     }
 }

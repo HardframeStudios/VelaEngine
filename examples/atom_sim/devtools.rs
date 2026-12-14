@@ -1,15 +1,19 @@
 //! Lightweight non-blocking Vela DevTools + MCP bridge for `examples/atom.rs`.
-//! Publishes QAVR v3 & TDDFT telemetry without GPU readback stalls.
+//! Captures the real `Scene`, `RenderList`, and `Time` with incremental `Arc<Node>` caching.
 use crate::lattice::Crystal;
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use vela::{
-    devtools::{Action, Command, Inspector, json, web},
+    devtools::{Action, Command, Error, Inspector, Reply, edit, json, web},
     gpu::CloudStats,
     prelude::*,
 };
 
 pub struct AtomSnapshot<'a> {
     pub scene: &'a Scene,
+    pub time: Time,
     pub camera: Object,
     pub view: &'a RenderList,
     pub crystal: &'a Crystal,
@@ -25,6 +29,8 @@ pub struct AtomDevtools {
     pub inspector: Inspector,
     pub server: Option<web::Server>,
     pub last_publish: Instant,
+    pub pending_reply: Option<mpsc::SyncSender<Reply>>,
+    pub force_publish: bool,
 }
 
 impl AtomDevtools {
@@ -33,15 +39,7 @@ impl AtomDevtools {
         let server = if headless {
             None
         } else {
-            let bind_port = port.unwrap_or(web::DEFAULT_PORT);
-            let started = web::listen(inspector.hub(), bind_port).or_else(|_| {
-                if port.is_none() {
-                    web::listen(inspector.hub(), 0)
-                } else {
-                    Err(std::io::Error::other("port busy"))
-                }
-            });
-            match started {
+            match web::listen_with_fallback(inspector.hub(), port) {
                 Ok(s) => {
                     eprintln!("Interface: http://{}/", s.addr);
                     eprintln!("MCP: http://{}/mcp", s.addr);
@@ -57,79 +55,107 @@ impl AtomDevtools {
             inspector,
             server,
             last_publish: Instant::now() - Duration::from_secs(1),
+            pending_reply: None,
+            force_publish: false,
         }
     }
 
-    pub fn poll_and_publish(&mut self, paused: &mut bool, snap: &AtomSnapshot<'_>) {
-        let mut stepped = false;
-        let mut reply = None;
-        if let Some(req) = self.inspector.recorder.pending() {
-            match req.command {
-                Command::Control(Action::Pause) => *paused = true,
-                Command::Control(Action::Resume) => *paused = false,
-                Command::Control(Action::Step) => {
-                    *paused = true;
-                    stepped = true;
-                }
-                Command::Edit(_) => {}
+    /// Consume at most one queued DevTools control or edit command before simulation/extraction.
+    /// Returns `(step_once, edited_object)`.
+    pub fn poll_command(&mut self, scene: &mut Scene, paused: &mut bool) -> (bool, Option<Object>) {
+        let Some(req) = self.inspector.recorder.pending() else {
+            return (false, None);
+        };
+        match req.command {
+            Command::Control(Action::Pause) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
             }
-            reply = Some(req.reply);
+            Command::Control(Action::Resume) => {
+                *paused = false;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
+            }
+            Command::Control(Action::Step) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (true, None)
+            }
+            Command::Edit(patch) => match edit(scene, &patch) {
+                Ok(id) => {
+                    *paused = true;
+                    self.force_publish = true;
+                    self.pending_reply = Some(req.reply);
+                    (false, Some(id))
+                }
+                Err(msg) => {
+                    let _ = req.reply.send(Err(Error::msg(msg)));
+                    (false, None)
+                }
+            },
         }
-        let due = self.last_publish.elapsed() >= Duration::from_millis(50)
-            || stepped
+    }
+
+    /// Capture the real `Scene` & `RenderList` when due and acknowledge any pending command.
+    pub fn publish(&mut self, paused: bool, snap: &AtomSnapshot<'_>) {
+        let reply = self.pending_reply.take();
+        if self.server.is_none() && reply.is_none() {
+            self.force_publish = false;
+            return;
+        }
+        let due = self.force_publish
             || reply.is_some()
-            || self.inspector.recorder.sequence == 0;
+            || self.inspector.recorder.sequence == 0
+            || (!paused && self.last_publish.elapsed() >= Duration::from_millis(50));
+        self.force_publish = false;
         if due {
             self.last_publish = Instant::now();
-            let mut app = App::new();
-            let cam = app
-                .world
-                .scene
-                .add("camera")
-                .with(
-                    snap.scene
-                        .get::<Camera>(snap.camera)
-                        .copied()
-                        .unwrap_or_default(),
-                )
-                .id();
-            if let Ok(tr) = snap.scene.transform(snap.camera)
-                && let Ok(dst) = app.world.scene.transform_mut(cam)
+            match self
+                .inspector
+                .probe
+                .capture_scene(snap.scene, snap.time, snap.camera, snap.view)
             {
-                *dst = *tr;
-            }
-            app.world.scene.add(snap.crystal.element.isotope);
-            app.world.scene.update_world();
-            if let Ok(mut frame) = self.inspector.probe.capture(&app.world, cam, snap.view) {
-                frame.sample.wall_ms = snap.wall_ms;
-                frame.sample.render_ms = snap.gpu_ms.unwrap_or(snap.cpu_ms);
-                frame.sample.extract_ms = snap.cpu_ms;
-                frame
-                    .metric("Application", "Atom · FCC crystal + QAVR v3")
-                    .metric("Backend", "Vela QAVR v3 (wgpu)")
-                    .metric("Isotope", snap.crystal.element.isotope)
-                    .metric("Physical atoms", snap.crystal.positions.len())
-                    .metric("Lattice step", snap.crystal.steps)
-                    .metric("Temperature (K)", snap.crystal.temperature())
-                    .metric("Energy (meV/atom)", snap.crystal.energy_mev_per_atom())
-                    .metric("Logical particles", snap.logical_particles)
-                    .metric("Cloud step", snap.physics_step)
-                    .metric("Visible atom instances", snap.stats.instances_visible)
-                    .metric("Scheduled particles (LOD)", snap.stats.particles_scheduled)
-                    .metric("Macro ray-sphere quads", snap.stats.macro_spheres)
-                    .metric("Compute micro-splats", snap.stats.micro_splats)
-                    .metric("Indirect work tiles", snap.stats.work_tiles);
-                if let Some(ms) = snap.gpu_ms {
-                    frame.metric("GPU pass ms", ms);
+                Ok(mut frame) => {
+                    frame.sample.wall_ms = snap.wall_ms;
+                    frame.sample.render_ms = snap.gpu_ms.unwrap_or(snap.cpu_ms);
+                    frame.sample.extract_ms = snap.cpu_ms;
+                    frame
+                        .metric("Application", "Atom · FCC crystal + QAVR v3")
+                        .metric("Backend", "Vela QAVR v3 (wgpu)")
+                        .metric("Isotope", snap.crystal.element.isotope)
+                        .metric("Physical atoms", snap.crystal.positions.len())
+                        .metric("Lattice step", snap.crystal.steps)
+                        .metric("Temperature (K)", snap.crystal.temperature())
+                        .metric("Energy (meV/atom)", snap.crystal.energy_mev_per_atom())
+                        .metric("Logical particles", snap.logical_particles)
+                        .metric("Cloud step", snap.physics_step)
+                        .metric("Visible atom instances", snap.stats.instances_visible)
+                        .metric("Scheduled particles (LOD)", snap.stats.particles_scheduled)
+                        .metric("Macro ray-sphere quads", snap.stats.macro_spheres)
+                        .metric("Compute micro-splats", snap.stats.micro_splats)
+                        .metric("Indirect work tiles", snap.stats.work_tiles);
+                    if let Some(ms) = snap.gpu_ms {
+                        frame.metric("GPU pass ms", ms);
+                    }
+                    self.inspector.recorder.publish(frame, paused);
                 }
-                self.inspector.recorder.publish(frame, *paused);
+                Err(e) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(Error::msg(e.to_string())));
+                    }
+                    return;
+                }
             }
         }
         if let Some(tx) = reply {
             let _ = tx.send(Ok(json!({
-                "paused": *paused,
+                "paused": paused,
                 "capture": self.inspector.recorder.sequence,
-                "frame": self.inspector.recorder.sequence
+                "frame": snap.time.frame()
             })));
         }
     }

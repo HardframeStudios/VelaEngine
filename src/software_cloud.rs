@@ -1,12 +1,22 @@
-//! Parallel 16×16 analytical sphere rasterization. Projection shards own their
-//! bins; row jobs consume them in submission order, with no pixel atomics.
+//! Parallel 16×16 analytical sphere rasterization using compact per-shard CSR tile bins,
+//! a single scoped worker team with phase synchronization, deterministic PCG32 sub-pixel
+//! coverage, and dynamic 4-tile raster work-stealing with zero pixel atomics.
 use crate::{
-    cloud::{Orbital, Sphere, eval_orbital_glow, lod_counts, perspective_axis_bounds},
+    cloud::{
+        Orbital, Sphere, eval_orbital_glow, lod_counts, perspective_axis_bounds, subpixel_hash,
+    },
     software::{Canvas, ShadowMap, shade, srgb},
     view::{Light, RenderList},
 };
 use glam::{Mat3A, Vec3};
-use std::{ops::Range, sync::Mutex, thread};
+use std::{
+    ops::Range,
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 /// Per-canvas, high-water scratch. Reset to `Default` to release retained memory.
 #[derive(Default)]
@@ -34,42 +44,9 @@ impl CloudScratch {
             + self
                 .shards
                 .iter()
-                .map(|shard| {
-                    shard.bins.capacity() * size_of::<Vec<ProjectedSphere>>()
-                        + shard.bins.iter().map(Vec::capacity).sum::<usize>()
-                            * size_of::<ProjectedSphere>()
-                })
+                .map(ProjectionShard::retained_bytes)
                 .sum::<usize>()
     }
-}
-
-/// Pop disjoint jobs in short critical sections, never locking during rasterization.
-/// The caller also works; the scope joins before the next phase reads its output.
-pub fn run_jobs<T>(
-    jobs: impl ExactSizeIterator<Item = T> + Send,
-    workers: usize,
-    run: impl Fn(T) + Sync,
-) {
-    let workers = workers.min(jobs.len());
-    if workers <= 1 {
-        jobs.for_each(run);
-        return;
-    }
-    let queue = Mutex::new(jobs);
-    let work = || loop {
-        let job = queue.lock().unwrap_or_else(|err| err.into_inner()).next();
-        let Some(job) = job else { break };
-        run(job);
-    };
-    thread::scope(|scope| {
-        for _ in 1..workers {
-            // The caller drains the queue even if the OS declines another thread.
-            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
 }
 
 /// Contiguous LOD range with a common transform and radius multiplier.
@@ -80,10 +57,30 @@ pub struct CloudSpan {
     pub boost: f32,
 }
 
+/// Compact CSR tile bins for one projection shard (4 flat arrays instead of per-tile `Vec`s).
 #[derive(Default)]
 pub struct ProjectionShard {
-    pub bins: Vec<Vec<ProjectedSphere>>,
+    pub spheres: Vec<ProjectedSphere>,
+    pub pairs: Vec<(u32, u32)>,
+    pub offsets: Vec<u32>,
+    pub indices: Vec<u32>,
     pub has_orbitals: bool,
+}
+
+impl ProjectionShard {
+    pub fn retained_bytes(&self) -> usize {
+        self.spheres.capacity() * size_of::<ProjectedSphere>()
+            + self.pairs.capacity() * size_of::<(u32, u32)>()
+            + self.offsets.capacity() * size_of::<u32>()
+            + self.indices.capacity() * size_of::<u32>()
+    }
+
+    #[inline]
+    pub fn tile_indices(&self, tid: usize) -> &[u32] {
+        let start = self.offsets[tid] as usize;
+        let end = self.offsets[tid + 1] as usize;
+        &self.indices[start..end]
+    }
 }
 
 /// Appearance stays in the shared template until a pixel wins the depth test.
@@ -94,12 +91,15 @@ pub struct ProjectedSphere {
     pub front_rev_z: f32,
     pub batch: u32,
     pub sphere_index: u32,
-    /// Half-open pixel bounds relative to the tile origin.
-    pub x0: u8,
-    pub y0: u8,
-    pub x1: u8,
-    pub y1: u8,
+    /// Half-open screen-space pixel bounds `[x0, x1) x [y0, y1)`.
+    pub x0: u16,
+    pub y0: u16,
+    pub x1: u16,
+    pub y1: u16,
+    /// True when accepted by stochastic sub-pixel coverage (`diam_px <= 1.0`).
+    pub subpixel: bool,
 }
+
 impl ProjectedSphere {
     pub fn source<'a>(&self, list: &'a RenderList) -> &'a Sphere {
         &list.cloud_batches[self.batch as usize].cloud.spheres()[self.sphere_index as usize]
@@ -110,6 +110,7 @@ pub struct TileContext<'a> {
     pub width: u32,
     pub height: u32,
     pub tiles_x: u32,
+    pub tiles_y: u32,
     pub fx: f32,
     pub fy: f32,
     pub proj_z: f32,
@@ -128,11 +129,9 @@ pub struct TileContext<'a> {
 }
 
 impl TileContext<'_> {
-    /// Resolve LOD once per instance. Split very large templates so that even
-    /// one cloud can occupy multiple workers without reordering equal depths.
+    /// Resolve LOD once per instance.
     pub fn schedule(&self, spans: &mut Vec<CloudSpan>) -> usize {
         spans.clear();
-        // Each visible instance contributes at most a prefix and a shell.
         spans.reserve(self.list.cloud_instances.len() * 2);
         let mut scheduled = 0;
         for (batch, b) in self.list.cloud_batches().iter().enumerate() {
@@ -146,7 +145,7 @@ impl TileContext<'_> {
                     .view
                     .transform_point3(inst.transform_point(data.bounds.center));
                 let cz = -center.z;
-                let r = data.radius * inst.scale();
+                let r = data.radius * inst.abs_scale();
                 if cz + r <= self.near || cz - r >= self.far {
                     continue;
                 }
@@ -181,16 +180,18 @@ impl ProjectionShard {
         count: usize,
     ) {
         self.has_orbitals = false;
-        let num_tiles = (ctx.tiles_x * ctx.height.div_ceil(16)) as usize;
-        // Most bins are empty for sparse clouds. Allocate on first hit only.
-        self.bins.resize_with(num_tiles, Vec::new);
-        for bin in &mut self.bins {
-            bin.clear();
-        }
+        self.spheres.clear();
+        self.pairs.clear();
+        let num_tiles = (ctx.tiles_x * ctx.tiles_y) as usize;
+        self.offsets.resize(num_tiles + 1, 0);
+        self.offsets.fill(0);
+
         let mut left = count;
         let wf = ctx.width as f32;
         let hf = ctx.height as f32;
         let (fx, fy, near) = (ctx.fx, ctx.fy, ctx.near);
+        let guard = 8.0 * f32::EPSILON * wf.max(hf);
+
         for span in spans {
             if skip >= span.range.len() {
                 skip -= span.range.len();
@@ -199,11 +200,12 @@ impl ProjectionShard {
             let start = span.range.start + skip as u32;
             let n = left.min((span.range.end - start) as usize);
             let inst = ctx.list.cloud_instances[span.instance as usize];
+            let abs_scale = inst.abs_scale();
             let src = ctx.list.cloud_batches[span.batch as usize].cloud.spheres();
             for sphere_index in start..start + n as u32 {
                 let mut s = src[sphere_index as usize];
                 let w_center = inst.transform_point(s.center_vec());
-                s.radius = s.radius * inst.scale() * span.boost;
+                s.radius = s.radius * abs_scale * span.boost;
                 let r_core = s.core_radius();
                 let r_outer = s.outer_radius();
                 let c_view = ctx.list.view.transform_point3(w_center);
@@ -219,8 +221,6 @@ impl ProjectionShard {
                         (c_view.y + r_outer) * fy,
                     )
                 } else if cz > 2.0 * r_outer && cz - r_outer > near {
-                    // Unclipped tangent slopes. Near the eye, use the clipped
-                    // construction below rather than dividing by a small z²-r².
                     let z2 = cz * cz - r_outer * r_outer;
                     let inv = z2.recip();
                     let bounds = |axis: f32, focal: f32| {
@@ -245,36 +245,57 @@ impl ProjectionShard {
                     continue;
                 }
 
-                // Inclusive center samples. Keep a guard for projection roundoff.
-                let guard = 8.0 * f32::EPSILON * wf.max(hf);
-                let x0 = (px0 - 0.5 - guard).ceil() as u32;
-                let y0 = (py0 - 0.5 - guard).ceil() as u32;
-                let x1 = ((px1 + 0.5 + guard) as u32).min(ctx.width);
-                let y1 = ((py1 + 0.5 + guard) as u32).min(ctx.height);
-                if x0 >= x1 || y0 >= y1 {
-                    continue;
-                }
+                let (kind, _, opacity, _) = s.decode_orbital();
+                let has_orb = opacity > 0.0 && !matches!(kind, Orbital::None);
+                let diam_px = (px1 - px0).max(py1 - py0);
+
+                let (x0, y0, x1, y1, subpixel) = if r_core > 0.0 && !has_orb && diam_px <= 1.0 {
+                    // Deterministic PCG32 area-preserving sub-pixel coverage matching GPU.
+                    let area_px = std::f32::consts::FRAC_PI_4 * (px1 - px0) * (py1 - py0);
+                    if subpixel_hash(span.instance, sphere_index) >= area_px {
+                        continue;
+                    }
+                    let cx = (0.5 * (px0 + px1)).floor().clamp(0.0, wf - 1.0) as u32;
+                    let cy = (0.5 * (py0 + py1)).floor().clamp(0.0, hf - 1.0) as u32;
+                    (cx, cy, cx + 1, cy + 1, true)
+                } else {
+                    let x0 = (px0 - 0.5 - guard).ceil().max(0.0) as u32;
+                    let y0 = (py0 - 0.5 - guard).ceil().max(0.0) as u32;
+                    let x1 = ((px1 + 0.5 + guard).max(0.0) as u32).min(ctx.width);
+                    let y1 = ((py1 + 0.5 + guard).max(0.0) as u32).min(ctx.height);
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    (x0, y0, x1, y1, false)
+                };
+
                 let front_z = (cz - r_core).max(near);
                 let front_rev_z = if ctx.ortho {
                     (ctx.proj_z * (-front_z) + ctx.proj_w).clamp(0.0, 1.0)
                 } else {
                     (-ctx.proj_z + ctx.proj_w / front_z).clamp(0.0, 1.0)
                 };
-                let (kind, _, opacity, _) = s.decode_orbital();
-                self.has_orbitals |= opacity > 0.0 && !matches!(kind, Orbital::None);
+                self.has_orbitals |= has_orb;
+
+                let s_idx = self.spheres.len() as u32;
+                self.spheres.push(ProjectedSphere {
+                    c_view,
+                    radius: s.radius,
+                    front_rev_z,
+                    batch: span.batch,
+                    sphere_index,
+                    x0: x0.min(u16::MAX as u32) as u16,
+                    y0: y0.min(u16::MAX as u32) as u16,
+                    x1: x1.min(u16::MAX as u32) as u16,
+                    y1: y1.min(u16::MAX as u32) as u16,
+                    subpixel,
+                });
                 for ty in y0 / 16..=(y1 - 1) / 16 {
+                    let row_tid = ty * ctx.tiles_x;
                     for tx in x0 / 16..=(x1 - 1) / 16 {
-                        self.bins[(ty * ctx.tiles_x + tx) as usize].push(ProjectedSphere {
-                            c_view,
-                            radius: s.radius,
-                            front_rev_z,
-                            batch: span.batch,
-                            sphere_index,
-                            x0: x0.saturating_sub(tx * 16) as u8,
-                            y0: y0.saturating_sub(ty * 16) as u8,
-                            x1: (x1 - tx * 16).min(16) as u8,
-                            y1: (y1 - ty * 16).min(16) as u8,
-                        });
+                        let tid = (row_tid + tx) as usize;
+                        self.offsets[tid] += 1;
+                        self.pairs.push((tid as u32, s_idx));
                     }
                 }
             }
@@ -283,6 +304,128 @@ impl ProjectionShard {
                 break;
             }
             skip = 0;
+        }
+
+        // In-place exclusive prefix sum, direct CSR scatter into `indices`, then restore `offsets`.
+        let mut sum = 0u32;
+        for slot in &mut self.offsets[..num_tiles] {
+            let c = *slot;
+            *slot = sum;
+            sum += c;
+        }
+        self.offsets[num_tiles] = sum;
+        self.indices.resize(sum as usize, 0);
+        for &(tid, s_idx) in &self.pairs {
+            let slot = &mut self.offsets[tid as usize];
+            self.indices[*slot as usize] = s_idx;
+            *slot += 1;
+        }
+        for i in (1..=num_tiles).rev() {
+            self.offsets[i] = self.offsets[i - 1];
+        }
+        self.offsets[0] = 0;
+    }
+}
+
+/// Phase-1 to Phase-2 work-completion gate immune to OS thread-spawn shortfall.
+pub struct PhaseGate {
+    pub done: AtomicUsize,
+    pub total: usize,
+    pub ready: Mutex<bool>,
+    pub cv: Condvar,
+}
+
+impl PhaseGate {
+    pub fn new(total: usize) -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            total,
+            ready: Mutex::new(total == 0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn complete_one(&self) {
+        if self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.total {
+            let mut guard = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn wait_all(&self) {
+        if self.done.load(Ordering::Acquire) >= self.total {
+            return;
+        }
+        let mut guard = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Disjoint per-shard access for single-scope two-phase execution.
+pub struct ShardAccess {
+    pub ptr: *mut ProjectionShard,
+    pub len: usize,
+}
+// SAFETY: Phase 1 assigns each shard index `j` to at most one worker via atomic fetch_add;
+// `PhaseGate` establishes a Release/Acquire happens-before boundary before any worker enters
+// Phase 2, during which all shards are accessed read-only.
+unsafe impl Sync for ShardAccess {}
+
+impl ShardAccess {
+    /// # Safety
+    /// Caller must ensure `index < self.len` and no other thread accesses `index` concurrently.
+    #[inline]
+    pub unsafe fn project_slot(
+        &self,
+        index: usize,
+        ctx: &TileContext<'_>,
+        spans: &[CloudSpan],
+        skip: usize,
+        count: usize,
+    ) {
+        // SAFETY: forwarded to caller's exclusive-index invariant.
+        let shard = unsafe { &mut *self.ptr.add(index) };
+        shard.project(ctx, spans, skip, count);
+    }
+    /// # Safety
+    /// Caller must ensure all Phase-1 mutable accesses have completed via happens-before sync.
+    #[inline]
+    pub unsafe fn as_slice(&self) -> &[ProjectionShard] {
+        // SAFETY: forwarded to caller's happens-before read-only invariant.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// Disjoint per-tile canvas pixel/depth access for 4-tile dynamic work-stealing.
+pub struct CanvasAccess {
+    pub depth: *mut f32,
+    pub pixels: *mut u8,
+    pub width: usize,
+}
+// SAFETY: Distinct 16×16 tiles `(tx, ty)` write to pairwise-disjoint `[tx*16..tx*16+16) x
+// [ty*16..ty*16+16)` pixel rectangles, and each 4-tile chunk is claimed once via atomic fetch_add.
+unsafe impl Sync for CanvasAccess {}
+
+/// Reusable per-thread 16×16 tile raster workspace.
+pub struct TileScratch {
+    pub rays: [Vec3; 256],
+    pub z: [f32; 256],
+    pub id: [Option<ProjectedSphere>; 256],
+    pub hit_p: [Vec3; 256],
+    pub glow: [Vec3; 256],
+}
+
+impl Default for TileScratch {
+    fn default() -> Self {
+        Self {
+            rays: [Vec3::ZERO; 256],
+            z: [0.0; 256],
+            id: [None; 256],
+            hit_p: [Vec3::ZERO; 256],
+            glow: [Vec3::ZERO; 256],
         }
     }
 }
@@ -304,10 +447,14 @@ pub fn render_spheres(
 
     let inv_view = list.view_matrix().inverse();
     let proj = list.projection_matrix();
+    let tiles_x = width.div_ceil(16);
+    let tiles_y = height.div_ceil(16);
+    let num_tiles = (tiles_x * tiles_y) as usize;
     let ctx = TileContext {
         width,
         height,
-        tiles_x: width.div_ceil(16),
+        tiles_x,
+        tiles_y,
         fx: proj.x_axis.x,
         fy: proj.y_axis.y,
         proj_z: proj.z_axis.z,
@@ -324,246 +471,334 @@ pub fn render_spheres(
         time_seconds,
         list,
     };
+
     let workers = canvas.cloud_scratch.workers();
     let CloudScratch { spans, shards, .. } = &mut canvas.cloud_scratch;
     let count = ctx.schedule(spans);
     if count == 0 {
         return;
     }
-    let parallel = count >= 4096;
-    // A few chunks per worker balance projection on asymmetric CPUs. Keep
-    // small clouds serial and cap the number of bin tables retained per frame.
-    let grain = if parallel {
-        count.div_ceil(workers * 3).max(4096)
-    } else {
-        count
-    };
+
+    if workers <= 1 {
+        if shards.is_empty() {
+            shards.push(ProjectionShard::default());
+        }
+        shards[0].project(&ctx, spans, 0, count);
+        let mut scratch = TileScratch::default();
+        let canvas_acc = CanvasAccess {
+            depth: canvas.depth.values.as_mut_ptr(),
+            pixels: canvas.pixels.as_mut_ptr(),
+            width: width as usize,
+        };
+        for tid in 0..num_tiles {
+            rasterize_tile(&ctx, &shards[..1], tid, &canvas_acc, &mut scratch);
+        }
+        return;
+    }
+
+    let grain = count.div_ceil(workers * 2).max(2048);
     let jobs = count.div_ceil(grain);
     if shards.len() < jobs {
         shards.resize_with(jobs, ProjectionShard::default);
     }
-    let shards = &mut shards[..jobs];
-    run_jobs(shards.iter_mut().enumerate(), workers, |(i, shard)| {
-        shard.project(&ctx, spans, i * grain, grain.min(count - i * grain));
+    let active_shards = &mut shards[..jobs];
+    let shard_acc = ShardAccess {
+        ptr: active_shards.as_mut_ptr(),
+        len: jobs,
+    };
+    let canvas_acc = CanvasAccess {
+        depth: canvas.depth.values.as_mut_ptr(),
+        pixels: canvas.pixels.as_mut_ptr(),
+        width: width as usize,
+    };
+    let next_proj = AtomicUsize::new(0);
+    let gate = PhaseGate::new(jobs);
+    let next_tile_chunk = AtomicUsize::new(0);
+    let tile_chunk = 4usize;
+    let total_chunks = num_tiles.div_ceil(tile_chunk);
+
+    let worker_fn = || {
+        // Phase 1: fine-grained dynamic projection into deterministic shard slots.
+        loop {
+            let j = next_proj.fetch_add(1, Ordering::Relaxed);
+            if j >= jobs {
+                break;
+            }
+            let skip = j * grain;
+            let n = grain.min(count - skip);
+            // SAFETY: each `j < jobs` is claimed at most once; exclusive `&mut` access.
+            unsafe { shard_acc.project_slot(j, &ctx, spans, skip, n) };
+            gate.complete_one();
+        }
+
+        // Wait for every projection shard to publish before any worker reads CSR bins.
+        gate.wait_all();
+
+        // SAFETY: all Phase 1 writes finished before `gate.wait_all()`; purely read-only now.
+        let ro_shards = unsafe { shard_acc.as_slice() };
+        let mut scratch = TileScratch::default();
+
+        // Phase 2: dynamic 4-tile chunk work-stealing across the framebuffer.
+        loop {
+            let c = next_tile_chunk.fetch_add(1, Ordering::Relaxed);
+            if c >= total_chunks {
+                break;
+            }
+            let t0 = c * tile_chunk;
+            let t1 = (t0 + tile_chunk).min(num_tiles);
+            for tid in t0..t1 {
+                rasterize_tile(&ctx, ro_shards, tid, &canvas_acc, &mut scratch);
+            }
+        }
+    };
+
+    let spawn_workers = workers.min(jobs.max(total_chunks));
+    thread::scope(|scope| {
+        for _ in 1..spawn_workers {
+            if thread::Builder::new()
+                .spawn_scoped(scope, worker_fn)
+                .is_err()
+            {
+                break;
+            }
+        }
+        worker_fn();
     });
-    // A handful of large spheres can still cover thousands of tiles.
-    if parallel || shards[0].bins.iter().map(Vec::len).sum::<usize>() >= 1024 {
-        let row = width as usize * 16;
-        let bands = canvas
-            .depth
-            .values
-            .chunks_mut(row)
-            .zip(canvas.pixels.chunks_mut(row * 3))
-            .enumerate();
-        run_jobs(bands, workers, |(y, (depth, pixels))| {
-            rasterize_tile_band(&ctx, shards, y as u32, y as u32 + 1, depth, pixels);
-        });
-    } else {
-        rasterize_tile_band(
-            &ctx,
-            shards,
-            0,
-            height.div_ceil(16),
-            &mut canvas.depth.values,
-            &mut canvas.pixels,
-        );
-    }
 }
 
-pub fn rasterize_tile_band(
+/// Rasterize one 16×16 tile `tid` directly into its disjoint pixel rectangle in `canvas`.
+pub fn rasterize_tile(
     ctx: &TileContext<'_>,
     shards: &[ProjectionShard],
-    ty_start: u32,
-    ty_end: u32,
-    depth_band: &mut [f32],
-    pixel_band: &mut [u8],
+    tid: usize,
+    canvas: &CanvasAccess,
+    scratch: &mut TileScratch,
 ) {
-    let y_base = ty_start * 16;
-    let w_usize = ctx.width as usize;
+    if shards.iter().all(|s| s.tile_indices(tid).is_empty()) {
+        return;
+    }
+
+    let ty = (tid as u32) / ctx.tiles_x;
+    let tx = (tid as u32) % ctx.tiles_x;
+    let px0 = tx * 16;
+    let py0 = ty * 16;
+    let px1 = (px0 + 16).min(ctx.width);
+    let py1 = (py0 + 16).min(ctx.height);
+    let tw = (px1 - px0) as usize;
+    let th = (py1 - py0) as usize;
     let inv_w = 1.0 / ctx.width as f32;
     let inv_h = 1.0 / ctx.height as f32;
     let inv_fx = 1.0 / ctx.fx;
     let inv_fy = 1.0 / ctx.fy;
 
-    let mut rays = [Vec3::ZERO; 256];
-    let mut tile_z = [0.0f32; 256];
-    let mut tile_id = [None; 256];
-    let mut tile_hit_p = [Vec3::ZERO; 256];
-    let mut tile_glow = [Vec3::ZERO; 256];
+    let mut tile_min_z = 1.0f32;
+    for ly in 0..th {
+        let row_off = (py0 as usize + ly) * canvas.width + px0 as usize;
+        for lx in 0..tw {
+            // SAFETY: `(px0 + lx, py0 + ly)` belongs exclusively to tile `tid`.
+            let z = unsafe { *canvas.depth.add(row_off + lx) };
+            let px = px0 + lx as u32;
+            let py = py0 + ly as u32;
+            let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
+            let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
+            let ray = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0);
+            let local_i = ly * 16 + lx;
+            scratch.rays[local_i] = if ctx.ortho { ray } else { ray.normalize() };
+            scratch.z[local_i] = z;
+            scratch.id[local_i] = None;
+            scratch.glow[local_i] = Vec3::ZERO;
+            tile_min_z = tile_min_z.min(z);
+        }
+    }
 
-    for ty in ty_start..ty_end {
-        let py0 = ty * 16;
-        let py1 = (py0 + 16).min(ctx.height);
-        for tx in 0..ctx.tiles_x {
-            let tid = (ty * ctx.tiles_x + tx) as usize;
-            if shards.iter().all(|shard| shard.bins[tid].is_empty()) {
+    // Opaque analytical cores with per-tile Reverse-Z Hi-Z early reject.
+    for shard in shards {
+        for &s_idx in shard.tile_indices(tid) {
+            let ps = shard.spheres[s_idx as usize];
+            if ps.radius <= 0.0 || ps.front_rev_z <= tile_min_z {
+                continue;
+            }
+            let lx0 = (u32::from(ps.x0).saturating_sub(px0) as usize).min(tw);
+            let ly0 = (u32::from(ps.y0).saturating_sub(py0) as usize).min(th);
+            let lx1 = (u32::from(ps.x1).saturating_sub(px0) as usize).min(tw);
+            let ly1 = (u32::from(ps.y1).saturating_sub(py0) as usize).min(th);
+
+            if ps.subpixel {
+                if lx0 < lx1 && ly0 < ly1 {
+                    let local_i = ly0 * 16 + lx0;
+                    if ps.front_rev_z > scratch.z[local_i] {
+                        scratch.z[local_i] = ps.front_rev_z;
+                        scratch.id[local_i] = Some(ps);
+                        let front_dir = if ctx.ortho {
+                            Vec3::Z
+                        } else {
+                            (-ps.c_view).normalize_or(Vec3::Z)
+                        };
+                        scratch.hit_p[local_i] = ps.c_view + front_dir * ps.radius;
+                    }
+                }
                 continue;
             }
 
-            let px0 = tx * 16;
-            let px1 = (px0 + 16).min(ctx.width);
-            let tw = (px1 - px0) as usize;
-            let th = (py1 - py0) as usize;
-
-            let mut tile_min_z = 1.0f32;
-            for ly in 0..th {
-                let row_off = ((py0 + ly as u32 - y_base) as usize) * w_usize + px0 as usize;
-                for lx in 0..tw {
-                    let z = depth_band[row_off + lx];
-                    let px = px0 + lx as u32;
-                    let py = py0 + ly as u32;
-                    let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
-                    let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
-                    let ray = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0);
-                    rays[ly * 16 + lx] = if ctx.ortho { ray } else { ray.normalize() };
-                    tile_z[ly * 16 + lx] = z;
-                    tile_id[ly * 16 + lx] = None;
-                    tile_glow[ly * 16 + lx] = Vec3::ZERO;
-                    tile_min_z = tile_min_z.min(z);
+            let r2 = ps.radius * ps.radius;
+            for ly in ly0..ly1 {
+                for lx in lx0..lx1 {
+                    let local_i = ly * 16 + lx;
+                    let hit = if ctx.ortho {
+                        let ox = scratch.rays[local_i].x;
+                        let oy = scratch.rays[local_i].y;
+                        let dx = ox - ps.c_view.x;
+                        let dy = oy - ps.c_view.y;
+                        let disc = r2 - (dx * dx + dy * dy);
+                        if disc >= 0.0 {
+                            let dz = disc.sqrt();
+                            let z0 = ps.c_view.z + dz;
+                            let z1 = ps.c_view.z - dz;
+                            if -z0 >= ctx.near {
+                                let rev_z = (ctx.proj_z * z0 + ctx.proj_w).clamp(0.0, 1.0);
+                                Some((rev_z, Vec3::new(ox, oy, z0)))
+                            } else if -z1 >= ctx.near {
+                                let rev_z = (ctx.proj_z * z1 + ctx.proj_w).clamp(0.0, 1.0);
+                                Some((rev_z, Vec3::new(ox, oy, z1)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        let d = scratch.rays[local_i];
+                        let b = ps.c_view.dot(d);
+                        let o_perp = ps.c_view - b * d;
+                        let disc = r2 - o_perp.length_squared();
+                        if disc >= 0.0 {
+                            let s = disc.sqrt();
+                            let p0 = d * (b - s);
+                            let z0 = -p0.z;
+                            if z0 >= ctx.near {
+                                let rev_z = (-ctx.proj_z + ctx.proj_w / z0).clamp(0.0, 1.0);
+                                Some((rev_z, p0))
+                            } else {
+                                let p1 = d * (b + s);
+                                let z1 = -p1.z;
+                                if z1 >= ctx.near {
+                                    let rev_z = (-ctx.proj_z + ctx.proj_w / z1).clamp(0.0, 1.0);
+                                    Some((rev_z, p1))
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((rev_z, p_view)) = hit
+                        && rev_z > scratch.z[local_i]
+                    {
+                        scratch.z[local_i] = rev_z;
+                        scratch.id[local_i] = Some(ps);
+                        scratch.hit_p[local_i] = p_view;
+                    }
                 }
             }
+        }
+    }
 
-            // Opaque analytical cores with per-tile Reverse-Z Hi-Z early reject
-            for ps in shards.iter().flat_map(|s| &s.bins[tid]) {
-                if ps.radius <= 0.0 || ps.front_rev_z <= tile_min_z {
+    // Closed-form GTO quantum orbital glow pass (perspective, depth-tested like GPU Early-Z).
+    if !ctx.ortho {
+        for shard in shards.iter().filter(|s| s.has_orbitals) {
+            for &s_idx in shard.tile_indices(tid) {
+                let ps = shard.spheres[s_idx as usize];
+                let src_s = ps.source(ctx.list);
+                if src_s.orbital == 0 {
                     continue;
                 }
-                let r2 = ps.radius * ps.radius;
-                for ly in ps.y0 as usize..ps.y1 as usize {
-                    for lx in ps.x0 as usize..ps.x1 as usize {
+                let sphere = Sphere {
+                    radius: ps.radius,
+                    ..*src_s
+                };
+                let front_orb_z = (-ps.c_view.z - sphere.outer_radius()).max(ctx.near);
+                let orb_rev_z = (-ctx.proj_z + ctx.proj_w / front_orb_z).clamp(0.0, 1.0);
+                let lx0 = (u32::from(ps.x0).saturating_sub(px0) as usize).min(tw);
+                let ly0 = (u32::from(ps.y0).saturating_sub(py0) as usize).min(th);
+                let lx1 = (u32::from(ps.x1).saturating_sub(px0) as usize).min(tw);
+                let ly1 = (u32::from(ps.y1).saturating_sub(py0) as usize).min(th);
+
+                for ly in ly0..ly1 {
+                    for lx in lx0..lx1 {
                         let local_i = ly * 16 + lx;
-                        let hit = if ctx.ortho {
-                            let ox = rays[local_i].x;
-                            let oy = rays[local_i].y;
-                            let dx = ox - ps.c_view.x;
-                            let dy = oy - ps.c_view.y;
-                            let disc = r2 - (dx * dx + dy * dy);
-                            if disc >= 0.0 {
-                                let z_hit = ps.c_view.z + disc.sqrt();
-                                let z_dist = -z_hit;
-                                if z_dist >= ctx.near {
-                                    let rev_z = (ctx.proj_z * z_hit + ctx.proj_w).clamp(0.0, 1.0);
-                                    Some((rev_z, Vec3::new(ox, oy, z_hit)))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            let d = rays[local_i];
-                            let b = ps.c_view.dot(d);
-                            let o_perp = ps.c_view - b * d;
-                            let disc = r2 - o_perp.length_squared();
-                            if disc >= 0.0 {
-                                let t = b - disc.sqrt();
-                                let p_view = d * t;
-                                let z_dist = -p_view.z;
-                                if z_dist >= ctx.near {
-                                    let rev_z = (-ctx.proj_z + ctx.proj_w / z_dist).clamp(0.0, 1.0);
-                                    Some((rev_z, p_view))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((rev_z, p_view)) = hit
-                            && rev_z > tile_z[local_i]
-                        {
-                            tile_z[local_i] = rev_z;
-                            tile_id[local_i] = Some(ps);
-                            tile_hit_p[local_i] = p_view;
+                        if orb_rev_z <= scratch.z[local_i] {
+                            continue;
                         }
+                        let (g, _) = eval_orbital_glow(
+                            &sphere,
+                            ps.c_view,
+                            scratch.rays[local_i],
+                            ctx.inv_view_rot,
+                            ctx.time_seconds,
+                        );
+                        scratch.glow[local_i] += g * 0.45;
                     }
                 }
             }
+        }
+    }
 
-            // Closed-form GTO quantum orbital glow pass (perspective, depth-tested like GPU Early-Z)
-            if !ctx.ortho {
-                for ps in shards
-                    .iter()
-                    .filter(|s| s.has_orbitals)
-                    .flat_map(|s| &s.bins[tid])
-                {
-                    if ps.source(ctx.list).orbital == 0 {
-                        continue;
-                    }
-                    let sphere = Sphere {
-                        radius: ps.radius,
-                        ..*ps.source(ctx.list)
-                    };
-                    let front_orb_z = (-ps.c_view.z - sphere.outer_radius()).max(ctx.near);
-                    let orb_rev_z = (-ctx.proj_z + ctx.proj_w / front_orb_z).clamp(0.0, 1.0);
-
-                    for ly in ps.y0 as usize..ps.y1 as usize {
-                        for lx in ps.x0 as usize..ps.x1 as usize {
-                            let local_i = ly * 16 + lx;
-                            if orb_rev_z <= tile_z[local_i] {
-                                continue;
-                            }
-                            let d = rays[local_i];
-                            let (g, _) = eval_orbital_glow(
-                                &sphere,
-                                ps.c_view,
-                                d,
-                                ctx.inv_view_rot,
-                                ctx.time_seconds,
-                            );
-                            tile_glow[local_i] += g * 0.45;
-                        }
-                    }
-                }
+    // Deferred 1x shading per winning pixel.
+    for ly in 0..th {
+        let row_off = (py0 as usize + ly) * canvas.width + px0 as usize;
+        for lx in 0..tw {
+            let local_i = ly * 16 + lx;
+            let sid = scratch.id[local_i];
+            let glow = scratch.glow[local_i];
+            if sid.is_none() && glow.length_squared() <= 1e-6 {
+                continue;
             }
-
-            // Deferred 1x shading per winning pixel
-            for ly in 0..th {
-                let row_off = ((py0 + ly as u32 - y_base) as usize) * w_usize + px0 as usize;
-                for lx in 0..tw {
-                    let local_i = ly * 16 + lx;
-                    let sid = tile_id[local_i];
-                    let glow = tile_glow[local_i];
-                    if sid.is_none() && glow.length_squared() <= 1e-6 {
-                        continue;
-                    }
-                    let dst = row_off + lx;
-                    if let Some(ps) = sid {
-                        depth_band[dst] = tile_z[local_i];
-                        let s = ps.source(ctx.list);
-                        let p_world = ctx.inv_view.transform_point3(tile_hit_p[local_i]);
-                        let n_world = ctx
-                            .inv_view_rot
-                            .mul_vec3((tile_hit_p[local_i] - ps.c_view) * (1.0 / ps.radius))
-                            .normalize_or_zero();
-                        let v = ctx
-                            .parallel
-                            .unwrap_or_else(|| (ctx.eye - p_world).normalize_or_zero());
-                        let n = if n_world.dot(v) < 0.0 {
-                            -n_world
-                        } else {
-                            n_world
-                        };
-                        let vis = ctx
-                            .shadow
-                            .map_or(1.0, |sm| sm.visibility(p_world, n.dot(ctx.light.direction)));
-                        let inst = s.as_instance();
-                        let mut rgb = shade(&inst, n, v, ctx.light, vis);
-                        if glow.length_squared() > 1e-6 {
-                            let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
-                                / (glow * (glow * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14));
-                            rgb = (rgb + g_tone).min(Vec3::ONE);
-                        }
-                        pixel_band[dst * 3..dst * 3 + 3].copy_from_slice(&srgb(rgb));
-                    } else {
-                        let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
-                            / (glow * (glow * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14));
-                        let add = srgb(g_tone);
-                        let p = &mut pixel_band[dst * 3..dst * 3 + 3];
-                        p[0] = p[0].saturating_add(add[0]);
-                        p[1] = p[1].saturating_add(add[1]);
-                        p[2] = p[2].saturating_add(add[2]);
-                    }
+            let dst = row_off + lx;
+            if let Some(ps) = sid {
+                // SAFETY: `dst` is inside tile `tid`'s exclusive pixel rectangle.
+                unsafe {
+                    *canvas.depth.add(dst) = scratch.z[local_i];
+                }
+                let s = ps.source(ctx.list);
+                let p_world = ctx.inv_view.transform_point3(scratch.hit_p[local_i]);
+                let n_world = ctx
+                    .inv_view_rot
+                    .mul_vec3((scratch.hit_p[local_i] - ps.c_view) * (1.0 / ps.radius))
+                    .normalize_or_zero();
+                let v = ctx
+                    .parallel
+                    .unwrap_or_else(|| (ctx.eye - p_world).normalize_or_zero());
+                let n = if n_world.dot(v) < 0.0 {
+                    -n_world
+                } else {
+                    n_world
+                };
+                let vis = ctx
+                    .shadow
+                    .map_or(1.0, |sm| sm.visibility(p_world, n.dot(ctx.light.direction)));
+                let inst = s.as_instance();
+                let mut rgb = shade(&inst, n, v, ctx.light, vis);
+                if glow.length_squared() > 1e-6 {
+                    let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
+                        / (glow * (glow * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14));
+                    rgb = (rgb + g_tone).min(Vec3::ONE);
+                }
+                let out_rgb = srgb(rgb);
+                // SAFETY: `dst * 3 .. dst * 3 + 3` is inside tile `tid`'s exclusive pixel rectangle.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(out_rgb.as_ptr(), canvas.pixels.add(dst * 3), 3);
+                }
+            } else {
+                let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
+                    / (glow * (glow * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14));
+                let add = srgb(g_tone);
+                // SAFETY: `dst * 3 .. dst * 3 + 3` is inside tile `tid`'s exclusive pixel rectangle.
+                unsafe {
+                    let p = canvas.pixels.add(dst * 3);
+                    *p = (*p).saturating_add(add[0]);
+                    *p.add(1) = (*p.add(1)).saturating_add(add[1]);
+                    *p.add(2) = (*p.add(2)).saturating_add(add[2]);
                 }
             }
         }

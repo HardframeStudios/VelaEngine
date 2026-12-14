@@ -1,11 +1,11 @@
- 22:52:18 up 8 days,  3:15,  1 user,  load average: 9.48, 12.17, 16.69
-99d1cf3
+ 22:54:55 up 8 days,  3:18,  1 user,  load average: 13.24, 12.86, 16.23
+e5faf3f
    Compiling vela v0.1.0 (/mnt/data1/projects/VelaEngine/.panefold/worktrees/audit-vg-build)
-    Finished `release` profile [optimized] target(s) in 1.22s
+    Finished `release` profile [optimized] target(s) in 4.57s
      Running audit/vg_build/audit_vg_build.rs (target/release/build/vela/5c6f39f677611afe/out/audit_vg_build-5c6f39f677611afe)
 running 16 tests
 test a_dag_invariants ... 
-== garden_ground(0,0) 56x56: 6272 tris, build 13.9 ms, 16 groups, 100 clusters, 5 levels, root clusters 1
+== garden_ground(0,0) 56x56: 6272 tris, build 7.8 ms, 16 groups, 100 clusters, 5 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -16,7 +16,7 @@ test a_dag_invariants ...
   L2: groups     2 clusters      9 tris      906 tris/cluster  100.7 verts/cluster   82.0 clusters<64 tris  22.2%
   L3: groups     1 clusters      4 tris      352 tris/cluster   88.0 verts/cluster   64.2 clusters<64 tris  25.0%
   L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   80.0 clusters<64 tris   0.0%
-== garden_ground(12,12) 56x56: 6272 tris, build 7.1 ms, 15 groups, 95 clusters, 5 levels, root clusters 1
+== garden_ground(12,12) 56x56: 6272 tris, build 6.8 ms, 15 groups, 95 clusters, 5 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -37,7 +37,7 @@ test a_dag_invariants ...
   L1: groups     2 clusters     12 tris     1213 tris/cluster  101.1 verts/cluster   73.1 clusters<64 tris  25.0%
   L2: groups     1 clusters      4 tris      458 tris/cluster  114.5 verts/cluster   87.0 clusters<64 tris   0.0%
   L3: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   73.0 clusters<64 tris   0.0%
-== garden_outcrop(seed 41.1) 40x40: 3200 tris, build 3.8 ms, 10 groups, 48 clusters, 4 levels, root clusters 1
+== garden_outcrop(seed 41.1) 40x40: 3200 tris, build 4.0 ms, 10 groups, 48 clusters, 4 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -47,7 +47,7 @@ test a_dag_invariants ...
   L1: groups     2 clusters     13 tris     1220 tris/cluster   93.8 verts/cluster   69.3 clusters<64 tris  30.8%
   L2: groups     1 clusters      4 tris      463 tris/cluster  115.8 verts/cluster   81.2 clusters<64 tris   0.0%
   L3: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   73.0 clusters<64 tris   0.0%
-== terrain 300x300: 180000 tris, build 87.9 ms, 371 groups, 2729 clusters, 8 levels, root clusters 1
+== terrain 300x300: 180000 tris, build 83.7 ms, 371 groups, 2729 clusters, 8 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 4; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -61,7 +61,7 @@ test a_dag_invariants ...
   L5: groups     3 clusters     22 tris     2115 tris/cluster   96.1 verts/cluster  102.5 clusters<64 tris  22.7%
   L6: groups     1 clusters      8 tris      822 tris/cluster  102.8 verts/cluster  104.6 clusters<64 tris  12.5%
   L7: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   76.0 clusters<64 tris   0.0%
-== sphere r2.5 48x32: 2976 tris, build 3.6 ms, 8 groups, 45 clusters, 4 levels, root clusters 1
+== sphere r2.5 48x32: 2976 tris, build 3.5 ms, 8 groups, 45 clusters, 4 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -71,7 +71,7 @@ test a_dag_invariants ...
   L1: groups     2 clusters     12 tris     1134 tris/cluster   94.5 verts/cluster   70.1 clusters<64 tris  25.0%
   L2: groups     1 clusters      4 tris      428 tris/cluster  107.0 verts/cluster   78.5 clusters<64 tris   0.0%
   L3: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
-== flat-shaded outcrop(seed 0): 3200 tris, build 3.7 ms, 10 groups, 58 clusters, 4 levels, root clusters 1
+== flat-shaded outcrop(seed 0): 3200 tris, build 3.8 ms, 10 groups, 58 clusters, 4 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 2; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -90,7 +90,7 @@ test a_dag_invariants ...
   L0: groups     3 clusters     18 tris     1472 tris/cluster   81.8 verts/cluster  245.3 clusters<64 tris   5.6%
   L1: groups     1 clusters      7 tris      566 tris/cluster   80.9 verts/cluster   61.3 clusters<64 tris  42.9%
   L2: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
-== hard-edged box 24x24/face: 6912 tris, build 6.7 ms, 17 groups, 100 clusters, 5 levels, root clusters 1
+== hard-edged box 24x24/face: 6912 tris, build 7.0 ms, 17 groups, 100 clusters, 5 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -101,7 +101,7 @@ test a_dag_invariants ...
   L2: groups     2 clusters     10 tris      993 tris/cluster   99.3 verts/cluster   85.7 clusters<64 tris  10.0%
   L3: groups     1 clusters      4 tris      375 tris/cluster   93.8 verts/cluster   91.8 clusters<64 tris  25.0%
   L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  118.0 clusters<64 tris   0.0%
-== cards 64x64: 8192 tris, build 5.2 ms, 20 groups, 139 clusters, 5 levels, root clusters 1
+== cards 64x64: 8192 tris, build 5.6 ms, 20 groups, 139 clusters, 5 levels, root clusters 1
   monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
   parents: max distinct 3; groups >4 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
   tiles: sphere !⊇ group 0; tile err < group err 0
@@ -164,73 +164,73 @@ test d_scale_invariance ... == garden_outcrop(seed 0)
   s=    100: groups    64 levels  6 tris/level [28800, 10930, 4218, 1750, 701, 127] error/s median 3.709e0 max 3.207e2; cut tris at 0.5R/2R/8R [28800, 27145, 11240]
   s=   1000: groups    62 levels  6 tris/level [28800, 10934, 4145, 1639, 621, 127] error/s median 3.709e0 max 2.517e2; cut tris at 0.5R/2R/8R [28800, 27145, 11244]
 ok
-test e_level_profile ... == garden_ground(0,0) 56x56: lod0 1.3 ms, root clusters 1, parity replica==real true
-  L 0 in      62 cl      6272 tris ->      24 cl      2394 tris (x0.382) groups      9 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.1 assemble    0.0 ms
+test e_level_profile ... == garden_ground(0,0) 56x56: lod0 1.4 ms, root clusters 1, parity replica==real true
+  L 0 in      62 cl      6272 tris ->      24 cl      2394 tris (x0.382) groups      9 stuck     1 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      2.6 assemble    0.0 ms
   L 1 in      24 cl      2394 tris ->       9 cl       906 tris (x0.378) groups      3 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.0 assemble    0.0 ms
   L 2 in       9 cl       906 tris ->       4 cl       352 tris (x0.389) groups      2 stuck     1 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.8 assemble    0.0 ms
   L 3 in       4 cl       352 tris ->       1 cl       128 tris (x0.364) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
 == garden_ground(12,12) 56x56: lod0 1.3 ms, root clusters 1, parity replica==real true
-  L 0 in      57 cl      6272 tris ->      24 cl      2382 tris (x0.380) groups      8 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.3 assemble    0.0 ms
-  L 1 in      24 cl      2382 tris ->       9 cl       901 tris (x0.378) groups      3 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.0 assemble    0.0 ms
-  L 2 in       9 cl       901 tris ->       4 cl       350 tris (x0.388) groups      2 stuck     1 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.8 assemble    0.0 ms
-  L 3 in       4 cl       350 tris ->       1 cl       127 tris (x0.363) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
-== garden_outcrop(seed 0) 40x40: lod0 0.6 ms, root clusters 1, parity replica==real true
-  L 0 in      29 cl      3200 tris ->      12 cl      1213 tris (x0.379) groups      4 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.3 assemble    0.0 ms
-  L 1 in      12 cl      1213 tris ->       4 cl       458 tris (x0.378) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.1 assemble    0.0 ms
+  L 0 in      57 cl      6272 tris ->      24 cl      2382 tris (x0.380) groups      8 stuck     1 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      1.5 assemble    0.0 ms
+  L 1 in      24 cl      2382 tris ->       9 cl       901 tris (x0.378) groups      3 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.8 assemble    0.0 ms
+  L 2 in       9 cl       901 tris ->       4 cl       350 tris (x0.388) groups      2 stuck     1 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.2 assemble    0.0 ms
+  L 3 in       4 cl       350 tris ->       1 cl       127 tris (x0.363) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.6 assemble    0.0 ms
+== garden_outcrop(seed 0) 40x40: lod0 0.7 ms, root clusters 1, parity replica==real true
+  L 0 in      29 cl      3200 tris ->      12 cl      1213 tris (x0.379) groups      4 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.1 assemble    0.0 ms
+  L 1 in      12 cl      1213 tris ->       4 cl       458 tris (x0.378) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.2 assemble    0.0 ms
   L 2 in       4 cl       458 tris ->       1 cl       127 tris (x0.277) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
-== garden_outcrop(seed 41.1) 40x40: lod0 0.6 ms, root clusters 1, parity replica==real true
-  L 0 in      30 cl      3200 tris ->      13 cl      1220 tris (x0.381) groups      6 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.1 assemble    0.0 ms
-  L 1 in      13 cl      1220 tris ->       4 cl       463 tris (x0.380) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.1 assemble    0.0 ms
+== garden_outcrop(seed 41.1) 40x40: lod0 0.7 ms, root clusters 1, parity replica==real true
+  L 0 in      30 cl      3200 tris ->      13 cl      1220 tris (x0.381) groups      6 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.2 assemble    0.0 ms
+  L 1 in      13 cl      1220 tris ->       4 cl       463 tris (x0.380) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.2 assemble    0.0 ms
   L 2 in       4 cl       463 tris ->       1 cl       127 tris (x0.274) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
-== terrain 300x300: lod0 10.2 ms, root clusters 1, parity replica==real true
-  L 0 in    1662 cl    180000 tris ->     645 cl     68214 tris (x0.379) groups    227 stuck     3 fallback 0 | weld     0.9 open     1.0 group     5.0 lock    1.5 simplify     29.1 assemble    0.2 ms
-  L 1 in     645 cl     68214 tris ->     248 cl     26278 tris (x0.385) groups     86 stuck     3 fallback 0 | weld     0.6 open     0.6 group     1.9 lock    0.4 simplify     11.3 assemble    0.1 ms
-  L 2 in     248 cl     26278 tris ->     101 cl     11119 tris (x0.423) groups     34 stuck     9 fallback 0 | weld     0.4 open     0.8 group     0.7 lock    0.2 simplify      5.1 assemble    0.0 ms
-  L 3 in     101 cl     11119 tris ->      42 cl      4665 tris (x0.420) groups     13 stuck     1 fallback 0 | weld     0.2 open     0.4 group     0.3 lock    0.1 simplify      2.2 assemble    0.0 ms
-  L 4 in      42 cl      4665 tris ->      22 cl      2115 tris (x0.453) groups      6 stuck     2 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      1.3 assemble    0.0 ms
+== terrain 300x300: lod0 10.1 ms, root clusters 1, parity replica==real true
+  L 0 in    1662 cl    180000 tris ->     645 cl     68214 tris (x0.379) groups    227 stuck     3 fallback 0 | weld     0.7 open     1.1 group     4.1 lock    1.2 simplify     30.0 assemble    0.3 ms
+  L 1 in     645 cl     68214 tris ->     248 cl     26278 tris (x0.385) groups     86 stuck     3 fallback 0 | weld     0.8 open     0.6 group     1.9 lock    0.5 simplify     11.2 assemble    0.1 ms
+  L 2 in     248 cl     26278 tris ->     101 cl     11119 tris (x0.423) groups     34 stuck     9 fallback 0 | weld     0.4 open     0.5 group     0.7 lock    0.2 simplify      5.2 assemble    0.0 ms
+  L 3 in     101 cl     11119 tris ->      42 cl      4665 tris (x0.420) groups     13 stuck     1 fallback 0 | weld     0.2 open     0.4 group     0.3 lock    0.1 simplify      2.5 assemble    0.0 ms
+  L 4 in      42 cl      4665 tris ->      22 cl      2115 tris (x0.453) groups      6 stuck     2 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      1.2 assemble    0.0 ms
   L 5 in      22 cl      2115 tris ->       8 cl       822 tris (x0.389) groups      3 stuck     0 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.7 assemble    0.0 ms
   L 6 in       8 cl       822 tris ->       1 cl       128 tris (x0.156) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.7 assemble    0.0 ms
 == sphere r2.5 48x32: lod0 0.6 ms, root clusters 1, parity replica==real true
-  L 0 in      28 cl      2976 tris ->      12 cl      1134 tris (x0.381) groups      4 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.2 assemble    0.0 ms
-  L 1 in      12 cl      1134 tris ->       4 cl       428 tris (x0.377) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.0 assemble    0.0 ms
+  L 0 in      28 cl      2976 tris ->      12 cl      1134 tris (x0.381) groups      4 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      1.6 assemble    0.0 ms
+  L 1 in      12 cl      1134 tris ->       4 cl       428 tris (x0.377) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.1 assemble    0.0 ms
   L 2 in       4 cl       428 tris ->       1 cl       128 tris (x0.299) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
 == flat-shaded outcrop(seed 0): lod0 0.5 ms, root clusters 1, parity replica==real true
-  L 0 in      38 cl      3200 tris ->      13 cl      1213 tris (x0.379) groups      5 stuck     0 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      0.9 assemble    0.0 ms
+  L 0 in      38 cl      3200 tris ->      13 cl      1213 tris (x0.379) groups      5 stuck     0 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      1.2 assemble    0.0 ms
   L 1 in      13 cl      1213 tris ->       6 cl       460 tris (x0.379) groups      3 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.2 assemble    0.0 ms
-  L 2 in       6 cl       460 tris ->       1 cl       128 tris (x0.278) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.4 assemble    0.0 ms
+  L 2 in       6 cl       460 tris ->       1 cl       128 tris (x0.278) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.5 assemble    0.0 ms
 == flat-shaded sphere 32x24: lod0 0.2 ms, root clusters 1, parity replica==real true
   L 0 in      18 cl      1472 tris ->       7 cl       566 tris (x0.385) groups      3 stuck     0 fallback 0 | weld     0.1 open     0.0 group     0.0 lock    0.0 simplify      1.2 assemble    0.0 ms
   L 1 in       7 cl       566 tris ->       1 cl       128 tris (x0.226) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.5 assemble    0.0 ms
 == hard-edged box 24x24/face: lod0 1.2 ms, root clusters 1, parity replica==real true
-  L 0 in      60 cl      6912 tris ->      25 cl      2622 tris (x0.379) groups      9 stuck     1 fallback 0 | weld     0.2 open     0.1 group     0.1 lock    0.0 simplify      2.3 assemble    0.0 ms
-  L 1 in      25 cl      2622 tris ->      10 cl       993 tris (x0.379) groups      4 stuck     0 fallback 0 | weld     0.2 open     0.1 group     0.1 lock    0.0 simplify      1.4 assemble    0.0 ms
+  L 0 in      60 cl      6912 tris ->      25 cl      2622 tris (x0.379) groups      9 stuck     1 fallback 0 | weld     0.2 open     0.2 group     0.1 lock    0.0 simplify      2.4 assemble    0.0 ms
+  L 1 in      25 cl      2622 tris ->      10 cl       993 tris (x0.379) groups      4 stuck     0 fallback 0 | weld     0.1 open     0.1 group     0.1 lock    0.0 simplify      1.0 assemble    0.0 ms
   L 2 in      10 cl       993 tris ->       4 cl       375 tris (x0.378) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.0 assemble    0.0 ms
   L 3 in       4 cl       375 tris ->       1 cl       128 tris (x0.341) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.5 assemble    0.0 ms
-== cards 64x64: lod0 0.9 ms, root clusters 1, parity replica==real true
-  L 0 in      87 cl      8192 tris ->      33 cl      3106 tris (x0.379) groups     11 stuck     0 fallback 0 | weld     0.3 open     0.2 group     0.0 lock    0.0 simplify      1.4 assemble    0.0 ms
-  L 1 in      33 cl      3106 tris ->      13 cl      1179 tris (x0.380) groups      5 stuck     0 fallback 0 | weld     0.1 open     0.1 group     0.0 lock    0.0 simplify      0.8 assemble    0.0 ms
+== cards 64x64: lod0 0.8 ms, root clusters 1, parity replica==real true
+  L 0 in      87 cl      8192 tris ->      33 cl      3106 tris (x0.379) groups     11 stuck     0 fallback 0 | weld     0.3 open     0.2 group     0.0 lock    0.0 simplify      1.8 assemble    0.0 ms
+  L 1 in      33 cl      3106 tris ->      13 cl      1179 tris (x0.380) groups      5 stuck     0 fallback 0 | weld     0.1 open     0.1 group     0.0 lock    0.0 simplify      0.9 assemble    0.0 ms
   L 2 in      13 cl      1179 tris ->       5 cl       447 tris (x0.379) groups      2 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.7 assemble    0.0 ms
   L 3 in       5 cl       447 tris ->       1 cl       120 tris (x0.268) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      0.3 assemble    0.0 ms
-== terrain 1500x1500 (default): lod0 291.9 ms, root clusters 1, parity replica==real true
-  L 0 in   41578 cl   4500000 tris ->   16334 cl   1707990 tris (x0.380) groups   5474 stuck   149 fallback 0 | weld    20.0 open    42.7 group   128.5 lock   37.4 simplify    665.7 assemble    7.1 ms
-  L 1 in   16334 cl   1707990 tris ->    6134 cl    652473 tris (x0.382) groups   2142 stuck    71 fallback 0 | weld     9.2 open     9.9 group    51.3 lock   14.1 simplify    325.0 assemble    3.3 ms
-  L 2 in    6134 cl    652473 tris ->    2522 cl    270735 tris (x0.415) groups    793 stuck   108 fallback 0 | weld     3.9 open     4.7 group    26.2 lock    5.9 simplify    130.5 assemble    1.3 ms
-  L 3 in    2522 cl    270735 tris ->    1283 cl    139077 tris (x0.514) groups    325 stuck   165 fallback 0 | weld     1.8 open     1.9 group    11.5 lock    2.6 simplify     50.2 assemble    0.6 ms
-  L 4 in    1283 cl    139077 tris ->     725 cl     78893 tris (x0.567) groups    169 stuck   122 fallback 0 | weld     1.2 open     1.2 group     5.9 lock    1.2 simplify     26.0 assemble    0.3 ms
-  L 5 in     725 cl     78893 tris ->     437 cl     47338 tris (x0.600) groups     95 stuck    83 fallback 0 | weld     1.0 open     0.7 group     3.6 lock    0.6 simplify     14.1 assemble    0.2 ms
-  L 6 in     437 cl     47338 tris ->     273 cl     29932 tris (x0.632) groups     57 stuck    51 fallback 0 | weld     0.6 open     0.5 group     2.4 lock    0.4 simplify      9.6 assemble    0.1 ms
-  L 7 in     273 cl     29932 tris ->     170 cl     18604 tris (x0.622) groups     36 stuck    31 fallback 0 | weld     0.6 open     0.5 group     1.3 lock    0.2 simplify      5.3 assemble    0.0 ms
-  L 8 in     170 cl     18604 tris ->     104 cl     11586 tris (x0.623) groups     22 stuck    19 fallback 0 | weld     0.4 open     0.4 group     0.8 lock    0.1 simplify      3.7 assemble    0.0 ms
-  L 9 in     104 cl     11586 tris ->      66 cl      7492 tris (x0.647) groups     14 stuck    13 fallback 0 | weld     0.2 open     0.4 group     0.5 lock    0.1 simplify      2.7 assemble    0.0 ms
-  L10 in      66 cl      7492 tris ->      39 cl      4339 tris (x0.579) groups      9 stuck     8 fallback 0 | weld     0.1 open     0.3 group     0.3 lock    0.1 simplify      2.7 assemble    0.0 ms
-  L11 in      39 cl      4339 tris ->      20 cl      2129 tris (x0.491) groups      5 stuck     1 fallback 0 | weld     0.1 open     0.1 group     0.2 lock    0.1 simplify      1.5 assemble    0.0 ms
-  L12 in      20 cl      2129 tris ->       8 cl       934 tris (x0.439) groups      3 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.0 assemble    0.0 ms
-  L13 in       8 cl       934 tris ->       1 cl       127 tris (x0.136) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.0 assemble    0.0 ms
+== terrain 1500x1500 (default): lod0 298.0 ms, root clusters 1, parity replica==real true
+  L 0 in   41578 cl   4500000 tris ->   16334 cl   1707990 tris (x0.380) groups   5474 stuck   149 fallback 0 | weld    19.7 open    45.7 group   141.0 lock   41.7 simplify    673.6 assemble    8.9 ms
+  L 1 in   16334 cl   1707990 tris ->    6134 cl    652473 tris (x0.382) groups   2142 stuck    71 fallback 0 | weld     9.3 open    10.6 group    51.9 lock   14.7 simplify    268.6 assemble    4.8 ms
+  L 2 in    6134 cl    652473 tris ->    2522 cl    270735 tris (x0.415) groups    793 stuck   108 fallback 0 | weld     4.1 open     4.3 group    28.0 lock    5.9 simplify    134.9 assemble    1.7 ms
+  L 3 in    2522 cl    270735 tris ->    1283 cl    139077 tris (x0.514) groups    325 stuck   165 fallback 0 | weld     2.4 open     2.4 group    12.9 lock    2.9 simplify     54.7 assemble    0.7 ms
+  L 4 in    1283 cl    139077 tris ->     725 cl     78893 tris (x0.567) groups    169 stuck   122 fallback 0 | weld     1.2 open     1.2 group     6.6 lock    1.3 simplify     29.3 assemble    0.4 ms
+  L 5 in     725 cl     78893 tris ->     437 cl     47338 tris (x0.600) groups     95 stuck    83 fallback 0 | weld     0.9 open     0.8 group     4.0 lock    0.8 simplify     14.8 assemble    0.2 ms
+  L 6 in     437 cl     47338 tris ->     273 cl     29932 tris (x0.632) groups     57 stuck    51 fallback 0 | weld     0.9 open     0.7 group     3.0 lock    0.5 simplify      9.8 assemble    0.2 ms
+  L 7 in     273 cl     29932 tris ->     170 cl     18604 tris (x0.622) groups     36 stuck    31 fallback 0 | weld     1.0 open     0.8 group     1.8 lock    0.3 simplify      6.3 assemble    0.1 ms
+  L 8 in     170 cl     18604 tris ->     104 cl     11586 tris (x0.623) groups     22 stuck    19 fallback 0 | weld     0.4 open     0.6 group     0.8 lock    0.2 simplify      4.2 assemble    0.0 ms
+  L 9 in     104 cl     11586 tris ->      66 cl      7492 tris (x0.647) groups     14 stuck    13 fallback 0 | weld     0.2 open     0.5 group     0.6 lock    0.1 simplify      2.8 assemble    0.0 ms
+  L10 in      66 cl      7492 tris ->      39 cl      4339 tris (x0.579) groups      9 stuck     8 fallback 0 | weld     0.2 open     0.4 group     0.4 lock    0.1 simplify      3.0 assemble    0.0 ms
+  L11 in      39 cl      4339 tris ->      20 cl      2129 tris (x0.491) groups      5 stuck     1 fallback 0 | weld     0.1 open     0.2 group     0.2 lock    0.0 simplify      1.7 assemble    0.0 ms
+  L12 in      20 cl      2129 tris ->       8 cl       934 tris (x0.439) groups      3 stuck     1 fallback 0 | weld     0.0 open     0.1 group     0.1 lock    0.0 simplify      2.2 assemble    0.0 ms
+  L13 in       8 cl       934 tris ->       1 cl       127 tris (x0.136) groups      1 stuck     0 fallback 0 | weld     0.0 open     0.0 group     0.0 lock    0.0 simplify      1.1 assemble    0.0 ms
 ok
-test f_build_perf ... terrain 256x256: 131072 tris, 15 runs: median 63.6 ms (min 61.9 max 66.6) = 2.06 Mtri/s; allocs 83273 reallocs 12564 (731.2 per 1k tris), 106.2 MiB requested; groups 272 levels 8
-terrain 512x512: 524288 tris, 15 runs: median 220.4 ms (min 218.4 max 263.2) = 2.38 Mtri/s; allocs 182741 reallocs 34741 (414.8 per 1k tris), 360.5 MiB requested; groups 1062 levels 10
-terrain 1024x1024: 2097152 tris, 5 runs: median 884.5 ms (min 868.9 max 915.0) = 2.37 Mtri/s; allocs 474908 reallocs 91293 (270.0 per 1k tris), 1347.8 MiB requested; groups 4254 levels 13
-terrain 1500x1500: 4500000 tris, 5 runs: median 1932.2 ms (min 1907.4 max 2158.8) = 2.33 Mtri/s; allocs 867213 reallocs 162539 (228.8 per 1k tris), 2821.6 MiB requested; groups 9146 levels 15
+test f_build_perf ... terrain 256x256: 131072 tris, 15 runs: median 64.1 ms (min 60.7 max 67.3) = 2.05 Mtri/s; allocs 83273 reallocs 12564 (731.2 per 1k tris), 106.2 MiB requested; groups 272 levels 8
+terrain 512x512: 524288 tris, 15 runs: median 236.9 ms (min 224.4 max 271.9) = 2.21 Mtri/s; allocs 182741 reallocs 34741 (414.8 per 1k tris), 360.5 MiB requested; groups 1062 levels 10
+terrain 1024x1024: 2097152 tris, 5 runs: median 937.7 ms (min 927.8 max 994.7) = 2.24 Mtri/s; allocs 474908 reallocs 91293 (270.0 per 1k tris), 1347.8 MiB requested; groups 4254 levels 13
+terrain 1500x1500: 4500000 tris, 5 runs: median 1935.9 ms (min 1884.3 max 2206.4) = 2.32 Mtri/s; allocs 867213 reallocs 162539 (228.8 per 1k tris), 2821.6 MiB requested; groups 9146 levels 15
 ok
 test g_lattice_idempotence ... origin, 12 m: quantum 7.629e-6 (exp -17), f32 ulp at offset 1.431e-6; snap not idempotent 0/200000; max |p - snap(p)| 5.395e-6 (quantum/2 = 3.815e-6)
 +1 km, 12 m: quantum 7.629e-6 (exp -17), f32 ulp at offset 1.192e-4; snap not idempotent 0/200000; max |p - snap(p)| 0.000e0 (quantum/2 = 3.815e-6)
@@ -241,11 +241,11 @@ test h_determinism ... cpus 16: terrain 512: leaf clusters 4852 groups 1062 leve
 cpus 16: terrain 1500: leaf clusters 41578 groups 9146 levels 15 hash bbc83ccf82857702
 ok
 test i_duplicate_edges ... dir Vec3(1.0, 0.4, 0.2) k 80: directed edge emitted 2 times:
-   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.18291646, -0.78237253, -0.5953441) area 1.818e1
-   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.0422812, -0.9783797, -0.20244811) area 1.453e1
+   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.0422812, 0.9783797, 0.20244811) area 1.453e1
+   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.11110766, -0.9914362, -0.06862532) area 2.869e1
 dir Vec3(1.0, 0.4, 0.2) k 80: directed edge emitted 2 times:
-   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.0422812, 0.9783797, 0.20244811) area 1.453e1
-   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.11110766, -0.9914362, -0.06862532) area 2.869e1
+   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.18291646, -0.78237253, -0.5953441) area 1.818e1
+   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.0422812, -0.9783797, -0.20244811) area 1.453e1
 dir Vec3(-0.3, 0.6, 1.0) k 80: directed edge emitted 2 times:
    cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.18291646, -0.78237253, -0.5953441) area 1.818e1
    cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.0422812, -0.9783797, -0.20244811) area 1.453e1
@@ -253,11 +253,11 @@ dir Vec3(-0.3, 0.6, 1.0) k 80: directed edge emitted 2 times:
    cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.0422812, 0.9783797, 0.20244811) area 1.453e1
    cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.11110766, -0.9914362, -0.06862532) area 2.869e1
 dir Vec3(0.2, 1.0, -0.4) k 80: directed edge emitted 2 times:
-   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.18291646, -0.78237253, -0.5953441) area 1.818e1
-   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.0422812, -0.9783797, -0.20244811) area 1.453e1
-dir Vec3(0.2, 1.0, -0.4) k 80: directed edge emitted 2 times:
    cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.0422812, 0.9783797, 0.20244811) area 1.453e1
    cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.11110766, -0.9914362, -0.06862532) area 2.869e1
+dir Vec3(0.2, 1.0, -0.4) k 80: directed edge emitted 2 times:
+   cluster 127 lod 3 storage group 17 gen group 33 tri normal Vec3(-0.18291646, -0.78237253, -0.5953441) area 1.818e1
+   cluster 128 lod 3 storage group 17 gen group 42 tri normal Vec3(0.0422812, -0.9783797, -0.20244811) area 1.453e1
 shown 6
 ok
 test j_terrain1500_root ... groups 9146: max distinct parents 6, groups with >4 parents 66
@@ -312,13 +312,13 @@ test m_level_uniform_cracks ... == garden_ground(0,0) 56x56: fallback per level 
 == cards 64x64: fallback per level [0, 0, 0, 0]
    L0:0cr/0dup/3317.7605A L1:0cr/0dup/1257.9527A L2:0cr/0dup/477.5102A L3:0cr/0dup/181.0421A L4:0cr/0dup/48.6018A
 ok
-test n_perf_phases ... L0 weld_positions: 30 samples median 17.4 ms (p10 16.1 p90 18.0); allocs/reallocs/bytes None
-L0 detect_open_border_verts: 30 samples median 39.1 ms (p10 35.9 p90 45.0); allocs/reallocs/bytes None
-L0 group_level_clusters: 30 samples median 127.5 ms (p10 123.4 p90 140.0); allocs/reallocs/bytes Some((49514, 47249, 50314390))
-L0 lock_group_boundaries: 30 samples median 38.4 ms (p10 37.5 p90 40.9); allocs/reallocs/bytes Some((2, 0, 11265005))
-L0 simplify_level_groups: workers 8 median 667.2 ms (p10 652.7 p90 843.4); workers 16 median 516.9 ms (p10 461.2 p90 601.0); x1.29; per-group outputs identical true
-L0 static chunks, 8 workers: makespan 512.9 ms vs ideal 481.9 ms (1.06x); per-group cost p50 0.770 p99 0.915 ms
-L0 static chunks, 16 workers: makespan 262.8 ms vs ideal 241.0 ms (1.09x); per-group cost p50 0.770 p99 0.915 ms
+test n_perf_phases ... L0 weld_positions: 30 samples median 17.9 ms (p10 17.1 p90 18.9); allocs/reallocs/bytes None
+L0 detect_open_border_verts: 30 samples median 41.6 ms (p10 35.9 p90 48.8); allocs/reallocs/bytes None
+L0 group_level_clusters: 30 samples median 129.6 ms (p10 126.2 p90 142.5); allocs/reallocs/bytes Some((49514, 47249, 50314390))
+L0 lock_group_boundaries: 30 samples median 40.9 ms (p10 38.8 p90 44.2); allocs/reallocs/bytes Some((2, 0, 11265005))
+L0 simplify_level_groups: workers 8 median 670.0 ms (p10 655.3 p90 858.8); workers 16 median 504.9 ms (p10 451.6 p90 605.2); x1.33; per-group outputs identical true
+L0 static chunks, 8 workers: makespan 537.3 ms vs ideal 490.7 ms (1.10x); per-group cost p50 0.782 p99 1.012 ms
+L0 static chunks, 16 workers: makespan 270.1 ms vs ideal 245.3 ms (1.10x); per-group cost p50 0.782 p99 1.012 ms
 ok
 test o_stuck_vs_scale ... terrain 1000 x1: levels 14 root clusters 1 sum tris over levels 3315129
    L0:x0.38/2%stuck/15%locked L1:x0.38/4%stuck/26%locked L2:x0.42/15%stuck/38%locked L3:x0.51/49%stuck/49%locked L4:x0.57/77%stuck/56%locked L5:x0.60/84%stuck/60%locked L6:x0.58/80%stuck/57%locked L7:x0.62/93%stuck/60%locked L8:x0.54/60%stuck/53%locked L9:x0.50/60%stuck/49%locked L10:x0.46/33%stuck/42%locked L11:x0.43/50%stuck/18%locked L12:x0.32/0%stuck/0%locked
@@ -331,5 +331,5 @@ test p_parallel_parity ... radix_sort_morton 1M keys == stable sort: true
 weld_positions (sharded, 160801 verts) partition == serial: true (160801 vs 160801 classes)
 detect_open_border_verts (sharded) == serial: true (1600 open verts)
 ok
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 88.03s
- 22:53:48 up 8 days,  3:17,  1 user,  load average: 12.81, 12.48, 16.37
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 90.53s
+ 22:56:30 up 8 days,  3:19,  1 user,  load average: 12.08, 12.50, 15.76

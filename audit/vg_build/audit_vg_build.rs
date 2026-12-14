@@ -1,0 +1,987 @@
+//! Audit PoCs: virtual geometry CPU build (clusters, simplification, DAG) @900af4b.
+//!
+//! Run one PoC:
+//!   cargo test --release -j 6 --test audit_vg_build -- --nocapture --test-threads=1 <name>
+//! Each test prints its numbers; none asserts, so the run always completes.
+
+#[path = "common.rs"]
+mod common;
+
+use anyhow::{Context, Result};
+use common::*;
+use std::{collections::HashSet, time::Instant};
+use vela::{
+    dag::{
+        self, DAG_GROUP_SIZE, DagBuildConfig, DyadicLattice, INVALID_GROUP, LevelSimplifyInputs,
+        MeshletRaw,
+    },
+    prelude::*,
+    simd::BoundingSphere,
+};
+
+#[global_allocator]
+static GA: Counting = Counting;
+
+const CLUSTER: u32 = vela::clusters::CLUSTER_TRIANGLES;
+
+fn meshes() -> Result<Vec<(String, Geometry)>> {
+    let mut v: Vec<(String, Geometry)> = Vec::with_capacity(12);
+    v.push(("garden_ground(0,0) 56x56".into(), garden_ground(0., 0.)?));
+    v.push((
+        "garden_ground(12,12) 56x56".into(),
+        garden_ground(12., 12.)?,
+    ));
+    v.push(("garden_outcrop(seed 0) 40x40".into(), outcrop(0.0)?));
+    v.push(("garden_outcrop(seed 41.1) 40x40".into(), outcrop(41.1)?));
+    v.push(("terrain 300x300".into(), terrain(300)?));
+    v.push((
+        "sphere r2.5 48x32".into(),
+        Geometry::sphere_geometry(2.5, 48, 32)?,
+    ));
+    v.push((
+        "flat-shaded outcrop(seed 0)".into(),
+        unweld_flat(&outcrop(0.0)?)?,
+    ));
+    v.push((
+        "flat-shaded sphere 32x24".into(),
+        unweld_flat(&Geometry::sphere_geometry(1.0, 32, 24)?)?,
+    ));
+    v.push(("hard-edged box 24x24/face".into(), hard_box(24)?));
+    Ok(v)
+}
+
+fn sphere_excess(outer: BoundingSphere, inner: BoundingSphere) -> f64 {
+    let d = (0..3)
+        .map(|k| f64::from(outer.center[k]) - f64::from(inner.center[k]))
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    d + f64::from(inner.radius) - f64::from(outer.radius)
+}
+fn point_excess(s: BoundingSphere, p: Vec3) -> f64 {
+    let d = (0..3)
+        .map(|k| f64::from(s.center[k]) - f64::from(p.to_array()[k]))
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    d - f64::from(s.radius)
+}
+
+/// A. Structural DAG invariants the GPU cut relies on.
+#[test]
+fn a_dag_invariants() -> Result<()> {
+    for (name, geo) in meshes()? {
+        let t0 = Instant::now();
+        let vg = geo.virtualized(CLUSTER)?;
+        let build_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let dag = vg.dag().context("dag")?;
+        let ng = dag.groups.len();
+        let mut outputs: Vec<Vec<usize>> = vec![Vec::new(); ng];
+        for (ci, c) in dag.clusters.iter().enumerate() {
+            if c.generating_group != INVALID_GROUP {
+                outputs[c.generating_group as usize].push(ci);
+            }
+        }
+        let (mut err_viol, mut sph_viol, mut sph_max) = (0usize, 0usize, 0.0_f64);
+        let (mut par_trunc, mut par_max, mut par_missing) = (0usize, 0usize, 0usize);
+        let mut no_outputs = 0usize;
+        for (g, outs) in outputs.iter().enumerate() {
+            if g == 0 {
+                continue;
+            }
+            if outs.is_empty() {
+                no_outputs += 1;
+            }
+            let mut ps: Vec<u32> = outs
+                .iter()
+                .map(|&ci| dag.clusters[ci].storage_group)
+                .collect();
+            ps.sort_unstable();
+            ps.dedup();
+            par_max = par_max.max(ps.len());
+            if ps.len() > 4 {
+                par_trunc += 1;
+            }
+            let gg = &dag.groups[g];
+            for &p in &ps {
+                if !gg.parents[..gg.parent_count as usize].contains(&p) {
+                    par_missing += 1;
+                }
+                let pg = &dag.groups[p as usize];
+                if !(pg.error > gg.error) {
+                    err_viol += 1;
+                }
+                let ex = sphere_excess(pg.sphere, gg.sphere);
+                if ex > 0.0 {
+                    sph_viol += 1;
+                    sph_max = sph_max.max(ex / f64::from(pg.sphere.radius));
+                }
+            }
+        }
+        // Root shortcut + tiles.
+        let mut root_ex = 0.0_f64;
+        let mut mce_viol = 0usize;
+        for (g, gg) in dag.groups.iter().enumerate().skip(1) {
+            root_ex = root_ex.max(sphere_excess(dag.groups[0].sphere, gg.sphere));
+            if gg.error > dag.max_child_error {
+                mce_viol += 1;
+            }
+            let _ = g;
+        }
+        let (mut tile_sph, mut tile_err) = (0usize, 0usize);
+        for t in &dag.tiles {
+            for g in &dag.groups[t.group_start as usize..(t.group_start + t.group_count) as usize] {
+                if sphere_excess(t.sphere, g.sphere) > 0.0 {
+                    tile_sph += 1;
+                }
+                if g.error > t.max_group_error {
+                    tile_err += 1;
+                }
+            }
+        }
+        // Vertex containment.
+        let (mut cvert, mut cvert_max, mut gvert, mut gvert_max) =
+            (0usize, 0.0_f64, 0usize, 0.0_f64);
+        let mut box_out = 0usize;
+        for c in &dag.clusters {
+            let tris = decode_cluster(dag, c);
+            let g = &dag.groups[c.storage_group as usize];
+            let lo = Vec3::from(c.center) - Vec3::from(c.half);
+            let hi = Vec3::from(c.center) + Vec3::from(c.half);
+            for t in &tris {
+                for &p in t {
+                    let e = point_excess(c.sphere, p);
+                    if e > 0.0 {
+                        cvert += 1;
+                        cvert_max = cvert_max.max(e / f64::from(c.sphere.radius.max(1e-30)));
+                    }
+                    let e = point_excess(g.sphere, p);
+                    if e > 0.0 {
+                        gvert += 1;
+                        gvert_max = gvert_max.max(e);
+                    }
+                    if p.cmplt(lo).any() || p.cmpgt(hi).any() {
+                        box_out += 1;
+                    }
+                }
+            }
+        }
+        // Group sizes, levels, fill.
+        let mut size_hist = [0usize; 17];
+        for g in &dag.groups {
+            size_hist[(g.cluster_count as usize).min(16)] += 1;
+        }
+        let max_lod = dag.max_lod as usize;
+        let mut lvl = vec![(0usize, 0usize, 0usize, 0usize, 0usize); max_lod + 1];
+        for c in &dag.clusters {
+            let l = &mut lvl[c.lod_level as usize];
+            l.0 += 1;
+            l.1 += c.tri_count as usize;
+            l.2 += c.vert_count as usize;
+            if (c.tri_count as u32) < CLUSTER / 2 {
+                l.3 += 1;
+            }
+        }
+        for g in &dag.groups {
+            lvl[g.lod_level as usize].4 += 1;
+        }
+        println!(
+            "\n== {name}: {} tris, build {build_ms:.1} ms, {} groups, {} clusters, {} levels, root clusters {}",
+            dag.leaf_triangles,
+            ng,
+            dag.clusters.len(),
+            max_lod + 1,
+            dag.groups[0].cluster_count
+        );
+        println!(
+            "  monotone: parent.error<=child.error {err_viol}; parent sphere !⊇ child {sph_viol} (max excess {sph_max:.2e} r); root sphere excess {root_ex:.3e}; error>max_child_error {mce_viol}"
+        );
+        println!(
+            "  parents: max distinct {par_max}; groups >4 parents (truncated) {par_trunc}; missing parent links {par_missing}; non-root groups with 0 outputs {no_outputs}"
+        );
+        println!("  tiles: sphere !⊇ group {tile_sph}; tile err < group err {tile_err}");
+        println!(
+            "  verts outside cluster sphere {cvert} (max {cvert_max:.2e} r); outside group sphere {gvert} (max {gvert_max:.2e}); outside cluster box {box_out}"
+        );
+        let hist: Vec<String> = size_hist
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, n)| format!("{k}:{n}"))
+            .collect();
+        println!("  group size histogram {}", hist.join(" "));
+        for (l, (nc, nt, nv, small, ngp)) in lvl.iter().enumerate() {
+            if *nc == 0 {
+                continue;
+            }
+            println!(
+                "  L{l}: groups {ngp:5} clusters {nc:6} tris {nt:8} tris/cluster {:6.1} verts/cluster {:6.1} clusters<{} tris {:5.1}%",
+                *nt as f64 / *nc as f64,
+                *nv as f64 / *nc as f64,
+                CLUSTER / 2,
+                100.0 * *small as f64 / *nc as f64
+            );
+        }
+    }
+    Ok(())
+}
+
+/// B. Crack / overlap sweep over GPU cuts.
+#[test]
+fn b_cut_cracks() -> Result<()> {
+    for (name, geo) in meshes()? {
+        let vg = geo.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        let allowed = original_open_positions(&geo, dag);
+        let b = geo.bounds();
+        let r = b.half_size.length();
+        let dirs = [
+            Vec3::new(1.0, 0.4, 0.2),
+            Vec3::new(-0.3, 0.6, 1.0),
+            Vec3::new(0.2, 1.0, -0.4),
+            Vec3::new(-1.0, 0.2, -0.7),
+        ];
+        let ks = [0.0, 0.05, 0.15, 0.4, 0.8, 1.5, 3.0, 6.0, 12.0, 30.0, 80.0];
+        let lod_scale = 935.0_f32; // 1080 px / (2 tan 30°) for a 1 px error budget
+        let (mut cuts, mut crack_cuts, mut max_crack, mut dup_cuts) = (0, 0, 0, 0);
+        let mut worst: Option<(f32, usize, CutStats)> = None;
+        let mut tri_range = (usize::MAX, 0usize);
+        for d in dirs {
+            for k in ks {
+                let eye = b.center + d.normalize() * (k * r);
+                let c = cut(dag, eye, lod_scale, 1e-3 * r);
+                let s = cut_stats(dag, &c, &allowed);
+                cuts += 1;
+                tri_range = (tri_range.0.min(s.tris), tri_range.1.max(s.tris));
+                if s.crack_half_edges > 0 {
+                    crack_cuts += 1;
+                    if s.crack_half_edges > max_crack {
+                        max_crack = s.crack_half_edges;
+                        worst = Some((k, c.len(), s));
+                    }
+                }
+                if s.dup_half_edges > 0 {
+                    dup_cuts += 1;
+                }
+            }
+        }
+        // Every cluster of LOD 0 only (finest cut), must be crack-free by construction.
+        let leaf: Vec<usize> = (0..dag.clusters.len())
+            .filter(|&ci| dag.clusters[ci].generating_group == INVALID_GROUP)
+            .collect();
+        let ls = cut_stats(dag, &leaf, &allowed);
+        println!(
+            "== {name}: {cuts} cuts, tris {}..{}, cuts with cracks {crack_cuts} (max {max_crack} crack half-edges), cuts with duplicate half-edges {dup_cuts}; LOD0-only crack half-edges {}",
+            tri_range.0, tri_range.1, ls.crack_half_edges
+        );
+        if let Some((k, nc, s)) = worst {
+            println!("   worst cut at distance {k} R: {nc} clusters, {s:?}");
+        }
+    }
+    Ok(())
+}
+
+/// C. Claimed group error vs measured Hausdorff distance between a group's member clusters
+/// (what is drawn while it refines) and the coarse clusters it generated (what replaces them).
+#[test]
+fn c_error_honesty() -> Result<()> {
+    for (name, geo) in meshes()? {
+        let vg = geo.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        let ng = dag.groups.len();
+        let mut outputs: Vec<Vec<usize>> = vec![Vec::new(); ng];
+        for (ci, c) in dag.clusters.iter().enumerate() {
+            if c.generating_group != INVALID_GROUP {
+                outputs[c.generating_group as usize].push(ci);
+            }
+        }
+        let step = (ng / 400).max(1);
+        let (mut r_mo, mut r_om, mut r_loc) = (Vec::new(), Vec::new(), Vec::new());
+        let mut over1 = 0usize;
+        let mut over2 = 0usize;
+        let mut worst = (0.0_f64, 0usize, 0.0_f32, 0.0_f32, 0.0_f32);
+        for g in (1..ng).step_by(step) {
+            let gg = &dag.groups[g];
+            if outputs[g].is_empty() {
+                continue;
+            }
+            let cs = gg.first_cluster as usize;
+            let mut m = Vec::with_capacity(1024);
+            let mut child_err = 0.0_f32;
+            for c in &dag.clusters[cs..cs + gg.cluster_count as usize] {
+                m.extend(decode_cluster(dag, c));
+                if c.generating_group != INVALID_GROUP {
+                    child_err = child_err.max(dag.groups[c.generating_group as usize].error);
+                }
+            }
+            let mut o = Vec::with_capacity(512);
+            for &ci in &outputs[g] {
+                o.extend(decode_cluster(dag, &dag.clusters[ci]));
+            }
+            let h_mo = one_sided_hausdorff(&m, &o);
+            let h_om = one_sided_hausdorff(&o, &m);
+            let h = h_mo.max(h_om);
+            let ratio = f64::from(h) / f64::from(gg.error);
+            r_mo.push(f64::from(h_mo) / f64::from(gg.error));
+            r_om.push(f64::from(h_om) / f64::from(gg.error));
+            let local = (gg.error - child_err * 1.02).max(1e-30);
+            r_loc.push(f64::from(h) / f64::from(local));
+            if ratio > 1.0 {
+                over1 += 1;
+            }
+            if ratio > 2.0 {
+                over2 += 1;
+            }
+            if ratio > worst.0 {
+                worst = (ratio, g, h_mo, h_om, gg.error);
+            }
+        }
+        let n = r_mo.len();
+        println!(
+            "== {name}: {n} groups sampled; H(members->outputs)/error median {:.2} p90 {:.2} max {:.2}; H(outputs->members)/error median {:.2} p90 {:.2} max {:.2}; H/local-error median {:.2} p90 {:.2}; groups with H>error {over1} ({:.1}%), H>2*error {over2}",
+            pct(&mut r_mo, 0.5),
+            pct(&mut r_mo, 0.9),
+            pct(&mut r_mo, 1.0),
+            pct(&mut r_om, 0.5),
+            pct(&mut r_om, 0.9),
+            pct(&mut r_om, 1.0),
+            pct(&mut r_loc, 0.5),
+            pct(&mut r_loc, 0.9),
+            100.0 * over1 as f64 / n.max(1) as f64
+        );
+        println!(
+            "   worst group {} (lod {}): H(m->o) {:.4e} H(o->m) {:.4e} claimed error {:.4e} ratio {:.2}",
+            worst.1, dag.groups[worst.1].lod_level, worst.2, worst.3, worst.4, worst.0
+        );
+    }
+    Ok(())
+}
+
+/// D. Scale invariance: the same mesh at scale s must give the same DAG and error/s.
+#[test]
+fn d_scale_invariance() -> Result<()> {
+    for (label, base) in [
+        ("garden_outcrop(seed 0)", outcrop(0.0)?),
+        ("terrain 120x120", terrain(120)?),
+    ] {
+        println!("== {label}");
+        for s in [1e-4_f32, 1e-3, 1e-2, 1.0, 1e2, 1e3] {
+            let g = scaled(&base, s, Vec3::ZERO)?;
+            let vg = g.virtualized(CLUSTER)?;
+            let dag = vg.dag().context("dag")?;
+            let mut lvl_tris = vec![0usize; dag.max_lod as usize + 1];
+            for c in &dag.clusters {
+                lvl_tris[c.lod_level as usize] += c.tri_count as usize;
+            }
+            let mut errs: Vec<f64> = dag
+                .groups
+                .iter()
+                .skip(1)
+                .map(|gr| f64::from(gr.error) / f64::from(s))
+                .collect();
+            // Equivalent views: eye and near plane scale with the mesh, so a scale-invariant
+            // build must select the same triangle count.
+            let b = g.bounds();
+            let r = b.half_size.length();
+            let mut cut_tris = Vec::with_capacity(3);
+            for k in [0.5_f32, 2.0, 8.0] {
+                let eye = b.center + Vec3::new(0.3, 0.8, 0.5).normalize() * (k * r);
+                let c = cut(dag, eye, 935.0, 1e-3 * r);
+                cut_tris.push(
+                    c.iter()
+                        .map(|&ci| dag.clusters[ci].tri_count as usize)
+                        .sum::<usize>(),
+                );
+            }
+            println!(
+                "  s={s:>7}: groups {:5} levels {:2} tris/level {:?} error/s median {:.3e} max {:.3e}; cut tris at 0.5R/2R/8R {:?}",
+                dag.groups.len(),
+                dag.max_lod + 1,
+                lvl_tris,
+                pct(&mut errs, 0.5),
+                pct(&mut errs, 1.0),
+                cut_tris
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Debug)]
+struct LevelProf {
+    level: usize,
+    clusters_in: usize,
+    tris_in: usize,
+    groups: usize,
+    tris_out: usize,
+    clusters_out: usize,
+    fallback: u8,
+    stuck_groups: usize,
+    ms_weld: f64,
+    ms_open: f64,
+    ms_group: f64,
+    ms_lock: f64,
+    ms_simplify: f64,
+    ms_assemble: f64,
+}
+
+/// Instrumented replica of `build_cluster_dag`'s level loop (same public calls, same order),
+/// recording per-phase times, the monotonic-reduction fallback stage, and stuck groups.
+fn profile_levels(geo: &Geometry, cfg: DagBuildConfig) -> (f64, Vec<LevelProf>, usize) {
+    let bounds = geo.bounds();
+    let lattice = DyadicLattice::from_bounds(bounds);
+    let t = Instant::now();
+    let (mut cur, _r, _f) = dag::build_lod0_meshlets(geo.vertices(), geo.indices(), bounds, cfg);
+    let ms_lod0 = t.elapsed().as_secs_f64() * 1e3;
+    let mut level_verts: Vec<Vertex> = geo.vertices().to_vec();
+    let max_t = (cfg.max_triangles as usize).clamp(1, 128);
+    let target_g = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let mut out = Vec::with_capacity(16);
+    let mut level = 0usize;
+    while cur.len() > 1 {
+        let mut p = LevelProf {
+            level,
+            clusters_in: cur.len(),
+            tris_in: cur.iter().map(|c| c.tris.len()).sum(),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let (remap, canon) = dag::weld_positions(&level_verts, &lattice);
+        p.ms_weld = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let open = dag::detect_open_border_verts(&cur, &remap, canon as usize);
+        p.ms_open = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let groups = dag::group_level_clusters(&cur, &remap, canon as usize, bounds, target_g);
+        p.ms_group = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let locked = dag::lock_group_boundaries(&groups, &cur, &remap, canon as usize);
+        p.ms_lock = t.elapsed().as_secs_f64() * 1e3;
+        p.groups = groups.len();
+        let is_final = groups.len() == 1 && cur.len() <= target_g;
+        let inp = LevelSimplifyInputs {
+            cur_clusters: &cur,
+            level_verts: &level_verts,
+            pos_remap: &remap,
+            locked_canon: &locked,
+            open_canon: &open,
+            lattice: &lattice,
+            cfg,
+            workers,
+            max_t,
+        };
+        let t = Instant::now();
+        let mut res = dag::simplify_level_groups(&groups, &inp, is_final, None);
+        let mut next: usize = res.iter().map(|r| r.clusters.len()).sum();
+        if !is_final && next >= cur.len() {
+            p.fallback = 1;
+            let agg = (max_t / 2).max(8);
+            res = dag::simplify_level_groups(&groups, &inp, false, Some(agg));
+            next = res.iter().map(|r| r.clusters.len()).sum();
+            if next >= cur.len() {
+                p.fallback = 2;
+                res = dag::simplify_level_groups(&groups, &inp, true, Some(agg));
+                next = res.iter().map(|r| r.clusters.len()).sum();
+            }
+        }
+        p.ms_simplify = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        for (g, r) in groups.iter().zip(&res) {
+            let tin: usize = g.iter().map(|&ci| cur[ci].tris.len()).sum();
+            let tout: usize = r.clusters.iter().map(|c| c.tris.len()).sum();
+            if tout * 2 > tin {
+                p.stuck_groups += 1;
+            }
+        }
+        let mut next_verts = Vec::with_capacity(res.iter().map(|r| r.vertices.len()).sum());
+        let mut next_clusters: Vec<MeshletRaw> = Vec::with_capacity(next);
+        for r in res {
+            let base = next_verts.len() as u32;
+            next_verts.extend_from_slice(&r.vertices);
+            for mut oc in r.clusters {
+                for tri in &mut oc.tris {
+                    tri[0] += base;
+                    tri[1] += base;
+                    tri[2] += base;
+                }
+                next_clusters.push(oc);
+            }
+        }
+        p.ms_assemble = t.elapsed().as_secs_f64() * 1e3;
+        p.clusters_out = next_clusters.len();
+        p.tris_out = next_clusters.iter().map(|c| c.tris.len()).sum();
+        out.push(p);
+        level_verts = next_verts;
+        cur = next_clusters;
+        level += 1;
+        if level >= 24 {
+            break;
+        }
+    }
+    (ms_lod0, out, cur.len())
+}
+
+/// E. Per-level reduction, fallback stages and phase timings (instrumented replica).
+#[test]
+fn e_level_profile() -> Result<()> {
+    let mut list = meshes()?;
+    list.push(("terrain 1500x1500 (default)".into(), terrain(1500)?));
+    for (name, geo) in list {
+        let cfg = DagBuildConfig {
+            max_triangles: CLUSTER,
+            ..Default::default()
+        };
+        let (lod0, lv, root_clusters) = profile_levels(&geo, cfg);
+        // Parity: the real build must produce the same level cluster counts.
+        let vg = geo.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        let mut real = vec![0usize; dag.max_lod as usize + 1];
+        for c in &dag.clusters {
+            real[c.lod_level as usize] += 1;
+        }
+        let replica: Vec<usize> = lv
+            .iter()
+            .map(|p| p.clusters_in)
+            .chain([root_clusters])
+            .collect();
+        println!(
+            "== {name}: lod0 {lod0:.1} ms, root clusters {root_clusters}, parity replica==real {}",
+            replica == real
+        );
+        for p in &lv {
+            println!(
+                "  L{:2} in {:7} cl {:9} tris -> {:7} cl {:9} tris (x{:.3}) groups {:6} stuck {:5} fallback {} | weld {:7.1} open {:7.1} group {:7.1} lock {:6.1} simplify {:8.1} assemble {:6.1} ms",
+                p.level,
+                p.clusters_in,
+                p.tris_in,
+                p.clusters_out,
+                p.tris_out,
+                p.tris_out as f64 / p.tris_in.max(1) as f64,
+                p.groups,
+                p.stuck_groups,
+                p.fallback,
+                p.ms_weld,
+                p.ms_open,
+                p.ms_group,
+                p.ms_lock,
+                p.ms_simplify,
+                p.ms_assemble
+            );
+        }
+    }
+    Ok(())
+}
+
+/// F. Build throughput and allocation counts; dumps meshes for the meshoptimizer reference.
+#[test]
+fn f_build_perf() -> Result<()> {
+    let runs_for = |tris: usize| if tris <= 600_000 { 15 } else { 5 };
+    let dump_dir = std::env::var("AUDIT_DUMP_DIR").ok();
+    for n in [256u32, 512, 1024, 1500] {
+        let geo = terrain(n)?;
+        let tris = geo.indices().len() / 3;
+        if let Some(dir) = &dump_dir {
+            let mut bytes =
+                Vec::with_capacity(8 + geo.vertices().len() * 12 + geo.indices().len() * 4);
+            bytes.extend((geo.vertices().len() as u32).to_le_bytes());
+            bytes.extend((geo.indices().len() as u32).to_le_bytes());
+            for v in geo.vertices() {
+                for k in 0..3 {
+                    bytes.extend(v.position[k].to_le_bytes());
+                }
+            }
+            for &i in geo.indices() {
+                bytes.extend(i.to_le_bytes());
+            }
+            std::fs::write(format!("{dir}/terrain{n}.bin"), bytes)?;
+        }
+        let _warm = geo.virtualized(CLUSTER)?;
+        let mut ms = Vec::with_capacity(16);
+        for _ in 0..runs_for(tris) {
+            let t = Instant::now();
+            let vg = geo.virtualized(CLUSTER)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            drop(vg);
+        }
+        count_reset();
+        COUNT_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let vg = geo.virtualized(CLUSTER)?;
+        COUNT_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (allocs, reallocs, bytes) = count_read();
+        let dag = vg.dag().context("dag")?;
+        let n_runs = ms.len();
+        let med = pct(&mut ms, 0.5);
+        println!(
+            "terrain {n}x{n}: {tris} tris, {n_runs} runs: median {med:.1} ms (min {:.1} max {:.1}) = {:.2} Mtri/s; allocs {allocs} reallocs {reallocs} ({:.1} per 1k tris), {:.1} MiB requested; groups {} levels {}",
+            ms[0],
+            ms[n_runs - 1],
+            tris as f64 / med / 1e3,
+            (allocs + reallocs) as f64 / (tris as f64 / 1e3),
+            bytes as f64 / 1048576.0,
+            dag.groups.len(),
+            dag.max_lod + 1
+        );
+    }
+    Ok(())
+}
+
+/// G. Dyadic lattice snap idempotence away from the origin (crack-free reconstruction relies
+/// on `snap(snap(p)) == snap(p)` because levels re-quantize already snapped positions).
+#[test]
+fn g_lattice_idempotence() -> Result<()> {
+    for (label, offset, extent) in [
+        ("origin, 12 m", 0.0_f32, 12.0_f32),
+        ("+1 km, 12 m", 1000.0, 12.0),
+        ("+10 km, 12 m", 10_000.0, 12.0),
+        ("+10 km, 1.6 km", 10_000.0, 1600.0),
+    ] {
+        let lo = Vec3::splat(offset);
+        let lat = DyadicLattice::from_bounds(Bounds::from_min_max(lo, lo + Vec3::splat(extent)));
+        let mut bad = 0usize;
+        let mut max_err = 0.0_f32;
+        let n = 200_000usize;
+        let mut seen = HashSet::with_capacity(16);
+        for i in 0..n {
+            let f = (i as f32 * 0.618_034).fract();
+            let p = [
+                offset + f * extent,
+                offset + (1.0 - f) * extent,
+                offset + 0.5 * extent,
+            ];
+            let s1 = lat.snap(p);
+            let s2 = lat.snap(s1);
+            if s1 != s2 {
+                bad += 1;
+            }
+            max_err = max_err.max(Vec3::from(p).distance(Vec3::from(s1)));
+            if seen.len() < 4 {
+                seen.insert(lat.exp);
+            }
+        }
+        println!(
+            "{label}: quantum {:.3e} (exp {}), f32 ulp at offset {:.3e}; snap not idempotent {bad}/{n}; max |p - snap(p)| {max_err:.3e} (quantum/2 = {:.3e})",
+            lat.quantum,
+            lat.exp,
+            (offset.max(extent) * f32::EPSILON),
+            lat.quantum * 0.5
+        );
+    }
+    Ok(())
+}
+
+fn dag_hash(dag: &vela::dag::ClusterDag) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut eat = |x: u32| {
+        h ^= u64::from(x);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    for &w in &dag.vert_words {
+        eat(w);
+    }
+    for &t in &dag.local_tris {
+        eat(t);
+    }
+    for g in &dag.groups {
+        eat(g.error.to_bits());
+        eat(g.cluster_count as u32);
+    }
+    h
+}
+
+/// H. Build determinism across core counts (run under different `taskset` masks).
+#[test]
+fn h_determinism() -> Result<()> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    for n in [512u32, 1500] {
+        let vg = terrain(n)?.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        println!(
+            "cpus {cpus}: terrain {n}: leaf clusters {} groups {} levels {} hash {:016x}",
+            dag.leaf_clusters,
+            dag.groups.len(),
+            dag.max_lod + 1,
+            dag_hash(dag)
+        );
+    }
+    Ok(())
+}
+
+/// I. Which clusters emit the same directed half-edge twice in a cut (overlap / fold)?
+#[test]
+fn i_duplicate_edges() -> Result<()> {
+    let geo = terrain(300)?;
+    let vg = geo.virtualized(CLUSTER)?;
+    let dag = vg.dag().context("dag")?;
+    let b = geo.bounds();
+    let r = b.half_size.length();
+    let dirs = [
+        Vec3::new(1.0, 0.4, 0.2),
+        Vec3::new(-0.3, 0.6, 1.0),
+        Vec3::new(0.2, 1.0, -0.4),
+        Vec3::new(-1.0, 0.2, -0.7),
+    ];
+    let mut shown = 0usize;
+    for d in dirs {
+        for k in [
+            0.0_f32, 0.05, 0.15, 0.4, 0.8, 1.5, 3.0, 6.0, 12.0, 30.0, 80.0,
+        ] {
+            let eye = b.center + d.normalize() * (k * r);
+            let c = cut(dag, eye, 935.0, 1e-3 * r);
+            let mut owners: std::collections::HashMap<(BitPos, BitPos), Vec<(usize, [Vec3; 3])>> =
+                std::collections::HashMap::with_capacity(c.len() * 400);
+            for &ci in &c {
+                for t in decode_cluster(dag, &dag.clusters[ci]) {
+                    let p = t.map(bits);
+                    for e in 0..3 {
+                        owners
+                            .entry((p[e], p[(e + 1) % 3]))
+                            .or_default()
+                            .push((ci, t));
+                    }
+                }
+            }
+            for (_, v) in owners.iter().filter(|(_, v)| v.len() > 1) {
+                if shown >= 6 {
+                    break;
+                }
+                shown += 1;
+                println!("dir {d:?} k {k}: directed edge emitted {} times:", v.len());
+                for (ci, t) in v {
+                    let cl = &dag.clusters[*ci];
+                    let n = (t[1] - t[0]).cross(t[2] - t[0]);
+                    println!(
+                        "   cluster {ci} lod {} storage group {} gen group {} tri normal {:?} area {:.3e}",
+                        cl.lod_level,
+                        cl.storage_group,
+                        cl.generating_group as i64,
+                        n.normalize_or_zero(),
+                        n.length() * 0.5
+                    );
+                }
+            }
+        }
+    }
+    println!("shown {shown}");
+    Ok(())
+}
+
+/// J. Terrain 1500: parents fan-out and the root merge.
+#[test]
+fn j_terrain1500_root() -> Result<()> {
+    let geo = terrain(1500)?;
+    let vg = geo.virtualized(CLUSTER)?;
+    let dag = vg.dag().context("dag")?;
+    let ng = dag.groups.len();
+    let mut outs: Vec<Vec<usize>> = vec![Vec::new(); ng];
+    for (ci, c) in dag.clusters.iter().enumerate() {
+        if c.generating_group != INVALID_GROUP {
+            outs[c.generating_group as usize].push(ci);
+        }
+    }
+    let mut maxp = 0usize;
+    let mut trunc = 0usize;
+    for o in &outs {
+        let mut ps: Vec<u32> = o.iter().map(|&ci| dag.clusters[ci].storage_group).collect();
+        ps.sort_unstable();
+        ps.dedup();
+        maxp = maxp.max(ps.len());
+        if ps.len() > 4 {
+            trunc += 1;
+        }
+    }
+    println!("groups {ng}: max distinct parents {maxp}, groups with >4 parents {trunc}");
+    let root = &dag.groups[0];
+    for ci in root.first_cluster as usize..(root.first_cluster + root.cluster_count as u32) as usize
+    {
+        let c = &dag.clusters[ci];
+        let gg = c.generating_group as usize;
+        let g = &dag.groups[gg];
+        let mut m = Vec::with_capacity(1024);
+        for mc in &dag.clusters
+            [g.first_cluster as usize..(g.first_cluster + g.cluster_count as u32) as usize]
+        {
+            m.extend(decode_cluster(dag, mc));
+        }
+        let o = decode_cluster(dag, c);
+        let area = |t: &[[Vec3; 3]]| {
+            t.iter()
+                .map(|t| f64::from((t[1] - t[0]).cross(t[2] - t[0]).length()) * 0.5)
+                .sum::<f64>()
+        };
+        println!(
+            "root cluster {ci}: {} tris from group {gg} ({} clusters, {} tris): H(m->o) {:.3} H(o->m) {:.3} claimed {:.3}; area {:.4e} -> {:.4e} ({:+.2}%)",
+            o.len(),
+            g.cluster_count,
+            m.len(),
+            one_sided_hausdorff(&m, &o),
+            one_sided_hausdorff(&o, &m),
+            g.error,
+            area(&m),
+            area(&o),
+            100.0 * (area(&o) / area(&m) - 1.0)
+        );
+    }
+    Ok(())
+}
+
+/// K. Fold-overs: `Geometry::surface` winds every terrain triangle with n.y < 0 (du x dv), so on
+/// this heightfield every output triangle with n.y > 0 is folded over a neighbour.
+#[test]
+fn k_folds_per_level() -> Result<()> {
+    for n in [300u32, 1500] {
+        let vg = terrain(n)?.virtualized(CLUSTER)?;
+        let dag = vg.dag().context("dag")?;
+        let mut lv = vec![(0usize, 0usize, 0.0_f64, 0.0_f64); dag.max_lod as usize + 1];
+        for c in &dag.clusters {
+            for t in decode_cluster(dag, c) {
+                let nrm = (t[1] - t[0]).cross(t[2] - t[0]);
+                let a = f64::from(nrm.length()) * 0.5;
+                let e = &mut lv[c.lod_level as usize];
+                e.0 += 1;
+                e.3 += a;
+                if nrm.y > 0.0 {
+                    e.1 += 1;
+                    e.2 += a;
+                }
+            }
+        }
+        for (l, (t, f, fa, a)) in lv.iter().enumerate() {
+            println!(
+                "terrain {n} L{l}: tris {t:8} folded (n.y>0) {f:5} ({:.3}% of tris, {:.4}% of area)",
+                100.0 * *f as f64 / (*t).max(1) as f64,
+                100.0 * fa / a.max(1e-30)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// L. `DagGroup::parents` keeps 4 of up to 6 parents: emulate a streamer state that passes
+/// `verify_top_down_invariant` (recorded parents) and run the shader cut on it.
+#[test]
+fn l_parent_truncation_residency() -> Result<()> {
+    let geo = terrain(1500)?;
+    let vg = geo.virtualized(CLUSTER)?;
+    let dag = vg.dag().context("dag")?;
+    let ng = dag.groups.len();
+    let mut true_parents: Vec<Vec<u32>> = vec![Vec::new(); ng];
+    for c in &dag.clusters {
+        if c.generating_group != INVALID_GROUP {
+            let tp = &mut true_parents[c.generating_group as usize];
+            if !tp.contains(&c.storage_group) {
+                tp.push(c.storage_group);
+            }
+        }
+    }
+    let recorded =
+        |g: usize| -> &[u32] { &dag.groups[g].parents[..dag.groups[g].parent_count as usize] };
+    let allowed = original_open_positions(&geo, dag);
+    let mut tried = 0usize;
+    for h in 0..ng {
+        if true_parents[h].len() <= 4 || tried >= 3 {
+            continue;
+        }
+        let Some(&p5) = true_parents[h].iter().find(|p| !recorded(h).contains(p)) else {
+            continue;
+        };
+        tried += 1;
+        // Smallest non-resident set containing p5 that the streamer allows (closure over recorded parents).
+        let mut nonres = vec![false; ng];
+        nonres[p5 as usize] = true;
+        loop {
+            let mut changed = false;
+            for g in 1..ng {
+                if !nonres[g] && recorded(g).iter().any(|&p| nonres[p as usize]) {
+                    nonres[g] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Control: the same eviction under the TRUE parent sets (the state the invariant intends).
+        let mut nonres_true = vec![false; ng];
+        nonres_true[p5 as usize] = true;
+        loop {
+            let mut changed = false;
+            for g in 1..ng {
+                if !nonres_true[g] && true_parents[g].iter().any(|&p| nonres_true[p as usize]) {
+                    nonres_true[g] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let invariant_ok =
+            (0..ng).all(|g| nonres[g] || recorded(g).iter().all(|&p| !nonres[p as usize]));
+        let true_ok =
+            (0..ng).all(|g| nonres[g] || true_parents[g].iter().all(|&p| !nonres[p as usize]));
+        let nonres_count = nonres.iter().filter(|&&x| x).count();
+        let hs = dag.groups[h].sphere;
+        let mut worst = (0usize, 0usize, 0.0_f32);
+        let mut control = (0usize, 0usize);
+        for k in [0.5_f32, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+            let eye =
+                Vec3::from(hs.center) + Vec3::new(0.0, 1.0, 0.3).normalize() * (k * hs.radius);
+            let z_near = 0.1;
+            let lod = 935.0;
+            let refines = |g: usize| {
+                g == 0
+                    || vela::dag::dag_group_refines(
+                        dag.groups[g].sphere,
+                        dag.groups[g].error,
+                        eye,
+                        lod,
+                        z_near,
+                        false,
+                    )
+            };
+            let draw = |nr: &[bool]| {
+                let mut drawn = Vec::with_capacity(4096);
+                for (g, gg) in dag.groups.iter().enumerate() {
+                    if !refines(g) || nr[g] {
+                        continue;
+                    }
+                    for ci in gg.first_cluster as usize
+                        ..(gg.first_cluster + gg.cluster_count as u32) as usize
+                    {
+                        let ch = dag.clusters[ci].generating_group;
+                        if ch != INVALID_GROUP && refines(ch as usize) && !nr[ch as usize] {
+                            continue;
+                        }
+                        drawn.push(ci);
+                    }
+                }
+                drawn
+            };
+            let s = cut_stats(dag, &draw(&nonres), &allowed);
+            let sc = cut_stats(dag, &draw(&nonres_true), &allowed);
+            control = (
+                control.0.max(sc.dup_half_edges),
+                control.1.max(sc.crack_half_edges),
+            );
+            if s.dup_half_edges + s.crack_half_edges > worst.0 + worst.1 {
+                worst = (s.dup_half_edges, s.crack_half_edges, k);
+            }
+        }
+        println!(
+            "group {h} (lod {}) true parents {:?} recorded {:?}; evict p5={p5} -> {nonres_count} non-resident; recorded-parent invariant holds {invariant_ok}, true-parent invariant holds {true_ok}; worst view {:.1} r: duplicate half-edges {} crack half-edges {}; control (true parents, {} non-resident): max duplicate {} crack {}",
+            dag.groups[h].lod_level,
+            true_parents[h],
+            recorded(h),
+            worst.2,
+            worst.0,
+            worst.1,
+            nonres_true.iter().filter(|&&x| x).count(),
+            control.0,
+            control.1
+        );
+    }
+    Ok(())
+}

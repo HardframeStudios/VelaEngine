@@ -78,3 +78,7 @@ workspace = true
 
 [profile.dev]
 debug = 1
+
+[[test]]
+name = "audit_vg_build"
+path = "audit/vg_build/audit_vg_build.rs"

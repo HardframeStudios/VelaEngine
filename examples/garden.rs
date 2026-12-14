@@ -349,13 +349,16 @@ impl GardenDemo {
 
         let cpu_start = Instant::now();
         self.world.scene.update_world();
-        self.view.cluster_group = if self.pipeline.renderer.occlusion.is_some() {
-            vela::clusters::OCCLUSION_GROUP
-        } else {
-            0
-        };
+        self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
+        self.view.cluster_group =
+            if !self.view.gpu_clusters && self.pipeline.renderer.occlusion.is_some() {
+                vela::clusters::OCCLUSION_GROUP
+            } else {
+                0
+            };
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
+        self.pipeline.sync_shadow_cache(&mut self.extractor);
         self.extractor.extract(
             &self.world.scene,
             &self.view,
@@ -376,7 +379,7 @@ impl GardenDemo {
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
-            .encode(&mut encoder, target, &self.extractor, CLEAR);
+            .encode(&mut encoder, target, &mut self.extractor, CLEAR);
 
         if self.opts.hud {
             self.build_hud(width, height, extract_ms);
@@ -439,7 +442,7 @@ impl GardenDemo {
             st.considered,
             vela::simd::level().name(),
             st.refreshed,
-            self.pipeline.instances.uploaded_bytes,
+            self.pipeline.uploaded_bytes,
             st.triangles,
             t.visible_local_lights,
             self.world.stats.local_lights,
@@ -483,7 +486,7 @@ impl GardenDemo {
             st.considered,
             vela::simd::level().name(),
             st.refreshed,
-            self.pipeline.instances.uploaded_bytes / 1024,
+            self.pipeline.uploaded_bytes / 1024,
             st.triangles,
             t.static_shadow_instances,
             t.movable_shadow_instances,

@@ -1,6 +1,10 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu as w;
+
+pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
+pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm;
@@ -11,6 +15,9 @@ pub const SHADOW_ARRAY_LAYERS: u32 = 4;
 /// Shadow array textures (static cache array + active composite array) and per-layer views.
 pub struct ShadowTargets {
     pub size: u32,
+    /// Monotonic generation token bumped on every creation/resize so [`crate::cache::ShadowCache`]
+    /// invalidates automatically if targets are recreated independently.
+    pub generation: u64,
     pub active_texture: w::Texture,
     pub active_array_view: w::TextureView,
     pub active_layer_views: [w::TextureView; 4],
@@ -59,6 +66,7 @@ impl ShadowTargets {
 
         Self {
             size,
+            generation: NEXT_SHADOW_GEN.fetch_add(1, Ordering::Relaxed),
             active_texture,
             active_array_view,
             active_layer_views,
@@ -76,6 +84,8 @@ impl ShadowTargets {
 pub struct ScreenTargets {
     pub width: u32,
     pub height: u32,
+    /// Monotonic generation token bumped on every creation/resize for depth-pyramid bind-group caching.
+    pub generation: u64,
     pub depth_texture: w::Texture,
     pub depth_view: w::TextureView,
     #[cfg(feature = "hdr")]
@@ -187,6 +197,7 @@ impl ScreenTargets {
         Self {
             width,
             height,
+            generation: NEXT_SCREEN_GEN.fetch_add(1, Ordering::Relaxed),
             depth_texture,
             depth_view,
             #[cfg(feature = "hdr")]

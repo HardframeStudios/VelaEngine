@@ -1,0 +1,635 @@
+//! Shadow caster and local-light extraction for [`crate::lighting::LightingPipeline`].
+//! Uses per-row [`crate::store::Column::changed_since`] digests so material-only edits
+//! never invalidate static shadow layers or scan all meshes.
+
+use crate::{
+    geometry::Mesh,
+    lighting::{
+        CameraSliceInput, LightingSettings, LightingTelemetry, STAGE_CLUSTERED_LIGHTS, STAGE_CSM,
+        STAGE_SHADOW_CACHE, SunLight,
+    },
+    scene::Scene,
+    store::VACANT,
+    view::{InstanceTable, RenderList},
+};
+#[cfg(feature = "clustered-lights")]
+use glam::{Vec3, Vec4};
+use std::num::NonZeroU32;
+#[cfg(feature = "shadow-cache")]
+use vela_lighting::cache;
+#[cfg(feature = "clustered-lights")]
+use vela_lighting::cluster;
+#[cfg(feature = "csm")]
+use vela_lighting::csm;
+
+#[cfg(feature = "csm")]
+use crate::{geometry::Geometry, simd, store::KeyMap, view::Batch};
+
+/// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with explicit angular penumbra scale.
+pub fn sun_from_light(light: crate::view::Light, source_radius: f32) -> SunLight {
+    SunLight {
+        direction: light.direction,
+        radiance: light.radiance,
+        sky: light.sky,
+        ground: light.ground,
+        source_radius,
+    }
+}
+
+/// Build a [`CameraSliceInput`] directly from an extracted [`RenderList`].
+pub fn camera_slice_from_view(view: &RenderList) -> CameraSliceInput {
+    CameraSliceInput::from_matrices(
+        view.view_matrix(),
+        view.projection_matrix(),
+        view.eye(),
+        view.near,
+        view.far,
+        view.parallel().is_some(),
+    )
+}
+
+/// Per-row shadow caster metadata used to filter out material-only `Mesh` edits in O(|edited|).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowCasterMeta {
+    pub geometry_key: usize,
+    pub static_caster: bool,
+    pub cast_shadows: bool,
+}
+
+/// Extracted shadow caster list for one cascade bucket (static, movable, or combined).
+#[cfg(feature = "csm")]
+pub struct CasterList {
+    /// Mesh rows of the casters, grouped by `batches`: whole instances first, clustered tail last.
+    pub rows: Vec<u32>,
+    pub batches: Vec<Batch>,
+    pub groups: KeyMap<usize>,
+    pub visible: Vec<(usize, usize)>,
+    /// Indices into `visible` that should be GPU cluster-culled in this cascade.
+    pub partial: Vec<u32>,
+    pub tails: Vec<u32>,
+    /// Geometry key and batch of the previous push: skips the hash for runs of one geometry.
+    pub last: (usize, usize),
+    pub triangles: u64,
+}
+
+#[cfg(feature = "csm")]
+impl Default for CasterList {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            batches: Vec::new(),
+            groups: KeyMap::default(),
+            visible: Vec::new(),
+            partial: Vec::new(),
+            tails: Vec::new(),
+            last: (usize::MAX, 0),
+            triangles: 0,
+        }
+    }
+}
+
+#[cfg(feature = "csm")]
+impl CasterList {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.batches.clear();
+        self.groups.clear();
+        self.visible.clear();
+        self.partial.clear();
+        self.tails.clear();
+        self.last = (usize::MAX, 0);
+        self.triangles = 0;
+    }
+
+    pub fn push(&mut self, geometry: &Geometry, mesh_row: usize, use_clusters: bool) {
+        let key = geometry.key();
+        let batch = if self.last.0 == key {
+            self.last.1
+        } else {
+            let batches = &mut self.batches;
+            let batch = *self.groups.entry(key).or_insert_with(|| {
+                batches.push(Batch {
+                    geometry: geometry.clone(),
+                    instances: 0..0,
+                    clustered: 0,
+                });
+                batches.len() - 1
+            });
+            self.last = (key, batch);
+            batch
+        };
+        if use_clusters && geometry.clusters().is_some() {
+            self.partial.push(self.visible.len() as u32);
+            self.batches[batch].clustered += 1;
+        }
+        self.batches[batch].instances.end += 1;
+        self.visible.push((batch, mesh_row));
+    }
+
+    /// Group pushed rows by batch into `rows`, placing whole instances first and clustered tail last.
+    pub fn finalize(&mut self) {
+        let mut offset = 0u32;
+        self.triangles = 0;
+        self.tails.clear();
+        for b in &mut self.batches {
+            let count = b.instances.end;
+            let whole = count - b.clustered;
+            self.triangles += count as u64 * (b.geometry.indices().len() / 3) as u64;
+            b.instances = offset..offset;
+            self.tails.push(offset + whole);
+            offset += count;
+        }
+        self.rows.resize(self.visible.len(), 0);
+        if self.partial.is_empty() {
+            for &(batch, row) in &self.visible {
+                let dst = self.batches[batch].instances.end as usize;
+                self.batches[batch].instances.end += 1;
+                self.rows[dst] = row as u32;
+            }
+        } else {
+            let mut partial = 0usize;
+            for (v, &(batch, row)) in self.visible.iter().enumerate() {
+                let dst = if self.partial.get(partial) == Some(&(v as u32)) {
+                    partial += 1;
+                    let slot = self.tails[batch];
+                    self.tails[batch] += 1;
+                    slot as usize
+                } else {
+                    let end = &mut self.batches[batch].instances.end;
+                    let slot = *end as usize;
+                    *end += 1;
+                    slot
+                };
+                self.rows[dst] = row as u32;
+            }
+            for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
+                b.instances.end = tail;
+            }
+        }
+    }
+}
+
+/// The light-space cascade boxes in the layout of the batched slab kernel.
+#[cfg(feature = "csm")]
+pub fn cascade_slabs(bounds: &csm::CascadeBoundsSimd) -> simd::Slabs4 {
+    simd::Slabs4 {
+        rows: [bounds.row_x, bounds.row_y, bounds.row_z],
+        abs: [bounds.abs_x, bounds.abs_y, bounds.abs_z],
+        min: [bounds.min_x, bounds.min_y, bounds.min_z],
+        max: [bounds.max_x, bounds.max_y, bounds.max_z],
+        active: bounds.active_mask,
+    }
+}
+
+/// Reciprocal world stretch of a mesh with levels of detail, for texel-based shadow LOD.
+#[cfg(feature = "csm")]
+#[inline]
+pub fn shadow_lod_scale(scene: &Scene, mesh: &Mesh, id: crate::scene::Object) -> Option<f32> {
+    if !mesh.has_lod() {
+        return None;
+    }
+    let model = scene.slot_world(id)?;
+    Some(1.0 / crate::view::stretch(model.matrix3).max(1e-6))
+}
+
+/// Single-pass SIMD multi-cascade caster extractor and frustum-culled local light extractor.
+#[derive(Default)]
+pub struct SceneLightingExtractor {
+    pub static_revision: u64,
+    pub last_scene_id: Option<NonZeroU32>,
+    pub last_graph_epoch: u64,
+    pub last_mesh_epoch: u64,
+    pub last_removals: u64,
+    pub last_static_count: usize,
+    pub initialized: bool,
+    pub movable_rows: Vec<u32>,
+    /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
+    pub row_caster_meta: Vec<RowCasterMeta>,
+    /// Used only when the view passed to `extract` does not mirror the scene.
+    pub table: InstanceTable,
+    /// One bitset of mesh rows per cascade: scratch of the batched caster cull.
+    #[cfg(feature = "csm")]
+    pub cascade_rows: [Vec<u64>; csm::MAX_CASCADES],
+    #[cfg(feature = "csm")]
+    pub cascades: Option<csm::CascadeSet>,
+    #[cfg(feature = "csm")]
+    pub static_lists: [CasterList; csm::MAX_CASCADES],
+    #[cfg(feature = "csm")]
+    pub movable_lists: [CasterList; csm::MAX_CASCADES],
+    #[cfg(feature = "csm")]
+    pub combined_lists: [CasterList; csm::MAX_CASCADES],
+    #[cfg(feature = "shadow-cache")]
+    pub shadow_cache: cache::ShadowCache,
+    #[cfg(feature = "shadow-cache")]
+    pub cache_plan: cache::ShadowCachePlan,
+    #[cfg(feature = "clustered-lights")]
+    pub local_lights: Vec<cluster::GpuLocalLight>,
+    pub movable_cascade_mask: u8,
+    pub telemetry: LightingTelemetry,
+}
+
+impl SceneLightingExtractor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Force static shadow cache invalidation (e.g. after bulk world rebuild).
+    pub fn invalidate_static_shadows(&mut self) {
+        self.static_revision = self.static_revision.wrapping_add(1);
+        #[cfg(feature = "shadow-cache")]
+        self.shadow_cache.invalidate();
+    }
+
+    /// Confirm that static shadow rebuild passes were encoded into `target_generation`.
+    pub fn confirm_shadows_rendered(&mut self, target_generation: u64) {
+        #[cfg(feature = "shadow-cache")]
+        {
+            if self.cache_plan.caching_active {
+                self.shadow_cache
+                    .confirm_rendered(self.cache_plan.rebuild_static_mask, target_generation);
+                let count = self.telemetry.active_cascades as usize;
+                self.shadow_cache
+                    .record_composite_state(count, self.movable_cascade_mask);
+            }
+        }
+        #[cfg(not(feature = "shadow-cache"))]
+        let _ = target_generation;
+    }
+
+    /// O(1) idle / O(|moved| + |edited|) fast-path check detecting whether any `static_caster`
+    /// mesh transform, geometry, or shadow flag changed in `scene`. Material-only edits neither
+    /// scan all meshes nor bump `static_revision`.
+    pub fn refresh_static_revision(&mut self, scene: &Scene) -> u64 {
+        let meshes = scene.components.get::<Mesh>();
+        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
+        let scene_changed = self.last_scene_id != Some(scene.id);
+        let removals_changed = scene.graph.removals != self.last_removals;
+        let mesh_changed = mesh_epoch != self.last_mesh_epoch;
+        let graph_changed = scene.graph.epoch != self.last_graph_epoch;
+
+        if self.initialized
+            && !scene_changed
+            && !removals_changed
+            && !mesh_changed
+            && !graph_changed
+        {
+            return self.static_revision;
+        }
+
+        // Incremental O(|moved| + |edited|) path when row count matches and change logs are intact.
+        if self.initialized
+            && !scene_changed
+            && !removals_changed
+            && let Some(meshes) = meshes
+            && meshes.ids.len() == self.row_caster_meta.len()
+        {
+            let moved: Option<&[u32]> = if !graph_changed {
+                Some(&[])
+            } else if scene.graph.epoch == self.last_graph_epoch.wrapping_add(1) {
+                Some(&scene.graph.last_synced)
+            } else {
+                None
+            };
+            let edited = if !mesh_changed {
+                Some(&[][..])
+            } else {
+                meshes.changed_since(self.last_mesh_epoch)
+            };
+
+            if let (Some(moved_slots), Some(edited_rows)) = (moved, edited) {
+                let mut static_mutated = false;
+                for &slot in moved_slots {
+                    let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
+                    if row != VACANT
+                        && let Some(mesh) = meshes.values.get(row as usize)
+                        && mesh.static_caster
+                    {
+                        static_mutated = true;
+                        break;
+                    }
+                }
+                let mut rebuild_movables = false;
+                for &row_u32 in edited_rows {
+                    let row = row_u32 as usize;
+                    let (Some(mesh), Some(prev)) =
+                        (meshes.values.get(row), self.row_caster_meta.get_mut(row))
+                    else {
+                        continue;
+                    };
+                    let next = RowCasterMeta {
+                        geometry_key: mesh.geometry.key(),
+                        static_caster: mesh.static_caster,
+                        cast_shadows: mesh.cast_shadows,
+                    };
+                    if next != *prev {
+                        if prev.static_caster || next.static_caster {
+                            static_mutated = true;
+                        }
+                        if prev.static_caster != next.static_caster
+                            || prev.cast_shadows != next.cast_shadows
+                        {
+                            rebuild_movables = true;
+                        }
+                        *prev = next;
+                    }
+                }
+                if rebuild_movables {
+                    self.movable_rows.clear();
+                    self.last_static_count = 0;
+                    for (row, meta) in self.row_caster_meta.iter().enumerate() {
+                        if meta.static_caster {
+                            self.last_static_count += 1;
+                        } else if meta.cast_shadows {
+                            self.movable_rows.push(row as u32);
+                        }
+                    }
+                }
+                if static_mutated {
+                    self.static_revision = self.static_revision.wrapping_add(1);
+                }
+                self.last_graph_epoch = scene.graph.epoch;
+                self.last_mesh_epoch = mesh_epoch;
+                return self.static_revision;
+            }
+        }
+
+        // Full scan fallback: first frame, scene swap, removals, row count change, or overflowed logs.
+        let mut static_count = 0usize;
+        let mut mutated = self.initialized && (scene_changed || removals_changed || mesh_changed);
+        self.movable_rows.clear();
+        self.row_caster_meta.clear();
+        if let Some(meshes) = meshes {
+            self.row_caster_meta.reserve(meshes.values.len());
+            for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
+                self.row_caster_meta.push(RowCasterMeta {
+                    geometry_key: mesh.geometry.key(),
+                    static_caster: mesh.static_caster,
+                    cast_shadows: mesh.cast_shadows,
+                });
+                if mesh.static_caster {
+                    static_count += 1;
+                    if !mutated
+                        && let Some(node) = scene.graph.nodes.get(id.index())
+                        && node.epoch > self.last_graph_epoch
+                    {
+                        mutated = true;
+                    }
+                } else if mesh.cast_shadows {
+                    self.movable_rows.push(row as u32);
+                }
+            }
+        }
+        if mutated || (self.initialized && static_count != self.last_static_count) {
+            self.static_revision = self.static_revision.wrapping_add(1);
+        }
+        self.last_scene_id = Some(scene.id);
+        self.last_graph_epoch = scene.graph.epoch;
+        self.last_mesh_epoch = mesh_epoch;
+        self.last_removals = scene.graph.removals;
+        self.last_static_count = static_count;
+        self.initialized = true;
+        self.static_revision
+    }
+
+    /// Extract cascades, single-pass SIMD shadow casters, and visible local lights.
+    pub fn extract(
+        &mut self,
+        scene: &Scene,
+        view: &RenderList,
+        sun: SunLight,
+        settings: &LightingSettings,
+        width: u32,
+        height: u32,
+    ) {
+        let cam = camera_slice_from_view(view);
+        let static_rev = self.refresh_static_revision(scene);
+        let _ = (cam, static_rev, width, height, sun, settings);
+
+        #[cfg(feature = "csm")]
+        if view.table.is_current(scene) {
+            self.extract_shadows(scene, &cam, sun, settings, static_rev, &view.table);
+        } else {
+            let mut table = std::mem::take(&mut self.table);
+            table.sync(scene);
+            self.extract_shadows(scene, &cam, sun, settings, static_rev, &table);
+            self.table = table;
+        }
+
+        #[cfg(feature = "clustered-lights")]
+        self.extract_local_lights(scene, view, settings, width, height);
+    }
+
+    /// `table` must mirror `scene` (see [`InstanceTable::is_current`]): rows are mesh column rows.
+    #[cfg(feature = "csm")]
+    pub fn extract_shadows(
+        &mut self,
+        scene: &Scene,
+        cam: &CameraSliceInput,
+        sun: SunLight,
+        settings: &LightingSettings,
+        static_rev: u64,
+        table: &InstanceTable,
+    ) {
+        if !settings.stage_enabled(STAGE_CSM) {
+            self.cascades = None;
+            self.movable_cascade_mask = 0;
+            self.telemetry.active_cascades = 0;
+            self.telemetry.static_shadow_instances = 0;
+            self.telemetry.movable_shadow_instances = 0;
+            return;
+        }
+
+        #[cfg(feature = "shadow-cache")]
+        let mut set = csm::build_cascades(cam, sun.direction, &settings.csm);
+        #[cfg(not(feature = "shadow-cache"))]
+        let set = csm::build_cascades(cam, sun.direction, &settings.csm);
+        let count = set.count;
+        self.telemetry.active_cascades = count as u32;
+
+        #[cfg(feature = "shadow-cache")]
+        let (caching_active, rebuild_static_mask) = {
+            let mut cache_cfg = settings.cache;
+            cache_cfg.enabled &= settings.stage_enabled(STAGE_SHADOW_CACHE);
+            let plan = self.shadow_cache.evaluate(
+                &cache_cfg,
+                &settings.csm,
+                sun.direction,
+                static_rev,
+                &mut set,
+            );
+            self.cache_plan = plan;
+            self.telemetry.cache_hits_frame = plan.frame_hits;
+            self.telemetry.cache_misses_frame = plan.frame_misses;
+            self.telemetry.cache_hits_total = self.shadow_cache.total_hits;
+            self.telemetry.cache_misses_total = self.shadow_cache.total_misses;
+            (plan.caching_active, plan.rebuild_static_mask)
+        };
+        #[cfg(not(feature = "shadow-cache"))]
+        let (caching_active, rebuild_static_mask) = {
+            let _ = static_rev;
+            (false, ((1u16 << count) - 1) as u8)
+        };
+
+        for i in 0..count {
+            self.static_lists[i].clear();
+            self.movable_lists[i].clear();
+            self.combined_lists[i].clear();
+        }
+
+        let Some(meshes) = scene.components.get::<Mesh>() else {
+            self.cascades = Some(set);
+            return;
+        };
+
+        let cascade_bounds = set.simd;
+        let texels = [
+            set.slices[0].texel_size,
+            set.slices[1].texel_size,
+            set.slices[2].texel_size,
+            set.slices[3].texel_size,
+        ];
+        let clustered_shadows = settings.clustered_shadows;
+
+        let use_movable_fast_path = caching_active
+            && rebuild_static_mask == 0
+            && self.initialized
+            && self.last_scene_id == Some(scene.id)
+            && self.last_mesh_epoch == meshes.epoch;
+
+        if use_movable_fast_path {
+            for &row_u32 in &self.movable_rows {
+                let row = row_u32 as usize;
+                let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
+                    continue;
+                };
+                if row >= table.len() {
+                    continue;
+                }
+                let bounds = table.bounds(row);
+                let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
+                if mask == 0 {
+                    continue;
+                }
+                let inv_scale = shadow_lod_scale(scene, mesh, *id);
+                let use_c = clustered_shadows && mesh.use_clusters;
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let geom = match inv_scale {
+                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                        _ => mesh.geometry(),
+                    };
+                    self.movable_lists[c].push(geom, row, use_c);
+                }
+            }
+        } else {
+            simd::cull_boxes_slabs(
+                &cascade_slabs(&cascade_bounds),
+                table.boxes(),
+                &mut self.cascade_rows,
+            );
+            for c in 0..count {
+                let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
+                let (statics, movables, combined) = (
+                    &mut self.static_lists[c],
+                    &mut self.movable_lists[c],
+                    &mut self.combined_lists[c],
+                );
+                simd::for_each_bit(&self.cascade_rows[c], |row| {
+                    let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
+                    else {
+                        return;
+                    };
+                    if !mesh.cast_shadows
+                        || (caching_active && mesh.static_caster && !rebuild_static)
+                    {
+                        return;
+                    }
+                    let geom = match shadow_lod_scale(scene, mesh, *id) {
+                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                        _ => mesh.geometry(),
+                    };
+                    let use_c = clustered_shadows && mesh.use_clusters;
+                    if !caching_active {
+                        combined.push(geom, row, use_c);
+                    } else if mesh.static_caster {
+                        statics.push(geom, row, use_c);
+                    } else {
+                        movables.push(geom, row, use_c);
+                    }
+                });
+            }
+        }
+
+        let mut static_total = 0u32;
+        let mut movable_total = 0u32;
+        let mut movable_mask = 0u8;
+        for i in 0..count {
+            if caching_active {
+                if (rebuild_static_mask & (1u8 << i)) != 0 {
+                    self.static_lists[i].finalize();
+                    static_total += self.static_lists[i].rows.len() as u32;
+                }
+                self.movable_lists[i].finalize();
+                let mov_len = self.movable_lists[i].rows.len() as u32;
+                movable_total += mov_len;
+                if mov_len > 0 {
+                    movable_mask |= 1u8 << i;
+                }
+            } else {
+                self.combined_lists[i].finalize();
+                movable_total += self.combined_lists[i].rows.len() as u32;
+            }
+        }
+        self.movable_cascade_mask = if caching_active { movable_mask } else { 0 };
+        self.telemetry.static_shadow_instances = static_total;
+        self.telemetry.movable_shadow_instances = movable_total;
+        self.cascades = Some(set);
+    }
+
+    #[cfg(feature = "clustered-lights")]
+    pub fn extract_local_lights(
+        &mut self,
+        scene: &Scene,
+        view: &RenderList,
+        settings: &LightingSettings,
+        width: u32,
+        height: u32,
+    ) {
+        self.local_lights.clear();
+        self.telemetry.grid_cells = settings.light_grid.total_cells(width, height);
+        if !settings.stage_enabled(STAGE_CLUSTERED_LIGHTS) || !settings.light_grid.enabled {
+            self.telemetry.visible_local_lights = 0;
+            return;
+        }
+        let Some(lights) = scene.components.get::<cluster::LocalLight>() else {
+            self.telemetry.visible_local_lights = 0;
+            return;
+        };
+        let clip = view.view_projection();
+        let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
+        let raw_planes = [w + x, w - x, w + y, w - y, z, w - z];
+        let planes = raw_planes.map(|p| {
+            let len = p.truncate().length();
+            if len > 1e-6 { p / len } else { p }
+        });
+        let view_affine = view.view_matrix();
+
+        for (&id, light) in lights.ids.iter().zip(&lights.values) {
+            let Some(&world) = scene.slot_visible_world(id) else {
+                continue;
+            };
+            let pos = Vec3::from(world.translation);
+            let r = light.radius;
+            if planes.iter().any(|p| p.dot(pos.extend(1.0)) + r < 0.0) {
+                continue;
+            }
+            let dir = (-Vec3::from(world.matrix3.z_axis))
+                .try_normalize()
+                .unwrap_or(Vec3::NEG_Y);
+            self.local_lights
+                .push(light.pack_gpu(pos, dir, view_affine));
+        }
+        self.telemetry.visible_local_lights = self.local_lights.len() as u32;
+    }
+}

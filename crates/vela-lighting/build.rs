@@ -5,6 +5,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compile("forward_lit")?;
         compile("depth_pyramid")?;
         compile("occlusion")?;
+        compile("cluster_cull")?;
+        compile("cluster_compact")?;
+        compile("instance_cull")?;
         #[cfg(feature = "csm")]
         compile("shadow_depth")?;
         #[cfg(feature = "hdr")]

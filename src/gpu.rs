@@ -17,6 +17,9 @@ pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =
 /// Per-instance vertex stream: the row of the instance in the [`InstanceBuffer`].
 pub const ROW_ATTRIBUTES: [w::VertexAttribute; 1] = w::vertex_attr_array![2=>Uint32];
 
+const _: () = assert!(size_of::<Vertex>() == 24);
+const _: () = assert!(size_of::<crate::view::Instance>() == 80);
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BufferTooLarge {
     pub required: u64,
@@ -90,8 +93,18 @@ impl<'a> From<&'a RenderList> for StreamInput<'a> {
 #[derive(Default)]
 pub struct Stream {
     pub buffer: Option<w::Buffer>,
+    /// Generation bumped whenever [`Stream::buffer`] is created or resized.
+    pub buffer_generation: u64,
     /// Whole-mesh draws: one per batch with instances that are entirely in view.
     pub draws: Vec<Draw>,
+    /// Local `(center, half_size)` bounds parallel to [`Stream::draws`] for whole-instance GPU occlusion.
+    pub draw_bounds: Vec<([f32; 3], [f32; 3])>,
+    /// Clustered `(geometry_key, instance_row)` pairs dispatched to GPU cluster culling.
+    pub clustered_instances: Vec<(usize, u32)>,
+    /// Resolved GPU cluster jobs: `[instance_row, cluster_offset, cluster_count, prefix_end]`.
+    pub cluster_jobs: Vec<[u32; 4]>,
+    pub total_gpu_clusters: u32,
+    pub total_gpu_tris: u32,
     /// Cluster runs of partly visible instances and the geometry key of every batch.
     pub clusters: Vec<ClusterDraw>,
     pub keys: Vec<usize>,
@@ -123,6 +136,11 @@ impl Stream {
         pool: &mut GeometryPool,
     ) -> Result<(), BufferTooLarge> {
         self.draws.clear();
+        self.draw_bounds.clear();
+        self.clustered_instances.clear();
+        self.cluster_jobs.clear();
+        self.total_gpu_clusters = 0;
+        self.total_gpu_tris = 0;
         self.keys.clear();
         self.clusters.clear();
         self.args.clear();
@@ -132,7 +150,10 @@ impl Stream {
         }
         let bytes: &[u8] = bytemuck::cast_slice(rows);
         let size = bytes.len() as u64;
-        let limit = device.limits().max_buffer_size;
+        let limits = device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         if size > limit {
             return Err(BufferTooLarge {
                 required: size,
@@ -140,25 +161,59 @@ impl Stream {
             });
         }
         if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
-            self.buffer = Some(device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela instance rows"),
-                size: size.next_power_of_two().min(limit & !3),
-                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.buffer = Some(
+                device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela instance rows"),
+                    size: size
+                        .checked_next_power_of_two()
+                        .unwrap_or(limit)
+                        .min(limit & !3),
+                    usage: w::BufferUsages::VERTEX
+                        | w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            );
+            self.buffer_generation = self.buffer_generation.wrapping_add(1);
         }
         if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, bytes);
         }
+        let supports_indirect = device
+            .features()
+            .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         for batch in batches {
             pool.ensure(device, queue, &batch.geometry)?;
-            self.keys.push(batch.geometry.key());
+            let key = batch.geometry.key();
+            let bounds = batch.geometry.bounds();
+            let local_bounds = (bounds.center.to_array(), bounds.half_size.to_array());
+            self.keys.push(key);
+            if batch.clustered > 0 && clusters.is_empty() && !supports_indirect {
+                if !batch.instances.is_empty() {
+                    self.draws.push(Draw {
+                        key,
+                        instances: batch.instances.clone(),
+                    });
+                    self.draw_bounds.push(local_bounds);
+                }
+                continue;
+            }
             let whole = batch.instances.start..batch.instances.end - batch.clustered;
             if !whole.is_empty() {
                 self.draws.push(Draw {
-                    key: batch.geometry.key(),
-                    instances: whole,
+                    key,
+                    instances: whole.clone(),
                 });
+                self.draw_bounds.push(local_bounds);
+            }
+            if batch.clustered > 0 && clusters.is_empty() {
+                let tail = whole.end..batch.instances.end;
+                self.clustered_instances.reserve(tail.len());
+                for idx in tail {
+                    if let Some(&row) = rows.get(idx as usize) {
+                        self.clustered_instances.push((key, row));
+                    }
+                }
             }
         }
         self.clusters.extend_from_slice(clusters);
@@ -172,9 +227,32 @@ impl Stream {
     /// move slots: resolve last.
     pub fn resolve_clusters(&mut self, device: &w::Device, queue: &w::Queue, pool: &GeometryPool) {
         self.args.clear();
+        self.cluster_jobs.clear();
+        self.total_gpu_clusters = 0;
+        self.total_gpu_tris = 0;
         self.multi_draw = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        if self.multi_draw && !self.clustered_instances.is_empty() {
+            self.cluster_jobs.reserve(self.clustered_instances.len());
+            for &(key, row) in &self.clustered_instances {
+                let Some(slot) = pool.slot(key) else {
+                    continue;
+                };
+                if slot.cluster_count == 0 {
+                    continue;
+                }
+                self.total_gpu_clusters =
+                    self.total_gpu_clusters.saturating_add(slot.cluster_count);
+                self.total_gpu_tris = self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
+                self.cluster_jobs.push([
+                    row,
+                    slot.cluster_offset,
+                    slot.cluster_count,
+                    self.total_gpu_clusters,
+                ]);
+            }
+        }
         for c in &self.clusters {
             let Some(slot) = self
                 .keys
@@ -286,12 +364,12 @@ pub struct Renderer {
     pub shadow_group: w::BindGroup,
     pub map: w::TextureView,
     pub sampler: w::Sampler,
-    /// Every uploaded geometry, by [`Geometry::key`](crate::geometry::Geometry::key).
-    pub pool: GeometryPool,
-    /// GPU mirror of the instance table of the last prepared view.
-    pub instances: InstanceBuffer,
+    /// Shared GPU geometry pool and persistent instance buffer (shareable with [`crate::lighting::LightingPipeline`]).
+    pub scene_gpu: SharedGpuScene,
     /// [`InstanceBuffer::generation`] the bind groups were built for.
     pub bound_instances: u64,
+    /// Bytes written to the instance buffer during the last `prepare`.
+    pub uploaded_bytes: u64,
     pub color: Stream,
     pub casters: Stream,
     /// The view of the last [`Renderer::render`], retained between frames.
@@ -312,7 +390,22 @@ impl Renderer {
     /// Use an sRGB render target. `shadow_size` is the dimension of the square
     /// light depth texture; set to 1 for a minimal placeholder without shadows.
     pub fn new(device: &w::Device, format: w::TextureFormat, shadow_size: u32) -> Self {
-        Self::with_shader(device, format, shadow_size, SHADER)
+        Self::with_shader_and_scene(
+            device,
+            format,
+            shadow_size,
+            SHADER,
+            GpuScene::shared(device),
+        )
+    }
+    /// Construct a renderer sharing an existing [`SharedGpuScene`] with another renderer.
+    pub fn with_gpu_scene(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        scene_gpu: SharedGpuScene,
+    ) -> Self {
+        Self::with_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
     }
     /// Supply a compiled shader with the scene bindings, layouts and entry points.
     pub fn with_shader(
@@ -320,6 +413,22 @@ impl Renderer {
         format: w::TextureFormat,
         shadow_size: u32,
         source: &str,
+    ) -> Self {
+        Self::with_shader_and_scene(
+            device,
+            format,
+            shadow_size,
+            source,
+            GpuScene::shared(device),
+        )
+    }
+    /// Supply both a custom shader and a shared [`SharedGpuScene`].
+    pub fn with_shader_and_scene(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        source: &str,
+        scene_gpu: SharedGpuScene,
     ) -> Self {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("vela scene"),
@@ -341,13 +450,16 @@ impl Renderer {
             mag_filter: w::FilterMode::Linear,
             ..Default::default()
         });
-        let instances = InstanceBuffer::new(device);
-        let (group, shadow_group) = bind_groups(
-            device,
-            (&main, &shadow),
-            (&uniform, &instances.buffer),
-            (&map, &sampler),
-        );
+        let (group, shadow_group, bound_instances) = {
+            let gpu = lock_scene(&scene_gpu);
+            let (g, sg) = bind_groups(
+                device,
+                (&main, &shadow),
+                (&uniform, &gpu.instances.buffer),
+                (&map, &sampler),
+            );
+            (g, sg, gpu.instances.generation)
+        };
         Self {
             device: device.clone(),
             uniform,
@@ -357,9 +469,9 @@ impl Renderer {
             shadow_group,
             map,
             sampler,
-            pool: GeometryPool::new(device),
-            bound_instances: instances.generation,
-            instances,
+            scene_gpu,
+            bound_instances,
+            uploaded_bytes: 0,
             color: Stream::default(),
             casters: Stream::default(),
             list: RenderList::new(),
@@ -369,6 +481,11 @@ impl Renderer {
             shadow_bias: 0.0008,
             time_seconds: 0.,
         }
+    }
+    /// Attach an externally owned [`SharedGpuScene`] (for sharing with `LightingPipeline`).
+    pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
+        self.scene_gpu = scene_gpu;
+        self.bound_instances = u64::MAX;
     }
     /// Draw the meshes of the scene into `target` as `camera` sees them and submit,
     /// like three.js `renderer.render(scene, camera)`: world matrices are updated,
@@ -416,27 +533,31 @@ impl Renderer {
             (s.scene_id, s.graph_epoch, s.mesh_epoch)
                 == (view.scene_id, view.graph_epoch, view.mesh_epoch)
         });
-        self.pool.release_dead();
-        self.instances.upload(&self.device, queue, &view.table)?;
-        if self.bound_instances != self.instances.generation {
+        let shared = std::sync::Arc::clone(&self.scene_gpu);
+        let mut gpu = lock_scene(&shared);
+        gpu.pool.release_dead();
+        gpu.instances.upload(&self.device, queue, &view.table)?;
+        self.uploaded_bytes = gpu.instances.uploaded_bytes;
+        if self.bound_instances != gpu.instances.generation {
             (self.group, self.shadow_group) = bind_groups(
                 &self.device,
                 (&self.main, &self.shadow),
-                (&self.uniform, &self.instances.buffer),
+                (&self.uniform, &gpu.instances.buffer),
                 (&self.map, &self.sampler),
             );
-            self.bound_instances = self.instances.generation;
+            self.bound_instances = gpu.instances.generation;
         }
         self.color
-            .upload(&self.device, queue, view.into(), &mut self.pool)?;
+            .upload(&self.device, queue, view.into(), &mut gpu.pool)?;
         self.shadows = shadow.is_some();
         if let Some(s) = shadow {
             self.casters
-                .upload(&self.device, queue, s.into(), &mut self.pool)?;
+                .upload(&self.device, queue, s.into(), &mut gpu.pool)?;
             self.casters
-                .resolve_clusters(&self.device, queue, &self.pool);
+                .resolve_clusters(&self.device, queue, &gpu.pool);
         }
-        self.color.resolve_clusters(&self.device, queue, &self.pool);
+        self.color.resolve_clusters(&self.device, queue, &gpu.pool);
+        drop(gpu);
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
         data[4..8].copy_from_slice(
@@ -486,13 +607,15 @@ impl Renderer {
         });
         pass.set_pipeline(&self.shadow);
         pass.set_bind_group(0, &self.shadow_group, &[]);
-        self.casters.draw(&mut pass, &self.pool);
+        let gpu = lock_scene(&self.scene_gpu);
+        self.casters.draw(&mut pass, &gpu.pool);
     }
     /// Add scene draws to a caller-owned single-sample, reverse-Z pass.
     pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
         pass.set_pipeline(&self.main);
         pass.set_bind_group(0, &self.group, &[]);
-        self.color.draw(pass, &self.pool);
+        let gpu = lock_scene(&self.scene_gpu);
+        self.color.draw(pass, &gpu.pool);
     }
 }
 
@@ -713,7 +836,8 @@ pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMod
 #[path = "gpu_pool.rs"]
 pub mod pool;
 pub use pool::{
-    GeometryPool, InstanceBuffer, OPTIONAL_FEATURES, Slot, device_descriptor, request_device,
+    GeometryPool, GpuClusterMeta, GpuScene, InstanceBuffer, OPTIONAL_FEATURES, RangeFreeList,
+    SharedGpuScene, Slot, device_descriptor, lock_scene, request_device,
 };
 
 #[path = "gpu_cloud.rs"]

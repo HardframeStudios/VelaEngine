@@ -2,6 +2,7 @@
 //! across Stages 1-6 (CSM, static/movable shadow cache, HDR split + prepass,
 //! cosine-domain GTAO + bent normals, early-out contact shadows, and Forward+ clusters).
 
+pub use crate::gpu_cull::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
 pub use crate::gpu_pyramid::*;
@@ -30,6 +31,15 @@ pub struct LitRenderer {
     /// Set to `Some(Occlusion::new(&device))` to cull the draw candidates of the
     /// main stream against the depth pyramid. Needs the HDR prepass stage.
     pub occlusion: Option<Occlusion>,
+    /// Stage 2 GPU-driven cluster culler, triangle compactor, whole-instance occluder,
+    /// and virtual-pulling render pipelines.
+    pub culler: GpuClusterCuller,
+    /// True when the GPU supports [`w::Features::INDIRECT_FIRST_INSTANCE`] for GPU-driven culling.
+    pub supports_gpu_cull: bool,
+    /// Active frame camera matrices paired with the main pass and depth pyramid.
+    pub frame_cam: CullCamera,
+    /// True when the last frame encoded the legacy `Occlusion` candidate path instead of `culler`.
+    pub used_legacy_occlusion: bool,
     pub lit_bgl: w::BindGroupLayout,
     /// Layout of group 1 of every mesh pipeline: the caller's instance storage buffer.
     pub instances_bgl: w::BindGroupLayout,
@@ -181,7 +191,7 @@ impl LitRenderer {
         );
 
         #[cfg(feature = "csm")]
-        let (shadow_uniform, shadow_stride, shadow_bg, shadow_pipeline) = {
+        let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline) = {
             let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
             let stride = (size_of::<ShadowViewUniform>() as u32).next_multiple_of(align);
             let buf = uniform_buffer(device, "vela-lighting shadow views", (stride * 4) as u64);
@@ -217,11 +227,11 @@ impl LitRenderer {
             });
             let sm = shader_module(device, "vela-lighting shadow_depth", SHADOW_DEPTH_SHADER);
             let pipe = create_shadow_pipeline(device, &pl, &sm);
-            (buf, stride, bg, pipe)
+            (buf, stride, bgl, bg, pipe)
         };
 
         #[cfg(feature = "hdr")]
-        let (prepass_uniform, prepass_bg, prepass_pipeline) = {
+        let (prepass_uniform, prepass_bgl, prepass_bg, prepass_pipeline) = {
             let buf = uniform_buffer(
                 device,
                 "vela-lighting prepass uniform",
@@ -255,8 +265,24 @@ impl LitRenderer {
                     resource: buf.as_entire_binding(),
                 }],
             });
-            (buf, bg, pipe)
+            (buf, bgl, bg, pipe)
         };
+
+        let culler = GpuClusterCuller::new(
+            device,
+            VirtualPipelineLayouts {
+                surface_format,
+                lit_bgl: &lit_bgl,
+                instances_bgl: &instances_bgl,
+                #[cfg(feature = "hdr")]
+                prepass_bgl: &prepass_bgl,
+                #[cfg(feature = "csm")]
+                shadow_bgl: &shadow_bgl,
+            },
+        );
+        let supports_gpu_cull = device
+            .features()
+            .contains(w::Features::INDIRECT_FIRST_INSTANCE);
 
         #[cfg(feature = "hdr")]
         let (resolve_uniform, resolve_bgl, resolve_pipeline) = {
@@ -485,6 +511,17 @@ impl LitRenderer {
             linear_sampler,
             lit_uniform,
             occlusion: None,
+            culler,
+            supports_gpu_cull,
+            frame_cam: CullCamera {
+                clip: glam::Mat4::IDENTITY,
+                view: glam::Mat4::IDENTITY,
+                proj: glam::Mat4::IDENTITY,
+                near: 0.1,
+                is_ortho: false,
+                size: [width.max(1), height.max(1)],
+            },
+            used_legacy_occlusion: false,
             lit_bgl,
             instances_bgl,
             lit_bg,
@@ -584,9 +621,15 @@ impl LitRenderer {
     }
 
     pub fn poll_occlusion_stats(&mut self) -> OcclusionStats {
-        self.occlusion
-            .as_mut()
-            .map_or_else(OcclusionStats::default, Occlusion::poll_stats)
+        if self.used_legacy_occlusion {
+            self.occlusion
+                .as_mut()
+                .map_or_else(OcclusionStats::default, Occlusion::poll_stats)
+        } else if self.supports_gpu_cull {
+            self.culler.poll_stats()
+        } else {
+            OcclusionStats::default()
+        }
     }
 
     pub fn rebuild_bind_groups(&mut self) {
@@ -731,9 +774,17 @@ impl LitRenderer {
 
         #[cfg(feature = "clustered-lights")]
         {
-            let need_lights = (inputs.local_lights.len() as u32).max(1);
+            let limits = self.device.limits();
+            let storage_limit = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let max_lights = ((storage_limit / size_of::<GpuLocalLight>() as u64) as u32).max(1);
+            let need_lights = (inputs.local_lights.len() as u32).clamp(1, max_lights);
             if need_lights > self.lights_capacity {
-                self.lights_capacity = need_lights.next_power_of_two();
+                self.lights_capacity = need_lights
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_lights)
+                    .min(max_lights);
                 self.lights_buffer = storage_buffer(
                     &self.device,
                     "vela-lighting local lights",
@@ -741,9 +792,17 @@ impl LitRenderer {
                 );
                 dirty = true;
             }
-            let need_cells = inputs.settings.light_grid.total_cells(w, h).max(1);
+            let max_cells = ((storage_limit / 8) as u32).max(1);
+            let need_cells = inputs
+                .settings
+                .light_grid
+                .total_cells(w, h)
+                .clamp(1, max_cells);
             if need_cells > self.cell_capacity {
-                self.cell_capacity = need_cells.next_power_of_two();
+                self.cell_capacity = need_cells
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_cells)
+                    .min(max_cells);
                 self.cell_headers = storage_buffer(
                     &self.device,
                     "vela-lighting cell headers",
@@ -751,9 +810,17 @@ impl LitRenderer {
                 );
                 dirty = true;
             }
-            let need_entries = inputs.settings.light_grid.max_culled_entries.max(1024);
+            let max_entries = ((storage_limit / 4) as u32).max(1);
+            let need_entries = inputs
+                .settings
+                .light_grid
+                .max_culled_entries
+                .clamp(1024.min(max_entries), max_entries);
             if need_entries > self.indices_capacity {
-                self.indices_capacity = need_entries.next_power_of_two();
+                self.indices_capacity = need_entries
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_entries)
+                    .min(max_entries);
                 self.cell_indices = storage_buffer(
                     &self.device,
                     "vela-lighting cell indices",

@@ -34,6 +34,9 @@ pub mod software;
 pub mod gpu;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_cull;
+
+#[cfg(feature = "gpu")]
 pub mod gpu_layouts;
 
 #[cfg(feature = "gpu")]
@@ -336,7 +339,7 @@ impl Default for LightingSettings {
             stages: Self::compiled_stage_mask(),
             debug_view: DebugView::Lit,
             exposure: 1.0,
-            clustered_shadows: false,
+            clustered_shadows: true,
             #[cfg(feature = "csm")]
             csm: csm::CascadeConfig::default(),
             #[cfg(feature = "shadow-cache")]

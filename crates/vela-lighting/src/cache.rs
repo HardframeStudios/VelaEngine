@@ -1,17 +1,16 @@
 //! Stage 2 — Zero-blit dual-array page-pinned static/movable directional shadow cache.
 //!
 //! Static casters render into persistent `static_shadow_array` layers only when
-//! the sun rotates, a static caster changes, `caster_back_distance` changes, or
-//! the camera slice leaves (or shrinks far below) its padded page-pinned ortho bounds.
-//! Movable casters render independently into `active_shadow_array` with `LoadOp::Clear(0.0)`
-//! only for cascades with movable casters, and `forward_lit.wesl` composes the two
-//! layers with early-out when `vis_static <= 0.001`.
+//! the sun rotates, a static caster changes, `caster_back_distance` changes, the
+//! target texture generation changes, or the camera slice leaves its padded ortho bounds.
+//! Static layers are marked valid only *after* `encode_shadows` renders them via
+//! [`ShadowCache::confirm_rendered`], preventing stale hits on dropped frames.
 
 use crate::csm::{
     CascadeBoundsSimd, CascadeConfig, CascadeSet, CascadeSlice, MAX_CASCADES, SliceBuildParams,
     build_snapped_slice,
 };
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeCacheConfig {
@@ -39,6 +38,8 @@ impl Default for CascadeCacheConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeCacheEntry {
     pub static_valid: bool,
+    /// Set by `evaluate` on a miss; promoted to `static_valid` only by `confirm_rendered`.
+    pub pending_valid: bool,
     pub composite_clean: bool,
     pub sun_direction: Vec3,
     pub static_revision: u64,
@@ -51,6 +52,7 @@ impl Default for CascadeCacheEntry {
     fn default() -> Self {
         Self {
             static_valid: false,
+            pending_valid: false,
             composite_clean: false,
             sun_direction: Vec3::Y,
             static_revision: 0,
@@ -76,11 +78,32 @@ pub struct ShadowCachePlan {
 }
 
 /// Dual-state static/movable shadow cache across all cascades.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ShadowCache {
     pub entries: [CascadeCacheEntry; MAX_CASCADES],
+    /// Generation of the paired GPU [`crate::gpu_targets::ShadowTargets`]; mismatch auto-invalidates.
+    pub target_generation: u64,
+    /// Canonical sun direction and light basis shared across all cached layers to prevent
+    /// mixing live and cached bases inside [`CascadeBoundsSimd::from_slices`].
+    pub cached_sun: Vec3,
+    pub cached_basis: Mat3,
+    pub has_basis: bool,
     pub total_hits: u64,
     pub total_misses: u64,
+}
+
+impl Default for ShadowCache {
+    fn default() -> Self {
+        Self {
+            entries: [CascadeCacheEntry::default(); MAX_CASCADES],
+            target_generation: 0,
+            cached_sun: Vec3::Y,
+            cached_basis: Mat3::IDENTITY,
+            has_basis: false,
+            total_hits: 0,
+            total_misses: 0,
+        }
+    }
 }
 
 impl ShadowCache {
@@ -91,12 +114,28 @@ impl ShadowCache {
     pub fn invalidate(&mut self) {
         for e in &mut self.entries {
             e.static_valid = false;
+            e.pending_valid = false;
             e.composite_clean = false;
+        }
+        self.has_basis = false;
+    }
+
+    /// Synchronize with the owning GPU shadow target texture generation.
+    /// Automatically invalidates all layers whenever the texture array was created or resized.
+    pub fn sync_target_generation(&mut self, generation: u64) {
+        if generation == 0 {
+            return;
+        }
+        if self.target_generation == 0 {
+            self.target_generation = generation;
+        } else if self.target_generation != generation {
+            self.invalidate();
+            self.target_generation = generation;
         }
     }
 
     /// Evaluate cache residency for every active cascade and update `cascades` in place
-    /// so fragment projection and caster culling share the exact cached texel grid.
+    /// so fragment projection and caster culling share the exact cached texel grid and basis.
     pub fn evaluate(
         &mut self,
         cache_cfg: &CascadeCacheConfig,
@@ -120,11 +159,27 @@ impl ShadowCache {
             return plan;
         }
 
+        // Keep one consistent light basis across all four slices: if the sun rotated within
+        // `sun_cos_epsilon`, reuse the cached basis everywhere; otherwise invalidate all layers.
+        let use_sun = if self.has_basis && self.cached_sun.dot(sun) >= cache_cfg.sun_cos_epsilon {
+            cascades.basis = self.cached_basis;
+            for slice in cascades.slices.iter_mut().take(count) {
+                slice.basis = self.cached_basis;
+            }
+            self.cached_sun
+        } else {
+            self.invalidate();
+            self.cached_sun = sun;
+            self.cached_basis = cascades.basis;
+            self.has_basis = true;
+            sun
+        };
+
         let padding = cache_cfg.padding_scale.clamp(1.0, 2.0);
         for i in 0..count {
             let live = cascades.slices[i];
             let entry = &mut self.entries[i];
-            let live_center_ls = live.basis.transpose() * live.snapped_center;
+            let live_center_ls = cascades.basis.transpose() * live.snapped_center;
             let live_back = csm_cfg.caster_back_distance.max(live.radius * 2.0);
             let max_cached_radius = live.radius * padding * 1.25 + 0.25;
 
@@ -133,7 +188,7 @@ impl ShadowCache {
                 && entry.shadow_size == csm_cfg.shadow_size
                 && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
                 && entry.cached_slice.radius <= max_cached_radius
-                && entry.sun_direction.dot(sun) >= cache_cfg.sun_cos_epsilon
+                && entry.sun_direction.dot(use_sun) >= cache_cfg.sun_cos_epsilon
                 && slice_contained_in_cache(
                     &entry.cached_slice,
                     live_center_ls,
@@ -172,9 +227,11 @@ impl ShadowCache {
                     live.fade_plane,
                     live.fade_length,
                 );
-                entry.static_valid = true;
+                // Do NOT mark `static_valid = true` until `confirm_rendered` confirms GPU encoding.
+                entry.static_valid = false;
+                entry.pending_valid = true;
                 entry.composite_clean = false;
-                entry.sun_direction = sun;
+                entry.sun_direction = use_sun;
                 entry.static_revision = static_revision;
                 entry.shadow_size = csm_cfg.shadow_size;
                 entry.caster_back_distance = csm_cfg.caster_back_distance;
@@ -188,6 +245,26 @@ impl ShadowCache {
 
         cascades.simd = CascadeBoundsSimd::from_slices(cascades.basis, &cascades.slices, count);
         plan
+    }
+
+    /// Promote pending rebuilt static layers to `static_valid = true` once their GPU
+    /// shadow render passes have actually been encoded into `target_generation`.
+    pub fn confirm_rendered(&mut self, rendered_static_mask: u8, target_generation: u64) {
+        if target_generation != 0 {
+            if self.target_generation == 0 {
+                self.target_generation = target_generation;
+            } else if self.target_generation != target_generation {
+                self.invalidate();
+                self.target_generation = target_generation;
+                return;
+            }
+        }
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if (rendered_static_mask & (1u8 << i)) != 0 && entry.pending_valid {
+                entry.static_valid = true;
+                entry.pending_valid = false;
+            }
+        }
     }
 
     /// Record whether movable casters are active in each cascade layer this frame.

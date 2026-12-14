@@ -1,0 +1,682 @@
+//! Data layouts, reusable GPU buffers, and virtual-pulling render pipeline builders
+//! for [`crate::gpu_cull::GpuClusterCuller`].
+
+#[cfg(feature = "hdr")]
+use crate::gpu_targets::NORMAL_FORMAT;
+use crate::{gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
+use glam::Mat4;
+use wgpu as w;
+
+pub const CTRL_BYTES: u64 = 28 * 4;
+pub const INST_CTRL_BYTES: u64 = 8 * 4;
+pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
+pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES;
+
+/// Uniform payload matching `ClusterCullParams` in `cluster_cull.wesl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClusterCullParams {
+    pub clip: [[f32; 4]; 4],
+    pub hiz_clip: [[f32; 4]; 4],
+    pub hiz_view: [[f32; 4]; 4],
+    pub planes: [[f32; 4]; 6],
+    pub hiz_proj_info: [f32; 4],
+    pub hiz_near_ortho: [f32; 4],
+    pub hiz_size: [f32; 4],
+    pub state: [u32; 4],
+}
+
+/// Uniform payload matching `CompactParams` in `cluster_compact.wesl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CompactParams {
+    pub clip: [[f32; 4]; 4],
+    pub limits: [u32; 4],
+}
+
+/// Uniform payload matching `InstCullParams` in `instance_cull.wesl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct InstCullParams {
+    pub hiz_clip: [[f32; 4]; 4],
+    pub hiz_size: [f32; 4],
+    pub state: [u32; 4],
+}
+
+/// Whole-mesh batch descriptor matching `GpuWholeBatch` in `instance_cull.wesl` (`64 B`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuWholeBatch {
+    /// `[first_index, index_count, base_vertex, first_instance]`
+    pub draw_base: [u32; 4],
+    /// `[instance_count, prefix_end, 0, 0]`
+    pub count_prefix: [u32; 4],
+    pub local_center: [f32; 4],
+    pub local_half: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuWholeBatch>() == 64);
+
+/// Borrowed GPU pool buffers required by GPU cluster culling and virtual vertex pulling.
+#[derive(Clone, Copy)]
+pub struct GpuClusterPoolRef<'a> {
+    pub vertices: &'a w::Buffer,
+    pub cluster_meta: &'a w::Buffer,
+    pub cluster_verts: &'a w::Buffer,
+    pub cluster_tris: &'a w::Buffer,
+    pub pool_generation: u64,
+    pub instances: &'a w::Buffer,
+    pub instances_generation: u64,
+}
+
+/// Per-view clustered instance jobs uploaded to the GPU culler.
+#[derive(Clone, Copy)]
+pub struct GpuClusterJobsRef<'a> {
+    pub jobs: &'a [[u32; 4]],
+    pub total_clusters: u32,
+    pub total_tris: u32,
+}
+
+/// Per-view whole-mesh batches for whole-instance batched GPU Hi-Z occlusion.
+#[derive(Clone, Copy)]
+pub struct GpuWholeStreamRef<'a> {
+    pub batches: &'a [GpuWholeBatch],
+    pub rows: &'a w::Buffer,
+    pub rows_generation: u64,
+    pub total_instances: u32,
+}
+
+/// Camera matrices needed for exact 1-RCP Mara-McGuire Hi-Z projection and frustum culling.
+#[derive(Clone, Copy, Debug)]
+pub struct CullCamera {
+    pub clip: Mat4,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub near: f32,
+    pub is_ortho: bool,
+    pub size: [u32; 2],
+}
+
+/// Extract the six inward frustum planes from a Reverse-Z `clip` matrix (`0 <= z <= w`).
+pub fn frustum_planes(clip: Mat4) -> [[f32; 4]; 6] {
+    let t = clip.transpose().to_cols_array_2d();
+    let (x, y, z, w) = (
+        glam::Vec4::from(t[0]),
+        glam::Vec4::from(t[1]),
+        glam::Vec4::from(t[2]),
+        glam::Vec4::from(t[3]),
+    );
+    [
+        (w + x).to_array(),
+        (w - x).to_array(),
+        (w + y).to_array(),
+        (w - y).to_array(),
+        z.to_array(),
+        (w - z).to_array(),
+    ]
+}
+
+/// Bind group layouts shared across [`crate::gpu_cull::GpuClusterCuller`] pipelines.
+pub struct CullLayouts {
+    pub cull_bgl: w::BindGroupLayout,
+    pub compact_bgl: w::BindGroupLayout,
+    pub inst_bgl: w::BindGroupLayout,
+    pub virtual_bgl: w::BindGroupLayout,
+}
+
+/// Layouts needed to construct [`crate::gpu_cull::GpuClusterCuller`]'s virtual render pipelines.
+pub struct VirtualPipelineLayouts<'a> {
+    pub surface_format: w::TextureFormat,
+    pub lit_bgl: &'a w::BindGroupLayout,
+    pub instances_bgl: &'a w::BindGroupLayout,
+    #[cfg(feature = "hdr")]
+    pub prepass_bgl: &'a w::BindGroupLayout,
+    #[cfg(feature = "csm")]
+    pub shadow_bgl: &'a w::BindGroupLayout,
+}
+
+/// Bundled arguments for preparing one [`ClusterSlotBuffers`] channel.
+pub struct ClusterSlotPrepare<'a> {
+    pub layouts: &'a CullLayouts,
+    pub stats_buf: &'a w::Buffer,
+    pub fallback_pyramid: &'a w::TextureView,
+    pub pool: GpuClusterPoolRef<'a>,
+    pub jobs: GpuClusterJobsRef<'a>,
+    pub cam: CullCamera,
+    pub pyramid: Option<&'a DepthPyramid>,
+    pub record_stats: bool,
+}
+
+/// Reusable GPU buffers and cached bind groups for one cluster culling channel.
+pub struct ClusterSlotBuffers {
+    pub jobs_buf: w::Buffer,
+    pub jobs_cap: u32,
+    pub vis_early: w::Buffer,
+    pub vis_late: w::Buffer,
+    pub vis_cap: u32,
+    pub reject_buf: w::Buffer,
+    pub reject_cap: u32,
+    pub indices_early: w::Buffer,
+    pub indices_late: w::Buffer,
+    pub indices_cap: u32,
+    pub ctrl_buf: w::Buffer,
+    /// Separate `INDIRECT | COPY_DST` mirror of `ctrl_buf` for `dispatch_workgroups_indirect`
+    /// (WebGPU forbids binding one buffer as `STORAGE_READ_WRITE` and `INDIRECT` in the same dispatch).
+    pub dispatch_buf: w::Buffer,
+    pub cull_params_early: w::Buffer,
+    pub cull_params_late: w::Buffer,
+    pub compact_params_early: w::Buffer,
+    pub compact_params_late: w::Buffer,
+    pub self_gen: u64,
+    pub cached_cull_key: (u64, u64, u64, u64),
+    pub cached_compact_key: (u64, u64, u64),
+    pub cull_bg_early: Option<w::BindGroup>,
+    pub cull_bg_late: Option<w::BindGroup>,
+    pub compact_bg_early: Option<w::BindGroup>,
+    pub compact_bg_late: Option<w::BindGroup>,
+    pub virtual_bg_early: Option<w::BindGroup>,
+    pub virtual_bg_late: Option<w::BindGroup>,
+    pub active_clusters: u32,
+    pub has_late: bool,
+}
+
+impl ClusterSlotBuffers {
+    pub fn new(device: &w::Device, with_late: bool) -> Self {
+        let storage = |label, bytes: u64, extra: w::BufferUsages| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(16),
+                usage: w::BufferUsages::STORAGE | extra,
+                mapped_at_creation: false,
+            })
+        };
+        let uniform = |label, size| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let init_vis = 64u32;
+        let init_idx = 4096u32;
+        Self {
+            jobs_buf: storage("vela cull jobs", 16 * 16, w::BufferUsages::COPY_DST),
+            jobs_cap: 16,
+            vis_early: storage(
+                "vela vis early",
+                u64::from(init_vis) * 16,
+                w::BufferUsages::empty(),
+            ),
+            vis_late: storage(
+                "vela vis late",
+                if with_late {
+                    u64::from(init_vis) * 16
+                } else {
+                    16
+                },
+                w::BufferUsages::empty(),
+            ),
+            vis_cap: init_vis,
+            reject_buf: storage(
+                "vela reject clusters",
+                if with_late {
+                    u64::from(init_vis) * 4
+                } else {
+                    16
+                },
+                w::BufferUsages::empty(),
+            ),
+            reject_cap: init_vis,
+            indices_early: storage(
+                "vela compacted idx early",
+                u64::from(init_idx) * 4,
+                w::BufferUsages::INDEX,
+            ),
+            indices_late: storage(
+                "vela compacted idx late",
+                if with_late {
+                    u64::from(init_idx) * 4
+                } else {
+                    16
+                },
+                w::BufferUsages::INDEX,
+            ),
+            indices_cap: init_idx,
+            ctrl_buf: storage(
+                "vela cull ctrl",
+                CTRL_BYTES,
+                w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+            ),
+            dispatch_buf: device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela cull dispatch"),
+                size: CTRL_BYTES,
+                usage: w::BufferUsages::INDIRECT | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            cull_params_early: uniform("vela cull params e", size_of::<ClusterCullParams>() as u64),
+            cull_params_late: uniform("vela cull params l", size_of::<ClusterCullParams>() as u64),
+            compact_params_early: uniform(
+                "vela compact params e",
+                size_of::<CompactParams>() as u64,
+            ),
+            compact_params_late: uniform(
+                "vela compact params l",
+                size_of::<CompactParams>() as u64,
+            ),
+            self_gen: 1,
+            cached_cull_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            cached_compact_key: (u64::MAX, u64::MAX, u64::MAX),
+            cull_bg_early: None,
+            cull_bg_late: None,
+            compact_bg_early: None,
+            compact_bg_late: None,
+            virtual_bg_early: None,
+            virtual_bg_late: None,
+            active_clusters: 0,
+            has_late: with_late,
+        }
+    }
+
+    pub fn ensure_capacity(
+        &mut self,
+        device: &w::Device,
+        jobs: u32,
+        clusters: u32,
+        total_tris: u32,
+    ) {
+        let limits = device.limits();
+        let max_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let mut grew = false;
+        if jobs > self.jobs_cap {
+            self.jobs_cap = jobs.checked_next_power_of_two().unwrap_or(jobs).max(16);
+            self.jobs_buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela cull jobs"),
+                size: (u64::from(self.jobs_cap) * 16).min(max_bytes),
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            grew = true;
+        }
+        let max_vis_fit = ((max_bytes / 16) as u32).min((1u32 << 23) - 1);
+        let need_vis = clusters.min(max_vis_fit).max(64);
+        if need_vis > self.vis_cap {
+            self.vis_cap = need_vis
+                .checked_next_power_of_two()
+                .unwrap_or(max_vis_fit)
+                .min(max_vis_fit);
+            self.vis_early = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela vis early"),
+                size: u64::from(self.vis_cap) * 16,
+                usage: w::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            if self.has_late {
+                self.vis_late = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela vis late"),
+                    size: u64::from(self.vis_cap) * 16,
+                    usage: w::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+                self.reject_cap = self.vis_cap;
+                self.reject_buf = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela reject clusters"),
+                    size: u64::from(self.reject_cap) * 4,
+                    usage: w::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+            }
+            grew = true;
+        }
+        let max_idx_fit = ((max_bytes / 4) as u32 / 3) * 3;
+        let need_idx = (u64::from(total_tris) * 3).min(u64::from(max_idx_fit)) as u32;
+        let need_idx = need_idx.max(4096).min(max_idx_fit);
+        if need_idx > self.indices_cap {
+            self.indices_cap = need_idx
+                .checked_next_power_of_two()
+                .unwrap_or(max_idx_fit)
+                .min(max_idx_fit);
+            self.indices_early = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela compacted idx early"),
+                size: u64::from(self.indices_cap) * 4,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
+                mapped_at_creation: false,
+            });
+            if self.has_late {
+                self.indices_late = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela compacted idx late"),
+                    size: u64::from(self.indices_cap) * 4,
+                    usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
+                    mapped_at_creation: false,
+                });
+            }
+            grew = true;
+        }
+        if grew {
+            self.self_gen = self.self_gen.wrapping_add(1);
+        }
+    }
+}
+
+/// Reusable GPU buffers and cached bind groups for whole-instance batched occlusion.
+pub struct WholeInstSlotBuffers {
+    pub batches_buf: w::Buffer,
+    pub batches_cap: u32,
+    pub early_draws: w::Buffer,
+    pub late_draws: w::Buffer,
+    pub early_rows: w::Buffer,
+    pub late_rows: w::Buffer,
+    pub reject_insts: w::Buffer,
+    pub rows_cap: u32,
+    pub ctrl_buf: w::Buffer,
+    /// Separate `INDIRECT | COPY_DST` mirror of `ctrl_buf[0..16]` for `dispatch_workgroups_indirect`.
+    pub dispatch_buf: w::Buffer,
+    pub params_early: w::Buffer,
+    pub params_late: w::Buffer,
+    pub self_gen: u64,
+    pub cached_key: (u64, u64, u64, u64),
+    pub bg_early: Option<w::BindGroup>,
+    pub bg_late: Option<w::BindGroup>,
+    pub active_batches: u32,
+    pub active_instances: u32,
+}
+
+impl WholeInstSlotBuffers {
+    pub fn new(device: &w::Device) -> Self {
+        let storage = |label, size: u64, extra: w::BufferUsages| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage: w::BufferUsages::STORAGE | extra,
+                mapped_at_creation: false,
+            })
+        };
+        let uniform = |label| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size: size_of::<InstCullParams>() as u64,
+                usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let init_b = 32u32;
+        let init_r = 256u32;
+        Self {
+            batches_buf: storage(
+                "vela whole batches",
+                u64::from(init_b) * size_of::<GpuWholeBatch>() as u64,
+                w::BufferUsages::COPY_DST,
+            ),
+            batches_cap: init_b,
+            early_draws: storage(
+                "vela whole draws early",
+                u64::from(init_b) * 20,
+                w::BufferUsages::INDIRECT,
+            ),
+            late_draws: storage(
+                "vela whole draws late",
+                u64::from(init_b) * 20,
+                w::BufferUsages::INDIRECT,
+            ),
+            early_rows: storage(
+                "vela whole rows early",
+                u64::from(init_r) * 4,
+                w::BufferUsages::VERTEX,
+            ),
+            late_rows: storage(
+                "vela whole rows late",
+                u64::from(init_r) * 4,
+                w::BufferUsages::VERTEX,
+            ),
+            reject_insts: storage(
+                "vela reject insts",
+                u64::from(init_r) * 8,
+                w::BufferUsages::empty(),
+            ),
+            rows_cap: init_r,
+            ctrl_buf: storage(
+                "vela whole inst ctrl",
+                INST_CTRL_BYTES,
+                w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+            ),
+            dispatch_buf: device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole inst dispatch"),
+                size: 16,
+                usage: w::BufferUsages::INDIRECT | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            params_early: uniform("vela inst params e"),
+            params_late: uniform("vela inst params l"),
+            self_gen: 1,
+            cached_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            bg_early: None,
+            bg_late: None,
+            active_batches: 0,
+            active_instances: 0,
+        }
+    }
+
+    pub fn ensure_capacity(&mut self, device: &w::Device, batches: u32, rows_total: u32) {
+        let mut grew = false;
+        if batches > self.batches_cap {
+            self.batches_cap = batches
+                .checked_next_power_of_two()
+                .unwrap_or(batches)
+                .max(32);
+            self.batches_buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole batches"),
+                size: u64::from(self.batches_cap) * size_of::<GpuWholeBatch>() as u64,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.early_draws = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole draws early"),
+                size: u64::from(self.batches_cap) * 20,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            self.late_draws = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole draws late"),
+                size: u64::from(self.batches_cap) * 20,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            grew = true;
+        }
+        if rows_total > self.rows_cap {
+            self.rows_cap = rows_total
+                .checked_next_power_of_two()
+                .unwrap_or(rows_total)
+                .max(256);
+            self.early_rows = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole rows early"),
+                size: u64::from(self.rows_cap) * 4,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            });
+            self.late_rows = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela whole rows late"),
+                size: u64::from(self.rows_cap) * 4,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            });
+            self.reject_insts = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela reject insts"),
+                size: u64::from(self.rows_cap) * 8,
+                usage: w::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            grew = true;
+        }
+        if grew {
+            self.self_gen = self.self_gen.wrapping_add(1);
+        }
+    }
+}
+
+pub fn ro_storage(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
+    w::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub fn rw_storage(binding: u32) -> w::BindGroupLayoutEntry {
+    w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::COMPUTE,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub fn compute_uniform(binding: u32) -> w::BindGroupLayoutEntry {
+    w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::COMPUTE,
+        ty: w::BindingType::Buffer {
+            ty: w::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub fn buf_entry(binding: u32, buffer: &w::Buffer) -> w::BindGroupEntry<'_> {
+    w::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+pub fn make_compute(
+    device: &w::Device,
+    label: &str,
+    layout: &w::PipelineLayout,
+    module: &w::ShaderModule,
+    entry: &str,
+) -> w::ComputePipeline {
+    device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+pub fn create_lit_pipeline_virtual(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    format: w::TextureFormat,
+    depth_write: bool,
+    depth_compare: w::CompareFunction,
+) -> w::RenderPipeline {
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting forward_lit virtual"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("vertex_virtual"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(feature = "hdr")]
+pub fn create_prepass_pipeline_virtual(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+) -> w::RenderPipeline {
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting prepass virtual"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("prepass_vs_virtual"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some("prepass_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(NORMAL_FORMAT.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(feature = "csm")]
+pub fn create_shadow_pipeline_virtual(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+) -> w::RenderPipeline {
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting shadow virtual"),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some("depth_virtual"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}

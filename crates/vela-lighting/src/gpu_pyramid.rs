@@ -23,11 +23,17 @@ pub struct DepthPyramid {
     pub levels: Vec<w::TextureView>,
     /// Bind groups reducing level `i` into level `i + 1`.
     pub groups: Vec<w::BindGroup>,
+    /// Cached level-0 bind group keyed by `ScreenTargets::generation` (0 allocations per steady frame).
+    pub cached_first: Option<(u64, w::BindGroup)>,
+    /// Generation bumped whenever the pyramid texture is recreated.
+    pub texture_generation: u64,
     /// Size of the depth texture the levels were made for.
     pub source: [u32; 2],
-    /// View-projection of the depth the pyramid was last built from: project
-    /// boxes with it, not with the camera of the frame being culled.
+    /// View-projection, view matrix, and projection constants of the depth the pyramid was last built from.
     pub clip: Mat4,
+    pub view: Mat4,
+    pub proj_info: [f32; 4],
+    pub near_ortho: [f32; 4],
     /// Whether the pyramid has been built since the levels were made.
     pub valid: bool,
 }
@@ -81,8 +87,13 @@ impl DepthPyramid {
             texture: None,
             levels: Vec::with_capacity(16),
             groups: Vec::with_capacity(16),
+            cached_first: None,
+            texture_generation: 0,
             source: [0; 2],
             clip: Mat4::IDENTITY,
+            view: Mat4::IDENTITY,
+            proj_info: [1.0, 1.0, 0.0, 0.1],
+            near_ortho: [0.1, 0.0, 0.0, 0.0],
             valid: false,
         }
     }
@@ -146,8 +157,16 @@ impl DepthPyramid {
             .map(|pair| self.group(device, &pair[0], &pair[1]))
             .collect();
         self.texture = Some(texture);
+        self.cached_first = None;
+        self.texture_generation = self.texture_generation.wrapping_add(1);
         self.source = source;
         self.valid = false;
+    }
+    /// Record the camera view & projection parameters paired with the latest pyramid depth.
+    pub fn set_camera_params(&mut self, view: Mat4, proj: Mat4, near: f32, is_ortho: bool) {
+        self.view = view;
+        self.proj_info = [proj.x_axis.x, proj.y_axis.y, proj.z_axis.z, proj.w_axis.z];
+        self.near_ortho = [near, if is_ortho { 1.0 } else { 0.0 }, 0.0, 0.0];
     }
     /// Reduce `depth` (reverse-Z, `source` texels, drawn with `clip`) into every level.
     pub fn build(
@@ -168,6 +187,17 @@ impl DepthPyramid {
         clip: Mat4,
         timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
     ) {
+        self.build_cached_timed(device, encoder, (depth, source, 0), clip, timestamp_writes);
+    }
+    /// Reduce `depth` into every level, caching the mip-0 bind group when `source_gen != 0`.
+    pub fn build_cached_timed(
+        &mut self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        (depth, source, source_gen): (&w::TextureView, [u32; 2], u64),
+        clip: Mat4,
+        timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
         if source.contains(&0) {
             return;
         }
@@ -177,14 +207,32 @@ impl DepthPyramid {
         let Some(first_level) = self.levels.first() else {
             return;
         };
-        // The depth view may have been replaced at the same size: bind it anew every time.
-        let first = self.group(device, depth, first_level);
+        let ephemeral;
+        let first: &w::BindGroup = if source_gen != 0 {
+            let need_rebuild = self
+                .cached_first
+                .as_ref()
+                .is_none_or(|(g, _)| *g != source_gen);
+            if need_rebuild {
+                let bg = self.group(device, depth, first_level);
+                self.cached_first = Some((source_gen, bg));
+            }
+            if let Some((_, bg)) = self.cached_first.as_ref() {
+                bg
+            } else {
+                ephemeral = self.group(device, depth, first_level);
+                &ephemeral
+            }
+        } else {
+            ephemeral = self.group(device, depth, first_level);
+            &ephemeral
+        };
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some("vela-lighting depth pyramid"),
             timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
-        for (level, group) in std::iter::once(&first).chain(&self.groups).enumerate() {
+        for (level, group) in std::iter::once(first).chain(&self.groups).enumerate() {
             let [width, height] = self.level_size(level);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);

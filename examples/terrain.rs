@@ -71,7 +71,7 @@ impl Default for Options {
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
             warmup: 30,
             clustered: true,
-            clustered_shadows: false,
+            clustered_shadows: true,
             occlusion: true,
             shadows: true,
             retained_table: true,
@@ -226,7 +226,14 @@ impl Devtools {
                         .metric("Application", "Terrain · clustered geometry")
                         .metric("Drawn by clusters", demo.clustered)
                         .metric("GPU occlusion culling", demo.occlusion)
-                        .metric("Occlusion candidates", demo.view.cluster_boxes.len())
+                        .metric(
+                            "Occlusion candidates",
+                            if demo.occlusion_stats.candidates > 0 {
+                                demo.occlusion_stats.candidates as usize
+                            } else {
+                                demo.view.cluster_boxes.len()
+                            },
+                        )
                         .metric("Occlusion early drawn", demo.occlusion_stats.early_drawn)
                         .metric("Occlusion late drawn", demo.occlusion_stats.late_drawn)
                         .metric("Occlusion skipped", demo.occlusion_stats.skipped)
@@ -288,9 +295,8 @@ pub struct TerrainDemo {
     pub scene: Scene,
     pub camera: Object,
     pub terrain: Object,
-    /// The same triangles in source order and reordered into clusters.
-    pub whole: Geometry,
-    pub clusters: Geometry,
+    /// Single clustered terrain geometry toggled between whole and clustered draws via `Mesh::use_clusters`.
+    pub geometry: Geometry,
     pub clustered: bool,
     pub cam_pos: Vec3,
     pub yaw: f32,
@@ -312,8 +318,7 @@ impl TerrainDemo {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
         let pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
         let hud = Hud::new(&device, format);
-        let whole = build_terrain(opts.size)?;
-        let clusters = whole.clustered(opts.cluster_triangles)?;
+        let geometry = build_terrain(opts.size)?.clustered(opts.cluster_triangles)?;
         let mut scene = Scene::new();
         scene.background = Color::hex(0x7fa6d8);
         scene
@@ -325,13 +330,13 @@ impl TerrainDemo {
             Color::hex(0x4a3c28),
             1.0,
         ));
-        let geometry = if opts.clustered { &clusters } else { &whole };
         let terrain = scene
             .add("terrain")
             .with(
                 Mesh::new(geometry.clone(), 0x6f9a52)
                     .as_static()
-                    .with_shadows(opts.shadows),
+                    .with_shadows(opts.shadows)
+                    .with_clusters_enabled(opts.clustered),
             )
             .id();
         let camera = scene
@@ -353,8 +358,7 @@ impl TerrainDemo {
             scene,
             camera,
             terrain,
-            whole,
-            clusters,
+            geometry,
             cam_pos: Vec3::new(0.0, ground(0.0, 0.0) + 12.0, 0.0),
             yaw: 0.4,
             pitch: -0.08,
@@ -366,18 +370,13 @@ impl TerrainDemo {
             devtools,
         })
     }
-    /// Draw the terrain whole or cluster by cluster. Both geometries stay loaded.
+    /// Draw the terrain whole or cluster by cluster from the same pooled geometry.
     pub fn set_clustered(&mut self, clustered: bool) -> Result<()> {
-        let geometry = if clustered {
-            &self.clusters
-        } else {
-            &self.whole
-        };
         let mesh = self
             .scene
             .get_mut::<Mesh>(self.terrain)
             .context("terrain mesh")?;
-        mesh.geometry = geometry.clone();
+        mesh.use_clusters = clustered;
         self.clustered = clustered;
         Ok(())
     }
@@ -426,7 +425,8 @@ impl TerrainDemo {
             std::mem::take(&mut self.pipeline.list),
             std::mem::take(&mut self.pipeline.extractor),
         );
-        view.cluster_group = if self.occlusion() {
+        view.gpu_clusters = self.pipeline.supports_gpu_cull();
+        view.cluster_group = if !view.gpu_clusters && self.occlusion() {
             vela::clusters::OCCLUSION_GROUP
         } else {
             0
@@ -434,6 +434,7 @@ impl TerrainDemo {
         view.capture(&mut self.scene, self.camera, width, height)?;
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
         let settings = self.pipeline.settings;
+        self.pipeline.sync_shadow_cache(&mut extractor);
         extractor.extract(&self.scene, &view, sun, &settings, width, height);
         self.pipeline.prepare(
             &self.queue,
@@ -446,7 +447,7 @@ impl TerrainDemo {
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
-            .encode(&mut encoder, target, &extractor, self.scene.background);
+            .encode(&mut encoder, target, &mut extractor, self.scene.background);
         let stats = TerrainStats {
             scene: &self.scene,
             view: &view,
@@ -455,7 +456,7 @@ impl TerrainDemo {
             paused: self.paused,
             clustered: self.clustered,
             occlusion: self.occlusion(),
-            triangles: self.whole.indices().len() / 3,
+            triangles: self.geometry.indices().len() / 3,
             timings: extractor.telemetry.timings,
             occlusion_stats: extractor.telemetry.occlusion,
             wall_ms: wall.as_secs_f64() * 1000.0,

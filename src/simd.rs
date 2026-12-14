@@ -749,3 +749,7 @@ pub fn for_each_bit(bits: &[u64], mut visit: impl FnMut(usize)) {
         }
     }
 }
+
+#[path = "simd_math.rs"]
+pub mod math;
+pub use math::*;

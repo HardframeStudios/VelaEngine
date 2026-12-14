@@ -585,3 +585,126 @@ fn simd_box_transform_matches_scalar_reference_bit_for_bit() -> anyhow::Result<(
     assert!(ran >= 1 && simd::level().available());
     Ok(())
 }
+
+#[test]
+fn simd_math_local_planes_spheres_cones_lod_and_octahedral() -> anyhow::Result<()> {
+    use vela::simd;
+
+    // 1. Zero-inverse local-space frustum planes match exact world-space dot products for all corners.
+    let world = glam::Affine3A::from_scale_rotation_translation(
+        Vec3::new(1.5, 2.25, 0.75),
+        Quat::from_euler(glam::EulerRot::YXZ, 0.65, -0.35, 0.2),
+        Vec3::new(-14.0, 8.5, 23.0),
+    );
+    let cam = Camera::perspective(60.0, 0.2, 500.0);
+    let view = glam::Mat4::from_rotation_y(0.3)
+        * glam::Mat4::from_translation(Vec3::new(-10.0, -12.0, -30.0));
+    let clip = cam.projection_matrix(16.0 / 9.0)? * view;
+    let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(glam::Vec4::from);
+    let world_planes = [w + x, w - x, w + y, w - y, z, w - z];
+    let local_planes = simd::transform_planes_to_local(&world_planes, &world);
+    let mut seed = 91u64;
+    for _ in 0..64 {
+        let lp = Vec3::new(
+            lcg(&mut seed) * 20.0,
+            lcg(&mut seed) * 20.0,
+            lcg(&mut seed) * 20.0,
+        );
+        let wp = world.transform_point3(lp);
+        for k in 0..6 {
+            let dw = world_planes[k].truncate().dot(wp) + world_planes[k].w;
+            let dl = local_planes[k].truncate().dot(lp) + local_planes[k].w;
+            assert!(
+                (dw - dl).abs() <= 1e-3,
+                "plane {k}: world {dw} vs local {dl}"
+            );
+        }
+    }
+
+    // 2. Local-space Slabs4 transform preserves exact slab overlap tests.
+    let slabs = simd::Slabs4 {
+        rows: [Vec3::X, Vec3::Y, Vec3::Z],
+        abs: [Vec3::X, Vec3::Y, Vec3::Z],
+        min: [[-20.0, -40.0, -80.0, -160.0]; 3],
+        max: [[20.0, 40.0, 80.0, 160.0]; 3],
+        active: 0b1111,
+    };
+    let local_slabs = simd::transform_slabs_to_local(&slabs, &world);
+    for _ in 0..32 {
+        let lp = Vec3::new(
+            lcg(&mut seed) * 30.0,
+            lcg(&mut seed) * 30.0,
+            lcg(&mut seed) * 30.0,
+        );
+        let wp = world.transform_point3(lp);
+        let m_w = simd::box_in_slabs(&slabs, wp.to_array(), [0.0; 3]);
+        let m_l = simd::box_in_slabs(&local_slabs, lp.to_array(), [0.0; 3]);
+        assert_eq!(m_w, m_l);
+    }
+
+    // 3. EPOS-14 + Ritter sphere encloses every point and merge_spheres encloses both children.
+    let mut pts_a = Vec::with_capacity(256);
+    let mut pts_b = Vec::with_capacity(256);
+    for _ in 0..256 {
+        pts_a.push([
+            lcg(&mut seed) * 10.0 - 4.0,
+            lcg(&mut seed) * 3.0 + 1.0,
+            lcg(&mut seed) * 7.0,
+        ]);
+        pts_b.push([
+            lcg(&mut seed) * 6.0 + 11.0,
+            lcg(&mut seed) * 4.0 - 2.0,
+            lcg(&mut seed) * 5.0 + 3.0,
+        ]);
+    }
+    let sa = simd::compute_sphere_epos14(&pts_a);
+    let sb = simd::compute_sphere_epos14(&pts_b);
+    for &p in &pts_a {
+        assert!(Vec3::from(p).distance(sa.center_vec()) <= sa.radius + 1e-5);
+    }
+    let merged = simd::merge_spheres(sa, sb);
+    assert!(merged.center_vec().distance(sa.center_vec()) + sa.radius <= merged.radius + 1e-4);
+    assert!(merged.center_vec().distance(sb.center_vec()) + sb.radius <= merged.radius + 1e-4);
+
+    // 4. NormalCone never false-culls any front-facing viewpoint.
+    let tris = [
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        [[1.0, 0.0, 0.0], [1.0, 0.2, -1.0], [0.0, 0.0, -1.0]],
+    ];
+    let cone = simd::compute_normal_cone(&tris, None);
+    assert!(cone.cutoff < 1.0);
+    assert!(!cone.is_backface_perspective(Vec3::new(0.5, 5.0, -0.5)));
+    assert!(cone.is_backface_perspective(Vec3::new(0.5, -10.0, -0.5)));
+    assert!(!cone.is_backface_ortho(Vec3::new(0.0, -1.0, 0.0)));
+    assert!(cone.is_backface_ortho(Vec3::new(0.0, 1.0, 0.0)));
+
+    // 5. Division-free LOD cut matches exact division formula including interior d <= r.
+    let sphere = simd::BoundingSphere::new(Vec3::new(2.0, -1.0, 5.0), 3.0);
+    let z_near = 0.2_f32;
+    for &(eye, scaled_err) in &[
+        (Vec3::new(2.0, -1.0, 5.0), 0.1),  // inside sphere, small err
+        (Vec3::new(2.0, -1.0, 5.0), 0.5),  // inside sphere, large err
+        (Vec3::new(2.0, -1.0, 12.0), 3.5), // outside, below threshold
+        (Vec3::new(2.0, -1.0, 12.0), 4.5), // outside, above threshold
+    ] {
+        let d = sphere.center_vec().distance(eye);
+        let ref_split = scaled_err / (d - sphere.radius).max(z_near) > 1.0;
+        let fast_split = simd::lod_splits_perspective(sphere, eye, scaled_err, z_near);
+        assert_eq!(fast_split, ref_split, "eye={eye:?} err={scaled_err}");
+    }
+
+    // 6. Octahedral snorm16x2 round-trip accuracy + fast reciprocal NR accuracy.
+    for _ in 0..128 {
+        let n = Vec3::new(lcg(&mut seed), lcg(&mut seed), lcg(&mut seed)).normalize();
+        let decoded = simd::oct_decode_snorm16x2(simd::oct_encode_snorm16x2(n));
+        assert!(
+            (decoded - n).length() < 2e-4,
+            "oct error for {n:?} -> {decoded:?}"
+        );
+    }
+    for &d in &[0.125_f32, 1.0, std::f32::consts::PI, 42.5, 1024.75] {
+        let r = simd::rcp_nr_f32(d);
+        assert!((r * d - 1.0).abs() < 1e-5, "rcp_nr({d}) = {r}");
+    }
+    Ok(())
+}

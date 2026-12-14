@@ -1,0 +1,787 @@
+//! Division-free and SIMD-accelerated mathematical kernels for virtual geometry:
+//! - Hardware Newton-Raphson reciprocals (`NEON`, `SSE2`, `AVX2`, scalar fallback)
+//! - Zero-inverse local-space frustum plane and cascade slab transforms
+//! - SIMD EPOS-14 + `sqrt`-free Ritter bounding spheres & monotone sphere union
+//! - Division-free / `sqrt`-free local-space normal cones on S^2
+//! - Division-free / `sqrt`-free perspective LOD cut predicate
+//! - Branchless `snorm16x2` octahedral unit normal encoding & decoding
+
+use crate::simd::Slabs4;
+use glam::{Affine3A, Vec3, Vec3A, Vec4};
+
+/// Fast reciprocal `1.0 / d` using hardware estimate + Newton-Raphson refinement.
+///
+/// On `aarch64` uses NEON `vrecpeq_f32` + two `vrecpsq_f32` steps (~23-bit accuracy).
+/// On `x86_64` uses SSE `_mm_rcp_ss` + one Newton-Raphson step (~22-bit accuracy).
+/// Falls back to exact `1.0 / d` on other targets (including `wasm32`).
+#[inline]
+pub fn rcp_nr_f32(d: f32) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            use core::arch::aarch64::{
+                vdupq_n_f32, vgetq_lane_f32, vmulq_f32, vrecpeq_f32, vrecpsq_f32,
+            };
+            let v = vdupq_n_f32(d);
+            let mut r = vrecpeq_f32(v);
+            r = vmulq_f32(r, vrecpsq_f32(v, r));
+            r = vmulq_f32(r, vrecpsq_f32(v, r));
+            vgetq_lane_f32::<0>(r)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE is mandatory on x86_64.
+        unsafe {
+            use core::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
+            let x = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(d)));
+            x * (2.0 - d * x)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        1.0 / d
+    }
+}
+
+/// Batched 4-wide hardware Newton-Raphson reciprocal `1.0 / d[i]`.
+#[inline]
+pub fn rcp_nr_x4(d: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `d` and `out` hold 4 contiguous floats.
+        unsafe {
+            use core::arch::aarch64::{vld1q_f32, vmulq_f32, vrecpeq_f32, vrecpsq_f32, vst1q_f32};
+            let v = vld1q_f32(d.as_ptr());
+            let mut r = vrecpeq_f32(v);
+            r = vmulq_f32(r, vrecpsq_f32(v, r));
+            r = vmulq_f32(r, vrecpsq_f32(v, r));
+            let mut out = [0.0_f32; 4];
+            vst1q_f32(out.as_mut_ptr(), r);
+            out
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on x86_64; `d` and `out` hold 4 contiguous floats.
+        unsafe {
+            use core::arch::x86_64::{
+                _mm_loadu_ps, _mm_mul_ps, _mm_rcp_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps,
+            };
+            let v = _mm_loadu_ps(d.as_ptr());
+            let r = _mm_rcp_ps(v);
+            let two = _mm_set1_ps(2.0);
+            let nr = _mm_mul_ps(r, _mm_sub_ps(two, _mm_mul_ps(v, r)));
+            let mut out = [0.0_f32; 4];
+            _mm_storeu_ps(out.as_mut_ptr(), nr);
+            out
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        [1.0 / d[0], 1.0 / d[1], 1.0 / d[2], 1.0 / d[3]]
+    }
+}
+
+/// Transform six world-space inward planes into an instance's local space using the
+/// exact transpose identity `n_L = M^T n_W`, `d_L = t . n_W + d_W` (zero matrix inversion).
+#[inline]
+pub fn transform_planes_to_local(planes: &[Vec4; 6], world: &Affine3A) -> [Vec4; 6] {
+    let m = world.matrix3;
+    let t = world.translation;
+    planes.map(|p| {
+        let n = Vec3A::from(p.truncate());
+        Vec4::new(
+            m.x_axis.dot(n),
+            m.y_axis.dot(n),
+            m.z_axis.dot(n),
+            t.dot(n) + p.w,
+        )
+    })
+}
+
+/// Transform up to four world-space orthographic slab boxes into an instance's local
+/// space using the exact transpose identity (zero matrix inversion).
+#[inline]
+pub fn transform_slabs_to_local(slabs: &Slabs4, world: &Affine3A) -> Slabs4 {
+    let m = world.matrix3;
+    let t = world.translation;
+    let mut out = *slabs;
+    for a in 0..3 {
+        let r = Vec3A::from(slabs.rows[a]);
+        let local_r = Vec3::new(m.x_axis.dot(r), m.y_axis.dot(r), m.z_axis.dot(r));
+        out.rows[a] = local_r;
+        out.abs[a] = local_r.abs();
+        let shift = r.dot(t);
+        for k in 0..4 {
+            out.min[a][k] = slabs.min[a][k] - shift;
+            out.max[a][k] = slabs.max[a][k] - shift;
+        }
+    }
+    out
+}
+
+/// Set the first `count` bits of `mask` to `1` in `O(count / 64)` word stores and return `count`.
+#[inline]
+pub fn fill_all_visible(mask: &mut Vec<u64>, count: usize) -> usize {
+    let words = count.div_ceil(64);
+    mask.clear();
+    mask.resize(words, u64::MAX);
+    let rem = count & 63;
+    if rem != 0
+        && let Some(last) = mask.last_mut()
+    {
+        *last = (1u64 << rem) - 1;
+    }
+    count
+}
+
+/// Conservative bounding sphere `(center, radius)` packed into 16 bytes for GPU upload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct BoundingSphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    #[inline]
+    pub fn new(center: Vec3, radius: f32) -> Self {
+        Self {
+            center: center.to_array(),
+            radius,
+        }
+    }
+    #[inline]
+    pub fn center_vec(self) -> Vec3 {
+        Vec3::from(self.center)
+    }
+    #[inline]
+    pub fn to_array(self) -> [f32; 4] {
+        [self.center[0], self.center[1], self.center[2], self.radius]
+    }
+}
+
+/// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
+pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
+    let mut min_v = [f32::INFINITY; 7];
+    let mut max_v = [f32::NEG_INFINITY; 7];
+    let mut min_i = [0usize; 7];
+    let mut max_i = [0usize; 7];
+
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; slice indexing is bounds-checked via `i + 4 <= len`.
+        unsafe {
+            use core::arch::aarch64::{vaddq_f32, vld1q_f32, vsubq_f32};
+            while i + 4 <= points.len() {
+                let px_arr = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py_arr = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz_arr = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let vx = vld1q_f32(px_arr.as_ptr());
+                let vy = vld1q_f32(py_arr.as_ptr());
+                let vz = vld1q_f32(pz_arr.as_ptr());
+                let xy_add = vaddq_f32(vx, vy);
+                let xy_sub = vsubq_f32(vx, vy);
+                let d3 = vaddq_f32(xy_add, vz); //  x + y + z
+                let d4 = vsubq_f32(xy_add, vz); //  x + y - z
+                let d5 = vaddq_f32(xy_sub, vz); //  x - y + z
+                let d6 = vsubq_f32(vz, xy_sub); // -x + y + z
+                let mut proj = [[0.0_f32; 4]; 7];
+                proj[0] = px_arr;
+                proj[1] = py_arr;
+                proj[2] = pz_arr;
+                core::arch::aarch64::vst1q_f32(proj[3].as_mut_ptr(), d3);
+                core::arch::aarch64::vst1q_f32(proj[4].as_mut_ptr(), d4);
+                core::arch::aarch64::vst1q_f32(proj[5].as_mut_ptr(), d5);
+                core::arch::aarch64::vst1q_f32(proj[6].as_mut_ptr(), d6);
+                for a in 0..7 {
+                    for (lane, &v) in proj[a].iter().enumerate() {
+                        let idx = i + lane;
+                        if v < min_v[a] {
+                            min_v[a] = v;
+                            min_i[a] = idx;
+                        }
+                        if v > max_v[a] {
+                            max_v[a] = v;
+                            max_i[a] = idx;
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.
+        unsafe {
+            use core::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_storeu_ps, _mm_sub_ps};
+            while i + 4 <= points.len() {
+                let px_arr = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py_arr = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz_arr = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let vx = _mm_loadu_ps(px_arr.as_ptr());
+                let vy = _mm_loadu_ps(py_arr.as_ptr());
+                let vz = _mm_loadu_ps(pz_arr.as_ptr());
+                let xy_add = _mm_add_ps(vx, vy);
+                let xy_sub = _mm_sub_ps(vx, vy);
+                let mut proj = [[0.0_f32; 4]; 7];
+                proj[0] = px_arr;
+                proj[1] = py_arr;
+                proj[2] = pz_arr;
+                _mm_storeu_ps(proj[3].as_mut_ptr(), _mm_add_ps(xy_add, vz));
+                _mm_storeu_ps(proj[4].as_mut_ptr(), _mm_sub_ps(xy_add, vz));
+                _mm_storeu_ps(proj[5].as_mut_ptr(), _mm_add_ps(xy_sub, vz));
+                _mm_storeu_ps(proj[6].as_mut_ptr(), _mm_sub_ps(vz, xy_sub));
+                for a in 0..7 {
+                    for (lane, &v) in proj[a].iter().enumerate() {
+                        let idx = i + lane;
+                        if v < min_v[a] {
+                            min_v[a] = v;
+                            min_i[a] = idx;
+                        }
+                        if v > max_v[a] {
+                            max_v[a] = v;
+                            max_i[a] = idx;
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
+    }
+    while i < points.len() {
+        let [x, y, z] = points[i];
+        let vals = [x, y, z, x + y + z, x + y - z, x - y + z, -x + y + z];
+        for a in 0..7 {
+            if vals[a] < min_v[a] {
+                min_v[a] = vals[a];
+                min_i[a] = i;
+            }
+            if vals[a] > max_v[a] {
+                max_v[a] = vals[a];
+                max_i[a] = i;
+            }
+        }
+        i += 1;
+    }
+
+    let mut out = [0usize; 14];
+    for a in 0..7 {
+        out[a * 2] = min_i[a];
+        out[a * 2 + 1] = max_i[a];
+    }
+    out
+}
+
+/// Compute a tight, conservatively enclosing bounding sphere via Larsson's EPOS-14
+/// extremal projection followed by a `sqrt`-free SIMD Ritter refinement pass.
+pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
+    if points.is_empty() {
+        return BoundingSphere::default();
+    }
+    if points.len() == 1 {
+        return BoundingSphere {
+            center: points[0],
+            radius: 0.0,
+        };
+    }
+
+    let ext = epos14_extremals(points);
+    let mut best_a = Vec3::from(points[ext[0]]);
+    let mut best_b = Vec3::from(points[ext[1]]);
+    let mut best_d2 = best_a.distance_squared(best_b);
+    for ia in 0..14 {
+        let pa = Vec3::from(points[ext[ia]]);
+        for ib in (ia + 1)..14 {
+            let pb = Vec3::from(points[ext[ib]]);
+            let d2 = pa.distance_squared(pb);
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best_a = pa;
+                best_b = pb;
+            }
+        }
+    }
+
+    let mut center = best_a * 0.5 + best_b * 0.5;
+    let mut radius = best_d2.sqrt() * 0.5;
+    let mut radius_sq = radius * radius;
+
+    // Pass 2: sqrt-free squared-distance Ritter refinement with SIMD fast skip.
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= points.len()`.
+        unsafe {
+            use core::arch::aarch64::{
+                vaddq_f32, vcgtq_f32, vdupq_n_f32, vld1q_f32, vmaxvq_u32, vmulq_f32, vsubq_f32,
+            };
+            let mut vcx = vdupq_n_f32(center.x);
+            let mut vcy = vdupq_n_f32(center.y);
+            let mut vcz = vdupq_n_f32(center.z);
+            let mut vr2 = vdupq_n_f32(radius_sq);
+            while i + 4 <= points.len() {
+                let px = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let dx = vsubq_f32(vld1q_f32(px.as_ptr()), vcx);
+                let dy = vsubq_f32(vld1q_f32(py.as_ptr()), vcy);
+                let dz = vsubq_f32(vld1q_f32(pz.as_ptr()), vcz);
+                let d2 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
+                    vmulq_f32(dz, dz),
+                );
+                if vmaxvq_u32(vcgtq_f32(d2, vr2)) != 0 {
+                    for p_arr in &points[i..i + 4] {
+                        let p = Vec3::from(*p_arr);
+                        let delta = p - center;
+                        let dist_sq = delta.length_squared();
+                        if dist_sq > radius_sq {
+                            let dist = dist_sq.sqrt();
+                            let new_r = (radius + dist) * 0.5;
+                            let step = (new_r - radius) * rcp_nr_f32(dist);
+                            center += delta * step;
+                            radius = new_r;
+                            radius_sq = new_r * new_r;
+                        }
+                    }
+                    vcx = vdupq_n_f32(center.x);
+                    vcy = vdupq_n_f32(center.y);
+                    vcz = vdupq_n_f32(center.z);
+                    vr2 = vdupq_n_f32(radius_sq);
+                }
+                i += 4;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.
+        unsafe {
+            use core::arch::x86_64::{
+                _mm_add_ps, _mm_cmpgt_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set1_ps,
+                _mm_sub_ps,
+            };
+            let mut vcx = _mm_set1_ps(center.x);
+            let mut vcy = _mm_set1_ps(center.y);
+            let mut vcz = _mm_set1_ps(center.z);
+            let mut vr2 = _mm_set1_ps(radius_sq);
+            while i + 4 <= points.len() {
+                let px = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let dx = _mm_sub_ps(_mm_loadu_ps(px.as_ptr()), vcx);
+                let dy = _mm_sub_ps(_mm_loadu_ps(py.as_ptr()), vcy);
+                let dz = _mm_sub_ps(_mm_loadu_ps(pz.as_ptr()), vcz);
+                let d2 = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                    _mm_mul_ps(dz, dz),
+                );
+                if _mm_movemask_ps(_mm_cmpgt_ps(d2, vr2)) != 0 {
+                    for p_arr in &points[i..i + 4] {
+                        let p = Vec3::from(*p_arr);
+                        let delta = p - center;
+                        let dist_sq = delta.length_squared();
+                        if dist_sq > radius_sq {
+                            let dist = dist_sq.sqrt();
+                            let new_r = (radius + dist) * 0.5;
+                            let step = (new_r - radius) * rcp_nr_f32(dist);
+                            center += delta * step;
+                            radius = new_r;
+                            radius_sq = new_r * new_r;
+                        }
+                    }
+                    vcx = _mm_set1_ps(center.x);
+                    vcy = _mm_set1_ps(center.y);
+                    vcz = _mm_set1_ps(center.z);
+                    vr2 = _mm_set1_ps(radius_sq);
+                }
+                i += 4;
+            }
+        }
+    }
+    while i < points.len() {
+        let p = Vec3::from(points[i]);
+        let delta = p - center;
+        let dist_sq = delta.length_squared();
+        if dist_sq > radius_sq {
+            let dist = dist_sq.sqrt();
+            let new_r = (radius + dist) * 0.5;
+            let step = (new_r - radius) * rcp_nr_f32(dist);
+            center += delta * step;
+            radius = new_r;
+            radius_sq = new_r * new_r;
+        }
+        i += 1;
+    }
+
+    // Final exact conservative sweep so IEEE-754 rounding never leaves a vertex outside.
+    let mut max_d2 = radius * radius;
+    for p_arr in points {
+        let d2 = (Vec3::from(*p_arr) - center).length_squared();
+        if d2 > max_d2 {
+            max_d2 = d2;
+        }
+    }
+    let conservative_r = max_d2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+    BoundingSphere::new(center, conservative_r)
+}
+
+/// Exact conservative union `S1 U S2` with `sqrt`-free containment fast path and
+/// 4-ULP outward inflation to preserve monotonic enclosure across DAG levels.
+#[inline]
+pub fn merge_spheres(a: BoundingSphere, b: BoundingSphere) -> BoundingSphere {
+    let (big, small) = if a.radius >= b.radius { (a, b) } else { (b, a) };
+    let c1 = big.center_vec();
+    let c2 = small.center_vec();
+    let d = c2 - c1;
+    let l2 = d.length_squared();
+    let dr = big.radius - small.radius;
+    if l2 <= dr * dr {
+        return big;
+    }
+    let l = l2.sqrt();
+    let new_r = 0.5 * (l + big.radius + small.radius) * (1.0 + 4.0 * f32::EPSILON);
+    let t = (l + small.radius - big.radius) * (0.5 * rcp_nr_f32(l));
+    BoundingSphere::new(c1 + d * t, new_r)
+}
+
+/// Normal cone and cone apex for division-free & `sqrt`-free cluster backface culling.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct NormalCone {
+    pub axis: [f32; 3],
+    /// `sin(half_angle) + guard`, or `2.0` when un-cullable (spans >= hemisphere).
+    pub cutoff: f32,
+    pub apex: [f32; 3],
+    /// Pre-squared `cutoff * cutoff`, or `4.0` when un-cullable.
+    pub cutoff_sq: f32,
+}
+
+impl NormalCone {
+    pub const UNCULLABLE: Self = Self {
+        axis: [0.0, 0.0, 0.0],
+        cutoff: 2.0,
+        apex: [0.0, 0.0, 0.0],
+        cutoff_sq: 4.0,
+    };
+
+    /// Pack `(axis.xyz, safe_cutoff)` into 4 signed bytes (`snorm8x4`). Byte 3 == 127 disables culling.
+    #[inline]
+    pub fn pack_snorm8x4(&self) -> u32 {
+        if self.cutoff >= 1.0 {
+            return 0x7F00_0000;
+        }
+        let enc = |v: f32| -> u32 { (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32 };
+        // Inflate cutoff slightly to absorb 8-bit axis + cutoff quantization error.
+        let safe_cut = (self.cutoff + 0.025).min(1.0);
+        if safe_cut >= 0.995 {
+            return 0x7F00_0000;
+        }
+        let cut_byte = (safe_cut * 127.0).ceil().clamp(0.0, 126.0) as u8 as u32;
+        enc(self.axis[0]) | (enc(self.axis[1]) << 8) | (enc(self.axis[2]) << 16) | (cut_byte << 24)
+    }
+
+    /// Division-free & `sqrt`-free perspective backface cull test in instance local space.
+    ///
+    /// Returns `true` iff every triangle in the cluster is strictly back-facing from `local_eye`.
+    #[inline]
+    pub fn is_backface_perspective(&self, local_eye: Vec3) -> bool {
+        let v = Vec3::from(self.apex) - local_eye;
+        let d = v.dot(Vec3::from(self.axis));
+        d > 0.0 && d * d >= self.cutoff_sq * v.length_squared()
+    }
+
+    /// Single-dot-product orthographic backface cull test in instance local space.
+    /// `local_dir` is the unit ray direction from viewer/light toward the scene.
+    #[inline]
+    pub fn is_backface_ortho(&self, local_dir: Vec3) -> bool {
+        local_dir.dot(Vec3::from(self.axis)) >= self.cutoff
+    }
+}
+
+/// Compute a conservative normal cone and apex over triangles on S^2.
+///
+/// If `vertex_normals` is `Some`, each triangle's geometric face normal is oriented to match
+/// the sum of its three vertex normals (handles heightfields whose triangle winding differs
+/// from authored shading normals).
+pub fn compute_normal_cone(
+    tris: &[[[f32; 3]; 3]],
+    vertex_normals: Option<&[[[f32; 3]; 3]]>,
+) -> NormalCone {
+    if tris.is_empty() {
+        return NormalCone::UNCULLABLE;
+    }
+    let mut normals = Vec::with_capacity(tris.len());
+    let mut pts = Vec::with_capacity(tris.len() * 3);
+    for (idx, t) in tris.iter().enumerate() {
+        let p0 = Vec3::from(t[0]);
+        let p1 = Vec3::from(t[1]);
+        let p2 = Vec3::from(t[2]);
+        pts.push(t[0]);
+        pts.push(t[1]);
+        pts.push(t[2]);
+        let mut n = (p1 - p0).cross(p2 - p0);
+        let len2 = n.length_squared();
+        if len2 <= 1e-24 {
+            continue;
+        }
+        n *= rcp_nr_f32(len2.sqrt());
+        if let Some(vns) = vertex_normals
+            && let Some(vn) = vns.get(idx)
+        {
+            let avg = Vec3::from(vn[0]) + Vec3::from(vn[1]) + Vec3::from(vn[2]);
+            if n.dot(avg) < 0.0 {
+                n = -n;
+            }
+        }
+        normals.push(n.to_array());
+    }
+    if normals.is_empty() {
+        return NormalCone::UNCULLABLE;
+    }
+
+    // Seed cone axis from EPOS-14 bounding sphere center of unit face normals.
+    let nsphere = compute_sphere_epos14(&normals);
+    let c = nsphere.center_vec();
+    let clen2 = c.length_squared();
+    if clen2 <= 1e-10 {
+        return NormalCone::UNCULLABLE;
+    }
+    let mut axis = c * rcp_nr_f32(clen2.sqrt());
+
+    // 10 farthest-point tangent-ascent steps on S^2 for tight Chebyshev spherical cap.
+    let mut best_axis = axis;
+    let mut best_min_dot = -2.0_f32;
+    for iter in 0..10u32 {
+        let mut min_dot = 2.0_f32;
+        let mut worst = Vec3::ZERO;
+        for &na in &normals {
+            let n = Vec3::from(na);
+            let dp = n.dot(axis);
+            if dp < min_dot {
+                min_dot = dp;
+                worst = n;
+            }
+        }
+        if min_dot > best_min_dot {
+            best_min_dot = min_dot;
+            best_axis = axis;
+        }
+        let tang = worst - axis * min_dot;
+        let tlen2 = tang.length_squared();
+        if tlen2 <= 1e-12 {
+            break;
+        }
+        let step = 0.35 * rcp_nr_f32(1.0 + 0.35 * iter as f32);
+        let next = axis + tang * (step * rcp_nr_f32(tlen2.sqrt()));
+        let nlen2 = next.length_squared();
+        if nlen2 <= 1e-12 {
+            break;
+        }
+        axis = next * rcp_nr_f32(nlen2.sqrt());
+    }
+
+    // Exact conservative minimum dot over all normals.
+    let mut min_dot = 1.0_f32;
+    for &na in &normals {
+        min_dot = min_dot.min(Vec3::from(na).dot(best_axis));
+    }
+    if min_dot <= 0.05 {
+        return NormalCone::UNCULLABLE;
+    }
+    let cutoff = ((1.0 - min_dot * min_dot).max(0.0).sqrt() + 1e-4).min(1.0);
+    if cutoff >= 0.999 {
+        return NormalCone::UNCULLABLE;
+    }
+
+    // Compute exact cone apex behind every triangle plane along `best_axis`.
+    let sphere = compute_sphere_epos14(&pts);
+    let sc = sphere.center_vec();
+    let mut min_t = f32::INFINITY;
+    let mut n_idx = 0usize;
+    for t in tris {
+        let p0 = Vec3::from(t[0]);
+        let p1 = Vec3::from(t[1]);
+        let p2 = Vec3::from(t[2]);
+        if (p1 - p0).cross(p2 - p0).length_squared() <= 1e-24 {
+            continue;
+        }
+        let n = Vec3::from(normals[n_idx]);
+        n_idx += 1;
+        let denom = best_axis.dot(n);
+        if denom <= 1e-5 {
+            return NormalCone::UNCULLABLE;
+        }
+        let plane_t = (p0 - sc).dot(n) * rcp_nr_f32(denom);
+        if plane_t < min_t {
+            min_t = plane_t;
+        }
+    }
+    let apex = sc + best_axis * min_t;
+    NormalCone {
+        axis: best_axis.to_array(),
+        cutoff,
+        apex: apex.to_array(),
+        cutoff_sq: cutoff * cutoff,
+    }
+}
+
+/// Division-free & `sqrt`-free perspective LOD cut predicate.
+///
+/// Equivalent to `scaled_error / max(distance(sphere.center, eye) - sphere.radius, z_near) > 1.0`
+/// including the interior case `distance <= sphere.radius`, with zero divisions and zero `sqrt`.
+#[inline]
+pub fn lod_splits_perspective(
+    sphere: BoundingSphere,
+    eye: Vec3,
+    scaled_error: f32,
+    z_near: f32,
+) -> bool {
+    if scaled_error <= z_near {
+        return false;
+    }
+    let reach = scaled_error + sphere.radius;
+    sphere.center_vec().distance_squared(eye) < reach * reach
+}
+
+/// Encode a unit 3D normal into branchless `snorm16x2` octahedral coordinates (`u32`).
+#[inline]
+pub fn oct_encode_snorm16x2(n: Vec3) -> u32 {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    if l1 <= 1e-20 {
+        return 0;
+    }
+    let inv_l1 = rcp_nr_f32(l1);
+    let mut ox = n.x * inv_l1;
+    let mut oy = n.y * inv_l1;
+    if n.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let old_x = ox;
+        ox = (1.0 - oy.abs()) * sx;
+        oy = (1.0 - old_x.abs()) * sy;
+    }
+    let qx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    let qy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    qx | (qy << 16)
+}
+
+/// Decode a `snorm16x2` octahedral normal back to a unit `Vec3` (branchless, zero trig, zero `/`).
+#[inline]
+pub fn oct_decode_snorm16x2(packed: u32) -> Vec3 {
+    let qx = (packed & 0xFFFF) as u16 as i16;
+    let qy = (packed >> 16) as u16 as i16;
+    let scale = 1.0 / 32767.0_f32;
+    let mut ox = (qx as f32 * scale).clamp(-1.0, 1.0);
+    let mut oy = (qy as f32 * scale).clamp(-1.0, 1.0);
+    let oz = 1.0 - ox.abs() - oy.abs();
+    let t = (-oz).max(0.0);
+    ox += if ox >= 0.0 { -t } else { t };
+    oy += if oy >= 0.0 { -t } else { t };
+    let v = Vec3::new(ox, oy, oz);
+    let len2 = v.length_squared();
+    if len2 <= 1e-20 {
+        Vec3::Y
+    } else {
+        v * rcp_nr_f32(len2.sqrt())
+    }
+}
+
+/// Round a non-negative `f32` upward to the nearest IEEE-754 `f16` bit pattern so
+/// quantized AABB half-extents are strictly conservative (`decode(encode_ceil(x)) >= x`).
+#[inline]
+pub fn f32_to_f16_ceil(v: f32) -> u16 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    if v >= 65504.0 {
+        return 0x7BFF; // max finite f16
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x007F_FFFF;
+    if exp < -24 {
+        return 1; // smallest positive subnormal f16
+    }
+    if exp < -14 {
+        let shift = (-14 - exp) as u32 + 13;
+        let full_mant = mant | 0x0080_0000;
+        let mut h = (full_mant >> shift) as u16;
+        let rem_mask = (1u32 << shift) - 1;
+        if (full_mant & rem_mask) != 0 {
+            h += 1;
+        }
+        return h;
+    }
+    let h_exp = ((exp + 15) as u16) << 10;
+    let h_mant = (mant >> 13) as u16;
+    let round_up = u16::from((mant & 0x1FFF) != 0);
+    (h_exp | h_mant).saturating_add(round_up).min(0x7BFF)
+}

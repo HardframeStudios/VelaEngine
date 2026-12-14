@@ -70,8 +70,8 @@ impl std::error::Error for GeometryError {}
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
 /// renderers index `vertices` with `indices` and cull with `bounds` unchecked.
 pub struct Data {
-    pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
+    pub vertices: Arc<[Vertex]>,
+    pub indices: Arc<[u32]>,
     pub bounds: Bounds,
     /// Runs of `indices` that are culled one by one when an instance is only
     /// partly in view. Set by [`Geometry::clustered`].
@@ -104,8 +104,8 @@ impl Geometry {
             max = max.max(p);
         }
         Ok(Self(Arc::new(Data {
-            vertices,
-            indices,
+            vertices: Arc::from(vertices),
+            indices: Arc::from(indices),
             bounds: Bounds::from_min_max(min, max),
             clusters: None,
         })))
@@ -402,6 +402,10 @@ pub struct Mesh {
     pub cast_contact_shadows: bool,
     /// Marks this mesh as a static shadow caster eligible for Stage 2 shadow caching.
     pub static_caster: bool,
+    /// Whether clustered culling is active when the geometry carries cluster metadata.
+    pub use_clusters: bool,
+    /// Whether this mesh uses two-sided shading (disables backface normal-cone culling).
+    pub double_sided: bool,
 }
 impl Mesh {
     pub fn new(geometry: Geometry, material: impl Into<Material>) -> Self {
@@ -415,6 +419,8 @@ impl Mesh {
             cast_shadows: true,
             cast_contact_shadows: true,
             static_caster: false,
+            use_clusters: true,
+            double_sided: true,
         }
     }
     /// Mark this mesh as a static shadow caster for cached static shadow maps.
@@ -428,6 +434,28 @@ impl Mesh {
     pub fn with_clusters(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.clustered(max_triangles)?;
         Ok(self)
+    }
+    /// Toggle cluster culling for a clustered geometry without swapping geometry buffers.
+    pub fn with_clusters_enabled(mut self, enabled: bool) -> Self {
+        self.use_clusters = enabled;
+        self
+    }
+    /// Control whether this mesh is rendered two-sided (`true`) or single-sided (`false`).
+    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+    /// Replace `geometry` and recompute `bounds` and `radius` across `geometry` and all LODs.
+    pub fn set_geometry(&mut self, geometry: Geometry) {
+        let mut bounds = geometry.bounds();
+        if let Some(levels) = &self.levels {
+            for level in levels.iter() {
+                bounds = bounds.union(level.geometry.bounds());
+            }
+        }
+        self.geometry = geometry;
+        self.bounds = bounds;
+        self.radius = bounds.half_size.length();
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {
         self.cast_shadows = cast;

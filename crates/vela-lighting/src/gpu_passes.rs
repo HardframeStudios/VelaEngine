@@ -15,6 +15,12 @@ use crate::{STAGE_CONTACT_SHADOWS, gpu_timers::SLOT_CONTACT};
 use crate::{STAGE_CSM, gpu_timers::SLOT_SHADOWS};
 #[cfg(feature = "gtao")]
 use crate::{STAGE_GTAO, gpu_timers::SLOT_GTAO};
+#[path = "gpu_passes_cull.rs"]
+pub mod passes_cull;
+pub use passes_cull::*;
+
+#[cfg(feature = "csm")]
+use crate::gpu_cull::GpuClusterCuller;
 use crate::{
     STAGE_HDR,
     gpu::{LitRenderer, MeshStreamRef, ShadowPassInputs},
@@ -84,13 +90,34 @@ impl LitRenderer {
         let _ = shadow_inputs;
 
         let hdr_on = cfg!(feature = "hdr") && (self.active_stages & STAGE_HDR) != 0;
+        let use_gpu_cull = self.supports_gpu_cull && main_stream.candidates.is_none();
+        self.used_legacy_occlusion = !use_gpu_cull;
 
-        // With occlusion culling the candidates of the main stream are drawn in two
-        // parts: what the previous frame's depth does not hide, then, after a
-        // pyramid of that depth, whatever else turns out to be in sight.
+        if use_gpu_cull {
+            self.encode_main_gpu_cull(encoder, target, main_stream, clear, hdr_on);
+        } else {
+            self.encode_main_legacy(encoder, target, main_stream, clear, hdr_on);
+        }
+
         #[cfg(feature = "hdr")]
-        let mut occlusion = self.occlusion.take();
-        #[cfg(not(feature = "hdr"))]
+        if hdr_on {
+            self.encode_tonemap(encoder, target);
+        }
+
+        if let Some(timers) = &mut self.timers {
+            timers.finish(encoder);
+        }
+    }
+
+    pub fn encode_main_legacy(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        main_stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+        hdr_on: bool,
+    ) {
+        // Legacy occlusion path for devices without INDIRECT_FIRST_INSTANCE or manual candidates.
         let mut occlusion = self.occlusion.take();
         let phases = occlusion
             .as_ref()
@@ -114,6 +141,7 @@ impl LitRenderer {
         let depth = (
             self.screen.depth_view.clone(),
             [self.screen.width, self.screen.height],
+            self.screen.generation,
         );
 
         #[cfg(feature = "hdr")]
@@ -132,10 +160,10 @@ impl LitRenderer {
                         .timers
                         .as_mut()
                         .and_then(|t| t.compute_writes(SLOT_PYRAMID));
-                    occlusion.pyramid.build_timed(
+                    occlusion.pyramid.build_cached_timed(
                         &self.device,
                         encoder,
-                        (&depth.0, depth.1),
+                        (&depth.0, depth.1, depth.2),
                         clip,
                         ts_pyr,
                     );
@@ -170,21 +198,10 @@ impl LitRenderer {
             clear,
             hdr_on,
         );
-        // The pyramid built between the two parts stays for the next frame's early
-        // phase. It lacks the few late draws, which can only make that phase draw more.
         if let Some(occ) = &mut occlusion {
             occ.finish_stats(encoder);
         }
         self.occlusion = occlusion;
-
-        #[cfg(feature = "hdr")]
-        if hdr_on {
-            self.encode_tonemap(encoder, target);
-        }
-
-        if let Some(timers) = &mut self.timers {
-            timers.finish(encoder);
-        }
     }
 
     #[cfg(feature = "csm")]
@@ -198,31 +215,122 @@ impl LitRenderer {
         }
         let count = inputs.cascade_count.min(4);
 
-        // Pre-count scheduled render passes so we attach begin/end GPU timestamps cleanly.
+        // Pre-count scheduled render passes and check whether any shadow cascade uses GPU clusters.
         let mut total_passes = 0usize;
+        let mut any_shadow_clusters = false;
         for i in 0..count {
             if inputs.caching_active {
                 #[cfg(feature = "shadow-cache")]
                 {
                     let bit = 1u8 << i;
-                    if (inputs.rebuild_static_mask & bit) != 0 {
+                    let rebuild_static = (inputs.rebuild_static_mask & bit) != 0;
+                    if rebuild_static {
                         total_passes += 1;
+                        if self.supports_gpu_cull
+                            && self.culler.shadow_static_clusters[i].active_clusters > 0
+                        {
+                            any_shadow_clusters = true;
+                        }
                     }
-                    if !inputs.movable_streams[i].is_empty() {
+                    let movable_clusters = self.supports_gpu_cull
+                        && self.culler.shadow_movable_clusters[i].active_clusters > 0;
+                    if !inputs.movable_streams[i].is_empty() || movable_clusters {
                         total_passes += 1;
+                        any_shadow_clusters |= movable_clusters;
                     }
                 }
                 #[cfg(not(feature = "shadow-cache"))]
                 {
-                    let _ = i;
                     total_passes += 1;
+                    if self.supports_gpu_cull
+                        && self.culler.shadow_combined_clusters[i].active_clusters > 0
+                    {
+                        any_shadow_clusters = true;
+                    }
                 }
             } else {
                 total_passes += 1;
+                if self.supports_gpu_cull
+                    && self.culler.shadow_combined_clusters[i].active_clusters > 0
+                {
+                    any_shadow_clusters = true;
+                }
             }
         }
         if total_passes == 0 {
             return;
+        }
+
+        // Cull and compact all active shadow cascade cluster slots in two batched compute passes.
+        if any_shadow_clusters {
+            let active_slots = |cpass: &mut w::ComputePass<'_>, compact: bool| {
+                for i in 0..count {
+                    let mut run = |slot: &crate::gpu_cull::ClusterSlotBuffers| {
+                        if slot.active_clusters > 0 {
+                            if compact {
+                                self.culler.encode_cluster_early_compact(cpass, slot);
+                            } else {
+                                self.culler.encode_cluster_early_cull(cpass, slot);
+                            }
+                        }
+                    };
+                    if inputs.caching_active {
+                        #[cfg(feature = "shadow-cache")]
+                        {
+                            let bit = 1u8 << i;
+                            if (inputs.rebuild_static_mask & bit) != 0 {
+                                run(&self.culler.shadow_static_clusters[i]);
+                            }
+                            run(&self.culler.shadow_movable_clusters[i]);
+                        }
+                        #[cfg(not(feature = "shadow-cache"))]
+                        run(&self.culler.shadow_combined_clusters[i]);
+                    } else {
+                        run(&self.culler.shadow_combined_clusters[i]);
+                    }
+                }
+            };
+            {
+                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                    label: Some("vela-lighting shadow cluster cull"),
+                    timestamp_writes: None,
+                });
+                active_slots(&mut cpass, false);
+            }
+            for i in 0..count {
+                if inputs.caching_active {
+                    #[cfg(feature = "shadow-cache")]
+                    {
+                        if (inputs.rebuild_static_mask & (1u8 << i)) != 0 {
+                            GpuClusterCuller::copy_cluster_dispatch(
+                                encoder,
+                                &self.culler.shadow_static_clusters[i],
+                            );
+                        }
+                        GpuClusterCuller::copy_cluster_dispatch(
+                            encoder,
+                            &self.culler.shadow_movable_clusters[i],
+                        );
+                    }
+                    #[cfg(not(feature = "shadow-cache"))]
+                    GpuClusterCuller::copy_cluster_dispatch(
+                        encoder,
+                        &self.culler.shadow_combined_clusters[i],
+                    );
+                } else {
+                    GpuClusterCuller::copy_cluster_dispatch(
+                        encoder,
+                        &self.culler.shadow_combined_clusters[i],
+                    );
+                }
+            }
+            {
+                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                    label: Some("vela-lighting shadow cluster compact"),
+                    timestamp_writes: None,
+                });
+                active_slots(&mut cpass, true);
+            }
         }
 
         let mut pass_idx = 0usize;
@@ -234,7 +342,11 @@ impl LitRenderer {
             #[cfg(feature = "shadow-cache")]
             if inputs.caching_active {
                 let rebuild_static = (inputs.rebuild_static_mask & bit) != 0;
-                let has_movable = !inputs.movable_streams[i].is_empty();
+                let static_clusters = self.supports_gpu_cull
+                    && self.culler.shadow_static_clusters[i].active_clusters > 0;
+                let movable_clusters = self.supports_gpu_cull
+                    && self.culler.shadow_movable_clusters[i].active_clusters > 0;
+                let has_movable = !inputs.movable_streams[i].is_empty() || movable_clusters;
 
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
                 // and movable casters render into an independent array with `LoadOp::Clear(0.0)`.
@@ -256,6 +368,16 @@ impl LitRenderer {
                     pass.set_pipeline(&self.shadow_pipeline);
                     pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                     draw_mesh_stream(&mut pass, &inputs.static_streams[i]);
+                    if static_clusters && let Some(buffers) = inputs.static_streams[i].buffers {
+                        pass.set_pipeline(&self.culler.shadow_virtual);
+                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                        pass.set_bind_group(1, buffers.instances, &[]);
+                        GpuClusterCuller::draw_virtual_slot(
+                            &mut pass,
+                            &self.culler.shadow_static_clusters[i],
+                            false,
+                        );
+                    }
                 }
 
                 if has_movable {
@@ -276,11 +398,23 @@ impl LitRenderer {
                     pass.set_pipeline(&self.shadow_pipeline);
                     pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                     draw_mesh_stream(&mut pass, &inputs.movable_streams[i]);
+                    if movable_clusters && let Some(buffers) = inputs.movable_streams[i].buffers {
+                        pass.set_pipeline(&self.culler.shadow_virtual);
+                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                        pass.set_bind_group(1, buffers.instances, &[]);
+                        GpuClusterCuller::draw_virtual_slot(
+                            &mut pass,
+                            &self.culler.shadow_movable_clusters[i],
+                            false,
+                        );
+                    }
                 }
                 continue;
             }
 
             let _ = bit;
+            let combined_clusters = self.supports_gpu_cull
+                && self.culler.shadow_combined_clusters[i].active_clusters > 0;
             let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela-lighting shadow full"),
@@ -298,6 +432,16 @@ impl LitRenderer {
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
             draw_mesh_stream(&mut pass, &inputs.combined_streams[i]);
+            if combined_clusters && let Some(buffers) = inputs.combined_streams[i].buffers {
+                pass.set_pipeline(&self.culler.shadow_virtual);
+                pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                pass.set_bind_group(1, buffers.instances, &[]);
+                GpuClusterCuller::draw_virtual_slot(
+                    &mut pass,
+                    &self.culler.shadow_combined_clusters[i],
+                    false,
+                );
+            }
         }
     }
 

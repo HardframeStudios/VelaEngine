@@ -20,26 +20,26 @@ All Stage 0 verification runs were completed on an Apple M3 (`aarch64-apple-darw
 - **Mesh edited every frame.** `RenderList::extract` alone was 12–17% slower than HEAD in three of four stress configurations (e.g. 1.065 → 1.277 ms at 113k meshes); the whole frame was still faster.
 - **`Scene::get_mut`** costs about 0.3–0.5 ns more (2.9–3.1 → 3.2–3.4 ns) for every component type because of the `Column` change log.
 - **Change log covers value edits only.** Adding, removing or reordering mesh rows, `iter_mut`, `animate::<Mesh>` and more than `CHANGE_LOG` (4096) edits rebuild the whole `InstanceTable` (0.14 ms at 56k rows on 8 threads, 0.3–0.8 ms at 113k).
-- **Flat cluster culling on the CPU.** Every cluster of a partly visible instance is transformed and tested each frame: after `simd::transform_boxes` vectorization on Apple M3 NEON, about `0.098 ms` for 35,157 clusters, `0.165 ms` for 62,500, `0.382 ms` for 140,625 (down from ~0.6–0.7 ms pre-vectorization; GPU-driven culling in Stage 2 removes the flat CPU loop altogether).
-- **Occlusion has a fixed cost** of roughly 0.2 ms per frame (two compute dispatches, one pyramid build, a second prepass part, two extra multi-draws) plus 0.16–0.4 ms CPU. It made a 4.5M-triangle frame 0.3–0.6 ms slower on an open camera path.
+- **[Fixed (Stage 1/2)] Flat cluster culling on the CPU.** `ClusterCull::run` now transforms the 6 frustum planes once into local space via zero-inverse `simd::transform_planes_to_local` (eliminating `transform_boxes` scratch writes), and `LightingPipeline` offloads cluster frustum culling and triangle compaction entirely to the GPU compute pipeline (`cluster_cull.wesl` + `cluster_compact.wesl`).
+- **[Fixed (Stage 2)] Occlusion has a fixed cost.** Replaced brute-force CPU range grouping and per-slot Metal `multi_draw_indexed_indirect` loops with compact Pass-1 reject queues, cached `DepthPyramid` mip-0 bind groups, 1-RCP algebraic Mara-McGuire sphere Hi-Z, O(1) `firstLeadingBit` mip selection, and 1-draw virtual-cluster triangle compaction (`draw_indexed_indirect`), plus batched whole-instance GPU occlusion for non-clustered meshes.
 - **Scenes without clusters** may pay about 0.02 ms in `garden` for the cluster branch in `RenderList::classify`; one series showed parity, another +0.01–0.06 ms under load.
-- **Terrain shadows.** The cascades redraw the whole clustered mesh every frame while the camera moves (about 2 ms at 4.5M triangles) and hide most of the cluster and occlusion gain in the shipped example.
-- **Terrain example memory.** It keeps the whole and the clustered geometry loaded and pooled at once (two full vertex and index copies).
+- **[Fixed (Stage 2)] Terrain shadows.** Shadow cascades now cull and compact clustered casters on the GPU per cascade (`clustered_shadows = true` by default) alongside static shadow caching, removing the full-mesh shadow redraw bottleneck.
+- **[Fixed (Stage 1)] Terrain example memory.** `examples/terrain.rs` now keeps a single `Arc<[Vertex]>`/`Arc<[u32]>` clustered `Geometry` toggled between whole and clustered draws via `Mesh::use_clusters` (saving ~216 MB RAM + VRAM).
 
 ## 3. Virtual geometry: not built
 
 - **No level of detail in clusters.** One fixed detail, no cluster hierarchy or DAG, no monotone error metric, no simplification with locked borders. `select_mesh_lod` is still per mesh and box-based; `Level` has no bounding sphere.
 - **Cluster builder is a median split of triangle centers** (`clusters::partition`). No adjacency, no shared-border tracking, no vertex-count limit per cluster, vertices are duplicated whole (`vertices.to_vec()`) and never reordered or quantized.
-- **The GPU decides but does not generate.** The CPU frustum-culls every cluster and uploads the candidate list; `occlusion.wesl` only sets each draw's instance count. No GPU-side frustum test, no compaction, no `multi_draw_indexed_indirect_count`. `OPTIONAL_FEATURES` requests `MULTI_DRAW_INDIRECT_COUNT`, `SHADER_INT64` and `SHADER_INT64_ATOMIC_MIN_MAX` that nothing uses yet.
-- **A clustered instance entirely inside the frustum is drawn whole** (`RenderList::classify_clusters` returns early), so it gets neither cluster nor occlusion culling.
-- **Occlusion tests cluster ranges only**, in groups of `OCCLUSION_GROUP` (16) clusters. Non-clustered meshes and whole-instance batches are never occlusion-culled. Only the main stream is covered.
-- **Clusters are main-view only.** Shadow cascades (`CasterList`), the software rasterizer and `RenderList::pick` treat a clustered mesh as a whole.
+- **[Fixed (Stage 2)] The GPU decides but does not generate.** `cluster_cull.wesl` runs GPU-side local-space frustum culling + two-phase 1-RCP Mara-McGuire Hi-Z with compact Pass-1 reject queues, and `cluster_compact.wesl` performs 4-word atomic workgroup bitmask prefix-sum triangle compaction into `(vis_slot << 9u) | local_v` indices drawn via a single `draw_indexed_indirect` per pass (`vertex.buffers = &[]`). `OPTIONAL_FEATURES` is cleaned to `TIMESTAMP_QUERY | INDIRECT_FIRST_INSTANCE`.
+- **[Fixed (Stage 2)] A clustered instance entirely inside the frustum is drawn whole.** Fixed `RenderList::classify_clusters` to skip the early return when `cluster_group > 0` and routed all `use_clusters` meshes to GPU cluster culling when `RenderList::gpu_clusters` is enabled.
+- **[Fixed (Stage 2)] Occlusion tests cluster ranges only.** Individual GPU clusters are now Hi-Z tested in `cluster_cull.wesl`, and non-clustered whole-mesh batches are Hi-Z occluded per instance in `instance_cull.wesl` (`WholeInstSlotBuffers`).
+- **[Fixed (Stage 2, GPU + pick)] Clusters are main-view only.** Shadow cascades (`CasterList` + `encode_shadows`) now cull and compact clusters per cascade on the GPU, and `RenderList::pick` (`src/view_pick.rs`) rejects clusters by local AABB before testing triangles (software rasterizer remains deferred).
 - **No visibility buffer.** `forward_lit.wesl` has `shade(Surface)` ready for one; nothing calls it except the forward fragment.
-- **No streaming or paging.** `GeometryPool` is one vertex and one index buffer with a bump cursor; holes are reclaimed only by a full repack that re-uploads every live geometry; a single buffer is capped by `max_buffer_size`.
-- **Vertex format.** Still 24 bytes of position + normal: no UV, tangent or colour, no quantization. WGSL must read it as six `f32` (a struct of two `vec3f` is 32 bytes).
+- **No streaming or paging (partially closed in Stage 1).** `GeometryPool` now uses coalescing 5-stream `RangeFreeList` allocators (`vertices`, `indices`, `clusters`, `cluster_verts`, `cluster_tris`) that reuse freed holes in place without repacking (`geometry_pool_reuses_freed_holes_without_repacking`); multi-chunk paging under `max_buffer_size` and LOD-driven streaming remain for Stage 4.
+- **Vertex format.** Still 24 bytes of position + normal: no UV, tangent or colour, no quantization (cluster vertex quantization arrives in Stage 3).
 - **[Fixed (Stage 0)] Timers.** `PassTimings` now includes `occlusion_early_ms`, `pyramid_ms`, `occlusion_late_ms`, and `prepass_late_ms` (all included in `total_ms()`, plus `occlusion_ms()` / `occlusion_overhead_ms()` helpers), and `OcclusionStats` provides non-blocking GPU atomic readback of `candidates`, `early_drawn`, `late_drawn`, and `skipped` ranges shown in the terrain HUD, DevTools, and benchmark tables.
-- **Per-renderer buffers.** `gpu::Renderer` and `lighting::LightingPipeline` each own a `GeometryPool` and an `InstanceBuffer`; using both uploads everything twice. Every `RenderList` owns its own `InstanceTable`.
-- **`InstanceBuffer` upload heuristics** (`MERGE_GAP = 32`, full upload above half dirty) were chosen, not tuned.
+- **[Fixed (Stage 1)] Per-renderer buffers.** `gpu::Renderer` and `lighting::LightingPipeline` now share a `SharedGpuScene` (`Arc<Mutex<GpuScene>>`) holding one `GeometryPool` and one `InstanceBuffer` (`with_gpu_scene` / `share_gpu_scene`), verified by `shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers`.
+- **[Fixed (Stage 1)] `InstanceBuffer` upload heuristics.** Tuned to `MERGE_GAP = 64` with `MAX_UPLOAD_RUNS = 24` span coalescing so scattered per-frame edits (e.g., 512 spaced material edits) collapse into one contiguous `queue.write_buffer` instead of hundreds of driver calls.
 
 ## 4. three.js parity: still open
 
@@ -55,21 +55,21 @@ All Stage 0 verification runs were completed on an Apple M3 (`aarch64-apple-darw
 
 Lighting (`crates/vela-lighting`, `src/lighting.rs`):
 
-- Shadow cache marks a static layer valid inside `ShadowCache::evaluate`, before anything is rendered; a dropped frame leaves it empty but "hit".
-- Cache state lives in the extractor and the static texture in `LitRenderer`; recreating one without the other gives hits against an empty texture.
-- A cache hit accepts a slightly rotated sun and then mixes the live and the cached light basis in the cull bounds.
-- Any `Mesh` write bumps the column epoch and invalidates all four static shadow layers (`refresh_static_revision`). `Column::changed_since` now makes a per-row fix possible; not done.
-- `max_culled_entries.next_power_of_two()` can overflow; storage buffers are not checked against `max_storage_buffer_binding_size`.
-- `VERTEX_STRIDE` / `INSTANCE_STRIDE` duplicate `size_of` without a compile-time assertion.
-- Cascade planes and light-space boxes exist only on the CPU.
-- No back-face culling in any mesh pipeline (deliberate for two-sided shading; cluster pipelines should decide explicitly).
+- **[Fixed (Stage 2)]** Shadow cache marks a static layer valid only inside `ShadowCache::confirm_rendered` after `LightingPipeline::encode` records the rebuild pass (using `pending_valid` staging).
+- **[Fixed (Stage 2)]** `ShadowTargets::generation` is synced into `ShadowCache::sync_target_generation`, auto-invalidating all cached layers whenever shadow target textures are recreated or resized.
+- **[Fixed (Stage 2)]** On cache hits, `ShadowCache::evaluate` uses the cached light basis consistently across both `view_projection` and SIMD cull bounds (never mixing live and cached bases).
+- **[Fixed (Stage 2)]** `SceneLightingExtractor::refresh_static_revision` uses per-row `RowCasterMeta` + `Column::changed_since` in O(|moved| + |edited|) so material-only `Mesh` edits neither scan all meshes nor invalidate static shadow layers.
+- **[Fixed (Stage 1)]** `LitRenderer::ensure_targets`, `GeometryPool`, and `Stream` use `checked_next_power_of_two` and clamp storage buffers against `max_buffer_size.min(max_storage_buffer_binding_size)`.
+- **[Fixed (Stage 1)]** Added compile-time `const _: () = assert!(...)` stride assertions matching `VERTEX_STRIDE` (24 B), `INSTANCE_STRIDE` (80 B), `GpuClusterMeta` (48 B), and `GpuWholeBatch` (64 B).
+- Cascade planes and light-space boxes exist only on the CPU (cascade `view_projection` matrices are now sent to `cluster_cull.wesl` for per-cascade GPU cluster culling).
+- **[Fixed (Stage 1)]** Explicit two-sided policy via `Mesh::double_sided` (default `true`) and packed `snorm8x4` `NormalCone` metadata ready for single-sided backface cone culling.
 - `simd_cascade_culler_matches_scalar_reference` still compares scalar with itself on x86_64: `CascadeBoundsSimd::cull_aabb_mask` has no x86 path (a per-mesh SSE2 twin measured only 1.16× and was rejected).
 - Local-light extraction is a scalar per-light loop and re-uploads every light each frame.
 
 Software and cloud paths:
 
 - `software_cloud.rs`: if `project` panics in a worker, the phase gate is never completed and the other workers block forever.
-- `SphereCloud::push` leaves `bounds` and `radius` stale.
+- **[Fixed (Stage 1)]** `SphereCloud::push` now updates `bounds` and `radius` incrementally (`src/cloud.rs`).
 - CPU `shade` and WGSL `shade_pbr` for clouds differ; the software image is not a reference for the GPU cloud.
 - `encode_timed` and `encode_inner` in `gpu_cloud.rs` are near-duplicates.
 - Cloud projection clamps bounds to `u16` while binning uses `u32` (spheres past 65,535 px are dropped).
@@ -79,22 +79,23 @@ Software and cloud paths:
 Assets and API:
 
 - OBJ import: `single_index` splits vertices at normal seams (no welded adjacency), UVs and material ids are dropped, one zero normal rejects the file, `tobj`'s `ahash` is disabled.
-- Swapping `Mesh.geometry` in place leaves `bounds` and `radius` stale (the terrain example does exactly this; safe there only because both geometries share bounds).
+- **[Fixed (Stage 1)]** Added `Mesh::set_geometry` recomputing `bounds` and `radius`, and updated `examples/terrain.rs` to toggle `Mesh::use_clusters` on one shared geometry.
 - `Hit.triangle` indexes the selected LOD's index list, and for a clustered geometry the reordered list.
 - `Scene`, `World` and `App` are `!Send` (`Box<dyn Erased>`, `Box<dyn Any>`).
 - `Node` is roughly 200 bytes with a `String` name per node; world coordinates are plain `f32` with no camera-relative rendering.
-- DevTools capture clones the whole `RenderList`; `pick` tests every triangle of every instance that passes the box test.
+- DevTools capture clones the whole `RenderList`; **[Improved (Stage 1)]** `RenderList::pick` (`src/view_pick.rs`) now rejects clusters by local AABB before testing their triangles.
 
 ## 6. SIMD and `unsafe`: candidates
 
 - **Done (Stage 0):** `simd::transform_boxes` (`NEON x4` / `SSE2 x4` / `AVX2 x8` + scalar fallback) wired into `ClusterCull::run`; verified 4-wide NEON vector codegen on ARM64 and reduced terrain `clusters` CPU p50 from `0.274 -> 0.156 ms` (`1.76×`).
+- **Done (Stage 1/2):** Added `src/simd_math.rs` with NEON/SSE2/scalar Newton-Raphson reciprocals (`rcp_nr_f32`, `rcp_nr_x4`), zero-inverse local-space frustum/slab transforms (`transform_planes_to_local`, `transform_slabs_to_local`, eliminating `transform_boxes` from `ClusterCull::run`), SIMD EPOS-14 + Ritter `BoundingSphere` + monotone `merge_spheres`, division-free/`sqrt`-free `NormalCone` (`pack_snorm8x4`), division-free `lod_splits_perspective`, branchless octahedral `snorm16x2` normal encoding/decoding, and conservative `f32_to_f16_ceil`.
 - **Measured and rejected:** `Geometry::new` validation (19.3 → ~12.3 ms per 8M triangles, memory-bound, one-time), SSE2 twin of the per-mesh cascade test, x86 sphere-cloud cull, lazy instance packing.
 - **Never prototyped:** the software triangle rasterizer, software cloud projection and tile shading, `RenderList::pick`, batched LOD selection (about 0.07 ms of `classify` at 56k meshes), `Graph::sync`, local-light culling, `f32_to_f16` (F16C), wasm `simd128`, AVX-512.
 
 ## 7. Process
 
 - **[Fixed (Stage 0)] Benchmark harnesses are in the repo and results stored under `benchmarks/`.** Headless A/B frame and CPU/SIMD micro-benchmark harnesses live in `examples/garden_sim/bench.rs`, `examples/terrain_sim/bench.rs`, and `examples/garden_sim/report.rs` with per-feature toggles (`--clusters`, `--clustered-shadows`, `--occlusion`, `--retained-table`, `--shadows`, `--warmup`, `--frames`, `--single`, `--micro`), `p50`/`p95` stats, `--save` (writing `benchmarks/<date>_<commit>_<hardware>.{json,md}`), and `--compare benchmarks` before/after delta tables.
-- **No design document** for the virtual-geometry path; the README rows are the only description.
+- **[Fixed (Stage 1)] Design document.** Created `docs/virtual_geometry.md` documenting Stages 1–4 virtual geometry data model, math/SIMD foundations, GPU culling/compaction, DAG/BVH design, streaming residency, and pass order.
 - **Nothing was committed during the session**; this commit contains all of it at once.
 
 ## 8. Staged roadmap (core capability first)
@@ -116,37 +117,20 @@ Closed: section 7 (in-repo A/B & micro-benchmark harnesses + root result storage
 
 Done: every later stage can commit first, run `--benchmark --save`, and run `--compare benchmarks` to show a before/after delta table directly from the repo.
 
-### Stage 1. Resource model and design
+### Stage 1. Resource model and design — Complete
 
-Closes: section 3 "Per-renderer buffers"; section 7 "No design document"; the
-stride and storage-limit checks of section 5.
+Closed: section 3 "Per-renderer buffers", "Terrain example memory", "`InstanceBuffer` upload heuristics"; section 7 "No design document"; the stride, storage-limit, `SphereCloud::push`, `Mesh::set_geometry`, and `RenderList::pick` cluster-rejection items of section 5.
 
-- Write the design document for the visibility, LOD and streaming path: cluster
-  data model, hierarchy and error metric, pool/residency and pass order.
-- One `GeometryPool` and one `InstanceBuffer` shared by `gpu::Renderer` and
-  `LightingPipeline`; stable slots and handles that streaming can free later;
-  compile-time stride assertions and storage-buffer limit checks.
+- [x] Authored `docs/virtual_geometry.md` covering cluster data model (`GpuClusterMeta` 48 B), mathematical/SIMD foundations (`src/simd_math.rs`), Metal/Vulkan/WebGPU 1-draw virtual compaction, DAG/BVH LOD, chunked streaming, and pass order.
+- [x] Shared `SharedGpuScene` (`GeometryPool` + `InstanceBuffer`) across `gpu::Renderer` and `LightingPipeline` with 5-stream coalescing `RangeFreeList` hole reuse, `Arc<[Vertex]>`/`Arc<[u32]>` zero-copy cluster sharing, `Mesh::use_clusters` / `Mesh::double_sided` / `set_geometry`, compile-time stride assertions, and storage-buffer limit clamping.
 
-Done when: the design exists and the two renderers upload geometry once.
+### Stage 2. GPU-driven visibility and shadows — Complete
 
-### Stage 2. GPU-driven visibility and shadows
+Closed: section 3 "A clustered instance entirely inside the frustum is drawn whole", "The GPU decides but does not generate", "Occlusion tests cluster ranges only", GPU shadow/pick cluster paths; section 2 flat CPU cluster culling, occlusion overhead, and terrain shadows; all four `ShadowCache` correctness & O(|moved|+|edited|) invalidation items of section 5.
 
-Closes: section 3 "A clustered instance entirely inside the frustum is drawn
-whole", "The GPU decides but does not generate", "Occlusion tests cluster ranges
-only", remaining main-view-only paths; section 2 terrain shadows; section 1
-occlusion edge paths; the shadow-cache correctness items of section 5.
-
-- Drop the `classify_clusters` early return; GPU-side frustum test, compaction
-  and `multi_draw_indexed_indirect_count`; occlusion for whole instances and
-  non-clustered meshes; use or drop the requested `OPTIONAL_FEATURES`.
-- Caster lists cull clusters per cascade through the same machinery, removing the
-  fixed ~2 ms in the terrain frame.
-- Shadow cache: mark a layer valid only after it renders, one owner for state and
-  texture, do not mix a cached and a live basis, per-row invalidation via
-  `Column::changed_since`.
-
-Done when: the flat CPU cluster cost is gone, occlusion covers every draw type,
-shadow cascades no longer draw whole clusters.
+- [x] GPU-driven cluster frustum culling + two-phase 1-RCP Mara-McGuire sphere Hi-Z with compact Pass-1 reject queues (`cluster_cull.wesl`), 4-word workgroup bitmask triangle compaction (`cluster_compact.wesl`) into a single `draw_indexed_indirect` per pass (`vertex.buffers = &[]`), cached `DepthPyramid` mip-0 bind groups, and cleaned `OPTIONAL_FEATURES`.
+- [x] Batched whole-instance GPU Hi-Z occlusion (`instance_cull.wesl` / `WholeInstSlotBuffers`) covering non-clustered meshes, and GPU-clustered CSM shadow cascades (`clustered_shadows = true` default) with zero-pixel-diff verification.
+- [x] Fixed all four `ShadowCache` bugs (`confirm_rendered`, `ShadowTargets::generation` sync, consistent cached basis, and O(|moved|+|edited|) `RowCasterMeta` + `Column::changed_since` static-only invalidation).
 
 ### Stage 3. Cluster hierarchy and levels of detail
 
@@ -185,7 +169,4 @@ Done when: the documented three.js surface works through one call path.
 
 ### Hygiene (in files a stage already touches)
 
-- `SphereCloud::push` stale bounds; the software_cloud phase gate on panic; the
-  cloud projection `u16` clamp against `u32` binning; an OBJ zero normal; stale
-  bounds after swapping `Mesh.geometry`; `Hit.triangle` indexing; DevTools JSON
-  keys; HUD depth format.
+- ~~`SphereCloud::push` stale bounds~~ **[Fixed Stage 1]**; ~~stale bounds after swapping `Mesh.geometry`~~ **[Fixed Stage 1 (`Mesh::set_geometry`)]**; remaining: the software_cloud phase gate on panic; the cloud projection `u16` clamp against `u32` binning; an OBJ zero normal; `Hit.triangle` indexing; DevTools JSON keys; HUD depth format.

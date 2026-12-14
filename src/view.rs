@@ -8,7 +8,7 @@ use crate::{
     simd,
     store::{Column, KeyMap},
 };
-use glam::{Affine3A, Mat3A, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::{collections::HashMap, fmt, ops::Range};
 
 #[path = "view_table.rs"]
@@ -253,6 +253,9 @@ pub struct RenderList {
     pub tails: Vec<u32>,
     /// Cluster culling workspace.
     pub cluster_cull: ClusterCull,
+    /// When `true`, clustered meshes are routed directly to GPU cluster culling
+    /// without running CPU `ClusterCull::run` or returning early on wholly-inside boxes.
+    pub gpu_clusters: bool,
     /// SphereCloud key to cloud batch index.
     pub cloud_groups: HashMap<usize, usize>,
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
@@ -586,112 +589,11 @@ impl RenderList {
         }
         Ok(())
     }
-    /// Exact two-sided triangle and analytical sphere picking in normalized device
-    /// coordinates (Y up). The ray is clipped to the camera range and uses the selected LOD.
-    pub fn pick(&self, ndc: Vec2) -> Option<Hit> {
-        if !ndc.is_finite()
-            || ndc.abs().max_element() > 1.
-            || (self.objects.is_empty() && self.cloud_objects.is_empty())
-        {
-            return None;
-        }
-        let inverse = self.clip.inverse();
-        let start = inverse.project_point3(ndc.extend(1.));
-        let ray = inverse.project_point3(ndc.extend(0.)) - start;
-        let mut best = 1.;
-        let mut hit = None;
-        for b in &self.batches {
-            let vertices = b.geometry.vertices();
-            for index in b.instances.clone() {
-                let inv = self.instances[index as usize].world().inverse();
-                let o = inv.transform_point3(start);
-                let d = inv.transform_vector3(ray);
-                let bounds = b.geometry.bounds();
-                // Slab test before the triangle walk, including axis-parallel rays.
-                let p = o - bounds.center;
-                if !intersects(p, d, bounds.half_size, best) {
-                    continue;
-                }
-                for (triangle, ids) in b.geometry.indices().as_chunks::<3>().0.iter().enumerate() {
-                    let [a, b, c] = ids.map(|i| Vec3::from(vertices[i as usize].position));
-                    let (e1, e2) = (b - a, c - a);
-                    let h = d.cross(e2);
-                    let det = e1.dot(h);
-                    if det == 0. {
-                        continue;
-                    }
-                    let s = o - a;
-                    let u = s.dot(h) / det;
-                    if !(0.0..=1.0).contains(&u) {
-                        continue;
-                    }
-                    let q = s.cross(e1);
-                    let v = d.dot(q) / det;
-                    if v < 0. || u + v > 1. {
-                        continue;
-                    }
-                    let t = e2.dot(q) / det;
-                    if t >= 0. && t < best {
-                        best = t;
-                        hit = Some(Hit {
-                            object: self.objects[index as usize],
-                            triangle,
-                            position: start + t * ray,
-                            barycentric: Vec3::new(1. - u - v, u, v),
-                            cloud_sphere: None,
-                        })
-                    }
-                }
-            }
-        }
-        for b in &self.cloud_batches {
-            let data = &b.cloud.data;
-            let b_center = data.bounds.center;
-            let b_rad = data.radius;
-            let b_rad2 = b_rad * b_rad;
-            for index in b.instances.clone() {
-                let inst = self.cloud_instances[index as usize];
-                let (o_local, d_local) = inst.inverse_ray(start, ray);
-                if b_rad > 0.0 {
-                    let inside = (o_local - b_center).length_squared() <= b_rad2;
-                    if !inside
-                        && cloud::intersect_sphere(o_local, d_local, b_center, b_rad, best)
-                            .is_none()
-                    {
-                        continue;
-                    }
-                }
-                for (idx, s) in data.spheres.iter().enumerate() {
-                    let r = s.core_radius();
-                    if let Some(t) =
-                        cloud::intersect_sphere(o_local, d_local, s.center_vec(), r, best)
-                    {
-                        best = t;
-                        let w_center = inst.transform_point(s.center_vec());
-                        let w_radius = r * inst.scale().abs();
-                        hit = Some(Hit {
-                            object: self.cloud_objects[index as usize],
-                            triangle: idx,
-                            position: start + t * ray,
-                            barycentric: Vec3::X,
-                            cloud_sphere: Some((w_center, w_radius)),
-                        });
-                    }
-                }
-            }
-        }
-        hit
-    }
 }
-#[derive(Clone, Copy, Debug)]
-pub struct Hit {
-    pub object: Object,
-    pub triangle: usize,
-    pub position: Vec3,
-    pub barycentric: Vec3,
-    /// `Some((world_center, world_radius))` when this hit struck a [`SphereCloud`] primitive.
-    pub cloud_sphere: Option<(Vec3, f32)>,
-}
+
+#[path = "view_pick.rs"]
+pub mod pick;
+pub use pick::{Hit, intersects};
 
 /// Camera state shared by mesh classification and LOD selection.
 pub struct MeshExtractCtx<'a> {
@@ -752,18 +654,22 @@ impl RenderList {
     ) {
         let bounds = self.table.bounds(row);
         let (center, half) = (bounds.center.to_array(), bounds.half_size.to_array());
-        if simd::box_inside_planes(&ctx.planes, center, half) {
+        if self.cluster_group == 0 && simd::box_inside_planes(&ctx.planes, center, half) {
             return;
         }
         let instance = self.visible.len() as u32;
         self.stats.clusters += clusters.len();
-        self.stats.clusters_visible += self.cluster_cull.run(&ctx.planes, world, clusters);
+        let mesh_bounds = self.batches[batch].geometry.bounds();
+        self.stats.clusters_visible +=
+            self.cluster_cull
+                .run_bounded(&ctx.planes, world, mesh_bounds, clusters);
         let (draws, triangles) = (&mut self.clusters, &mut self.stats.triangles);
         let (group, boxes, cull) = (
             self.cluster_group as usize,
             &mut self.cluster_boxes,
             &self.cluster_cull,
         );
+        let local_boxes = clusters.boxes();
         // Corners of the range being grown, and the group of clusters it belongs to.
         let (mut low, mut high, mut current) = (Vec3::ZERO, Vec3::ZERO, usize::MAX);
         simd::for_each_bit(&cull.mask, |cluster| {
@@ -793,8 +699,13 @@ impl RenderList {
                 return;
             }
             current = cluster / group;
-            let center = Vec3::new(cull.cx[cluster], cull.cy[cluster], cull.cz[cluster]);
-            let half = Vec3::new(cull.hx[cluster], cull.hy[cluster], cull.hz[cluster]);
+            let (wc, wh) = simd::transform_box(
+                world,
+                local_boxes.center(cluster),
+                local_boxes.half(cluster),
+            );
+            let center = Vec3::from(wc);
+            let half = Vec3::from(wh);
             if grown {
                 (low, high) = (low.min(center - half), high.max(center + half));
             } else {
@@ -851,11 +762,18 @@ impl RenderList {
                 last = (key, b, g.clusters().is_some());
                 (b, last.2)
             };
-            if clustered
-                && let Some(clusters) = g.clusters()
-                && let Some(world) = ctx.worlds.get(id.index())
-            {
-                self.classify_clusters(ctx, (clusters, world), row, batch);
+            if clustered && mesh.use_clusters {
+                if self.gpu_clusters {
+                    if let Some(clusters) = g.clusters() {
+                        self.stats.clusters += clusters.len();
+                    }
+                    self.partial.push(self.visible.len() as u32);
+                    self.batches[batch].clustered += 1;
+                } else if let Some(clusters) = g.clusters()
+                    && let Some(world) = ctx.worlds.get(id.index())
+                {
+                    self.classify_clusters(ctx, (clusters, world), row, batch);
+                }
             }
             self.batches[batch].instances.end += 1;
             self.visible.push((batch, row));
@@ -895,26 +813,6 @@ pub fn select_mesh_lod<'a>(
 /// as the batched [`simd::cull_boxes`] on every CPU.
 pub fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {
     simd::box_in_planes(planes, b.center.to_array(), b.half_size.to_array())
-}
-/// Slab test of the ray `p + t·d`, `t` in `[0, far]`, against a centered box of half size `h`.
-pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
-    let mut near = 0_f32;
-    for i in 0..3 {
-        if d[i] == 0. {
-            if p[i].abs() > h[i] {
-                return false;
-            }
-            continue;
-        }
-        let a = (-h[i] - p[i]) / d[i];
-        let b = (h[i] - p[i]) / d[i];
-        near = near.max(a.min(b));
-        far = far.min(a.max(b));
-        if near > far {
-            return false;
-        }
-    }
-    true
 }
 /// Upper bound of the largest singular value: sqrt(min(Gershgorin row sum of MᵀM,
 /// Frobenius²)). Exact for rotation × axis scale; never above the Frobenius norm.

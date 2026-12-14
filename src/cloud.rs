@@ -535,7 +535,24 @@ impl SphereCloud {
         self.data.lod_density
     }
     pub fn push(&mut self, sphere: Sphere) -> &mut Self {
-        Arc::make_mut(&mut self.data).spheres.push(sphere);
+        let d = Arc::make_mut(&mut self.data);
+        let was_empty = d.spheres.is_empty();
+        d.spheres.push(sphere);
+        let c = sphere.center_vec();
+        let r = sphere.outer_radius();
+        let sb = Bounds {
+            center: c,
+            half_size: Vec3::splat(r),
+        };
+        if was_empty {
+            d.bounds = sb;
+            d.radius = r;
+        } else {
+            let new_bounds = d.bounds.union(sb);
+            let shift = (new_bounds.center - d.bounds.center).length();
+            d.radius = (d.radius + shift).max((c - new_bounds.center).length() + r);
+            d.bounds = new_bounds;
+        }
         self
     }
     pub fn recompute_bounds(&mut self) -> Bounds {

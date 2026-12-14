@@ -1,10 +1,9 @@
 //! Clusters: a geometry cut into small runs of neighbouring triangles, each with
-//! its own box, so a large mesh that is only partly in view draws only the parts
-//! that are. A cluster is an index range of its geometry and goes through the
-//! same pipelines as a whole mesh: the first step of GPU-driven virtual geometry.
+//! its own box, bounding sphere, normal cone, and local vertex/triangle index table
+//! for GPU-driven culling and virtual-cluster indexed compaction.
 use crate::{
-    geometry::{Data, Geometry, GeometryError},
-    simd::{self, Boxes, BoxesMut},
+    geometry::{Bounds, Data, Geometry, GeometryError},
+    simd::{self, BoundingSphere, Boxes, compute_normal_cone, compute_sphere_epos14},
 };
 use glam::{Affine3A, Vec3, Vec4};
 use std::sync::Arc;
@@ -12,12 +11,34 @@ use std::sync::Arc;
 /// A cluster size for [`crate::geometry::Mesh::with_clusters`] callers that have no better number.
 pub const CLUSTER_TRIANGLES: u32 = 128;
 
-/// Clusters per range when a view prepares ranges for GPU occlusion culling
+/// Maximum triangles in one GPU virtual-cluster descriptor (`128 * 3 = 384 < 512 = 2^9` local verts).
+pub const MAX_GPU_CLUSTER_TRIANGLES: usize = 128;
+
+/// Clusters per range when a CPU view prepares ranges for legacy GPU occlusion culling
 /// (see [`crate::view::RenderList::cluster_group`]): about two thousand triangles
 /// that are hidden or shown together.
 pub const OCCLUSION_GROUP: u32 = 16;
 
-/// Index ranges of one geometry and their object-space boxes as parallel streams.
+/// GPU-ready descriptor for one virtual cluster (`<= 128` triangles, `<= 512` local vertices).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuClusterDesc {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub half: [f32; 3],
+    /// Packed `snorm8x4` normal cone (`0x7F00_0000` disables backface cone culling).
+    pub cone: u32,
+    /// Offset into [`Clusters::local_verts`].
+    pub vert_offset: u32,
+    /// Number of unique local vertices (`1..=384`).
+    pub vert_count: u32,
+    /// Offset into [`Clusters::local_tris`].
+    pub tri_offset: u32,
+    /// Number of triangles (`1..=128`).
+    pub tri_count: u32,
+}
+
+/// Index ranges of one geometry and their object-space boxes as parallel streams,
+/// plus GPU-ready tight spheres, normal cones, and cluster-local vertex/triangle tables.
 #[derive(Default, Debug)]
 pub struct Clusters {
     /// First index and index count of every cluster.
@@ -28,9 +49,22 @@ pub struct Clusters {
     pub hx: Vec<f32>,
     pub hy: Vec<f32>,
     pub hz: Vec<f32>,
+    /// Tight EPOS-14 + Ritter bounding sphere per cluster.
+    pub spheres: Vec<BoundingSphere>,
+    /// Packed `snorm8x4` normal cone per cluster.
+    pub cones: Vec<u32>,
+    /// Concatenated unique mesh vertex indices (`0..mesh_verts`) for each GPU cluster.
+    pub local_verts: Vec<u32>,
+    /// Packed triangles (`v0 | (v1 << 9) | (v2 << 18)`) indexing into each GPU cluster's local vertices.
+    pub local_tris: Vec<u32>,
+    /// GPU virtual-cluster descriptors (1:1 with `ranges` when `max_triangles <= 128`).
+    pub gpu_clusters: Vec<GpuClusterDesc>,
 }
 impl Clusters {
     pub fn with_capacity(count: usize) -> Self {
+        Self::with_capacities(count, 0)
+    }
+    pub fn with_capacities(count: usize, total_tris: usize) -> Self {
         Self {
             ranges: Vec::with_capacity(count),
             cx: Vec::with_capacity(count),
@@ -39,6 +73,11 @@ impl Clusters {
             hx: Vec::with_capacity(count),
             hy: Vec::with_capacity(count),
             hz: Vec::with_capacity(count),
+            spheres: Vec::with_capacity(count),
+            cones: Vec::with_capacity(count),
+            local_verts: Vec::with_capacity(total_tris.saturating_mul(2).max(count)),
+            local_tris: Vec::with_capacity(total_tris),
+            gpu_clusters: Vec::with_capacity(count),
         }
     }
     pub fn len(&self) -> usize {
@@ -58,6 +97,7 @@ impl Clusters {
         }
     }
 }
+
 /// Reorder `triangles` (center, triangle number) so that every run of `run`
 /// consecutive entries is compact in space: split at the median of the longest
 /// axis, at a multiple of `run`, and recurse into both halves.
@@ -88,10 +128,108 @@ pub fn partition(triangles: &mut [(Vec3, u32)], run: usize) {
         pending.push(high);
     }
 }
+
+/// Build one GPU virtual-cluster descriptor (`<= 128` triangles) using an O(1) stamp remap table.
+pub struct ClusterPackState<'a> {
+    pub vertices: &'a [crate::geometry::Vertex],
+    pub triangles: &'a [[u32; 3]],
+    pub vert_stamp: Vec<u32>,
+    pub vert_local: Vec<u16>,
+    pub stamp: u32,
+    pub scratch_pts: Vec<[f32; 3]>,
+    pub scratch_tris: Vec<[[f32; 3]; 3]>,
+    pub scratch_vns: Vec<[[f32; 3]; 3]>,
+}
+
+impl<'a> ClusterPackState<'a> {
+    pub fn new(vertices: &'a [crate::geometry::Vertex], triangles: &'a [[u32; 3]]) -> Self {
+        Self {
+            vertices,
+            triangles,
+            vert_stamp: vec![0u32; vertices.len()],
+            vert_local: vec![0u16; vertices.len()],
+            stamp: 0,
+            scratch_pts: Vec::with_capacity(MAX_GPU_CLUSTER_TRIANGLES * 3),
+            scratch_tris: Vec::with_capacity(MAX_GPU_CLUSTER_TRIANGLES),
+            scratch_vns: Vec::with_capacity(MAX_GPU_CLUSTER_TRIANGLES),
+        }
+    }
+
+    pub fn pack_gpu_cluster(
+        &mut self,
+        run: &[(Vec3, u32)],
+        clusters: &mut Clusters,
+    ) -> (BoundingSphere, u32) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.vert_stamp.fill(0);
+            self.stamp = 1;
+        }
+        let stamp = self.stamp;
+        let vert_offset = clusters.local_verts.len() as u32;
+        let tri_offset = clusters.local_tris.len() as u32;
+        let mut local_count = 0u32;
+        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        self.scratch_pts.clear();
+        self.scratch_tris.clear();
+        self.scratch_vns.clear();
+
+        for &(_, tri_id) in run {
+            let tri = self.triangles[tri_id as usize];
+            let mut lv = [0u32; 3];
+            let mut tp = [[0.0_f32; 3]; 3];
+            let mut tn = [[0.0_f32; 3]; 3];
+            for k in 0..3 {
+                let gi = tri[k] as usize;
+                let v = self.vertices[gi];
+                tp[k] = v.position;
+                tn[k] = v.normal;
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+                if self.vert_stamp[gi] != stamp {
+                    self.vert_stamp[gi] = stamp;
+                    self.vert_local[gi] = local_count as u16;
+                    clusters.local_verts.push(tri[k]);
+                    self.scratch_pts.push(v.position);
+                    local_count += 1;
+                }
+                lv[k] = u32::from(self.vert_local[gi]);
+            }
+            clusters
+                .local_tris
+                .push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
+            self.scratch_tris.push(tp);
+            self.scratch_vns.push(tn);
+        }
+
+        let sphere = compute_sphere_epos14(&self.scratch_pts);
+        let cone = compute_normal_cone(&self.scratch_tris, Some(&self.scratch_vns)).pack_snorm8x4();
+        let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
+        let mut box_r2 = 0.0_f32;
+        for &p in &self.scratch_pts {
+            box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());
+        }
+        let box_radius = box_r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+        clusters.gpu_clusters.push(GpuClusterDesc {
+            center: center.to_array(),
+            radius: box_radius,
+            half: half.to_array(),
+            cone,
+            vert_offset,
+            vert_count: local_count,
+            tri_offset,
+            tri_count: run.len() as u32,
+        });
+        (sphere, cone)
+    }
+}
+
 impl Geometry {
     /// The same triangles reordered so that neighbours in the index list are
     /// neighbours in space, with that order cut into clusters of at most
-    /// `max_triangles` (at least one) with small boxes. Vertices are shared, not moved.
+    /// `max_triangles` (at least one) with tight boxes, spheres, normal cones,
+    /// and GPU local vertex/triangle tables. Shares the vertex buffer zero-copy.
     pub fn clustered(&self, max_triangles: u32) -> Result<Self, GeometryError> {
         if max_triangles == 0 {
             return Err(GeometryError::InvalidDimension);
@@ -99,21 +237,24 @@ impl Geometry {
         let vertices = self.vertices();
         let corner = |i: u32| Vec3::from(vertices[i as usize].position);
         let triangles = self.indices().as_chunks::<3>().0;
-        let mut order: Vec<(Vec3, u32)> = triangles
-            .iter()
-            .zip(0u32..)
-            .map(|(t, i)| ((corner(t[0]) + corner(t[1]) + corner(t[2])) / 3., i))
-            .collect();
+        let mut order: Vec<(Vec3, u32)> = Vec::with_capacity(triangles.len());
+        for (i, t) in triangles.iter().enumerate() {
+            order.push(((corner(t[0]) + corner(t[1]) + corner(t[2])) / 3., i as u32));
+        }
         partition(&mut order, max_triangles as usize);
         let mut indices = Vec::with_capacity(self.indices().len());
-        let mut clusters = Clusters::with_capacity(order.len().div_ceil(max_triangles as usize));
+        let cluster_count = order.len().div_ceil(max_triangles as usize);
+        let mut clusters = Clusters::with_capacities(cluster_count, triangles.len());
+        let mut pack = ClusterPackState::new(vertices, triangles);
+
         for run in order.chunks(max_triangles as usize) {
             let first = indices.len() as u32;
             let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
             for &(_, triangle) in run {
                 for &i in &triangles[triangle as usize] {
-                    min = min.min(corner(i));
-                    max = max.max(corner(i));
+                    let p = corner(i);
+                    min = min.min(p);
+                    max = max.max(p);
                     indices.push(i);
                 }
             }
@@ -125,10 +266,32 @@ impl Geometry {
             clusters.hx.push(half.x);
             clusters.hy.push(half.y);
             clusters.hz.push(half.z);
+
+            if run.len() <= MAX_GPU_CLUSTER_TRIANGLES {
+                let (sphere, cone) = pack.pack_gpu_cluster(run, &mut clusters);
+                clusters.spheres.push(sphere);
+                clusters.cones.push(cone);
+            } else {
+                let mut merged = BoundingSphere::new(center, 0.0);
+                let mut first_sub = true;
+                for sub in run.chunks(MAX_GPU_CLUSTER_TRIANGLES) {
+                    let (s, _) = pack.pack_gpu_cluster(sub, &mut clusters);
+                    merged = if first_sub {
+                        first_sub = false;
+                        s
+                    } else {
+                        simd::merge_spheres(merged, s)
+                    };
+                }
+                clusters.spheres.push(merged);
+                clusters
+                    .cones
+                    .push(simd::NormalCone::UNCULLABLE.pack_snorm8x4());
+            }
         }
         Ok(Self(Arc::new(Data {
-            vertices: vertices.to_vec(),
-            indices,
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::from(indices),
             bounds: self.bounds(),
             clusters: Some(clusters),
         })))
@@ -138,7 +301,7 @@ impl Geometry {
 /// Reusable workspace for culling the clusters of one instance.
 #[derive(Default)]
 pub struct ClusterCull {
-    /// World boxes of the clusters of the last instance.
+    /// World boxes of the clusters of the last instance (retained for microbenchmarks/compat).
     pub cx: Vec<f32>,
     pub cy: Vec<f32>,
     pub cz: Vec<f32>,
@@ -160,40 +323,29 @@ impl ClusterCull {
             mask: Vec::with_capacity(count.div_ceil(64)),
         }
     }
-    /// Move every cluster box of an instance into the world and cull it against
-    /// six inward planes with the batched kernel. Returns the clusters in view.
+    /// Transform the six frustum planes once into instance local space (`M^T n_W`) and
+    /// cull every cluster box in place with zero per-cluster box transforms or scratch writes.
     pub fn run(&mut self, planes: &[Vec4; 6], world: &Affine3A, clusters: &Clusters) -> usize {
-        let n = clusters.len();
-        for stream in [
-            &mut self.cx,
-            &mut self.cy,
-            &mut self.cz,
-            &mut self.hx,
-            &mut self.hy,
-            &mut self.hz,
-        ] {
-            stream.resize(n, 0.);
+        let local_planes = simd::transform_planes_to_local(planes, world);
+        simd::cull_boxes(&local_planes, clusters.boxes(), &mut self.mask)
+    }
+    /// Same as [`ClusterCull::run`], with an `O(1)` trivial-accept fast path when
+    /// `mesh_bounds` lies wholly inside the local frustum planes (`O(n / 64)` bit-fill).
+    pub fn run_bounded(
+        &mut self,
+        planes: &[Vec4; 6],
+        world: &Affine3A,
+        mesh_bounds: Bounds,
+        clusters: &Clusters,
+    ) -> usize {
+        let local_planes = simd::transform_planes_to_local(planes, world);
+        if simd::box_inside_planes(
+            &local_planes,
+            mesh_bounds.center.to_array(),
+            mesh_bounds.half_size.to_array(),
+        ) {
+            return simd::fill_all_visible(&mut self.mask, clusters.len());
         }
-        simd::transform_boxes(
-            world,
-            clusters.boxes(),
-            BoxesMut {
-                cx: &mut self.cx,
-                cy: &mut self.cy,
-                cz: &mut self.cz,
-                hx: &mut self.hx,
-                hy: &mut self.hy,
-                hz: &mut self.hz,
-            },
-        );
-        let boxes = Boxes {
-            cx: &self.cx,
-            cy: &self.cy,
-            cz: &self.cz,
-            hx: &self.hx,
-            hy: &self.hy,
-            hz: &self.hz,
-        };
-        simd::cull_boxes(planes, boxes, &mut self.mask)
+        simd::cull_boxes(&local_planes, clusters.boxes(), &mut self.mask)
     }
 }

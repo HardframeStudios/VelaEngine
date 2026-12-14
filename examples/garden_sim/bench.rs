@@ -292,7 +292,7 @@ pub fn measure_row(
         visible_meshes: demo.view.instances().len(),
         total_meshes: st.considered,
         triangles: st.triangles,
-        uploaded_bytes: demo.pipeline.instances.uploaded_bytes,
+        uploaded_bytes: demo.pipeline.uploaded_bytes,
         clusters_visible: st.clusters_visible,
         clusters_total: st.clusters,
         cluster_ranges: demo.view.clusters.len(),

@@ -646,35 +646,17 @@ fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
             transform.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-0.1);
             pipeline.render(&queue, &mut scene, camera, &view)?;
             shots.push(read_pixels(&device, &queue, &texture)?);
-            let Some(occlusion) = &pipeline.renderer.occlusion else {
+            if pipeline.renderer.occlusion.is_none() {
                 continue;
-            };
-            let (draws, count) = (
-                occlusion.draws.as_ref().context("draws")?,
-                occlusion.count as usize,
-            );
-            assert_eq!(count, pipeline.list.clusters.len());
-            assert_eq!(count, pipeline.list.cluster_boxes.len());
-            let mut shown = vec![0u32; count];
-            for buffer in draws {
-                let staging = device.create_buffer(&w::BufferDescriptor {
-                    label: None,
-                    size: count as u64 * 20,
-                    usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut encoder = device.create_command_encoder(&Default::default());
-                encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, count as u64 * 20);
-                queue.submit([encoder.finish()]);
-                staging.slice(..).map_async(w::MapMode::Read, |_| ());
-                device.poll(w::PollType::wait_indefinitely())?;
-                let bytes = staging.slice(..).get_mapped_range()?;
-                for (slot, draw) in shown.iter_mut().zip(bytes.chunks(20)) {
-                    *slot += u32::from_le_bytes([draw[4], draw[5], draw[6], draw[7]]);
-                }
             }
-            assert!(shown.iter().all(|&n| n <= 1), "no range is drawn twice");
-            skipped.push((count, shown.iter().filter(|&&n| n == 0).count()));
+            device.poll(w::PollType::wait_indefinitely())?;
+            let stats = pipeline.renderer.poll_occlusion_stats();
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates,
+                "exact cluster/instance occlusion accounting"
+            );
+            skipped.push((stats.candidates as usize, stats.skipped as usize));
         }
     }
     for (i, (plain, culled)) in frames[0].iter().zip(&frames[1]).enumerate() {
@@ -871,5 +853,228 @@ fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
             "no-INDIRECT_FIRST_INSTANCE fallback matches reference"
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers() -> Result<()> {
+    use vela::lighting::LightingPipeline;
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let shared = gpu::GpuScene::shared(&device);
+    let mut forward = gpu::Renderer::with_gpu_scene(&device, format, 128, shared.clone());
+    let mut lit =
+        LightingPipeline::with_gpu_scene(&device, &queue, format, 128, 96, 128, shared.clone());
+
+    let mut scene = Scene::new();
+    scene
+        .add("sun")
+        .at(1., 3., 2.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    let box_geom = Geometry::box_geometry(2., 2., 2.)?.clustered(8)?;
+    scene
+        .add("cube")
+        .at(0., 0., -6.)
+        .with(Mesh::new(box_geom.clone(), 0xcc8844));
+    let camera = scene
+        .add("camera")
+        .at(0., 1., 0.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+    let mut view = RenderList::new();
+    view.capture(&mut scene, camera, 128, 96)?;
+    let light = vela::view::Light::from_scene(&scene);
+    forward.prepare(&queue, &view, light, None)?;
+    let first_bytes = forward.uploaded_bytes;
+    assert!(first_bytes > 0);
+    let slot_after_forward = {
+        let gpu = gpu::lock_scene(&shared);
+        assert!(gpu.pool.slot(box_geom.key()).is_some());
+        gpu.pool.generation
+    };
+
+    let mut extractor = vela::lighting::SceneLightingExtractor::new();
+    let sun = vela::lighting::sun_from_light(light, lit.sun_radius);
+    let settings = lit.settings;
+    extractor.extract(&scene, &view, sun, &settings, 128, 96);
+    lit.prepare(&queue, &view, &mut extractor, sun, settings, [128, 96])?;
+    assert_eq!(
+        lit.uploaded_bytes, 0,
+        "shared InstanceBuffer skips re-upload on unchanged RenderList"
+    );
+    let gen_after_lit = gpu::lock_scene(&shared).pool.generation;
+    assert_eq!(gen_after_lit, slot_after_forward);
+    Ok(())
+}
+
+#[test]
+fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let mut pool = GeometryPool::with_capacity(&device, 1024, 4096);
+    let keep = Geometry::box_geometry(1., 1., 1.)?.clustered(8)?;
+    let temp = Geometry::sphere_geometry(1., 12, 8)?.clustered(16)?;
+    let tail = Geometry::box_geometry(2., 2., 2.)?.clustered(8)?;
+    pool.ensure(&device, &queue, &keep)?;
+    pool.ensure(&device, &queue, &temp)?;
+    let temp_slot = pool.slot(temp.key()).context("temp slot")?.clone();
+    pool.ensure(&device, &queue, &tail)?;
+    let gen_before = pool.generation;
+    let vlen_before = pool.vertex_len;
+    drop(temp);
+    pool.release_dead();
+    let replacement = Geometry::sphere_geometry(0.8, 12, 8)?.clustered(16)?;
+    pool.ensure(&device, &queue, &replacement)?;
+    let rep_slot = pool.slot(replacement.key()).context("rep slot")?.clone();
+    assert_eq!(
+        rep_slot.base_vertex, temp_slot.base_vertex,
+        "freed vertex hole reused in place"
+    );
+    assert_eq!(
+        rep_slot.first_index, temp_slot.first_index,
+        "freed index hole reused in place"
+    );
+    assert_eq!(
+        rep_slot.cluster_offset, temp_slot.cluster_offset,
+        "freed cluster hole reused in place"
+    );
+    assert_eq!(pool.vertex_len, vlen_before, "bump cursor did not grow");
+    assert_eq!(
+        pool.generation, gen_before,
+        "no pool repack or reallocation"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x203040);
+    scene
+        .add("sun")
+        .at(2., 4., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    let wall = Geometry::box_geometry(60., 40., 1.)?;
+    scene
+        .add("wall")
+        .at(0., 0., -8.)
+        .with(Mesh::new(wall, 0xb0b0b0));
+    let cube = Geometry::box_geometry(1.5, 1.5, 1.5)?;
+    for i in 0..24 {
+        let x = ((i % 6) as f32 - 2.5) * 3.0;
+        let y = ((i / 6) as f32 - 1.5) * 3.0;
+        scene
+            .add("hidden")
+            .at(x, y, -25.0)
+            .with(Mesh::new(cube.clone(), 0xd06040));
+    }
+    scene
+        .add("visible_front")
+        .at(-1.0, 0.0, -4.0)
+        .with(Mesh::new(cube, 0x40c080));
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 2.)
+        .with(Camera::perspective(55., 0.2, 200.))
+        .id();
+
+    let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    culled.renderer.occlusion = Some(Occlusion::new(&device));
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+
+    for frame in 0..2 {
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let stats = culled.renderer.poll_occlusion_stats();
+        assert_eq!(
+            stats.early_drawn + stats.late_drawn + stats.skipped,
+            stats.candidates
+        );
+        let px_a = read_pixels(&device, &queue, &tex_a)?;
+        let px_b = read_pixels(&device, &queue, &tex_b)?;
+        assert!(
+            px_a == px_b,
+            "frame {frame}: whole-instance occlusion pixels match"
+        );
+        if frame == 1 && culled.supports_gpu_cull() {
+            assert!(
+                stats.candidates >= 24 && stats.skipped >= 20,
+                "expected hidden cubes behind wall to be skipped: {stats:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn clustered_csm_shadows_match_unclustered_shadows() -> Result<()> {
+    use vela::lighting::LightingPipeline;
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let ridge = Geometry::surface(48, 48, |u, v| {
+        let (x, z) = ((u - 0.5) * 40., (v - 0.5) * 40.);
+        let y = 3.0 * (x * 0.25).sin() * (z * 0.25).cos();
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?
+    .clustered(32)?;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x305070);
+    scene
+        .add("sun")
+        .at(3., 5., 2.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    let ground_id = scene
+        .add("ground")
+        .with(Mesh::new(ridge, 0x709050).as_static())
+        .id();
+    let camera = scene
+        .add("camera")
+        .at(0., 12., 24.)
+        .with(Camera::perspective(50., 0.2, 200.))
+        .id();
+    scene.transform_mut(camera)?.rotation = Quat::from_rotation_x(-0.35);
+
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+    let mut clustered_pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    clustered_pipe.settings.clustered_shadows = true;
+    clustered_pipe.render(&queue, &mut scene, camera, &view_a)?;
+    let px_clustered = read_pixels(&device, &queue, &tex_a)?;
+
+    scene
+        .get_mut::<Mesh>(ground_id)
+        .context("mesh")?
+        .use_clusters = false;
+    let mut whole_pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    whole_pipe.settings.clustered_shadows = false;
+    whole_pipe.render(&queue, &mut scene, camera, &view_b)?;
+    let px_whole = read_pixels(&device, &queue, &tex_b)?;
+
+    assert!(
+        px_clustered == px_whole,
+        "clustered CSM shadow rendering matches unclustered whole-mesh shadows"
+    );
     Ok(())
 }

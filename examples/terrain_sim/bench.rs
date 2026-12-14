@@ -366,7 +366,7 @@ pub fn run_cluster_micro(demo: &TerrainDemo) -> Vec<ClusterMicroRow> {
         Vec3::new(12.0, -4.0, 7.0),
     );
     let mut rows = Vec::with_capacity(3);
-    if let Some(real) = demo.clusters.clusters() {
+    if let Some(real) = demo.geometry.clusters() {
         rows.push(bench_cluster_count(real, &planes, &world));
     }
     let synth_62k = synthetic_clusters(62_500);
@@ -503,8 +503,8 @@ pub fn terrain_payload(
         })
         .collect();
     json!({
-        "triangles": demo.whole.indices().len() / 3,
-        "clusters": demo.clusters.clusters().map_or(0, |c| c.len()),
+        "triangles": demo.geometry.indices().len() / 3,
+        "clusters": demo.geometry.clusters().map_or(0, |c| c.len()),
         "cluster_triangles": demo.opts.cluster_triangles,
         "shadows": demo.opts.shadows,
         "modes": mode_vals,
@@ -568,8 +568,8 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         "Vela Terrain Benchmark | {} ({:?}) | {WIDTH}x{HEIGHT} | Warmup: {warmup} | Frames: {frames} | {} tris, {} clusters of <= {} | Shadows: {} | SIMD: {}",
         info.name,
         info.backend,
-        demo.whole.indices().len() / 3,
-        demo.clusters.clusters().map_or(0, |c| c.len()),
+        demo.geometry.indices().len() / 3,
+        demo.geometry.clusters().map_or(0, |c| c.len()),
         demo.opts.cluster_triangles,
         if demo.opts.shadows { "ON" } else { "OFF" },
         simd::level().name(),

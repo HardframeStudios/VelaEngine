@@ -215,19 +215,48 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     let p1 = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c1);
     assert_eq!(p1.frame_misses, 4);
     assert_eq!(p1.frame_hits, 0);
-    cache.record_composite_state(4, 0);
 
-    // Same pose & revision -> 4/4 hits and all 4 composites clean (0 GPU shadow work).
+    // Bug 1 regression: without `confirm_rendered` (dropped frame), layers stay invalid!
+    let mut c_drop = build_cascades(&input, sun, &cfg);
+    let p_drop = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c_drop);
+    assert_eq!(p_drop.frame_misses, 4);
+    assert_eq!(p_drop.frame_hits, 0);
+
+    // After GPU shadow encoding confirms static layers, next identical frame gets 4/4 hits.
+    cache.confirm_rendered(p_drop.rebuild_static_mask, 1);
+    cache.record_composite_state(4, 0);
     let mut c2 = build_cascades(&input, sun, &cfg);
     let p2 = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c2);
     assert_eq!(p2.frame_hits, 4);
     assert_eq!(p2.rebuild_static_mask, 0);
     assert_eq!(p2.composite_clean_mask, 0x0F);
 
+    // Bug 3 regression: tiny sun rotation inside `sun_cos_epsilon` must keep one consistent basis
+    // across `cascades.basis` and every slice (never mixing live and cached light bases).
+    let tiny_sun = (sun + Vec3::new(0.001, 0.0, 0.0)).normalize();
+    assert!(tiny_sun.dot(sun) >= cache_cfg.sun_cos_epsilon);
+    let mut c_tiny = build_cascades(&input, tiny_sun, &cfg);
+    let p_tiny = cache.evaluate(&cache_cfg, &cfg, tiny_sun, 1, &mut c_tiny);
+    assert_eq!(p_tiny.frame_hits, 4);
+    for sl in c_tiny.slices.iter().take(c_tiny.count) {
+        assert_eq!(
+            sl.basis, c_tiny.basis,
+            "cached basis must match cascades.basis"
+        );
+    }
+
+    // Bug 2 regression: target texture recreation/resize bumps generation and invalidates cache.
+    cache.sync_target_generation(2);
+    let mut c_gen = build_cascades(&input, sun, &cfg);
+    let p_gen = cache.evaluate(&cache_cfg, &cfg, sun, 1, &mut c_gen);
+    assert_eq!(p_gen.frame_misses, 4);
+    cache.confirm_rendered(p_gen.rebuild_static_mask, 2);
+
     // Static revision bump invalidates all 4 cascades.
     let mut c3 = build_cascades(&input, sun, &cfg);
     let p3 = cache.evaluate(&cache_cfg, &cfg, sun, 2, &mut c3);
     assert_eq!(p3.frame_misses, 4);
+    cache.confirm_rendered(p3.rebuild_static_mask, 2);
 
     // Sun rotation invalidates all 4 cascades.
     let rotated_sun = Vec3::new(0.55, 0.78, 0.25).normalize();
@@ -272,6 +301,7 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert!(extractor.telemetry.static_shadow_instances > 0);
     assert!(extractor.telemetry.movable_shadow_instances > 0);
     assert_eq!(extractor.telemetry.visible_local_lights, 1);
+    extractor.confirm_shadows_rendered(1);
 
     // Animate ONLY movable object -> static shadow count drops to 0 (4/4 cache hit).
     scene.transform_mut(movable_obj)?.position.x = 2.5;
@@ -281,22 +311,33 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert_eq!(extractor.telemetry.static_shadow_instances, 0);
     assert!(extractor.telemetry.movable_shadow_instances > 0);
 
+    // Bug 4 regression: material-only edit on a static mesh keeps all 4 static shadow layers valid!
+    if let Some(m) = scene.get_mut::<Mesh>(static_obj) {
+        m.material.roughness = 0.22;
+    }
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_hits_frame, 4);
+
+    // Changing a static caster's shadow flag or geometry bumps static_revision and rebuilds.
+    if let Some(m) = scene.get_mut::<Mesh>(static_obj) {
+        m.cast_shadows = false;
+    }
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
+    extractor.confirm_shadows_rendered(1);
+    if let Some(m) = scene.get_mut::<Mesh>(static_obj) {
+        m.cast_shadows = true;
+    }
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
+    extractor.confirm_shadows_rendered(1);
+
     // Mutate static object transform -> automatic static_revision bump triggers rebuild.
     scene.transform_mut(static_obj)?.position.y = 1.5;
     view.capture(&mut scene, cam, 640, 360)?;
     extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
     assert_eq!(extractor.telemetry.cache_misses_frame, 4);
     assert!(extractor.telemetry.static_shadow_instances > 0);
-
-    // In-place Mesh component mutation via get_mut::<Mesh> also bumps static_revision (`L-3`).
-    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
-    assert_eq!(extractor.telemetry.cache_hits_frame, 4);
-    if let Some(m) = scene.get_mut::<Mesh>(static_obj) {
-        m.cast_shadows = false;
-        m.cast_shadows = true;
-    }
-    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
-    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
 
     // Inner cascade blend band satisfies `fade_plane < split_far` (`L-1`) and `ShadowCache`
     // invalidates when caster depth tail exceeds cached `max_z_ls` (`L-4`).
@@ -310,7 +351,8 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
         );
     }
     let mut cache2 = ShadowCache::new();
-    let _ = cache2.evaluate(&cache_cfg, &cfg, sun, 1, &mut c_base);
+    let p_base = cache2.evaluate(&cache_cfg, &cfg, sun, 1, &mut c_base);
+    cache2.confirm_rendered(p_base.rebuild_static_mask, 1);
     let mut c_long = build_cascades(&input, sun, &cfg_long);
     let p_long = cache2.evaluate(&cache_cfg, &cfg_long, sun, 1, &mut c_long);
     assert_eq!(

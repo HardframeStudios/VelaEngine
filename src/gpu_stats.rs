@@ -11,10 +11,11 @@ pub struct BufferStats {
 impl Renderer {
     /// Counts retained color and shadow streams and unique cached geometry.
     pub fn buffer_stats(&self) -> BufferStats {
+        let gpu = super::lock_scene(&self.scene_gpu);
         BufferStats {
-            geometries: self.pool.slots.len(),
-            geometry_bytes: self.pool.vertices.size() + self.pool.indices.size(),
-            instance_bytes: self.instances.buffer.size()
+            geometries: gpu.pool.slots.len(),
+            geometry_bytes: gpu.pool.vertices.size() + gpu.pool.indices.size(),
+            instance_bytes: gpu.instances.buffer.size()
                 + [&self.color, &self.casters]
                     .into_iter()
                     .filter_map(|s| s.buffer.as_ref())

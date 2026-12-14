@@ -159,5 +159,35 @@ fn a_partly_visible_clustered_mesh_draws_only_its_clusters_in_view() -> Result<(
         (1, 0)
     );
     assert!(list.clusters.is_empty() && list.stats().clusters == 0);
+
+    // With cluster_group > 0 (CPU occlusion ranges) or gpu_clusters = true, a wholly-in-frustum
+    // clustered mesh still takes the clustered path so Hi-Z and GPU culling remain active.
+    list.cluster_group = vela::clusters::OCCLUSION_GROUP;
+    list.capture(&mut scene, camera, 160, 90)?;
+    let ground_batch = list
+        .batches()
+        .iter()
+        .find(|b| b.geometry.key() == geometry.key())
+        .context("ground batch with cluster_group")?;
+    assert_eq!(
+        (ground_batch.instances.len(), ground_batch.clustered),
+        (1, 1)
+    );
+    assert!(!list.clusters.is_empty());
+
+    list.cluster_group = 0;
+    list.gpu_clusters = true;
+    list.capture(&mut scene, camera, 160, 90)?;
+    let ground_batch = list
+        .batches()
+        .iter()
+        .find(|b| b.geometry.key() == geometry.key())
+        .context("ground batch with gpu_clusters")?;
+    assert_eq!(
+        (ground_batch.instances.len(), ground_batch.clustered),
+        (1, 1)
+    );
+    assert!(list.clusters.is_empty());
+    assert_eq!(list.stats().clusters, clusters.len());
     Ok(())
 }

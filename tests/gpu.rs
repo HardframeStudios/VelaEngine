@@ -1078,3 +1078,206 @@ fn clustered_csm_shadows_match_unclustered_shadows() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "lighting")]
+#[test]
+fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    let ridge = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+        let y = 8.0 * (x * 0.08).sin() * (z * 0.08).cos() + 2.0 * (x * 0.2).cos();
+        let n = Vec3::new(
+            -0.64 * (x * 0.08).cos() * (z * 0.08).cos() + 0.4 * (x * 0.2).sin(),
+            1.0,
+            0.64 * (x * 0.08).sin() * (z * 0.08).sin(),
+        )
+        .normalize();
+        Vertex::new(Vec3::new(x, y, z), n)
+    })?
+    .virtualized(64)?;
+    let dag_leaf_count = ridge.dag().context("dag")?.leaf_clusters;
+    assert!(dag_leaf_count > 64);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x203858);
+    scene
+        .add("sun")
+        .at(3.0, 6.0, 2.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    scene.add("terrain").with(
+        Mesh::new(ridge, 0x709858)
+            .as_static()
+            .with_double_sided(false),
+    );
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(50.0, 0.2, 4000.0))
+        .id();
+
+    let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    culled.renderer.occlusion = Some(Occlusion::new(&device));
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+
+    let poses = [
+        (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
+        (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
+        (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
+        (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
+        (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
+        (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
+    ];
+
+    let mut close_cands = 0u32;
+    let mut far_cands = u32::MAX;
+    for (idx, (pos, pitch)) in poses.into_iter().enumerate() {
+        let tr = scene.transform_mut(camera)?;
+        tr.position = pos;
+        tr.rotation = Quat::from_rotation_x(pitch);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let stats = culled.renderer.poll_occlusion_stats();
+        let px_a = read_pixels(&device, &queue, &tex_a)?;
+        let px_b = read_pixels(&device, &queue, &tex_b)?;
+        assert!(
+            px_a == px_b,
+            "DAG pose {idx}: occlusion culling must match plain DAG rendering bit-for-bit"
+        );
+        // Verify non-background pixels actually rendered.
+        let bg = [0x20u8, 0x38, 0x58, 0xff];
+        let lit_px = px_a.as_chunks::<4>().0.iter().filter(|p| **p != bg).count();
+        assert!(
+            lit_px > 20,
+            "DAG pose {idx}: expected lit geometry pixels (got {lit_px})"
+        );
+        if culled.supports_gpu_cull() {
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates
+            );
+            if idx == 1 {
+                close_cands = stats.candidates;
+            }
+            if idx == 5 {
+                far_cands = stats.candidates;
+            }
+        }
+    }
+    if culled.supports_gpu_cull() {
+        assert!(
+            far_cands <= 2 && far_cands < close_cands,
+            "distant DAG view must collapse to root shortcut (close={close_cands}, far={far_cands})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Result<()> {
+    use vela::{lighting::LightingPipeline, streaming::StreamingPolicy};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    let geo = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+        let y = 7.0 * (x * 0.08).sin() * (z * 0.08).cos();
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?
+    .virtualized(64)?;
+    let total_groups = geo.dag().context("dag")?.groups.len() as u32;
+    assert!(total_groups > 8);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x182838);
+    scene
+        .add("sun")
+        .at(3.0, 5.0, 2.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.0));
+    scene
+        .add("terrain")
+        .with(Mesh::new(geo, 0x608850).as_static());
+    let camera = scene
+        .add("camera")
+        .at(0.0, 12.0, 42.0)
+        .rotate(Quat::from_rotation_x(-0.25))
+        .with(Camera::perspective(50.0, 0.2, 2000.0))
+        .id();
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    {
+        let mut g = gpu::lock_scene(&pipe.scene_gpu);
+        g.pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: 16 * 1024,
+            max_resident_bytes: 96 * 1024,
+        };
+        g.pool.max_slab_bytes = 64 * 1024;
+    }
+    let (tex, view) = offscreen_target(&device, format, width, height);
+
+    // Frame 0: only the pinned 1-cluster root group is resident, yet frame renders cleanly!
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let px0 = read_pixels(&device, &queue, &tex)?;
+    let bg = [0x18u8, 0x28, 0x38, 0xff];
+    assert!(
+        px0.as_chunks::<4>().0.iter().filter(|p| **p != bg).count() > 20,
+        "frame 0 must render cleanly from pinned 1-cluster root"
+    );
+    {
+        let g = gpu::lock_scene(&pipe.scene_gpu);
+        assert_eq!(g.pool.streamer.latest_stats.resident_groups, 1);
+        assert!(g.pool.streamer.verify_top_down_invariant());
+    }
+
+    // Stream progressively across 12 frames as camera sweeps across the terrain!
+    let mut max_resident = 1u32;
+    let mut saw_eviction = false;
+    let mut saw_upload = false;
+    for f in 0..14 {
+        let tr = scene.transform_mut(camera)?;
+        let side = if f < 7 { -25.0 } else { 25.0 };
+        tr.position = Vec3::new(side, 10.0, 35.0);
+        tr.rotation = Quat::from_rotation_x(-0.22);
+        pipe.render(&queue, &mut scene, camera, &view)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+
+        let g = gpu::lock_scene(&pipe.scene_gpu);
+        let st = g.pool.streamer.latest_stats;
+        assert!(
+            g.pool.streamer.verify_top_down_invariant(),
+            "frame {f}: top-down parent-before-child residency invariant violated!"
+        );
+        max_resident = max_resident.max(st.resident_groups);
+        if st.uploaded_bytes_frame > 0 {
+            saw_upload = true;
+        }
+        if st.evicted_groups_frame > 0 {
+            saw_eviction = true;
+        }
+    }
+    if pipe.supports_gpu_cull() {
+        assert!(
+            saw_upload && max_resident > 1,
+            "expected GPU-demand streaming admission (max_resident={max_resident})"
+        );
+        assert!(
+            saw_eviction,
+            "expected LRU leaf-first eviction under 96 KiB cap (max_resident={max_resident})"
+        );
+    }
+    Ok(())
+}

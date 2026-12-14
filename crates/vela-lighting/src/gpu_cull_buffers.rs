@@ -7,10 +7,27 @@ use crate::{gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
 use glam::Mat4;
 use wgpu as w;
 
-pub const CTRL_BYTES: u64 = 28 * 4;
+pub const CTRL_BYTES: u64 = 40 * 4;
 pub const INST_CTRL_BYTES: u64 = 8 * 4;
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
-pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES;
+pub const DAG_STATS_OFFSET: u64 = 36 * 4;
+pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
+
+/// Uniform payload matching `DagCullParams` in `dag_cull.wesl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DagCullParams {
+    pub clip: [[f32; 4]; 4],
+    pub hiz_clip: [[f32; 4]; 4],
+    pub hiz_view: [[f32; 4]; 4],
+    pub planes: [[f32; 4]; 6],
+    pub eye_lod: [f32; 4],
+    pub hiz_proj_info: [f32; 4],
+    pub hiz_near_ortho: [f32; 4],
+    pub hiz_size: [f32; 4],
+    pub state: [u32; 4],
+    pub stream_info: [u32; 4],
+}
 
 /// Uniform payload matching `ClusterCullParams` in `cluster_cull.wesl`.
 #[repr(C)]
@@ -57,16 +74,30 @@ pub struct GpuWholeBatch {
 
 const _: () = assert!(size_of::<GpuWholeBatch>() == 64);
 
-/// Borrowed GPU pool buffers required by GPU cluster culling and virtual vertex pulling.
+/// Borrowed GPU pool buffers required by GPU cluster/DAG culling and virtual vertex pulling.
 #[derive(Clone, Copy)]
 pub struct GpuClusterPoolRef<'a> {
     pub vertices: &'a w::Buffer,
     pub cluster_meta: &'a w::Buffer,
     pub cluster_verts: &'a w::Buffer,
     pub cluster_tris: &'a w::Buffer,
+    pub dag_hierarchy: &'a w::Buffer,
+    pub group_residency: &'a w::Buffer,
     pub pool_generation: u64,
     pub instances: &'a w::Buffer,
     pub instances_generation: u64,
+    pub frame_stamp: u32,
+}
+
+/// Per-view Stage 3/4 DAG jobs uploaded to [`crate::gpu_cull_dag::prepare_dag_slot`].
+#[derive(Clone, Copy)]
+pub struct GpuDagJobsRef<'a> {
+    /// 2 `vec4u` entries per virtualized instance job.
+    pub jobs: &'a [[u32; 4]],
+    pub total_tiles: u32,
+    pub total_groups: u32,
+    pub max_cut_clusters: u32,
+    pub max_cut_tris: u32,
 }
 
 /// Per-view clustered instance jobs uploaded to the GPU culler.
@@ -86,12 +117,14 @@ pub struct GpuWholeStreamRef<'a> {
     pub total_instances: u32,
 }
 
-/// Camera matrices needed for exact 1-RCP Mara-McGuire Hi-Z projection and frustum culling.
+/// Camera matrices needed for exact 1-RCP Mara-McGuire Hi-Z projection, frustum culling, and DAG LOD.
 #[derive(Clone, Copy, Debug)]
 pub struct CullCamera {
     pub clip: Mat4,
     pub view: Mat4,
     pub proj: Mat4,
+    pub eye: glam::Vec3,
+    pub lod_scale: f32,
     pub near: f32,
     pub is_ortho: bool,
     pub size: [u32; 2],
@@ -119,6 +152,7 @@ pub fn frustum_planes(clip: Mat4) -> [[f32; 4]; 6] {
 /// Bind group layouts shared across [`crate::gpu_cull::GpuClusterCuller`] pipelines.
 pub struct CullLayouts {
     pub cull_bgl: w::BindGroupLayout,
+    pub dag_bgl: w::BindGroupLayout,
     pub compact_bgl: w::BindGroupLayout,
     pub inst_bgl: w::BindGroupLayout,
     pub virtual_bgl: w::BindGroupLayout,
@@ -167,16 +201,29 @@ pub struct ClusterSlotBuffers {
     pub cull_params_late: w::Buffer,
     pub compact_params_early: w::Buffer,
     pub compact_params_late: w::Buffer,
+    pub dag_jobs_buf: w::Buffer,
+    pub dag_jobs_cap: u32,
+    pub dag_queues_buf: w::Buffer,
+    pub dag_cand_cap: u32,
+    pub dag_reject_cap: u32,
+    pub dag_params_early: w::Buffer,
+    pub dag_params_late: w::Buffer,
     pub self_gen: u64,
     pub cached_cull_key: (u64, u64, u64, u64),
+    pub cached_dag_key: (u64, u64, u64, u64),
     pub cached_compact_key: (u64, u64, u64),
     pub cull_bg_early: Option<w::BindGroup>,
     pub cull_bg_late: Option<w::BindGroup>,
+    pub dag_bg_early: Option<w::BindGroup>,
+    pub dag_bg_late: Option<w::BindGroup>,
     pub compact_bg_early: Option<w::BindGroup>,
     pub compact_bg_late: Option<w::BindGroup>,
     pub virtual_bg_early: Option<w::BindGroup>,
     pub virtual_bg_late: Option<w::BindGroup>,
     pub active_clusters: u32,
+    pub active_flat_tris: u32,
+    pub active_dag_tiles: u32,
+    pub active_dag_jobs: u32,
     pub has_late: bool,
 }
 
@@ -264,17 +311,92 @@ impl ClusterSlotBuffers {
                 "vela compact params l",
                 size_of::<CompactParams>() as u64,
             ),
+            dag_jobs_buf: storage("vela dag jobs", 32 * 16, w::BufferUsages::COPY_DST),
+            dag_jobs_cap: 32,
+            dag_queues_buf: storage("vela dag queues", 256 * 8, w::BufferUsages::empty()),
+            dag_cand_cap: 128,
+            dag_reject_cap: 128,
+            dag_params_early: uniform("vela dag params e", size_of::<DagCullParams>() as u64),
+            dag_params_late: uniform("vela dag params l", size_of::<DagCullParams>() as u64),
             self_gen: 1,
             cached_cull_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            cached_dag_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
             cached_compact_key: (u64::MAX, u64::MAX, u64::MAX),
             cull_bg_early: None,
             cull_bg_late: None,
+            dag_bg_early: None,
+            dag_bg_late: None,
             compact_bg_early: None,
             compact_bg_late: None,
             virtual_bg_early: None,
             virtual_bg_late: None,
             active_clusters: 0,
+            active_flat_tris: 0,
+            active_dag_tiles: 0,
+            active_dag_jobs: 0,
             has_late: with_late,
+        }
+    }
+
+    #[inline]
+    pub fn has_any(&self) -> bool {
+        self.active_clusters > 0 || self.active_dag_tiles > 0
+    }
+
+    pub fn ensure_dag_capacity(
+        &mut self,
+        device: &w::Device,
+        job_vec4s: u32,
+        cand_groups: u32,
+        reject_clusters: u32,
+    ) {
+        let limits = device.limits();
+        let max_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let mut grew = false;
+        if job_vec4s > self.dag_jobs_cap {
+            self.dag_jobs_cap = job_vec4s
+                .checked_next_power_of_two()
+                .unwrap_or(job_vec4s)
+                .max(32);
+            self.dag_jobs_buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela dag jobs"),
+                size: (u64::from(self.dag_jobs_cap) * 16).min(max_bytes),
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            grew = true;
+        }
+        let max_q_entries = (max_bytes / 8) as u32;
+        let need_cand = cand_groups.max(128).min(max_q_entries / 2);
+        let need_rej = if self.has_late {
+            reject_clusters.max(128).min(max_q_entries / 2)
+        } else {
+            64
+        };
+        if need_cand > self.dag_cand_cap || need_rej > self.dag_reject_cap {
+            self.dag_cand_cap = need_cand
+                .max(self.dag_cand_cap)
+                .checked_next_power_of_two()
+                .unwrap_or(max_q_entries / 2)
+                .min(max_q_entries / 2);
+            self.dag_reject_cap = need_rej
+                .max(self.dag_reject_cap)
+                .checked_next_power_of_two()
+                .unwrap_or(max_q_entries / 2)
+                .min(max_q_entries / 2);
+            let total_entries = u64::from(self.dag_cand_cap) + u64::from(self.dag_reject_cap);
+            self.dag_queues_buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela dag queues"),
+                size: (total_entries * 8).min(max_bytes),
+                usage: w::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            grew = true;
+        }
+        if grew {
+            self.self_gen = self.self_gen.wrapping_add(1);
         }
     }
 

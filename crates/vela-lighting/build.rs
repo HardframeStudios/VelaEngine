@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compile("depth_pyramid")?;
         compile("occlusion")?;
         compile("cluster_cull")?;
+        compile("dag_cull")?;
         compile("cluster_compact")?;
         compile("instance_cull")?;
         #[cfg(feature = "csm")]

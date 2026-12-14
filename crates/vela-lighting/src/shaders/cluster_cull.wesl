@@ -180,7 +180,7 @@ fn world_sphere_of_cluster(inst: Instance, cmeta: GpuClusterMeta) -> vec4f {
 
 @compute @workgroup_size(1)
 fn reset_cull() {
-    for (var i = 0u; i < 28u; i = i + 1u) {
+    for (var i = 0u; i < 40u; i = i + 1u) {
         atomicStore(&ctrl[i], 0u);
     }
     atomicStore(&ctrl[1], 1u);
@@ -191,6 +191,10 @@ fn reset_cull() {
     atomicStore(&ctrl[17], 1u);
     atomicStore(&ctrl[18], 1u);
     atomicStore(&ctrl[21], 1u);
+    atomicStore(&ctrl[29], 1u);
+    atomicStore(&ctrl[30], 1u);
+    atomicStore(&ctrl[33], 1u);
+    atomicStore(&ctrl[34], 1u);
 }
 
 @compute @workgroup_size(64)

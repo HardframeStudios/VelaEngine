@@ -3,11 +3,16 @@
 //! All pool buffers are `STORAGE` buffers so compute and virtual-pulling vertex shaders
 //! can read them directly.
 
+#[path = "gpu_pool_dag.rs"]
+pub mod dag_pool;
+pub use dag_pool::*;
+
 use super::{BufferTooLarge, w};
 use crate::{
     geometry::{Data, Geometry, Vertex},
     simd,
     store::KeyMap,
+    streaming::{StreamingPolicy, VirtualStreamer},
     view::{Instance, InstanceTable},
 };
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -125,6 +130,15 @@ pub struct Slot {
     /// Range in [`GeometryPool::cluster_tris`].
     pub cluster_tri_offset: u32,
     pub cluster_tri_count: u32,
+    /// Stage 3/4 DAG offsets inside [`GeometryPool::dag_hierarchy`] & [`GeometryPool::group_residency`].
+    pub dag_tile_offset: u32,
+    pub dag_tile_count: u32,
+    pub dag_group_offset: u32,
+    pub dag_group_count: u32,
+    pub residency_offset: u32,
+    pub root_cluster_global: u32,
+    pub dag_leaf_clusters: u32,
+    pub dag_leaf_tris: u32,
 }
 
 /// Every uploaded geometry in shared GPU storage buffers.
@@ -134,23 +148,37 @@ pub struct GeometryPool {
     pub clusters: w::Buffer,
     pub cluster_verts: w::Buffer,
     pub cluster_tris: w::Buffer,
+    /// Stage 3/4 DAG macro-BVH tiles & group descriptors (`vec4u` stream).
+    pub dag_hierarchy: w::Buffer,
+    /// Stage 4 32-bit group residency + GPU `atomicMax` streaming request table.
+    pub group_residency: w::Buffer,
     /// Capacities and bump cursors, in elements.
     pub vertex_capacity: u64,
     pub index_capacity: u64,
     pub cluster_capacity: u64,
     pub cluster_vert_capacity: u64,
     pub cluster_tri_capacity: u64,
+    pub dag_vec4_capacity: u64,
+    pub residency_capacity: u64,
     pub vertex_len: u64,
     pub index_len: u64,
     pub cluster_len: u64,
     pub cluster_vert_len: u64,
     pub cluster_tri_len: u64,
+    pub dag_vec4_len: u64,
+    pub residency_len: u64,
     /// Coalescing free-lists allowing hole reuse without full pool repacks.
     pub free_vertices: RangeFreeList,
     pub free_indices: RangeFreeList,
     pub free_clusters: RangeFreeList,
     pub free_cluster_verts: RangeFreeList,
     pub free_cluster_tris: RangeFreeList,
+    pub free_dag_vec4s: RangeFreeList,
+    pub free_residency: RangeFreeList,
+    /// Stage 4 LOD streaming policy, per-frame streamer, and slab byte cap.
+    pub policy: StreamingPolicy,
+    pub max_slab_bytes: u64,
+    pub streamer: VirtualStreamer,
     /// By [`Geometry::key`].
     pub slots: KeyMap<Slot>,
     /// Incremented whenever any pool buffer is replaced or live slots move.
@@ -171,6 +199,8 @@ impl GeometryPool {
     pub fn with_capacity(device: &w::Device, vertices: u64, indices: u64) -> Self {
         let (vertex_capacity, index_capacity) = (vertices.max(1), indices.max(1));
         let (cluster_capacity, cluster_vert_capacity, cluster_tri_capacity) = (256, 4096, 4096);
+        let (dag_vec4_capacity, residency_capacity) = (256, 256);
+        let max_slab_bytes = Self::storage_limit(device);
         Self {
             vertices: Self::vertex_buffer(device, vertex_capacity),
             indices: Self::index_buffer(device, index_capacity),
@@ -189,21 +219,40 @@ impl GeometryPool {
                 "vela cluster tri pool",
                 cluster_tri_capacity * 4,
             ),
+            dag_hierarchy: Self::storage_buffer(
+                device,
+                "vela dag hierarchy",
+                dag_vec4_capacity * 16,
+            ),
+            group_residency: Self::storage_buffer(
+                device,
+                "vela group residency",
+                residency_capacity * 4,
+            ),
             vertex_capacity,
             index_capacity,
             cluster_capacity,
             cluster_vert_capacity,
             cluster_tri_capacity,
+            dag_vec4_capacity,
+            residency_capacity,
             vertex_len: 0,
             index_len: 0,
             cluster_len: 0,
             cluster_vert_len: 0,
             cluster_tri_len: 0,
+            dag_vec4_len: 0,
+            residency_len: 0,
             free_vertices: RangeFreeList::default(),
             free_indices: RangeFreeList::default(),
             free_clusters: RangeFreeList::default(),
             free_cluster_verts: RangeFreeList::default(),
             free_cluster_tris: RangeFreeList::default(),
+            free_dag_vec4s: RangeFreeList::default(),
+            free_residency: RangeFreeList::default(),
+            policy: StreamingPolicy::Immediate,
+            max_slab_bytes,
+            streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
             generation: 0,
             scratch_meta: Vec::new(),
@@ -236,13 +285,27 @@ impl GeometryPool {
         })
     }
 
-    pub fn storage_buffer(device: &w::Device, label: &'static str, size: u64) -> w::Buffer {
+    pub fn make_buffer(
+        device: &w::Device,
+        label: &'static str,
+        size: u64,
+        usage: w::BufferUsages,
+    ) -> w::Buffer {
         device.create_buffer(&w::BufferDescriptor {
             label: Some(label),
             size: size.max(16),
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         })
+    }
+
+    pub fn storage_buffer(device: &w::Device, label: &'static str, size: u64) -> w::Buffer {
+        Self::make_buffer(
+            device,
+            label,
+            size,
+            w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+        )
     }
 
     /// The slot of a live pooled geometry.
@@ -273,9 +336,42 @@ impl GeometryPool {
                 u64::from(slot.cluster_tri_offset),
                 u64::from(slot.cluster_tri_count),
             );
+            if slot.dag_group_count > 0 {
+                let total_vec4s = u64::from(slot.dag_tile_count) * u64::from(GPU_DAG_TILE_VEC4S)
+                    + u64::from(slot.dag_group_count) * u64::from(GPU_DAG_GROUP_VEC4S);
+                self.free_dag_vec4s
+                    .free(u64::from(slot.dag_tile_offset), total_vec4s);
+                self.free_residency.free(
+                    u64::from(slot.residency_offset),
+                    u64::from(slot.dag_group_count),
+                );
+            }
             freed_any = true;
             false
         });
+        // Release resident group ranges of dead streamed DAG assets.
+        let mut i = 0usize;
+        while i < self.streamer.assets.len() {
+            if self.streamer.assets[i].owner.strong_count() > 0 {
+                i += 1;
+                continue;
+            }
+            let dead = self.streamer.assets.swap_remove(i);
+            for a in dead.groups {
+                if !a.resident {
+                    continue;
+                }
+                self.free_clusters
+                    .free(u64::from(a.cluster_offset), u64::from(a.cluster_count));
+                self.free_cluster_verts
+                    .free(u64::from(a.vert_offset), u64::from(a.vert_count));
+                self.free_cluster_tris
+                    .free(u64::from(a.tri_offset), u64::from(a.tri_count));
+                self.streamer.resident_bytes =
+                    self.streamer.resident_bytes.saturating_sub(a.payload_bytes);
+                freed_any = true;
+            }
+        }
         if freed_any {
             self.free_vertices.trim_tail(&mut self.vertex_len);
             self.free_indices.trim_tail(&mut self.index_len);
@@ -283,6 +379,8 @@ impl GeometryPool {
             self.free_cluster_verts
                 .trim_tail(&mut self.cluster_vert_len);
             self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+            self.free_dag_vec4s.trim_tail(&mut self.dag_vec4_len);
+            self.free_residency.trim_tail(&mut self.residency_len);
         }
     }
 
@@ -322,13 +420,18 @@ impl GeometryPool {
             return Ok(());
         }
         let (v_need, i_need) = (g.vertices().len() as u64, g.indices().len() as u64);
-        let (c_need, cv_need, ct_need) = g.clusters().map_or((0, 0, 0), |c| {
-            (
-                c.gpu_clusters.len() as u64,
-                c.local_verts.len() as u64,
-                c.local_tris.len() as u64,
-            )
-        });
+        let has_dag = g.dag().is_some();
+        let (c_need, cv_need, ct_need) = if has_dag {
+            (0, 0, 0)
+        } else {
+            g.clusters().map_or((0, 0, 0), |c| {
+                (
+                    c.gpu_clusters.len() as u64,
+                    c.local_verts.len() as u64,
+                    c.local_tris.len() as u64,
+                )
+            })
+        };
 
         let can_fit = |free: &RangeFreeList, cursor: u64, cap: u64, len: u64| {
             len == 0 || cursor + len <= cap || free.ranges.iter().any(|&[_, avail]| avail >= len)
@@ -361,12 +464,17 @@ impl GeometryPool {
         ) {
             self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
         }
-        self.write(queue, g);
+        self.write(device, queue, g)?;
         Ok(())
     }
 
     /// Allocate ranges (free-list first, then bump cursor) and write one geometry.
-    pub fn write(&mut self, queue: &w::Queue, g: &Geometry) {
+    pub fn write(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+    ) -> Result<(), BufferTooLarge> {
         let v_len = g.vertices().len() as u64;
         let i_len = g.indices().len() as u64;
         let base_vertex = Self::alloc_range(
@@ -398,6 +506,7 @@ impl GeometryPool {
         let (mut c_off, mut c_cnt, mut cv_off, mut cv_cnt, mut ct_off, mut ct_cnt) =
             (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         if let Some(clusters) = g.clusters()
+            && clusters.dag.is_none()
             && !clusters.gpu_clusters.is_empty()
         {
             let cn = clusters.gpu_clusters.len() as u64;
@@ -471,22 +580,34 @@ impl GeometryPool {
             (ct_off, ct_cnt) = (cto as u32, ctn as u32);
         }
 
-        self.slots.insert(
-            g.key(),
-            Slot {
-                owner: Arc::downgrade(&g.0),
-                base_vertex: base_vertex as u32,
-                first_index: first_index as u32,
-                vertex_count: v_len as u32,
-                index_count: i_len as u32,
-                cluster_offset: c_off,
-                cluster_count: c_cnt,
-                cluster_vert_offset: cv_off,
-                cluster_vert_count: cv_cnt,
-                cluster_tri_offset: ct_off,
-                cluster_tri_count: ct_cnt,
-            },
-        );
+        let mut slot = Slot {
+            owner: Arc::downgrade(&g.0),
+            base_vertex: base_vertex as u32,
+            first_index: first_index as u32,
+            vertex_count: v_len as u32,
+            index_count: i_len as u32,
+            cluster_offset: c_off,
+            cluster_count: c_cnt,
+            cluster_vert_offset: cv_off,
+            cluster_vert_count: cv_cnt,
+            cluster_tri_offset: ct_off,
+            cluster_tri_count: ct_cnt,
+            dag_tile_offset: 0,
+            dag_tile_count: 0,
+            dag_group_offset: 0,
+            dag_group_count: 0,
+            residency_offset: 0,
+            root_cluster_global: 0,
+            dag_leaf_clusters: 0,
+            dag_leaf_tris: 0,
+        };
+        if let Some(clusters) = g.clusters()
+            && let Some(dag) = &clusters.dag
+        {
+            self.upload_dag_for_slot(device, queue, g, dag, &mut slot)?;
+        }
+        self.slots.insert(g.key(), slot);
+        Ok(())
     }
 
     /// Compact all live geometries from offset 0, growing any buffer whose capacity is exceeded.
@@ -505,7 +626,9 @@ impl GeometryPool {
         for g in &live {
             need[0] += g.vertices().len() as u64;
             need[1] += g.indices().len() as u64;
-            if let Some(c) = g.clusters() {
+            if let Some(c) = g.clusters()
+                && c.dag.is_none()
+            {
                 need[2] += c.gpu_clusters.len() as u64;
                 need[3] += c.local_verts.len() as u64;
                 need[4] += c.local_tris.len() as u64;
@@ -569,14 +692,19 @@ impl GeometryPool {
         self.free_clusters.clear();
         self.free_cluster_verts.clear();
         self.free_cluster_tris.clear();
+        self.free_dag_vec4s.clear();
+        self.free_residency.clear();
+        self.streamer.clear();
         self.vertex_len = 0;
         self.index_len = 0;
         self.cluster_len = 0;
         self.cluster_vert_len = 0;
         self.cluster_tri_len = 0;
+        self.dag_vec4_len = 0;
+        self.residency_len = 0;
         self.generation += 1;
         for g in &live {
-            self.write(queue, g);
+            self.write(device, queue, g)?;
         }
         Ok(())
     }

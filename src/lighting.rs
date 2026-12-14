@@ -209,6 +209,7 @@ impl LightingPipeline {
         let shared = std::sync::Arc::clone(&self.scene_gpu);
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
+        gpu.pool.tick_streaming(&device, queue);
         gpu.instances.upload(&device, queue, &view.table)?;
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
         if self.bound_instances != gpu.instances.generation {
@@ -283,16 +284,18 @@ impl LightingPipeline {
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
 
-        self.color.resolve_clusters(&device, queue, &gpu.pool);
+        let ds = &view.table.double_sided;
+        self.color
+            .resolve_clusters_with(&device, queue, &gpu.pool, ds);
         #[cfg(feature = "csm")]
         for i in 0..csm_count {
             if csm_caching {
                 if (csm_rebuild_mask & (1u8 << i)) != 0 {
-                    self.static_streams[i].resolve_clusters(&device, queue, &gpu.pool);
+                    self.static_streams[i].resolve_clusters_with(&device, queue, &gpu.pool, ds);
                 }
-                self.movable_streams[i].resolve_clusters(&device, queue, &gpu.pool);
+                self.movable_streams[i].resolve_clusters_with(&device, queue, &gpu.pool, ds);
             } else {
-                self.combined_streams[i].resolve_clusters(&device, queue, &gpu.pool);
+                self.combined_streams[i].resolve_clusters_with(&device, queue, &gpu.pool, ds);
             }
         }
 
@@ -316,10 +319,19 @@ impl LightingPipeline {
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
             hdr_on && self.renderer.supports_gpu_cull && self.renderer.occlusion.is_some();
+        let proj = view.projection_matrix();
+        let eff_lod_px = if view.lod_pixels > 0.0 {
+            view.lod_pixels
+        } else {
+            0.05
+        };
+        let main_lod_scale = (extent[1].max(1) as f32 * 0.5 * proj.y_axis.y.abs()) / eff_lod_px;
         let frame_cam = gpu::CullCamera {
             clip: self.frame_clip,
             view: glam::Mat4::from(view.view_matrix()),
-            proj: view.projection_matrix(),
+            proj,
+            eye: view.parallel().unwrap_or_else(|| view.eye()),
+            lod_scale: main_lod_scale,
             near: view.near,
             is_ortho: view.parallel().is_some(),
             size: extent,
@@ -339,9 +351,12 @@ impl LightingPipeline {
                 cluster_meta: &gpu.pool.clusters,
                 cluster_verts: &gpu.pool.cluster_verts,
                 cluster_tris: &gpu.pool.cluster_tris,
+                dag_hierarchy: &gpu.pool.dag_hierarchy,
+                group_residency: &gpu.pool.group_residency,
                 pool_generation: gpu.pool.generation,
                 instances: &gpu.instances.buffer,
                 instances_generation: gpu.instances.generation,
+                frame_stamp: gpu.pool.streamer.frame_stamp,
             };
             let pyr_ref = if occ_active {
                 self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
@@ -367,49 +382,111 @@ impl LightingPipeline {
                     record_stats: occ_active,
                 },
             );
+            gpu::prepare_dag_slot(
+                &mut self.renderer.culler.main_clusters,
+                &device,
+                queue,
+                gpu::DagSlotPrepare {
+                    layouts: &self.renderer.culler.layouts,
+                    fallback_pyramid: &self.renderer.culler.fallback_pyramid,
+                    pool: pool_ref,
+                    jobs: gpu::GpuDagJobsRef {
+                        jobs: &self.color.dag_jobs,
+                        total_tiles: self.color.total_dag_tiles,
+                        total_groups: self.color.total_dag_groups,
+                        max_cut_clusters: self.color.max_dag_cut_clusters.min(65_536),
+                        max_cut_tris: self.color.max_dag_cut_tris.min(2_097_152),
+                    },
+                    cam: frame_cam,
+                    pyramid: pyr_ref,
+                    record_stats: occ_active,
+                },
+            );
 
             #[cfg(feature = "csm")]
             {
                 for i in 0..csm::MAX_CASCADES {
                     self.renderer.culler.shadow_static_clusters[i].active_clusters = 0;
+                    self.renderer.culler.shadow_static_clusters[i].active_flat_tris = 0;
+                    self.renderer.culler.shadow_static_clusters[i].active_dag_tiles = 0;
                     self.renderer.culler.shadow_movable_clusters[i].active_clusters = 0;
+                    self.renderer.culler.shadow_movable_clusters[i].active_flat_tris = 0;
+                    self.renderer.culler.shadow_movable_clusters[i].active_dag_tiles = 0;
                     self.renderer.culler.shadow_combined_clusters[i].active_clusters = 0;
+                    self.renderer.culler.shadow_combined_clusters[i].active_flat_tris = 0;
+                    self.renderer.culler.shadow_combined_clusters[i].active_dag_tiles = 0;
                 }
                 if let Some(cascades) = &extracted.cascades {
                     let shd_size = [self.renderer.shadow_targets.size.max(1); 2];
+                    let shd_dir = -sun.direction.normalize_or_zero();
                     for i in 0..csm_count {
                         let shd_cam = gpu::CullCamera {
                             clip: cascades.slices[i].view_projection,
                             view: glam::Mat4::IDENTITY,
                             proj: glam::Mat4::IDENTITY,
+                            eye: shd_dir,
+                            lod_scale: 1.0 / (cascades.slices[i].texel_size * 1.5).max(1e-4),
                             near: 0.0,
                             is_ortho: true,
                             size: shd_size,
                         };
                         if csm_caching {
-                            if (csm_rebuild_mask & (1u8 << i)) != 0
-                                && self.static_streams[i].total_gpu_clusters > 0
-                            {
-                                gpu::GpuClusterCuller::prepare_cluster_slot(
-                                    &mut self.renderer.culler.shadow_static_clusters[i],
-                                    &device,
-                                    queue,
-                                    gpu::ClusterSlotPrepare {
-                                        layouts: &self.renderer.culler.layouts,
-                                        stats_buf: &self.renderer.culler.stats_buf,
-                                        fallback_pyramid: &self.renderer.culler.fallback_pyramid,
-                                        pool: pool_ref,
-                                        jobs: gpu::GpuClusterJobsRef {
-                                            jobs: &self.static_streams[i].cluster_jobs,
-                                            total_clusters: self.static_streams[i]
-                                                .total_gpu_clusters,
-                                            total_tris: self.static_streams[i].total_gpu_tris,
+                            if (csm_rebuild_mask & (1u8 << i)) != 0 {
+                                if self.static_streams[i].total_gpu_clusters > 0 {
+                                    gpu::GpuClusterCuller::prepare_cluster_slot(
+                                        &mut self.renderer.culler.shadow_static_clusters[i],
+                                        &device,
+                                        queue,
+                                        gpu::ClusterSlotPrepare {
+                                            layouts: &self.renderer.culler.layouts,
+                                            stats_buf: &self.renderer.culler.stats_buf,
+                                            fallback_pyramid: &self
+                                                .renderer
+                                                .culler
+                                                .fallback_pyramid,
+                                            pool: pool_ref,
+                                            jobs: gpu::GpuClusterJobsRef {
+                                                jobs: &self.static_streams[i].cluster_jobs,
+                                                total_clusters: self.static_streams[i]
+                                                    .total_gpu_clusters,
+                                                total_tris: self.static_streams[i].total_gpu_tris,
+                                            },
+                                            cam: shd_cam,
+                                            pyramid: None,
+                                            record_stats: false,
                                         },
-                                        cam: shd_cam,
-                                        pyramid: None,
-                                        record_stats: false,
-                                    },
-                                );
+                                    );
+                                }
+                                if self.static_streams[i].total_dag_tiles > 0 {
+                                    gpu::prepare_dag_slot(
+                                        &mut self.renderer.culler.shadow_static_clusters[i],
+                                        &device,
+                                        queue,
+                                        gpu::DagSlotPrepare {
+                                            layouts: &self.renderer.culler.layouts,
+                                            fallback_pyramid: &self
+                                                .renderer
+                                                .culler
+                                                .fallback_pyramid,
+                                            pool: pool_ref,
+                                            jobs: gpu::GpuDagJobsRef {
+                                                jobs: &self.static_streams[i].dag_jobs,
+                                                total_tiles: self.static_streams[i].total_dag_tiles,
+                                                total_groups: self.static_streams[i]
+                                                    .total_dag_groups,
+                                                max_cut_clusters: self.static_streams[i]
+                                                    .max_dag_cut_clusters
+                                                    .min(65_536),
+                                                max_cut_tris: self.static_streams[i]
+                                                    .max_dag_cut_tris
+                                                    .min(1_048_576),
+                                            },
+                                            cam: shd_cam,
+                                            pyramid: None,
+                                            record_stats: false,
+                                        },
+                                    );
+                                }
                             }
                             if self.movable_streams[i].total_gpu_clusters > 0 {
                                 gpu::GpuClusterCuller::prepare_cluster_slot(
@@ -433,26 +510,81 @@ impl LightingPipeline {
                                     },
                                 );
                             }
-                        } else if self.combined_streams[i].total_gpu_clusters > 0 {
-                            gpu::GpuClusterCuller::prepare_cluster_slot(
-                                &mut self.renderer.culler.shadow_combined_clusters[i],
-                                &device,
-                                queue,
-                                gpu::ClusterSlotPrepare {
-                                    layouts: &self.renderer.culler.layouts,
-                                    stats_buf: &self.renderer.culler.stats_buf,
-                                    fallback_pyramid: &self.renderer.culler.fallback_pyramid,
-                                    pool: pool_ref,
-                                    jobs: gpu::GpuClusterJobsRef {
-                                        jobs: &self.combined_streams[i].cluster_jobs,
-                                        total_clusters: self.combined_streams[i].total_gpu_clusters,
-                                        total_tris: self.combined_streams[i].total_gpu_tris,
+                            if self.movable_streams[i].total_dag_tiles > 0 {
+                                gpu::prepare_dag_slot(
+                                    &mut self.renderer.culler.shadow_movable_clusters[i],
+                                    &device,
+                                    queue,
+                                    gpu::DagSlotPrepare {
+                                        layouts: &self.renderer.culler.layouts,
+                                        fallback_pyramid: &self.renderer.culler.fallback_pyramid,
+                                        pool: pool_ref,
+                                        jobs: gpu::GpuDagJobsRef {
+                                            jobs: &self.movable_streams[i].dag_jobs,
+                                            total_tiles: self.movable_streams[i].total_dag_tiles,
+                                            total_groups: self.movable_streams[i].total_dag_groups,
+                                            max_cut_clusters: self.movable_streams[i]
+                                                .max_dag_cut_clusters
+                                                .min(65_536),
+                                            max_cut_tris: self.movable_streams[i]
+                                                .max_dag_cut_tris
+                                                .min(1_048_576),
+                                        },
+                                        cam: shd_cam,
+                                        pyramid: None,
+                                        record_stats: false,
                                     },
-                                    cam: shd_cam,
-                                    pyramid: None,
-                                    record_stats: false,
-                                },
-                            );
+                                );
+                            }
+                        } else {
+                            if self.combined_streams[i].total_gpu_clusters > 0 {
+                                gpu::GpuClusterCuller::prepare_cluster_slot(
+                                    &mut self.renderer.culler.shadow_combined_clusters[i],
+                                    &device,
+                                    queue,
+                                    gpu::ClusterSlotPrepare {
+                                        layouts: &self.renderer.culler.layouts,
+                                        stats_buf: &self.renderer.culler.stats_buf,
+                                        fallback_pyramid: &self.renderer.culler.fallback_pyramid,
+                                        pool: pool_ref,
+                                        jobs: gpu::GpuClusterJobsRef {
+                                            jobs: &self.combined_streams[i].cluster_jobs,
+                                            total_clusters: self.combined_streams[i]
+                                                .total_gpu_clusters,
+                                            total_tris: self.combined_streams[i].total_gpu_tris,
+                                        },
+                                        cam: shd_cam,
+                                        pyramid: None,
+                                        record_stats: false,
+                                    },
+                                );
+                            }
+                            if self.combined_streams[i].total_dag_tiles > 0 {
+                                gpu::prepare_dag_slot(
+                                    &mut self.renderer.culler.shadow_combined_clusters[i],
+                                    &device,
+                                    queue,
+                                    gpu::DagSlotPrepare {
+                                        layouts: &self.renderer.culler.layouts,
+                                        fallback_pyramid: &self.renderer.culler.fallback_pyramid,
+                                        pool: pool_ref,
+                                        jobs: gpu::GpuDagJobsRef {
+                                            jobs: &self.combined_streams[i].dag_jobs,
+                                            total_tiles: self.combined_streams[i].total_dag_tiles,
+                                            total_groups: self.combined_streams[i].total_dag_groups,
+                                            max_cut_clusters: self.combined_streams[i]
+                                                .max_dag_cut_clusters
+                                                .min(65_536),
+                                            max_cut_tris: self.combined_streams[i]
+                                                .max_dag_cut_tris
+                                                .min(1_048_576),
+                                        },
+                                        cam: shd_cam,
+                                        pyramid: None,
+                                        record_stats: false,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -532,60 +664,76 @@ impl LightingPipeline {
         clear: Vec3,
     ) {
         let shared = std::sync::Arc::clone(&self.scene_gpu);
-        let gpu = lock_scene(&shared);
-        let pool = &gpu.pool;
-        let mut draws = std::mem::take(&mut self.draws);
-        resolve_draws(&self.color, pool, &mut draws[0]);
-        #[cfg(feature = "csm")]
-        for i in 0..csm::MAX_CASCADES {
-            resolve_draws(&self.static_streams[i], pool, &mut draws[1 + i]);
-            resolve_draws(&self.movable_streams[i], pool, &mut draws[5 + i]);
-            resolve_draws(&self.combined_streams[i], pool, &mut draws[9 + i]);
-        }
-        let buffers = Some(gpu::MeshBuffers {
-            vertices: &pool.vertices,
-            indices: &pool.indices,
-            instances: &self.instances_group,
-        });
-        let main_ref = stream_ref(buffers, &self.color, &draws[0]);
-
-        #[cfg(feature = "csm")]
-        let shadow_inputs = {
-            let cascade_count = extracted.cascades.map_or(0, |c| c.count);
-            #[cfg(feature = "shadow-cache")]
-            let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) = (
-                extracted.cache_plan.caching_active,
-                extracted.cache_plan.rebuild_static_mask,
-                extracted.cache_plan.composite_clean_mask,
-                extracted.cache_plan.hit_mask,
-            );
-            #[cfg(not(feature = "shadow-cache"))]
-            let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
-                (false, 0x0Fu8, 0u8, 0u8);
-
-            gpu::ShadowPassInputs {
-                cascade_count,
-                caching_active,
-                rebuild_static_mask,
-                composite_clean_mask,
-                hit_mask,
-                static_streams: std::array::from_fn(|i| {
-                    stream_ref(buffers, &self.static_streams[i], &draws[1 + i])
-                }),
-                movable_streams: std::array::from_fn(|i| {
-                    stream_ref(buffers, &self.movable_streams[i], &draws[5 + i])
-                }),
-                combined_streams: std::array::from_fn(|i| {
-                    stream_ref(buffers, &self.combined_streams[i], &draws[9 + i])
-                }),
+        let mut gpu = lock_scene(&shared);
+        {
+            let pool = &gpu.pool;
+            let mut draws = std::mem::take(&mut self.draws);
+            resolve_draws(&self.color, pool, &mut draws[0]);
+            #[cfg(feature = "csm")]
+            for i in 0..csm::MAX_CASCADES {
+                resolve_draws(&self.static_streams[i], pool, &mut draws[1 + i]);
+                resolve_draws(&self.movable_streams[i], pool, &mut draws[5 + i]);
+                resolve_draws(&self.combined_streams[i], pool, &mut draws[9 + i]);
             }
-        };
-        #[cfg(not(feature = "csm"))]
-        let shadow_inputs = gpu::ShadowPassInputs::default();
+            let buffers = Some(gpu::MeshBuffers {
+                vertices: &pool.vertices,
+                indices: &pool.indices,
+                instances: &self.instances_group,
+            });
+            let main_ref = stream_ref(buffers, &self.color, &draws[0]);
 
-        self.renderer
-            .encode_frame(encoder, target, &main_ref, &shadow_inputs, clear);
-        self.draws = draws;
+            #[cfg(feature = "csm")]
+            let shadow_inputs = {
+                let cascade_count = extracted.cascades.map_or(0, |c| c.count);
+                #[cfg(feature = "shadow-cache")]
+                let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) = (
+                    extracted.cache_plan.caching_active,
+                    extracted.cache_plan.rebuild_static_mask,
+                    extracted.cache_plan.composite_clean_mask,
+                    extracted.cache_plan.hit_mask,
+                );
+                #[cfg(not(feature = "shadow-cache"))]
+                let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
+                    (false, 0x0Fu8, 0u8, 0u8);
+
+                gpu::ShadowPassInputs {
+                    cascade_count,
+                    caching_active,
+                    rebuild_static_mask,
+                    composite_clean_mask,
+                    hit_mask,
+                    static_streams: std::array::from_fn(|i| {
+                        stream_ref(buffers, &self.static_streams[i], &draws[1 + i])
+                    }),
+                    movable_streams: std::array::from_fn(|i| {
+                        stream_ref(buffers, &self.movable_streams[i], &draws[5 + i])
+                    }),
+                    combined_streams: std::array::from_fn(|i| {
+                        stream_ref(buffers, &self.combined_streams[i], &draws[9 + i])
+                    }),
+                }
+            };
+            #[cfg(not(feature = "csm"))]
+            let shadow_inputs = gpu::ShadowPassInputs::default();
+
+            self.renderer
+                .encode_frame(encoder, target, &main_ref, &shadow_inputs, clear);
+            self.draws = draws;
+        }
+        {
+            let pool = &mut gpu.pool;
+            let stamp = pool.streamer.frame_stamp;
+            let rlen = pool.residency_len as u32;
+            let pol = pool.policy;
+            pool.streamer.record_readback(
+                &self.renderer.device,
+                encoder,
+                &pool.group_residency,
+                rlen,
+                pol,
+                stamp,
+            );
+        }
         drop(gpu);
 
         #[cfg(feature = "csm")]

@@ -43,6 +43,12 @@ pub struct Options {
     /// Quads per side: `size * size * 2` triangles.
     pub size: u32,
     pub cluster_triangles: u32,
+    /// Use Stage 2 flat clusters instead of Stage 3 watertight virtualized DAG.
+    pub flat_clusters: bool,
+    /// Optional Stage 4 streaming budget in KiB/frame (`None` = Immediate upload).
+    pub stream_budget_kb: Option<u64>,
+    /// Optional Stage 4 streaming resident cap in MiB (`None` = default 256 MiB when budgeted).
+    pub stream_cap_mb: Option<u64>,
     pub warmup: u32,
     pub clustered: bool,
     pub clustered_shadows: bool,
@@ -69,6 +75,9 @@ impl Default for Options {
         Self {
             size: 1500,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
+            flat_clusters: false,
+            stream_budget_kb: None,
+            stream_cap_mb: None,
             warmup: 30,
             clustered: true,
             clustered_shadows: true,
@@ -98,6 +107,14 @@ pub fn parse_args() -> Result<Options> {
         match arg.as_str() {
             "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
             "--cluster" => o.cluster_triangles = value("--cluster")?.parse::<u32>()?.max(1),
+            "--flat-clusters" => o.flat_clusters = true,
+            "--virtual-dag" => o.flat_clusters = false,
+            "--stream-budget-kb" => {
+                o.stream_budget_kb = Some(value("--stream-budget-kb")?.parse::<u64>()?.max(4));
+            }
+            "--stream-cap-mb" => {
+                o.stream_cap_mb = Some(value("--stream-cap-mb")?.parse::<u64>()?.max(1));
+            }
             "--warmup" => o.warmup = value("--warmup")?.parse()?,
             "--frames" => o.frames = Some(value("--frames")?.parse()?),
             "--output" => o.output = Some(value("--output")?),
@@ -223,8 +240,18 @@ impl Devtools {
                     frame.sample.extract_ms = demo.cpu_ms;
                     frame.sample.render_ms = demo.timings.total_ms().unwrap_or(demo.cpu_ms);
                     frame
-                        .metric("Application", "Terrain · clustered geometry")
+                        .metric(
+                            "Application",
+                            if demo.dag_groups > 0 {
+                                "Terrain · virtualized DAG geometry"
+                            } else {
+                                "Terrain · clustered geometry"
+                            },
+                        )
                         .metric("Drawn by clusters", demo.clustered)
+                        .metric("DAG groups", demo.dag_groups)
+                        .metric("DAG levels", demo.dag_levels)
+                        .metric("Resident groups", demo.resident_groups)
                         .metric("GPU occlusion culling", demo.occlusion)
                         .metric(
                             "Occlusion candidates",
@@ -279,6 +306,9 @@ pub struct TerrainStats<'a> {
     pub paused: bool,
     pub clustered: bool,
     pub occlusion: bool,
+    pub dag_groups: u32,
+    pub dag_levels: u32,
+    pub resident_groups: u32,
     pub triangles: usize,
     pub timings: PassTimings,
     pub occlusion_stats: OcclusionStats,
@@ -316,9 +346,33 @@ impl TerrainDemo {
         (width, height): (u32, u32),
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
-        let pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
+        let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
+        if let Some(budget_kb) = opts.stream_budget_kb {
+            let cap_mb = opts.stream_cap_mb.unwrap_or(256);
+            let mut gpu_scene = gpu::lock_scene(&pipeline.scene_gpu);
+            gpu_scene.pool.policy = vela::streaming::StreamingPolicy::Budgeted {
+                upload_bytes_per_frame: budget_kb * 1024,
+                max_resident_bytes: cap_mb * 1024 * 1024,
+            };
+        }
         let hud = Hud::new(&device, format);
-        let geometry = build_terrain(opts.size)?.clustered(opts.cluster_triangles)?;
+        let base_geo = build_terrain(opts.size)?;
+        let build_t0 = Instant::now();
+        let geometry = if opts.flat_clusters {
+            base_geo.clustered(opts.cluster_triangles)?
+        } else {
+            base_geo.virtualized(opts.cluster_triangles)?
+        };
+        if let Some(dag) = geometry.dag() {
+            eprintln!(
+                "Built virtualized terrain DAG in {:.2}ms: {} leaves, {} groups, {} tiles, {} LODs",
+                build_t0.elapsed().as_secs_f64() * 1000.0,
+                dag.leaf_clusters,
+                dag.groups.len(),
+                dag.tiles.len(),
+                dag.max_lod + 1
+            );
+        }
         let mut scene = Scene::new();
         scene.background = Color::hex(0x7fa6d8);
         scene
@@ -344,7 +398,6 @@ impl TerrainDemo {
             .with(Camera::perspective(55.0, 0.3, 2400.0))
             .id();
         let devtools = Devtools::start(opts.port, opts.headless);
-        let mut pipeline = pipeline;
         pipeline.settings.clustered_shadows = opts.clustered_shadows;
         pipeline.list.table.force_rebuild = !opts.retained_table;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
@@ -448,6 +501,14 @@ impl TerrainDemo {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
             .encode(&mut encoder, target, &mut extractor, self.scene.background);
+        let (dag_groups, dag_levels) = self.geometry.dag().map_or((0, 0), |d| {
+            (d.groups.len() as u32, u32::from(d.max_lod) + 1)
+        });
+        let resident_groups = gpu::lock_scene(&self.pipeline.scene_gpu)
+            .pool
+            .streamer
+            .latest_stats
+            .resident_groups;
         let stats = TerrainStats {
             scene: &self.scene,
             view: &view,
@@ -456,6 +517,9 @@ impl TerrainDemo {
             paused: self.paused,
             clustered: self.clustered,
             occlusion: self.occlusion(),
+            dag_groups,
+            dag_levels,
+            resident_groups,
             triangles: self.geometry.indices().len() / 3,
             timings: extractor.telemetry.timings,
             occlusion_stats: extractor.telemetry.occlusion,
@@ -469,9 +533,16 @@ impl TerrainDemo {
             stats.occlusion_stats,
             self.frames.summary(),
         );
+        let mode_tag = if !self.clustered {
+            "whole"
+        } else if dag_groups > 0 {
+            "dag"
+        } else {
+            "clusters"
+        };
         let line1 = format!(
             "Terrain [{}{}] {:6.1} FPS | cpu {:4.2}ms | gpu {} (shd {} pre {}+{} pyr {} occ {} lit {})",
-            if self.clustered { "clusters" } else { "whole" },
+            mode_tag,
             if stats.occlusion { " + occ" } else { "" },
             sum.fps,
             cpu_ms,
@@ -491,14 +562,20 @@ impl TerrainDemo {
         } else {
             "skip --".into()
         };
+        let dag_info = if dag_groups > 0 {
+            format!(" | dag {resident_groups}/{dag_groups}g ({dag_levels}L)")
+        } else {
+            String::new()
+        };
         let line2 = format!(
-            "Tris {}/{} | clusters {}/{} | ranges {} {} | cull {}",
+            "Tris {}/{} | clusters {}/{} | ranges {} {}{} | cull {}",
             st.triangles,
             stats.triangles,
             st.clusters_visible,
             st.clusters,
             view.clusters.len(),
             skip_info,
+            dag_info,
             vela::simd::level().name(),
         );
         let _ = write!(self.status, "{line1} | {line2}");

@@ -218,6 +218,7 @@ impl LitRenderer {
         // Pre-count scheduled render passes and check whether any shadow cascade uses GPU clusters.
         let mut total_passes = 0usize;
         let mut any_shadow_clusters = false;
+        let mut any_shadow_dag = false;
         for i in 0..count {
             if inputs.caching_active {
                 #[cfg(feature = "shadow-cache")]
@@ -226,34 +227,36 @@ impl LitRenderer {
                     let rebuild_static = (inputs.rebuild_static_mask & bit) != 0;
                     if rebuild_static {
                         total_passes += 1;
-                        if self.supports_gpu_cull
-                            && self.culler.shadow_static_clusters[i].active_clusters > 0
+                        if self.supports_gpu_cull && self.culler.shadow_static_clusters[i].has_any()
                         {
                             any_shadow_clusters = true;
+                            any_shadow_dag |=
+                                self.culler.shadow_static_clusters[i].active_dag_tiles > 0;
                         }
                     }
-                    let movable_clusters = self.supports_gpu_cull
-                        && self.culler.shadow_movable_clusters[i].active_clusters > 0;
+                    let movable_clusters =
+                        self.supports_gpu_cull && self.culler.shadow_movable_clusters[i].has_any();
                     if !inputs.movable_streams[i].is_empty() || movable_clusters {
                         total_passes += 1;
                         any_shadow_clusters |= movable_clusters;
+                        any_shadow_dag |= self.supports_gpu_cull
+                            && self.culler.shadow_movable_clusters[i].active_dag_tiles > 0;
                     }
                 }
                 #[cfg(not(feature = "shadow-cache"))]
                 {
                     total_passes += 1;
-                    if self.supports_gpu_cull
-                        && self.culler.shadow_combined_clusters[i].active_clusters > 0
-                    {
+                    if self.supports_gpu_cull && self.culler.shadow_combined_clusters[i].has_any() {
                         any_shadow_clusters = true;
+                        any_shadow_dag |=
+                            self.culler.shadow_combined_clusters[i].active_dag_tiles > 0;
                     }
                 }
             } else {
                 total_passes += 1;
-                if self.supports_gpu_cull
-                    && self.culler.shadow_combined_clusters[i].active_clusters > 0
-                {
+                if self.supports_gpu_cull && self.culler.shadow_combined_clusters[i].has_any() {
                     any_shadow_clusters = true;
+                    any_shadow_dag |= self.culler.shadow_combined_clusters[i].active_dag_tiles > 0;
                 }
             }
         }
@@ -261,17 +264,33 @@ impl LitRenderer {
             return;
         }
 
-        // Cull and compact all active shadow cascade cluster slots in two batched compute passes.
+        // Cull and compact all active shadow cascade cluster/DAG slots in batched compute passes.
         if any_shadow_clusters {
-            let active_slots = |cpass: &mut w::ComputePass<'_>, compact: bool| {
+            let run_stage = |cpass: &mut w::ComputePass<'_>, stage: u8| {
                 for i in 0..count {
                     let mut run = |slot: &crate::gpu_cull::ClusterSlotBuffers| {
-                        if slot.active_clusters > 0 {
-                            if compact {
-                                self.culler.encode_cluster_early_compact(cpass, slot);
-                            } else {
-                                self.culler.encode_cluster_early_cull(cpass, slot);
+                        if !slot.has_any() {
+                            return;
+                        }
+                        match stage {
+                            0 => {
+                                if slot.active_clusters > 0 {
+                                    self.culler.encode_cluster_early_cull(cpass, slot);
+                                }
+                                if slot.active_dag_tiles > 0 {
+                                    self.culler.dag.encode_tile_pass(
+                                        cpass,
+                                        slot,
+                                        slot.active_clusters > 0,
+                                    );
+                                }
                             }
+                            1 => {
+                                if slot.active_dag_tiles > 0 {
+                                    self.culler.dag.encode_group_pass(cpass, slot);
+                                }
+                            }
+                            _ => self.culler.encode_cluster_early_compact(cpass, slot),
                         }
                     };
                     if inputs.caching_active {
@@ -290,46 +309,59 @@ impl LitRenderer {
                     }
                 }
             };
+            let copy_all = |encoder: &mut w::CommandEncoder| {
+                for i in 0..count {
+                    if inputs.caching_active {
+                        #[cfg(feature = "shadow-cache")]
+                        {
+                            if (inputs.rebuild_static_mask & (1u8 << i)) != 0 {
+                                GpuClusterCuller::copy_cluster_dispatch(
+                                    encoder,
+                                    &self.culler.shadow_static_clusters[i],
+                                );
+                            }
+                            GpuClusterCuller::copy_cluster_dispatch(
+                                encoder,
+                                &self.culler.shadow_movable_clusters[i],
+                            );
+                        }
+                        #[cfg(not(feature = "shadow-cache"))]
+                        GpuClusterCuller::copy_cluster_dispatch(
+                            encoder,
+                            &self.culler.shadow_combined_clusters[i],
+                        );
+                    } else {
+                        GpuClusterCuller::copy_cluster_dispatch(
+                            encoder,
+                            &self.culler.shadow_combined_clusters[i],
+                        );
+                    }
+                }
+            };
             {
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster cull"),
                     timestamp_writes: None,
                 });
-                active_slots(&mut cpass, false);
+                run_stage(&mut cpass, 0);
             }
-            for i in 0..count {
-                if inputs.caching_active {
-                    #[cfg(feature = "shadow-cache")]
-                    {
-                        if (inputs.rebuild_static_mask & (1u8 << i)) != 0 {
-                            GpuClusterCuller::copy_cluster_dispatch(
-                                encoder,
-                                &self.culler.shadow_static_clusters[i],
-                            );
-                        }
-                        GpuClusterCuller::copy_cluster_dispatch(
-                            encoder,
-                            &self.culler.shadow_movable_clusters[i],
-                        );
-                    }
-                    #[cfg(not(feature = "shadow-cache"))]
-                    GpuClusterCuller::copy_cluster_dispatch(
-                        encoder,
-                        &self.culler.shadow_combined_clusters[i],
-                    );
-                } else {
-                    GpuClusterCuller::copy_cluster_dispatch(
-                        encoder,
-                        &self.culler.shadow_combined_clusters[i],
-                    );
+            copy_all(encoder);
+            if any_shadow_dag {
+                {
+                    let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                        label: Some("vela-lighting shadow dag groups"),
+                        timestamp_writes: None,
+                    });
+                    run_stage(&mut cpass, 1);
                 }
+                copy_all(encoder);
             }
             {
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster compact"),
                     timestamp_writes: None,
                 });
-                active_slots(&mut cpass, true);
+                run_stage(&mut cpass, 2);
             }
         }
 
@@ -342,10 +374,10 @@ impl LitRenderer {
             #[cfg(feature = "shadow-cache")]
             if inputs.caching_active {
                 let rebuild_static = (inputs.rebuild_static_mask & bit) != 0;
-                let static_clusters = self.supports_gpu_cull
-                    && self.culler.shadow_static_clusters[i].active_clusters > 0;
-                let movable_clusters = self.supports_gpu_cull
-                    && self.culler.shadow_movable_clusters[i].active_clusters > 0;
+                let static_clusters =
+                    self.supports_gpu_cull && self.culler.shadow_static_clusters[i].has_any();
+                let movable_clusters =
+                    self.supports_gpu_cull && self.culler.shadow_movable_clusters[i].has_any();
                 let has_movable = !inputs.movable_streams[i].is_empty() || movable_clusters;
 
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
@@ -413,8 +445,8 @@ impl LitRenderer {
             }
 
             let _ = bit;
-            let combined_clusters = self.supports_gpu_cull
-                && self.culler.shadow_combined_clusters[i].active_clusters > 0;
+            let combined_clusters =
+                self.supports_gpu_cull && self.culler.shadow_combined_clusters[i].has_any();
             let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela-lighting shadow full"),

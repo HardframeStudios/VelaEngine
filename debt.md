@@ -28,15 +28,15 @@ All Stage 0 verification runs were completed on an Apple M3 (`aarch64-apple-darw
 
 ## 3. Virtual geometry: not built
 
-- **No level of detail in clusters.** One fixed detail, no cluster hierarchy or DAG, no monotone error metric, no simplification with locked borders. `select_mesh_lod` is still per mesh and box-based; `Level` has no bounding sphere.
-- **Cluster builder is a median split of triangle centers** (`clusters::partition`). No adjacency, no shared-border tracking, no vertex-count limit per cluster, vertices are duplicated whole (`vertices.to_vec()`) and never reordered or quantized.
+- **[Fixed (Stage 3)] No level of detail in clusters.** Added `Geometry::virtualized` / `virtualized_with` (`src/dag.rs`, `src/dag_simplify.rs`, `src/dag_hierarchy.rs`, `src/dag_weld.rs`) with a watertight `G = 8` cluster DAG, locked cross-group boundaries, strictly monotone 4-ULP bounding spheres & weighted RMS QEM error, 64-group macro-BVH tiles, guaranteed 1-cluster root shortcut, `Level::sphere` / `Mesh::sphere` / `Geometry::bounding_sphere`, and GPU-driven continuous per-cluster DAG LOD selection (`dag_cull.wesl`).
+- **[Fixed (Stage 3)] Cluster builder is a median split of triangle centers.** `build_lod0_meshlets` uses parallel 30-bit Morton 4-pass LSB radix sort + L2-windowed CSR adjacency frontier growth (`<= 128` tris, `<= 256` verts) + small-fragment merge + 64-shard parallel dyadic position welding + 21-bit dyadic quantized vertex encoding (`12 B/vert`, 0-ULP shared boundaries). `Geometry::clustered` remains available for Stage 2 flat contracts.
 - **[Fixed (Stage 2)] The GPU decides but does not generate.** `cluster_cull.wesl` runs GPU-side local-space frustum culling + two-phase 1-RCP Mara-McGuire Hi-Z with compact Pass-1 reject queues, and `cluster_compact.wesl` performs 4-word atomic workgroup bitmask prefix-sum triangle compaction into `(vis_slot << 9u) | local_v` indices drawn via a single `draw_indexed_indirect` per pass (`vertex.buffers = &[]`). `OPTIONAL_FEATURES` is cleaned to `TIMESTAMP_QUERY | INDIRECT_FIRST_INSTANCE`.
 - **[Fixed (Stage 2)] A clustered instance entirely inside the frustum is drawn whole.** Fixed `RenderList::classify_clusters` to skip the early return when `cluster_group > 0` and routed all `use_clusters` meshes to GPU cluster culling when `RenderList::gpu_clusters` is enabled.
 - **[Fixed (Stage 2)] Occlusion tests cluster ranges only.** Individual GPU clusters are now Hi-Z tested in `cluster_cull.wesl`, and non-clustered whole-mesh batches are Hi-Z occluded per instance in `instance_cull.wesl` (`WholeInstSlotBuffers`).
 - **[Fixed (Stage 2, GPU + pick)] Clusters are main-view only.** Shadow cascades (`CasterList` + `encode_shadows`) now cull and compact clusters per cascade on the GPU, and `RenderList::pick` (`src/view_pick.rs`) rejects clusters by local AABB before testing triangles (software rasterizer remains deferred).
 - **No visibility buffer.** `forward_lit.wesl` has `shade(Surface)` ready for one; nothing calls it except the forward fragment.
-- **No streaming or paging (partially closed in Stage 1).** `GeometryPool` now uses coalescing 5-stream `RangeFreeList` allocators (`vertices`, `indices`, `clusters`, `cluster_verts`, `cluster_tris`) that reuse freed holes in place without repacking (`geometry_pool_reuses_freed_holes_without_repacking`); multi-chunk paging under `max_buffer_size` and LOD-driven streaming remain for Stage 4.
-- **Vertex format.** Still 24 bytes of position + normal: no UV, tangent or colour, no quantization (cluster vertex quantization arrives in Stage 3).
+- **[Fixed (Stage 1/4)] No streaming or paging.** `GeometryPool` uses coalescing 7-stream `RangeFreeList` hole reuse (`vertices`, `indices`, `clusters`, `cluster_verts`, `cluster_tris`, `dag_hierarchy`, `group_residency`), `VirtualSlab` overflow slabs under `max_slab_bytes`, and `StreamingPolicy::Budgeted` (`src/streaming.rs`, `src/gpu_pool_dag.rs`) with 32-bit `group_residency` (`bit 31` resident + `bit 0` GPU hardware reference bit + `atomicMax` priority requests), async non-blocking readback, top-down parent-first admission, and leaf-first LRU eviction without repacking.
+- **[Partially Fixed (Stage 3)] Vertex format.** Virtualized DAG clusters encode vertices as 12 bytes (`21-bit` global dyadic positions + `snorm16x2` branchless octahedral normals) decoded inline in `cluster_compact.wesl` and virtual vertex shaders; base unvirtualized `Vertex` remains 24 B without UV/tangent/color attributes (deferred to Stage 5).
 - **[Fixed (Stage 0)] Timers.** `PassTimings` now includes `occlusion_early_ms`, `pyramid_ms`, `occlusion_late_ms`, and `prepass_late_ms` (all included in `total_ms()`, plus `occlusion_ms()` / `occlusion_overhead_ms()` helpers), and `OcclusionStats` provides non-blocking GPU atomic readback of `candidates`, `early_drawn`, `late_drawn`, and `skipped` ranges shown in the terrain HUD, DevTools, and benchmark tables.
 - **[Fixed (Stage 1)] Per-renderer buffers.** `gpu::Renderer` and `lighting::LightingPipeline` now share a `SharedGpuScene` (`Arc<Mutex<GpuScene>>`) holding one `GeometryPool` and one `InstanceBuffer` (`with_gpu_scene` / `share_gpu_scene`), verified by `shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers`.
 - **[Fixed (Stage 1)] `InstanceBuffer` upload heuristics.** Tuned to `MERGE_GAP = 64` with `MAX_UPLOAD_RUNS = 24` span coalescing so scattered per-frame edits (e.g., 512 spaced material edits) collapse into one contiguous `queue.write_buffer` instead of hundreds of driver calls.
@@ -62,7 +62,7 @@ Lighting (`crates/vela-lighting`, `src/lighting.rs`):
 - **[Fixed (Stage 1)]** `LitRenderer::ensure_targets`, `GeometryPool`, and `Stream` use `checked_next_power_of_two` and clamp storage buffers against `max_buffer_size.min(max_storage_buffer_binding_size)`.
 - **[Fixed (Stage 1)]** Added compile-time `const _: () = assert!(...)` stride assertions matching `VERTEX_STRIDE` (24 B), `INSTANCE_STRIDE` (80 B), `GpuClusterMeta` (48 B), and `GpuWholeBatch` (64 B).
 - Cascade planes and light-space boxes exist only on the CPU (cascade `view_projection` matrices are now sent to `cluster_cull.wesl` for per-cascade GPU cluster culling).
-- **[Fixed (Stage 1)]** Explicit two-sided policy via `Mesh::double_sided` (default `true`) and packed `snorm8x4` `NormalCone` metadata ready for single-sided backface cone culling.
+- **[Fixed (Stage 1/3)]** Explicit two-sided policy via `Mesh::double_sided` (default `true`) with packed `snorm8x4` `NormalCone` backface cone culling active in `dag_cull.wesl` for single-sided virtualized meshes (`Mesh::with_double_sided(false)`).
 - `simd_cascade_culler_matches_scalar_reference` still compares scalar with itself on x86_64: `CascadeBoundsSimd::cull_aabb_mask` has no x86 path (a per-mesh SSE2 twin measured only 1.16× and was rejected).
 - Local-light extraction is a scalar per-light loop and re-uploads every light each frame.
 
@@ -82,7 +82,7 @@ Assets and API:
 - **[Fixed (Stage 1)]** Added `Mesh::set_geometry` recomputing `bounds` and `radius`, and updated `examples/terrain.rs` to toggle `Mesh::use_clusters` on one shared geometry.
 - `Hit.triangle` indexes the selected LOD's index list, and for a clustered geometry the reordered list.
 - `Scene`, `World` and `App` are `!Send` (`Box<dyn Erased>`, `Box<dyn Any>`).
-- `Node` is roughly 200 bytes with a `String` name per node; world coordinates are plain `f32` with no camera-relative rendering.
+- `Node` is roughly 200 bytes with a `String` name per node; **[Fixed (Stage 4)]** large-world double-precision coordinates (`WorldPos([f64; 3])`) and quantized camera-relative floating-origin rebasing (`Scene::rebase_origin(anchor, quantum)` + `RenderList::world_hit_position` + automatic static shadow-cache invalidation) eliminate `f32` jitter at planetary coordinates (`src/large_world.rs`).
 - DevTools capture clones the whole `RenderList`; **[Improved (Stage 1)]** `RenderList::pick` (`src/view_pick.rs`) now rejects clusters by local AABB before testing their triangles.
 
 ## 6. SIMD and `unsafe`: candidates
@@ -90,7 +90,8 @@ Assets and API:
 - **Done (Stage 0):** `simd::transform_boxes` (`NEON x4` / `SSE2 x4` / `AVX2 x8` + scalar fallback) wired into `ClusterCull::run`; verified 4-wide NEON vector codegen on ARM64 and reduced terrain `clusters` CPU p50 from `0.274 -> 0.156 ms` (`1.76×`).
 - **Done (Stage 1/2):** Added `src/simd_math.rs` with NEON/SSE2/scalar Newton-Raphson reciprocals (`rcp_nr_f32`, `rcp_nr_x4`), zero-inverse local-space frustum/slab transforms (`transform_planes_to_local`, `transform_slabs_to_local`, eliminating `transform_boxes` from `ClusterCull::run`), SIMD EPOS-14 + Ritter `BoundingSphere` + monotone `merge_spheres`, division-free/`sqrt`-free `NormalCone` (`pack_snorm8x4`), division-free `lod_splits_perspective`, branchless octahedral `snorm16x2` normal encoding/decoding, and conservative `f32_to_f16_ceil`.
 - **Measured and rejected:** `Geometry::new` validation (19.3 → ~12.3 ms per 8M triangles, memory-bound, one-time), SSE2 twin of the per-mesh cascade test, x86 sphere-cloud cull, lazy instance packing.
-- **Never prototyped:** the software triangle rasterizer, software cloud projection and tile shading, `RenderList::pick`, batched LOD selection (about 0.07 ms of `classify` at 56k meshes), `Graph::sync`, local-light culling, `f32_to_f16` (F16C), wasm `simd128`, AVX-512.
+- **Done (Stage 3/4):** Parallel 64-shard L2-resident dyadic position welding & open-border detection (`src/dag_weld.rs`), parallel Probabilistic QEM (`Quadric` with 1-RCP NR $3\times 3$ Cramer solver), lazy pop-time stack-array Link Condition & `sqrt`-free normal-flip guard, zero-allocation `8x8` 2D bitmask Hammer-Stroud FEM $L^2$ normal refitting (`src/dag_simplify.rs`, `src/dag_hierarchy.rs`), 21-bit dyadic vertex quantization, and GPU-driven continuous DAG LOD culling (`dag_cull.wesl`, covering batched LOD selection).
+- **Never prototyped:** the software triangle rasterizer, software cloud projection and tile shading, `RenderList::pick`, `Graph::sync`, local-light culling, `f32_to_f16` (F16C), wasm `simd128`, AVX-512.
 
 ## 7. Process
 
@@ -138,29 +139,21 @@ Closed: section 3 "A clustered instance entirely inside the frustum is drawn who
   - `terrain` (4.5M tris, shadows OFF) `clusters + occlusion`: CPU `0.192 -> 0.044 ms` (**`-76.8%`**), Frame `4.616 -> 3.475 ms` (**`-24.7%`**), GPU Total `4.18 -> 3.44 ms`.
   - `ClusterCull::run` CPU micro-benchmark (zero-inverse local planes): `0.097 -> 0.061 ms` (35k), `0.164 -> 0.104 ms` (62.5k), `0.381 -> 0.231 ms` (140.6k) — **`1.58×–1.65×` faster**.
 
-### Stage 3. Cluster hierarchy and levels of detail
+### Stage 3. Cluster hierarchy and levels of detail — Complete
 
-Closes: section 3 "No level of detail in clusters" and "Cluster builder is a
-median split".
+Closed: section 3 "No level of detail in clusters", "Cluster builder is a median split", and quantized cluster vertex encoding; section 5 single-sided backface cone culling; section 6 batched LOD selection.
 
-- Adjacency-aware builder with locked borders and a vertex-count limit, monotone
-  error metric, `Level` bounding sphere, cluster hierarchy/DAG, per-cluster
-  selection replacing the per-mesh box choice (which also covers batched LOD
-  selection of section 6).
+- [x] Parallel L2-windowed Morton adjacency meshlets (`<= 128` tris, `<= 256` verts) + small-fragment merge, 64-shard parallel dyadic position welding & open-border detection (`src/dag_weld.rs`), and 21-bit global dyadic vertex quantization + `snorm16x2` octahedral normals (`12 B/vert`, 0-ULP shared boundaries, `> 90 dB` PSNR).
+- [x] Watertight `G = 8` cluster DAG (`src/dag.rs`, `src/dag_simplify.rs`, `src/dag_hierarchy.rs`) using Probabilistic QEM (Trettner & Kobbelt 2020, 1-RCP NR Cramer solver), lazy pop-time stack-array Link Condition + locked-boundary half-edge guard + `sqrt`-free normal-flip guard, zero-allocation `8x8` 2D bitmask Hammer-Stroud FEM $L^2$ normal refitting, monotone 4-ULP spheres & error bounds, `Level::sphere` / `Mesh::sphere` / `Geometry::bounding_sphere`, 64-group macro-BVH tiles, and guaranteed 1-cluster root (`groups[0]`). Builds 4.5M-tri terrain in `~1.91s` (`~2.36M` tris/sec on Apple M3).
+- [x] GPU-driven DAG traversal, $O(1)$ 1-cluster root shortcut, division-free/`sqrt`-free monotone cuts, single-sided `NormalCone` backface culling, and two-phase 1-RCP Mara-McGuire Hi-Z (`dag_cull.wesl`, strictly 8 storage bindings) feeding the 1-draw virtual compactor across main views and CSM shadows (`tests/dag.rs` + `tests/gpu.rs`).
 
-Done when: terrain draws fewer triangles with no cracks and selection costs a
-fraction of a millisecond.
+### Stage 4. Streaming and paging — Complete
 
-### Stage 4. Streaming and paging
+Closed: section 3 "No streaming or paging"; section 5 large-world `f32` coordinate jitter.
 
-Closes: section 3 "No streaming or paging"; section 5 large-world items.
-
-- Pool allocator with hole reuse and chunks under `max_buffer_size`, background
-  upload with a per-frame budget, residency driven by LOD, camera-relative
-  rendering for large worlds. Vertex attributes (UVs and the rest) arrive here
-  only when a consumer needs them.
-
-Done when: geometry loads and unloads without a frame hitch or a full repack.
+- [x] 7-stream coalescing `RangeFreeList` pool allocator (`GeometryPool`) with `VirtualSlab` overflow under `max_slab_bytes`, `StreamingPolicy::Immediate` & `StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (`src/streaming.rs`, `src/gpu_pool_dag.rs`).
+- [x] 32-bit atomic `group_residency` (`bit 31` resident + `bits 1..30` `cluster_offset` + `bit 0` GPU hardware reference bit via read-before-`atomicOr`, non-resident `(frame_stamp << 16) | prio` via `atomicMax`), non-blocking async readback, crack-free coarse parent fallback (including frame-0 pinned root), top-down parent-first admission, and leaf-first (`active_child_refs == 0`) LRU hole-reuse eviction without repacking (`tests/gpu.rs`).
+- [x] Camera-relative `f64` large worlds (`WorldPos([f64; 3])`, `Scene::spawn_at_world`, `Scene::set_world_pos`, `Scene::world_pos`, quantized `Scene::rebase_origin(anchor, quantum)` with zero work inside cell and automatic static shadow-cache invalidation, `RenderList::world_hit_position` in `src/large_world.rs`).
 
 ### Stage 5. API shell and multithreading
 

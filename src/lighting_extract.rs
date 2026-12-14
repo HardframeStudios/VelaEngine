@@ -200,6 +200,7 @@ pub struct SceneLightingExtractor {
     pub last_graph_epoch: u64,
     pub last_mesh_epoch: u64,
     pub last_removals: u64,
+    pub last_origin_generation: u64,
     pub last_static_count: usize,
     pub initialized: bool,
     pub movable_rows: Vec<u32>,
@@ -264,12 +265,14 @@ impl SceneLightingExtractor {
         let mesh_epoch = meshes.map_or(0, |m| m.epoch);
         let scene_changed = self.last_scene_id != Some(scene.id);
         let removals_changed = scene.graph.removals != self.last_removals;
+        let origin_changed = scene.origin_generation != self.last_origin_generation;
         let mesh_changed = mesh_epoch != self.last_mesh_epoch;
         let graph_changed = scene.graph.epoch != self.last_graph_epoch;
 
         if self.initialized
             && !scene_changed
             && !removals_changed
+            && !origin_changed
             && !mesh_changed
             && !graph_changed
         {
@@ -280,6 +283,7 @@ impl SceneLightingExtractor {
         if self.initialized
             && !scene_changed
             && !removals_changed
+            && !origin_changed
             && let Some(meshes) = meshes
             && meshes.ids.len() == self.row_caster_meta.len()
         {
@@ -355,7 +359,8 @@ impl SceneLightingExtractor {
 
         // Full scan fallback: first frame, scene swap, removals, row count change, or overflowed logs.
         let mut static_count = 0usize;
-        let mut mutated = self.initialized && (scene_changed || removals_changed || mesh_changed);
+        let mut mutated = self.initialized
+            && (scene_changed || removals_changed || origin_changed || mesh_changed);
         self.movable_rows.clear();
         self.row_caster_meta.clear();
         if let Some(meshes) = meshes {
@@ -382,10 +387,15 @@ impl SceneLightingExtractor {
         if mutated || (self.initialized && static_count != self.last_static_count) {
             self.static_revision = self.static_revision.wrapping_add(1);
         }
+        if origin_changed {
+            #[cfg(feature = "shadow-cache")]
+            self.shadow_cache.invalidate();
+        }
         self.last_scene_id = Some(scene.id);
         self.last_graph_epoch = scene.graph.epoch;
         self.last_mesh_epoch = mesh_epoch;
         self.last_removals = scene.graph.removals;
+        self.last_origin_generation = scene.origin_generation;
         self.last_static_count = static_count;
         self.initialized = true;
         self.static_revision

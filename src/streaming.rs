@@ -1,0 +1,353 @@
+//! Stage 4 LOD-driven cluster-group streaming manager, 32-bit `atomicMax` residency
+//! state tracking, top-down parent-first admission, leaf-first hole-reuse eviction,
+//! and multi-chunk virtual buffer slabs.
+
+use crate::{
+    dag::{ClusterDag, INVALID_GROUP, QUANTIZED_VERT_FLAG, RESIDENT_GROUP_FLAG},
+    geometry::Data,
+    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, RangeFreeList, wgpu as w},
+};
+use std::sync::{
+    Arc, Weak,
+    mpsc::{self, Receiver, SyncSender},
+};
+
+/// Controls how [`crate::dag::ClusterDag`] groups are uploaded and evicted in [`GeometryPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamingPolicy {
+    /// Upload all DAG groups eagerly on `GeometryPool::ensure` (zero warmup latency; default).
+    #[default]
+    Immediate,
+    /// Pin only the 1-cluster root group on `ensure`; stream finer groups on GPU demand
+    /// within `upload_bytes_per_frame` and evict coldest leaf groups above `max_resident_bytes`.
+    Budgeted {
+        upload_bytes_per_frame: u64,
+        max_resident_bytes: u64,
+    },
+}
+
+/// Live streaming and residency counters exposed to DevTools, HUDs, and integration tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamingStats {
+    pub resident_groups: u32,
+    pub total_groups: u32,
+    pub resident_bytes: u64,
+    pub uploaded_bytes_frame: u64,
+    pub evicted_groups_frame: u32,
+    pub requested_groups_frame: u32,
+    pub slab_count: u32,
+}
+
+/// Per-group residency and sub-allocation offsets inside [`GeometryPool`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResidentGroupAlloc {
+    pub cluster_offset: u32,
+    pub cluster_count: u32,
+    pub vert_offset: u32,
+    pub vert_count: u32,
+    pub tri_offset: u32,
+    pub tri_count: u32,
+    pub payload_bytes: u64,
+    pub last_used_frame: u64,
+    pub active_child_refs: u16,
+    pub resident: bool,
+}
+
+/// Tracked virtualized geometry managed by [`VirtualStreamer`].
+pub struct StreamedAsset {
+    pub key: usize,
+    pub owner: Weak<Data>,
+    pub dag: Arc<ClusterDag>,
+    pub residency_offset: u32,
+    pub groups: Vec<ResidentGroupAlloc>,
+}
+
+/// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
+pub struct VirtualSlab {
+    pub clusters: w::Buffer,
+    pub cluster_verts: w::Buffer,
+    pub cluster_tris: w::Buffer,
+    pub free_clusters: RangeFreeList,
+    pub free_verts: RangeFreeList,
+    pub free_tris: RangeFreeList,
+    pub cluster_len: u64,
+    pub vert_len: u64,
+    pub tri_len: u64,
+    pub max_bytes: u64,
+}
+
+impl VirtualSlab {
+    pub fn new(device: &w::Device, max_bytes: u64) -> Self {
+        let storage = |label, bytes: u64| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(64).min(max_bytes.max(64)),
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            clusters: storage("vela virtual slab clusters", 4096),
+            cluster_verts: storage("vela virtual slab verts", 16384),
+            cluster_tris: storage("vela virtual slab tris", 8192),
+            free_clusters: RangeFreeList::default(),
+            free_verts: RangeFreeList::default(),
+            free_tris: RangeFreeList::default(),
+            cluster_len: 0,
+            vert_len: 0,
+            tri_len: 0,
+            max_bytes: max_bytes.max(4096),
+        }
+    }
+}
+
+/// Non-blocking GPU-demand-driven LOD group streamer with top-down parent-first admission
+/// and leaf-first hole-reuse eviction.
+pub struct VirtualStreamer {
+    pub assets: Vec<StreamedAsset>,
+    pub staging: Option<w::Buffer>,
+    pub staging_cap: u32,
+    pub readback_tx: SyncSender<bool>,
+    pub readback_rx: Receiver<bool>,
+    pub readback_pending: bool,
+    pub readback_len: u32,
+    pub readback_stamp: u32,
+    pub frame_stamp: u32,
+    pub frame_counter: u64,
+    pub resident_bytes: u64,
+    pub latest_stats: StreamingStats,
+    pub overflow_slabs: Vec<VirtualSlab>,
+    /// Reusable scratch queues (zero per-frame allocations).
+    pub req_scratch: Vec<(u16, u16, usize, usize)>,
+    pub evict_scratch: Vec<(u64, usize, usize)>,
+}
+
+impl VirtualStreamer {
+    pub fn new() -> Self {
+        let (readback_tx, readback_rx) = mpsc::sync_channel(1);
+        Self {
+            assets: Vec::with_capacity(16),
+            staging: None,
+            staging_cap: 0,
+            readback_tx,
+            readback_rx,
+            readback_pending: false,
+            readback_len: 0,
+            readback_stamp: 1,
+            frame_stamp: 1,
+            frame_counter: 0,
+            resident_bytes: 0,
+            latest_stats: StreamingStats::default(),
+            overflow_slabs: Vec::new(),
+            req_scratch: Vec::with_capacity(256),
+            evict_scratch: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.assets.clear();
+        self.resident_bytes = 0;
+        self.latest_stats = StreamingStats::default();
+    }
+
+    /// Record async GPU -> CPU copy of the compact `group_residency` table (`4 B/group`)
+    /// when `Budgeted` streaming is active. Never stalls the render thread.
+    pub fn record_readback(
+        &mut self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        residency_buf: &w::Buffer,
+        residency_len: u32,
+        policy: StreamingPolicy,
+        frame_stamp: u32,
+    ) {
+        if !matches!(policy, StreamingPolicy::Budgeted { .. })
+            || residency_len == 0
+            || self.readback_pending
+        {
+            return;
+        }
+        if self.staging_cap < residency_len {
+            let cap = residency_len
+                .checked_next_power_of_two()
+                .unwrap_or(residency_len)
+                .max(64);
+            self.staging = Some(device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela residency readback"),
+                size: u64::from(cap) * 4,
+                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            self.staging_cap = cap;
+        }
+        let Some(staging) = &self.staging else {
+            return;
+        };
+        let bytes = u64::from(residency_len) * 4;
+        encoder.copy_buffer_to_buffer(residency_buf, 0, staging, 0, bytes);
+        let tx = self.readback_tx.clone();
+        encoder.map_buffer_on_submit(staging, w::MapMode::Read, 0..bytes, move |r| {
+            let _ = tx.try_send(r.is_ok());
+        });
+        self.readback_len = residency_len;
+        self.readback_stamp = frame_stamp;
+        self.readback_pending = true;
+    }
+
+    /// Verify the strict Stage 4 top-down DAG residency invariant across all tracked assets:
+    /// `is_resident(child) ==> ∀ parent ∈ child.parents: is_resident(parent)`.
+    pub fn verify_top_down_invariant(&self) -> bool {
+        for asset in &self.assets {
+            for (gid, alloc) in asset.groups.iter().enumerate() {
+                if !alloc.resident {
+                    continue;
+                }
+                let g = &asset.dag.groups[gid];
+                for &p in &g.parents[..g.parent_count as usize] {
+                    if p != INVALID_GROUP && !asset.groups[p as usize].resident {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Default for VirtualStreamer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Upload one [`ClusterDag`] group into [`GeometryPool`] (reusing `RangeFreeList` holes)
+/// and flip `group_residency[residency_offset + local_gid] = RESIDENT_GROUP_FLAG | cluster_offset`.
+pub fn upload_dag_group(
+    pool: &mut GeometryPool,
+    device: &w::Device,
+    queue: &w::Queue,
+    dag: &ClusterDag,
+    residency_offset: u32,
+    local_gid: usize,
+) -> Result<ResidentGroupAlloc, BufferTooLarge> {
+    let g = &dag.groups[local_gid];
+    let c_cnt = u64::from(g.cluster_count);
+    let v_cnt = u64::from(g.vert_word_count);
+    let t_cnt = u64::from(g.tri_count);
+
+    let c_off = pool.alloc_cluster_range(device, queue, c_cnt)?;
+    let v_off = pool.alloc_cluster_vert_range(device, queue, v_cnt)?;
+    let t_off = pool.alloc_cluster_tri_range(device, queue, t_cnt)?;
+
+    // Upload quantized/local vertex words and packed triangles for this group.
+    let vw_s = g.vert_word_offset as usize;
+    let vw_e = vw_s + g.vert_word_count as usize;
+    if vw_s < vw_e {
+        queue.write_buffer(
+            &pool.cluster_verts,
+            v_off * 4,
+            bytemuck::cast_slice(&dag.vert_words[vw_s..vw_e]),
+        );
+    }
+    let lt_s = g.tri_offset as usize;
+    let lt_e = lt_s + g.tri_count as usize;
+    if lt_s < lt_e {
+        queue.write_buffer(
+            &pool.cluster_tris,
+            t_off * 4,
+            bytemuck::cast_slice(&dag.local_tris[lt_s..lt_e]),
+        );
+    }
+
+    // Build and upload patched `GpuClusterMeta` entries for every cluster in this group.
+    pool.scratch_meta.clear();
+    let cs = g.first_cluster as usize;
+    let ce = cs + g.cluster_count as usize;
+    for dc in &dag.clusters[cs..ce] {
+        let hx = crate::simd::f32_to_f16_ceil(dc.half[0]);
+        let hy = crate::simd::f32_to_f16_ceil(dc.half[1]);
+        let hz = crate::simd::f32_to_f16_ceil(dc.half[2]);
+        let rel_v = dc.vert_word_offset - g.vert_word_offset;
+        let rel_t = dc.tri_offset - g.tri_offset;
+        let vert_off_u =
+            (v_off as u32 + rel_v) | if dc.quantized { QUANTIZED_VERT_FLAG } else { 0 };
+        let tri_off_u = t_off as u32 + rel_t;
+        let gen_err = if dc.generating_group != INVALID_GROUP {
+            dag.groups[dc.generating_group as usize].error
+        } else {
+            0.0
+        };
+        pool.scratch_meta.push(GpuClusterMeta {
+            center_radius: [dc.center[0], dc.center[1], dc.center[2], dc.radius],
+            half_xy_f16: u32::from(hx) | (u32::from(hy) << 16),
+            half_z_tris_flags: u32::from(hz) | ((u32::from(dc.tri_count)).min(255) << 16),
+            vert_offset: vert_off_u,
+            tri_offset: tri_off_u,
+            cone: dc.cone,
+            self_error: gen_err,
+            parent_error: g.error,
+            group_id: dc.generating_group,
+        });
+    }
+    if !pool.scratch_meta.is_empty() {
+        queue.write_buffer(
+            &pool.clusters,
+            c_off * size_of::<GpuClusterMeta>() as u64,
+            bytemuck::cast_slice(&pool.scratch_meta),
+        );
+    }
+
+    // Resident entry layout: bit 31 = resident, bits 1..30 = cluster_offset, bit 0 = GPU ref bit.
+    let res_word = RESIDENT_GROUP_FLAG | ((c_off as u32) << 1) | 1u32;
+    queue.write_buffer(
+        &pool.group_residency,
+        u64::from(residency_offset + local_gid as u32) * 4,
+        bytemuck::bytes_of(&res_word),
+    );
+
+    Ok(ResidentGroupAlloc {
+        cluster_offset: c_off as u32,
+        cluster_count: g.cluster_count as u32,
+        vert_offset: v_off as u32,
+        vert_count: g.vert_word_count,
+        tri_offset: t_off as u32,
+        tri_count: g.tri_count,
+        payload_bytes: dag.group_payload_bytes(local_gid),
+        last_used_frame: pool.streamer.frame_counter,
+        active_child_refs: 0,
+        resident: true,
+    })
+}
+
+/// Evict one leaf-most resident group (`active_child_refs == 0 && local_gid != 0`),
+/// writing `0u` to `group_residency` and returning its ranges to [`GeometryPool`]'s free-lists.
+pub fn evict_dag_group(
+    pool: &mut GeometryPool,
+    queue: &w::Queue,
+    residency_offset: u32,
+    local_gid: usize,
+    alloc: &mut ResidentGroupAlloc,
+) {
+    if !alloc.resident {
+        return;
+    }
+    let zero = 0u32;
+    queue.write_buffer(
+        &pool.group_residency,
+        u64::from(residency_offset + local_gid as u32) * 4,
+        bytemuck::bytes_of(&zero),
+    );
+    pool.free_clusters.free(
+        u64::from(alloc.cluster_offset),
+        u64::from(alloc.cluster_count),
+    );
+    pool.free_clusters.trim_tail(&mut pool.cluster_len);
+    pool.free_cluster_verts
+        .free(u64::from(alloc.vert_offset), u64::from(alloc.vert_count));
+    pool.free_cluster_verts
+        .trim_tail(&mut pool.cluster_vert_len);
+    pool.free_cluster_tris
+        .free(u64::from(alloc.tri_offset), u64::from(alloc.tri_count));
+    pool.free_cluster_tris.trim_tail(&mut pool.cluster_tri_len);
+    alloc.resident = false;
+}

@@ -30,8 +30,25 @@ var<workgroup> wg_bits: array<atomic<u32>, 4>;
 var<workgroup> wg_base: u32;
 
 fn load_clip_pos(inst: Instance, vert_off: u32, local_v: u32) -> vec4f {
-    let gv = cluster_verts[vert_off + local_v] * 6u;
-    let p4 = vec4f(pool_verts[gv], pool_verts[gv + 1u], pool_verts[gv + 2u], 1.0);
+    var vp: vec3f;
+    if (vert_off & 0x80000000u) != 0u {
+        let qoff = vert_off & 0x7FFFFFFFu;
+        let ox = bitcast<f32>(cluster_verts[qoff]);
+        let oy = bitcast<f32>(cluster_verts[qoff + 1u]);
+        let oz = bitcast<f32>(cluster_verts[qoff + 2u]);
+        let q = bitcast<f32>(cluster_verts[qoff + 3u]);
+        let pv = qoff + 4u + local_v * 3u;
+        let w0 = cluster_verts[pv];
+        let w1 = cluster_verts[pv + 1u];
+        let dx = f32(w0 & 0x1FFFFFu);
+        let dy = f32((w0 >> 21u) | ((w1 & 0x3FFu) << 11u));
+        let dz = f32((w1 >> 10u) & 0x1FFFFFu);
+        vp = fma(vec3f(dx, dy, dz), vec3f(q), vec3f(ox, oy, oz));
+    } else {
+        let gv = cluster_verts[vert_off + local_v] * 6u;
+        vp = vec3f(pool_verts[gv], pool_verts[gv + 1u], pool_verts[gv + 2u]);
+    }
+    let p4 = vec4f(vp, 1.0);
     let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     return params.clip * vec4f(world, 1.0);
 }

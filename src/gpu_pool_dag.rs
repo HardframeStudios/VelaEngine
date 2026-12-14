@@ -1,0 +1,622 @@
+//! Stage 3 & Stage 4 [`GeometryPool`] extensions: DAG hierarchy upload (`GpuDagTile` +
+//! `GpuDagGroup`), 32-bit `group_residency` buffer, hole-reusing group sub-allocation,
+//! overflow virtual slabs, and per-frame budgeted streaming tick.
+
+use crate::{
+    dag::{ClusterDag, INVALID_GROUP, RESIDENT_GROUP_FLAG},
+    geometry::Geometry,
+    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
+    streaming::{
+        ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
+        evict_dag_group, upload_dag_group,
+    },
+};
+use std::sync::Arc;
+
+/// Size in `vec4u` units of one `GpuDagTile` in `dag_hierarchy` (`4 x vec4u = 64 B`).
+pub const GPU_DAG_TILE_VEC4S: u32 = 4;
+/// Size in `vec4u` units of one `GpuDagGroup` in `dag_hierarchy` (`2 x vec4u = 32 B`).
+pub const GPU_DAG_GROUP_VEC4S: u32 = 2;
+
+impl GeometryPool {
+    /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
+    pub fn alloc_cluster_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free_clusters.alloc(count) {
+            return Ok(off);
+        }
+        let need = self.cluster_len + count;
+        if need > self.cluster_capacity {
+            let limit = Self::storage_limit(device) / size_of::<GpuClusterMeta>() as u64;
+            if need > limit {
+                self.ensure_overflow_slab(device);
+                return Err(BufferTooLarge {
+                    required: need * size_of::<GpuClusterMeta>() as u64,
+                    limit: limit * size_of::<GpuClusterMeta>() as u64,
+                });
+            }
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                &mut self.clusters,
+                Self::make_buffer(
+                    device,
+                    "vela clusters",
+                    cap * size_of::<GpuClusterMeta>() as u64,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            if self.cluster_len > 0 {
+                enc.copy_buffer_to_buffer(
+                    &old,
+                    0,
+                    &self.clusters,
+                    0,
+                    self.cluster_len * size_of::<GpuClusterMeta>() as u64,
+                );
+            }
+            queue.submit([enc.finish()]);
+            self.cluster_capacity = cap;
+            self.generation += 1;
+        }
+        let off = self.cluster_len;
+        self.cluster_len += count;
+        Ok(off)
+    }
+
+    /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
+    pub fn alloc_cluster_vert_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free_cluster_verts.alloc(count) {
+            return Ok(off);
+        }
+        let need = self.cluster_vert_len + count;
+        if need > self.cluster_vert_capacity {
+            let limit = Self::storage_limit(device) / 4;
+            if need > limit {
+                self.ensure_overflow_slab(device);
+                return Err(BufferTooLarge {
+                    required: need * 4,
+                    limit: limit * 4,
+                });
+            }
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                &mut self.cluster_verts,
+                Self::make_buffer(
+                    device,
+                    "vela cluster verts",
+                    cap * 4,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            if self.cluster_vert_len > 0 {
+                enc.copy_buffer_to_buffer(
+                    &old,
+                    0,
+                    &self.cluster_verts,
+                    0,
+                    self.cluster_vert_len * 4,
+                );
+            }
+            queue.submit([enc.finish()]);
+            self.cluster_vert_capacity = cap;
+            self.generation += 1;
+        }
+        let off = self.cluster_vert_len;
+        self.cluster_vert_len += count;
+        Ok(off)
+    }
+
+    /// Allocate `count` `u32` words in `cluster_tris` (reusing `free_cluster_tris` holes first).
+    pub fn alloc_cluster_tri_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free_cluster_tris.alloc(count) {
+            return Ok(off);
+        }
+        let need = self.cluster_tri_len + count;
+        if need > self.cluster_tri_capacity {
+            let limit = Self::storage_limit(device) / 4;
+            if need > limit {
+                self.ensure_overflow_slab(device);
+                return Err(BufferTooLarge {
+                    required: need * 4,
+                    limit: limit * 4,
+                });
+            }
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                &mut self.cluster_tris,
+                Self::make_buffer(
+                    device,
+                    "vela cluster tris",
+                    cap * 4,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            if self.cluster_tri_len > 0 {
+                enc.copy_buffer_to_buffer(&old, 0, &self.cluster_tris, 0, self.cluster_tri_len * 4);
+            }
+            queue.submit([enc.finish()]);
+            self.cluster_tri_capacity = cap;
+            self.generation += 1;
+        }
+        let off = self.cluster_tri_len;
+        self.cluster_tri_len += count;
+        Ok(off)
+    }
+
+    /// Allocate `vec4_count` `vec4u` slots in `dag_hierarchy` (reusing holes).
+    pub fn alloc_dag_vec4s(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        vec4_count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free_dag_vec4s.alloc(vec4_count) {
+            return Ok(off);
+        }
+        let need = self.dag_vec4_len + vec4_count;
+        if need > self.dag_vec4_capacity {
+            let limit = Self::storage_limit(device) / 16;
+            if need > limit {
+                return Err(BufferTooLarge {
+                    required: need * 16,
+                    limit: limit * 16,
+                });
+            }
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                &mut self.dag_hierarchy,
+                Self::make_buffer(
+                    device,
+                    "vela dag hierarchy",
+                    cap * 16,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            if self.dag_vec4_len > 0 {
+                enc.copy_buffer_to_buffer(&old, 0, &self.dag_hierarchy, 0, self.dag_vec4_len * 16);
+            }
+            queue.submit([enc.finish()]);
+            self.dag_vec4_capacity = cap;
+            self.generation += 1;
+        }
+        let off = self.dag_vec4_len;
+        self.dag_vec4_len += vec4_count;
+        Ok(off)
+    }
+
+    /// Allocate `count` 32-bit entries in `group_residency` (reusing holes).
+    pub fn alloc_residency(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free_residency.alloc(count) {
+            return Ok(off);
+        }
+        let need = self.residency_len + count;
+        if need > self.residency_capacity {
+            let limit = Self::storage_limit(device) / 4;
+            if need > limit {
+                return Err(BufferTooLarge {
+                    required: need * 4,
+                    limit: limit * 4,
+                });
+            }
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                &mut self.group_residency,
+                Self::make_buffer(
+                    device,
+                    "vela group residency",
+                    cap * 4,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            let mut enc = device.create_command_encoder(&Default::default());
+            if self.residency_len > 0 {
+                enc.copy_buffer_to_buffer(
+                    &old,
+                    0,
+                    &self.group_residency,
+                    0,
+                    self.residency_len * 4,
+                );
+            }
+            queue.submit([enc.finish()]);
+            self.residency_capacity = cap;
+            self.generation += 1;
+        }
+        let off = self.residency_len;
+        self.residency_len += count;
+        Ok(off)
+    }
+
+    /// Lazily provision an overflow [`VirtualSlab`] when resident data approaches `max_slab_bytes`.
+    pub fn ensure_overflow_slab(&mut self, device: &w::Device) {
+        let cap = self.max_slab_bytes.min(Self::storage_limit(device));
+        self.streamer
+            .overflow_slabs
+            .push(VirtualSlab::new(device, cap));
+    }
+
+    /// Upload a [`ClusterDag`]'s hierarchy (`tiles + groups`), initialize `group_residency`,
+    /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned root
+    /// group `0` (`StreamingPolicy::Budgeted`).
+    pub fn upload_dag_for_slot(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        geometry: &Geometry,
+        dag: &Arc<ClusterDag>,
+        slot: &mut Slot,
+    ) -> Result<(), BufferTooLarge> {
+        let tile_vec4s = dag.tiles.len() as u64 * u64::from(GPU_DAG_TILE_VEC4S);
+        let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
+        let total_vec4s = tile_vec4s + group_vec4s;
+        let hier_off = self.alloc_dag_vec4s(device, queue, total_vec4s)?;
+        let res_off = self.alloc_residency(device, queue, dag.groups.len() as u64)?;
+
+        let mut packed = Vec::with_capacity(total_vec4s as usize);
+        for t in &dag.tiles {
+            packed.push([
+                t.sphere.center[0].to_bits(),
+                t.sphere.center[1].to_bits(),
+                t.sphere.center[2].to_bits(),
+                t.sphere.radius.to_bits(),
+            ]);
+            packed.push([
+                t.aabb_center[0].to_bits(),
+                t.aabb_center[1].to_bits(),
+                t.aabb_center[2].to_bits(),
+                t.max_group_error.to_bits(),
+            ]);
+            packed.push([
+                t.aabb_half[0].to_bits(),
+                t.aabb_half[1].to_bits(),
+                t.aabb_half[2].to_bits(),
+                0,
+            ]);
+            packed.push([t.group_start, t.group_count, 0, 0]);
+        }
+        for (gi, g) in dag.groups.iter().enumerate() {
+            let extra = if gi == 0 {
+                dag.max_child_error.to_bits()
+            } else {
+                0
+            };
+            packed.push([
+                g.sphere.center[0].to_bits(),
+                g.sphere.center[1].to_bits(),
+                g.sphere.center[2].to_bits(),
+                g.sphere.radius.to_bits(),
+            ]);
+            packed.push([
+                g.error.to_bits(),
+                u32::from(g.cluster_count),
+                u32::from(g.lod_level),
+                extra,
+            ]);
+        }
+        if !packed.is_empty() {
+            queue.write_buffer(
+                &self.dag_hierarchy,
+                hier_off * 16,
+                bytemuck::cast_slice(&packed),
+            );
+        }
+
+        // Zero residency entries for all groups before uploading pinned root / immediate groups.
+        let zeros = vec![0u32; dag.groups.len()];
+        queue.write_buffer(
+            &self.group_residency,
+            res_off * 4,
+            bytemuck::cast_slice(&zeros),
+        );
+
+        let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
+        let upload_count = match self.policy {
+            StreamingPolicy::Immediate => dag.groups.len(),
+            StreamingPolicy::Budgeted { .. } => 1.min(dag.groups.len()),
+        };
+        for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
+            let alloc = upload_dag_group(self, device, queue, dag, res_off as u32, gid)?;
+            self.streamer.resident_bytes = self
+                .streamer
+                .resident_bytes
+                .saturating_add(alloc.payload_bytes);
+            *dst = alloc;
+        }
+        // Increment parent active_child_refs for eagerly uploaded groups.
+        if upload_count > 1 {
+            for g in dag.groups.iter().take(upload_count).skip(1) {
+                for &p in &g.parents[..g.parent_count as usize] {
+                    if p != INVALID_GROUP && (p as usize) < group_allocs.len() {
+                        group_allocs[p as usize].active_child_refs =
+                            group_allocs[p as usize].active_child_refs.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        slot.dag_tile_offset = hier_off as u32;
+        slot.dag_tile_count = dag.tiles.len() as u32;
+        slot.dag_group_offset = (hier_off + tile_vec4s) as u32;
+        slot.dag_group_count = dag.groups.len() as u32;
+        slot.residency_offset = res_off as u32;
+        slot.root_cluster_global = group_allocs.first().map_or(0, |a| a.cluster_offset);
+        slot.dag_leaf_clusters = dag.leaf_clusters;
+        slot.dag_leaf_tris = dag.leaf_triangles;
+
+        // Register in streamer (replacing any stale entry for the same key).
+        self.streamer.assets.retain(|a| a.key != geometry.key());
+        self.streamer.assets.push(StreamedAsset {
+            key: geometry.key(),
+            owner: Arc::downgrade(&geometry.0),
+            dag: Arc::clone(dag),
+            residency_offset: res_off as u32,
+            groups: group_allocs,
+        });
+        if self.streamer.resident_bytes > self.max_slab_bytes
+            && self.streamer.overflow_slabs.is_empty()
+        {
+            self.ensure_overflow_slab(device);
+        }
+        self.refresh_streaming_stats(0, 0, 0);
+        Ok(())
+    }
+
+    pub fn refresh_streaming_stats(&mut self, uploaded: u64, evicted: u32, requested: u32) {
+        let mut res_g = 0u32;
+        let mut tot_g = 0u32;
+        for a in &self.streamer.assets {
+            tot_g += a.groups.len() as u32;
+            res_g += a.groups.iter().filter(|g| g.resident).count() as u32;
+        }
+        self.streamer.latest_stats = StreamingStats {
+            resident_groups: res_g,
+            total_groups: tot_g,
+            resident_bytes: self.streamer.resident_bytes,
+            uploaded_bytes_frame: uploaded,
+            evicted_groups_frame: evicted,
+            requested_groups_frame: requested,
+            slab_count: 1 + self.streamer.overflow_slabs.len() as u32,
+        };
+    }
+
+    /// Process completed async GPU residency readback, admit top-down parent-first groups
+    /// within `upload_bytes_per_frame`, and evict coldest leaf groups above `max_resident_bytes`.
+    pub fn tick_streaming(&mut self, device: &w::Device, queue: &w::Queue) {
+        self.streamer.frame_counter = self.streamer.frame_counter.wrapping_add(1);
+        self.streamer.frame_stamp = (self.streamer.frame_stamp % 32767) + 1;
+
+        let StreamingPolicy::Budgeted {
+            upload_bytes_per_frame,
+            max_resident_bytes,
+        } = self.policy
+        else {
+            self.refresh_streaming_stats(0, 0, 0);
+            return;
+        };
+
+        let mut uploaded_bytes = 0u64;
+        let mut evicted_count = 0u32;
+        let mut requested_count = 0u32;
+
+        if let Ok(mapped) = self.streamer.readback_rx.try_recv() {
+            self.streamer.readback_pending = false;
+            if mapped {
+                let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
+                reqs.clear();
+                if let Some(staging) = &self.streamer.staging {
+                    let bytes_len = u64::from(self.streamer.readback_len) * 4;
+                    if let Ok(view) = staging.get_mapped_range(0..bytes_len) {
+                        let words: &[u32] = bytemuck::cast_slice(&view);
+                        let now_frame = self.streamer.frame_counter;
+                        let rb_stamp = self.streamer.readback_stamp;
+                        for (ai, asset) in self.streamer.assets.iter_mut().enumerate() {
+                            let base = asset.residency_offset as usize;
+                            let len = asset.groups.len();
+                            if base + len > words.len() {
+                                continue;
+                            }
+                            for (gid, &w) in words[base..base + len].iter().enumerate() {
+                                if (w & RESIDENT_GROUP_FLAG) != 0 {
+                                    if (w & 1) != 0 {
+                                        asset.groups[gid].last_used_frame = now_frame;
+                                        if gid > 0 {
+                                            let clean = w & !1u32;
+                                            queue.write_buffer(
+                                                &self.group_residency,
+                                                u64::from(asset.residency_offset + gid as u32) * 4,
+                                                bytemuck::bytes_of(&clean),
+                                            );
+                                        }
+                                    }
+                                } else if w != 0 {
+                                    let stamp = (w >> 16) & 0x7FFF;
+                                    let age =
+                                        rb_stamp.wrapping_add(32767).wrapping_sub(stamp) % 32767;
+                                    if stamp != 0 && age <= 4 {
+                                        let prio = (w & 0xFFFF) as u16;
+                                        let lod = asset.dag.groups[gid].lod_level;
+                                        reqs.push((lod, prio, ai, gid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    staging.unmap();
+                }
+
+                requested_count = reqs.len() as u32;
+                // Coarser LOD first (guarantees parents arrive before children), then higher priority.
+                reqs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+                let budget = upload_bytes_per_frame.max(1);
+                for &(_, _, ai, req_gid) in &reqs {
+                    if uploaded_bytes >= budget {
+                        break;
+                    }
+                    // Build top-down parent chain (at most 16 ancestors) so parents always admit first!
+                    let mut chain = Vec::with_capacity(16);
+                    let mut stack = Vec::with_capacity(16);
+                    stack.push(req_gid);
+                    while let Some(cur) = stack.pop() {
+                        if self.streamer.assets[ai].groups[cur].resident || chain.contains(&cur) {
+                            continue;
+                        }
+                        chain.push(cur);
+                        let g = self.streamer.assets[ai].dag.groups[cur];
+                        for &p in &g.parents[..g.parent_count as usize] {
+                            if p != INVALID_GROUP
+                                && !self.streamer.assets[ai].groups[p as usize].resident
+                            {
+                                stack.push(p as usize);
+                            }
+                        }
+                    }
+                    // Sort chain coarse-to-fine (lower gid = coarser!).
+                    chain.sort_unstable();
+
+                    for gid in chain {
+                        if self.streamer.assets[ai].groups[gid].resident {
+                            continue;
+                        }
+                        // Confirm all parents are already resident before admitting `gid`.
+                        let parents_ready = {
+                            let asset = &self.streamer.assets[ai];
+                            let g = &asset.dag.groups[gid];
+                            g.parents[..g.parent_count as usize]
+                                .iter()
+                                .all(|&p| p == INVALID_GROUP || asset.groups[p as usize].resident)
+                        };
+                        if !parents_ready {
+                            continue;
+                        }
+                        let need_bytes = self.streamer.assets[ai].dag.group_payload_bytes(gid);
+                        if uploaded_bytes > 0 && uploaded_bytes + need_bytes > budget {
+                            break;
+                        }
+
+                        // Evict leaf-most coldest groups when exceeding `max_resident_bytes`,
+                        // strictly protecting `gid` and all of its parents so the top-down
+                        // parent-before-child invariant can never be violated mid-admission!
+                        let (gid_parents, gid_pcnt) = {
+                            let g = &self.streamer.assets[ai].dag.groups[gid];
+                            (g.parents, g.parent_count as usize)
+                        };
+                        while max_resident_bytes > 0
+                            && self.streamer.resident_bytes + need_bytes > max_resident_bytes
+                        {
+                            let victim =
+                                self.find_lru_leaf_victim(ai, gid, &gid_parents[..gid_pcnt]);
+                            let Some((v_ai, v_gid)) = victim else {
+                                break;
+                            };
+                            let (res_off, freed_bytes, parents, pcnt) = {
+                                let asset = &self.streamer.assets[v_ai];
+                                let g = &asset.dag.groups[v_gid];
+                                (
+                                    asset.residency_offset,
+                                    asset.groups[v_gid].payload_bytes,
+                                    g.parents,
+                                    g.parent_count as usize,
+                                )
+                            };
+                            let mut alloc = self.streamer.assets[v_ai].groups[v_gid];
+                            evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
+                            self.streamer.assets[v_ai].groups[v_gid] = alloc;
+                            for &p in &parents[..pcnt] {
+                                if p != INVALID_GROUP {
+                                    let pr = &mut self.streamer.assets[v_ai].groups[p as usize];
+                                    pr.active_child_refs = pr.active_child_refs.saturating_sub(1);
+                                }
+                            }
+                            self.streamer.resident_bytes =
+                                self.streamer.resident_bytes.saturating_sub(freed_bytes);
+                            evicted_count += 1;
+                        }
+
+                        let dag = Arc::clone(&self.streamer.assets[ai].dag);
+                        let res_off = self.streamer.assets[ai].residency_offset;
+                        if let Ok(alloc) = upload_dag_group(self, device, queue, &dag, res_off, gid)
+                        {
+                            self.streamer.resident_bytes = self
+                                .streamer
+                                .resident_bytes
+                                .saturating_add(alloc.payload_bytes);
+                            uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
+                            self.streamer.assets[ai].groups[gid] = alloc;
+                            let g = &dag.groups[gid];
+                            for &p in &g.parents[..g.parent_count as usize] {
+                                if p != INVALID_GROUP {
+                                    let pr = &mut self.streamer.assets[ai].groups[p as usize];
+                                    pr.active_child_refs = pr.active_child_refs.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.streamer.req_scratch = reqs;
+            }
+        }
+        self.refresh_streaming_stats(uploaded_bytes, evicted_count, requested_count);
+    }
+
+    pub fn find_lru_leaf_victim(
+        &self,
+        protect_ai: usize,
+        protect_gid: usize,
+        protect_parents: &[u32],
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(u64, u16, usize, usize)> = None;
+        for (ai, asset) in self.streamer.assets.iter().enumerate() {
+            for (gid, alloc) in asset.groups.iter().enumerate().skip(1) {
+                if !alloc.resident || alloc.active_child_refs > 0 {
+                    continue;
+                }
+                if ai == protect_ai
+                    && (gid == protect_gid || protect_parents.contains(&(gid as u32)))
+                {
+                    continue;
+                }
+                let lod = asset.dag.groups[gid].lod_level;
+                // Prefer oldest frame, then finest (lowest lod_level) leaf group.
+                let cand = (alloc.last_used_frame, lod, ai, gid);
+                if best.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|(_, _, ai, gid)| (ai, gid))
+    }
+}

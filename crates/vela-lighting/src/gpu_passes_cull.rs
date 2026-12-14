@@ -57,12 +57,16 @@ impl LitRenderer {
         clear: Vec3,
         hdr_on: bool,
     ) {
-        let has_gpu_clusters = self.culler.main_clusters.active_clusters > 0;
+        let has_flat = self.culler.main_clusters.active_clusters > 0;
+        let has_dag = self.culler.main_clusters.active_dag_tiles > 0;
+        let has_gpu_clusters = has_flat || has_dag;
         let occ_on = hdr_on && self.occlusion.is_some();
         let has_whole_occ = occ_on
             && self.culler.whole_insts.active_batches > 0
             && self.culler.whole_insts.active_instances > 0;
-        let has_cluster_occ = occ_on && has_gpu_clusters;
+        let has_flat_occ = occ_on && has_flat;
+        let has_dag_occ = occ_on && has_dag;
+        let has_cluster_occ = has_flat_occ || has_dag_occ;
         let run_two_phase = has_cluster_occ || has_whole_occ;
         let flags = FrameCullFlags {
             has_gpu_clusters,
@@ -72,7 +76,7 @@ impl LitRenderer {
         };
 
         self.culler
-            .begin_frame_stats(encoder, has_cluster_occ, has_whole_occ);
+            .begin_frame_stats(encoder, has_flat_occ, has_dag_occ, has_whole_occ);
 
         if has_gpu_clusters || has_whole_occ {
             #[cfg(feature = "hdr")]
@@ -97,9 +101,16 @@ impl LitRenderer {
                     label: Some("vela-lighting gpu cull early"),
                     timestamp_writes: ts_e0,
                 });
-                if has_gpu_clusters {
+                if has_flat {
                     self.culler
                         .encode_cluster_early_cull(&mut cpass, &self.culler.main_clusters);
+                }
+                if has_dag {
+                    self.culler.dag.encode_tile_pass(
+                        &mut cpass,
+                        &self.culler.main_clusters,
+                        has_flat,
+                    );
                 }
                 if has_whole_occ {
                     self.culler.encode_whole_early_into(&mut cpass);
@@ -110,6 +121,18 @@ impl LitRenderer {
             }
             if has_whole_occ {
                 self.culler.copy_whole_dispatch(encoder);
+            }
+            if has_dag {
+                {
+                    let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                        label: Some("vela-lighting gpu dag groups"),
+                        timestamp_writes: None,
+                    });
+                    self.culler
+                        .dag
+                        .encode_group_pass(&mut cpass, &self.culler.main_clusters);
+                }
+                GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
             }
             if has_gpu_clusters {
                 #[cfg(feature = "hdr")]
@@ -168,9 +191,14 @@ impl LitRenderer {
                         label: Some("vela-lighting gpu cull late"),
                         timestamp_writes: ts_l0,
                     });
-                    if has_cluster_occ {
+                    if has_flat_occ {
                         self.culler
                             .encode_cluster_late_cull(&mut cpass, &self.culler.main_clusters);
+                    }
+                    if has_dag_occ {
+                        self.culler
+                            .dag
+                            .encode_late_pass(&mut cpass, &self.culler.main_clusters);
                     }
                     if has_whole_occ {
                         self.culler.encode_whole_late_into(&mut cpass);

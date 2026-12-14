@@ -219,6 +219,8 @@ pub struct RenderList {
     pub projection: Mat4,
     pub near: f32,
     pub far: f32,
+    /// Camera screen-space LOD error threshold in pixels (`0.0` = max detail).
+    pub lod_pixels: f32,
     pub eye: Vec3,
     pub parallel: Option<Vec3>,
     pub instances: Vec<Instance>,
@@ -279,6 +281,7 @@ impl RenderList {
             projection: self.projection,
             near: self.near,
             far: self.far,
+            lod_pixels: self.lod_pixels,
             eye: self.eye,
             parallel: self.parallel,
             instances: self.instances.clone(),
@@ -415,6 +418,7 @@ impl RenderList {
         self.projection = projection;
         self.near = cam.near;
         self.far = cam.far;
+        self.lod_pixels = cam.lod_pixels;
         self.eye = world.translation.into();
         self.parallel = (!perspective).then(|| Vec3::from(world.matrix3.z_axis).normalize());
         self.groups.clear();

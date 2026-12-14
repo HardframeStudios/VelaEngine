@@ -59,6 +59,8 @@ pub struct Clusters {
     pub local_tris: Vec<u32>,
     /// GPU virtual-cluster descriptors (1:1 with `ranges` when `max_triangles <= 128`).
     pub gpu_clusters: Vec<GpuClusterDesc>,
+    /// Optional Stage 3 watertight multi-level cluster DAG (`Geometry::virtualized`).
+    pub dag: Option<Arc<crate::dag::ClusterDag>>,
 }
 impl Clusters {
     pub fn with_capacity(count: usize) -> Self {
@@ -78,6 +80,7 @@ impl Clusters {
             local_verts: Vec::with_capacity(total_tris.saturating_mul(2).max(count)),
             local_tris: Vec::with_capacity(total_tris),
             gpu_clusters: Vec::with_capacity(count),
+            dag: None,
         }
     }
     pub fn len(&self) -> usize {
@@ -292,6 +295,35 @@ impl Geometry {
         Ok(Self(Arc::new(Data {
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(indices),
+            bounds: self.bounds(),
+            clusters: Some(clusters),
+        })))
+    }
+
+    /// Build a Stage 3 watertight multi-level virtual geometry [`crate::dag::ClusterDag`]
+    /// with default `G = 8` alternating-boundary groups, Hammer-Stroud FEM $L^2$ normal
+    /// projection, 21-bit dyadic quantization, and 1-cluster root guarantee.
+    pub fn virtualized(&self, max_triangles: u32) -> Result<Self, GeometryError> {
+        if max_triangles == 0 {
+            return Err(GeometryError::InvalidDimension);
+        }
+        self.virtualized_with(crate::dag::DagBuildConfig {
+            max_triangles,
+            ..Default::default()
+        })
+    }
+
+    /// Build a Stage 3 virtual geometry [`crate::dag::ClusterDag`] with explicit [`crate::dag::DagBuildConfig`].
+    pub fn virtualized_with(&self, cfg: crate::dag::DagBuildConfig) -> Result<Self, GeometryError> {
+        if cfg.max_triangles == 0 || cfg.max_vertices < 3 || cfg.group_size < 2 {
+            return Err(GeometryError::InvalidDimension);
+        }
+        let (reordered, mut clusters, dag) =
+            crate::dag::build_cluster_dag(self.vertices(), self.indices(), self.bounds(), cfg);
+        clusters.dag = Some(Arc::new(dag));
+        Ok(Self(Arc::new(Data {
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::from(reordered),
             bounds: self.bounds(),
             clusters: Some(clusters),
         })))

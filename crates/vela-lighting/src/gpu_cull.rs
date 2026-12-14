@@ -5,6 +5,9 @@
 #[path = "gpu_cull_buffers.rs"]
 pub mod buffers;
 pub use buffers::*;
+#[path = "gpu_cull_dag.rs"]
+pub mod dag;
+pub use dag::*;
 
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::HDR_FORMAT;
@@ -37,6 +40,7 @@ pub struct GpuClusterCuller {
     pub cull_inst_early_pipeline: w::ComputePipeline,
     pub prepare_inst_late_pipeline: w::ComputePipeline,
     pub cull_inst_late_pipeline: w::ComputePipeline,
+    pub dag: DagCullPipelines,
     pub lit_ldr_virtual: w::RenderPipeline,
     #[cfg(feature = "hdr")]
     pub lit_hdr_virtual: w::RenderPipeline,
@@ -60,8 +64,10 @@ pub struct GpuClusterCuller {
     pub stats_rx: Receiver<bool>,
     pub stats_pending: bool,
     pub frame_ran_clusters: bool,
+    pub frame_ran_dag: bool,
     pub frame_ran_whole: bool,
     pub inflight_clusters: bool,
+    pub inflight_dag: bool,
     pub inflight_whole: bool,
     pub last_encoded_any: bool,
     pub sample_seq: u64,
@@ -136,6 +142,8 @@ impl GpuClusterCuller {
             label: Some("vela-lighting virtual draw bgl"),
             entries: &[ro_storage(0, vs), ro_storage(1, vs), ro_storage(2, vs)],
         });
+        let dag_bgl = create_dag_bgl(device);
+        let dag = DagCullPipelines::new(device, &dag_bgl);
 
         let cull_mod = shader_module(device, "vela-lighting cluster_cull", CLUSTER_CULL_SHADER);
         let cull_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -253,6 +261,7 @@ impl GpuClusterCuller {
         Self {
             layouts: CullLayouts {
                 cull_bgl,
+                dag_bgl,
                 compact_bgl,
                 inst_bgl,
                 virtual_bgl,
@@ -334,6 +343,7 @@ impl GpuClusterCuller {
                 &inst_mod,
                 "cull_instances_late",
             ),
+            dag,
             lit_ldr_virtual,
             #[cfg(feature = "hdr")]
             lit_hdr_virtual,
@@ -360,8 +370,10 @@ impl GpuClusterCuller {
             stats_rx,
             stats_pending: false,
             frame_ran_clusters: false,
+            frame_ran_dag: false,
             frame_ran_whole: false,
             inflight_clusters: false,
+            inflight_dag: false,
             inflight_whole: false,
             last_encoded_any: false,
             sample_seq: 0,
@@ -387,6 +399,7 @@ impl GpuClusterCuller {
             record_stats,
         } = cfg;
         slot.active_clusters = jobs.total_clusters;
+        slot.active_flat_tris = jobs.total_tris;
         if jobs.total_clusters == 0 || jobs.jobs.is_empty() {
             return;
         }
@@ -719,7 +732,7 @@ impl GpuClusterCuller {
     }
 
     pub fn copy_cluster_dispatch(encoder: &mut w::CommandEncoder, slot: &ClusterSlotBuffers) {
-        if slot.active_clusters == 0 {
+        if !slot.has_any() {
             return;
         }
         encoder.copy_buffer_to_buffer(&slot.ctrl_buf, 0, &slot.dispatch_buf, 0, CTRL_BYTES);
@@ -733,7 +746,7 @@ impl GpuClusterCuller {
         let Some(compact_bg) = &slot.compact_bg_early else {
             return;
         };
-        if slot.active_clusters == 0 {
+        if !slot.has_any() {
             return;
         }
         pass.set_bind_group(0, compact_bg, &[]);
@@ -769,7 +782,7 @@ impl GpuClusterCuller {
         let Some(compact_bg) = &slot.compact_bg_late else {
             return;
         };
-        if slot.active_clusters == 0 || !slot.has_late {
+        if !slot.has_any() || !slot.has_late {
             return;
         }
         pass.set_bind_group(0, compact_bg, &[]);
@@ -824,7 +837,7 @@ impl GpuClusterCuller {
 
     /// Issue one `draw_indexed_indirect` call for a compacted virtual-cluster slot.
     pub fn draw_virtual_slot(pass: &mut w::RenderPass<'_>, slot: &ClusterSlotBuffers, late: bool) {
-        if slot.active_clusters == 0 {
+        if !slot.has_any() {
             return;
         }
         let (vbg, idx_buf, ctrl_off) = if late {
@@ -838,96 +851,5 @@ impl GpuClusterCuller {
         pass.set_bind_group(2, vbg, &[]);
         pass.set_index_buffer(idx_buf.slice(..), w::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&slot.ctrl_buf, ctrl_off);
-    }
-
-    pub fn begin_frame_stats(
-        &mut self,
-        encoder: &mut w::CommandEncoder,
-        ran_clusters: bool,
-        ran_whole: bool,
-    ) {
-        self.frame_ran_clusters = ran_clusters;
-        self.frame_ran_whole = ran_whole;
-        if ran_clusters {
-            encoder.clear_buffer(&self.stats_buf, 0, None);
-        }
-    }
-
-    pub fn finish_stats(&mut self, encoder: &mut w::CommandEncoder) {
-        let ran_c = std::mem::replace(&mut self.frame_ran_clusters, false);
-        let ran_w = std::mem::replace(&mut self.frame_ran_whole, false);
-        let ran_any = ran_c || ran_w;
-        self.last_encoded_any = ran_any;
-        if !ran_any {
-            if !self.stats_pending {
-                self.latest_stats = OcclusionStats::default();
-            }
-            return;
-        }
-        if self.stats_pending {
-            return;
-        }
-        if ran_c {
-            encoder.copy_buffer_to_buffer(
-                &self.stats_buf,
-                0,
-                &self.stats_staging,
-                0,
-                CLUSTER_STATS_BYTES,
-            );
-        }
-        if ran_w {
-            encoder.copy_buffer_to_buffer(
-                &self.whole_insts.ctrl_buf,
-                0,
-                &self.stats_staging,
-                CLUSTER_STATS_BYTES,
-                INST_CTRL_BYTES,
-            );
-        }
-        let tx = self.stats_tx.clone();
-        encoder.map_buffer_on_submit(&self.stats_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
-        self.inflight_clusters = ran_c;
-        self.inflight_whole = ran_w;
-        self.stats_pending = true;
-    }
-
-    pub fn poll_stats(&mut self) -> OcclusionStats {
-        if let Ok(mapped) = self.stats_rx.try_recv() {
-            self.stats_pending = false;
-            if mapped {
-                if let Ok(bytes) = self.stats_staging.get_mapped_range(..) {
-                    let [ce, cl, cc, _] = if self.inflight_clusters {
-                        bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[0..16])
-                    } else {
-                        [0; 4]
-                    };
-                    let [_, _, _, _, we, wl, wc, _] = if self.inflight_whole {
-                        bytemuck::pod_read_unaligned::<[u32; 8]>(&bytes[16..48])
-                    } else {
-                        [0; 8]
-                    };
-                    let early_drawn = ce.saturating_add(we);
-                    let late_drawn = cl.saturating_add(wl);
-                    let candidates = cc.saturating_add(wc);
-                    let skipped = candidates.saturating_sub(early_drawn.saturating_add(late_drawn));
-                    self.sample_seq = self.sample_seq.wrapping_add(1);
-                    self.latest_stats = OcclusionStats {
-                        sample_seq: self.sample_seq,
-                        candidates,
-                        early_drawn,
-                        late_drawn,
-                        skipped,
-                    };
-                }
-                self.stats_staging.unmap();
-            }
-        }
-        if !self.last_encoded_any {
-            self.latest_stats = OcclusionStats::default();
-        }
-        self.latest_stats
     }
 }

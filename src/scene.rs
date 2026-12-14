@@ -219,6 +219,10 @@ pub static NEXT_SCENE: AtomicU32 = AtomicU32::new(1);
 pub struct Scene {
     /// Linear RGB behind everything `render(scene, camera)` draws, like three.js `scene.background`.
     pub background: Vec3,
+    /// Double-precision floating world origin (`[0.0; 3]` by default; see [`crate::large_world`]).
+    pub origin: [f64; 3],
+    /// Incremented whenever [`Scene::rebase_origin`] shifts [`Scene::origin`].
+    pub origin_generation: u64,
     pub id: NonZeroU32,
     pub graph: Graph,
     /// Retired slots ready for reuse.
@@ -242,6 +246,8 @@ impl Scene {
         };
         Self {
             background: Vec3::ZERO,
+            origin: [0.0; 3],
+            origin_generation: 0,
             id,
             graph: Graph::default(),
             free: vec![],

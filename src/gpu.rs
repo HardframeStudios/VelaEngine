@@ -101,10 +101,16 @@ pub struct Stream {
     pub draw_bounds: Vec<([f32; 3], [f32; 3])>,
     /// Clustered `(geometry_key, instance_row)` pairs dispatched to GPU cluster culling.
     pub clustered_instances: Vec<(usize, u32)>,
-    /// Resolved GPU cluster jobs: `[instance_row, cluster_offset, cluster_count, prefix_end]`.
+    /// Resolved flat GPU cluster jobs: `[instance_row, cluster_offset, cluster_count, prefix_end]`.
     pub cluster_jobs: Vec<[u32; 4]>,
     pub total_gpu_clusters: u32,
     pub total_gpu_tris: u32,
+    /// Resolved Stage 3/4 DAG jobs: 2 `vec4u` per virtualized instance.
+    pub dag_jobs: Vec<[u32; 4]>,
+    pub total_dag_tiles: u32,
+    pub total_dag_groups: u32,
+    pub max_dag_cut_clusters: u32,
+    pub max_dag_cut_tris: u32,
     /// Cluster runs of partly visible instances and the geometry key of every batch.
     pub clusters: Vec<ClusterDraw>,
     pub keys: Vec<usize>,
@@ -141,6 +147,11 @@ impl Stream {
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
         self.total_gpu_tris = 0;
+        self.dag_jobs.clear();
+        self.total_dag_tiles = 0;
+        self.total_dag_groups = 0;
+        self.max_dag_cut_clusters = 0;
+        self.max_dag_cut_tris = 0;
         self.keys.clear();
         self.clusters.clear();
         self.args.clear();
@@ -226,31 +237,72 @@ impl Stream {
     /// layout of the pool and upload them. Pooling more geometry afterwards may
     /// move slots: resolve last.
     pub fn resolve_clusters(&mut self, device: &w::Device, queue: &w::Queue, pool: &GeometryPool) {
+        self.resolve_clusters_with(device, queue, pool, &[]);
+    }
+    /// Like [`Stream::resolve_clusters`], supplying per-row `double_sided` flags (`1` = two-sided)
+    /// so Stage 3 DAG culling can enable normal-cone backface culling on single-sided meshes.
+    pub fn resolve_clusters_with(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &GeometryPool,
+        double_sided: &[u8],
+    ) {
         self.args.clear();
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
         self.total_gpu_tris = 0;
+        self.dag_jobs.clear();
+        self.total_dag_tiles = 0;
+        self.total_dag_groups = 0;
+        self.max_dag_cut_clusters = 0;
+        self.max_dag_cut_tris = 0;
         self.multi_draw = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
+            self.dag_jobs.reserve(self.clustered_instances.len() * 2);
             for &(key, row) in &self.clustered_instances {
                 let Some(slot) = pool.slot(key) else {
                     continue;
                 };
-                if slot.cluster_count == 0 {
-                    continue;
+                if slot.dag_group_count > 0 && slot.dag_tile_count > 0 {
+                    let ds_bit =
+                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
+                    self.total_dag_tiles = self.total_dag_tiles.saturating_add(slot.dag_tile_count);
+                    self.total_dag_groups =
+                        self.total_dag_groups.saturating_add(slot.dag_group_count);
+                    self.max_dag_cut_clusters = self
+                        .max_dag_cut_clusters
+                        .saturating_add(slot.dag_leaf_clusters.max(1));
+                    self.max_dag_cut_tris = self
+                        .max_dag_cut_tris
+                        .saturating_add(slot.dag_leaf_tris.max(1));
+                    self.dag_jobs.push([
+                        row,
+                        slot.dag_tile_offset,
+                        slot.dag_tile_count,
+                        self.total_dag_tiles,
+                    ]);
+                    self.dag_jobs.push([
+                        slot.dag_group_offset,
+                        slot.residency_offset,
+                        slot.dag_group_count,
+                        ds_bit,
+                    ]);
+                } else if slot.cluster_count > 0 {
+                    self.total_gpu_clusters =
+                        self.total_gpu_clusters.saturating_add(slot.cluster_count);
+                    self.total_gpu_tris =
+                        self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
+                    self.cluster_jobs.push([
+                        row,
+                        slot.cluster_offset,
+                        slot.cluster_count,
+                        self.total_gpu_clusters,
+                    ]);
                 }
-                self.total_gpu_clusters =
-                    self.total_gpu_clusters.saturating_add(slot.cluster_count);
-                self.total_gpu_tris = self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
-                self.cluster_jobs.push([
-                    row,
-                    slot.cluster_offset,
-                    slot.cluster_count,
-                    self.total_gpu_clusters,
-                ]);
             }
         }
         for c in &self.clusters {

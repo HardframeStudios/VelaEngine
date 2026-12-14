@@ -119,9 +119,36 @@ impl Geometry {
     pub fn bounds(&self) -> Bounds {
         self.0.bounds
     }
-    /// The clusters of a geometry built by [`Geometry::clustered`].
+    /// The clusters of a geometry built by [`Geometry::clustered`] or [`Geometry::virtualized`].
     pub fn clusters(&self) -> Option<&crate::clusters::Clusters> {
         self.0.clusters.as_ref()
+    }
+    /// The multi-level watertight cluster DAG built by [`Geometry::virtualized`].
+    pub fn dag(&self) -> Option<&crate::dag::ClusterDag> {
+        self.0.clusters.as_ref().and_then(|c| c.dag.as_deref())
+    }
+    /// Tight EPOS-14 + Ritter object-space bounding sphere of this geometry.
+    pub fn bounding_sphere(&self) -> crate::simd::BoundingSphere {
+        let mut pts = Vec::with_capacity(self.0.vertices.len().min(4096));
+        let stride = (self.0.vertices.len() / 4096).max(1);
+        for v in self.0.vertices.iter().step_by(stride) {
+            pts.push(v.position);
+        }
+        if stride > 1 {
+            let mut s = crate::simd::compute_sphere_epos14(&pts);
+            let mut r2 = s.radius * s.radius;
+            let c = Vec3::from(s.center);
+            for v in self.0.vertices.iter() {
+                let d2 = (Vec3::from(v.position) - c).length_squared();
+                if d2 > r2 {
+                    r2 = d2;
+                }
+            }
+            s.radius = r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+            s
+        } else {
+            crate::simd::compute_sphere_epos14(&pts)
+        }
     }
     /// Only meaningful while this allocation is alive. Caches must hold an Arc or Weak.
     pub fn key(&self) -> usize {
@@ -385,6 +412,8 @@ pub struct Level {
     pub geometry: Geometry,
     /// Object-space geometric error, positive and finite.
     pub error: f32,
+    /// Tight object-space bounding sphere for sphere-based LOD evaluation.
+    pub sphere: crate::simd::BoundingSphere,
 }
 /// `bounds` and `radius` cover every level and `levels` is sorted by ascending
 /// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.
@@ -395,6 +424,8 @@ pub struct Mesh {
     pub geometry: Geometry,
     pub bounds: Bounds,
     pub radius: f32,
+    /// Tight object-space bounding sphere enclosing `geometry` and all LOD levels.
+    pub sphere: crate::simd::BoundingSphere,
     pub levels: Option<Arc<Vec<Level>>>,
     /// Whether this mesh casts directional shadows.
     pub cast_shadows: bool,
@@ -409,9 +440,12 @@ pub struct Mesh {
 }
 impl Mesh {
     pub fn new(geometry: Geometry, material: impl Into<Material>) -> Self {
+        let bounds = geometry.bounds();
+        let radius = bounds.half_size.length();
         Self {
-            bounds: geometry.bounds(),
-            radius: geometry.bounds().half_size.length(),
+            bounds,
+            radius,
+            sphere: crate::simd::BoundingSphere::new(bounds.center, radius),
             geometry,
             material: material.into(),
             layers: 1,
@@ -435,6 +469,11 @@ impl Mesh {
         self.geometry = self.geometry.clustered(max_triangles)?;
         Ok(self)
     }
+    /// Replace the geometry by its Stage 3 watertight virtual-geometry DAG form.
+    pub fn with_virtual_geometry(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
+        self.geometry = self.geometry.virtualized(max_triangles)?;
+        Ok(self)
+    }
     /// Toggle cluster culling for a clustered geometry without swapping geometry buffers.
     pub fn with_clusters_enabled(mut self, enabled: bool) -> Self {
         self.use_clusters = enabled;
@@ -445,17 +484,20 @@ impl Mesh {
         self.double_sided = double_sided;
         self
     }
-    /// Replace `geometry` and recompute `bounds` and `radius` across `geometry` and all LODs.
+    /// Replace `geometry` and recompute `bounds`, `radius`, and `sphere` across `geometry` and all LODs.
     pub fn set_geometry(&mut self, geometry: Geometry) {
         let mut bounds = geometry.bounds();
+        let mut sphere = crate::simd::BoundingSphere::new(bounds.center, bounds.half_size.length());
         if let Some(levels) = &self.levels {
             for level in levels.iter() {
                 bounds = bounds.union(level.geometry.bounds());
+                sphere = crate::simd::merge_spheres(sphere, level.sphere);
             }
         }
         self.geometry = geometry;
         self.bounds = bounds;
         self.radius = bounds.half_size.length();
+        self.sphere = sphere;
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {
         self.cast_shadows = cast;
@@ -476,11 +518,20 @@ impl Mesh {
         if !(error.is_finite() && error > 0.) {
             return Err(GeometryError::InvalidLodError);
         }
+        let sphere = geometry.bounding_sphere();
         self.bounds = self.bounds.union(geometry.bounds());
         self.radius = self.bounds.half_size.length();
+        self.sphere = crate::simd::merge_spheres(self.sphere, sphere);
         let levels = Arc::make_mut(self.levels.get_or_insert_with(Default::default));
         let i = levels.partition_point(|l| l.error < error);
-        levels.insert(i, Level { geometry, error });
+        levels.insert(
+            i,
+            Level {
+                geometry,
+                error,
+                sphere,
+            },
+        );
         Ok(self)
     }
     pub fn lods(&self) -> impl Iterator<Item = (f32, &Geometry)> {

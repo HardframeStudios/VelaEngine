@@ -517,6 +517,8 @@ impl LitRenderer {
                 clip: glam::Mat4::IDENTITY,
                 view: glam::Mat4::IDENTITY,
                 proj: glam::Mat4::IDENTITY,
+                eye: glam::Vec3::ZERO,
+                lod_scale: 1.0,
                 near: 0.1,
                 is_ortho: false,
                 size: [width.max(1), height.max(1)],

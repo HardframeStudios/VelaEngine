@@ -23,24 +23,28 @@ This document defines Vela's four-stage virtual geometry, GPU-driven visibility,
 
 ### 2.2 Shared `GpuScene` & Free-List `GeometryPool`
 - `GpuScene { pool: GeometryPool, instances: InstanceBuffer }` wrapped in `SharedGpuScene = Arc<Mutex<GpuScene>>` is shared between `gpu::Renderer` and `lighting::LightingPipeline`, eliminating duplicate vertex, index, and instance uploads.
-- `GeometryPool` maintains coalesced range free-lists (`free_vertices`, `free_indices`, `free_clusters`, `free_cluster_verts`, `free_cluster_tris`) so `release_dead()` returns holes that subsequent `ensure()` calls reuse via first-fit before growing or repacking.
+- `GeometryPool` maintains coalesced range free-lists across all 7 GPU streams (`free_vertices`, `free_indices`, `free_clusters`, `free_cluster_verts`, `free_cluster_tris`, `free_dag_vec4s`, `free_residency`) so `release_dead()` and Stage 4 LRU leaf eviction return holes that subsequent allocations reuse via first-fit before growing or repacking.
 - Every storage-bound pool buffer checks `device.limits().max_buffer_size.min(device.limits().max_storage_buffer_binding_size)`.
-- Compile-time assertions guarantee `size_of::<Vertex>() == 24 == VERTEX_STRIDE` and `size_of::<Instance>() == 80 == INSTANCE_STRIDE`.
-- `InstanceBuffer` uses tuned upload heuristics (`MERGE_GAP = 128`, `MAX_UPLOAD_RUNS = 24`) to avoid hundreds of tiny `queue.write_buffer` calls when spaced-out meshes are edited each frame.
+- Compile-time assertions guarantee `size_of::<Vertex>() == 24 == VERTEX_STRIDE`, `size_of::<Instance>() == 80 == INSTANCE_STRIDE`, `size_of::<GpuClusterMeta>() == 48`, and `size_of::<GpuWholeBatch>() == 64`.
+- `InstanceBuffer` uses tuned upload heuristics (`MERGE_GAP = 64`, `MAX_UPLOAD_RUNS = 24`) to avoid hundreds of tiny `queue.write_buffer` calls when spaced-out meshes are edited each frame.
 
-### 2.3 GPU Cluster Metadata Layout (`32 B` per cluster)
-Uploaded once per pooled clustered geometry into `GeometryPool`:
+### 2.3 GPU Cluster Metadata Layout (`48 B` per cluster)
+Uploaded once per pooled clustered or virtualized geometry into `GeometryPool`:
 
 ```text
-GpuClusterMeta (32 bytes, 2 x vec4, 2 clusters per 64 B cache line):
-  box_center_radius: [f32; 4]  // xyz = local AABB center, w = tight sphere radius
+GpuClusterMeta (48 bytes, 3 x vec4):
+  center_radius:     [f32; 4]  // xyz = local AABB center, w = tight sphere radius
   half_xy_f16:       u32       // pack2x16float(ceil_f16(half.x), ceil_f16(half.y))
-  half_z_tris_cone:  u32       // [0..15] ceil_f16(half.z), [16..23] tri_count (1..=128), [24..31] flags/cone
-  vert_offset:       u32       // offset into pool cluster_verts (u32 global pool vertex index)
+  half_z_tris_flags: u32       // [0..15] ceil_f16(half.z), [16..23] tri_count (1..=128), [24..31] flags
+  vert_offset:       u32       // bit 31 = QUANTIZED_VERT_FLAG (12 B dyadic + oct); bits 0..30 = pool cluster_verts offset
   tri_offset:        u32       // offset into pool cluster_tris (packed 3 x 9-bit local indices)
+  cone:              u32       // pack4x8snorm(axis.xyz, sin_alpha_cutoff); 0x7F000000 = disabled
+  self_error:        f32       // generating child group geometric error (0.0 for LOD-0 leaves)
+  parent_error:      f32       // storage group geometric error (f32::MAX for pinned root)
+  group_id:          u32       // generating child group ID (INVALID_GROUP = 0xFFFF_FFFF for LOD-0 leaves)
 ```
 
-For any cluster with `<= 128` triangles, the unique local vertex count is at most `128 * 3 = 384 < 512 = 2^9`. Every triangle packs into a single `u32`: `v0 | (v1 << 9) | (v2 << 18)`.
+For any cluster with `<= 128` triangles, the unique local vertex count is at most `256` (DAG) or `384` (flat) `< 512 = 2^9`. Every triangle packs into a single `u32`: `v0 | (v1 << 9) | (v2 << 18)`.
 
 ---
 
@@ -118,15 +122,48 @@ For non-clustered instanced batches (`Stream::draws`, e.g. `garden`'s 56k meshes
 
 ---
 
-## 5. Planned Stages 3 & 4
+## 5. Watertight Cluster DAG & Continuous GPU LOD (Stage 3)
 
-### 5.1 Stage 3: Watertight Cluster DAG, Per-Mip 4-ary BVH & Quantized Vertices
-- **Adjacency-aware meshlets:** Position-welded flat hash + SIMD 3D Morton radix sort + shared-vertex frontier growth (`<= 128` tris, `<= 256` verts) + small-fragment merge.
-- **Parallel SIMD `G = 8` alternating-boundary DAG:** Two-pass boundary vertex locking (`lock_group_boundaries`), followed by `std::thread::scope` per-group parallel simplification using **Probabilistic QEM** (Trettner & Kobbelt 2020, 1-RCP NR $3\times 3$ Cramer adjugate solver, zero SVD) + **3-point Hammer-Stroud FEM $L^2$ normal refitting**, propagating strictly monotone `(parent_sphere, parent_error)` bounds for zero-crack cuts.
-- **Per-LOD-level 4-ary BVH forest + low-detail 1-cluster root shortcut:** Compact 4-ary BVH nodes with `f16` floor/ceil error bounds (`MinLODError`/`MaxParentLODError`), multi-pass portable GPU traversal, and an $O(1)$ root-cluster bypass for distant small instances.
-- **Quantized cluster vertex encoding:** Shared-grid fixed-point positions (1-FMA decode) + branchless `snorm16x2` octahedral normals (`8–12 B/vert`).
+Implemented in `src/dag.rs`, `src/dag_simplify.rs`, `src/dag_hierarchy.rs`, `src/dag_weld.rs`, `crates/vela-lighting/src/shaders/dag_cull.wesl`, and `crates/vela-lighting/src/gpu_cull_dag.rs`:
 
-### 5.2 Stage 4: Streaming Arena, Residency & Camera-Relative Large Worlds
-- **Chunked/paged GPU arena:** Sub-allocated page pool under `max_buffer_size.min(max_storage_buffer_binding_size)` with hole reuse and per-frame upload byte budget.
-- **32-bit group residency handle:** `bit 31` resident flag; bits `0..30` hold arena offset when resident or cyclic request frame stamp when non-resident, deduplicating GPU streaming requests with `atomicMax` and guaranteeing crack-free resident parent fallback.
-- **Camera-relative large-world rendering:** Subtracting camera origin in double/high-precision before packing `Instance` transforms eliminates `f32` jitter at large world coordinates.
+### 5.1 21-Bit Global Dyadic Quantization (`12 B/vert`)
+- `DyadicLattice::from_bounds(bounds)` picks an exact power-of-two quantum $q = 2^{\text{exp}}$ covering the mesh AABB across `2^21 - 1` steps (`< 1 mm` precision on a 1.2 km terrain, `> 90 dB` PSNR).
+- Every quantized cluster writes a 4-`u32` lattice header `(origin.xyz, quantum)` followed by `3 x u32` (`12 B`) per unique local vertex: 3×21-bit global lattice indices `(dx, dy, dz)` packed into `(w0, w1)` plus a `snorm16x2` branchless octahedral normal in `w2`.
+- Shared vertices across adjacent clusters and across LOD boundaries decode to **0-ULP bit-identical `f32` positions** (`dx * q + origin`), guaranteeing zero quantization T-junctions and zero overflow even on the full-mesh 1-cluster root.
+- `cluster_compact.wesl`, `prepass.wesl`, `shadow_depth.wesl`, and `forward_lit.wesl` inspect bit 31 (`QUANTIZED_VERT_FLAG`) of `vis.y`: bit 31 = `0` reads raw 24-byte `pool.vertices` (Stage 2 flat path), bit 31 = `1` unpacks 12-byte quantized vertices inline with 1 FMA and 0 divisions.
+
+### 5.2 Parallel Bottom-Up `G = 8` Simplifier (~2.36M tris/sec on Apple M3)
+- **L2-resident LOD-0 meshlets (`build_lod0_meshlets`):** Parallel 30-bit Morton 4-pass LSB radix sort + 8,192-tri L2-windowed CSR adjacency growth (`<= 128` tris, `<= 256` verts), computing EPOS-14 spheres, box radii, and `snorm8x4` normal cones in parallel on worker threads.
+- **Parallel 64-shard welding & open-border detection (`src/dag_weld.rs`):** Replaces giant DRAM hash tables with 64 L2-resident (`~1–2 MB`) hash shards processed across 8 scoped threads.
+- **L1 cluster border graph (`group_level_clusters`):** Extracts only shared-border vertices (`2 <= deg <= 16`) into a compact `cluster -> [(neighbor, shared_verts)]` graph for Morton-seeded `G = 8` grouping, followed by two-pass cross-group boundary vertex locking (`lock_group_boundaries`).
+- **Probabilistic QEM + Lazy Validation + Hammer-Stroud FEM $L^2$ Normals (`simplify_one_group`):**
+  - Trettner & Kobbelt (2020) isotropic probabilistic plane quadrics solved via `f64` $3\times 3$ Cramer adjugate + 1-RCP Newton-Raphson (`simd::rcp_nr_f32`) with analytical 1D segment fallback and dimensionally exact weighted RMS plane deviation `sqrt(raw_q / tot_w)`.
+  - One canonical collapse direction per undirected edge, O(1) cost evaluation on push, and lazy pop-time topological validation (`can_collapse_topological`: 32-entry stack-array strict Link Condition + locked-boundary half-edge handoff guard + `sqrt`-free / division-free normal-flip guard `d <= 0 || d^2 < 0.04 * len2`) with dead-triangle pruning and workspace reuse.
+  - Zero-allocation `8x8` dominant-axes 2D `u64` bitmask Hammer-Stroud FEM $L^2$ normal refitting (`refit_normals_fem`) with interior-barycentric 1-ring early-accept and 6 Gauss-Seidel sweeps.
+  - Small-fragment merge (`merge_small_meshlets`) eliminates low-occupancy sliver clusters and enforces strict `1 <= cluster_count <= 8` per group and a guaranteed **1-cluster root (`groups[0]`)** after coarse-to-fine reversal, with strictly monotone 4-ULP `merge_spheres` and `parent.error > child.error`.
+
+### 5.3 GPU DAG Traversal & Culling (`dag_cull.wesl`)
+- Strictly **8 storage buffer bindings** (`<= 8` WebGPU default limit) plus 1 uniform and 1 Hi-Z texture view, sharing a unified 40-`u32` (`160 B`) early+late+DAG indirect control & stats block (`ctrl_buf` / `dispatch_buf`).
+- **Pass 1 (`cull_dag_tiles`):** Tests 64-group `GpuDagTile` macro-BVH nodes in local space. Distant instances whose `max_child_error` fails `group_refines` bypass all tiles in $O(1)$ via the **1-cluster root shortcut** (enqueuing only group `0`).
+- **Pass 2 (`cut_and_cull_dag_groups`):** 8 lanes per candidate group evaluate division-free/`sqrt`-free `group_refines`, test 32-bit `group_residency`, check each cluster's generating child group for an exact crack-free cut, then run local-space frustum, single-sided cofactor-transformed `NormalCone` backface culling (`Mesh::with_double_sided(false)`), and Pass-0 1-RCP Mara-McGuire Hi-Z (appending visible clusters to `vis_early` and occluded clusters to the compact DAG reject queue).
+- **Pass 3 (`compact_cluster_tris`) & Pass 4 (`cull_dag_late`):** Feeds the exact same 1-draw indexed triangle compactor (`draw_indexed_indirect`) and Pass-1 Hi-Z retest for both main views and active CSM shadow cascades.
+
+---
+
+## 6. Budgeted LOD Streaming & Camera-Relative Large Worlds (Stage 4)
+
+Implemented in `src/streaming.rs`, `src/gpu_pool_dag.rs`, and `src/large_world.rs`:
+
+### 6.1 32-Bit `group_residency` & Crack-Free Fallback
+Each DAG group owns one 32-bit atomic word in `GeometryPool::group_residency`:
+- **Resident (`bit 31 = 1`):** `0x8000_0000 | (cluster_offset << 1) | ref_bit` — bits `1..30` hold the pool cluster offset (up to 1.07 billion clusters), and `bit 0` is a **GPU hardware reference bit** set via read-before-`atomicOr(&group_residency[res_idx], 1u)` (zero steady-state atomic contention!).
+- **Non-resident (`bit 31 = 0`):** `(frame_stamp_15bit << 16) | prio_u16` — `dag_cull.wesl` deduplicates and prioritizes streaming requests across all views and threads with `atomicMax(&group_residency[res_idx], req)` without ever corrupting a resident entry (`>= 0x8000_0000`). Whenever a needed finer child group is non-resident, the coarser parent cluster renders directly in its place, guaranteeing **100% crack-free fallback on every frame (including frame 0 from the pinned 1-cluster root)**.
+
+### 6.2 Top-Down Admission, Leaf-First LRU Eviction & Overflow Slabs
+- `StreamingPolicy::Immediate` (default) uploads all groups on `ensure`; `StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` pins only group `0`, copies `group_residency` (`4 B/group`) asynchronously via `VirtualStreamer::record_readback` (never stalling the render thread), filters stale request stamps by `readback_stamp`, admits ancestors **strictly top-down (`parents` before children)** within `upload_bytes_per_frame`, and evicts coldest leaf groups (`active_child_refs == 0`, clearing `bit 0` after readback for true GPU-driven LRU) back into `GeometryPool`'s coalescing `RangeFreeList` holes without repacking.
+- `GeometryPool::max_slab_bytes` lazily provisions overflow `VirtualSlab` pools when resident pages exceed one buffer slab.
+
+### 6.3 Camera-Relative `f64` Large Worlds (`src/large_world.rs`)
+- `WorldPos(pub [f64; 3])` attaches absolute double-precision world coordinates to entities (`Scene::spawn_at_world`, `Scene::set_world_pos`, `Scene::world_pos`).
+- `Scene::rebase_origin(anchor, quantum)` snaps `Scene::origin` to a `quantum`-meter grid (e.g. `1024.0` m): movement within the active cell is a **zero-work no-op** (zero dirty nodes, zero GPU instance uploads); crossing a cell boundary rebases all `WorldPos` transforms in `f64` before narrowing to `f32`, increments `Scene::origin_generation`, and automatically invalidates static CSM shadow layers in `SceneLightingExtractor`.
+- `RenderList::world_hit_position(&hit, &scene)` reconstructs exact `f64` world hit coordinates.

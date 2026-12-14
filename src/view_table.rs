@@ -49,6 +49,8 @@ pub struct InstanceTable {
     pub hz: Vec<f32>,
     /// `Instance::new(world, material)` of every row, ready to copy.
     pub instances: Vec<Instance>,
+    /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
+    pub double_sided: Vec<u8>,
     /// Rows written by the last sync that changed anything, unless it was a rebuild.
     pub dirty: Vec<u32>,
     /// Incremented by every sync that wrote a row: a reader one step behind
@@ -75,6 +77,7 @@ impl InstanceTable {
             hy: Vec::with_capacity(rows),
             hz: Vec::with_capacity(rows),
             instances: Vec::with_capacity(rows),
+            double_sided: Vec::with_capacity(rows),
             dirty: Vec::with_capacity(rows.min(4096)),
             version: 0,
             rebuilds: 0,
@@ -87,6 +90,7 @@ pub struct Rows<'a> {
     pub first: usize,
     pub boxes: [&'a mut [f32]; 6],
     pub instances: &'a mut [Instance],
+    pub double_sided: &'a mut [u8],
 }
 impl Rows<'_> {
     /// `worlds` and `inherited` are the slot-indexed streams of the scene graph.
@@ -95,16 +99,19 @@ impl Rows<'_> {
             first,
             boxes: [cx, cy, cz, hx, hy, hz],
             instances,
+            double_sided,
         } = self;
         for (i, instance) in instances.iter_mut().enumerate() {
             let row = first + i;
             let slot = meshes.ids[row].index();
             let visible = inherited.get(slot).is_some_and(|&v| v != 0);
             let world = worlds.get(slot).copied().unwrap_or(Affine3A::IDENTITY);
-            let (bounds, packed) = pack_row(&meshes.values[row], world, visible);
+            let mesh = &meshes.values[row];
+            let (bounds, packed) = pack_row(mesh, world, visible);
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
+            double_sided[i] = u8::from(mesh.double_sided);
         }
     }
 }
@@ -130,6 +137,11 @@ impl InstanceTable {
     }
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+    /// True when `row` is two-sided (default `true` for unknown rows).
+    #[inline]
+    pub fn is_double_sided(&self, row: u32) -> bool {
+        self.double_sided.get(row as usize).copied().unwrap_or(1) != 0
     }
     pub fn boxes(&self) -> Boxes<'_> {
         Boxes {
@@ -218,6 +230,7 @@ impl InstanceTable {
             stream.resize(rows, 0.);
         }
         self.instances.resize(rows, Instance::default());
+        self.double_sided.resize(rows, 1);
     }
     /// Rewrite one row from the scene streams. False when the row or its node does not exist.
     pub fn write_row(
@@ -242,6 +255,7 @@ impl InstanceTable {
         [self.cx[row], self.cy[row], self.cz[row]] = bounds.center.to_array();
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
+        self.double_sided[row] = u8::from(mesh.double_sided);
         self.dirty.push(row as u32);
         true
     }
@@ -302,12 +316,13 @@ impl InstanceTable {
             self.hz.chunks_mut(chunk),
         ];
         let instances = self.instances.chunks_mut(chunk);
+        let mut ds_chunks = self.double_sided.chunks_mut(chunk);
         // A panicking worker propagates out of the scope: no rows are dropped silently.
         thread::scope(|scope| {
             for (i, instances) in instances.enumerate() {
                 let [cx, cy, cz, hx, hy, hz] = boxes.each_mut().map(Iterator::next);
-                let (Some(cx), Some(cy), Some(cz), Some(hx), Some(hy), Some(hz)) =
-                    (cx, cy, cz, hx, hy, hz)
+                let (Some(cx), Some(cy), Some(cz), Some(hx), Some(hy), Some(hz), Some(ds)) =
+                    (cx, cy, cz, hx, hy, hz, ds_chunks.next())
                 else {
                     break;
                 };
@@ -315,6 +330,7 @@ impl InstanceTable {
                     first: i * chunk,
                     boxes: [cx, cy, cz, hx, hy, hz],
                     instances,
+                    double_sided: ds,
                 };
                 if workers == 1 {
                     part.fill(meshes, worlds, inherited);

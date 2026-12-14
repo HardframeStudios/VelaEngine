@@ -131,6 +131,12 @@ Closed: section 3 "A clustered instance entirely inside the frustum is drawn who
 - [x] GPU-driven cluster frustum culling + two-phase 1-RCP Mara-McGuire sphere Hi-Z with compact Pass-1 reject queues (`cluster_cull.wesl`), 4-word workgroup bitmask triangle compaction (`cluster_compact.wesl`) into a single `draw_indexed_indirect` per pass (`vertex.buffers = &[]`), cached `DepthPyramid` mip-0 bind groups, and cleaned `OPTIONAL_FEATURES`.
 - [x] Batched whole-instance GPU Hi-Z occlusion (`instance_cull.wesl` / `WholeInstSlotBuffers`) covering non-clustered meshes, and GPU-clustered CSM shadow cascades (`clustered_shadows = true` default) with zero-pixel-diff verification.
 - [x] Fixed all four `ShadowCache` bugs (`confirm_rendered`, `ShadowTargets::generation` sync, consistent cached basis, and O(|moved|+|edited|) `RowCasterMeta` + `Column::changed_since` static-only invalidation).
+- **Measured on Apple M3 Metal (`c8b23b2` vs `fe17300`, `benchmarks/2026-12-15_c8b23b2_apple-m3-metal-aarch64.{json,md}`):**
+  - `garden` `ab: 512 mesh edits/frame`: CPU `2.688 -> 0.850 ms` (**`-68.4%`**), Frame `8.189 -> 4.433 ms` (**`-45.9%`**, `115.7 -> 218.3 FPS`).
+  - `garden` `ab: clusters + occlusion`: CPU `0.585 -> 0.530 ms` (**`-9.4%`**), Frame `5.143 -> 4.320 ms` (**`-16.0%`**, `159.0 -> 224.9 FPS`).
+  - `terrain` (4.5M tris, shadows ON) `clusters + occlusion`: CPU `0.188 -> 0.055 ms` (**`-70.9%`**), Frame `6.779 -> 3.689 ms` (**`-45.6%`**), GPU Shadows `2.12 -> 0.06 ms` (**`35.3×`**), GPU Total `6.77 -> 3.56 ms`, `5204/9971` clusters occluded.
+  - `terrain` (4.5M tris, shadows OFF) `clusters + occlusion`: CPU `0.192 -> 0.044 ms` (**`-76.8%`**), Frame `4.616 -> 3.475 ms` (**`-24.7%`**), GPU Total `4.18 -> 3.44 ms`.
+  - `ClusterCull::run` CPU micro-benchmark (zero-inverse local planes): `0.097 -> 0.061 ms` (35k), `0.164 -> 0.104 ms` (62.5k), `0.381 -> 0.231 ms` (140.6k) — **`1.58×–1.65×` faster**.
 
 ### Stage 3. Cluster hierarchy and levels of detail
 

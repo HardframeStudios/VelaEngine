@@ -554,7 +554,7 @@ impl LightingPipeline {
                                             },
                                             cam: shd_cam,
                                             pyramid: None,
-                                            record_stats: false,
+                                            record_stats: vela_lighting::audit_probe::counts_on(),
                                         },
                                     );
                                 }
@@ -584,7 +584,7 @@ impl LightingPipeline {
                                             },
                                             cam: shd_cam,
                                             pyramid: None,
-                                            record_stats: false,
+                                            record_stats: vela_lighting::audit_probe::counts_on(),
                                         },
                                     );
                                 }
@@ -607,7 +607,7 @@ impl LightingPipeline {
                                         },
                                         cam: shd_cam,
                                         pyramid: None,
-                                        record_stats: false,
+                                        record_stats: vela_lighting::audit_probe::counts_on(),
                                     },
                                 );
                             }
@@ -633,7 +633,7 @@ impl LightingPipeline {
                                         },
                                         cam: shd_cam,
                                         pyramid: None,
-                                        record_stats: false,
+                                        record_stats: vela_lighting::audit_probe::counts_on(),
                                     },
                                 );
                             }
@@ -656,7 +656,7 @@ impl LightingPipeline {
                                         },
                                         cam: shd_cam,
                                         pyramid: None,
-                                        record_stats: false,
+                                        record_stats: vela_lighting::audit_probe::counts_on(),
                                     },
                                 );
                             }
@@ -682,7 +682,7 @@ impl LightingPipeline {
                                         },
                                         cam: shd_cam,
                                         pyramid: None,
-                                        record_stats: false,
+                                        record_stats: vela_lighting::audit_probe::counts_on(),
                                     },
                                 );
                             }
@@ -776,6 +776,43 @@ impl LightingPipeline {
                 resolve_draws(&self.static_streams[i], pool, &mut draws[1 + i]);
                 resolve_draws(&self.movable_streams[i], pool, &mut draws[5 + i]);
                 resolve_draws(&self.combined_streams[i], pool, &mut draws[9 + i]);
+            }
+            #[cfg(feature = "csm")]
+            if vela_lighting::audit_probe::counts_on() {
+                let tri = |d: &[gpu::IndexedDraw]| -> (u64, u64, u64) {
+                    d.iter().fold((0, 0, 0), |(n, inst, t), x| {
+                        let k = u64::from(x.instances.end - x.instances.start);
+                        (n + 1, inst + k, t + u64::from(x.index_count / 3) * k)
+                    })
+                };
+                let args = |s: &Stream| -> (u64, u64) {
+                    s.args.iter().fold((0, 0), |(n, t), a| {
+                        (n + 1, t + u64::from(a[0] / 3) * u64::from(a[1]))
+                    })
+                };
+                for i in 0..csm::MAX_CASCADES {
+                    for (name, s, d) in [
+                        ("static", &self.static_streams[i], &draws[1 + i]),
+                        ("movable", &self.movable_streams[i], &draws[5 + i]),
+                        ("combined", &self.combined_streams[i], &draws[9 + i]),
+                    ] {
+                        let (n, inst, t) = tri(d);
+                        let (an, at) = args(s);
+                        eprintln!(
+                            "audit-stream {name}{i} whole_draws={n} whole_instances={inst} whole_tris={t} multi_draw_args={an} multi_draw_tris={at} flat_cluster_tris={} dag_jobs={} dag_leaf_tris={}",
+                            s.total_gpu_tris,
+                            s.dag_jobs.len() / 2,
+                            s.max_dag_cut_tris
+                        );
+                    }
+                }
+                let (n, inst, t) = tri(&draws[0]);
+                let (an, at) = args(&self.color);
+                eprintln!(
+                    "audit-stream main whole_draws={n} whole_instances={inst} whole_tris={t} multi_draw_args={an} multi_draw_tris={at} dag_jobs={} dag_leaf_tris={}",
+                    self.color.dag_jobs.len() / 2,
+                    self.color.max_dag_cut_tris
+                );
             }
             let buffers = Some(gpu::MeshBuffers {
                 vertices: &pool.vertices,

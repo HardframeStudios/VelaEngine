@@ -9,6 +9,8 @@ cone | sphere r=2.5           | identity       | meshopt center + radius     | t
 cone | sphere r=2.5           | scale (4,1,1)  | shader (center, no radius)  | tested   33792 culled   7954 culled-but-front-facing   126 (1.58% of culls) front tris lost 599
 cone | sphere r=2.5           | scale (4,1,1)  | meshopt center + radius     | tested   33792 culled   1111 culled-but-front-facing    22 (1.98% of culls) front tris lost 125
 test poc_cone_cull_first_person_terrain ... cone-fp | terrain leaves within 60 m of 256 eyes at 1.7 m: tested 19693 culled 1919 culled-but-front-facing 38 front tris lost 923; eyes with >=1 hole: 28/256
+test poc_cone_cull_ortho_direction_convention ... cone-ortho | main view: eye_lod = parallel (to viewer)      | tested 5632 culled 1307 culled-but-front-facing 1307 front tris lost 68362
+cone-ortho | shadow: eye_lod = -sun.direction (into scene)  | tested 5632 culled 1324 culled-but-front-facing 0 front tris lost 0
 test poc_hiz_pyramid_footprint_is_conservative ... hiz | 1920x1080 (10 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
 hiz | 1366x768 (10 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
 hiz | 1001x777 (9 levels): 0/400000 footprints where sampled farthest > true farthest (max excess 0)
@@ -35,4 +37,4 @@ lod | sphere r=2.5           | translation (  10000,0,  10000) | fma true  | til
 test poc_stream_request_stamp_wraps_under_atomic_max ... stream | stamp wrapped at frame Some(32767); group needed again from frame 32867
 stream | group requested before the wrap: first accepted request at frame Some(65535) -> starved 32668 frames (9.1 min at 60 fps)
 stream | control group never requested before: accepted at frame Some(32869) -> 2 frames
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.27s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.74s

@@ -244,15 +244,22 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     if let Some(size) = cluster {
         stem = stem.with_virtual_geometry(size)?;
     }
-    let cluster = None;
+    // Audit A/B (`VELA_AUDIT_VIRTUAL_CROWNS`): crowns as virtual geometry instead of whole meshes.
+    let crown_dag = std::env::var_os("VELA_AUDIT_VIRTUAL_CROWNS").is_some();
+    let crown = |m: Mesh| -> Result<Mesh> {
+        match cluster {
+            Some(size) if crown_dag => Ok(m.with_virtual_geometry(size)?),
+            _ => Ok(m),
+        }
+    };
     parts.extend([
         stem,
-        shade.mesh(dark, cluster)?,
-        sun.mesh(light, cluster)?,
-        wood.mesh(bark, cluster)?,
+        crown(shade.mesh(dark, None)?)?,
+        crown(sun.mesh(light, None)?)?,
+        crown(wood.mesh(bark, None)?)?,
     ]);
     if birch {
-        parts.push(markings.mesh([0.082, 0.05, 0.031], cluster)?);
+        parts.push(crown(markings.mesh([0.082, 0.05, 0.031], None)?)?);
     }
     Ok(parts)
 }

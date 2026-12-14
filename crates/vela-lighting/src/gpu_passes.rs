@@ -38,6 +38,11 @@ pub fn shadow_pass_ts<'a>(
     let cur = *idx;
     *idx += 1;
     let t = timers.as_mut()?;
+    if crate::audit_probe::timers_on() {
+        return (cur < 8)
+            .then(|| t.render_writes(crate::gpu_timers::AUD_SHADOW_PASS + cur))
+            .flatten();
+    }
     if total == 1 {
         t.render_writes(SLOT_SHADOWS)
     } else if cur == 0 {
@@ -99,6 +104,26 @@ impl LitRenderer {
             self.encode_main_legacy(encoder, target, main_stream, clear, hdr_on);
         }
 
+        let frame = crate::audit_probe::counts_begin_frame();
+        if crate::audit_probe::counts_on() {
+            let mut slots: Vec<(String, &crate::gpu_cull::ClusterSlotBuffers)> =
+                Vec::with_capacity(13);
+            if self.culler.main_clusters.has_any() {
+                slots.push(("main".into(), &self.culler.main_clusters));
+            }
+            for i in 0..4 {
+                for (name, slot) in [
+                    ("static", &self.culler.shadow_static_clusters[i]),
+                    ("movable", &self.culler.shadow_movable_clusters[i]),
+                    ("combined", &self.culler.shadow_combined_clusters[i]),
+                ] {
+                    if slot.has_any() {
+                        slots.push((format!("{name}{i}"), slot));
+                    }
+                }
+            }
+            crate::audit_probe::counts_capture(&self.device, encoder, frame, &slots);
+        }
         if let Some(timers) = &mut self.timers {
             timers.finish(encoder);
         }
@@ -222,6 +247,22 @@ impl LitRenderer {
             return;
         }
         let count = inputs.cascade_count.min(4);
+        if crate::audit_probe::timers_on() {
+            let ts_probe = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_PROBE_FRAME));
+            let _probe = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                label: Some("vela audit frame probe"),
+                timestamp_writes: ts_probe,
+            });
+        }
+        if crate::audit_probe::counts_on() {
+            eprintln!(
+                "audit-shadow caching_active={} rebuild_static_mask={:#06b} cascades={count}",
+                inputs.caching_active, inputs.rebuild_static_mask
+            );
+        }
 
         // Pre-count scheduled render passes and check whether any shadow cascade uses GPU clusters.
         let mut total_passes = 0usize;
@@ -349,7 +390,13 @@ impl LitRenderer {
             {
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster cull"),
-                    timestamp_writes: None,
+                    timestamp_writes: if crate::audit_probe::timers_on() {
+                        self.timers
+                            .as_mut()
+                            .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_SHADOW_CULL))
+                    } else {
+                        None
+                    },
                 });
                 run_stage(&mut cpass, 0);
             }
@@ -358,7 +405,13 @@ impl LitRenderer {
                 {
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting shadow dag groups"),
-                        timestamp_writes: None,
+                        timestamp_writes: if crate::audit_probe::timers_on() {
+                            self.timers.as_mut().and_then(|t| {
+                                t.compute_writes(crate::gpu_timers::AUD_SHADOW_GROUPS)
+                            })
+                        } else {
+                            None
+                        },
                     });
                     run_stage(&mut cpass, 1);
                 }
@@ -367,7 +420,13 @@ impl LitRenderer {
             {
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster compact"),
-                    timestamp_writes: None,
+                    timestamp_writes: if crate::audit_probe::timers_on() {
+                        self.timers
+                            .as_mut()
+                            .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_SHADOW_COMPACT))
+                    } else {
+                        None
+                    },
                 });
                 run_stage(&mut cpass, 2);
             }

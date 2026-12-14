@@ -446,6 +446,9 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
         }
 
         // Exact watertight cut cluster! Run local frustum, backface cone, and Early Hi-Z tests.
+        if record_stats {
+            atomicAdd(&ctrl[39], 1u);
+        }
         let hxy = unpack2x16float(cmeta.half_xy_f16);
         let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
         if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {
@@ -626,6 +629,9 @@ fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
             }
         }
 
+        if record_stats {
+            atomicAdd(&ctrl[39], 1u);
+        }
         let hxy = unpack2x16float(cmeta.half_xy_f16);
         let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
         if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {

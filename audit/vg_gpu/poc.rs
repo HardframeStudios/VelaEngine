@@ -846,3 +846,88 @@ fn poc_cone_cull_first_person_terrain() -> Result<()> {
     );
     Ok(())
 }
+
+/// Orthographic branch of `is_backface_cone`: `dot(params.eye_lod.xyz, axis_w) >= cutoff`.
+fn shader_cone_culls_ortho(cone: u32, dir: [f32; 3]) -> bool {
+    let raw_cut = (cone >> 24) & 0xFF;
+    if raw_cut == 127 {
+        return false;
+    }
+    let axis = [
+        unpack_snorm8(cone & 0xFF),
+        unpack_snorm8((cone >> 8) & 0xFF),
+        unpack_snorm8((cone >> 16) & 0xFF),
+    ];
+    let cutoff = unpack_snorm8(raw_cut);
+    if cutoff >= 0.99 {
+        return false;
+    }
+    let l = dot32(axis, axis).sqrt();
+    if l <= 1e-6 {
+        return false;
+    }
+    dot32(dir, [axis[0] / l, axis[1] / l, axis[2] / l]) >= cutoff
+}
+
+/// Main orthographic views pass `View::parallel()` ("constant direction to the viewer") as
+/// `eye_lod.xyz`; shadow cascades pass `-SunLight::direction` (from the sun into the scene).
+/// Ground truth: a triangle is front-facing iff `dot(n, to_viewer) > 0`.
+#[test]
+fn poc_cone_cull_ortho_direction_convention() -> Result<()> {
+    let geo = Geometry::sphere_geometry(2.5, 48, 32)?.virtualized(64)?;
+    let dag = geo.dag().context("dag")?;
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let mut tris = Vec::with_capacity(128);
+    for (name, pass_to_viewer) in [
+        ("main view: eye_lod = parallel (to viewer)", true),
+        ("shadow: eye_lod = -sun.direction (into scene)", false),
+    ] {
+        let (mut tested, mut culled, mut wrong, mut lost) = (0u64, 0u64, 0u64, 0u64);
+        for _ in 0..64 {
+            let to_viewer = rng.dir();
+            let into_scene = [-to_viewer[0], -to_viewer[1], -to_viewer[2]];
+            let dir64 = if pass_to_viewer {
+                to_viewer
+            } else {
+                into_scene
+            };
+            let dir = dir64.map(|v| v as f32);
+            for ci in 0..dag.clusters.len() {
+                if !cluster_tris(dag, ci, &mut tris) {
+                    continue;
+                }
+                tested += 1;
+                if !shader_cone_culls_ortho(dag.clusters[ci].cone, dir) {
+                    continue;
+                }
+                culled += 1;
+                let mut front = 0u64;
+                for t in &tris {
+                    let l = [
+                        t[0].map(f64::from),
+                        t[1].map(f64::from),
+                        t[2].map(f64::from),
+                    ];
+                    let n0 = cross64(sub64(l[1], l[0]), sub64(l[2], l[0]));
+                    let flip = if dot64(n0, t[3].map(f64::from)) < 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let nl = dot64(n0, n0).sqrt();
+                    if nl > 0.0 && flip * dot64(n0, to_viewer) > 1e-3 * nl {
+                        front += 1;
+                    }
+                }
+                if front > 0 {
+                    wrong += 1;
+                    lost += front;
+                }
+            }
+        }
+        println!(
+            "cone-ortho | {name:<46} | tested {tested} culled {culled} culled-but-front-facing {wrong} front tris lost {lost}"
+        );
+    }
+    Ok(())
+}

@@ -80,7 +80,22 @@ impl LitRenderer {
 
         if has_gpu_clusters || has_whole_occ {
             #[cfg(feature = "hdr")]
-            let ts_e0 = if has_gpu_clusters {
+            if crate::audit_probe::timers_on() {
+                let ts_probe = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_PROBE));
+                let _probe = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                    label: Some("vela audit probe"),
+                    timestamp_writes: ts_probe,
+                });
+            }
+            #[cfg(feature = "hdr")]
+            let ts_e0 = if crate::audit_probe::timers_on() {
+                self.timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_MAIN_CULL))
+            } else if has_gpu_clusters {
                 self.timers
                     .as_mut()
                     .and_then(|t| t.compute_begin_only(SLOT_OCCLUSION_EARLY))
@@ -112,30 +127,69 @@ impl LitRenderer {
                     self.culler.encode_whole_early_into(&mut cpass);
                 }
             }
+            crate::audit_probe::gap_mark(
+                &mut self.timers,
+                encoder,
+                crate::gpu_timers::AUD_GAP_COPY1,
+                true,
+            );
             if has_gpu_clusters {
                 GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
             }
             if has_whole_occ {
                 self.culler.copy_whole_dispatch(encoder);
             }
+            crate::audit_probe::gap_mark(
+                &mut self.timers,
+                encoder,
+                crate::gpu_timers::AUD_GAP_COPY1,
+                false,
+            );
             if has_dag {
                 {
+                    #[cfg(feature = "hdr")]
+                    let ts_g = if crate::audit_probe::timers_on() {
+                        self.timers
+                            .as_mut()
+                            .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_MAIN_GROUPS))
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "hdr"))]
+                    let ts_g: Option<w::ComputePassTimestampWrites<'_>> = None;
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting gpu dag groups"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts_g,
                     });
                     self.culler
                         .dag
                         .encode_group_pass(&mut cpass, &self.culler.main_clusters);
                 }
+                crate::audit_probe::gap_mark(
+                    &mut self.timers,
+                    encoder,
+                    crate::gpu_timers::AUD_GAP_COPY2,
+                    true,
+                );
                 GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
+                crate::audit_probe::gap_mark(
+                    &mut self.timers,
+                    encoder,
+                    crate::gpu_timers::AUD_GAP_COPY2,
+                    false,
+                );
             }
             if has_gpu_clusters {
                 #[cfg(feature = "hdr")]
-                let ts_ec = self
-                    .timers
-                    .as_mut()
-                    .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_EARLY));
+                let ts_ec = if crate::audit_probe::timers_on() {
+                    self.timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_MAIN_COMPACT))
+                } else {
+                    self.timers
+                        .as_mut()
+                        .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_EARLY))
+                };
                 #[cfg(not(feature = "hdr"))]
                 let ts_ec: Option<w::ComputePassTimestampWrites<'_>> = None;
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {

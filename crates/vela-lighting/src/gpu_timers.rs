@@ -5,7 +5,7 @@ use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const STAGE_SLOTS: usize = 11;
+pub const STAGE_SLOTS: usize = 29;
 pub const QUERY_COUNT: u32 = (STAGE_SLOTS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
 
@@ -20,6 +20,22 @@ pub const SLOT_OCCLUSION_EARLY: usize = 7;
 pub const SLOT_PYRAMID: usize = 8;
 pub const SLOT_OCCLUSION_LATE: usize = 9;
 pub const SLOT_PREPASS_LATE: usize = 10;
+/// Audit slots (`VELA_AUDIT_TIMERS`): empty probe pass before the main early cull.
+pub const AUD_PROBE: usize = 11;
+pub const AUD_MAIN_CULL: usize = 12;
+pub const AUD_MAIN_GROUPS: usize = 13;
+pub const AUD_MAIN_COMPACT: usize = 14;
+pub const AUD_SHADOW_CULL: usize = 15;
+pub const AUD_SHADOW_GROUPS: usize = 16;
+pub const AUD_SHADOW_COMPACT: usize = 17;
+/// Each shadow raster pass in encode order: `AUD_SHADOW_PASS + k`, `k < 8`.
+pub const AUD_SHADOW_PASS: usize = 18;
+/// Empty probe pass at the start of the frame (before shadows).
+pub const AUD_PROBE_FRAME: usize = 26;
+/// Gap probes (`VELA_AUDIT_GAPS`): empty pass after the main early cull -> empty pass after its copies.
+pub const AUD_GAP_COPY1: usize = 27;
+/// Empty pass after the main DAG group pass -> empty pass after its copy.
+pub const AUD_GAP_COPY2: usize = 28;
 
 pub struct StageTimers {
     pub queries: w::QuerySet,
@@ -28,8 +44,8 @@ pub struct StageTimers {
     pub tx: SyncSender<bool>,
     pub rx: Receiver<bool>,
     pub pending: bool,
-    pub inflight_mask: u16,
-    pub frame_mask: u16,
+    pub inflight_mask: u32,
+    pub frame_mask: u32,
     pub ms_per_tick: f64,
     pub sample_seq: u64,
     pub latest: PassTimings,
@@ -84,7 +100,7 @@ impl StageTimers {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; STAGE_SLOTS * 2]>(&bytes);
                     let mask = self.inflight_mask;
                     let slot_ms = |slot: usize| -> Option<f64> {
-                        if (mask & (1u16 << slot)) == 0 {
+                        if (mask & (1u32 << slot)) == 0 {
                             return None;
                         }
                         let start = ticks[slot * 2];
@@ -94,6 +110,40 @@ impl StageTimers {
                         }
                         end.checked_sub(start).map(|n| n as f64 * self.ms_per_tick)
                     };
+                    if crate::audit_probe::timers_on() || crate::audit_probe::gaps_on() {
+                        let mut line = String::with_capacity(512);
+                        for slot in 0..STAGE_SLOTS {
+                            if let Some(ms) = slot_ms(slot) {
+                                line.push_str(&format!(" s{slot}={ms:.4}"));
+                            }
+                        }
+                        eprintln!("audit-ts{line}");
+                        let t0 = if ticks[AUD_PROBE_FRAME * 2] != 0
+                            && (mask & (1u32 << AUD_PROBE_FRAME)) != 0
+                        {
+                            ticks[AUD_PROBE_FRAME * 2]
+                        } else {
+                            ticks[SLOT_SHADOWS * 2]
+                        };
+                        let mut raw = String::with_capacity(512);
+                        for slot in 0..STAGE_SLOTS {
+                            if (mask & (1u32 << slot)) != 0 && t0 != 0 {
+                                let rel = |t: u64| {
+                                    if t == 0 {
+                                        -1.0
+                                    } else {
+                                        (t as f64 - t0 as f64) * self.ms_per_tick
+                                    }
+                                };
+                                raw.push_str(&format!(
+                                    " s{slot}=[{:.3},{:.3}]",
+                                    rel(ticks[slot * 2]),
+                                    rel(ticks[slot * 2 + 1])
+                                ));
+                            }
+                        }
+                        eprintln!("audit-raw{raw}");
+                    }
                     self.sample_seq = self.sample_seq.wrapping_add(1);
                     self.latest = PassTimings {
                         sample_seq: self.sample_seq,
@@ -121,7 +171,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = (slot * 2) as u32;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
@@ -134,7 +184,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = (slot * 2) as u32;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
@@ -161,7 +211,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = (slot * 2) as u32;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
@@ -188,7 +238,7 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = (slot * 2) as u32;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,

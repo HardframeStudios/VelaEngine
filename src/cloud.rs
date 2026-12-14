@@ -120,13 +120,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             sign
         } else {
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
+            let shift = mant.leading_zeros() - 21;
+            let e = (127 - 14) - shift;
+            let m = (mant << shift) & 0x03FF;
             sign | (e << 23) | (m << 13)
         }
     } else if exp == 31 {

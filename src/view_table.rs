@@ -9,7 +9,7 @@
 use super::Instance;
 use crate::{
     geometry::{Bounds, Mesh},
-    scene::Scene,
+    scene::{Graph, Scene},
     simd::Boxes,
     store::{Column, VACANT},
 };
@@ -53,6 +53,12 @@ pub struct InstanceTable {
     pub double_sided: Vec<u8>,
     /// Rows written by the last sync that changed anything, unless it was a rebuild.
     pub dirty: Vec<u32>,
+    /// Bitset scratch deduplicating moved/edited rows during incremental [`InstanceTable::sync`].
+    pub seen_words: Vec<u64>,
+    /// True if any mesh in the table has clustered geometry with `use_clusters == true`.
+    pub any_clustered: bool,
+    /// True if any mesh in the table has discrete LOD levels.
+    pub any_lod: bool,
     /// Incremented by every sync that wrote a row: a reader one step behind
     /// catches up from `dirty`, any other reader starts over.
     pub version: u64,
@@ -79,6 +85,9 @@ impl InstanceTable {
             instances: Vec::with_capacity(rows),
             double_sided: Vec::with_capacity(rows),
             dirty: Vec::with_capacity(rows.min(4096)),
+            seen_words: Vec::with_capacity(rows.div_ceil(64)),
+            any_clustered: false,
+            any_lod: false,
             version: 0,
             rebuilds: 0,
             refreshed: 0,
@@ -94,13 +103,20 @@ pub struct Rows<'a> {
 }
 impl Rows<'_> {
     /// `worlds` and `inherited` are the slot-indexed streams of the scene graph.
-    pub fn fill(self, meshes: &Column<Mesh>, worlds: &[Affine3A], inherited: &[u8]) {
+    /// Returns `(any_clustered, any_lod)` across this slice.
+    pub fn fill(
+        self,
+        meshes: &Column<Mesh>,
+        worlds: &[Affine3A],
+        inherited: &[u8],
+    ) -> (bool, bool) {
         let Rows {
             first,
             boxes: [cx, cy, cz, hx, hy, hz],
             instances,
             double_sided,
         } = self;
+        let (mut any_clustered, mut any_lod) = (false, false);
         for (i, instance) in instances.iter_mut().enumerate() {
             let row = first + i;
             let slot = meshes.ids[row].index();
@@ -112,7 +128,10 @@ impl Rows<'_> {
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
             double_sided[i] = u8::from(mesh.double_sided);
+            any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
+            any_lod |= mesh.has_lod();
         }
+        (any_clustered, any_lod)
     }
 }
 /// World box and instance of one mesh. The box is exactly
@@ -181,6 +200,8 @@ impl InstanceTable {
                 self.version = self.version.wrapping_add(1);
             }
             self.resize(0);
+            self.any_clustered = false;
+            self.any_lod = false;
             self.stamp(scene, 0);
             self.refreshed = 0;
             return 0;
@@ -198,12 +219,11 @@ impl InstanceTable {
         };
         let edited = meshes.changed_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
-            (Some([]), Some([])) if same_rows => 0,
-            (Some(slots), Some(rows)) if same_rows => {
+            (Some([]), Some(([], []))) if same_rows => 0,
+            (Some(slots), Some(edited_runs)) if same_rows => {
                 self.dirty.clear();
                 self.version = self.version.wrapping_add(1);
-                self.refresh_rows(meshes, rows, &graph.worlds, &graph.inherited)
-                    + self.refresh(meshes, slots, &graph.worlds, &graph.inherited)
+                self.refresh_incremental(meshes, edited_runs, slots, graph)
             }
             _ => {
                 self.version = self.version.wrapping_add(1);
@@ -231,6 +251,7 @@ impl InstanceTable {
         }
         self.instances.resize(rows, Instance::default());
         self.double_sided.resize(rows, 1);
+        self.seen_words.resize(rows.div_ceil(64), 0);
     }
     /// Rewrite one row from the scene streams. False when the row or its node does not exist.
     pub fn write_row(
@@ -256,8 +277,58 @@ impl InstanceTable {
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
         self.double_sided[row] = u8::from(mesh.double_sided);
+        self.any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
+        self.any_lod |= mesh.has_lod();
         self.dirty.push(row as u32);
         true
+    }
+    /// Deduplicated O(|edited| + |moved|) incremental refresh using [`Self::seen_words`].
+    pub fn refresh_incremental(
+        &mut self,
+        meshes: &Column<Mesh>,
+        edited: (&[u32], &[u32]),
+        slots: &[u32],
+        graph: &Graph,
+    ) -> usize {
+        let len = self.len();
+        let need_words = len.div_ceil(64);
+        if self.seen_words.len() < need_words {
+            self.seen_words.resize(need_words, 0);
+        }
+        let mut written = 0usize;
+        for &row_u32 in edited.0.iter().chain(edited.1.iter()) {
+            let row = row_u32 as usize;
+            if row >= len {
+                continue;
+            }
+            let w = row >> 6;
+            let bit = 1u64 << (row & 63);
+            if (self.seen_words[w] & bit) != 0 {
+                continue;
+            }
+            self.seen_words[w] |= bit;
+            written += usize::from(self.write_row(row, meshes, &graph.worlds, &graph.inherited));
+        }
+        for &slot in slots {
+            let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT) as usize;
+            if row >= len {
+                continue;
+            }
+            let w = row >> 6;
+            let bit = 1u64 << (row & 63);
+            if (self.seen_words[w] & bit) != 0 {
+                continue;
+            }
+            self.seen_words[w] |= bit;
+            written += usize::from(self.write_row(row, meshes, &graph.worlds, &graph.inherited));
+        }
+        for &row in &self.dirty {
+            let w = (row as usize) >> 6;
+            if let Some(word) = self.seen_words.get_mut(w) {
+                *word = 0;
+            }
+        }
+        written
     }
     /// Rewrite the rows of the given node slots. Slots without a mesh are skipped.
     pub fn refresh(
@@ -306,6 +377,23 @@ impl InstanceTable {
         } else {
             1
         };
+        if workers <= 1 {
+            let part = Rows {
+                first: 0,
+                boxes: [
+                    &mut self.cx,
+                    &mut self.cy,
+                    &mut self.cz,
+                    &mut self.hx,
+                    &mut self.hy,
+                    &mut self.hz,
+                ],
+                instances: &mut self.instances,
+                double_sided: &mut self.double_sided,
+            };
+            (self.any_clustered, self.any_lod) = part.fill(meshes, worlds, inherited);
+            return rows;
+        }
         let chunk = rows.div_ceil(workers).max(1);
         let mut boxes = [
             self.cx.chunks_mut(chunk),
@@ -317,9 +405,10 @@ impl InstanceTable {
         ];
         let instances = self.instances.chunks_mut(chunk);
         let mut ds_chunks = self.double_sided.chunks_mut(chunk);
+        let mut chunk_flags = [(false, false); 8];
         // A panicking worker propagates out of the scope: no rows are dropped silently.
         thread::scope(|scope| {
-            for (i, instances) in instances.enumerate() {
+            for ((i, instances), flag_slot) in instances.enumerate().zip(chunk_flags.iter_mut()) {
                 let [cx, cy, cz, hx, hy, hz] = boxes.each_mut().map(Iterator::next);
                 let (Some(cx), Some(cy), Some(cz), Some(hx), Some(hy), Some(hz), Some(ds)) =
                     (cx, cy, cz, hx, hy, hz, ds_chunks.next())
@@ -332,13 +421,18 @@ impl InstanceTable {
                     instances,
                     double_sided: ds,
                 };
-                if workers == 1 {
-                    part.fill(meshes, worlds, inherited);
-                } else {
-                    scope.spawn(move || part.fill(meshes, worlds, inherited));
-                }
+                scope.spawn(move || {
+                    *flag_slot = part.fill(meshes, worlds, inherited);
+                });
             }
         });
+        let (mut any_clustered, mut any_lod) = (false, false);
+        for (c, l) in chunk_flags {
+            any_clustered |= c;
+            any_lod |= l;
+        }
+        self.any_clustered = any_clustered;
+        self.any_lod = any_lod;
         rows
     }
 }

@@ -1,0 +1,184 @@
+//! SIMD-accelerated packing and quantization primitives:
+//! - Branchless `snorm16x2` octahedral unit normal encoding & decoding
+//! - Conservative upward-rounded `f32 -> f16` (`f32_to_f16_ceil` and 4-wide `f32_to_f16_ceil_x4`)
+
+use crate::simd::rcp_nr_f32;
+use glam::Vec3;
+
+/// Encode a unit 3D normal into branchless `snorm16x2` octahedral coordinates (`u32`).
+#[inline]
+pub fn oct_encode_snorm16x2(n: Vec3) -> u32 {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    if l1 <= 1e-20 {
+        return 0;
+    }
+    let inv_l1 = rcp_nr_f32(l1);
+    let mut ox = n.x * inv_l1;
+    let mut oy = n.y * inv_l1;
+    if n.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let old_x = ox;
+        ox = (1.0 - oy.abs()) * sx;
+        oy = (1.0 - old_x.abs()) * sy;
+    }
+    let qx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    let qy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    qx | (qy << 16)
+}
+
+/// Decode a `snorm16x2` octahedral normal back to a unit `Vec3` (branchless, zero trig, zero `/`).
+#[inline]
+pub fn oct_decode_snorm16x2(packed: u32) -> Vec3 {
+    let qx = (packed & 0xFFFF) as u16 as i16;
+    let qy = (packed >> 16) as u16 as i16;
+    let scale = 1.0 / 32767.0_f32;
+    let mut ox = (qx as f32 * scale).clamp(-1.0, 1.0);
+    let mut oy = (qy as f32 * scale).clamp(-1.0, 1.0);
+    let oz = 1.0 - ox.abs() - oy.abs();
+    let t = (-oz).max(0.0);
+    ox += if ox >= 0.0 { -t } else { t };
+    oy += if oy >= 0.0 { -t } else { t };
+    let v = Vec3::new(ox, oy, oz);
+    let len2 = v.length_squared();
+    if len2 <= 1e-20 {
+        Vec3::Y
+    } else {
+        v * rcp_nr_f32(len2.sqrt())
+    }
+}
+
+/// Round a non-negative `f32` upward to the nearest IEEE-754 `f16` bit pattern so
+/// quantized AABB half-extents are strictly conservative (`decode(encode_ceil(x)) >= x`).
+#[inline]
+pub fn f32_to_f16_ceil(v: f32) -> u16 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    if v >= 65504.0 {
+        return 0x7BFF; // max finite f16
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x007F_FFFF;
+    if exp < -24 {
+        return 1; // smallest positive subnormal f16
+    }
+    if exp < -14 {
+        let shift = (-14 - exp) as u32 + 13;
+        let full_mant = mant | 0x0080_0000;
+        let mut h = (full_mant >> shift) as u16;
+        let rem_mask = (1u32 << shift) - 1;
+        if (full_mant & rem_mask) != 0 {
+            h += 1;
+        }
+        return h;
+    }
+    let h_exp = ((exp + 15) as u16) << 10;
+    let h_mant = (mant >> 13) as u16;
+    let round_up = u16::from((mant & 0x1FFF) != 0);
+    (h_exp | h_mant).saturating_add(round_up).min(0x7BFF)
+}
+
+/// 4-wide SIMD conservative ceiling `f32 -> f16` conversion, bit-identical to
+/// [`f32_to_f16_ceil`] across every IEEE-754 float (normal, zero, subnormal, infinity, NaN).
+///
+/// Normal positive values in `[2^-14, 65504.0]` satisfy the exact 2-instruction identity
+/// `((bits - 0x37FF_E001) >> 13)` (exact ceiling round-up with exponent rebias); `+0.0`
+/// is masked to `0` on the same SIMD fast path, and any out-of-range lane falls back to
+/// scalar [`f32_to_f16_ceil`].
+#[inline]
+pub fn f32_to_f16_ceil_x4(v: [f32; 4]) -> [u16; 4] {
+    const MIN_NORM: u32 = 0x3880_0000; // 2^-14
+    const NORM_SPAN: u32 = 0x0EFF_E000; // 0x477F_E000 (65504.0) - 0x3880_0000
+    const CEIL_BIAS: u32 = 0x37FF_E001; // (112 << 23) - 0x1FFF
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `bits` holds 4 contiguous `u32` and `out` holds 4 `u16`.
+        unsafe {
+            use core::arch::aarch64::{
+                vbicq_u32, vceqq_u32, vcleq_u32, vdupq_n_u32, vld1q_u32, vminvq_u32, vmovn_u32,
+                vorrq_u32, vshrq_n_u32, vst1_u16, vsubq_u32,
+            };
+            let bits = v.map(f32::to_bits);
+            let b = vld1q_u32(bits.as_ptr());
+            let is_zero = vceqq_u32(b, vdupq_n_u32(0));
+            let in_norm = vcleq_u32(vsubq_u32(b, vdupq_n_u32(MIN_NORM)), vdupq_n_u32(NORM_SPAN));
+            if vminvq_u32(vorrq_u32(is_zero, in_norm)) != 0 {
+                let packed = vbicq_u32(
+                    vshrq_n_u32::<13>(vsubq_u32(b, vdupq_n_u32(CEIL_BIAS))),
+                    is_zero,
+                );
+                let mut out = [0u16; 4];
+                vst1_u16(out.as_mut_ptr(), vmovn_u32(packed));
+                return out;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on x86_64; `bits` holds 4 contiguous `u32`.
+        unsafe {
+            use core::arch::x86_64::{
+                _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cmpgt_epi32, _mm_loadu_si128,
+                _mm_movemask_epi8, _mm_set1_epi32, _mm_srli_epi32, _mm_storeu_si128, _mm_sub_epi32,
+                _mm_xor_si128,
+            };
+            let bits = v.map(f32::to_bits);
+            let b = _mm_loadu_si128(bits.as_ptr().cast());
+            let is_zero = _mm_cmpeq_epi32(b, _mm_set1_epi32(0));
+            let sign_flip = _mm_set1_epi32(i32::MIN);
+            let shifted = _mm_sub_epi32(b, _mm_set1_epi32(MIN_NORM as i32));
+            let out_of_norm = _mm_cmpgt_epi32(
+                _mm_xor_si128(shifted, sign_flip),
+                _mm_set1_epi32((NORM_SPAN ^ 0x8000_0000) as i32),
+            );
+            if _mm_movemask_epi8(_mm_andnot_si128(is_zero, out_of_norm)) == 0 {
+                let packed = _mm_andnot_si128(
+                    is_zero,
+                    _mm_srli_epi32::<13>(_mm_sub_epi32(b, _mm_set1_epi32(CEIL_BIAS as i32))),
+                );
+                let mut tmp = [0u32; 4];
+                _mm_storeu_si128(tmp.as_mut_ptr().cast(), packed);
+                return [tmp[0] as u16, tmp[1] as u16, tmp[2] as u16, tmp[3] as u16];
+            }
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with `simd128`; `bits` holds 4 contiguous `u32`.
+        unsafe {
+            use core::arch::wasm32::{
+                u32x4_all_true, u32x4_eq, u32x4_extract_lane, u32x4_le, u32x4_shr, u32x4_splat,
+                u32x4_sub, v128_andnot, v128_load, v128_or,
+            };
+            let bits = v.map(f32::to_bits);
+            let b = v128_load(bits.as_ptr().cast());
+            let is_zero = u32x4_eq(b, u32x4_splat(0));
+            let in_norm = u32x4_le(u32x4_sub(b, u32x4_splat(MIN_NORM)), u32x4_splat(NORM_SPAN));
+            if u32x4_all_true(v128_or(is_zero, in_norm)) {
+                let packed =
+                    v128_andnot(u32x4_shr(u32x4_sub(b, u32x4_splat(CEIL_BIAS)), 13), is_zero);
+                return [
+                    u32x4_extract_lane::<0>(packed) as u16,
+                    u32x4_extract_lane::<1>(packed) as u16,
+                    u32x4_extract_lane::<2>(packed) as u16,
+                    u32x4_extract_lane::<3>(packed) as u16,
+                ];
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    let _ = (MIN_NORM, NORM_SPAN, CEIL_BIAS);
+    [
+        f32_to_f16_ceil(v[0]),
+        f32_to_f16_ceil(v[1]),
+        f32_to_f16_ceil(v[2]),
+        f32_to_f16_ceil(v[3]),
+    ]
+}

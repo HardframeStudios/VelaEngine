@@ -234,11 +234,22 @@ impl LitRenderer {
             self.active_grid_dims = dims;
             self.active_local_lights = inputs.local_lights.len() as u32;
             if !inputs.local_lights.is_empty() {
-                queue.write_buffer(
-                    &self.lights_buffer,
-                    0,
-                    bytemuck::cast_slice(inputs.local_lights),
-                );
+                let words: &[u64] = bytemuck::cast_slice(inputs.local_lights);
+                let mut digest = 0xCBF2_9CE4_8422_2325_u64 ^ (self.active_local_lights as u64);
+                for &word in words {
+                    digest = (digest ^ word).wrapping_mul(0x0100_0000_01B3);
+                }
+                if digest != self.last_lights_digest
+                    || self.active_local_lights != self.last_lights_count
+                {
+                    queue.write_buffer(
+                        &self.lights_buffer,
+                        0,
+                        bytemuck::cast_slice(inputs.local_lights),
+                    );
+                    self.last_lights_digest = digest;
+                    self.last_lights_count = self.active_local_lights;
+                }
             }
             let gu = GridUniform {
                 view_rot_x: view_mat.row(0).to_array(),

@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use glam::Vec3;
-use std::thread;
+use std::{sync::Arc, thread};
 
 #[path = "dag_simplify.rs"]
 pub mod simplify;
@@ -313,6 +313,8 @@ pub fn radix_sort_morton(items: &mut Vec<(u32, u32)>) {
 #[derive(Clone, Debug)]
 pub struct MeshletRaw {
     pub tris: Vec<[u32; 3]>,
+    /// Original triangle indices corresponding 1:1 with `tris` for LOD-0 meshlets.
+    pub source_tris: Vec<u32>,
     pub center: Vec3,
     pub sphere: BoundingSphere,
     pub box_radius: f32,
@@ -418,6 +420,7 @@ pub fn build_meshlets_slice(
         let cur_stamp = stamp;
         frontier.clear();
         let mut m_tris = Vec::with_capacity(max_tris);
+        let mut m_src_tris = Vec::with_capacity(max_tris);
         let mut m_vcount = 0usize;
         let mut min_p = Vec3::INFINITY;
         let mut max_p = Vec3::NEG_INFINITY;
@@ -436,6 +439,7 @@ pub fn build_meshlets_slice(
                 local_to_global[lt[2] as usize],
             ];
             m_tris.push(gt);
+            m_src_tris.push(tri_ids[cur].1);
             let mut tc = Vec3::ZERO;
             let mut tp = [[0.0_f32; 3]; 3];
             let mut tn = [[0.0_f32; 3]; 3];
@@ -545,6 +549,7 @@ pub fn build_meshlets_slice(
         let cone = compute_normal_cone(&scratch_tpos, Some(&scratch_tnrm)).pack_snorm8x4();
         out.push(MeshletRaw {
             tris: m_tris,
+            source_tris: m_src_tris,
             center,
             sphere,
             box_radius,
@@ -652,12 +657,14 @@ pub fn build_lod0_meshlets(
 
     // Pack LOD-0 reordered indices + flat `Clusters` reusing parallel-computed spheres & cones.
     let mut reordered = Vec::with_capacity(indices.len());
+    let mut source_tris = Vec::with_capacity(nt);
     let mut clusters = Clusters::with_capacities(meshlets.len(), nt);
     let mut vert_stamp = vec![0u32; vertices.len()];
     let mut vert_local = vec![0u16; vertices.len()];
     let mut stamp = 0u32;
 
     for m in &mut meshlets {
+        source_tris.extend_from_slice(&m.source_tris);
         let first = reordered.len() as u32;
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
@@ -711,6 +718,7 @@ pub fn build_lod0_meshlets(
             tri_count: m.tris.len() as u32,
         });
     }
+    clusters.source_triangles = Some(Arc::from(source_tris));
 
     (meshlets, reordered, clusters)
 }

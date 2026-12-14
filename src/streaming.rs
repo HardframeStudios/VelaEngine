@@ -264,9 +264,8 @@ pub fn upload_dag_group(
     let cs = g.first_cluster as usize;
     let ce = cs + g.cluster_count as usize;
     for dc in &dag.clusters[cs..ce] {
-        let hx = crate::simd::f32_to_f16_ceil(dc.half[0]);
-        let hy = crate::simd::f32_to_f16_ceil(dc.half[1]);
-        let hz = crate::simd::f32_to_f16_ceil(dc.half[2]);
+        let [hx, hy, hz, _] =
+            crate::simd::f32_to_f16_ceil_x4([dc.half[0], dc.half[1], dc.half[2], 0.0]);
         let rel_v = dc.vert_word_offset - g.vert_word_offset;
         let rel_t = dc.tri_offset - g.tri_offset;
         let vert_off_u =

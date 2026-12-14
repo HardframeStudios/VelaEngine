@@ -69,6 +69,11 @@ pub const VACANT: u32 = u32::MAX;
 pub const ALL_ROWS: u32 = u32::MAX;
 /// Epochs a [`Column`] remembers by row. A reader further behind starts over.
 pub const CHANGE_LOG: usize = 4096;
+/// Fixed power-of-two ring capacity for [`Column::changes`] (zero `drain` shifts).
+pub const RING_CAP: usize = 2 * CHANGE_LOG;
+/// Bitmask for indexing [`Column::changes`] (`RING_CAP - 1`).
+pub const RING_MASK: usize = RING_CAP - 1;
+const _: () = assert!(RING_CAP.is_power_of_two());
 
 pub struct Column<T> {
     /// Slot to dense row, or [`VACANT`].
@@ -77,9 +82,11 @@ pub struct Column<T> {
     pub values: Vec<T>,
     /// Incremented whenever any entry is inserted, removed, or mutably accessed.
     pub epoch: u64,
+    /// Epoch of the most recent bulk/structural change (`insert`, `remove`, `compact`, `iter_mut`).
+    pub last_all_epoch: u64,
     /// Set when `ids` may no longer be ordered by ascending `Object::slot`.
     pub disordered: bool,
-    /// The row written by each of the most recent epochs, oldest first, or [`ALL_ROWS`].
+    /// Fixed power-of-two ring buffer of per-row edits (`RING_CAP` slots once allocated).
     pub changes: Vec<u32>,
 }
 impl<T> Default for Column<T> {
@@ -89,6 +96,7 @@ impl<T> Default for Column<T> {
             ids: vec![],
             values: vec![],
             epoch: 0,
+            last_all_epoch: 0,
             disordered: false,
             changes: vec![],
         }
@@ -112,24 +120,52 @@ impl<T> Column<T> {
     /// Record an edit that may have written or moved any row.
     #[inline]
     pub fn bump_epoch(&mut self) {
-        self.touch(ALL_ROWS);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.last_all_epoch = self.epoch;
     }
     /// Record an edit of one row's value. Readers refresh just that row.
     #[inline]
     pub fn touch(&mut self, row: u32) {
+        let idx = (self.epoch as usize) & RING_MASK;
         self.epoch = self.epoch.wrapping_add(1);
-        if self.changes.len() >= 2 * CHANGE_LOG {
-            self.changes.drain(..CHANGE_LOG);
+        if row == ALL_ROWS {
+            self.last_all_epoch = self.epoch;
+            return;
         }
-        self.changes.push(row);
+        if self.changes.len() != RING_CAP {
+            self.changes.resize(RING_CAP, 0);
+        }
+        // SAFETY: `self.changes.len() == RING_CAP` (a power of two) and `idx = _ & RING_MASK < RING_CAP`.
+        unsafe {
+            *self.changes.get_unchecked_mut(idx) = row;
+        }
     }
-    /// The rows whose values changed after `epoch`, oldest first and possibly
-    /// repeated. `None` when the log no longer reaches back that far or rows
-    /// were added, removed or reordered: the reader must start over.
-    pub fn changed_since(&self, epoch: u64) -> Option<&[u32]> {
-        let lag = usize::try_from(self.epoch.wrapping_sub(epoch)).ok()?;
-        let rows = self.changes.get(self.changes.len().checked_sub(lag)?..)?;
-        (!rows.contains(&ALL_ROWS)).then_some(rows)
+    /// The rows whose values changed after `epoch`, oldest first as up to two
+    /// contiguous ring slices, possibly repeated. `None` when the ring no longer
+    /// reaches back that far or rows were added, removed, reordered, or bulk-edited.
+    #[inline]
+    pub fn changed_since(&self, epoch: u64) -> Option<(&[u32], &[u32])> {
+        let lag_u64 = self.epoch.wrapping_sub(epoch);
+        if lag_u64 == 0 {
+            return Some((&[], &[]));
+        }
+        if lag_u64 > RING_CAP as u64
+            || self.epoch.wrapping_sub(self.last_all_epoch) < lag_u64
+            || self.changes.len() != RING_CAP
+        {
+            return None;
+        }
+        let lag = lag_u64 as usize;
+        let start = (epoch as usize) & RING_MASK;
+        let end = start + lag;
+        if end <= RING_CAP {
+            Some((&self.changes[start..end], &[]))
+        } else {
+            Some((
+                &self.changes[start..RING_CAP],
+                &self.changes[..end - RING_CAP],
+            ))
+        }
     }
     pub fn index(&self, id: Object) -> Option<usize> {
         let i = *self.sparse.get(id.index())? as usize;

@@ -170,8 +170,8 @@ impl Probe {
 
             let key = id.debug_id();
             let local = raw.local;
-            let matrix = raw.world;
-            let inherited = raw.inherited;
+            let matrix = scene.graph.worlds[slot];
+            let inherited = scene.graph.inherited[slot] != 0;
             let mut slot_warnings = Vec::new();
             let invalid = !matrix.is_finite() || matrix.matrix3.determinant() == 0.;
             if invalid {
@@ -218,7 +218,7 @@ impl Probe {
             components.sort_unstable();
             let arc_node = Arc::new(Node {
                 id: key,
-                name: raw.name.clone(),
+                name: scene.graph.meta[slot].name.to_string(),
                 parent: raw.parent.map(Object::debug_id),
                 components,
                 data: self
@@ -284,7 +284,7 @@ impl Probe {
                 return Value::Null;
             };
             let geometry = &batch.geometry;
-            let indices = geometry.indices().as_chunks::<3>().0[hit.triangle];
+            let indices = geometry.indices().as_chunks::<3>().0[hit.raw_triangle];
             let world = frozen.instances()[index].world();
             let vertices = indices
                 .map(|i| world.transform_point3(geometry.vertices()[i as usize].position.into()));

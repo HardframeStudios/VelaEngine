@@ -141,22 +141,30 @@ pub struct Instance {
     pub emission_roughness: [f32; 4],
 }
 impl Instance {
+    #[inline]
     pub fn new(world: Affine3A, material: Material) -> Self {
-        let m = Mat4::from(world);
+        let x = world.matrix3.x_axis;
+        let y = world.matrix3.y_axis;
+        let z = world.matrix3.z_axis;
+        let t = world.translation;
         Self {
             rows: [
-                m.row(0).to_array(),
-                m.row(1).to_array(),
-                m.row(2).to_array(),
+                [x.x, y.x, z.x, t.x],
+                [x.y, y.y, z.y, t.y],
+                [x.z, y.z, z.z, t.z],
             ],
-            color_metallic: material
-                .color
-                .extend(material.metalness.clamp(0., 1.))
-                .to_array(),
-            emission_roughness: material
-                .emissive
-                .extend(material.roughness.clamp(0.08, 1.))
-                .to_array(),
+            color_metallic: [
+                material.color.x,
+                material.color.y,
+                material.color.z,
+                material.metalness.clamp(0., 1.),
+            ],
+            emission_roughness: [
+                material.emissive.x,
+                material.emissive.y,
+                material.emissive.z,
+                material.roughness.clamp(0.08, 1.),
+            ],
         }
     }
     pub fn world(&self) -> Affine3A {
@@ -441,6 +449,7 @@ impl RenderList {
             self.stats.refreshed = self.table.sync(scene);
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             self.visible.reserve(found);
+            let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             let ctx = MeshExtractCtx {
                 worlds: &scene.graph.worlds,
                 view_affine,
@@ -449,20 +458,30 @@ impl RenderList {
                 clip_w: w,
                 cam_layers: cam.layers,
                 cam_near: cam.near,
-                budget: 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y),
+                budget,
+                inv_budget: if budget > 0. { 1. / budget } else { 0. },
                 perspective,
                 casters_only,
             };
             self.classify(&ctx, meshes);
             let mut offset = 0;
-            self.tails.clear();
-            for b in &mut self.batches {
-                let count = b.instances.end;
-                let whole = count - b.clustered;
-                self.stats.triangles += whole as u64 * (b.geometry.indices().len() / 3) as u64;
-                b.instances = offset..offset;
-                self.tails.push(offset + whole);
-                offset += count;
+            if self.partial.is_empty() {
+                for b in &mut self.batches {
+                    let count = b.instances.end;
+                    self.stats.triangles += count as u64 * (b.geometry.indices().len() / 3) as u64;
+                    b.instances = offset..offset;
+                    offset += count;
+                }
+            } else {
+                self.tails.clear();
+                for b in &mut self.batches {
+                    let count = b.instances.end;
+                    let whole = count - b.clustered;
+                    self.stats.triangles += whole as u64 * (b.geometry.indices().len() / 3) as u64;
+                    b.instances = offset..offset;
+                    self.tails.push(offset + whole);
+                    offset += count;
+                }
             }
             self.stats.culled = self.stats.considered - self.visible.len();
             self.instances
@@ -610,6 +629,7 @@ pub struct MeshExtractCtx<'a> {
     pub cam_layers: u32,
     pub cam_near: f32,
     pub budget: f32,
+    pub inv_budget: f32,
     pub perspective: bool,
     pub casters_only: bool,
 }
@@ -731,6 +751,38 @@ impl RenderList {
     /// which name the instance by its index in `visible` until instances are placed.
     pub fn classify(&mut self, ctx: &MeshExtractCtx<'_>, meshes: &Column<Mesh>) {
         let mask = std::mem::take(&mut self.mask);
+        if !self.table.any_clustered && (!self.table.any_lod || ctx.budget <= 0.) {
+            let mut last = (usize::MAX, 0usize);
+            simd::for_each_bit(&mask, |row| {
+                let Some(mesh) = meshes.values.get(row) else {
+                    return;
+                };
+                if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
+                    return;
+                }
+                let g = mesh.geometry();
+                let key = g.key();
+                let batch = if last.0 == key {
+                    last.1
+                } else {
+                    let batches = &mut self.batches;
+                    let b = *self.groups.entry(key).or_insert_with(|| {
+                        batches.push(Batch {
+                            geometry: g.clone(),
+                            instances: 0..0,
+                            clustered: 0,
+                        });
+                        batches.len() - 1
+                    });
+                    last = (key, b);
+                    b
+                };
+                self.batches[batch].instances.end += 1;
+                self.visible.push((batch, row));
+            });
+            self.mask = mask;
+            return;
+        }
         let mut last = (usize::MAX, 0usize, false);
         simd::for_each_bit(&mask, |row| {
             let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
@@ -793,24 +845,30 @@ pub fn select_mesh_lod<'a>(
     model: Affine3A,
     bounds: Bounds,
 ) -> &'a Geometry {
-    if mesh.has_lod() && ctx.budget > 0. {
-        let scale = stretch(ctx.view3 * model.matrix3);
-        let reach = if ctx.perspective {
-            let z = (ctx.clip_w.dot(bounds.center.extend(1.))
-                - ctx.clip_w.truncate().abs().dot(bounds.half_size))
-            .max(ctx.cam_near);
-            let r = ctx
-                .view_affine
-                .transform_point3a(bounds.center.into())
-                .length()
-                + scale * mesh.radius();
-            z * z / r.max(z)
-        } else {
-            1.
-        };
-        mesh.select(ctx.budget * reach / scale)
-    } else {
+    let Some(levels) = &mesh.levels else {
+        return mesh.geometry();
+    };
+    if ctx.budget <= 0. {
+        return mesh.geometry();
+    }
+    let scale = stretch(ctx.view3 * model.matrix3);
+    if ctx.perspective {
+        let view_center = Vec3::from(ctx.view_affine.transform_point3a(bounds.center.into()));
+        let view_sphere = simd::BoundingSphere::new(view_center, scale * mesh.radius());
+        let err_scale = scale * ctx.inv_budget;
+        for level in levels.iter().rev() {
+            if !simd::lod_splits_perspective(
+                view_sphere,
+                Vec3::ZERO,
+                level.error * err_scale,
+                ctx.cam_near,
+            ) {
+                return &level.geometry;
+            }
+        }
         mesh.geometry()
+    } else {
+        mesh.select(ctx.budget / scale)
     }
 }
 /// Conservative box test against six inward-facing clip planes. Same result

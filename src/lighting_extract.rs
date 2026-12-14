@@ -2,6 +2,8 @@
 //! Uses per-row [`crate::store::Column::changed_since`] digests so material-only edits
 //! never invalidate static shadow layers or scan all meshes.
 
+#[cfg(feature = "clustered-lights")]
+use crate::simd as light_simd;
 use crate::{
     geometry::Mesh,
     lighting::{
@@ -211,6 +213,21 @@ pub struct SceneLightingExtractor {
     /// One bitset of mesh rows per cascade: scratch of the batched caster cull.
     #[cfg(feature = "csm")]
     pub cascade_rows: [Vec<u64>; csm::MAX_CASCADES],
+    /// Reusable SoA scratch for batched SIMD culling on the movable shadow fast path.
+    #[cfg(feature = "csm")]
+    pub mov_cx: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_cy: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_cz: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_hx: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_hy: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_hz: Vec<f32>,
+    #[cfg(feature = "csm")]
+    pub mov_valid_rows: Vec<u32>,
     #[cfg(feature = "csm")]
     pub cascades: Option<csm::CascadeSet>,
     #[cfg(feature = "csm")]
@@ -225,6 +242,19 @@ pub struct SceneLightingExtractor {
     pub cache_plan: cache::ShadowCachePlan,
     #[cfg(feature = "clustered-lights")]
     pub local_lights: Vec<cluster::GpuLocalLight>,
+    /// Reusable SoA scratch for SIMD sphere culling of local point/spot lights.
+    #[cfg(feature = "clustered-lights")]
+    pub light_cx: Vec<f32>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_cy: Vec<f32>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_cz: Vec<f32>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_r: Vec<f32>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_rows: Vec<u32>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_mask: Vec<u64>,
     pub movable_cascade_mask: u8,
     pub telemetry: LightingTelemetry,
 }
@@ -295,12 +325,12 @@ impl SceneLightingExtractor {
                 None
             };
             let edited = if !mesh_changed {
-                Some(&[][..])
+                Some((&[][..], &[][..]))
             } else {
                 meshes.changed_since(self.last_mesh_epoch)
             };
 
-            if let (Some(moved_slots), Some(edited_rows)) = (moved, edited) {
+            if let (Some(moved_slots), Some((r0, r1))) = (moved, edited) {
                 let mut static_mutated = false;
                 for &slot in moved_slots {
                     let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
@@ -313,7 +343,7 @@ impl SceneLightingExtractor {
                     }
                 }
                 let mut rebuild_movables = false;
-                for &row_u32 in edited_rows {
+                for &row_u32 in r0.iter().chain(r1.iter()) {
                     let row = row_u32 as usize;
                     let (Some(mesh), Some(prev)) =
                         (meshes.values.get(row), self.row_caster_meta.get_mut(row))
@@ -507,29 +537,83 @@ impl SceneLightingExtractor {
             && self.last_mesh_epoch == meshes.epoch;
 
         if use_movable_fast_path {
-            for &row_u32 in &self.movable_rows {
-                let row = row_u32 as usize;
-                let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
-                    continue;
+            if self.movable_rows.len() >= 16 {
+                self.mov_cx.clear();
+                self.mov_cy.clear();
+                self.mov_cz.clear();
+                self.mov_hx.clear();
+                self.mov_hy.clear();
+                self.mov_hz.clear();
+                self.mov_valid_rows.clear();
+                let tlen = table.len();
+                for &row_u32 in &self.movable_rows {
+                    let row = row_u32 as usize;
+                    if row >= tlen || row >= meshes.values.len() {
+                        continue;
+                    }
+                    self.mov_cx.push(table.cx[row]);
+                    self.mov_cy.push(table.cy[row]);
+                    self.mov_cz.push(table.cz[row]);
+                    self.mov_hx.push(table.hx[row]);
+                    self.mov_hy.push(table.hy[row]);
+                    self.mov_hz.push(table.hz[row]);
+                    self.mov_valid_rows.push(row_u32);
+                }
+                let mov_boxes = simd::Boxes {
+                    cx: &self.mov_cx,
+                    cy: &self.mov_cy,
+                    cz: &self.mov_cz,
+                    hx: &self.mov_hx,
+                    hy: &self.mov_hy,
+                    hz: &self.mov_hz,
                 };
-                if row >= table.len() {
-                    continue;
+                simd::cull_boxes_slabs(
+                    &cascade_slabs(&cascade_bounds),
+                    mov_boxes,
+                    &mut self.cascade_rows,
+                );
+                for c in 0..count {
+                    let movables = &mut self.movable_lists[c];
+                    let valid = &self.mov_valid_rows;
+                    simd::for_each_bit(&self.cascade_rows[c], |idx| {
+                        let row = valid[idx] as usize;
+                        let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
+                        else {
+                            return;
+                        };
+                        let geom = match shadow_lod_scale(scene, mesh, *id) {
+                            Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                            _ => mesh.geometry(),
+                        };
+                        movables.push(geom, row, clustered_shadows && mesh.use_clusters);
+                    });
                 }
-                let bounds = table.bounds(row);
-                let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
-                if mask == 0 {
-                    continue;
-                }
-                let inv_scale = shadow_lod_scale(scene, mesh, *id);
-                let use_c = clustered_shadows && mesh.use_clusters;
-                while mask != 0 {
-                    let c = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let geom = match inv_scale {
-                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
-                        _ => mesh.geometry(),
+            } else {
+                for &row_u32 in &self.movable_rows {
+                    let row = row_u32 as usize;
+                    let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
+                    else {
+                        continue;
                     };
-                    self.movable_lists[c].push(geom, row, use_c);
+                    if row >= table.len() {
+                        continue;
+                    }
+                    let bounds = table.bounds(row);
+                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
+                    if mask == 0 {
+                        continue;
+                    }
+                    let inv_scale = shadow_lod_scale(scene, mesh, *id);
+                    let use_c = clustered_shadows && mesh.use_clusters;
+                    while mask != 0 {
+                        let c = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let geom = match inv_scale {
+                            Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                            _ => mesh.geometry(),
+                        };
+                        self.movable_lists[c].push(geom, row, use_c);
+                    }
                 }
             }
         } else {
@@ -625,21 +709,50 @@ impl SceneLightingExtractor {
         });
         let view_affine = view.view_matrix();
 
-        for (&id, light) in lights.ids.iter().zip(&lights.values) {
+        self.light_cx.clear();
+        self.light_cy.clear();
+        self.light_cz.clear();
+        self.light_r.clear();
+        self.light_rows.clear();
+        for (row, (&id, light)) in lights.ids.iter().zip(&lights.values).enumerate() {
             let Some(&world) = scene.slot_visible_world(id) else {
                 continue;
             };
-            let pos = Vec3::from(world.translation);
-            let r = light.radius;
-            if planes.iter().any(|p| p.dot(pos.extend(1.0)) + r < 0.0) {
-                continue;
-            }
-            let dir = (-Vec3::from(world.matrix3.z_axis))
-                .try_normalize()
-                .unwrap_or(Vec3::NEG_Y);
-            self.local_lights
-                .push(light.pack_gpu(pos, dir, view_affine));
+            let pos = world.translation;
+            self.light_cx.push(pos.x);
+            self.light_cy.push(pos.y);
+            self.light_cz.push(pos.z);
+            self.light_r.push(light.radius);
+            self.light_rows.push(row as u32);
         }
+        light_simd::cull_spheres(
+            &planes,
+            (
+                &self.light_cx,
+                &self.light_cy,
+                &self.light_cz,
+                &self.light_r,
+            ),
+            &mut self.light_mask,
+        );
+        let out = &mut self.local_lights;
+        let rows = &self.light_rows;
+        light_simd::for_each_bit(&self.light_mask, |idx| {
+            let row = rows[idx] as usize;
+            let (Some(&id), Some(light)) = (lights.ids.get(row), lights.values.get(row)) else {
+                return;
+            };
+            let Some(&world) = scene.slot_world(id) else {
+                return;
+            };
+            let pos = Vec3::from(world.translation);
+            let dir = if light.is_spot() && light.spot_direction.is_none() {
+                -Vec3::from(world.matrix3.z_axis)
+            } else {
+                Vec3::NEG_Y
+            };
+            out.push(light.pack_gpu(pos, dir, view_affine));
+        });
         self.telemetry.visible_local_lights = self.local_lights.len() as u32;
     }
 }

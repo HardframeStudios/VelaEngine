@@ -74,11 +74,19 @@ impl LocalLight {
     /// froxel depth bounds and cone culling operate directly on positive depths.
     pub fn pack_gpu(&self, world_pos: Vec3, world_dir: Vec3, view: Affine3A) -> GpuLocalLight {
         let vp = view.transform_point3(world_pos);
-        let dir = self
-            .spot_direction
-            .unwrap_or(world_dir)
-            .try_normalize()
-            .unwrap_or(Vec3::NEG_Y);
+        let dir = if self.is_spot() {
+            let raw = self.spot_direction.unwrap_or(world_dir);
+            let len2 = raw.length_squared();
+            if (len2 - 1.0).abs() <= 1e-4 {
+                raw
+            } else if len2 > 1e-12 {
+                raw * len2.sqrt().recip()
+            } else {
+                Vec3::NEG_Y
+            }
+        } else {
+            Vec3::NEG_Y
+        };
         GpuLocalLight {
             world_pos_radius: [world_pos.x, world_pos.y, world_pos.z, self.radius],
             color_falloff: [

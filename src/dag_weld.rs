@@ -425,6 +425,7 @@ pub fn merge_small_meshlets(
             let src = out.remove(i);
             let dst = &mut out[j];
             dst.tris.extend_from_slice(&src.tris);
+            dst.source_tris.extend_from_slice(&src.source_tris);
             let mut min_p = Vec3::INFINITY;
             let mut max_p = Vec3::NEG_INFINITY;
             let mut pts = Vec::with_capacity(dst.tris.len() * 3);

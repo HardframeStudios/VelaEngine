@@ -7,15 +7,18 @@
 pub mod dag_pool;
 pub use dag_pool::*;
 
+#[path = "gpu_instances.rs"]
+pub mod instances;
+pub use instances::*;
+
 use super::{BufferTooLarge, w};
 use crate::{
     geometry::{Data, Geometry, Vertex},
     simd,
     store::KeyMap,
     streaming::{StreamingPolicy, VirtualStreamer},
-    view::{Instance, InstanceTable},
 };
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
 
 /// GPU-side metadata for one virtual cluster (`48 bytes`, aligned to 16 B).
 #[repr(C)]
@@ -537,14 +540,13 @@ impl GeometryPool {
             self.scratch_meta.clear();
             self.scratch_meta.reserve(clusters.gpu_clusters.len());
             for desc in &clusters.gpu_clusters {
-                let hx = u32::from(simd::f32_to_f16_ceil(desc.half[0]));
-                let hy = u32::from(simd::f32_to_f16_ceil(desc.half[1]));
-                let hz = u32::from(simd::f32_to_f16_ceil(desc.half[2]));
+                let [hx, hy, hz, _] =
+                    simd::f32_to_f16_ceil_x4([desc.half[0], desc.half[1], desc.half[2], 0.0]);
                 let tris = desc.tri_count.min(128);
                 self.scratch_meta.push(GpuClusterMeta {
                     center_radius: [desc.center[0], desc.center[1], desc.center[2], desc.radius],
-                    half_xy_f16: hx | (hy << 16),
-                    half_z_tris_flags: hz | (tris << 16),
+                    half_xy_f16: u32::from(hx) | (u32::from(hy) << 16),
+                    half_z_tris_flags: u32::from(hz) | (tris << 16),
                     vert_offset: cvo as u32 + desc.vert_offset,
                     tri_offset: cto as u32 + desc.tri_offset,
                     cone: desc.cone,
@@ -708,203 +710,4 @@ impl GeometryPool {
         }
         Ok(())
     }
-}
-
-/// Rows between two dirty runs that are cheaper to rewrite than to split into another `write_buffer`.
-pub const MERGE_GAP: u32 = 64;
-
-/// Maximum disjoint `write_buffer` calls per frame before coalescing to one spanning upload.
-pub const MAX_UPLOAD_RUNS: usize = 24;
-
-/// GPU mirror of [`InstanceTable::instances`]: record `i` is the [`Instance`] of
-/// mesh row `i`. Draw streams carry rows, not instances; a frame uploads only the
-/// rows the table rewrote since the previous upload.
-pub struct InstanceBuffer {
-    pub buffer: w::Buffer,
-    /// Capacity in records.
-    pub capacity: u64,
-    /// Incremented whenever `buffer` is replaced: rebuild bind groups that hold it.
-    pub generation: u64,
-    /// Identity and state of the table at the last upload.
-    pub table_id: u32,
-    pub scene_id: u32,
-    pub version: u64,
-    pub rebuilds: u64,
-    /// Bytes written by the last upload.
-    pub uploaded_bytes: u64,
-    /// Sorted dirty rows and coalesced runs: upload scratch.
-    pub rows: Vec<u32>,
-    pub runs: Vec<(u32, u32)>,
-}
-
-impl InstanceBuffer {
-    pub const BYTES: u64 = size_of::<Instance>() as u64;
-
-    pub fn new(device: &w::Device) -> Self {
-        Self {
-            buffer: Self::storage(device, 1024),
-            capacity: 1024,
-            generation: 0,
-            table_id: 0,
-            scene_id: 0,
-            version: 0,
-            rebuilds: 0,
-            uploaded_bytes: 0,
-            rows: Vec::with_capacity(1024),
-            runs: Vec::with_capacity(MAX_UPLOAD_RUNS + 1),
-        }
-    }
-
-    pub fn storage(device: &w::Device, capacity: u64) -> w::Buffer {
-        device.create_buffer(&w::BufferDescriptor {
-            label: Some("vela instances"),
-            size: capacity * Self::BYTES,
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Bring the buffer up to date with `table`.
-    pub fn upload(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        table: &InstanceTable,
-    ) -> Result<(), BufferTooLarge> {
-        let rows = table.instances.len() as u64;
-        let mut full = self.table_id != table.id
-            || self.scene_id != table.scene_id
-            || self.rebuilds != table.rebuilds
-            || table.version.wrapping_sub(self.version) > 1;
-        if rows > self.capacity {
-            let limit = GeometryPool::storage_limit(device);
-            if rows * Self::BYTES > limit {
-                return Err(BufferTooLarge {
-                    required: rows * Self::BYTES,
-                    limit,
-                });
-            }
-            self.capacity = rows
-                .checked_next_power_of_two()
-                .unwrap_or(limit / Self::BYTES)
-                .min(limit / Self::BYTES);
-            self.buffer = Self::storage(device, self.capacity);
-            self.generation += 1;
-            full = true;
-        }
-        self.uploaded_bytes = 0;
-        if full || table.dirty.len() * 2 > table.instances.len() {
-            self.write(queue, table, 0, table.instances.len());
-        } else if table.version != self.version && !table.dirty.is_empty() {
-            self.rows.clear();
-            self.rows.extend_from_slice(&table.dirty);
-            self.rows.sort_unstable();
-            self.runs.clear();
-            let mut cur: Option<(u32, u32)> = None;
-            let mut too_many = false;
-            for &row in &self.rows {
-                cur = match cur {
-                    Some((first, last)) if row <= last.saturating_add(MERGE_GAP) => {
-                        Some((first, last.max(row)))
-                    }
-                    Some(span) => {
-                        self.runs.push(span);
-                        if self.runs.len() >= MAX_UPLOAD_RUNS {
-                            too_many = true;
-                            break;
-                        }
-                        Some((row, row))
-                    }
-                    None => Some((row, row)),
-                };
-            }
-            if too_many {
-                if let (Some(&first), Some(&last)) = (self.rows.first(), self.rows.last()) {
-                    self.write(queue, table, first as usize, last as usize + 1);
-                }
-            } else {
-                if let Some(span) = cur {
-                    self.runs.push(span);
-                }
-                for idx in 0..self.runs.len() {
-                    let (first, last) = self.runs[idx];
-                    self.write(queue, table, first as usize, last as usize + 1);
-                }
-            }
-        }
-        (self.table_id, self.scene_id) = (table.id, table.scene_id);
-        (self.version, self.rebuilds) = (table.version, table.rebuilds);
-        Ok(())
-    }
-
-    /// Write the records `first..end`, clamped to the table.
-    pub fn write(&mut self, queue: &w::Queue, table: &InstanceTable, first: usize, end: usize) {
-        let end = end.min(table.instances.len());
-        let Some(records) = table.instances.get(first..end) else {
-            return;
-        };
-        let bytes: &[u8] = bytemuck::cast_slice(records);
-        queue.write_buffer(&self.buffer, first as u64 * Self::BYTES, bytes);
-        self.uploaded_bytes += bytes.len() as u64;
-    }
-}
-
-/// Shared GPU resource owner uniting [`GeometryPool`] and [`InstanceBuffer`] so
-/// `gpu::Renderer` and `lighting::LightingPipeline` upload geometry and instances once.
-pub struct GpuScene {
-    pub pool: GeometryPool,
-    pub instances: InstanceBuffer,
-}
-
-impl GpuScene {
-    pub fn new(device: &w::Device) -> Self {
-        Self {
-            pool: GeometryPool::new(device),
-            instances: InstanceBuffer::new(device),
-        }
-    }
-
-    pub fn shared(device: &w::Device) -> SharedGpuScene {
-        Arc::new(Mutex::new(Self::new(device)))
-    }
-}
-
-/// Thread-safe handle to a [`GpuScene`] shared across renderers.
-pub type SharedGpuScene = Arc<Mutex<GpuScene>>;
-
-/// Acquire a [`GpuScene`] lock without panicking on poisoned mutex state.
-#[inline]
-pub fn lock_scene(scene: &SharedGpuScene) -> MutexGuard<'_, GpuScene> {
-    scene
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Optional features actively used by Vela when the adapter offers them:
-/// GPU pass timing and indirect `first_instance` batching.
-pub const OPTIONAL_FEATURES: w::Features =
-    w::Features::TIMESTAMP_QUERY.union(w::Features::INDIRECT_FIRST_INSTANCE);
-
-/// A device descriptor for Vela: every [`OPTIONAL_FEATURES`] the adapter offers,
-/// and the adapter's own buffer and storage-binding size limits instead of the
-/// 256 MiB and 128 MiB defaults, so large geometry pools and instance buffers fit.
-pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
-    let offered = adapter.limits();
-    w::DeviceDescriptor {
-        label: Some("vela device"),
-        required_features: adapter.features() & OPTIONAL_FEATURES,
-        required_limits: w::Limits {
-            max_buffer_size: offered.max_buffer_size,
-            max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size,
-            ..w::Limits::default()
-        },
-        ..Default::default()
-    }
-}
-
-/// Request a device with [`device_descriptor`].
-pub async fn request_device(
-    adapter: &w::Adapter,
-) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
-    adapter.request_device(&device_descriptor(adapter)).await
 }

@@ -85,27 +85,35 @@ impl Transform {
     }
 }
 
-/// One slot of the hierarchy. Public for tools; edit through [`Scene`] so that
-/// the dirty queue, sibling indices and generations stay consistent.
-pub struct Node {
-    pub generation: u32,
-    pub live: bool,
-    pub name: String,
-    pub parent: Option<Object>,
+/// Cold hierarchy metadata split out of [`Node`] so hot transform sync stays <= 80 bytes/node.
+#[derive(Default)]
+pub struct NodeMeta {
+    pub name: Box<str>,
     pub children: Vec<Object>,
     /// Index of this node in its parent's `children`.
     pub sibling: usize,
-    pub local: Transform,
-    pub world: Affine3A,
+}
+
+/// One hot slot of the hierarchy (`<= 80` bytes). World matrices live in [`Graph::worlds`],
+/// inherited visibility in [`Graph::inherited`], and cold name/children links in [`Graph::meta`].
+/// Public for tools; edit through [`Scene`] so dirty queues and generations stay consistent.
+pub struct Node {
+    pub generation: u32,
+    pub live: bool,
     pub visible: bool,
-    pub inherited: bool,
     pub dirty: bool,
+    pub parent: Option<Object>,
+    pub local: Transform,
     /// Monotonic [`Graph::epoch`] at which this node was last synchronized.
     pub epoch: u64,
 }
+const _: () = assert!(size_of::<Node>() <= 80);
+
 #[derive(Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
+    /// Slot-indexed cold metadata (`name`, `children`, `sibling`), 1:1 with `nodes`.
+    pub meta: Vec<NodeMeta>,
     /// Slot-indexed dense world transforms (64 B = 1 cache line per slot) for fast extraction.
     pub worlds: Vec<Affine3A>,
     /// Slot-indexed inherited visibility flags (`1` visible, `0` hidden or dead).
@@ -137,7 +145,7 @@ impl Graph {
         while cursor < self.dirty.len() {
             let index = self.dirty[cursor].index();
             self.nodes[index].dirty = true;
-            for &child in &self.nodes[index].children {
+            for &child in &self.meta[index].children {
                 if !self.nodes[child.index()].dirty {
                     self.dirty.push(child)
                 }
@@ -146,24 +154,24 @@ impl Graph {
         }
     }
     pub fn detach(&mut self, id: Object) {
-        let n = &mut self.nodes[id.index()];
-        let Some(parent) = n.parent.take() else {
+        let idx = id.index();
+        let Some(parent) = self.nodes[idx].parent.take() else {
             return;
         };
-        let slot = n.sibling;
-        let siblings = &mut self.nodes[parent.index()].children;
+        let slot = self.meta[idx].sibling;
+        let siblings = &mut self.meta[parent.index()].children;
         siblings.swap_remove(slot);
         if let Some(&other) = siblings.get(slot) {
-            self.nodes[other.index()].sibling = slot;
+            self.meta[other.index()].sibling = slot;
         }
     }
     pub fn attach(&mut self, id: Object, parent: Object) {
-        let children = &mut self.nodes[parent.index()].children;
+        let children = &mut self.meta[parent.index()].children;
         let slot = children.len();
         children.push(id);
-        let n = &mut self.nodes[id.index()];
-        n.parent = Some(parent);
-        n.sibling = slot;
+        let idx = id.index();
+        self.nodes[idx].parent = Some(parent);
+        self.meta[idx].sibling = slot;
     }
     pub fn sync(&mut self) -> usize {
         if self.dirty.is_empty() {
@@ -174,28 +182,18 @@ impl Graph {
         self.last_synced.clear();
         let mut count = 0;
         for i in 0..self.dirty.len() {
-            let mut next = Some(self.dirty[i]);
-            // A child may have been edited before its parent. Resolve the chain once.
-            while let Some(id) = next {
-                let Some(n) = self.node(id).filter(|n| n.dirty) else {
-                    break;
-                };
-                next = n.parent;
-                self.stack.push(id);
+            let id = self.dirty[i];
+            let idx = id.index();
+            let Some(n) = self.nodes.get_mut(idx) else {
+                continue;
+            };
+            if !n.live || n.generation != id.generation || !n.dirty {
+                continue;
             }
-            while let Some(id) = self.stack.pop() {
-                let idx = id.index();
-                let n = &self.nodes[idx];
-                let mut world = n.local.affine();
-                let mut visible = n.visible;
-                if let Some(parent) = n.parent {
-                    let p = &self.nodes[parent.index()];
-                    world = p.world * world;
-                    visible &= p.inherited;
-                }
-                let n = &mut self.nodes[idx];
-                n.world = world;
-                n.inherited = visible;
+            // Fast path for flat root nodes: no ancestor walk or stack push/pop.
+            if n.parent.is_none() {
+                let world = n.local.affine();
+                let visible = n.visible;
                 n.dirty = false;
                 n.epoch = epoch;
                 if let Some(slot_world) = self.worlds.get_mut(idx) {
@@ -205,6 +203,39 @@ impl Graph {
                     *slot_vis = u8::from(visible);
                 }
                 self.last_synced.push(id.slot);
+                count += 1;
+                continue;
+            }
+            // A child may have been edited before its parent. Resolve the chain once.
+            let mut next = n.parent;
+            self.stack.push(id);
+            while let Some(anc) = next {
+                let Some(an) = self.node(anc).filter(|an| an.dirty) else {
+                    break;
+                };
+                next = an.parent;
+                self.stack.push(anc);
+            }
+            while let Some(cur_id) = self.stack.pop() {
+                let cur_idx = cur_id.index();
+                let cn = &self.nodes[cur_idx];
+                let mut world = cn.local.affine();
+                let mut visible = cn.visible;
+                if let Some(parent) = cn.parent {
+                    let p_idx = parent.index();
+                    world = self.worlds[p_idx] * world;
+                    visible &= self.inherited[p_idx] != 0;
+                }
+                let cn = &mut self.nodes[cur_idx];
+                cn.dirty = false;
+                cn.epoch = epoch;
+                if let Some(slot_world) = self.worlds.get_mut(cur_idx) {
+                    *slot_world = world;
+                }
+                if let Some(slot_vis) = self.inherited.get_mut(cur_idx) {
+                    *slot_vis = u8::from(visible);
+                }
+                self.last_synced.push(cur_id.slot);
                 count += 1;
             }
         }
@@ -264,6 +295,7 @@ impl Scene {
     pub fn reserve(&mut self, additional: usize) {
         let grow = additional.saturating_sub(self.free.len());
         self.graph.nodes.reserve(grow);
+        self.graph.meta.reserve(grow);
         self.graph.worlds.reserve(grow);
         self.graph.inherited.reserve(grow);
         self.graph.dirty.reserve(additional);
@@ -283,17 +315,15 @@ impl Scene {
     /// result is a dead handle (`contains` is false, every edit reports
     /// `Missing`) and the scene is unchanged.
     pub fn spawn(&mut self, name: impl Into<String>) -> Object {
-        let name = name.into();
+        let name: Box<str> = name.into().into_boxed_str();
         let slot = if let Some(slot) = self.free.pop() {
             let idx = slot as usize;
             let n = &mut self.graph.nodes[idx];
             n.live = true;
-            n.name = name;
             n.visible = true;
-            n.inherited = true;
             n.local = Transform::IDENTITY;
-            n.world = Affine3A::IDENTITY;
             n.dirty = true;
+            self.graph.meta[idx].name = name;
             self.graph.worlds[idx] = Affine3A::IDENTITY;
             self.graph.inherited[idx] = 1;
             slot
@@ -311,16 +341,16 @@ impl Scene {
             self.graph.nodes.push(Node {
                 generation: 0,
                 live: true,
-                name,
+                visible: true,
+                dirty: true,
                 parent: None,
+                local: Transform::IDENTITY,
+                epoch: 0,
+            });
+            self.graph.meta.push(NodeMeta {
+                name,
                 children: vec![],
                 sibling: 0,
-                local: Transform::IDENTITY,
-                world: Affine3A::IDENTITY,
-                visible: true,
-                inherited: true,
-                dirty: true,
-                epoch: 0,
             });
             self.graph.worlds.push(Affine3A::IDENTITY);
             self.graph.inherited.push(1);
@@ -354,7 +384,8 @@ impl Scene {
         Ok(Builder { scene: self, id })
     }
     pub fn name(&self, id: Object) -> Option<&str> {
-        Some(&self.node(id).ok()?.name)
+        self.node(id).ok()?;
+        Some(self.graph.meta[id.index()].name.as_ref())
     }
     /// All live handles in slot order, including nodes without any components.
     pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
@@ -390,9 +421,10 @@ impl Scene {
         self.graph
             .nodes
             .iter()
+            .zip(&self.graph.meta)
             .enumerate()
-            .find(|(_, n)| n.live && n.name == name)
-            .map(|(slot, n)| Object {
+            .find(|(_, (n, m))| n.live && m.name.as_ref() == name)
+            .map(|(slot, (n, _))| Object {
                 slot: slot as u32,
                 generation: n.generation,
                 scene: self.id,
@@ -404,8 +436,8 @@ impl Scene {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             visit(id);
-            if let Some(node) = self.graph.node(id) {
-                stack.extend(node.children.iter().rev());
+            if self.graph.node(id).is_some() {
+                stack.extend(self.graph.meta[id.index()].children.iter().rev());
             }
         }
         Ok(())
@@ -414,7 +446,8 @@ impl Scene {
         Ok(self.node(id)?.parent)
     }
     pub fn children(&self, id: Object) -> Result<&[Object], SceneError> {
-        Ok(&self.node(id)?.children)
+        self.node(id)?;
+        Ok(&self.graph.meta[id.index()].children)
     }
     /// Keep local TRS. No mutation on error. `None` moves to the scene root.
     pub fn set_parent(&mut self, id: Object, parent: Option<Object>) -> Result<(), SceneError> {
@@ -444,11 +477,11 @@ impl Scene {
         while let Some(id) = self.graph.stack.pop() {
             let idx = id.index();
             let n = &mut self.graph.nodes[idx];
-            self.graph.stack.append(&mut n.children);
+            let m = &mut self.graph.meta[idx];
+            self.graph.stack.append(&mut m.children);
             n.parent = None;
-            n.name = String::new();
+            m.name = Box::from("");
             n.live = false;
-            n.inherited = false;
             if let Some(vis) = self.graph.inherited.get_mut(idx) {
                 *vis = 0;
             }
@@ -489,7 +522,7 @@ impl Scene {
     /// Returns `None` for stale, foreign or not-yet-updated objects.
     pub fn world_matrix(&self, id: Object) -> Option<Affine3A> {
         let n = self.node(id).ok()?;
-        (!n.dirty).then_some(n.world)
+        (!n.dirty).then(|| self.graph.worlds[id.index()])
     }
     /// Extraction fast path: the world matrix of the node in `id`'s slot, without
     /// checking scene, generation, liveness or dirtiness. Only meaningful for ids
@@ -507,7 +540,8 @@ impl Scene {
             .flatten()
     }
     pub fn is_visible(&self, id: Object) -> bool {
-        self.node(id).is_ok_and(|n| !n.dirty && n.inherited)
+        self.node(id)
+            .is_ok_and(|n| !n.dirty && self.graph.inherited[id.index()] != 0)
     }
     pub fn insert<T: 'static>(&mut self, id: Object, value: T) -> Result<Option<T>, SceneError> {
         self.node(id)?;

@@ -379,6 +379,7 @@ fn large_world_floating_origin_eliminates_f32_jitter_and_invalidates_shadow_cach
     let fake_hit = vela::view::Hit {
         object: prop,
         triangle: 0,
+        raw_triangle: 0,
         position: rel_prop,
         barycentric: Vec3::new(1.0, 0.0, 0.0),
         cloud_sphere: None,

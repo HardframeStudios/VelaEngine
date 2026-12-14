@@ -78,7 +78,23 @@ pub fn rcp_nr_x4(d: [f32; 4]) -> [f32; 4] {
             out
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with wasm32 `simd128`; `d` and `out` hold 4 contiguous floats.
+        unsafe {
+            use core::arch::wasm32::{f32x4_div, f32x4_splat, v128_load, v128_store};
+            let v = v128_load(d.as_ptr().cast());
+            let r = f32x4_div(f32x4_splat(1.0), v);
+            let mut out = [0.0_f32; 4];
+            v128_store(out.as_mut_ptr().cast(), r);
+            out
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         [1.0 / d[0], 1.0 / d[1], 1.0 / d[2], 1.0 / d[3]]
     }
@@ -284,6 +300,60 @@ pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
             }
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with wasm32 `simd128`; `i + 4 <= points.len()`.
+        unsafe {
+            use core::arch::wasm32::{f32x4_add, f32x4_sub, v128_load, v128_store};
+            while i + 4 <= points.len() {
+                let px_arr = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py_arr = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz_arr = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let vx = v128_load(px_arr.as_ptr().cast());
+                let vy = v128_load(py_arr.as_ptr().cast());
+                let vz = v128_load(pz_arr.as_ptr().cast());
+                let xy_add = f32x4_add(vx, vy);
+                let xy_sub = f32x4_sub(vx, vy);
+                let mut proj = [[0.0_f32; 4]; 7];
+                proj[0] = px_arr;
+                proj[1] = py_arr;
+                proj[2] = pz_arr;
+                v128_store(proj[3].as_mut_ptr().cast(), f32x4_add(xy_add, vz));
+                v128_store(proj[4].as_mut_ptr().cast(), f32x4_sub(xy_add, vz));
+                v128_store(proj[5].as_mut_ptr().cast(), f32x4_add(xy_sub, vz));
+                v128_store(proj[6].as_mut_ptr().cast(), f32x4_sub(vz, xy_sub));
+                for a in 0..7 {
+                    for (lane, &v) in proj[a].iter().enumerate() {
+                        let idx = i + lane;
+                        if v < min_v[a] {
+                            min_v[a] = v;
+                            min_i[a] = idx;
+                        }
+                        if v > max_v[a] {
+                            max_v[a] = v;
+                            max_i[a] = idx;
+                        }
+                    }
+                }
+                i += 4;
+            }
+        }
+    }
     while i < points.len() {
         let [x, y, z] = points[i];
         let vals = [x, y, z, x + y + z, x + y - z, x - y + z, -x + y + z];
@@ -460,6 +530,66 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
                     vcy = _mm_set1_ps(center.y);
                     vcz = _mm_set1_ps(center.z);
                     vr2 = _mm_set1_ps(radius_sq);
+                }
+                i += 4;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with wasm32 `simd128`; `i + 4 <= points.len()`.
+        unsafe {
+            use core::arch::wasm32::{
+                f32x4_add, f32x4_gt, f32x4_mul, f32x4_splat, f32x4_sub, v128_any_true, v128_load,
+            };
+            let mut vcx = f32x4_splat(center.x);
+            let mut vcy = f32x4_splat(center.y);
+            let mut vcz = f32x4_splat(center.z);
+            let mut vr2 = f32x4_splat(radius_sq);
+            while i + 4 <= points.len() {
+                let px = [
+                    points[i][0],
+                    points[i + 1][0],
+                    points[i + 2][0],
+                    points[i + 3][0],
+                ];
+                let py = [
+                    points[i][1],
+                    points[i + 1][1],
+                    points[i + 2][1],
+                    points[i + 3][1],
+                ];
+                let pz = [
+                    points[i][2],
+                    points[i + 1][2],
+                    points[i + 2][2],
+                    points[i + 3][2],
+                ];
+                let dx = f32x4_sub(v128_load(px.as_ptr().cast()), vcx);
+                let dy = f32x4_sub(v128_load(py.as_ptr().cast()), vcy);
+                let dz = f32x4_sub(v128_load(pz.as_ptr().cast()), vcz);
+                let d2 = f32x4_add(
+                    f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
+                    f32x4_mul(dz, dz),
+                );
+                if v128_any_true(f32x4_gt(d2, vr2)) {
+                    for p_arr in &points[i..i + 4] {
+                        let p = Vec3::from(*p_arr);
+                        let delta = p - center;
+                        let dist_sq = delta.length_squared();
+                        if dist_sq > radius_sq {
+                            let dist = dist_sq.sqrt();
+                            let new_r = (radius + dist) * 0.5;
+                            let step = (new_r - radius) * rcp_nr_f32(dist);
+                            center += delta * step;
+                            radius = new_r;
+                            radius_sq = new_r * new_r;
+                        }
+                    }
+                    vcx = f32x4_splat(center.x);
+                    vcy = f32x4_splat(center.y);
+                    vcz = f32x4_splat(center.z);
+                    vr2 = f32x4_splat(radius_sq);
                 }
                 i += 4;
             }
@@ -709,79 +839,4 @@ pub fn lod_splits_perspective(
     }
     let reach = scaled_error + sphere.radius;
     sphere.center_vec().distance_squared(eye) < reach * reach
-}
-
-/// Encode a unit 3D normal into branchless `snorm16x2` octahedral coordinates (`u32`).
-#[inline]
-pub fn oct_encode_snorm16x2(n: Vec3) -> u32 {
-    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
-    if l1 <= 1e-20 {
-        return 0;
-    }
-    let inv_l1 = rcp_nr_f32(l1);
-    let mut ox = n.x * inv_l1;
-    let mut oy = n.y * inv_l1;
-    if n.z < 0.0 {
-        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
-        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
-        let old_x = ox;
-        ox = (1.0 - oy.abs()) * sx;
-        oy = (1.0 - old_x.abs()) * sy;
-    }
-    let qx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
-    let qy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
-    qx | (qy << 16)
-}
-
-/// Decode a `snorm16x2` octahedral normal back to a unit `Vec3` (branchless, zero trig, zero `/`).
-#[inline]
-pub fn oct_decode_snorm16x2(packed: u32) -> Vec3 {
-    let qx = (packed & 0xFFFF) as u16 as i16;
-    let qy = (packed >> 16) as u16 as i16;
-    let scale = 1.0 / 32767.0_f32;
-    let mut ox = (qx as f32 * scale).clamp(-1.0, 1.0);
-    let mut oy = (qy as f32 * scale).clamp(-1.0, 1.0);
-    let oz = 1.0 - ox.abs() - oy.abs();
-    let t = (-oz).max(0.0);
-    ox += if ox >= 0.0 { -t } else { t };
-    oy += if oy >= 0.0 { -t } else { t };
-    let v = Vec3::new(ox, oy, oz);
-    let len2 = v.length_squared();
-    if len2 <= 1e-20 {
-        Vec3::Y
-    } else {
-        v * rcp_nr_f32(len2.sqrt())
-    }
-}
-
-/// Round a non-negative `f32` upward to the nearest IEEE-754 `f16` bit pattern so
-/// quantized AABB half-extents are strictly conservative (`decode(encode_ceil(x)) >= x`).
-#[inline]
-pub fn f32_to_f16_ceil(v: f32) -> u16 {
-    if !v.is_finite() || v <= 0.0 {
-        return 0;
-    }
-    if v >= 65504.0 {
-        return 0x7BFF; // max finite f16
-    }
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-    let mant = bits & 0x007F_FFFF;
-    if exp < -24 {
-        return 1; // smallest positive subnormal f16
-    }
-    if exp < -14 {
-        let shift = (-14 - exp) as u32 + 13;
-        let full_mant = mant | 0x0080_0000;
-        let mut h = (full_mant >> shift) as u16;
-        let rem_mask = (1u32 << shift) - 1;
-        if (full_mant & rem_mask) != 0 {
-            h += 1;
-        }
-        return h;
-    }
-    let h_exp = ((exp + 15) as u16) << 10;
-    let h_mant = (mant >> 13) as u16;
-    let round_up = u16::from((mant & 0x1FFF) != 0);
-    (h_exp | h_mant).saturating_add(round_up).min(0x7BFF)
 }

@@ -191,3 +191,103 @@ fn a_partly_visible_clustered_mesh_draws_only_its_clusters_in_view() -> Result<(
     assert_eq!(list.stats().clusters, clusters.len());
     Ok(())
 }
+
+#[test]
+fn clustered_and_virtualized_picking_report_original_source_triangle_ids() -> Result<()> {
+    let plain = hills(16)?;
+    let clustered = plain.clustered(32)?;
+    let virtualized = plain.virtualized(32)?;
+
+    let mut plain_scene = Scene::new();
+    let cam_tf = |s: &mut Scene| -> Result<Object> {
+        let cam = s
+            .add("cam")
+            .at(0., 18., 22.)
+            .look_at(Vec3::ZERO)
+            .with(Camera::perspective(50., 0.1, 200.))
+            .id();
+        Ok(cam)
+    };
+    let c0 = cam_tf(&mut plain_scene)?;
+    plain_scene
+        .add("hills")
+        .with(Mesh::new(plain.clone(), 0x80a060));
+    let mut list_plain = RenderList::new();
+    list_plain.capture(&mut plain_scene, c0, 320, 240)?;
+
+    let mut cl_scene = Scene::new();
+    let c1 = cam_tf(&mut cl_scene)?;
+    cl_scene
+        .add("hills")
+        .with(Mesh::new(clustered.clone(), 0x80a060));
+    let mut list_cl = RenderList::new();
+    list_cl.capture(&mut cl_scene, c1, 320, 240)?;
+
+    let mut vg_scene = Scene::new();
+    let c2 = cam_tf(&mut vg_scene)?;
+    vg_scene
+        .add("hills")
+        .with(Mesh::new(virtualized.clone(), 0x80a060));
+    let mut list_vg = RenderList::new();
+    list_vg.capture(&mut vg_scene, c2, 320, 240)?;
+
+    let plain_tris = plain.indices().as_chunks::<3>().0;
+    let cl_tris = clustered.indices().as_chunks::<3>().0;
+    let vg_tris = virtualized.indices().as_chunks::<3>().0;
+    let cl_map = clustered
+        .clusters()
+        .and_then(|c| c.source_triangles.as_deref())
+        .context("clustered source_triangles")?;
+    let vg_map = virtualized
+        .clusters()
+        .and_then(|c| c.source_triangles.as_deref())
+        .context("virtualized source_triangles")?;
+    assert_eq!(cl_map.len(), plain_tris.len());
+    assert_eq!(vg_map.len(), plain_tris.len());
+    for (r, &orig) in cl_map.iter().enumerate() {
+        assert_eq!(cl_tris[r], plain_tris[orig as usize]);
+    }
+    for (r, &orig) in vg_map.iter().enumerate() {
+        assert_eq!(vg_tris[r], plain_tris[orig as usize]);
+    }
+    let mut hits_checked = 0usize;
+    for iy in -3..=3 {
+        for ix in -3..=3 {
+            // Offset slightly off exact x=0/z=0 grid lines so rays hit triangle interiors unambiguously.
+            let ndc = Vec2::new(ix as f32 * 0.22 + 0.037, iy as f32 * 0.22 + 0.019);
+            let h0 = list_plain.pick(ndc);
+            let h1 = list_cl.pick(ndc);
+            let h2 = list_vg.pick(ndc);
+            assert_eq!(
+                h0.is_some(),
+                h1.is_some(),
+                "clustered hit mismatch at {ndc:?}"
+            );
+            assert_eq!(
+                h0.is_some(),
+                h2.is_some(),
+                "virtualized hit mismatch at {ndc:?}"
+            );
+            if let (Some(p), Some(c), Some(v)) = (h0, h1, h2) {
+                hits_checked += 1;
+                assert_eq!(
+                    c.triangle, p.triangle,
+                    "clustered source triangle at {ndc:?}"
+                );
+                assert_eq!(
+                    v.triangle, p.triangle,
+                    "virtualized source triangle at {ndc:?}"
+                );
+                assert_eq!(cl_tris[c.raw_triangle], plain_tris[p.triangle]);
+                assert_eq!(vg_tris[v.raw_triangle], plain_tris[p.triangle]);
+                assert!((c.position - p.position).length() < 1e-4);
+                assert!((v.position - p.position).length() < 1e-4);
+            }
+        }
+    }
+    assert!(
+        hits_checked >= 15,
+        "expected grid rays to hit terrain ({hits_checked})"
+    );
+    Ok(())
+}

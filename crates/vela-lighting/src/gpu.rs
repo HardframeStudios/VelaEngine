@@ -125,6 +125,10 @@ pub struct LitRenderer {
     pub active_grid_dims: [u32; 3],
     #[cfg(feature = "clustered-lights")]
     pub active_local_lights: u32,
+    #[cfg(feature = "clustered-lights")]
+    pub last_lights_digest: u64,
+    #[cfg(feature = "clustered-lights")]
+    pub last_lights_count: u32,
     pub active_stages: u32,
     pub frame_index: u32,
     pub timers: Option<StageTimers>,
@@ -620,6 +624,10 @@ impl LitRenderer {
             active_grid_dims: [0; 3],
             #[cfg(feature = "clustered-lights")]
             active_local_lights: 0,
+            #[cfg(feature = "clustered-lights")]
+            last_lights_digest: 0,
+            #[cfg(feature = "clustered-lights")]
+            last_lights_count: u32::MAX,
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
             timers,
@@ -811,6 +819,7 @@ impl LitRenderer {
                     "vela-lighting local lights",
                     (self.lights_capacity as u64) * size_of::<GpuLocalLight>() as u64,
                 );
+                self.last_lights_count = u32::MAX;
                 dirty = true;
             }
             let max_cells = ((storage_limit / 8) as u32).max(1);

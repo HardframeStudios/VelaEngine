@@ -706,5 +706,114 @@ fn simd_math_local_planes_spheres_cones_lod_and_octahedral() -> anyhow::Result<(
         let r = simd::rcp_nr_f32(d);
         assert!((r * d - 1.0).abs() < 1e-5, "rcp_nr({d}) = {r}");
     }
+
+    // 7. 4-wide SIMD f32_to_f16_ceil_x4 matches scalar f32_to_f16_ceil bit-for-bit.
+    let edge_vals: &[f32] = &[
+        0.0,
+        -0.0,
+        -1.5,
+        1e-12,
+        f32::from_bits(0x3380_0000), // 2^-24
+        f32::from_bits(0x387F_FFFF), // just below 2^-14
+        f32::from_bits(0x3880_0000), // exact 2^-14
+        f32::from_bits(0x3880_0001), // 2^-14 + 1 ULP
+        1.0,
+        f32::from_bits(0x3F80_0001),
+        f32::from_bits(0x3F80_1FFF),
+        f32::from_bits(0x3F80_2000),
+        65472.0,
+        f32::from_bits(0x477F_C001),
+        65504.0,
+        65536.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.0,
+    ];
+    for &quad in edge_vals.as_chunks::<4>().0 {
+        assert_eq!(
+            simd::f32_to_f16_ceil_x4(quad),
+            quad.map(simd::f32_to_f16_ceil),
+            "edge quad {quad:?}"
+        );
+    }
+    for _ in 0..256 {
+        let quad = [
+            lcg(&mut seed).abs() * 100.0,
+            lcg(&mut seed).abs() * 0.01,
+            lcg(&mut seed).abs() * 65504.0,
+            0.0,
+        ];
+        assert_eq!(
+            simd::f32_to_f16_ceil_x4(quad),
+            quad.map(simd::f32_to_f16_ceil),
+            "random quad {quad:?}"
+        );
+    }
+
+    // 8. Branchless f16_to_f32 matches reference loop across all 65,536 u16 bit patterns.
+    for h in 0..=u16::MAX {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let mant = u32::from(h & 0x03FF);
+        let ref_bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x03FF) << 13)
+            }
+        } else if exp == 31 {
+            sign | 0x7F80_0000 | (mant << 13)
+        } else {
+            sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+        };
+        assert_eq!(
+            vela::cloud::f16_to_f32(h).to_bits(),
+            ref_bits,
+            "f16_to_f32 mismatch for 0x{h:04X}"
+        );
+    }
+
+    // 9. SIMD cull_spheres matches scalar sphere_in_planes bit-for-bit on every available level.
+    let mut scx = Vec::with_capacity(131);
+    let mut scy = Vec::with_capacity(131);
+    let mut scz = Vec::with_capacity(131);
+    let mut sr = Vec::with_capacity(131);
+    for idx in 0..131 {
+        scx.push(if idx == 37 {
+            f32::NAN
+        } else {
+            lcg(&mut seed) * 25.0
+        });
+        scy.push(lcg(&mut seed) * 25.0);
+        scz.push(lcg(&mut seed) * 25.0 - 20.0);
+        sr.push(lcg(&mut seed).abs() * 5.0 + 0.1);
+    }
+    let proj = Camera::perspective(55.0, 0.1, 200.0).projection_matrix(16.0 / 9.0)?;
+    let [x, y, z, w] = proj.transpose().to_cols_array_2d().map(Vec4::from);
+    let norm_planes = [w + x, w - x, w + y, w - y, z, w - z].map(|p| p / p.truncate().length());
+    let mut ref_bits = vec![0u64; 131usize.div_ceil(64)];
+    let mut ref_count = 0usize;
+    for i in 0..131 {
+        if simd::sphere_in_planes(&norm_planes, [scx[i], scy[i], scz[i]], sr[i]) {
+            ref_bits[i / 64] |= 1u64 << (i % 64);
+            ref_count += 1;
+        }
+    }
+    let mut got_bits = Vec::new();
+    for lvl in simd::Level::ALL {
+        if let Some(count) =
+            simd::cull_spheres_with(lvl, &norm_planes, (&scx, &scy, &scz, &sr), &mut got_bits)
+        {
+            assert_eq!(count, ref_count, "sphere count mismatch on {lvl:?}");
+            assert_eq!(got_bits, ref_bits, "sphere bits mismatch on {lvl:?}");
+        }
+    }
     Ok(())
 }

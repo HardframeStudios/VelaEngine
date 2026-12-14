@@ -59,6 +59,9 @@ pub struct Clusters {
     pub local_tris: Vec<u32>,
     /// GPU virtual-cluster descriptors (1:1 with `ranges` when `max_triangles <= 128`).
     pub gpu_clusters: Vec<GpuClusterDesc>,
+    /// Optional mapping from reordered cluster triangle index back to the source geometry's
+    /// original triangle index (so picking reports original triangle IDs).
+    pub source_triangles: Option<Arc<[u32]>>,
     /// Optional Stage 3 watertight multi-level cluster DAG (`Geometry::virtualized`).
     pub dag: Option<Arc<crate::dag::ClusterDag>>,
 }
@@ -80,6 +83,7 @@ impl Clusters {
             local_verts: Vec::with_capacity(total_tris.saturating_mul(2).max(count)),
             local_tris: Vec::with_capacity(total_tris),
             gpu_clusters: Vec::with_capacity(count),
+            source_triangles: None,
             dag: None,
         }
     }
@@ -246,6 +250,7 @@ impl Geometry {
         }
         partition(&mut order, max_triangles as usize);
         let mut indices = Vec::with_capacity(self.indices().len());
+        let mut source_tris = Vec::with_capacity(triangles.len());
         let cluster_count = order.len().div_ceil(max_triangles as usize);
         let mut clusters = Clusters::with_capacities(cluster_count, triangles.len());
         let mut pack = ClusterPackState::new(vertices, triangles);
@@ -254,6 +259,7 @@ impl Geometry {
             let first = indices.len() as u32;
             let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
             for &(_, triangle) in run {
+                source_tris.push(triangle);
                 for &i in &triangles[triangle as usize] {
                     let p = corner(i);
                     min = min.min(p);
@@ -292,6 +298,7 @@ impl Geometry {
                     .push(simd::NormalCone::UNCULLABLE.pack_snorm8x4());
             }
         }
+        clusters.source_triangles = Some(Arc::from(source_tris));
         Ok(Self(Arc::new(Data {
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(indices),

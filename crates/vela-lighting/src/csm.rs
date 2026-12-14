@@ -401,16 +401,90 @@ impl CascadeBoundsSimd {
         mask & self.active_mask
     }
 
-    /// SIMD-accelerated 4-cascade light-space AABB overlap mask (NEON on aarch64, portable elsewhere).
+    /// SIMD-accelerated 4-cascade light-space AABB overlap mask (NEON, SSE2, WASM simd128, scalar).
     #[inline]
     pub fn cull_aabb_mask(&self, center: Vec3, half_size: Vec3) -> u8 {
         #[cfg(target_arch = "aarch64")]
         {
             self.cull_aabb_neon(center, half_size)
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.cull_aabb_sse2(center, half_size)
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            self.cull_aabb_wasm128(center, half_size)
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         {
             self.cull_aabb_scalar(center, half_size)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn cull_aabb_sse2(&self, center: Vec3, half_size: Vec3) -> u8 {
+        use core::arch::x86_64::{
+            _mm_and_ps, _mm_cmpge_ps, _mm_cmple_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps,
+        };
+        let cx = self.row_x.dot(center);
+        let cy = self.row_y.dot(center);
+        let cz = self.row_z.dot(center);
+        let ex = self.abs_x.dot(half_size);
+        let ey = self.abs_y.dot(half_size);
+        let ez = self.abs_z.dot(half_size);
+        // SAFETY: SSE2 is mandatory on x86_64; every `min_*`/`max_*` array holds 4 `f32` values.
+        unsafe {
+            let ok_x = _mm_and_ps(
+                _mm_cmpge_ps(_mm_set1_ps(cx + ex), _mm_loadu_ps(self.min_x.as_ptr())),
+                _mm_cmple_ps(_mm_set1_ps(cx - ex), _mm_loadu_ps(self.max_x.as_ptr())),
+            );
+            let ok_y = _mm_and_ps(
+                _mm_cmpge_ps(_mm_set1_ps(cy + ey), _mm_loadu_ps(self.min_y.as_ptr())),
+                _mm_cmple_ps(_mm_set1_ps(cy - ey), _mm_loadu_ps(self.max_y.as_ptr())),
+            );
+            let ok_z = _mm_and_ps(
+                _mm_cmpge_ps(_mm_set1_ps(cz + ez), _mm_loadu_ps(self.min_z.as_ptr())),
+                _mm_cmple_ps(_mm_set1_ps(cz - ez), _mm_loadu_ps(self.max_z.as_ptr())),
+            );
+            let ok = _mm_and_ps(_mm_and_ps(ok_x, ok_y), ok_z);
+            (_mm_movemask_ps(ok) as u8) & self.active_mask
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    pub fn cull_aabb_wasm128(&self, center: Vec3, half_size: Vec3) -> u8 {
+        use core::arch::wasm32::{
+            f32x4_ge, f32x4_le, f32x4_splat, i32x4_bitmask, v128_and, v128_load,
+        };
+        let cx = self.row_x.dot(center);
+        let cy = self.row_y.dot(center);
+        let cz = self.row_z.dot(center);
+        let ex = self.abs_x.dot(half_size);
+        let ey = self.abs_y.dot(half_size);
+        let ez = self.abs_z.dot(half_size);
+        // SAFETY: compiled with wasm32 `simd128`; every `min_*`/`max_*` array holds 4 `f32` values.
+        unsafe {
+            let ok_x = v128_and(
+                f32x4_ge(f32x4_splat(cx + ex), v128_load(self.min_x.as_ptr().cast())),
+                f32x4_le(f32x4_splat(cx - ex), v128_load(self.max_x.as_ptr().cast())),
+            );
+            let ok_y = v128_and(
+                f32x4_ge(f32x4_splat(cy + ey), v128_load(self.min_y.as_ptr().cast())),
+                f32x4_le(f32x4_splat(cy - ey), v128_load(self.max_y.as_ptr().cast())),
+            );
+            let ok_z = v128_and(
+                f32x4_ge(f32x4_splat(cz + ez), v128_load(self.min_z.as_ptr().cast())),
+                f32x4_le(f32x4_splat(cz - ez), v128_load(self.max_z.as_ptr().cast())),
+            );
+            let ok = v128_and(v128_and(ok_x, ok_y), ok_z);
+            (i32x4_bitmask(ok) as u8) & self.active_mask
         }
     }
 

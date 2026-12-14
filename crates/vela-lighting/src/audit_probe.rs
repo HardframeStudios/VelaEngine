@@ -58,7 +58,7 @@ pub fn far_every() -> u64 {
 pub fn skip_far(cascade: usize) -> bool {
     let n = far_every();
     // Stagger: cascade 2 on even phases, cascade 3 on odd phases.
-    n > 1 && cascade >= 2 && (FRAME.load(Ordering::Relaxed) + cascade as u64) % n != 0
+    n > 1 && cascade >= 2 && !(FRAME.load(Ordering::Relaxed) + cascade as u64).is_multiple_of(n)
 }
 
 pub fn dump_path() -> Option<&'static str> {

@@ -155,6 +155,7 @@ impl LitRenderer {
         };
 
         let mut lit = LitFrameUniform {
+            environment: [s.fog_density, s.surface_grain, 0., 0.],
             clip: clip.to_cols_array_2d(),
             inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],

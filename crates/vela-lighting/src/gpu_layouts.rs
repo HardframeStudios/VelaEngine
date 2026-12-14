@@ -151,6 +151,7 @@ pub struct LitFrameUniform {
     pub z_params: [f32; 4],
     pub grid_dims: [u32; 4],
     pub flags: [u32; 4],
+    pub environment: [f32; 4],
 }
 
 #[repr(C)]

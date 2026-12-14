@@ -167,9 +167,9 @@ pub fn apply_mesh_edits(scene: &mut Scene, targets: &[Object], tick: u32) {
 }
 
 pub fn reset_pose(demo: &mut GardenDemo) {
-    demo.cam_pos = Vec3::new(-12.6, 5.5, 17.6);
-    demo.yaw = -0.52;
-    demo.pitch = -0.12;
+    demo.cam_pos = super::world::START;
+    demo.yaw = 0.;
+    demo.pitch = -0.04;
     demo.world.time = 0.0;
     demo.paused = true;
     demo.last = None;

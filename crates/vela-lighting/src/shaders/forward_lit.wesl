@@ -54,6 +54,7 @@ struct LitFrame {
     z_params: vec4f,      // b, o, s, 0
     grid_dims: vec4u,     // tiles_x, tiles_y, z_slices, pixel_shift
     flags: vec4u,         // stage_mask, cascade_count, debug_view, cache_hit_mask
+    environment: vec4f, // fog density, surface grain, reserved, reserved
 }
 
 struct GpuLocalLight {
@@ -102,6 +103,7 @@ struct LitVsOut {
     @location(1) n: vec3f,
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
+    @location(4) object_p: vec3f,
 }
 
 struct LitFsIn {
@@ -110,6 +112,7 @@ struct LitFsIn {
     @location(1) n: vec3f,
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
+    @location(4) object_p: vec3f,
 }
 
 @vertex fn vertex(i: Input) -> LitVsOut {
@@ -120,7 +123,7 @@ struct LitFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow, p4.xyz);
 }
 
 @vertex fn vertex_virtual(@builtin(vertex_index) vid: u32) -> LitVsOut {
@@ -162,7 +165,7 @@ struct LitFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow, p4.xyz);
 }
 
 fn select_cascade(view_depth: f32, count: u32) -> u32 {
@@ -349,7 +352,26 @@ fn heatmap_color(norm: f32) -> vec3f {
 // One visible point, whatever produced it: a rasterized mesh or cluster today,
 // a visibility-buffer resolve later. `ng` is the unnormalized geometric normal
 // (zero when unknown) and `pixel` the framebuffer position of the point.
+fn grain_hash(p: vec3f) -> f32 {
+    let a = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    let b = a + dot(a, a.yzx + vec3f(33.33));
+    return fract((b.x + b.y) * b.z);
+}
+
+fn grain_noise(p: vec3f) -> f32 {
+    let cell = floor(p);
+    let u = smoothstep(vec3f(0.0), vec3f(1.0), fract(p));
+    let dx = vec3f(1.0, 0.0, 0.0);
+    let dy = dx.zxy;
+    let dz = dx.yzx;
+    let l = mix(vec4f(grain_hash(cell), grain_hash(cell+dy), grain_hash(cell+dz), grain_hash(cell+dy+dz)),
+                vec4f(grain_hash(cell+dx), grain_hash(cell+dx+dy), grain_hash(cell+dx+dz), grain_hash(cell+dx+dy+dz)), u.x);
+    let m = mix(l.xz, l.yw, u.y);
+    return mix(m.x, m.y, u.z);
+}
+
 struct Surface {
+    object_p: vec3f,
     p: vec3f,
     n: vec3f,
     ng: vec3f,
@@ -359,7 +381,7 @@ struct Surface {
 }
 
 @fragment fn fragment(i: LitFsIn) -> @location(0) vec4f {
-    return shade(Surface(i.p, i.n, cross(dpdx(i.p), dpdy(i.p)), i.base, i.glow, i.clip.xy));
+    return shade(Surface(i.object_p, i.p, i.n, cross(dpdx(i.p), dpdy(i.p)), i.base, i.glow, i.clip.xy));
 }
 
 // All lighting of one surface point: sun with cascaded and contact shadows,
@@ -381,7 +403,16 @@ fn shade(i: Surface) -> vec4f {
     let view_depth = max(dot(frame.view_z_row, vec4f(i.p, 1.0)), 0.001);
 
     let f0 = mix(vec3f(0.04), i.base.rgb, metal);
-    let albedo = i.base.rgb * (1.0 - metal);
+    var albedo = i.base.rgb * (1.0 - metal);
+    if frame.environment.y > 0.0 && cam_dist < 28.0 {
+        let weight = saturate(frame.environment.y) * smoothstep(0.55,0.9,rough) * (1.0-smoothstep(12.0,28.0,cam_dist));
+        let p = i.object_p * vec3f(1.0, 0.15 + 0.85*abs(n.y), 1.0);
+        let coarse = grain_noise(p*4.0);
+        let ridges = grain_noise(p*27.0 + vec3f(coarse));
+        let fine = grain_noise(p*114.0);
+        let grain = clamp(0.93 + (coarse-0.5)*0.92 + (ridges-0.5)*1.32 + (fine-0.5)*1.1, 0.13, 1.95);
+        albedo *= mix(1.0,grain,weight);
+    }
 
     let csm = evaluate_csm(i.p, n, nl, view_depth, cam_dist);
     var sun_vis = csm.x;
@@ -468,6 +499,10 @@ fn shade(i: Surface) -> vec4f {
     let indirect_total = indirect_diff + indirect_spec;
     var hdr = i.glow.rgb + indirect_total + direct_total;
 
+    if frame.environment.x > 0.0 {
+        let optical_depth = cam_dist * frame.environment.x;
+        hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
+    }
     let debug_mode = frame.flags.z;
     if debug_mode == DEBUG_CASCADES {
         let tint = cascade_color(cascade_idx);
@@ -529,6 +564,11 @@ fn shade(i: Surface) -> vec4f {
 
     // `n` was already oriented against `ng = cross(dpdx(p), dpdy(p))` in `prepass_fs`,
     // so passing `ng = n` preserves smooth grazing silhouette normals without double-flipping.
-    let hdr = shade(Surface(world_p, n, n, inst.base, inst.glow, clip_pos.xy));
+    let rel = world_p - vec3f(inst.a.w, inst.b.w, inst.c.w);
+    let x = cross(inst.b.xyz, inst.c.xyz);
+    let y = cross(inst.c.xyz, inst.a.xyz);
+    let z = cross(inst.a.xyz, inst.b.xyz);
+    let object_p = (rel.x*x + rel.y*y + rel.z*z) / dot(inst.a.xyz,x);
+    let hdr = shade(Surface(object_p, world_p, n, n, inst.base, inst.glow, clip_pos.xy));
     return vec4f(tonemap(hdr.rgb * frame.eye.w), 1.0);
 }

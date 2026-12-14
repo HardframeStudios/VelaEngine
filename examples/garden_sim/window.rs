@@ -27,6 +27,8 @@ pub struct Session {
     pub demo: GardenDemo,
     pub report: Instant,
     pub rendered: u32,
+    pub dragging: bool,
+    pub cursor: Option<(f32, f32)>,
 }
 
 impl Session {
@@ -36,7 +38,7 @@ impl Session {
                 Window::default_attributes()
                     .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
                     .with_title(
-                        "Vela · Garden Lighting Benchmark | 1-6: Stages | M: DebugView | WASD/Arrows | Q/E: Sun | [/]: Lights | -/=: Meshes",
+                        "Vela · Garden · Wildwood | WASD move | Space fly | Drag to look | Q/E sun | H HUD",
                     ),
             )?,
         );
@@ -73,6 +75,8 @@ impl Session {
             demo,
             report: Instant::now(),
             rendered: 0,
+            dragging: false,
+            cursor: None,
         })
     }
 
@@ -128,21 +132,11 @@ impl Session {
         let d = &mut self.demo;
         match key {
             Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => d.yaw -= 0.06,
-            Key::Named(NamedKey::ArrowRight) => d.yaw += 0.06,
-            Key::Named(NamedKey::ArrowUp) => d.pitch = (d.pitch + 0.04).min(1.2),
-            Key::Named(NamedKey::ArrowDown) => d.pitch = (d.pitch - 0.04).max(-1.2),
             Key::Named(NamedKey::Tab) if !repeat => {
                 d.settings.debug_view = d.settings.debug_view.next();
             }
-            Key::Named(NamedKey::Space) if !repeat => d.paused = !d.paused,
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "w" => d.move_camera(2.2, 0.0, 0.0),
-                "s" => d.move_camera(-2.2, 0.0, 0.0),
-                "a" => d.move_camera(0.0, -2.2, 0.0),
-                "d" => d.move_camera(0.0, 2.2, 0.0),
-                "r" => d.move_camera(0.0, 0.0, 1.5),
-                "f" => d.move_camera(0.0, 0.0, -1.5),
+                "p" if !repeat => d.paused = !d.paused,
                 "q" => d.rotate_sun(-0.08),
                 "e" => d.rotate_sun(0.08),
                 _ if repeat => {}
@@ -224,7 +218,41 @@ impl ApplicationHandler for Host {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+            WindowEvent::Focused(false) => {
+                s.demo.keys.fill(false);
+                s.dragging = false;
+                s.cursor = None;
+            }
+            WindowEvent::MouseInput {
+                button: vela::winit::event::MouseButton::Left,
+                state,
+                ..
+            } => s.dragging = state.is_pressed(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                if let Some((u, v)) = s.cursor.replace((x, y))
+                    && s.dragging
+                {
+                    s.demo.yaw -= (x - u) * 0.004;
+                    s.demo.pitch = (s.demo.pitch - (y - v) * 0.004).clamp(-1.48, 1.48);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                use vela::winit::keyboard::{KeyCode::*, PhysicalKey};
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(i) = [
+                        KeyW, KeyS, KeyA, KeyD, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown,
+                        ShiftLeft,
+                    ]
+                    .iter()
+                    .position(|k| *k == code)
+                {
+                    s.demo.keys[i] = event.state.is_pressed();
+                    return;
+                }
+                if !event.state.is_pressed() {
+                    return;
+                }
                 s.key(events, event.logical_key, event.repeat)
             }
             WindowEvent::RedrawRequested => {

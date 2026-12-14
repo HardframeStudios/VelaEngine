@@ -1,15 +1,12 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
-//! UE-scale multi-stage lighting stress benchmark showcasing Stages 1-6:
-//! CSM + texel snapping + tangential normal offset + 4-tap bilinear tent PCF,
-//! Dual-state Static/Movable shadow caching, HDR direct/indirect split,
-//! Cosine-domain GTAO + World Bent Normals, Early-out Contact Shadows,
-//! and 64-lane Cooperative Forward+ Clustered Local Lights.
-
+//! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
 #[path = "garden_sim/bench.rs"]
 pub mod bench;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
+#[path = "garden_sim/flora.rs"]
+pub mod flora;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -74,10 +71,10 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            scale: 1,
+            scale: 2,
             lights: 1024,
             cascades: 4,
-            shadow_size: 2048,
+            shadow_size: 4096,
             warmup: 30,
             clustered: false,
             cluster_triangles: 64,
@@ -197,6 +194,8 @@ pub struct GardenDemo {
     pub yaw: f32,
     pub pitch: f32,
     pub paused: bool,
+    pub keys: [bool; 10],
+    pub altitude: f32,
     pub last: Option<Instant>,
     pub time: Time,
     pub present_label: String,
@@ -213,7 +212,11 @@ impl GardenDemo {
         height: u32,
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
-        let mut settings = LightingSettings::default();
+        let mut settings = LightingSettings {
+            fog_density: 0.029,
+            surface_grain: 1.,
+            ..Default::default()
+        };
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
         settings.clustered_shadows = opts.clustered_shadows;
@@ -243,10 +246,12 @@ impl GardenDemo {
             view,
             settings,
             frames: FrameTimes::default(),
-            cam_pos: Vec3::new(-12.6, 5.5, 17.6),
-            yaw: -0.52,
-            pitch: -0.12,
+            cam_pos: world::START,
+            yaw: 0.,
+            pitch: -0.04,
             paused,
+            keys: [false; 10],
+            altitude: 0.,
             last: None,
             time: Time::default(),
             present_label: "Headless".into(),
@@ -280,7 +285,10 @@ impl GardenDemo {
         let fwd = Vec3::new(-sy, 0.0, -cy);
         let rgt = Vec3::new(cy, 0.0, -sy);
         self.cam_pos += fwd * forward + rgt * right + Vec3::Y * up;
-        self.cam_pos.y = self.cam_pos.y.max(1.8);
+        self.cam_pos.y = self
+            .cam_pos
+            .y
+            .max(world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y);
     }
 
     pub fn rotate_sun(&mut self, delta: f32) {
@@ -341,6 +349,20 @@ impl GardenDemo {
         } else {
             wall.as_secs_f32().clamp(0.0, 0.05)
         };
+        let seconds = wall.as_secs_f32().min(0.1);
+        let k = self.keys.map(|b| if b { 1.0_f32 } else { 0. });
+        self.yaw += (k[5] - k[6]) * seconds * 1.65;
+        self.pitch = (self.pitch + (k[7] - k[8]) * seconds * 1.3).clamp(-1.48, 1.48);
+        if !self.opts.headless {
+            let speed = seconds * (5. + k[9] * 12.);
+            self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
+            self.move_camera((k[0] - k[1]) * speed, (k[3] - k[2]) * speed, 0.);
+            self.cam_pos.y =
+                world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y + self.altitude;
+        }
+        if world::stream(&mut self.world, self.cam_pos)? {
+            self.extractor.invalidate_static_shadows();
+        }
         if dt > 0.0 {
             self.time.tick += 1;
             step_world(&mut self.world, dt, self.opts.sun_move);
@@ -523,7 +545,7 @@ impl GardenDemo {
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
             self.settings.debug_view.label(),
         );
-        let line5 = "Keys: 1-6 stages | M view | WASD/Arrows move | Q/E sun | [/] lights | -/= meshes | V vsync";
+        let line5 = "WASD move | Space fly / release land | Shift fast | Arrows look | Q/E sun | P pause | H HUD";
         let max_px = [
             (1.25_f32, line1.as_str()),
             (1.2, line2.as_str()),

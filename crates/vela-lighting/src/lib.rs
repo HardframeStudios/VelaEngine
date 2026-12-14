@@ -317,6 +317,10 @@ pub struct LightingTelemetry {
 /// Composable runtime settings for all enabled lighting stages.
 #[derive(Clone, Copy, Debug)]
 pub struct LightingSettings {
+    /// Gaussian distance fog in inverse world units, tinted by the sky. Zero disables it.
+    pub fog_density: f32,
+    /// Strength of fine object-space mottling on rough surfaces (0..1).
+    pub surface_grain: f32,
     pub stages: u32,
     pub debug_view: DebugView,
     pub exposure: f32,
@@ -339,6 +343,8 @@ pub struct LightingSettings {
 impl Default for LightingSettings {
     fn default() -> Self {
         Self {
+            fog_density: 0.0,
+            surface_grain: 0.,
             stages: Self::compiled_stage_mask(),
             debug_view: DebugView::Lit,
             exposure: 1.0,

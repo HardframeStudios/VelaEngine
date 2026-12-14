@@ -22,13 +22,22 @@
 | `devtools` | Optional `vela-devtools` loopback inspector (`127.0.0.1:53353`) + stateless JSON-RPC 2.0 MCP (`/mcp`). |
 
 
-## Garden Lighting Benchmark
+## Garden · Wildwood
+
+Explore a procedurally seeded forest with a moving 14×14 grid of 12 m plots.
+WASD moves, left Shift accelerates, and holding Space climbs up to 36 m above eye level.
+Release Space to land. Drag with the left mouse button or use the arrow keys to look around.
+Q/E rotates the sun, P pauses animation and H hides the HUD.
+
+The default stress preset uses four 4096² shadow cascades and uncapped presentation.
+Use `--scale 0 --shadow-size 2048` for lighter ground cover and smaller shadows.
+Earlier sanctuary benchmark results use different geometry and camera settings.
 
 ```sh
-cargo run --release --example garden                                             # 55k+ meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden                                             # ~47k meshes, 1,024 local lights + DevTools/MCP
 cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline
-cargo run --release --example garden -- --scale 2 --lights 4096                  # 110k+ meshes, 4,096 Forward+ lights
+cargo run --release --example garden -- --scale 2 --lights 4096                  # Dense ground cover, 4,096 Forward+ lights
 ```
 

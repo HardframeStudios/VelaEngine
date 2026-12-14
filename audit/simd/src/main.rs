@@ -12,6 +12,8 @@ mod fma;
 mod parity;
 mod rcp;
 mod splat_fix;
+mod thresholds;
+mod xcrate;
 
 /// Deterministic xorshift64* generator: same inputs on every run and every level.
 pub struct Rng(pub u64);
@@ -115,6 +117,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             sum += std::thread::available_parallelism().map_or(1, |p| p.get());
         }
         println!("available_parallelism x100 = {sum}");
+    }
+    if all || probe == "threshold" {
+        thresholds::run()?;
+    }
+    if all || probe == "xcrate" {
+        xcrate::run()?;
     }
     if all || probe == "splat" {
         splat_fix::run()?;

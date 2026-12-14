@@ -32,6 +32,9 @@ pub struct WorldStats {
 }
 
 pub struct GardenWorld {
+    pub dag_groups: usize,
+    pub dag_levels: u16,
+    pub virtualized: bool,
     pub scene: Scene,
     pub camera: Object,
     pub sun: SunLight,
@@ -132,6 +135,7 @@ pub struct Plant {
 }
 pub struct Plot {
     pub tile: Object,
+    pub rock: Object,
     pub distant: [Object; 8],
     pub litter: Object,
     pub cell: [i32; 2],
@@ -169,6 +173,18 @@ impl Plot {
         let mut rng = Rng(((x as u64).wrapping_mul(0x9e3779b97f4a7c15)
             ^ (z as u64).wrapping_mul(0xbf58476d1ce4e5b9))
             ^ 0xcafe8877);
+        let mut rock_seed = Rng(rng.0 ^ 0x92be);
+        let mut rock = origin + Vec3::new(rock_seed.range(2., 10.), 0., rock_seed.range(2., 10.));
+        let scale = rock_seed.range(0.42, 1.32);
+        let trail = 1.6 * (rock.z * 0.32).sin();
+        if (rock.x - trail).abs() < 3.2 {
+            rock.x = trail + (rock.x - trail).signum() * 3.2;
+        }
+        rock.y = height(rock.x, rock.z);
+        let tr = scene.transform_mut(self.rock)?;
+        tr.position = rock;
+        tr.scale = Vec3::new(1.0, rock_seed.range(0.5, 1.15), rock_seed.range(0.67, 1.3)) * scale;
+        tr.rotation = Quat::from_rotation_y(rock_seed.f32() * TAU);
         // Stones come last. Keep their clusters clear of fungi and ant nests,
         // without changing the seed sequence for the rest of the plot.
         let mut protected = [(Vec3::ZERO, 0.); 4];
@@ -247,6 +263,24 @@ pub fn stream(world: &mut GardenWorld, eye: Vec3) -> Result<bool> {
     world.center = center;
     Ok(true)
 }
+/// Keep the material and mesh handles stable between benchmark rows, including
+/// the RNG state following tree generation so the undergrowth stays identical.
+pub fn tree_library(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Vec<Mesh>>> {
+    static TREES: std::sync::OnceLock<(Vec<Vec<Mesh>>, u64)> = std::sync::OnceLock::new();
+    let cache = cluster == Some(vela::clusters::CLUSTER_TRIANGLES);
+    if cache && let Some((trees, next)) = TREES.get() {
+        rng.0 = *next;
+        return Ok(trees.clone());
+    }
+    let mut trees = Vec::with_capacity(12);
+    for i in 0..12 {
+        trees.push(tree(i, rng, cluster)?);
+    }
+    if cache {
+        TREES.get_or_init(|| (trees.clone(), rng.0));
+    }
+    Ok(trees)
+}
 pub fn build_world_with(
     preset_index: usize,
     light_count: usize,
@@ -258,10 +292,17 @@ pub fn build_world_with(
     let count = (SIDE * SIDE) as usize;
     scene.reserve(count * (patches + 88) + light_count + 3);
     let mut rng = Rng(0xbad5eed);
-    let mut trees = Vec::with_capacity(12);
-    for i in 0..12 {
-        trees.push(tree(i, &mut rng, cluster)?);
+    let bedrock = super::bedrock::Bedrock::shared(cluster)?;
+    let trees = tree_library(&mut rng, cluster)?;
+    let mut dag_groups = bedrock.groups;
+    let mut dag_levels = bedrock.levels;
+    for tree in &trees {
+        if let Some(dag) = tree[0].geometry.dag() {
+            dag_groups += dag.groups.len();
+            dag_levels = dag_levels.max(dag.max_lod + 1);
+        }
     }
+    let cluster = None;
     let mut grass_types = Vec::with_capacity(6);
     for (i, col) in [
         [0.08, 0.17, 0.017],
@@ -277,22 +318,6 @@ pub fn build_world_with(
         grass_types.push(grass(&mut rng, i >= 4).mesh(col, cluster)?.as_static());
     }
     let debris = debris(&mut rng, cluster)?;
-    let mut floors = Vec::with_capacity(4);
-    for i in 0..4 {
-        let g = ground((i % 2) as f32 * SIZE, (i / 2) as f32 * SIZE)?;
-        floors.push(
-            Mesh::new(
-                maybe_cluster(g, cluster)?,
-                Material {
-                    color: Vec3::new(0.151, 0.088, 0.039),
-                    metalness: 0.,
-                    roughness: 1.,
-                    emissive: Vec3::ZERO,
-                },
-            )
-            .as_static(),
-        );
-    }
     // Leaf litter follows the same four terrain quadrants as the ground.
     let mut litter = Vec::with_capacity(4);
     let mut seeds = Rng(0x71ee);
@@ -324,7 +349,7 @@ pub fn build_world_with(
     for x in -SIDE / 2..SIDE / 2 {
         for z in -SIDE / 2..SIDE / 2 {
             let quadrant = (x.rem_euclid(2) + 2 * z.rem_euclid(2)) as usize;
-            let floor = &floors[quadrant];
+            let (floor, stone) = &bedrock.surfaces[quadrant];
             let leaves = scene
                 .add("fallen leaves")
                 .with(litter[quadrant].clone())
@@ -332,6 +357,7 @@ pub fn build_world_with(
             let tile = scene.add("humus").with(floor.clone()).id();
             let mut plot = Plot {
                 tile,
+                rock: scene.add("granite").with(stone.clone()).id(),
                 distant: std::array::from_fn(|_| {
                     let index = (plots.len() * 17) % groves.len();
                     scene.add("distant trees").with(groves[index].clone()).id()
@@ -382,7 +408,7 @@ pub fn build_world_with(
                     }
                 }
             }
-            stats.static_meshes += 10
+            stats.static_meshes += 11
                 + plot
                     .plants
                     .iter()
@@ -442,6 +468,9 @@ pub fn build_world_with(
     place_sun(&mut scene, sun_object, &sun);
     scene.update_world();
     Ok(GardenWorld {
+        dag_groups,
+        dag_levels,
+        virtualized: bedrock.groups > 0,
         scene,
         camera,
         sun,
@@ -468,8 +497,9 @@ pub fn step_world(world: &mut GardenWorld, dt: f32, move_sun: bool) {
                 * (a.sin() + 0.43 * (a * 2.35).sin() + 0.57 * (t * 0.72 + tree.phase * 0.35).cos());
             for (i, &id) in tree.parts.iter().enumerate() {
                 if let Ok(tr) = world.scene.transform_mut(id) {
-                    tr.rotation = Quat::from_rotation_z(bend * (1. + (i % 3) as f32 * 0.13))
-                        * Quat::from_rotation_x(0.45 * tree.sway * (a * 1.43).cos())
+                    tr.rotation = Quat::from_rotation_z(
+                        bend * (1. + if i < 3 { i as f32 * 0.13 } else { 0. }),
+                    ) * Quat::from_rotation_x(0.45 * tree.sway * (a * 1.43).cos())
                         * tree.yaw;
                 }
             }

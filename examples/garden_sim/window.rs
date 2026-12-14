@@ -204,6 +204,25 @@ impl Session {
                 "6" => {
                     d.settings.toggle_stage(STAGE_CLUSTERED_LIGHTS);
                 }
+                "c" => {
+                    if let Err(err) = d.toggle_geometry() {
+                        eprintln!("Geometry switch failed: {err}");
+                    }
+                }
+                "o" => {
+                    d.opts.occlusion = !d.opts.occlusion;
+                    d.set_occlusion(d.opts.occlusion);
+                }
+                "t" => d.opts.sun_move = !d.opts.sun_move,
+                "g" => {
+                    use vela::lighting::DebugView;
+                    d.settings.debug_view = if d.settings.debug_view == DebugView::GeometryClusters
+                    {
+                        DebugView::Lit
+                    } else {
+                        DebugView::GeometryClusters
+                    };
+                }
                 "m" => d.settings.debug_view = d.settings.debug_view.next(),
                 "h" => d.opts.hud = !d.opts.hud,
                 "b" => println!("{}", d.status),

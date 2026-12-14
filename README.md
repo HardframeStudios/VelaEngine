@@ -32,12 +32,26 @@ at the centre of the view. WASD or Space cancels the walk. Esc releases the mous
 then Esc exits. Dragging and arrow keys also work without capture.
 Q/E rotates the sun, P pauses animation and H hides the HUD.
 
-The default stress preset uses four 4096² shadow cascades and uncapped presentation.
+The default preset runs GPU virtual geometry on the terrain, granite and trunks.
+Leaves, twigs and grass stay instanced to preserve thin silhouettes. It uses
+four 4096² shadow cascades, two-pass Hi-Z occlusion and uncapped presentation.
+
+- Press `P` to freeze the wind. Press `G` to see the actual visible geometry clusters
+  in colour against grey whole meshes. Move toward a trunk to inspect refinement.
+- Press `C` to compare against whole meshes and `O` to toggle Hi-Z. The HUD shows
+  asset LOD depth, submitted DAG tiles and occlusion counters. The CPU triangle
+  count excludes GPU cut selection.
+- Press `G` again for lighting, `T` to orbit the sun and `M` to cycle cascades,
+  shadow cache, direct/indirect light, ambient occlusion and other debug views.
+- For a reproducible cluster view run `cargo run --release --example garden -- --headless --frozen --show-clusters --output /tmp/clusters.ppm`.
+  Use `--whole` for the whole-mesh baseline and `--no-occlusion` to disable Hi-Z.
+
+
 Use `--scale 0 --shadow-size 2048` for lighter ground cover and smaller shadows.
 Earlier sanctuary benchmark results use different geometry and camera settings.
 
 ```sh
-cargo run --release --example garden                                             # ~51k meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden                                             # ~53k meshes, 1,024 local lights + DevTools/MCP
 cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline

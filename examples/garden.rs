@@ -1,6 +1,8 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
+#[path = "garden_sim/bedrock.rs"]
+pub mod bedrock;
 #[path = "garden_sim/bench.rs"]
 pub mod bench;
 #[path = "garden_sim/devtools.rs"]
@@ -48,6 +50,7 @@ pub struct Options {
     pub shadow_size: u32,
     pub warmup: u32,
     pub clustered: bool,
+    pub show_clusters: bool,
     pub cluster_triangles: u32,
     pub clustered_shadows: bool,
     pub shadows: bool,
@@ -78,11 +81,12 @@ impl Default for Options {
             cascades: 4,
             shadow_size: 4096,
             warmup: 30,
-            clustered: false,
-            cluster_triangles: 64,
-            clustered_shadows: false,
+            clustered: true,
+            show_clusters: false,
+            cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
+            clustered_shadows: true,
             shadows: true,
-            occlusion: false,
+            occlusion: true,
             retained_table: true,
             single: false,
             micro: false,
@@ -149,8 +153,9 @@ pub fn parse_args() -> Result<Options> {
             "--json" => o.json = Some(it.next().context("--json requires path")?),
             "--compare" => o.compare = Some(it.next().context("--compare requires path")?),
             "--port" => o.port = Some(it.next().context("--port requires port")?.parse()?),
-            "--clusters" => o.clustered = true,
-            "--no-clusters" => o.clustered = false,
+            "--show-clusters" => o.show_clusters = true,
+            "--clusters" | "--virtual-dag" => o.clustered = true,
+            "--no-clusters" | "--whole" => o.clustered = false,
             "--clustered-shadows" => o.clustered_shadows = true,
             "--no-clustered-shadows" => o.clustered_shadows = false,
             "--shadows" => o.shadows = true,
@@ -220,6 +225,9 @@ impl GardenDemo {
             surface_grain: 1.,
             ..Default::default()
         };
+        if opts.show_clusters {
+            settings.debug_view = vela::lighting::DebugView::GeometryClusters;
+        }
         settings.csm.max_distance = 108.;
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
@@ -227,6 +235,7 @@ impl GardenDemo {
         settings.set_stage(STAGE_CSM, opts.shadows);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
+        pipeline.reserve_dag_leaves = true;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
         let hud = Hud::new(&device, format);
         let world = build_world_with(
@@ -273,6 +282,29 @@ impl GardenDemo {
             self.opts.lights,
             self.opts.clustered.then_some(self.opts.cluster_triangles),
         )?;
+        self.extractor.invalidate_static_shadows();
+        Ok(())
+    }
+
+    pub fn toggle_geometry(&mut self) -> Result<()> {
+        let on = !self.world.virtualized;
+        self.opts.clustered = on;
+        if on && self.world.dag_groups == 0 {
+            return self.rebuild_world(self.opts.scale, self.opts.lights);
+        }
+        for plot in &self.world.plots {
+            let stems = plot
+                .plants
+                .iter()
+                .take_while(|p| p.sway > 0.)
+                .map(|p| p.parts[0]);
+            for id in [plot.tile, plot.rock].into_iter().chain(stems) {
+                if let Some(mesh) = self.world.scene.get_mut::<Mesh>(id) {
+                    mesh.use_clusters = on;
+                }
+            }
+        }
+        self.world.virtualized = on;
         self.extractor.invalidate_static_shadows();
         Ok(())
     }
@@ -505,7 +537,7 @@ impl GardenDemo {
         self.status.clear();
         let _ = write!(
             self.status,
-            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/lit/ton {}/{}/{}/{}/{}/{}/{}",
+            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B cpu tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/lit/ton {}/{}/{}/{}/{}/{}/{}",
             PRESETS[self.world.preset_index].name,
             sum.fps,
             sum.mean_ms,
@@ -528,6 +560,35 @@ impl GardenDemo {
             fmt_ms(tm.contact_ms),
             fmt_ms(tm.lighting_ms),
             fmt_ms(tm.tonemap_ms),
+        );
+        let mut status = std::mem::take(&mut self.status);
+        status.push_str(" | ");
+        self.geometry_status(&mut status);
+        self.status = status;
+    }
+
+    pub fn geometry_status(&self, out: &mut String) {
+        let t = self.extractor.telemetry.occlusion;
+        let mode = if !self.world.virtualized {
+            "WHOLE"
+        } else if self.view.gpu_clusters {
+            "GPU DAG"
+        } else {
+            "CPU clusters"
+        };
+        let hiz = self.view.gpu_clusters
+            && self.pipeline.renderer.occlusion.is_some()
+            && self.settings.stage_enabled(STAGE_HDR);
+        let _ = write!(
+            out,
+            "{} | {} LODs | {} asset groups | {} view tiles | Hi-Z {} | skipped {}/{}",
+            mode,
+            self.world.dag_levels,
+            self.world.dag_groups,
+            self.pipeline.color.total_dag_tiles,
+            if hiz { "ON" } else { "OFF" },
+            t.skipped,
+            t.candidates
         );
     }
 
@@ -554,7 +615,7 @@ impl GardenDemo {
             extract_ms,
         );
         let line2 = format!(
-            "MESHES {}/{}  CULL {} sync {} up {}K  TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
+            "MESHES {}/{}  CULL {} sync {} up {}K  CPU TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
             self.view.instances().len(),
             st.considered,
             vela::simd::level().name(),
@@ -588,19 +649,22 @@ impl GardenDemo {
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
             self.settings.debug_view.label(),
         );
-        let line5 = "Click capture / walk | Esc release | WASD move | Space fly | Shift fast | Q/E sun | H HUD";
+        let line5 = "C geometry | G clusters | O Hi-Z | M lighting | T sun orbit | Q/E sun | WASD move | Space fly | H HUD";
+        let mut geometry = String::with_capacity(128);
+        self.geometry_status(&mut geometry);
         let max_px = [
             (1.25_f32, line1.as_str()),
             (1.2, line2.as_str()),
             (1.2, line3.as_str()),
             (1.15, line4.as_str()),
             (1.1, line5),
+            (1.1, geometry.as_str()),
         ]
         .into_iter()
         .map(|(scale, text)| text.chars().count() as f32 * scale * 8.0)
         .fold(0.0_f32, f32::max);
         let box_w = (max_px + 20.0).min(width.saturating_sub(24) as f32);
-        self.hud.rect([12.0, 12.0, box_w, 122.0], [8, 12, 22, 200]);
+        self.hud.rect([12.0, 12.0, box_w, 140.0], [8, 12, 22, 200]);
         self.hud
             .text([22.0, 22.0], 1.25, [245, 250, 255, 255], &line1);
         self.hud
@@ -610,7 +674,9 @@ impl GardenDemo {
         self.hud
             .text([22.0, 82.0], 1.15, [255, 220, 145, 255], &line4);
         self.hud
-            .text([22.0, 102.0], 1.1, [175, 190, 215, 255], line5);
+            .text([22.0, 102.0], 1.1, [140, 234, 237, 255], &geometry);
+        self.hud
+            .text([22.0, 122.0], 1.1, [175, 190, 215, 255], line5);
     }
 }
 

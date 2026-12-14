@@ -276,7 +276,7 @@ impl LitRenderer {
         if hdr_on {
             let pu = PrepassUniform {
                 clip: clip.to_cols_array_2d(),
-                eye: cam.eye.extend(0.0).to_array(),
+                eye: cam.eye.extend(s.debug_view.as_u32() as f32).to_array(),
                 parallel: parallel_vec,
             };
             queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));

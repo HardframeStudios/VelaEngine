@@ -100,10 +100,11 @@ pub enum DebugView {
     BentNormals = 6,
     ContactShadows = 7,
     LightClusters = 8,
+    GeometryClusters = 9,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Lit,
         Self::Cascades,
         Self::CacheStatus,
@@ -113,6 +114,7 @@ impl DebugView {
         Self::BentNormals,
         Self::ContactShadows,
         Self::LightClusters,
+        Self::GeometryClusters,
     ];
 
     pub fn next(self) -> Self {
@@ -135,6 +137,7 @@ impl DebugView {
             Self::BentNormals => "World Bent Normals",
             Self::ContactShadows => "Contact Shadows",
             Self::LightClusters => "Forward+ Light Clusters",
+            Self::GeometryClusters => "Geometry clusters",
         }
     }
 }

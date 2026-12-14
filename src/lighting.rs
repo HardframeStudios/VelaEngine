@@ -39,6 +39,9 @@ pub struct LightingPipeline {
     pub bound_instances: u64,
     /// Bytes written to the instance buffer during the last `prepare`.
     pub uploaded_bytes: u64,
+    /// Reserve the full submitted DAG leaf cut for each pass, within device limits.
+    /// Useful for dense instancing where fixed scratch budgets can truncate draws.
+    pub reserve_dag_leaves: bool,
     pub color: Stream,
     #[cfg(feature = "csm")]
     pub static_streams: [Stream; csm::MAX_CASCADES],
@@ -110,6 +113,7 @@ impl LightingPipeline {
             uploaded_bytes: 0,
             renderer,
             scene_gpu,
+            reserve_dag_leaves: false,
             color: Stream::default(),
             #[cfg(feature = "csm")]
             static_streams: std::array::from_fn(|_| Stream::default()),
@@ -437,6 +441,11 @@ impl LightingPipeline {
             occ.pyramid.resize(&device, extent);
         }
 
+        let (cluster_budget, color_budget, shadow_budget) = if self.reserve_dag_leaves {
+            (u32::MAX, u32::MAX, u32::MAX)
+        } else {
+            (65_536, 2_097_152, 1_048_576)
+        };
         if self.renderer.supports_gpu_cull {
             let pool_ref = gpu::GpuClusterPoolRef {
                 vertices: &gpu.pool.vertices,
@@ -486,8 +495,8 @@ impl LightingPipeline {
                         jobs: &self.color.dag_jobs,
                         total_tiles: self.color.total_dag_tiles,
                         total_groups: self.color.total_dag_groups,
-                        max_cut_clusters: self.color.max_dag_cut_clusters.min(65_536),
-                        max_cut_tris: self.color.max_dag_cut_tris.min(2_097_152),
+                        max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
+                        max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
                     },
                     cam: frame_cam,
                     pyramid: pyr_ref,
@@ -568,10 +577,10 @@ impl LightingPipeline {
                                                     .total_dag_groups,
                                                 max_cut_clusters: self.static_streams[i]
                                                     .max_dag_cut_clusters
-                                                    .min(65_536),
+                                                    .min(cluster_budget),
                                                 max_cut_tris: self.static_streams[i]
                                                     .max_dag_cut_tris
-                                                    .min(1_048_576),
+                                                    .min(shadow_budget),
                                             },
                                             cam: shd_cam,
                                             pyramid: None,
@@ -617,10 +626,10 @@ impl LightingPipeline {
                                             total_groups: self.movable_streams[i].total_dag_groups,
                                             max_cut_clusters: self.movable_streams[i]
                                                 .max_dag_cut_clusters
-                                                .min(65_536),
+                                                .min(cluster_budget),
                                             max_cut_tris: self.movable_streams[i]
                                                 .max_dag_cut_tris
-                                                .min(1_048_576),
+                                                .min(shadow_budget),
                                         },
                                         cam: shd_cam,
                                         pyramid: None,
@@ -666,10 +675,10 @@ impl LightingPipeline {
                                             total_groups: self.combined_streams[i].total_dag_groups,
                                             max_cut_clusters: self.combined_streams[i]
                                                 .max_dag_cut_clusters
-                                                .min(65_536),
+                                                .min(cluster_budget),
                                             max_cut_tris: self.combined_streams[i]
                                                 .max_dag_cut_tris
-                                                .min(1_048_576),
+                                                .min(shadow_budget),
                                         },
                                         cam: shd_cam,
                                         pyramid: None,

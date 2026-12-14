@@ -10,7 +10,7 @@ import package::common::{
 
 struct PrepassUniform {
     clip: mat4x4f,
-    eye: vec4f,
+    eye: vec4f, // xyz position, w debug view
     parallel: vec4f,
 }
 
@@ -57,7 +57,9 @@ struct PrepassFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
-    let vis_meta = (i.row + 1u) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    // Geometry debug replaces the row payload with 1 for whole meshes or
+    // vertex pool offset + 2 for clusters. The contact flag stays intact.
+    let vis_meta = select(i.row + 1u, 1u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
     return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
 }
 
@@ -93,7 +95,7 @@ struct PrepassFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    let vis_meta = (vis.x + 1u) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    let vis_meta = select(vis.x + 1u, (vis.y & 0x3FFFFFFFu) + 2u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
     return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
 }
 

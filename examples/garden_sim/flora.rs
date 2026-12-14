@@ -112,6 +112,7 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     let fir = kind.is_multiple_of(3);
     let birch = kind % 3 == 1;
     let mut wood = Shape::new(8400);
+    let mut trunk = Shape::new(3840);
     let mut markings = Shape::new(if birch { 4200 } else { 0 });
     let mut leaves = [Shape::new(30000), Shape::new(30000)];
     let h = if fir { 15. } else { 11. };
@@ -129,11 +130,12 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
             let ridge = (angle * 13. + t * 4.).sin() * 0.06 + (angle * 7. - t * 3.).cos() * 0.055;
             let p = stem(t) + dir * radius * (1. + ridge);
             let normal = (dir + radial(angle + 1.57) * ridge * 4.).normalize();
-            wood.vertices.push(Vertex::new(p, normal));
+            trunk.vertices.push(Vertex::new(p, normal));
             if i < 48 {
                 let a = i * sides + j;
                 let b = i * sides + (j + 1) % sides;
-                wood.indices
+                trunk
+                    .indices
                     .extend([a, a + sides, b, b, a + sides, b + sides]);
             }
         }
@@ -237,11 +239,17 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         1 => ([0.12, 0.23, 0.021], [0.34, 0.47, 0.055]),
         _ => ([0.045, 0.14, 0.019], [0.17, 0.32, 0.036]),
     };
-    let mut parts = Vec::with_capacity(3 + usize::from(birch));
+    let mut parts = Vec::with_capacity(4 + usize::from(birch));
+    let mut stem = trunk.mesh(bark, None)?;
+    if let Some(size) = cluster {
+        stem = stem.with_virtual_geometry(size)?;
+    }
+    let cluster = None;
     parts.extend([
-        wood.mesh(bark, cluster)?,
+        stem,
         shade.mesh(dark, cluster)?,
         sun.mesh(light, cluster)?,
+        wood.mesh(bark, cluster)?,
     ]);
     if birch {
         parts.push(markings.mesh([0.082, 0.05, 0.031], cluster)?);

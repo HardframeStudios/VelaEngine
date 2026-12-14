@@ -32,6 +32,7 @@ const DEBUG_GTAO: u32 = 5u;
 const DEBUG_BENT_NORMALS: u32 = 6u;
 const DEBUG_CONTACT_SHADOWS: u32 = 7u;
 const DEBUG_LIGHT_CLUSTERS: u32 = 8u;
+const DEBUG_GEOMETRY_CLUSTERS: u32 = 9u;
 
 struct LitFrame {
     clip: mat4x4f,
@@ -115,6 +116,15 @@ struct LitFsIn {
     @location(4) object_p: vec3f,
 }
 
+// Pool offsets are stable across culling passes, unlike compacted draw slots.
+fn cluster_debug(key: u32, n: vec3f) -> vec4f {
+    let light = 0.38 + 0.62 * max(dot(n, frame.sun.xyz), 0.0);
+    var h = key * 0x9E3779B9u;
+    h = (h ^ (h >> 16u)) * 0x85EBCA6Bu;
+    let rgb = vec3f(vec3u(h, h >> 8u, h >> 16u) & vec3u(255u)) / 255.0;
+    return vec4f(light * select(0.08 + rgb * 0.92, vec3f(0.14), key == 1u), 1.0);
+}
+
 @vertex fn vertex(i: Input) -> LitVsOut {
     let inst = instances[i.row];
     let p4 = vec4f(i.p, 1.0);
@@ -123,7 +133,8 @@ struct LitFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow, p4.xyz);
+    let base = select(inst.base, vec4f(1.0, 0.0, 0.0, 0.0), frame.flags.z == DEBUG_GEOMETRY_CLUSTERS);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz);
 }
 
 @vertex fn vertex_virtual(@builtin(vertex_index) vid: u32) -> LitVsOut {
@@ -165,7 +176,8 @@ struct LitFsIn {
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, inst.base, inst.glow, p4.xyz);
+    let base = select(inst.base, vec4f(f32((vis.y & 0x3FFFFFFFu) + 2u), 0.0, 0.0, 0.0), frame.flags.z == DEBUG_GEOMETRY_CLUSTERS);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz);
 }
 
 fn select_cascade(view_depth: f32, count: u32) -> u32 {
@@ -381,6 +393,9 @@ struct Surface {
 }
 
 @fragment fn fragment(i: LitFsIn) -> @location(0) vec4f {
+    if frame.flags.z == DEBUG_GEOMETRY_CLUSTERS {
+        return cluster_debug(u32(i.base.x), normalize(i.n));
+    }
     return shade(Surface(i.object_p, i.p, i.n, cross(dpdx(i.p), dpdy(i.p)), i.base, i.glow, i.clip.xy));
 }
 
@@ -553,6 +568,9 @@ fn shade(i: Surface) -> vec4f {
     let vis = textureLoad(vis_tex, px, 0);
     if vis.x == 0u {
         discard;
+    }
+    if debug_mode == DEBUG_GEOMETRY_CLUSTERS {
+        return cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
     }
     let row = (vis.x & 0x7FFFFFFFu) - 1u;
     let inst = instances[row];

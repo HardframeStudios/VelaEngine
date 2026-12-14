@@ -129,8 +129,14 @@ impl GardenDevtools {
                     frame.sample.render_ms = gpu_total.unwrap_or(snap.extract_ms);
 
                     frame
-                        .metric("Application", "Garden · UE Stages 1-6 Stress Benchmark")
+                        .metric("Application", "Garden · Wildwood")
                         .metric("Debug view", snap.settings.debug_view.label())
+                        .metric(
+                            "Virtual terrain, granite and trunks",
+                            snap.world.virtualized,
+                        )
+                        .metric("DAG levels", usize::from(snap.world.dag_levels))
+                        .metric("DAG groups", snap.world.dag_groups)
                         .metric("Static meshes", snap.world.stats.static_meshes)
                         .metric("Movable meshes", snap.world.stats.movable_meshes)
                         .metric("Local lights (total)", snap.world.stats.local_lights)

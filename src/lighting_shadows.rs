@@ -381,22 +381,43 @@ pub enum ShadowPageState {
 /// The last frame must draw the fully refined cut before the layer can be
 /// reused. An eviction only requires one refresh. No history textures needed.
 pub fn shadow_page_state(pool: &GeometryPool, stream: &Stream, width: f32) -> ShadowPageState {
-    if stream.clustered_instances.is_empty()
+    if stream.dag_min_errors.is_empty()
         || matches!(pool.policy, crate::streaming::StreamingPolicy::Immediate)
     {
         return ShadowPageState::Stable;
     }
     let now = pool.streamer.frame_counter;
     let mut state = ShadowPageState::Stable;
+    let horizon = if width > 0. {
+        crate::streaming::ADMISSION_FRAMES
+    } else {
+        1
+    };
     for asset in &pool.streamer.assets {
-        let remaining = asset.admitted_frame.filter(|_| width > 0.).map_or(0, |f| {
-            crate::streaming::ADMISSION_FRAMES.saturating_sub(now.wrapping_sub(f))
-        });
-        if (remaining > 0 || asset.changed_frame == now) && stream.keys.contains(&asset.key) {
-            if remaining > 1 {
-                return ShadowPageState::Fading;
+        if now.wrapping_sub(asset.changed_frame) >= horizon {
+            continue;
+        }
+        // A camera may request details far below a shadow texel. Inspect
+        // all runs, including separate masked and opaque batches of one mesh.
+        let Some(threshold) = stream
+            .dag_min_errors
+            .iter()
+            .filter_map(|&(key, error)| (key == asset.key).then_some(error))
+            .reduce(f32::min)
+        else {
+            continue;
+        };
+        for change in &asset.changes {
+            let age = now.wrapping_sub(change.frame);
+            if age < horizon && change.admitted >= threshold {
+                if age + 1 < horizon {
+                    return ShadowPageState::Fading;
+                }
+                state = ShadowPageState::Changed;
             }
-            state = ShadowPageState::Changed;
+            if age == 0 && change.evicted >= threshold {
+                state = ShadowPageState::Changed;
+            }
         }
     }
     state

@@ -109,6 +109,9 @@ pub struct InstanceTable {
     /// Incremented by every sync that wrote a row: a reader one step behind
     /// catches up from `dirty`, any other reader starts over.
     pub version: u64,
+    /// Latest version that could change a caster. Camera-relative scenery
+    /// with shadows disabled still uploads normally without dirtying depth.
+    pub caster_version: u64,
     /// Full rebuilds since creation.
     pub rebuilds: u64,
     /// Rows written by the last sync.
@@ -142,6 +145,7 @@ impl InstanceTable {
             any_clustered: false,
             any_lod: false,
             version: 0,
+            caster_version: 0,
             rebuilds: 0,
             refreshed: 0,
         }
@@ -264,6 +268,7 @@ impl InstanceTable {
                 self.dirty.clear();
                 self.rebuilds += 1;
                 self.version = self.version.wrapping_add(1);
+                self.caster_version = self.version;
             }
             self.resize(0);
             self.base_mesh_rows = 0;
@@ -312,10 +317,23 @@ impl InstanceTable {
                 self.prev_graph_epoch = old_graph_epoch;
                 self.incremental_move_sync = true;
                 self.moved_static_caster = false;
-                self.refresh_incremental(meshes, edited_runs, slots, graph)
+                let written = self.refresh_incremental(meshes, edited_runs, slots, graph);
+                // Any mesh edit may have turned casting off. For transforms
+                // only, the current flag is sufficient.
+                if !edited_runs.0.is_empty()
+                    || !edited_runs.1.is_empty()
+                    || self
+                        .dirty
+                        .iter()
+                        .any(|&r| meshes.values[r as usize].cast_shadows)
+                {
+                    self.caster_version = self.version;
+                }
+                written
             }
             _ => {
                 self.version = self.version.wrapping_add(1);
+                self.caster_version = self.version;
                 self.incremental_move_sync = false;
                 self.moved_static_caster = false;
                 self.rebuild(meshes, &graph.worlds, &graph.inherited)
@@ -357,6 +375,7 @@ impl InstanceTable {
         self.instanced_meta.reserve(extra_rows);
         self.rebuilds += 1;
         self.version = self.version.wrapping_add(1);
+        self.caster_version = self.version;
         let (mut any_clustered, mut any_lod) = (false, false);
         if let Some(meshes) = meshes {
             let part = Rows {

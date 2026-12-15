@@ -56,6 +56,32 @@ pub struct ResidentGroupAlloc {
 /// Number of frames including the first partially covered cut and the final full cut.
 pub const ADMISSION_FRAMES: u64 = 8;
 
+/// Maximum object-space error per frame: a cascade with a coarser cut
+/// cannot see any of that frame's changes. Evictions do not crossfade.
+#[derive(Clone, Copy, Default)]
+pub struct PageChanges {
+    pub frame: u64,
+    pub admitted: f32,
+    pub evicted: f32,
+}
+
+impl PageChanges {
+    pub fn record(&mut self, frame: u64, error: f32, admitted: bool) {
+        if self.frame != frame {
+            *self = Self {
+                frame,
+                ..Self::default()
+            };
+        }
+        let max_error = if admitted {
+            &mut self.admitted
+        } else {
+            &mut self.evicted
+        };
+        *max_error = max_error.max(error);
+    }
+}
+
 /// Tracked virtualized geometry managed by [`VirtualStreamer`].
 pub struct StreamedAsset {
     pub key: usize,
@@ -68,6 +94,21 @@ pub struct StreamedAsset {
     /// Last change to a cut that may have been baked into a static shadow layer.
     pub changed_frame: u64,
     pub admitted_frame: Option<u64>,
+    pub changes: [PageChanges; ADMISSION_FRAMES as usize],
+}
+
+impl StreamedAsset {
+    pub fn record_change(&mut self, frame: u64, gid: usize, admitted: bool) {
+        self.changed_frame = frame;
+        if admitted {
+            self.admitted_frame = Some(frame);
+        }
+        self.changes[(frame % ADMISSION_FRAMES) as usize].record(
+            frame,
+            self.dag.groups[gid].error,
+            admitted,
+        );
+    }
 }
 
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.

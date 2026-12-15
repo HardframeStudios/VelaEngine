@@ -462,11 +462,23 @@ impl SceneLightingExtractor {
             (false, ((1u16 << count) - 1) as u8)
         };
 
-        self.shadow_content = (table.id, table.version);
+        let content = (table.id, table.caster_version);
+        // Spend a little extra raster only for stable casters: the cached
+        // movable footprint then survives several walking/turning frames.
+        let guard = if caching_active && content == self.shadow_content {
+            0.16
+        } else {
+            0.025
+        };
+        self.shadow_content = content;
         self.movable_cascade_mask = 0;
         for i in 0..count {
-            self.receivers[i] =
-                super::receivers::ReceiverFootprint::new(cam, &set.slices[i], &settings.csm);
+            self.receivers[i] = super::receivers::ReceiverFootprint::with_margin(
+                cam,
+                &set.slices[i],
+                &settings.csm,
+                guard,
+            );
             self.static_lists[i].clear();
             self.movable_lists[i].clear();
             self.combined_lists[i].clear();

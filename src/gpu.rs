@@ -154,6 +154,9 @@ pub struct Stream {
     pub total_gpu_tris: u32,
     /// Resolved Stage 3/4 DAG jobs: 2 `vec4u` per virtualized instance.
     pub dag_jobs: Vec<[u32; 4]>,
+    /// Minimum object-space refinement threshold per orthographic DAG run.
+    /// Retained with the rendered cut, not the next frame's caster transforms.
+    pub dag_min_errors: Vec<(usize, f32)>,
     pub total_dag_tiles: u32,
     pub total_dag_groups: u32,
     pub max_dag_cut_clusters: u32,
@@ -195,6 +198,7 @@ impl Stream {
         self.total_gpu_clusters = 0;
         self.total_gpu_tris = 0;
         self.dag_jobs.clear();
+        self.dag_min_errors.clear();
         self.total_dag_tiles = 0;
         self.total_dag_groups = 0;
         self.max_dag_cut_clusters = 0;
@@ -313,6 +317,7 @@ impl Stream {
         self.total_gpu_clusters = 0;
         self.total_gpu_tris = 0;
         self.dag_jobs.clear();
+        self.dag_min_errors.clear();
         self.total_dag_tiles = 0;
         self.total_dag_groups = 0;
         self.max_dag_cut_clusters = 0;
@@ -323,6 +328,9 @@ impl Stream {
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
             self.dag_jobs.reserve(self.clustered_instances.len() * 2);
+            if cam.is_some_and(|c| c.is_ortho && !c.immediate) {
+                self.dag_min_errors.reserve(self.keys.len());
+            }
             let mut cached_key = usize::MAX;
             let mut cached_data: Option<std::sync::Arc<crate::geometry::Data>> = None;
             for &(key, encoded) in &self.clustered_instances {
@@ -353,6 +361,18 @@ impl Stream {
                             let stretch = instance_stretch(inst).max(1e-6);
                             let inv_sl = 1.0 / (stretch * hint.lod_scale);
                             let (min, max) = if hint.is_ortho {
+                                // Match group_refines in dag_cull.wesl with the same
+                                // conservative guard as the scratch-space estimate.
+                                if !hint.immediate {
+                                    let threshold = (0.98 * inv_sl).min(1e29);
+                                    if let Some((last, error)) = self.dag_min_errors.last_mut()
+                                        && *last == key
+                                    {
+                                        *error = error.min(threshold);
+                                    } else {
+                                        self.dag_min_errors.push((key, threshold));
+                                    }
+                                }
                                 (1., 1.)
                             } else {
                                 let wc = transform_instance_point(inst, root.sphere.center_vec());

@@ -20,6 +20,16 @@ pub struct ReceiverFootprint {
 
 impl ReceiverFootprint {
     pub fn new(cam: &CameraSliceInput, slice: &CascadeSlice, cfg: &CascadeConfig) -> Option<Self> {
+        Self::with_margin(cam, slice, cfg, 0.025)
+    }
+
+    /// Grow the reusable footprint, not the projection or its texel size.
+    pub fn with_margin(
+        cam: &CameraSliceInput,
+        slice: &CascadeSlice,
+        cfg: &CascadeConfig,
+        margin: f32,
+    ) -> Option<Self> {
         if !cfg.receiver_culling {
             return None;
         }
@@ -59,7 +69,7 @@ impl ReceiverFootprint {
             .max(0.0002)
             .max(cfg.texel_normal_bias * texel)
             + 5. * texel;
-        let pad = filter + 0.025 * slice.radius;
+        let pad = filter + margin.max(0.) * slice.radius;
         let size = cfg.shadow_size.max(1) as f32;
         let rect = |margin: f32| {
             let border = Vec2::splat(margin / texel);

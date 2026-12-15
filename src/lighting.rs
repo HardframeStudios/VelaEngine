@@ -353,32 +353,6 @@ impl LightingPipeline {
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
-        // A hit still contains the previous cut. A freshly rendered layer
-        // must not be promoted while an admitted page is only partially visible.
-        #[cfg(feature = "shadow-cache")]
-        if csm_state.caching
-            && !matches!(
-                gpu.pool.policy,
-                crate::streaming::StreamingPolicy::Immediate
-            )
-        {
-            for (i, entry) in extracted
-                .shadow_cache
-                .entries
-                .iter_mut()
-                .take(csm_state.count)
-                .enumerate()
-            {
-                match shadow_page_state(&gpu.pool, &self.static_streams[i], csm_state.lod_fade) {
-                    ShadowPageState::Stable => (),
-                    ShadowPageState::Changed => entry.static_valid = false,
-                    ShadowPageState::Fading => {
-                        entry.static_valid = false;
-                        entry.pending_valid = false;
-                    }
-                }
-            }
-        }
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
 
@@ -424,6 +398,32 @@ impl LightingPipeline {
             );
         }
 
+        // A hit still contains the previous cut. A freshly rendered layer
+        // must not be promoted while an admitted page is only partially visible.
+        #[cfg(feature = "shadow-cache")]
+        if csm_state.caching
+            && !matches!(
+                gpu.pool.policy,
+                crate::streaming::StreamingPolicy::Immediate
+            )
+        {
+            for (i, entry) in extracted
+                .shadow_cache
+                .entries
+                .iter_mut()
+                .take(csm_state.count)
+                .enumerate()
+            {
+                match shadow_page_state(&gpu.pool, &self.static_streams[i], csm_state.lod_fade) {
+                    ShadowPageState::Stable => (),
+                    ShadowPageState::Changed => entry.static_valid = false,
+                    ShadowPageState::Fading => {
+                        entry.static_valid = false;
+                        entry.pending_valid = false;
+                    }
+                }
+            }
+        }
         let inputs = gpu::FrameInputs {
             camera: camera_slice_from_view(view),
             sun,

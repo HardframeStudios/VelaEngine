@@ -387,6 +387,7 @@ impl GeometryPool {
             groups: group_allocs,
             changed_frame: self.streamer.frame_counter,
             admitted_frame: None,
+            changes: Default::default(),
         });
         if self.streamer.resident_bytes > self.max_slab_bytes
             && self.streamer.overflow_slabs.is_empty()
@@ -602,7 +603,11 @@ impl GeometryPool {
                             let mut alloc = self.streamer.assets[v_ai].groups[v_gid];
                             evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
                             self.streamer.assets[v_ai].groups[v_gid] = alloc;
-                            self.streamer.assets[v_ai].changed_frame = self.streamer.frame_counter;
+                            self.streamer.assets[v_ai].record_change(
+                                self.streamer.frame_counter,
+                                v_gid,
+                                false,
+                            );
                             for &p in &parents[..pcnt] {
                                 if p != INVALID_GROUP {
                                     let pr = &mut self.streamer.assets[v_ai].groups[p as usize];
@@ -640,9 +645,11 @@ impl GeometryPool {
                                 bytemuck::bytes_of(&(self.streamer.frame_counter as u32)),
                             );
                             self.streamer.assets[ai].groups[gid] = alloc;
-                            self.streamer.assets[ai].changed_frame = self.streamer.frame_counter;
-                            self.streamer.assets[ai].admitted_frame =
-                                Some(self.streamer.frame_counter);
+                            self.streamer.assets[ai].record_change(
+                                self.streamer.frame_counter,
+                                gid,
+                                true,
+                            );
                             let g = &dag.groups[gid];
                             for &p in &g.parents[..g.parent_count as usize] {
                                 if p != INVALID_GROUP {

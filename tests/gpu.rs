@@ -1439,6 +1439,7 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
     let mut saw_eviction = false;
     let mut saw_upload = false;
     let mut refreshed_cached_cut = false;
+    let mut retained_coarse_cut = false;
     for f in 0..15 {
         if f > 0 {
             let tr = scene.transform_mut(camera)?;
@@ -1460,10 +1461,28 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         max_resident = max_resident.max(st.resident_groups);
         if st.uploaded_bytes_frame > 0 {
             saw_upload = true;
+            // The one terrain instance has unit stretch. Only layers whose
+            // projected cut can reach an admitted group need another pass.
+            let slices = pipe.extractor.cascades.context("terrain cascades")?.slices;
+            let asset = g.pool.streamer.assets.first().context("terrain DAG")?;
+            let frame = g.pool.streamer.frame_counter;
+            let changes = asset.changes[(frame % vela::streaming::ADMISSION_FRAMES) as usize];
+            assert_eq!(changes.frame, frame);
             for (i, entry) in pipe.extractor.shadow_cache.entries.iter().enumerate() {
-                if pipe.static_streams[i].total_dag_tiles > 0 {
+                if pipe.static_streams[i].total_dag_tiles == 0 {
+                    continue;
+                }
+                let hit = pipe.extractor.cache_plan.hit_mask & (1 << i) != 0;
+                let error = slices[i].lod_error(i);
+                if changes.admitted > error {
                     assert!(!entry.static_valid, "never cache a partial page fade");
-                    refreshed_cached_cut |= pipe.extractor.cache_plan.hit_mask & (1 << i) != 0;
+                    refreshed_cached_cut |= hit;
+                } else if hit && changes.admitted.max(changes.evicted) < 0.97 * error {
+                    assert!(
+                        entry.static_valid,
+                        "sub-texel pages must not evict this layer"
+                    );
+                    retained_coarse_cut = true;
                 }
             }
         }
@@ -1481,6 +1500,7 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
             "expected LRU leaf-first eviction under 96 KiB cap (max_resident={max_resident})"
         );
         assert!(refreshed_cached_cut);
+        assert!(retained_coarse_cut);
         // Let the same view finish loading without eviction pressure.
         gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted {
             upload_bytes_per_frame: 4 * 1024 * 1024,

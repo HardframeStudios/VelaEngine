@@ -1,0 +1,77 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27109,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.623,
+        "cpu_ms_p95": 3.929,
+        "fading_meshes": 3731,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "occlusion": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 20.398,
+        "frame_ms_p95": 35.143,
+        "frames": 60,
+        "gpu_ms_p50": {
+          "contact": 0.053,
+          "gtao": 0.211,
+          "light_grid": 0.14,
+          "lighting": 0.187,
+          "occlusion_early": 0.09,
+          "occlusion_late": 0.04,
+          "prepass": 3.65,
+          "prepass_late": 0.005,
+          "pyramid": 0.027,
+          "shadows": 6.325,
+          "tonemap": null,
+          "total": 11.426
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "occlusion_stats": {
+          "candidates": 38591,
+          "early_drawn": 16643,
+          "late_drawn": 51,
+          "skipped": 21830
+        },
+        "stages_mask": 127,
+        "total_meshes": 95291,
+        "triangles": 8779112,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28747,
+        "wall_fps": 45.0,
+        "warmup": 30
+      }
+    ],
+    "micro": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "163fc23a312237dfc7bbb5f5cb84009383737ffa171eab744a545d42e0a9377e",
+    "commit_short": "163fc23",
+    "date": "2026-12-15",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

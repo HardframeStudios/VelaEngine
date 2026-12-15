@@ -609,32 +609,6 @@ impl Mesh {
         self.geometry = self.geometry.clustered(max_triangles)?;
         Ok(self)
     }
-    /// Cluster dense authored levels without simplifying them. Keep small
-    /// proxies as whole draws and preserve existing virtual DAGs and bounds.
-    pub fn with_clustered_lods(
-        mut self,
-        max_triangles: u32,
-        min_triangles: usize,
-    ) -> Result<Self, GeometryError> {
-        if max_triangles == 0 {
-            return Err(GeometryError::InvalidDimension);
-        }
-        let eligible =
-            |g: &Geometry| g.clusters().is_none() && g.indices().len() / 3 >= min_triangles;
-        if eligible(&self.geometry) {
-            self.geometry = self.geometry.clustered(max_triangles)?;
-        }
-        if let Some(levels) = &mut self.levels
-            && levels.iter().any(|l| eligible(&l.geometry))
-        {
-            for level in Arc::make_mut(levels) {
-                if eligible(&level.geometry) {
-                    level.geometry = level.geometry.clustered(max_triangles)?;
-                }
-            }
-        }
-        Ok(self)
-    }
     /// Replace the geometry by its Stage 3 watertight virtual-geometry DAG form.
     pub fn with_virtual_geometry(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.virtualized(max_triangles)?;

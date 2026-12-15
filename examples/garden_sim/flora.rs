@@ -361,17 +361,8 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
         0.105,
     )?);
-    // Build the card tiers *before* spatial partitioning: selection depends
-    // on botanical unit order. Tiny proxies are cheaper as whole instances.
-    let crown = |shape: Shape, color, layer| -> Result<Mesh> {
-        let mesh = shape.card_mesh(color, cards, layer)?;
-        match cluster {
-            Some(size) => Ok(mesh.with_clustered_lods(size, 512)?),
-            None => Ok(mesh),
-        }
-    };
-    parts.push(crown(shade, dark, Layer::Shade)?);
-    parts.push(crown(sun, light, Layer::Sun)?);
+    parts.push(shade.card_mesh(dark, cards, Layer::Shade)?);
+    parts.push(sun.card_mesh(light, cards, Layer::Sun)?);
     parts.push(
         virtual_part(wood, bark)?
             .with_lod(Geometry::new(twigs.vertices, twigs.indices)?, 0.038)?

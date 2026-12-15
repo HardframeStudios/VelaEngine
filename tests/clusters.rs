@@ -11,14 +11,9 @@ pub fn hills(n: u32) -> Result<Geometry> {
 
 #[test]
 fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
-    let source = Mesh::new(hills(12)?.virtualized(64)?, Vec3::ONE)
-        .with_lod(hills(8)?, 0.125)?
+    let mesh = Mesh::new(hills(12)?.virtualized(64)?, Vec3::ONE)
+        .with_lod(hills(8)?.clustered(64)?, 0.125)?
         .with_lod(hills(3)?, 0.25)?;
-    let mesh = source.clone().with_clustered_lods(64, 128)?;
-    assert_eq!(mesh.geometry().key(), source.geometry().key());
-    assert!(mesh.select(0.125).clusters().is_some());
-    assert!(source.select(0.125).clusters().is_none());
-    assert_eq!(mesh.select(0.25).key(), source.select(0.25).key());
 
     let rows = vela::view::lod::PARALLEL_VISIBLE + 127;
     let mut scene = Scene::new();

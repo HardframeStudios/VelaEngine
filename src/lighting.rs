@@ -349,23 +349,29 @@ impl LightingPipeline {
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
-        // Extraction precedes feedback processing. A cache hit still contains
-        // last frame's cut; expire only layers using a changed asset for the
-        // next extraction. Layers being rebuilt already see the new pages.
+        // A hit still contains the previous cut. A freshly rendered layer
+        // must not be promoted while an admitted page is only partially visible.
         #[cfg(feature = "shadow-cache")]
-        if !matches!(
-            gpu.pool.policy,
-            crate::streaming::StreamingPolicy::Immediate
-        ) {
-            let streamer = &gpu.pool.streamer;
-            for (i, entry) in extracted.shadow_cache.entries.iter_mut().enumerate() {
-                if entry.static_valid
-                    && streamer.assets.iter().any(|asset| {
-                        asset.changed_frame == streamer.frame_counter
-                            && self.static_streams[i].keys.contains(&asset.key)
-                    })
-                {
-                    entry.static_valid = false;
+        if csm_state.caching
+            && !matches!(
+                gpu.pool.policy,
+                crate::streaming::StreamingPolicy::Immediate
+            )
+        {
+            for (i, entry) in extracted
+                .shadow_cache
+                .entries
+                .iter_mut()
+                .take(csm_state.count)
+                .enumerate()
+            {
+                match shadow_page_state(&gpu.pool, &self.static_streams[i], csm_state.lod_fade) {
+                    ShadowPageState::Stable => (),
+                    ShadowPageState::Changed => entry.static_valid = false,
+                    ShadowPageState::Fading => {
+                        entry.static_valid = false;
+                        entry.pending_valid = false;
+                    }
                 }
             }
         }
@@ -635,18 +641,15 @@ impl LightingPipeline {
             let pool = &gpu.pool;
             let mut draws = std::mem::take(&mut self.draws);
             resolve_draws(&self.color, pool, &mut draws[0]);
-            #[cfg(feature = "csm")]
-            for i in 0..csm::MAX_CASCADES {
-                resolve_draws(&self.static_streams[i], pool, &mut draws[1 + i]);
-                resolve_draws(&self.movable_streams[i], pool, &mut draws[5 + i]);
-                resolve_draws(&self.combined_streams[i], pool, &mut draws[9 + i]);
-            }
             let buffers = Some(gpu::MeshBuffers {
                 vertices: &pool.vertices,
                 indices: &pool.indices,
                 instances: &self.instances_group,
             });
-            let main_ref = stream_ref(buffers, &self.color, &draws[0]);
+            let (main_draws, shadow_draws) = draws.split_at_mut(1);
+            let main_ref = stream_ref(buffers, &self.color, &main_draws[0]);
+            #[cfg(not(feature = "csm"))]
+            let _ = shadow_draws;
 
             #[cfg(feature = "csm")]
             let shadow_inputs = {
@@ -662,6 +665,34 @@ impl LightingPipeline {
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
                     (false, 0x0Fu8, 0u8, 0u8);
 
+                for i in 0..cascade_count {
+                    let bit = 1 << i;
+                    if !caching_active {
+                        resolve_shadow_draws(
+                            &self.combined_streams[i],
+                            &extracted.combined_lists[i],
+                            pool,
+                            &mut shadow_draws[8 + i],
+                        );
+                    } else {
+                        if rebuild_static_mask & bit != 0 {
+                            resolve_shadow_draws(
+                                &self.static_streams[i],
+                                &extracted.static_lists[i],
+                                pool,
+                                &mut shadow_draws[i],
+                            );
+                        }
+                        if self.movable_update_mask & bit != 0 {
+                            resolve_shadow_draws(
+                                &self.movable_streams[i],
+                                &extracted.movable_lists[i],
+                                pool,
+                                &mut shadow_draws[4 + i],
+                            );
+                        }
+                    }
+                }
                 gpu::ShadowPassInputs {
                     cascade_count,
                     caching_active,
@@ -670,13 +701,13 @@ impl LightingPipeline {
                     hit_mask,
                     movable_update_mask: self.movable_update_mask,
                     static_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.static_streams[i], &draws[1 + i])
+                        stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
                     }),
                     movable_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.movable_streams[i], &draws[5 + i])
+                        stream_ref(buffers, &self.movable_streams[i], &shadow_draws[4 + i])
                     }),
                     combined_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.combined_streams[i], &draws[9 + i])
+                        stream_ref(buffers, &self.combined_streams[i], &shadow_draws[8 + i])
                     }),
                 }
             };
@@ -770,6 +801,7 @@ pub fn resolve_draws(stream: &Stream, pool: &GeometryPool, out: &mut Vec<gpu::In
             index_count: slot.index_count,
             base_vertex: slot.base_vertex as i32,
             instances: d.instances.clone(),
+            lod_masked: false,
         })
     }));
     // Without one multi-draw for the cluster runs, each becomes a draw of one instance.
@@ -783,6 +815,7 @@ pub fn resolve_draws(stream: &Stream, pool: &GeometryPool, out: &mut Vec<gpu::In
                     index_count: count,
                     base_vertex: base as i32,
                     instances: instance..instance + 1,
+                    lod_masked: false,
                 }),
         );
     }

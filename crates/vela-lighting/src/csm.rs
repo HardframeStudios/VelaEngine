@@ -15,7 +15,7 @@ pub struct CascadeConfig {
     pub max_distance: f32,
     /// Per-cascade geometric expansion ratio (>= 1.0; 1.0 = linear, 4.0 = 4x per slice).
     pub distribution_ratio: f32,
-    /// Overlap band fraction of each slice for seamless cross-cascade blending.
+    /// Fraction on each side of an inner split (one side at the range limit).
     pub transition_fraction: f32,
     pub shadow_size: u32,
     /// Extension toward the sun behind the slice sphere so tall off-slice geometry casts shadows.
@@ -81,6 +81,17 @@ impl CascadeSlice {
     #[inline]
     pub fn lod_error(&self, index: usize) -> f32 {
         (self.texel_size * cascade_lod_texels(index)).max(1e-4)
+    }
+
+    /// Light-grid origin modulo the coverage tile. Raster Y points down.
+    pub fn texel_origin(&self) -> [u32; 4] {
+        let grid = self.center_ls / self.texel_size;
+        [
+            grid.x.round().rem_euclid(256.) as u32,
+            (-grid.y).round().rem_euclid(256.) as u32,
+            0,
+            0,
+        ]
     }
 }
 
@@ -295,15 +306,20 @@ pub fn build_cascades(
     let transition = cfg.transition_fraction.clamp(0.0, 0.45);
     let mut slices = [CascadeSlice::default(); MAX_CASCADES];
 
+    // Fit both light volumes over the entire blend, not just the portion
+    // beyond the nominal split. Keep widths based on unextended slices.
+    let mut raw_near = cam.near;
+    let mut split_near = cam.near;
     for (i, slot) in slices.iter_mut().enumerate().take(count) {
-        let split_near = cascade_split_depth(cam.near, max_dist, cfg.distribution_ratio, i, count);
         let raw_far = cascade_split_depth(cam.near, max_dist, cfg.distribution_ratio, i + 1, count);
-        let fade_ext = (raw_far - split_near) * transition;
-        let (split_far, fade_plane, fade_length) = if i + 1 < count {
-            (raw_far + fade_ext, raw_far, fade_ext)
+        let fade_ext = (raw_far - raw_near) * transition;
+        let fade_plane = raw_far - fade_ext;
+        let split_far = if i + 1 < count {
+            raw_far + fade_ext
         } else {
-            (raw_far, (raw_far - fade_ext).max(split_near), fade_ext)
+            raw_far
         };
+        let fade_length = split_far - fade_plane;
         let (center, radius) = fit_slice_bounding_sphere(cam, split_near, split_far);
         *slot = build_snapped_slice(
             SliceBuildParams {
@@ -320,6 +336,8 @@ pub fn build_cascades(
             fade_plane,
             fade_length,
         );
+        split_near = fade_plane;
+        raw_near = raw_far;
     }
 
     let simd = CascadeBoundsSimd::from_slices(basis, &slices, count);

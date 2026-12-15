@@ -43,6 +43,8 @@ pub struct IndexedDraw {
     pub base_vertex: i32,
     /// Range in the row stream of the pass.
     pub instances: Range<u32>,
+    /// Shadow batches with partial coverage follow the opaque draws.
+    pub lod_masked: bool,
 }
 
 /// Caller-owned buffers shared by every mesh pass of a frame: pooled geometry
@@ -161,6 +163,7 @@ pub struct LitFrameUniform {
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShadowViewUniform {
     pub clip: [[f32; 4]; 4],
+    pub origin: [u32; 4],
 }
 
 #[repr(C)]
@@ -470,13 +473,33 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
+    shadow_depth_pipeline(device, layout, shader, false)
+}
+
+#[cfg(feature = "csm")]
+pub fn shadow_coverage(shader: &w::ShaderModule) -> w::FragmentState<'_> {
+    w::FragmentState {
+        module: shader,
+        entry_point: Some("coverage_fs"),
+        compilation_options: Default::default(),
+        targets: &[],
+    }
+}
+
+#[cfg(feature = "csm")]
+pub fn shadow_depth_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    masked: bool,
+) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting shadow depth"),
         layout: Some(layout),
         vertex: w::VertexState {
             module: shader,
-            entry_point: Some("depth"),
+            entry_point: Some(if masked { "depth_masked" } else { "depth" }),
             compilation_options: Default::default(),
             buffers: &buffers,
         },
@@ -489,7 +512,7 @@ pub fn create_shadow_pipeline(
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: None,
+        fragment: masked.then(|| shadow_coverage(shader)),
         multiview_mask: None,
         cache: None,
     })

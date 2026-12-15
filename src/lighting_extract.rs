@@ -22,7 +22,7 @@ use vela_lighting::{STAGE_CSM, csm};
 use vela_lighting::{STAGE_SHADOW_CACHE, cache};
 
 #[cfg(feature = "csm")]
-use crate::{geometry::Geometry, simd, store::KeyMap, view::Batch};
+use crate::{geometry::Geometry, simd};
 
 /// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with explicit angular penumbra scale.
 pub fn sun_from_light(light: crate::view::Light, source_radius: f32) -> SunLight {
@@ -55,118 +55,28 @@ pub struct RowCasterMeta {
     pub cast_shadows: bool,
 }
 
-/// Extracted shadow caster list for one cascade bucket (static, movable, or combined).
-#[cfg(feature = "csm")]
-pub struct CasterList {
-    /// Mesh rows of the casters, grouped by `batches`: whole instances first, clustered tail last.
-    pub rows: Vec<u32>,
-    pub batches: Vec<Batch>,
-    pub groups: KeyMap<usize>,
-    pub visible: Vec<(usize, usize)>,
-    /// Indices into `visible` that should be GPU cluster-culled in this cascade.
-    pub partial: Vec<u32>,
-    pub tails: Vec<u32>,
-    /// Geometry key and batch of the previous push: skips the hash for runs of one geometry.
-    pub last: (usize, usize),
-    pub triangles: u64,
-}
-
-#[cfg(feature = "csm")]
-impl Default for CasterList {
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            batches: Vec::new(),
-            groups: KeyMap::default(),
-            visible: Vec::new(),
-            partial: Vec::new(),
-            tails: Vec::new(),
-            last: (usize::MAX, 0),
-            triangles: 0,
-        }
-    }
-}
-
-#[cfg(feature = "csm")]
-impl CasterList {
-    pub fn clear(&mut self) {
-        self.rows.clear();
-        self.batches.clear();
-        self.groups.clear();
-        self.visible.clear();
-        self.partial.clear();
-        self.tails.clear();
-        self.last = (usize::MAX, 0);
-        self.triangles = 0;
-    }
-
-    pub fn push(&mut self, geometry: &Geometry, mesh_row: usize, use_clusters: bool) {
-        let key = geometry.key();
-        let batch = if self.last.0 == key {
-            self.last.1
-        } else {
-            let batches = &mut self.batches;
-            let batch = *self.groups.entry(key).or_insert_with(|| {
-                batches.push(Batch {
-                    geometry: geometry.clone(),
-                    instances: 0..0,
-                    clustered: 0,
-                });
-                batches.len() - 1
+impl RowCasterMeta {
+    /// LOD edits can move a caster into or out of a transition without
+    /// replacing its finest geometry. Ignore shading-only material edits.
+    pub fn from_mesh(mesh: &Mesh) -> Self {
+        let geometry_key = mesh
+            .lods()
+            .fold(mesh.geometry.key(), |key, (error, level)| {
+                key.rotate_left(11) ^ level.key().rotate_left(5) ^ error.to_bits() as usize
             });
-            self.last = (key, batch);
-            batch
-        };
-        if use_clusters && geometry.clusters().is_some() {
-            self.partial.push(self.visible.len() as u32);
-            self.batches[batch].clustered += 1;
-        }
-        self.batches[batch].instances.end += 1;
-        self.visible.push((batch, mesh_row));
-    }
-
-    /// Group pushed rows by batch into `rows`, placing whole instances first and clustered tail last.
-    pub fn finalize(&mut self) {
-        let mut offset = 0u32;
-        self.triangles = 0;
-        self.tails.clear();
-        for b in &mut self.batches {
-            let count = b.instances.end;
-            let whole = count - b.clustered;
-            self.triangles += count as u64 * (b.geometry.indices().len() / 3) as u64;
-            b.instances = offset..offset;
-            self.tails.push(offset + whole);
-            offset += count;
-        }
-        self.rows.resize(self.visible.len(), 0);
-        if self.partial.is_empty() {
-            for &(batch, row) in &self.visible {
-                let dst = self.batches[batch].instances.end as usize;
-                self.batches[batch].instances.end += 1;
-                self.rows[dst] = row as u32;
-            }
-        } else {
-            let mut partial = 0usize;
-            for (v, &(batch, row)) in self.visible.iter().enumerate() {
-                let dst = if self.partial.get(partial) == Some(&(v as u32)) {
-                    partial += 1;
-                    let slot = self.tails[batch];
-                    self.tails[batch] += 1;
-                    slot as usize
-                } else {
-                    let end = &mut self.batches[batch].instances.end;
-                    let slot = *end as usize;
-                    *end += 1;
-                    slot
-                };
-                self.rows[dst] = row as u32;
-            }
-            for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
-                b.instances.end = tail;
-            }
+        Self {
+            geometry_key,
+            static_caster: mesh.static_caster,
+            cast_shadows: mesh.cast_shadows,
         }
     }
 }
+
+#[cfg(feature = "csm")]
+#[path = "lighting_casters.rs"]
+pub mod casters;
+#[cfg(feature = "csm")]
+pub use casters::CasterList;
 
 /// The light-space cascade boxes in the layout of the batched slab kernel.
 #[cfg(feature = "csm")]
@@ -242,6 +152,9 @@ pub struct SceneLightingExtractor {
     pub mov_valid_rows: Vec<u32>,
     #[cfg(feature = "csm")]
     pub cascades: Option<csm::CascadeSet>,
+    /// Half width of the current view's caster transitions, in relative texel error.
+    #[cfg(feature = "csm")]
+    pub shadow_lod_fade: f32,
     #[cfg(feature = "csm")]
     pub static_lists: [CasterList; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -383,11 +296,7 @@ impl SceneLightingExtractor {
                     else {
                         continue;
                     };
-                    let next = RowCasterMeta {
-                        geometry_key: mesh.geometry.key(),
-                        static_caster: mesh.static_caster,
-                        cast_shadows: mesh.cast_shadows,
-                    };
+                    let next = RowCasterMeta::from_mesh(mesh);
                     if next != *prev {
                         if prev.static_caster || next.static_caster {
                             static_mutated = true;
@@ -429,11 +338,7 @@ impl SceneLightingExtractor {
         if let Some(meshes) = meshes {
             self.row_caster_meta.reserve(meshes.values.len());
             for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-                self.row_caster_meta.push(RowCasterMeta {
-                    geometry_key: mesh.geometry.key(),
-                    static_caster: mesh.static_caster,
-                    cast_shadows: mesh.cast_shadows,
-                });
+                self.row_caster_meta.push(RowCasterMeta::from_mesh(mesh));
                 if mesh.static_caster {
                     static_count += 1;
                     if !mutated
@@ -475,6 +380,11 @@ impl SceneLightingExtractor {
         height: u32,
     ) {
         let cam = camera_slice_from_view(view);
+        #[cfg(feature = "csm")]
+        if self.shadow_lod_fade != view.fade_width() {
+            self.shadow_lod_fade = view.fade_width();
+            self.invalidate_static_shadows();
+        }
         let static_rev = self.refresh_static_revision_with_table(scene, Some(&view.table));
         let _ = (cam, static_rev, width, height, sun, settings);
 
@@ -567,7 +477,11 @@ impl SceneLightingExtractor {
             set.slices[3].texel_size,
         ];
         let errors: [f32; csm::MAX_CASCADES] = std::array::from_fn(|i| set.slices[i].lod_error(i));
-        let clustered_shadows = settings.clustered_shadows;
+        let caster_lods: [_; csm::MAX_CASCADES] = errors.map(|error| casters::ShadowLod {
+            error,
+            width: self.shadow_lod_fade,
+            clustered: settings.clustered_shadows,
+        });
         let min_far_texels = settings.csm.min_far_caster_texels;
 
         let use_movable_fast_path = caching_active
@@ -631,8 +545,7 @@ impl SceneLightingExtractor {
                         let Some(mesh) = meshes.values.get(row) else {
                             return;
                         };
-                        let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
-                        movables.push(geom, row, clustered_shadows && mesh.use_clusters);
+                        movables.push_caster(mesh, table, row, caster_lods[c]);
                     });
                 }
             } else {
@@ -650,7 +563,6 @@ impl SceneLightingExtractor {
                         continue;
                     }
                     let max_h = bounds.half_size.max_element();
-                    let use_c = clustered_shadows && mesh.use_clusters;
                     while mask != 0 {
                         let c = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
@@ -660,8 +572,7 @@ impl SceneLightingExtractor {
                         {
                             continue;
                         }
-                        let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
-                        self.movable_lists[c].push(geom, row, use_c);
+                        self.movable_lists[c].push_caster(mesh, table, row, caster_lods[c]);
                     }
                 }
             }
@@ -712,15 +623,14 @@ impl SceneLightingExtractor {
                     {
                         return;
                     }
-                    let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
-                    let use_c = clustered_shadows && mesh.use_clusters;
-                    if !caching_active {
-                        combined.push(geom, row, use_c);
+                    let list = if !caching_active {
+                        &mut *combined
                     } else if mesh.static_caster {
-                        statics.push(geom, row, use_c);
+                        &mut *statics
                     } else {
-                        movables.push(geom, row, use_c);
-                    }
+                        &mut *movables
+                    };
+                    list.push_caster(mesh, table, row, caster_lods[c]);
                 });
             }
         }
@@ -732,17 +642,17 @@ impl SceneLightingExtractor {
             if caching_active {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
                     self.static_lists[i].finalize();
-                    static_total += self.static_lists[i].rows.len() as u32;
+                    static_total += self.static_lists[i].caster_count();
                 }
                 self.movable_lists[i].finalize();
-                let mov_len = self.movable_lists[i].rows.len() as u32;
+                let mov_len = self.movable_lists[i].caster_count();
                 movable_total += mov_len;
                 if mov_len > 0 {
                     movable_mask |= 1u8 << i;
                 }
             } else {
                 self.combined_lists[i].finalize();
-                movable_total += self.combined_lists[i].rows.len() as u32;
+                movable_total += self.combined_lists[i].caster_count();
             }
         }
         self.movable_cascade_mask = if caching_active { movable_mask } else { 0 };

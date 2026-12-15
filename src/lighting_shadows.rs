@@ -10,6 +10,7 @@ use crate::{
 /// Active shadow frame dispatch state computed in [`LightingPipeline::upload_csm_streams`].
 pub struct CsmFrameState {
     pub count: usize,
+    pub lod_fade: f32,
     pub caching: bool,
     pub rebuild_mask: u8,
     pub movable_update_mask: u8,
@@ -52,6 +53,7 @@ impl LightingPipeline {
             self.movable_update_mask = 0;
             return Ok(CsmFrameState {
                 count: 0,
+                lod_fade: 0.,
                 caching: false,
                 rebuild_mask: 0,
                 movable_update_mask: 0,
@@ -87,7 +89,7 @@ impl LightingPipeline {
                         device,
                         queue,
                         crate::gpu::StreamInput {
-                            rows: &list.rows,
+                            rows: list.draw_rows(),
                             batches: &list.batches,
                             clusters: &[],
                             boxes: &[],
@@ -97,6 +99,8 @@ impl LightingPipeline {
                 }
                 let force = cadence <= 1
                     || i < start_c
+                    || shadow_page_state(pool, &self.movable_streams[i], extracted.shadow_lod_fade)
+                        != ShadowPageState::Stable
                     || (rebuild_mask & bit) != 0
                     || !self.movable_layer_valid[i];
                 let due = force
@@ -108,7 +112,7 @@ impl LightingPipeline {
                         device,
                         queue,
                         crate::gpu::StreamInput {
-                            rows: &list.rows,
+                            rows: list.draw_rows(),
                             batches: &list.batches,
                             clusters: &[],
                             boxes: &[],
@@ -130,7 +134,7 @@ impl LightingPipeline {
                     device,
                     queue,
                     crate::gpu::StreamInput {
-                        rows: &list.rows,
+                        rows: list.draw_rows(),
                         batches: &list.batches,
                         clusters: &[],
                         boxes: &[],
@@ -145,6 +149,7 @@ impl LightingPipeline {
         self.movable_update_mask = movable_update_mask;
         Ok(CsmFrameState {
             count,
+            lod_fade: extracted.shadow_lod_fade,
             caching,
             rebuild_mask,
             movable_update_mask,
@@ -163,9 +168,7 @@ impl LightingPipeline {
             let bit = 1u8 << i;
             let shd_hint = crate::gpu::DagCameraHint {
                 eye: shd_dir,
-                // Blend shadow samples across cascades, not camera-dependent
-                // caster masks inside a cached depth map.
-                lod_fade: 0.,
+                lod_fade: state.lod_fade,
                 lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
                 is_ortho: true,
                 immediate,
@@ -314,7 +317,7 @@ pub fn prepare_one_shadow_slot(
                 pool: ctx.pool_ref,
                 jobs: gpu::GpuDagJobsRef {
                     jobs: &stream.dag_jobs,
-                    lod_fade: 0.,
+                    lod_fade: ctx.state.lod_fade,
                     total_tiles: stream.total_dag_tiles,
                     total_groups: stream.total_dag_groups,
                     max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
@@ -325,5 +328,54 @@ pub fn prepare_one_shadow_slot(
                 record_stats: false,
             },
         );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShadowPageState {
+    Stable,
+    Changed,
+    Fading,
+}
+
+/// The last frame must draw the fully refined cut before the layer can be
+/// reused. An eviction only requires one refresh. No history textures needed.
+pub fn shadow_page_state(pool: &GeometryPool, stream: &Stream, width: f32) -> ShadowPageState {
+    if stream.clustered_instances.is_empty()
+        || matches!(pool.policy, crate::streaming::StreamingPolicy::Immediate)
+    {
+        return ShadowPageState::Stable;
+    }
+    let now = pool.streamer.frame_counter;
+    let mut state = ShadowPageState::Stable;
+    for asset in &pool.streamer.assets {
+        let remaining = asset.admitted_frame.filter(|_| width > 0.).map_or(0, |f| {
+            crate::streaming::ADMISSION_FRAMES.saturating_sub(now.wrapping_sub(f))
+        });
+        if (remaining > 0 || asset.changed_frame == now) && stream.keys.contains(&asset.key) {
+            if remaining > 1 {
+                return ShadowPageState::Fading;
+            }
+            state = ShadowPageState::Changed;
+        }
+    }
+    state
+}
+
+/// Only blended batches need a fragment stage. Resolve then partition the
+/// small draw list, without reordering per-instance or cluster job buffers.
+pub fn resolve_shadow_draws(
+    stream: &Stream,
+    list: &super::CasterList,
+    pool: &GeometryPool,
+    draws: &mut Vec<gpu::IndexedDraw>,
+) {
+    super::resolve_draws(stream, pool, draws);
+    if list.fading > 0 {
+        for draw in draws.iter_mut() {
+            draw.lod_masked =
+                list.lod_rows[draw.instances.start as usize] > crate::view::lod::ROW_MASK;
+        }
+        draws.sort_unstable_by_key(|d| d.lod_masked);
     }
 }

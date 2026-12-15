@@ -187,6 +187,7 @@ fn group_rank(inst: Instance, stretch: f32, sphere: vec4f, error: f32, admitted:
     // Only budgeted non-root pages have timestamps. Admission is top-down,
     // so no child can take coverage before its parents have gained it.
     let age = params.tile_reject_info.w - admitted;
+    // Same horizon as streaming::ADMISSION_FRAMES for shadow cache validity.
     if admitted != 0u && age < 8u {
         rank = min(rank, u32(round(255.0 * smoothstep(0.0, 8.0, f32(age + 1u)))));
     }

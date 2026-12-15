@@ -53,6 +53,9 @@ pub struct ResidentGroupAlloc {
     pub resident: bool,
 }
 
+/// Number of frames including the first partially covered cut and the final full cut.
+pub const ADMISSION_FRAMES: u64 = 8;
+
 /// Tracked virtualized geometry managed by [`VirtualStreamer`].
 pub struct StreamedAsset {
     pub key: usize,
@@ -64,6 +67,7 @@ pub struct StreamedAsset {
     pub groups: Vec<ResidentGroupAlloc>,
     /// Last change to a cut that may have been baked into a static shadow layer.
     pub changed_frame: u64,
+    pub admitted_frame: Option<u64>,
 }
 
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.

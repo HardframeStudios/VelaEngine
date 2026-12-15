@@ -220,6 +220,24 @@ fn shadow_cuts_follow_the_cascade_grid_and_instance_scale() -> Result<()> {
     };
     let set = build_cascades(&cam, Vec3::Y, &cfg);
     let errors: [f32; 4] = std::array::from_fn(|i| set.slices[i].lod_error(i));
+    for pair in set.slices.windows(2) {
+        let (near, far) = (pair[0], pair[1]);
+        assert_eq!(near.fade_plane, far.split_near);
+        assert!(near.split_far <= far.fade_plane);
+        assert!((near.fade_plane + near.fade_length * 0.5 - near.raw_far).abs() < 1e-4);
+    }
+    let last = set.slices[3];
+    assert_eq!(last.split_far, cfg.max_distance);
+    assert!(last.fade_plane < last.split_far);
+    let hard = build_cascades(
+        &cam,
+        Vec3::Y,
+        &CascadeConfig {
+            transition_fraction: 0.,
+            ..cfg
+        },
+    );
+    assert!(hard.slices.iter().all(|slice| slice.fade_length == 0.));
     assert!(errors.windows(2).all(|pair| pair[0] < pair[1]));
     let mut mesh = Mesh::new(Geometry::sphere_geometry(1., 24, 16)?, 0xffffff);
     for (pair, sides) in errors.windows(2).zip([16, 10, 6]) {

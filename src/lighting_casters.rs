@@ -1,0 +1,188 @@
+//! Shadow-space LOD selection and caster batching. Opaque and masked draws
+//! use separate batches so only transitions pay for fragment coverage.
+use crate::{
+    geometry::{Geometry, Mesh},
+    store::KeyMap,
+    view::{Batch, InstanceTable, lod, stretch},
+};
+
+#[derive(Clone, Copy)]
+pub struct ShadowLod {
+    pub error: f32,
+    pub width: f32,
+    pub clustered: bool,
+}
+
+/// Extracted shadow caster list for one cascade bucket (static, movable, or combined).
+pub struct CasterList {
+    /// Mesh rows of the casters, grouped by `batches`: whole instances first, clustered tail last.
+    pub rows: Vec<u32>,
+    pub batches: Vec<Batch>,
+    pub groups: KeyMap<usize>,
+    pub masked_groups: KeyMap<usize>,
+    /// Draw rows with complementary coverage. Empty for single-cut lists.
+    pub lod_rows: Vec<u32>,
+    pub fading: u32,
+    /// Scratch pairs (batch, encoded draw row) awaiting placement.
+    pub visible: Vec<(usize, u32)>,
+    /// Indices into `visible` that should be GPU cluster-culled in this cascade.
+    pub partial: Vec<u32>,
+    pub tails: Vec<u32>,
+    /// Geometry key and batch of the previous push: skips the hash for runs of one geometry.
+    pub last: (usize, bool, usize),
+    pub triangles: u64,
+}
+
+impl Default for CasterList {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            batches: Vec::with_capacity(16),
+            groups: KeyMap::default(),
+            masked_groups: KeyMap::default(),
+            lod_rows: Vec::new(),
+            fading: 0,
+            visible: Vec::with_capacity(64),
+            partial: Vec::with_capacity(64),
+            tails: Vec::new(),
+            last: (usize::MAX, false, 0),
+            triangles: 0,
+        }
+    }
+}
+
+impl CasterList {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.batches.clear();
+        self.groups.clear();
+        self.masked_groups.clear();
+        self.lod_rows.clear();
+        self.fading = 0;
+        self.visible.clear();
+        self.partial.clear();
+        self.tails.clear();
+        self.last = (usize::MAX, false, 0);
+        self.triangles = 0;
+    }
+
+    pub fn push(&mut self, geometry: &Geometry, mesh_row: usize, use_clusters: bool) {
+        self.push_draw(geometry, mesh_row as u32, use_clusters);
+    }
+
+    pub fn caster_count(&self) -> u32 {
+        self.rows.len() as u32 - self.fading
+    }
+
+    pub fn draw_rows(&self) -> &[u32] {
+        if self.lod_rows.is_empty() {
+            &self.rows
+        } else {
+            &self.lod_rows
+        }
+    }
+
+    #[inline]
+    pub fn push_caster(&mut self, mesh: &Mesh, table: &InstanceTable, row: usize, lod: ShadowLod) {
+        let clustered = lod.clustered && mesh.use_clusters;
+        if !mesh.has_lod() || lod.width == 0. {
+            self.push(
+                super::shadow_geometry(mesh, &table.instances[row], lod.error),
+                row,
+                clustered,
+            );
+            return;
+        }
+        let scale = stretch(table.instances[row].world().matrix3).max(1e-6);
+        let draws = lod::blend_lod(mesh, lod.error / scale, lod.width);
+        if let Some((coarse, split)) = draws.second {
+            let fine_row = row as u32 | (u32::from(split) << lod::ROW_BITS);
+            self.push_draw(draws.first, fine_row, clustered);
+            self.push_draw(coarse, fine_row | (1 << 31), clustered);
+            self.fading += 1;
+        } else {
+            self.push(draws.first, row, clustered);
+        }
+    }
+
+    pub fn push_draw(&mut self, geometry: &Geometry, draw: u32, use_clusters: bool) {
+        let masked = draw > lod::ROW_MASK;
+        let key = geometry.key();
+        let batch = if self.last.0 == key && self.last.1 == masked {
+            self.last.2
+        } else {
+            let batches = &mut self.batches;
+            let groups = if masked {
+                &mut self.masked_groups
+            } else {
+                &mut self.groups
+            };
+            let batch = *groups.entry(key).or_insert_with(|| {
+                batches.push(Batch {
+                    geometry: geometry.clone(),
+                    instances: 0..0,
+                    clustered: 0,
+                });
+                batches.len() - 1
+            });
+            self.last = (key, masked, batch);
+            batch
+        };
+        if use_clusters && geometry.clusters().is_some() {
+            self.partial.push(self.visible.len() as u32);
+            self.batches[batch].clustered += 1;
+        }
+        self.batches[batch].instances.end += 1;
+        self.visible.push((batch, draw));
+    }
+
+    /// Group pushed rows by batch into `rows`, placing whole instances first and clustered tail last.
+    pub fn finalize(&mut self) {
+        let mut offset = 0u32;
+        self.triangles = 0;
+        self.tails.clear();
+        self.tails.reserve(self.batches.len());
+        for b in &mut self.batches {
+            let count = b.instances.end;
+            let whole = count - b.clustered;
+            self.triangles += count as u64 * (b.geometry.indices().len() / 3) as u64;
+            b.instances = offset..offset;
+            self.tails.push(offset + whole);
+            offset += count;
+        }
+        self.rows.resize(self.visible.len(), 0);
+        if self.partial.is_empty() {
+            for &(batch, row) in &self.visible {
+                let dst = self.batches[batch].instances.end as usize;
+                self.batches[batch].instances.end += 1;
+                self.rows[dst] = row;
+            }
+        } else {
+            let mut partial = 0usize;
+            for (v, &(batch, row)) in self.visible.iter().enumerate() {
+                let dst = if self.partial.get(partial) == Some(&(v as u32)) {
+                    partial += 1;
+                    let slot = self.tails[batch];
+                    self.tails[batch] += 1;
+                    slot as usize
+                } else {
+                    let end = &mut self.batches[batch].instances.end;
+                    let slot = *end as usize;
+                    *end += 1;
+                    slot
+                };
+                self.rows[dst] = row;
+            }
+            for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
+                b.instances.end = tail;
+            }
+        }
+        if self.fading > 0 {
+            std::mem::swap(&mut self.rows, &mut self.lod_rows);
+            self.rows.clear();
+            self.rows.reserve(self.lod_rows.len());
+            self.rows
+                .extend(self.lod_rows.iter().map(|draw| draw & lod::ROW_MASK));
+        }
+    }
+}

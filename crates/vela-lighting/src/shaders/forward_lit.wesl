@@ -339,7 +339,7 @@ fn evaluate_csm(world_p: vec3f, n: vec3f, nl: f32, view_depth: f32, cam_dist: f3
     let fade_start = frame.cascade_fade_plane[idx];
     let fade_inv = frame.cascade_fade_inv[idx];
     if fade_inv > 0.0 && view_depth > fade_start {
-        let t = clamp((view_depth - fade_start) * fade_inv, 0.0, 1.0);
+        let t = smoothstep(0.0, 1.0, (view_depth - fade_start) * fade_inv);
         if idx + 1u < count {
             let next_vis = sample_cascade_tent4(world_p, n, nl, cam_dist, idx + 1u);
             vis = mix(vis, next_vis, t);

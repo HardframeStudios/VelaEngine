@@ -904,7 +904,7 @@ pub fn create_shadow_pipeline_virtual(
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: None,
+        fragment: Some(crate::gpu_layouts::shadow_coverage(shader)),
         multiview_mask: None,
         cache: None,
     })

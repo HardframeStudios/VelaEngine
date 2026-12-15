@@ -64,6 +64,39 @@ pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>
     }
 }
 
+/// Shadow draw lists are partitioned by coverage, keeping the large
+/// opaque prefix on hardware depth-only rasterization.
+#[cfg(feature = "csm")]
+pub fn draw_shadow_stream(
+    pass: &mut w::RenderPass<'_>,
+    stream: &MeshStreamRef<'_>,
+    opaque: &w::RenderPipeline,
+    masked: &w::RenderPipeline,
+) {
+    let split = stream.draws.partition_point(|d| !d.lod_masked);
+    if split != 0 || stream.indirect.is_some() {
+        pass.set_pipeline(opaque);
+        draw_mesh_stream(
+            pass,
+            &MeshStreamRef {
+                draws: &stream.draws[..split],
+                ..*stream
+            },
+        );
+    }
+    if split < stream.draws.len() {
+        pass.set_pipeline(masked);
+        draw_mesh_stream(
+            pass,
+            &MeshStreamRef {
+                draws: &stream.draws[split..],
+                indirect: None,
+                ..*stream
+            },
+        );
+    }
+}
+
 impl LitRenderer {
     /// Encode all active Stages 1-6 render and compute passes into `encoder`.
     pub fn encode_frame(
@@ -417,9 +450,13 @@ impl LitRenderer {
                         }),
                         ..Default::default()
                     });
-                    pass.set_pipeline(&self.shadow_pipeline);
                     pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
-                    draw_mesh_stream(&mut pass, &inputs.static_streams[i]);
+                    draw_shadow_stream(
+                        &mut pass,
+                        &inputs.static_streams[i],
+                        &self.shadow_pipeline,
+                        &self.shadow_masked,
+                    );
                     if static_clusters && let Some(buffers) = inputs.static_streams[i].buffers {
                         pass.set_pipeline(&self.culler.shadow_virtual);
                         pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
@@ -447,9 +484,13 @@ impl LitRenderer {
                         }),
                         ..Default::default()
                     });
-                    pass.set_pipeline(&self.shadow_pipeline);
                     pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
-                    draw_mesh_stream(&mut pass, &inputs.movable_streams[i]);
+                    draw_shadow_stream(
+                        &mut pass,
+                        &inputs.movable_streams[i],
+                        &self.shadow_pipeline,
+                        &self.shadow_masked,
+                    );
                     if movable_clusters && let Some(buffers) = inputs.movable_streams[i].buffers {
                         pass.set_pipeline(&self.culler.shadow_virtual);
                         pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
@@ -481,9 +522,13 @@ impl LitRenderer {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
-            draw_mesh_stream(&mut pass, &inputs.combined_streams[i]);
+            draw_shadow_stream(
+                &mut pass,
+                &inputs.combined_streams[i],
+                &self.shadow_pipeline,
+                &self.shadow_masked,
+            );
             if combined_clusters && let Some(buffers) = inputs.combined_streams[i].buffers {
                 pass.set_pipeline(&self.culler.shadow_virtual);
                 pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);

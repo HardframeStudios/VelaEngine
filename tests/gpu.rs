@@ -1106,6 +1106,72 @@ fn clustered_csm_shadows_match_unclustered_shadows() -> Result<()> {
 
 #[cfg(feature = "lighting")]
 #[test]
+fn shadow_only_lod_blends_on_the_receiver_and_survives_cache_hits() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_CSM, STAGE_HDR, STAGE_SHADOW_CACHE};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (tex, view) = offscreen_target(&device, format, 128, 64);
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 64, 256);
+    pipe.settings.csm.cascade_count = 1;
+    pipe.settings.csm.max_distance = 8.;
+    pipe.settings.csm.shadow_size = 256;
+    let mut scene = Scene::new();
+    let mut camera = Camera::orthographic(4., 0.1, 20.);
+    camera.layers = 1;
+    let cam = scene.add("camera").at(0., 0., 4.).with(camera).id();
+    scene
+        .add("sun")
+        .at(0., 0., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    scene
+        .add("receiver")
+        .with(Mesh::new(Geometry::box_geometry(10., 6., 0.1)?, Vec3::ONE).with_shadows(false));
+    let fine = Geometry::box_geometry(3., 3., 0.1)?.virtualized(64)?;
+    let coarse = Geometry::box_geometry(1., 1., 0.1)?;
+    let mut caster = Mesh::new(fine, Vec3::ONE).with_lod(coarse, 1.)?;
+    caster.layers = 2; // The camera sees only the receiver.
+    let id = scene.add("caster").at(0., 0., 1.).with(caster).id();
+    for (cached, fixed, clustered) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        pipe.settings.stages = STAGE_HDR | STAGE_CSM;
+        pipe.settings.set_stage(STAGE_SHADOW_CACHE, cached);
+        pipe.settings.clustered_shadows = clustered;
+        scene.get_mut::<Mesh>(id).context("caster")?.static_caster = fixed;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let budget = pipe.extractor.cascades.context("cascade")?.slices[0].lod_error(0);
+        let mut values = [0usize; 4];
+        for (i, factor) in [1.2, 1., 1., 0.8].into_iter().enumerate() {
+            if i != 2 {
+                let mesh = scene.get_mut::<Mesh>(id).context("caster")?;
+                std::sync::Arc::make_mut(mesh.levels.as_mut().context("levels")?)[0].error =
+                    factor * budget;
+            }
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            if fixed && i == 2 {
+                assert_eq!(pipe.extractor.cache_plan.hit_mask, 1);
+            }
+            let frame = read_pixels(&device, &queue, &tex)?;
+            let pixels = frame.as_chunks::<4>().0;
+            // A strip covered by the fine shadow but not the coarse one.
+            values[i] = (24..40)
+                .flat_map(|y| (76..84).map(move |x| usize::from(pixels[y * 128 + x][0])))
+                .sum();
+        }
+        let [dark, middle, held, light] = values;
+        assert!(dark < middle && middle < light, "{values:?}");
+        assert_eq!(middle, held);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
 fn lod_masks_partition_depth_and_reverse_without_history() -> Result<()> {
     use vela::lighting::{LightingPipeline, STAGE_HDR, gpu::Occlusion};
     let Some(adapter) = adapter() else {
@@ -1312,6 +1378,8 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         .id();
 
     let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    // Keep the first render's cache valid instead of resizing to the default 2048.
+    pipe.settings.csm.shadow_size = 256;
     {
         let mut g = gpu::lock_scene(&pipe.scene_gpu);
         g.pool.policy = StreamingPolicy::Budgeted {
@@ -1337,16 +1405,19 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         assert!(g.pool.streamer.verify_top_down_invariant());
     }
 
-    // Stream progressively across 12 frames as camera sweeps across the terrain!
+    // Hold the initial pose through the first admission to exercise a hit
+    // on the cached root, then move during the multi-frame refinement.
     let mut max_resident = 1u32;
     let mut saw_eviction = false;
     let mut saw_upload = false;
     let mut refreshed_cached_cut = false;
-    for f in 0..14 {
-        let tr = scene.transform_mut(camera)?;
-        let side = if f < 7 { -25.0 } else { 25.0 };
-        tr.position = Vec3::new(side, 10.0, 35.0);
-        tr.rotation = Quat::from_rotation_x(-0.22);
+    for f in 0..15 {
+        if f > 0 {
+            let tr = scene.transform_mut(camera)?;
+            let side = if f <= 7 { -25.0 } else { 25.0 };
+            tr.position = Vec3::new(side, 10.0, 35.0);
+            tr.rotation = Quat::from_rotation_x(-0.22);
+        }
         pipe.render(&queue, &mut scene, camera, &view)?;
         device.poll(w::PollType::wait_indefinitely())?;
 
@@ -1362,14 +1433,9 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         if st.uploaded_bytes_frame > 0 {
             saw_upload = true;
             for (i, entry) in pipe.extractor.shadow_cache.entries.iter().enumerate() {
-                if pipe.extractor.cache_plan.hit_mask & (1 << i) != 0
-                    && pipe.static_streams[i].total_dag_tiles > 0
-                {
-                    assert!(
-                        !entry.static_valid,
-                        "cached root must be refined after admission"
-                    );
-                    refreshed_cached_cut = true;
+                if pipe.static_streams[i].total_dag_tiles > 0 {
+                    assert!(!entry.static_valid, "never cache a partial page fade");
+                    refreshed_cached_cut |= pipe.extractor.cache_plan.hit_mask & (1 << i) != 0;
                 }
             }
         }
@@ -1387,6 +1453,16 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
             "expected LRU leaf-first eviction under 96 KiB cap (max_resident={max_resident})"
         );
         assert!(refreshed_cached_cut);
+        // Let the same view finish loading without eviction pressure.
+        gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: 4 * 1024 * 1024,
+            max_resident_bytes: 0,
+        };
+        for _ in 0..vela::streaming::ADMISSION_FRAMES + 3 {
+            pipe.render(&queue, &mut scene, camera, &view)?;
+            device.poll(w::PollType::wait_indefinitely())?;
+        }
+        assert_eq!(pipe.extractor.cache_plan.frame_hits, 4);
         // Lazily discovering an ordinary mesh level must not discard the
         // streamed terrain or its outstanding residency feedback.
         let mut g = gpu::lock_scene(&pipe.scene_gpu);

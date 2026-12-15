@@ -55,6 +55,8 @@ pub struct LitRenderer {
     pub shadow_bg: w::BindGroup,
     #[cfg(feature = "csm")]
     pub shadow_pipeline: w::RenderPipeline,
+    #[cfg(feature = "csm")]
+    pub shadow_masked: w::RenderPipeline,
     #[cfg(feature = "hdr")]
     pub prepass_uniform: w::Buffer,
     #[cfg(feature = "hdr")]
@@ -200,7 +202,7 @@ impl LitRenderer {
         );
 
         #[cfg(feature = "csm")]
-        let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline) = {
+        let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline, shadow_masked) = {
             let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
             let stride = (size_of::<ShadowViewUniform>() as u32).next_multiple_of(align);
             let buf = uniform_buffer(device, "vela-lighting shadow views", (stride * 4) as u64);
@@ -208,7 +210,7 @@ impl LitRenderer {
                 label: Some("vela-lighting shadow bgl"),
                 entries: &[w::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: w::ShaderStages::VERTEX,
+                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
                     ty: w::BindingType::Buffer {
                         ty: w::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
@@ -236,7 +238,8 @@ impl LitRenderer {
             });
             let sm = shader_module(device, "vela-lighting shadow_depth", SHADOW_DEPTH_SHADER);
             let pipe = create_shadow_pipeline(device, &pl, &sm);
-            (buf, stride, bgl, bg, pipe)
+            let masked = shadow_depth_pipeline(device, &pl, &sm, true);
+            (buf, stride, bgl, bg, pipe, masked)
         };
 
         #[cfg(feature = "hdr")]
@@ -557,6 +560,8 @@ impl LitRenderer {
             shadow_bg,
             #[cfg(feature = "csm")]
             shadow_pipeline,
+            #[cfg(feature = "csm")]
+            shadow_masked,
             #[cfg(feature = "hdr")]
             prepass_uniform,
             #[cfg(feature = "hdr")]

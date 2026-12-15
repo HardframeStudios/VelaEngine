@@ -222,6 +222,7 @@ impl LitRenderer {
                     (s.csm.receiver_depth_bias * sl.texel_size / depth_span).max(1e-6);
                 let sv = ShadowViewUniform {
                     clip: sl.view_projection.to_cols_array_2d(),
+                    origin: sl.texel_origin(),
                 };
                 let bytes = bytemuck::bytes_of(&sv);
                 if pack_contiguous {

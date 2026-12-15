@@ -1,7 +1,10 @@
-// Stage 1/2 — Ultra-lean depth-only cascade shadow vertex shader.
+// Depth-only outside transition bands. Blended casters use the same
+// complementary mesh and DAG ranks as the visibility prepass.
+import package::common::{instance_row, lod_code, lod_visible};
 
 struct ShadowView {
     clip: mat4x4f,
+    origin: vec4u,
 }
 
 @group(0) @binding(0) var<uniform> shadow_view: ShadowView;
@@ -32,7 +35,26 @@ struct Input {
     return shadow_view.clip * vec4f(world, 1.0);
 }
 
-@vertex fn depth_virtual(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+struct ShadowVertex {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(flat) coverage: u32,
+}
+
+@vertex fn depth_masked(i: Input) -> ShadowVertex {
+    let inst = instances[instance_row(i.row)];
+    let p = vec4f(i.p, 1.0);
+    let world = vec3f(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p));
+    return ShadowVertex(shadow_view.clip * vec4f(world, 1.0), lod_code(i.row, 0u));
+}
+
+@fragment fn coverage_fs(i: ShadowVertex) {
+    // Undo page and texel snapping so a cache recenter never reshuffles
+    // the mask over stationary leaves. Keep the hash input small and exact.
+    let grid = (vec2u(i.clip.xy) + shadow_view.origin.xy) & vec2u(255u);
+    if !lod_visible(vec2f(grid) + vec2f(0.5), i.coverage) { discard; }
+}
+
+@vertex fn depth_virtual(@builtin(vertex_index) vid: u32) -> ShadowVertex {
     let vis = v_vis_clusters[vid >> 9u];
     let local_v = vid & 511u;
     var vp: vec3f;
@@ -53,8 +75,8 @@ struct Input {
         let gv = v_cluster_verts[vis.y + local_v] * 6u;
         vp = vec3f(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
     }
-    let inst = instances[vis.x];
+    let inst = instances[instance_row(vis.x)];
     let p = vec4f(vp, 1.0);
     let world = vec3f(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p));
-    return shadow_view.clip * vec4f(world, 1.0);
+    return ShadowVertex(shadow_view.clip * vec4f(world, 1.0), lod_code(vis.x, vis.w));
 }

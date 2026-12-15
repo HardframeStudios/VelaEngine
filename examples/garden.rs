@@ -637,7 +637,13 @@ impl GardenDemo {
             t.candidates
         );
         if let Some(set) = &self.extractor.cascades {
-            out.push_str(" | CSM m:");
+            let fading: u32 = self.extractor.static_lists[..set.count]
+                .iter()
+                .chain(&self.extractor.movable_lists[..set.count])
+                .chain(&self.extractor.combined_lists[..set.count])
+                .map(|list| list.fading)
+                .sum();
+            let _ = write!(out, " | {fading} shadow fades | CSM m:");
             for slice in &set.slices[..set.count] {
                 let _ = write!(out, " {:.0}", slice.raw_far);
             }

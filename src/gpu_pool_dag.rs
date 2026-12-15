@@ -386,6 +386,7 @@ impl GeometryPool {
             group_offset: slot.dag_group_offset,
             groups: group_allocs,
             changed_frame: self.streamer.frame_counter,
+            admitted_frame: None,
         });
         if self.streamer.resident_bytes > self.max_slab_bytes
             && self.streamer.overflow_slabs.is_empty()
@@ -640,6 +641,8 @@ impl GeometryPool {
                             );
                             self.streamer.assets[ai].groups[gid] = alloc;
                             self.streamer.assets[ai].changed_frame = self.streamer.frame_counter;
+                            self.streamer.assets[ai].admitted_frame =
+                                Some(self.streamer.frame_counter);
                             let g = &dag.groups[gid];
                             for &p in &g.parents[..g.parent_count as usize] {
                                 if p != INVALID_GROUP {

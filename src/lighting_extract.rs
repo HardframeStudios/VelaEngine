@@ -532,13 +532,20 @@ impl SceneLightingExtractor {
 
         if use_movable_fast_path && let Some(meshes) = meshes {
             if self.movable_rows.len() >= 16 {
-                self.mov_cx.clear();
-                self.mov_cy.clear();
-                self.mov_cz.clear();
-                self.mov_hx.clear();
-                self.mov_hy.clear();
-                self.mov_hz.clear();
+                let capacity = self.movable_rows.len();
+                for axis in [
+                    &mut self.mov_cx,
+                    &mut self.mov_cy,
+                    &mut self.mov_cz,
+                    &mut self.mov_hx,
+                    &mut self.mov_hy,
+                    &mut self.mov_hz,
+                ] {
+                    axis.clear();
+                    axis.reserve(capacity);
+                }
                 self.mov_valid_rows.clear();
+                self.mov_valid_rows.reserve(capacity);
                 let tlen = table.len();
                 for &row_u32 in &self.movable_rows {
                     let row = row_u32 as usize;
@@ -564,16 +571,15 @@ impl SceneLightingExtractor {
                 let mut slabs = cascade_slabs(&cascade_bounds);
                 slabs.active &= !rebuild_static_mask;
                 simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
-                for c in 0..count {
-                    if rebuild_static_mask & (1 << c) != 0 {
-                        continue;
+                let classify = |c: usize, movables: &mut CasterList| {
+                    if slabs.active & (1 << c) == 0 {
+                        return;
                     }
                     let min_half = if c >= 2 && min_far_texels > 0.0 {
                         0.5 * min_far_texels * texels[c]
                     } else {
                         0.0
                     };
-                    let movables = &mut self.movable_lists[c];
                     let valid = &self.mov_valid_rows;
                     let (mhx, mhy, mhz) = (&self.mov_hx, &self.mov_hy, &self.mov_hz);
                     simd::for_each_bit(&self.cascade_rows[c], |idx| {
@@ -586,6 +592,26 @@ impl SceneLightingExtractor {
                         };
                         movables.push_caster(mesh, table, row, caster_lods[c]);
                     });
+                };
+                if capacity >= 2048
+                    && slabs.active.count_ones() > 1
+                    && crate::workers::cpu_count() > 1
+                {
+                    // Independent output lists keep row order deterministic.
+                    // Give the caller the far slice first (usually the most
+                    // candidates). Lock once per slice, never per caster.
+                    let lists = self.movable_lists.each_mut().map(std::sync::Mutex::new);
+                    crate::workers::parallel_for(count, count, |job| {
+                        let c = count - 1 - job;
+                        let mut list = lists[c]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        classify(c, &mut list);
+                    });
+                } else {
+                    for (c, list) in self.movable_lists.iter_mut().take(count).enumerate() {
+                        classify(c, list);
+                    }
                 }
             } else {
                 for &row_u32 in &self.movable_rows {

@@ -4,6 +4,23 @@ use std::time::Duration;
 use vela::prelude::*;
 
 #[test]
+fn changing_worker_counts_run_each_partition_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let visits = [const { AtomicUsize::new(0) }; 8];
+    for count in [8, 2, 4, 1, 7, 3, 8] {
+        vela::workers::parallel_workers(count, |wid| {
+            visits[wid].fetch_add(1, Ordering::Relaxed);
+        });
+        for (wid, seen) in visits.iter().enumerate() {
+            assert_eq!(
+                seen.swap(0, Ordering::Relaxed),
+                usize::from(wid < count.min(vela::workers::cpu_count()))
+            );
+        }
+    }
+}
+
+#[test]
 fn scene_lifetime_hierarchy_and_sparse_columns() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let root = scene.add("root").at(1., 0., 0.).id();

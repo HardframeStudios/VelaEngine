@@ -55,7 +55,9 @@ pub struct PoolState {
 /// Shared synchronization primitives for [`WorkerPool`].
 pub struct PoolShared {
     pub state: Mutex<PoolState>,
-    pub cvar_start: Condvar,
+    /// One wakeup per selected helper, indexed by `wid - 1`. A short view
+    /// job should not wake the full pool and contend for the job lock.
+    pub cvar_start: Box<[Condvar]>,
     pub cvar_done: Condvar,
 }
 
@@ -105,7 +107,7 @@ pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
                 Err(p) => p.into_inner(),
             };
             while st.job.generation == seen_gen || wid > st.job.active_helpers {
-                st = match shared.cvar_start.wait(st) {
+                st = match shared.cvar_start[wid - 1].wait(st) {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
@@ -149,7 +151,7 @@ impl WorkerPool {
                 done_helpers: 0,
                 panic_payload: None,
             }),
-            cvar_start: Condvar::new(),
+            cvar_start: (0..helper_count).map(|_| Condvar::new()).collect(),
             cvar_done: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(helper_count);
@@ -228,10 +230,19 @@ pub fn parallel_workers<F: Fn(usize) + Sync>(workers: usize, body: F) {
         st.done_helpers = 0;
         st.panic_payload = None;
     }
-    pool.shared.cvar_start.notify_all();
+    // Each waiter checks the generation under the state mutex, so even a
+    // newly spawned helper that hasn't reached wait() cannot miss its job.
+    for start in &pool.shared.cvar_start[..active_helpers] {
+        start.notify_one();
+    }
 
     let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         body(0);
+        // Thread creation may have stopped early under an OS resource cap.
+        // The work was already partitioned for all requested worker IDs.
+        for wid in active_helpers + 1..workers {
+            body(wid);
+        }
     }));
 
     let worker_panic = {

@@ -156,6 +156,10 @@ pub struct SceneLightingExtractor {
     #[cfg(feature = "csm")]
     pub shadow_lod_fade: f32,
     #[cfg(feature = "csm")]
+    pub receivers: [Option<super::receivers::ReceiverFootprint>; csm::MAX_CASCADES],
+    #[cfg(feature = "csm")]
+    pub shadow_content: (u32, u64),
+    #[cfg(feature = "csm")]
     pub static_lists: [CasterList; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub movable_lists: [CasterList; csm::MAX_CASCADES],
@@ -453,7 +457,11 @@ impl SceneLightingExtractor {
             (false, ((1u16 << count) - 1) as u8)
         };
 
+        self.shadow_content = (table.id, table.version);
+        self.movable_cascade_mask = 0;
         for i in 0..count {
+            self.receivers[i] =
+                super::receivers::ReceiverFootprint::new(cam, &set.slices[i], &settings.csm);
             self.static_lists[i].clear();
             self.movable_lists[i].clear();
             self.combined_lists[i].clear();
@@ -536,12 +544,19 @@ impl SceneLightingExtractor {
                     };
                     let movables = &mut self.movable_lists[c];
                     let valid = &self.mov_valid_rows;
+                    let receivers = &self.receivers[c];
                     let (mhx, mhy, mhz) = (&self.mov_hx, &self.mov_hy, &self.mov_hz);
                     simd::for_each_bit(&self.cascade_rows[c], |idx| {
                         if min_half > 0.0 && mhx[idx].max(mhy[idx]).max(mhz[idx]) < min_half {
                             return;
                         }
                         let row = valid[idx] as usize;
+                        if let Some(volume) = receivers {
+                            let b = table.bounds(row);
+                            if !volume.accepts(b.center, b.half_size) {
+                                return;
+                            }
+                        }
                         let Some(mesh) = meshes.values.get(row) else {
                             return;
                         };
@@ -572,6 +587,12 @@ impl SceneLightingExtractor {
                         {
                             continue;
                         }
+                        if self.receivers[c]
+                            .as_ref()
+                            .is_some_and(|v| !v.accepts(bounds.center, bounds.half_size))
+                        {
+                            continue;
+                        }
                         self.movable_lists[c].push_caster(mesh, table, row, caster_lods[c]);
                     }
                 }
@@ -595,6 +616,7 @@ impl SceneLightingExtractor {
                     &mut self.movable_lists[c],
                     &mut self.combined_lists[c],
                 );
+                let receivers = &self.receivers[c];
                 simd::for_each_bit(&self.cascade_rows[c], |row| {
                     if min_half > 0.0
                         && table.hx[row].max(table.hy[row]).max(table.hz[row]) < min_half
@@ -622,6 +644,14 @@ impl SceneLightingExtractor {
                         || (caching_active && mesh.static_caster && !rebuild_static)
                     {
                         return;
+                    }
+                    if (!caching_active || !mesh.static_caster)
+                        && let Some(volume) = receivers
+                    {
+                        let b = table.bounds(row);
+                        if !volume.accepts(b.center, b.half_size) {
+                            return;
+                        }
                     }
                     let list = if !caching_active {
                         &mut *combined

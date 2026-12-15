@@ -10,6 +10,9 @@ pub use glam;
 #[cfg(feature = "csm")]
 pub mod csm;
 
+#[cfg(feature = "csm")]
+pub mod receivers;
+
 #[cfg(feature = "shadow-cache")]
 pub mod cache;
 

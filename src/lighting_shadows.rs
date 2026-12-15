@@ -7,6 +7,28 @@ use crate::{
     view::RenderList,
 };
 
+/// Identity of a movable depth layer. Placement and light basis are pinned
+/// by the static cache; a static miss always invalidates its movable partner.
+#[derive(Clone, Copy, Default)]
+pub struct MovableLayer {
+    pub content: (u32, u64),
+    pub coverage: Option<super::receivers::ReceiverFootprint>,
+    pub min_far_texels: f32,
+    pub clustered: bool,
+}
+
+impl MovableLayer {
+    pub fn covers(&self, next: &Self) -> bool {
+        self.min_far_texels == next.min_far_texels
+            && self.clustered == next.clustered
+            && match (&self.coverage, &next.coverage) {
+                (Some(old), Some(required)) => old.covers(required),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// Active shadow frame dispatch state computed in [`LightingPipeline::upload_csm_streams`].
 pub struct CsmFrameState {
     pub count: usize,
@@ -97,15 +119,28 @@ impl LightingPipeline {
                         pool,
                     )?;
                 }
-                let force = cadence <= 1
+                let next = MovableLayer {
+                    content: extracted.shadow_content,
+                    coverage: extracted.receivers[i],
+                    min_far_texels: settings.csm.min_far_caster_texels,
+                    clustered: settings.clustered_shadows,
+                };
+                let previous = &self.movable_layers[i];
+                let changed = next.content.0 == 0 || next.content != previous.content;
+                let scheduled = cadence <= 1
                     || i < start_c
-                    || shadow_page_state(pool, &self.movable_streams[i], extracted.shadow_lod_fade)
-                        != ShadowPageState::Stable
-                    || (rebuild_mask & bit) != 0
-                    || !self.movable_layer_valid[i];
-                let due = force
                     || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);
+                let due = (rebuild_mask & bit) != 0
+                    || !self.movable_layer_valid[i]
+                    || (changed && scheduled)
+                    || !previous.covers(&next)
+                    || shadow_page_state(pool, &self.movable_streams[i], extracted.shadow_lod_fade)
+                        != ShadowPageState::Stable;
                 if due {
+                    // Only encode() can validate this pending layer, including
+                    // a transition to an empty layer (no depth pass needed).
+                    self.movable_layer_valid[i] = false;
+                    self.movable_layers[i] = next;
                     movable_update_mask |= bit;
                     let list = &extracted.movable_lists[i];
                     self.movable_streams[i].upload(

@@ -57,6 +57,7 @@ pub struct Options {
     pub lod_fade: f32,
     pub stream_cap_mb: u64,
     pub clustered_shadows: bool,
+    pub receiver_culling: bool,
     pub shadows: bool,
     pub occlusion: bool,
     pub retained_table: bool,
@@ -92,6 +93,7 @@ impl Default for Options {
             lod_fade: vela::view::lod::DEFAULT_FADE,
             stream_cap_mb: 96,
             clustered_shadows: true,
+            receiver_culling: true,
             shadows: true,
             occlusion: true,
             retained_table: true,
@@ -185,6 +187,7 @@ pub fn parse_args() -> Result<Options> {
             "--no-clusters" | "--whole" => o.clustered = false,
             "--clustered-shadows" => o.clustered_shadows = true,
             "--no-clustered-shadows" => o.clustered_shadows = false,
+            "--no-receiver-culling" => o.receiver_culling = false,
             "--shadows" => o.shadows = true,
             "--no-shadows" => o.shadows = false,
             "--occlusion" => o.occlusion = true,
@@ -266,6 +269,7 @@ impl GardenDemo {
         settings.contact.ray_length = 0.25;
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
+        settings.csm.receiver_culling = opts.receiver_culling;
         settings.clustered_shadows = opts.clustered_shadows;
         settings.set_stage(STAGE_CSM, opts.shadows);
         let mut pipeline =
@@ -643,7 +647,12 @@ impl GardenDemo {
                 .chain(&self.extractor.combined_lists[..set.count])
                 .map(|list| list.fading)
                 .sum();
-            let _ = write!(out, " | {fading} shadow fades | CSM m:");
+            let updated = self.pipeline.movable_update_mask.count_ones();
+            let _ = write!(
+                out,
+                " | {fading} sh.fade {updated}/{} upd | CSM m:",
+                set.count
+            );
             for slice in &set.slices[..set.count] {
                 let _ = write!(out, " {:.0}", slice.raw_far);
             }

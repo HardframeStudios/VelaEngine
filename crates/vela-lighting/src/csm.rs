@@ -30,6 +30,8 @@ pub struct CascadeConfig {
     pub pcf_radius_texels: f32,
     /// Minimum caster world extent (in cascade texels) required in far cascades (`c >= 2`).
     pub min_far_caster_texels: f32,
+    /// Restrict transient raster and casters to the swept view slice.
+    pub receiver_culling: bool,
 }
 
 impl Default for CascadeConfig {
@@ -46,6 +48,7 @@ impl Default for CascadeConfig {
             receiver_depth_bias: 1.5,
             pcf_radius_texels: 1.4,
             min_far_caster_texels: 0.5,
+            receiver_culling: true,
         }
     }
 }

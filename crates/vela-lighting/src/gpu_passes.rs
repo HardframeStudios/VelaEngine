@@ -484,6 +484,9 @@ impl LitRenderer {
                         }),
                         ..Default::default()
                     });
+                    if let Some([x, y, r, b]) = inputs.receiver_rects[i] {
+                        pass.set_scissor_rect(x, y, r - x, b - y);
+                    }
                     pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                     draw_shadow_stream(
                         &mut pass,
@@ -522,6 +525,9 @@ impl LitRenderer {
                 }),
                 ..Default::default()
             });
+            if let Some([x, y, r, b]) = inputs.receiver_rects[i] {
+                pass.set_scissor_rect(x, y, r - x, b - y);
+            }
             pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
             draw_shadow_stream(
                 &mut pass,

@@ -1,0 +1,137 @@
+//! Receiver-driven shadow culling. Only transient maps can be cropped to
+//! the view: persistent static layers must cover the entire pinned page.
+use crate::{
+    CameraSliceInput,
+    csm::{CascadeConfig, CascadeSlice},
+};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiverFootprint {
+    pub corners: [Vec3; 8],
+    /// Inward unit planes, expanded by the filter and reuse margin.
+    pub planes: [Vec4; 6],
+    pub sun_dot: [f32; 6],
+    pub filter: f32,
+    /// Half-open raster bounds, in shadow texels, with and without reuse padding.
+    pub scissor: [u32; 4],
+    pub required: [u32; 4],
+}
+
+impl ReceiverFootprint {
+    pub fn new(cam: &CameraSliceInput, slice: &CascadeSlice, cfg: &CascadeConfig) -> Option<Self> {
+        if !cfg.receiver_culling {
+            return None;
+        }
+        let view = Mat4::from(cam.view);
+        let projection = cam.projection;
+        let clip = projection * view;
+        let inv = projection.inverse();
+        let world = cam.view.inverse();
+        let mut corners = [Vec3::ZERO; 8];
+        let mut farthest = 0.0f32;
+        let mut lo = Vec2::ONE;
+        let mut hi = Vec2::ZERO;
+        for (i, p) in corners.iter_mut().enumerate() {
+            let z = if i < 4 {
+                slice.split_near
+            } else {
+                slice.split_far
+            };
+            let h = projection * Vec4::new(0., 0., -z, 1.);
+            let x = if i & 1 == 0 { -h.w } else { h.w };
+            let y = if i & 2 == 0 { -h.w } else { h.w };
+            let v = inv * Vec4::new(x, y, h.z, h.w);
+            *p = world.transform_point3(v.truncate() / v.w);
+            if !p.is_finite() {
+                return None;
+            }
+            farthest = farthest.max(cam.eye.distance_squared(*p));
+            let uv = slice.view_projection.transform_point3(*p).truncate() * Vec2::new(0.5, -0.5)
+                + Vec2::splat(0.5);
+            lo = lo.min(uv);
+            hi = hi.max(uv);
+        }
+        // Bound forward_lit's distance/texel normal offset, sun offset,
+        // 5x5 PCF including bilinear taps, and finite precision at the edges.
+        let texel = slice.texel_size;
+        let filter = (cfg.normal_bias * farthest.sqrt() / projection.x_axis.x.abs().max(1e-6))
+            .max(0.0002)
+            .max(cfg.texel_normal_bias * texel)
+            + 5. * texel;
+        let pad = filter + 0.025 * slice.radius;
+        let size = cfg.shadow_size.max(1) as f32;
+        let rect = |margin: f32| {
+            let border = Vec2::splat(margin / texel);
+            let a = (lo * size - border)
+                .floor()
+                .clamp(Vec2::ZERO, Vec2::splat(size - 1.));
+            let b = (hi * size + border)
+                .ceil()
+                .clamp(Vec2::ONE, Vec2::splat(size));
+            [a.x as u32, a.y as u32, b.x as u32, b.y as u32]
+        };
+        let x = clip.row(0);
+        let y = clip.row(1);
+        let w = clip.row(3);
+        let depth = -view.row(2);
+        let planes = [
+            depth - Vec4::W * slice.split_near,
+            Vec4::W * slice.split_far - depth,
+            w + x,
+            w - x,
+            w + y,
+            w - y,
+        ]
+        .map(|p| p / p.truncate().length() + Vec4::W * pad);
+        let sun_dot = planes.map(|p| p.truncate().dot(slice.basis.z_axis));
+        Some(Self {
+            corners,
+            planes,
+            sun_dot,
+            filter,
+            scissor: rect(pad),
+            required: rect(filter),
+        })
+    }
+
+    /// Sweep the caster AABB away from the sun, intersecting its valid
+    /// travel interval with every receiver half-space. Unlike camera culling
+    /// this retains off-screen trees whose shadows reach visible ground.
+    #[inline]
+    pub fn accepts(&self, center: Vec3, half: Vec3) -> bool {
+        let mut enter = 0.0f32;
+        let mut exit = f32::INFINITY;
+        for (plane, rate) in self.planes.iter().zip(self.sun_dot) {
+            let n = plane.truncate();
+            let dist = n.dot(center) + plane.w + n.abs().dot(half);
+            if rate > 0. {
+                exit = exit.min(dist / rate);
+            } else if rate < 0. {
+                enter = enter.max(dist / rate);
+            } else if dist < 0. {
+                return false;
+            }
+            if enter > exit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A staggered layer remains valid only while both the cropped raster
+    /// and the original caster volume still cover all current receivers.
+    pub fn covers(&self, next: &Self) -> bool {
+        let [x, y, r, b] = self.scissor;
+        let [nx, ny, nr, nb] = next.required;
+        x <= nx
+            && y <= ny
+            && r >= nr
+            && b >= nb
+            && self.planes.iter().all(|p| {
+                next.corners
+                    .iter()
+                    .all(|v| p.truncate().dot(*v) + p.w >= next.filter)
+            })
+    }
+}

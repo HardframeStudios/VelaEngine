@@ -290,7 +290,17 @@ impl InstanceTable {
         };
         let edited = meshes.changed_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
-            (Some([]), Some(([], []))) if same_rows => {
+            // A camera/light-only graph update changes no instance rows.
+            // Preserve the last delta for GPU readers still one version behind.
+            (Some(slots), Some(([], [])))
+                if same_rows
+                    && slots.iter().all(|&slot| {
+                        meshes
+                            .sparse
+                            .get(slot as usize)
+                            .is_none_or(|&row| row == VACANT)
+                    }) =>
+            {
                 self.prev_graph_epoch = old_graph_epoch;
                 self.incremental_move_sync = true;
                 self.moved_static_caster = false;

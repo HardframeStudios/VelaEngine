@@ -57,6 +57,8 @@ pub struct LightingPipeline {
     #[cfg(feature = "csm")]
     pub movable_layer_valid: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
+    pub movable_layers: [MovableLayer; csm::MAX_CASCADES],
+    #[cfg(feature = "csm")]
     pub movable_layer_nonempty: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub movable_target_gen: u64,
@@ -138,6 +140,8 @@ impl LightingPipeline {
             combined_streams: std::array::from_fn(|_| Stream::default()),
             #[cfg(feature = "csm")]
             movable_layer_valid: [false; csm::MAX_CASCADES],
+            #[cfg(feature = "csm")]
+            movable_layers: Default::default(),
             #[cfg(feature = "csm")]
             movable_layer_nonempty: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
@@ -700,6 +704,9 @@ impl LightingPipeline {
                     composite_clean_mask,
                     hit_mask,
                     movable_update_mask: self.movable_update_mask,
+                    receiver_rects: std::array::from_fn(|i| {
+                        extracted.receivers[i].as_ref().map(|v| v.scissor)
+                    }),
                     static_streams: std::array::from_fn(|i| {
                         stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
                     }),

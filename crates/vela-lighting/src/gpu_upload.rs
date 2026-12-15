@@ -94,6 +94,12 @@ impl LitRenderer {
     pub fn upload_frame(&mut self, queue: &w::Queue, inputs: &FrameInputs<'_>) {
         self.ensure_targets(inputs);
         self.frame_index = self.frame_index.wrapping_add(1);
+        #[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+        let phase = if self.temporal_jitter {
+            self.frame_index & 7
+        } else {
+            0
+        };
 
         let s = &inputs.settings;
         #[cfg(feature = "hdr")]
@@ -325,7 +331,7 @@ impl LitRenderer {
                     s.gtao.slice_count.clamp(1, 8),
                     s.gtao.steps_per_slice.clamp(1, 12),
                     self.gtao_downsample,
-                    self.frame_index & 7,
+                    phase,
                 ],
             };
             queue.write_buffer(&self.gtao_uniform, 0, bytemuck::bytes_of(&gu));
@@ -351,7 +357,7 @@ impl LitRenderer {
                         0.0
                     },
                     s.contact.compare_tolerance_scale,
-                    (self.frame_index & 7) as f32,
+                    phase as f32,
                 ],
                 intensities: [
                     s.contact.casting_intensity,

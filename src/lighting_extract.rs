@@ -6,10 +6,7 @@
 use crate::simd as light_simd;
 use crate::{
     geometry::Mesh,
-    lighting::{
-        CameraSliceInput, LightingSettings, LightingTelemetry, STAGE_CLUSTERED_LIGHTS, STAGE_CSM,
-        STAGE_SHADOW_CACHE, SunLight,
-    },
+    lighting::{CameraSliceInput, LightingSettings, LightingTelemetry, SunLight},
     scene::Scene,
     store::VACANT,
     view::{InstanceTable, RenderList},
@@ -17,12 +14,12 @@ use crate::{
 #[cfg(feature = "clustered-lights")]
 use glam::{Vec3, Vec4};
 use std::num::NonZeroU32;
-#[cfg(feature = "shadow-cache")]
-use vela_lighting::cache;
 #[cfg(feature = "clustered-lights")]
-use vela_lighting::cluster;
+use vela_lighting::{STAGE_CLUSTERED_LIGHTS, cluster};
 #[cfg(feature = "csm")]
-use vela_lighting::csm;
+use vela_lighting::{STAGE_CSM, csm};
+#[cfg(feature = "shadow-cache")]
+use vela_lighting::{STAGE_SHADOW_CACHE, cache};
 
 #[cfg(feature = "csm")]
 use crate::{geometry::Geometry, simd, store::KeyMap, view::Batch};
@@ -192,6 +189,21 @@ pub fn shadow_lod_scale(scene: &Scene, mesh: &Mesh, id: crate::scene::Object) ->
     }
     let model = scene.slot_world(id)?;
     Some(1.0 / crate::view::stretch(model.matrix3).max(1e-6))
+}
+
+/// Use the packed row, not just the owning object: InstancedMesh instances
+/// can have different scales within one cascade.
+#[cfg(feature = "csm")]
+#[inline]
+pub fn shadow_geometry<'a>(
+    mesh: &'a Mesh,
+    instance: &crate::view::Instance,
+    world_error: f32,
+) -> &'a Geometry {
+    if !mesh.has_lod() {
+        return mesh.geometry();
+    }
+    mesh.select(world_error / crate::view::stretch(instance.world().matrix3).max(1e-6))
 }
 
 /// Single-pass SIMD multi-cascade caster extractor and frustum-culled local light extractor.
@@ -554,6 +566,7 @@ impl SceneLightingExtractor {
             set.slices[2].texel_size,
             set.slices[3].texel_size,
         ];
+        let errors: [f32; csm::MAX_CASCADES] = std::array::from_fn(|i| set.slices[i].lod_error(i));
         let clustered_shadows = settings.clustered_shadows;
         let min_far_texels = settings.csm.min_far_caster_texels;
 
@@ -615,24 +628,17 @@ impl SceneLightingExtractor {
                             return;
                         }
                         let row = valid[idx] as usize;
-                        let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
-                        else {
+                        let Some(mesh) = meshes.values.get(row) else {
                             return;
                         };
-                        let geom = match shadow_lod_scale(scene, mesh, *id) {
-                            Some(inv_scale) if c >= 1 => {
-                                mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
-                            }
-                            _ => mesh.geometry(),
-                        };
+                        let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
                         movables.push(geom, row, clustered_shadows && mesh.use_clusters);
                     });
                 }
             } else {
                 for &row_u32 in &self.movable_rows {
                     let row = row_u32 as usize;
-                    let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
-                    else {
+                    let Some(mesh) = meshes.values.get(row) else {
                         continue;
                     };
                     if row >= table.len() {
@@ -644,7 +650,6 @@ impl SceneLightingExtractor {
                         continue;
                     }
                     let max_h = bounds.half_size.max_element();
-                    let inv_scale = shadow_lod_scale(scene, mesh, *id);
                     let use_c = clustered_shadows && mesh.use_clusters;
                     while mask != 0 {
                         let c = mask.trailing_zeros() as usize;
@@ -655,12 +660,7 @@ impl SceneLightingExtractor {
                         {
                             continue;
                         }
-                        let geom = match inv_scale {
-                            Some(inv_scale) if c >= 1 => {
-                                mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
-                            }
-                            _ => mesh.geometry(),
-                        };
+                        let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
                         self.movable_lists[c].push(geom, row, use_c);
                     }
                 }
@@ -690,38 +690,29 @@ impl SceneLightingExtractor {
                     {
                         return;
                     }
-                    let (mesh, id) = if row < base_rows {
-                        let Some(meshes) = meshes else {
+                    let mesh = if row < base_rows {
+                        let Some(m) = meshes.and_then(|m| m.values.get(row)) else {
                             return;
                         };
-                        let (Some(m), Some(&id)) = (meshes.values.get(row), meshes.ids.get(row))
-                        else {
-                            return;
-                        };
-                        (m, id)
+                        m
                     } else {
                         let Some(inst) = instanced else {
                             return;
                         };
-                        let Some(&(id, im_row)) = table.instanced_meta.get(row - base_rows) else {
+                        let Some(&(_, im_row)) = table.instanced_meta.get(row - base_rows) else {
                             return;
                         };
                         let Some(im) = inst.values.get(im_row) else {
                             return;
                         };
-                        (&im.mesh, id)
+                        &im.mesh
                     };
                     if !mesh.cast_shadows
                         || (caching_active && mesh.static_caster && !rebuild_static)
                     {
                         return;
                     }
-                    let geom = match shadow_lod_scale(scene, mesh, id) {
-                        Some(inv_scale) if c >= 1 => {
-                            mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
-                        }
-                        _ => mesh.geometry(),
-                    };
+                    let geom = shadow_geometry(mesh, &table.instances[row], errors[c]);
                     let use_c = clustered_shadows && mesh.use_clusters;
                     if !caching_active {
                         combined.push(geom, row, use_c);

@@ -84,6 +84,11 @@ fn contact_shadows_cs(
     let end_clip = start_clip + u.view_proj * vec4f(sun * ray_len, 0.0);
     let depth_clip = start_clip + u.proj * vec4f(0.0, 0.0, -ray_len, 0.0);
 
+    // A fixed world length can project through the eye at close range.
+    if !is_ortho && end_clip.w <= u.proj_params.z {
+        textureStore(contact_out, px, vec4f(1.0));
+        return;
+    }
     let ray_start = start_clip.xyz / max(abs(start_clip.w), 1e-6);
     let ray_end = end_clip.xyz / max(abs(end_clip.w), 1e-6);
     let ray_depth_ndc = depth_clip.z / max(abs(depth_clip.w), 1e-6);
@@ -97,6 +102,15 @@ fn contact_shadows_cs(
     let first_t = (dither - 0.5) * step_t + step_t;
     let start_uv = vec2f(ray_start.x * 0.5 + 0.5, 0.5 - ray_start.y * 0.5);
     let delta_uv = vec2f(ray_delta.x * 0.5, -ray_delta.y * 0.5);
+
+    // A subpixel contact ray cannot resolve an independent blocker. Fade
+    // rather than snapping it off as the surface recedes into the CSM.
+    let span = delta_uv * u.viewport.xy;
+    let weight = smoothstep(1.0, 16.0, dot(span, span));
+    if weight == 0.0 {
+        textureStore(contact_out, px, vec4f(1.0));
+        return;
+    }
 
     var cur_uv = start_uv + delta_uv * first_t;
     var cur_z = ray_start.z + ray_delta.z * first_t + tolerance;
@@ -114,7 +128,7 @@ fn contact_shadows_cs(
         if sample_z > 0.0 && sample_z != start_depth && abs(cur_z - sample_z) < tolerance {
             let hit_meta = textureLoad(vis_tex, sample_px, 0).x;
             let occ = select(u.intensities.y, u.intensities.x, (hit_meta & 0x80000000u) != 0u);
-            visibility = clamp(1.0 - occ, 0.0, 1.0);
+            visibility = 1.0 - weight * clamp(occ, 0.0, 1.0);
             break;
         }
         cur_uv = cur_uv + step_uv;

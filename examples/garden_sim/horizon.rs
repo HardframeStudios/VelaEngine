@@ -1,7 +1,7 @@
 //! Low-detail woodland surrounding the detailed plots of the near field.
 use super::{
-    flora::{Shape, radial},
-    world::{Rng, SIDE, SIZE},
+    flora::radial,
+    world::{Plant, Rng, SIZE, ground_grid},
 };
 use anyhow::Result;
 use std::f32::consts::TAU;
@@ -19,59 +19,62 @@ pub const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 0],
     [1, 1],
 ];
-pub fn place(scene: &mut Scene, ids: &[Object; 8], cell: [i32; 2]) -> Result<()> {
-    for (&id, offset) in ids.iter().zip(NEIGHBOURS) {
-        let x = cell[0] + SIDE * offset[0];
-        let z = cell[1] + SIDE * offset[1];
-        scene.transform_mut(id)?.position = Vec3::new(x as f32 * SIZE, 0., z as f32 * SIZE);
-    }
-    Ok(())
+/// Tile slots repeat modulo SIDE, so a cell has the same species and tree
+/// order in all nine copies. Replay its world seed even outside the near grid.
+pub struct Grove {
+    pub soil: Object,
+    pub trees: Vec<[Object; 3]>,
 }
 
-pub fn groves(cluster: Option<u32>) -> Result<Vec<Mesh>> {
-    let mut seed = Rng(0x926eef);
-    let mut meshes = Vec::with_capacity(24);
-    for i in 0..24 {
-        let mut group = Shape::new(5600);
-        for j in 0..10 {
-            let p = Vec3::new(seed.f32() * SIZE, -1.2, seed.f32() * SIZE);
-            let h = seed.range(8., 18.);
-            group.tube(p, p + Vec3::Y * h, 0.27, 0.05, 5);
-            let fir = j % 3 == 0;
-            for k in 0..32 {
-                let t = k as f32 / 32.;
-                let d = radial(k as f32 * 2.4);
-                let r = if fir {
-                    3.1 * (1.1 - t)
-                } else {
-                    2.8 * (1. - t * t).sqrt()
-                };
-                let a = p + Vec3::Y * h * (0.31 + 0.69 * t);
-                let b = a + d * seed.range(0.52, 1.) * r + Vec3::Y * if fir { -0.45 } else { 1.4 };
-                group.tube(a, b, 0.082, 0.01, 3);
-                for _ in 0..5 {
-                    let v = radial(seed.f32() * TAU);
-                    let width = if fir { 0.44 } else { 0.59 };
-                    let delta = v * seed.range(0.64, 1.42) + Vec3::Y * seed.range(-0.74, 0.7);
-                    group.leaf(a.lerp(b, seed.range(0.12, 1.)), delta, width);
-                }
+impl Grove {
+    pub fn place(&self, scene: &mut Scene, cell: [i32; 2], plants: &[Plant]) -> Result<()> {
+        let origin = Vec3::new(cell[0] as f32 * SIZE, 0., cell[1] as f32 * SIZE);
+        scene.transform_mut(self.soil)?.position = origin;
+        let mut rng = Rng::cell(cell);
+        for (tree, plant) in self.trees.iter().zip(plants) {
+            let (position, _, rotation, scale) = plant.pose(origin, &mut rng);
+            for &id in tree {
+                let tr = scene.transform_mut(id)?;
+                tr.position = position;
+                tr.rotation = rotation;
+                tr.scale = scale;
             }
         }
-        let col = [
-            [0.037, 0.097, 0.031],
-            [0.076, 0.14, 0.026],
-            [0.056, 0.121, 0.041],
-            [0.095, 0.163, 0.03],
-        ][i % 4];
-        let mut mesh = group.mesh(col, None)?.with_shadows(false).as_static();
-        if let Some(size) = cluster
-            && mesh.geometry.indices().len() / 3 > size as usize
-        {
-            mesh = mesh.with_virtual_geometry(size)?;
-        }
-        meshes.push(mesh);
+        Ok(())
     }
-    Ok(meshes)
+}
+
+/// Share the actual outer canopy tiers with the inner grid. Trunks retain
+/// their lean and height; small limbs, bark markings and wind are near-only.
+pub fn proxy(parts: &[Mesh]) -> Result<[Mesh; 3]> {
+    let crown = |part: &Mesh| -> Result<Mesh> {
+        let mut tiers = part.lods().skip(2);
+        let (_, first) = tiers
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing outer canopy"))?;
+        let mut mesh = Mesh::new(first.clone(), part.material).as_static();
+        for (error, geometry) in tiers {
+            mesh.add_level(geometry.clone(), error)?;
+        }
+        Ok(mesh)
+    };
+    Ok([
+        Mesh::new(parts[0].select(f32::MAX).clone(), parts[0].material).as_static(),
+        crown(&parts[1])?,
+        crown(&parts[2])?,
+    ])
+}
+
+pub fn soils(material: Material) -> Result<Vec<Mesh>> {
+    (0..4)
+        .map(|i| {
+            let x = (i % 2) as f32 * SIZE;
+            let z = (i / 2) as f32 * SIZE;
+            Ok(Mesh::new(ground_grid(x, z, 14)?, material)
+                .with_lod(ground_grid(x, z, 7)?, 0.19)?
+                .as_static())
+        })
+        .collect()
 }
 
 // Smooth lattice noise in the horizontal plane keeps the panoramic seam continuous.

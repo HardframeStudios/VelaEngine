@@ -201,6 +201,52 @@ fn batched_cascade_culling_matches_scalar_reference_bit_for_bit() -> Result<()> 
 }
 
 #[test]
+fn shadow_cuts_follow_the_cascade_grid_and_instance_scale() -> Result<()> {
+    use vela::{lighting::shadow_geometry, view::Instance};
+    let projection = Camera::perspective(68., 0.055, 265.).projection_matrix(16. / 9.)?;
+    let cam = CameraSliceInput::from_matrices(
+        Affine3A::IDENTITY,
+        projection,
+        Vec3::ZERO,
+        0.055,
+        265.,
+        false,
+    );
+    let cfg = CascadeConfig {
+        max_distance: 132.,
+        distribution_ratio: 2.5,
+        shadow_size: 4096,
+        ..Default::default()
+    };
+    let set = build_cascades(&cam, Vec3::Y, &cfg);
+    let errors: [f32; 4] = std::array::from_fn(|i| set.slices[i].lod_error(i));
+    assert!(errors.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut mesh = Mesh::new(Geometry::sphere_geometry(1., 24, 16)?, 0xffffff);
+    for (pair, sides) in errors.windows(2).zip([16, 10, 6]) {
+        mesh.add_level(
+            Geometry::sphere_geometry(1., sides, sides)?,
+            (pair[0] + pair[1]) * 0.5,
+        )?;
+    }
+    let instance = |scale| Instance::new(Affine3A::from_scale(Vec3::splat(scale)), mesh.material);
+    let counts = errors.map(|e| shadow_geometry(&mesh, &instance(1.), e).indices().len());
+    assert!(counts.windows(2).all(|pair| pair[0] > pair[1]));
+    assert_eq!(
+        shadow_geometry(&mesh, &instance(0.01), errors[0])
+            .indices()
+            .len(),
+        counts[3]
+    );
+    assert_eq!(
+        shadow_geometry(&mesh, &instance(100.), errors[3])
+            .indices()
+            .len(),
+        counts[0]
+    );
+    Ok(())
+}
+
+#[test]
 fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     let cam_def = Camera::perspective(55., 0.1, 400.0);
     let proj = cam_def.projection_matrix(16.0 / 9.0)?;

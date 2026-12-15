@@ -75,6 +75,15 @@ pub struct CascadeSlice {
     pub max_z_ls: f32,
 }
 
+impl CascadeSlice {
+    /// World-space error allowed by this layer's actual (possibly cached and
+    /// padded) texel grid. Shared by discrete casters and GPU DAG traversal.
+    #[inline]
+    pub fn lod_error(&self, index: usize) -> f32 {
+        (self.texel_size * cascade_lod_texels(index)).max(1e-4)
+    }
+}
+
 impl Default for CascadeSlice {
     fn default() -> Self {
         Self {

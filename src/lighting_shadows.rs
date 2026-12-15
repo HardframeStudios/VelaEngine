@@ -163,8 +163,7 @@ impl LightingPipeline {
             let bit = 1u8 << i;
             let shd_hint = crate::gpu::DagCameraHint {
                 eye: shd_dir,
-                lod_scale: 1.0
-                    / (ctx.cascades.slices[i].texel_size * csm::cascade_lod_texels(i)).max(1e-4),
+                lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
                 is_ortho: true,
                 immediate,
                 instances: &ctx.view.table.instances,
@@ -222,8 +221,7 @@ impl LightingPipeline {
                 view: glam::Mat4::IDENTITY,
                 proj: glam::Mat4::IDENTITY,
                 eye: shd_dir,
-                lod_scale: 1.0
-                    / (ctx.cascades.slices[i].texel_size * csm::cascade_lod_texels(i)).max(1e-4),
+                lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
                 near: 0.0,
                 is_ortho: true,
                 size: shd_size,

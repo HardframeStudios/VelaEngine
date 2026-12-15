@@ -275,12 +275,20 @@ fn hidden_sphere_hiz(world_center: vec3f, r_world: f32) -> bool {
     return nearest < farthest;
 }
 
-fn request_group_stream(res_idx: u32, scaled_err: f32) {
+// Only missing pages pay for the distance calculation. Rank by projected error
+// relative to the pass budget, not by object size (which favors distant ridges).
+fn request_group_stream(res_idx: u32, inst: Instance, stretch: f32, sphere: vec4f, error: f32) {
     let stamp = params.stream_info.x & 0x7FFFu;
     if stamp == 0u {
         return;
     }
-    let prio = u32(clamp(scaled_err * 64.0, 1.0, 65535.0));
+    var excess = error * stretch * params.eye_lod.w;
+    if params.hiz_near_ortho.w < 0.5 {
+        let center = transform_point(inst, sphere.xyz);
+        let nearest = distance(center, params.eye_lod.xyz) - sphere.w * stretch;
+        excess /= max(nearest, max(params.hiz_near_ortho.z, 1e-5));
+    }
+    let prio = u32(clamp(excess * 64.0, 1.0, 65535.0));
     let req = (stamp << 16u) | prio;
     // Resident entries have bit 31 = 1 (`>= 0x80000000u`), so atomicMax with bit 31 = 0 never corrupts them!
     atomicMax(&group_residency[res_idx], req);
@@ -425,7 +433,7 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
     let res = atomicLoad(&group_residency[res_idx]);
     if (res & 0x80000000u) == 0u {
         if lane == 0u {
-            request_group_stream(res_idx, g_err * stretch * params.eye_lod.w);
+            request_group_stream(res_idx, inst, stretch, g_sphere, g_err);
         }
         return;
     }
@@ -461,7 +469,7 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
                     continue;
                 }
                 // Finer group needed but not yet resident: request it and draw `cmeta` crack-free!
-                request_group_stream(child_res_idx, cg_err * stretch * params.eye_lod.w);
+                request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
             }
         }
 
@@ -611,7 +619,7 @@ fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
     let res = atomicLoad(&group_residency[res_idx]);
     if (res & 0x80000000u) == 0u {
         if lane == 0u {
-            request_group_stream(res_idx, g_err * stretch * params.eye_lod.w);
+            request_group_stream(res_idx, inst, stretch, g_sphere, g_err);
         }
         return;
     }
@@ -642,7 +650,7 @@ fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
                     }
                     continue;
                 }
-                request_group_stream(child_res_idx, cg_err * stretch * params.eye_lod.w);
+                request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
             }
         }
 

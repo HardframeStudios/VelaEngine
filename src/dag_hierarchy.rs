@@ -274,10 +274,26 @@ pub fn build_cluster_dag(
             workers,
             max_t,
         };
-        let mut results = simplify_level_groups(&groups_idx, &inp, is_final_merge, None);
+        // A single group can still hold eight full meshlets. Don't collapse
+        // that entire band straight into the pinned root: halve it while an
+        // intermediate cut fits, retaining open borders until the last merge.
+        let intermediate = is_final_merge && cur_clusters.len() > 2 && lod_level < 23;
+        let half = intermediate.then(|| {
+            cur_clusters
+                .iter()
+                .map(|c| c.tris.len())
+                .sum::<usize>()
+                .div_ceil(2)
+        });
+        let mut results =
+            simplify_level_groups(&groups_idx, &inp, is_final_merge && !intermediate, half);
 
         // Guarantee monotonic cluster reduction per level while preserving watertight cross-group borders.
         let mut next_total_clusters: usize = results.iter().map(|r| r.clusters.len()).sum();
+        if intermediate && next_total_clusters >= cur_clusters.len() {
+            results = simplify_level_groups(&groups_idx, &inp, true, None);
+            next_total_clusters = results.iter().map(|r| r.clusters.len()).sum();
+        }
         if !is_final_merge && next_total_clusters >= cur_clusters.len() {
             let agg_target = (max_t / 2).max(8);
             results = simplify_level_groups(&groups_idx, &inp, false, Some(agg_target));

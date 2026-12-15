@@ -384,6 +384,7 @@ impl GeometryPool {
             dag: Arc::clone(dag),
             residency_offset: res_off as u32,
             groups: group_allocs,
+            changed_frame: self.streamer.frame_counter,
         });
         if self.streamer.resident_bytes > self.max_slab_bytes
             && self.streamer.overflow_slabs.is_empty()
@@ -438,7 +439,9 @@ impl GeometryPool {
                 reqs.clear();
                 if let Some(staging) = &self.streamer.staging {
                     let bytes_len = u64::from(self.streamer.readback_len) * 4;
-                    if let Ok(view) = staging.get_mapped_range(0..bytes_len) {
+                    if bytes_len != 0
+                        && let Ok(view) = staging.get_mapped_range(0..bytes_len)
+                    {
                         let words: &[u32] = bytemuck::cast_slice(&view);
                         let now_frame = self.streamer.frame_counter;
                         let rb_stamp = self.streamer.readback_stamp;
@@ -485,8 +488,9 @@ impl GeometryPool {
                                             % 32767;
                                         if stamp != 0 && age <= 4 {
                                             let prio = (w & 0xFFFF) as u16;
-                                            let lod = asset.dag.groups[gid].lod_level;
-                                            reqs.push((lod, prio, ai, gid));
+                                            let depth =
+                                                asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                                            reqs.push((depth, u16::MAX - prio, ai, gid));
                                         } else {
                                             // Clear expired non-resident request stamp so 15-bit
                                             // `frame_stamp` wrap-around cannot starve future `atomicMax` writes.
@@ -513,17 +517,19 @@ impl GeometryPool {
                 }
 
                 requested_count = reqs.len() as u32;
-                // Coarser LOD first (guarantees parents arrive before children), then higher priority.
-                reqs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                // Fill each tier across assets before descending. Absolute LOD
+                // would load a deep mountain before a two-level nearby mesh.
+                reqs.sort_unstable();
+                let mut chain = std::mem::take(&mut self.streamer.ancestor_chain);
+                let mut stack = std::mem::take(&mut self.streamer.ancestor_stack);
 
                 let budget = upload_bytes_per_frame.max(1);
                 for &(_, _, ai, req_gid) in &reqs {
                     if uploaded_bytes >= budget {
                         break;
                     }
-                    // Build top-down parent chain (at most 16 ancestors) so parents always admit first!
-                    let mut chain = Vec::with_capacity(16);
-                    let mut stack = Vec::with_capacity(16);
+                    // Missing parents may have been culled from the demand pass.
+                    chain.clear();
                     stack.push(req_gid);
                     while let Some(cur) = stack.pop() {
                         if self.streamer.assets[ai].groups[cur].resident || chain.contains(&cur) {
@@ -542,7 +548,7 @@ impl GeometryPool {
                     // Sort chain coarse-to-fine (lower gid = coarser!).
                     chain.sort_unstable();
 
-                    for gid in chain {
+                    for &gid in &chain {
                         if self.streamer.assets[ai].groups[gid].resident {
                             continue;
                         }
@@ -594,6 +600,7 @@ impl GeometryPool {
                             let mut alloc = self.streamer.assets[v_ai].groups[v_gid];
                             evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
                             self.streamer.assets[v_ai].groups[v_gid] = alloc;
+                            self.streamer.assets[v_ai].changed_frame = self.streamer.frame_counter;
                             for &p in &parents[..pcnt] {
                                 if p != INVALID_GROUP {
                                     let pr = &mut self.streamer.assets[v_ai].groups[p as usize];
@@ -605,6 +612,13 @@ impl GeometryPool {
                             evicted_count += 1;
                         }
 
+                        // Pinned roots and ancestors can leave no legal victim.
+                        // Keep drawing the parent instead of overrunning the cap.
+                        if max_resident_bytes > 0
+                            && self.streamer.resident_bytes + need_bytes > max_resident_bytes
+                        {
+                            continue;
+                        }
                         let dag = Arc::clone(&self.streamer.assets[ai].dag);
                         let res_off = self.streamer.assets[ai].residency_offset;
                         if let Ok(alloc) = upload_dag_group(self, device, queue, &dag, res_off, gid)
@@ -615,6 +629,7 @@ impl GeometryPool {
                                 .saturating_add(alloc.payload_bytes);
                             uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
                             self.streamer.assets[ai].groups[gid] = alloc;
+                            self.streamer.assets[ai].changed_frame = self.streamer.frame_counter;
                             let g = &dag.groups[gid];
                             for &p in &g.parents[..g.parent_count as usize] {
                                 if p != INVALID_GROUP {
@@ -625,6 +640,8 @@ impl GeometryPool {
                         }
                     }
                 }
+                self.streamer.ancestor_chain = chain;
+                self.streamer.ancestor_stack = stack;
                 self.streamer.req_scratch = reqs;
             }
         }

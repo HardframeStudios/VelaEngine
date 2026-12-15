@@ -34,6 +34,8 @@ pub struct WorldStats {
 pub struct GardenWorld {
     pub dag_groups: usize,
     pub dag_levels: u16,
+    /// Shared canopy geometry keys, including the tiers used by outer plots.
+    pub crown_tiers: vela::store::KeyMap<u16>,
     pub virtualized: bool,
     pub scene: Scene,
     pub camera: Object,
@@ -50,9 +52,27 @@ pub struct GardenWorld {
     pub center: [i32; 2],
 }
 
+impl GardenWorld {
+    /// Count tiers actually selected by the camera, not just built into assets.
+    pub fn crown_levels(&self, view: &RenderList) -> u32 {
+        view.batches()
+            .iter()
+            .filter_map(|b| self.crown_tiers.get(&b.geometry.key()))
+            .fold(0_u16, |mask, tier| mask | tier)
+            .count_ones()
+    }
+}
+
 pub struct Rng(pub u64);
 
 impl Rng {
+    pub fn cell([x, z]: [i32; 2]) -> Self {
+        Self(
+            (x as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (z as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+                ^ 0xcafe8877,
+        )
+    }
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self
             .0
@@ -116,7 +136,10 @@ pub fn height(x: f32, z: f32) -> f32 {
         + 0.054 * (a * 4. * x).sin() * (a * 3. * z).cos()
 }
 pub fn ground(x: f32, z: f32) -> Result<Geometry> {
-    Ok(Geometry::surface(56, 56, |u, v| {
+    ground_grid(x, z, 56)
+}
+pub fn ground_grid(x: f32, z: f32, subdivisions: u32) -> Result<Geometry> {
+    Ok(Geometry::surface(subdivisions, subdivisions, |u, v| {
         let dx = u * SIZE;
         let dz = (1. - v) * SIZE;
         let (a, b) = (x + dx, z + dz);
@@ -133,10 +156,26 @@ pub struct Plant {
     pub yaw: Quat,
     pub phase: f32,
 }
+impl Plant {
+    pub fn pose(&self, origin: Vec3, rng: &mut Rng) -> (Vec3, f32, Quat, Vec3) {
+        let mut p = origin + Vec3::new(rng.f32() * SIZE, 0., rng.f32() * SIZE);
+        // Keep a winding deer trail through the undergrowth.
+        let offset = p.x - 1.6 * (p.z * 0.32).sin();
+        let width = if self.sway > 0. { 1.65 } else { 0.57 };
+        if offset.abs() < width {
+            p.x += offset.signum() * width;
+        }
+        p.y = height(p.x, p.z);
+        let phase = p.x * 0.37 + p.z * 0.21 + rng.f32();
+        let yaw = Quat::from_rotation_y(rng.f32() * TAU);
+        let scale = Vec3::new(1., rng.range(0.82, 1.19), 1.) * rng.range(0.52, 1.36) * self.size;
+        (p, phase, yaw, scale)
+    }
+}
 pub struct Plot {
     pub tile: Object,
     pub rock: Object,
-    pub distant: [Object; 8],
+    pub distant: [horizon::Grove; 8],
     pub litter: Object,
     pub cell: [i32; 2],
     pub plants: Vec<Plant>,
@@ -165,14 +204,14 @@ impl Plot {
     }
     pub fn place(&mut self, scene: &mut Scene, cell: [i32; 2]) -> Result<()> {
         self.cell = cell;
-        horizon::place(scene, &self.distant, cell)?;
         let [x, z] = cell;
+        for (grove, [dx, dz]) in self.distant.iter().zip(horizon::NEIGHBOURS) {
+            grove.place(scene, [x + dx * SIDE, z + dz * SIDE], &self.plants)?;
+        }
         let origin = Vec3::new(x as f32 * SIZE, 0., z as f32 * SIZE);
         scene.transform_mut(self.tile)?.position = origin;
         scene.transform_mut(self.litter)?.position = origin;
-        let mut rng = Rng(((x as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (z as u64).wrapping_mul(0xbf58476d1ce4e5b9))
-            ^ 0xcafe8877);
+        let mut rng = Rng::cell(cell);
         let mut rock_seed = Rng(rng.0 ^ 0x92be);
         let mut rock = origin + Vec3::new(rock_seed.range(2., 10.), 0., rock_seed.range(2., 10.));
         let scale = rock_seed.range(0.42, 1.32);
@@ -190,19 +229,9 @@ impl Plot {
         let mut protected = [(Vec3::ZERO, 0.); 4];
         let mut used = 0;
         for plant in &mut self.plants {
-            let mut p = origin + Vec3::new(rng.f32() * SIZE, 0., rng.f32() * SIZE);
-            // Keep a winding deer trail through the undergrowth.
-            let offset = p.x - 1.6 * (p.z * 0.32).sin();
-            let width = if plant.sway > 0. { 1.65 } else { 0.57 };
-            if offset.abs() < width {
-                p.x += offset.signum() * width;
-            }
-            p.y = height(p.x, p.z);
-
-            plant.phase = p.x * 0.37 + p.z * 0.21 + rng.f32();
-            plant.yaw = Quat::from_rotation_y(rng.f32() * TAU);
-            let scale =
-                Vec3::new(1., rng.range(0.82, 1.19), 1.) * rng.range(0.52, 1.36) * plant.size;
+            let (mut p, phase, yaw, scale) = plant.pose(origin, &mut rng);
+            plant.phase = phase;
+            plant.yaw = yaw;
             if matches!(plant.name, "stems" | "anthill") && used < protected.len() {
                 protected[used] = (p, scale.x * if plant.name == "stems" { 0.58 } else { 0.82 });
                 used += 1;
@@ -290,14 +319,26 @@ pub fn build_world_with(
     let patches = PRESETS[preset_index].patches;
     let mut scene = Scene::new();
     let count = (SIDE * SIDE) as usize;
-    scene.reserve(count * (patches + 88) + light_count + 3);
+    const TREES: usize = 9;
+    const OUTER_MESHES: usize = horizon::NEIGHBOURS.len() * (1 + TREES * 3);
+    scene.reserve(count * (patches + 88 + OUTER_MESHES) + light_count + 6);
     let mut rng = Rng(0xbad5eed);
     let virtual_cluster = cluster;
     let bedrock = super::bedrock::Bedrock::shared(cluster)?;
     let trees = tree_library(&mut rng, cluster)?;
+    let mut crown_tiers = vela::store::KeyMap::with_capacity_and_hasher(
+        trees.len() * 2 * (1 + SHADE_ERRORS.len()),
+        Default::default(),
+    );
     let mut dag_groups = bedrock.groups;
     let mut dag_levels = bedrock.levels;
     for tree in &trees {
+        for part in &tree[1..3] {
+            crown_tiers.insert(part.geometry.key(), 1);
+            for (i, (_, geometry)) in part.lods().enumerate() {
+                crown_tiers.insert(geometry.key(), 2 << i);
+            }
+        }
         for part in tree {
             if let Some(dag) = part.geometry.dag() {
                 dag_groups += dag.groups.len();
@@ -318,7 +359,12 @@ pub fn build_world_with(
     .into_iter()
     .enumerate()
     {
-        grass_types.push(grass(&mut rng, i >= 4).mesh(col, cluster)?.as_static());
+        let cards = if i >= 4 { Cards::Fern } else { Cards::Leaf };
+        grass_types.push(
+            grass(&mut rng, i >= 4)
+                .card_mesh(col, cards, Layer::Ground)?
+                .as_static(),
+        );
     }
     let debris = debris(&mut rng, cluster)?;
     // Leaf litter follows the same four terrain quadrants as the ground.
@@ -340,15 +386,17 @@ pub fn build_world_with(
                 seeds.range(0.017, 0.052),
             );
         }
-        litter.push(shape.mesh([0.31, 0.132, 0.026], cluster)?.as_static());
+        litter.push(
+            shape
+                .card_mesh([0.31, 0.132, 0.026], Cards::Leaf, Layer::Ground)?
+                .as_static(),
+        );
     }
-    let groves = horizon::groves(virtual_cluster)?;
-    for mesh in &groves {
-        if let Some(dag) = mesh.geometry.dag() {
-            dag_groups += dag.groups.len();
-            dag_levels = dag_levels.max(dag.max_lod + 1);
-        }
-    }
+    let proxies = trees
+        .iter()
+        .map(|tree| horizon::proxy(tree))
+        .collect::<Result<Vec<_>>>()?;
+    let soils = horizon::soils(bedrock.surfaces[0].0.material)?;
     let mut plots = Vec::with_capacity(count);
     let mut stats = WorldStats {
         static_meshes: 0,
@@ -367,16 +415,24 @@ pub fn build_world_with(
             let mut plot = Plot {
                 tile,
                 rock: scene.add("granite").with(stone.clone()).id(),
-                distant: std::array::from_fn(|_| {
-                    let index = (plots.len() * 17) % groves.len();
-                    scene.add("distant trees").with(groves[index].clone()).id()
+                distant: std::array::from_fn(|_| horizon::Grove {
+                    soil: scene.add("outer soil").with(soils[quadrant].clone()).id(),
+                    trees: Vec::with_capacity(TREES),
                 }),
                 litter: leaves,
                 cell: [x, z],
                 plants: Vec::with_capacity(patches + 46),
             };
-            for i in 0..9 {
+            for i in 0..TREES {
                 let kind = rng.next_u64() as usize % trees.len();
+                for grove in &mut plot.distant {
+                    grove.trees.push(std::array::from_fn(|part| {
+                        scene
+                            .add("distant tree")
+                            .with(proxies[kind][part].clone())
+                            .id()
+                    }));
+                }
                 let size = if i < 2 { 0.31 } else { 1. };
                 plot.add(
                     &mut scene,
@@ -417,7 +473,8 @@ pub fn build_world_with(
                     }
                 }
             }
-            stats.static_meshes += 11
+            stats.static_meshes += 3
+                + OUTER_MESHES
                 + plot
                     .plants
                     .iter()
@@ -484,6 +541,7 @@ pub fn build_world_with(
     Ok(GardenWorld {
         dag_groups,
         dag_levels,
+        crown_tiers,
         virtualized: bedrock.groups > 0,
         scene,
         camera,

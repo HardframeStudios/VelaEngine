@@ -4,6 +4,27 @@ use anyhow::Result;
 use std::f32::consts::TAU;
 use vela::prelude::*;
 
+/// Card units are one needle, one broad leaf, or a fern blade with its stem.
+#[derive(Clone, Copy)]
+pub enum Cards {
+    Leaf,
+    Blade,
+    Fern,
+}
+
+/// Screen and shadow error thresholds in object metres. Interleave the
+/// two crown layers so a tree never changes all its foliage at once.
+pub const SHADE_ERRORS: [f32; 7] = [0.018, 0.034, 0.056, 0.085, 0.13, 0.20, 0.30];
+pub const SUN_ERRORS: [f32; 7] = [0.025, 0.044, 0.069, 0.105, 0.16, 0.245, 0.37];
+pub const GROUND_ERRORS: [f32; 4] = [0.016, 0.033, 0.058, 0.095];
+
+#[derive(Clone, Copy)]
+pub enum Layer {
+    Shade,
+    Sun,
+    Ground,
+}
+
 pub struct Shape {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -95,6 +116,72 @@ impl Shape {
             self.indices.extend([i + a, i + b, i + c]);
         }
     }
+    /// Thin whole botanical units, never individual triangles. Each dyadic
+    /// sample is a subset of the previous one, with a different phase per
+    /// block to avoid selecting only one side of regularly spaced twigs.
+    pub fn card_mesh(self, color: [f32; 3], cards: Cards, layer: Layer) -> Result<Mesh> {
+        let errors = match layer {
+            Layer::Shade => &SHADE_ERRORS[..],
+            Layer::Sun => &SUN_ERRORS[..],
+            Layer::Ground => &GROUND_ERRORS[..],
+        };
+        let (vertices, indices, tip_vertex) = match cards {
+            Cards::Leaf => (4, 6, 3),
+            Cards::Blade => (6, 12, 5),
+            Cards::Fern => (10, 18, 5),
+        };
+        anyhow::ensure!(
+            self.vertices.len().is_multiple_of(vertices)
+                && self.indices.len() / indices == self.vertices.len() / vertices
+                && self.indices.len().is_multiple_of(indices),
+            "card layout does not match the botanical units"
+        );
+        let mut mesh = self.mesh(color, None)?;
+        for (level, &error) in errors.iter().enumerate() {
+            let stride = 2usize << level;
+            let source = mesh.geometry();
+            let count = (source.vertices().len() / vertices).div_ceil(stride);
+            let mut verts = Vec::with_capacity(count * vertices);
+            let mut tris = Vec::with_capacity(count * indices);
+            // Recover much of the lost projected area without inflating the
+            // crown by sqrt(stride) in every direction. Ground stays rooted.
+            let spread = (stride as f32).powf(0.43);
+            let length = if matches!(layer, Layer::Ground) {
+                1.
+            } else {
+                spread.min(4.)
+            };
+            for (block, chunk) in source.vertices().chunks(vertices * stride).enumerate() {
+                let first = block * stride;
+                let phase = (first / 128).wrapping_mul(73) ^ 0x55;
+                let offset = (phase & (stride - 1)).min(chunk.len() / vertices - 1);
+                let unit = &chunk[offset * vertices..(offset + 1) * vertices];
+                let root = Vec3::from(unit[0].position);
+                let tip = Vec3::from(unit[tip_vertex].position);
+                let axis = (tip - root).normalize_or_zero();
+                let base = verts.len() as u32;
+                for v in unit {
+                    let p = Vec3::from(v.position);
+                    // Keep the attachment point and cap spray length.
+                    let along = axis * axis.dot(p - root);
+                    let across = p - root - along;
+                    let position = root + along * length + across * spread;
+                    verts.push(Vertex::new(position, Vec3::from(v.normal)));
+                }
+                let src = first + offset;
+                let start = src * indices;
+                let vertex = (src * vertices) as u32;
+                tris.extend(
+                    source.indices()[start..start + indices]
+                        .iter()
+                        .map(|&i| base + (i - vertex)),
+                );
+            }
+            mesh.add_level(Geometry::new(verts, tris)?, error)?;
+        }
+        Ok(mesh)
+    }
+
     pub fn mesh(self, rgb: [f32; 3], cluster: Option<u32>) -> Result<Mesh> {
         let geom = maybe_cluster(Geometry::new(self.vertices, self.indices)?, cluster)?;
         Ok(Mesh::new(
@@ -112,6 +199,9 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     let fir = kind.is_multiple_of(3);
     let birch = kind % 3 == 1;
     let mut wood = Shape::new(8400);
+    let mut limbs = Shape::new(600);
+    let mut twigs = Shape::new(3300);
+    let mut distant_trunk = Shape::new(72);
     let mut trunk = Shape::new(3840);
     let mut markings = Shape::new(if birch { 4200 } else { 0 });
     let mut leaves = [Shape::new(30000), Shape::new(30000)];
@@ -119,6 +209,17 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     let r = if birch { 0.16 } else { 0.28 };
     let lean = radial(rng.f32() * TAU) * if fir { 0.23 } else { 0.95 };
     let stem = |v: f32| Vec3::Y * (v * h) + lean * v * v + Vec3::X * (v * 9.).sin() * 0.09;
+    for i in 0..6 {
+        let a = i as f32 / 6.;
+        let b = (i + 1) as f32 / 6.;
+        distant_trunk.tube(
+            stem(a),
+            stem(b),
+            r * (1. - a).powf(0.74),
+            r * (1. - b).powf(0.74),
+            6,
+        );
+    }
     // Continuous rings share vertices even where the trunk curves.
     let sides = 40;
     for i in 0..=48 {
@@ -192,7 +293,10 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
                 } else {
                     rng.range(0.9, 2.7)
                 };
-        wood.tube(a, b, 0.061 * (1. - t) + 0.014, 0.012, 6);
+        let radius = 0.061 * (1. - t) + 0.014;
+        wood.tube(a, b, radius, 0.012, 6);
+        twigs.tube(a, b, radius, 0.012, 4);
+        limbs.tube(a, b, radius, 0.012, 3);
         for k in 0..if fir { 9 } else { 12 } {
             let u = 0.25 + 0.75 * k as f32 / 12.;
             let start = a.lerp(b, u);
@@ -204,6 +308,9 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
                 start + twig * rng.range(0.45, 1.28) + Vec3::Y * rng.range(0.15, 1.1)
             };
             wood.tube(start, tip, 0.019, 0.004, 4);
+            if (j + k) % 2 == 0 {
+                twigs.tube(start, tip, 0.022, 0.005, 3);
+            }
             let layer = usize::from(rng.f32() < 0.24 + t * 0.42);
             for _ in 0..if fir { 6 } else { 14 } {
                 let p = start.lerp(tip, rng.f32());
@@ -240,22 +347,29 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         _ => ([0.045, 0.14, 0.019], [0.17, 0.32, 0.036]),
     };
     let mut parts = Vec::with_capacity(4 + usize::from(birch));
-    let mut push_part = |shape: Shape, color: [f32; 3]| -> Result<()> {
+    let virtual_part = |shape: Shape, color: [f32; 3]| -> Result<Mesh> {
         let mut mesh = shape.mesh(color, None)?;
         if let Some(size) = cluster
             && mesh.geometry.indices().len() / 3 > size as usize
         {
             mesh = mesh.with_virtual_geometry(size)?;
         }
-        parts.push(mesh);
-        Ok(())
+        Ok(mesh)
     };
-    push_part(trunk, bark)?;
-    push_part(shade, dark)?;
-    push_part(sun, light)?;
-    push_part(wood, bark)?;
+    let cards = if fir { Cards::Leaf } else { Cards::Blade };
+    parts.push(virtual_part(trunk, bark)?.with_lod(
+        Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
+        0.105,
+    )?);
+    parts.push(shade.card_mesh(dark, cards, Layer::Shade)?);
+    parts.push(sun.card_mesh(light, cards, Layer::Sun)?);
+    parts.push(
+        virtual_part(wood, bark)?
+            .with_lod(Geometry::new(twigs.vertices, twigs.indices)?, 0.038)?
+            .with_lod(Geometry::new(limbs.vertices, limbs.indices)?, 0.085)?,
+    );
     if birch {
-        push_part(markings, [0.082, 0.05, 0.031])?;
+        parts.push(virtual_part(markings, [0.082, 0.05, 0.031])?);
     }
     Ok(parts)
 }

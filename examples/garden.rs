@@ -52,6 +52,9 @@ pub struct Options {
     pub clustered: bool,
     pub show_clusters: bool,
     pub cluster_triangles: u32,
+    /// Per-frame DAG refinement budget. Zero selects eager upload for A/B runs.
+    pub stream_budget_kb: u64,
+    pub stream_cap_mb: u64,
     pub clustered_shadows: bool,
     pub shadows: bool,
     pub occlusion: bool,
@@ -84,6 +87,8 @@ impl Default for Options {
             clustered: true,
             show_clusters: false,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
+            stream_budget_kb: 4096,
+            stream_cap_mb: 96,
             clustered_shadows: true,
             shadows: true,
             occlusion: true,
@@ -139,6 +144,19 @@ pub fn parse_args() -> Result<Options> {
                     .context("--shadow-size requires texels")?
                     .parse::<u32>()?
                     .clamp(256, 4096)
+            }
+            "--stream-budget-kb" => {
+                o.stream_budget_kb = it
+                    .next()
+                    .context("--stream-budget-kb requires KiB")?
+                    .parse()?;
+            }
+            "--stream-cap-mb" => {
+                o.stream_cap_mb = it
+                    .next()
+                    .context("--stream-cap-mb requires MiB")?
+                    .parse::<u64>()?
+                    .max(1);
             }
             "--frames" => o.frames = Some(it.next().context("--frames requires count")?.parse()?),
             "--warmup" => o.warmup = it.next().context("--warmup requires count")?.parse()?,
@@ -221,14 +239,22 @@ impl GardenDemo {
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings {
-            fog_density: 0.,
+            fog_density: 0.0027,
             surface_grain: 1.,
             ..Default::default()
         };
         if opts.show_clusters {
             settings.debug_view = vela::lighting::DebugView::GeometryClusters;
         }
-        settings.csm.max_distance = 108.;
+        // At four layers keep the near trail sharp, then cover the grove
+        // and outer trees with increasingly coarse, overlapping cuts.
+        settings.csm.max_distance = 132.;
+        settings.csm.distribution_ratio = 2.5;
+        settings.csm.transition_fraction = 0.18;
+        // A screen-relative ray becomes several metres long in the canopy.
+        // Leave those shadows to the cascades instead of darkening distant leaves.
+        settings.contact.world_space_length = true;
+        settings.contact.ray_length = 0.25;
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
         settings.clustered_shadows = opts.clustered_shadows;
@@ -236,6 +262,13 @@ impl GardenDemo {
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
         pipeline.reserve_dag_leaves = true;
+        if pipeline.supports_gpu_cull() && opts.stream_budget_kb > 0 {
+            vela::gpu::lock_scene(&pipeline.scene_gpu).pool.policy =
+                vela::streaming::StreamingPolicy::Budgeted {
+                    upload_bytes_per_frame: opts.stream_budget_kb.saturating_mul(1024),
+                    max_resident_bytes: opts.stream_cap_mb.saturating_mul(1024 * 1024),
+                };
+        }
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
         let hud = Hud::new(&device, format);
         let world = build_world_with(
@@ -576,17 +609,29 @@ impl GardenDemo {
         let hiz = self.view.gpu_clusters
             && self.pipeline.renderer.occlusion.is_some()
             && self.settings.stage_enabled(STAGE_HDR);
+        let pages = vela::gpu::lock_scene(&self.pipeline.scene_gpu)
+            .pool
+            .streamer
+            .latest_stats;
         let _ = write!(
             out,
-            "{} | {} LODs | {} asset groups | {} view tiles | Hi-Z {} | skipped {}/{}",
+            "{} | {} crown LODs | {}/{} groups +{}KiB | {} simplified | Hi-Z {} {}/{}",
             mode,
-            self.world.dag_levels,
-            self.world.dag_groups,
-            self.pipeline.color.total_dag_tiles,
+            self.world.crown_levels(&self.view),
+            pages.resident_groups,
+            pages.total_groups,
+            pages.uploaded_bytes_frame / 1024,
+            self.view.stats().simplified,
             if hiz { "ON" } else { "OFF" },
             t.skipped,
             t.candidates
         );
+        if let Some(set) = &self.extractor.cascades {
+            out.push_str(" | CSM m:");
+            for slice in &set.slices[..set.count] {
+                let _ = write!(out, " {:.0}", slice.raw_far);
+            }
+        }
     }
 
     pub fn build_hud(&mut self, width: u32, height: u32, extract_ms: f64) {

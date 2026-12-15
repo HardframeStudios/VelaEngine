@@ -60,6 +60,8 @@ pub struct StreamedAsset {
     pub dag: Arc<ClusterDag>,
     pub residency_offset: u32,
     pub groups: Vec<ResidentGroupAlloc>,
+    /// Last change to a cut that may have been baked into a static shadow layer.
+    pub changed_frame: u64,
 }
 
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
@@ -120,6 +122,8 @@ pub struct VirtualStreamer {
     /// Reusable scratch queues (zero per-frame allocations).
     pub req_scratch: Vec<(u16, u16, usize, usize)>,
     pub evict_scratch: Vec<(u64, usize, usize)>,
+    pub ancestor_chain: Vec<usize>,
+    pub ancestor_stack: Vec<usize>,
     /// Contiguous resident residency-word run scratch for coalesced GPU ref-bit clearing.
     pub clean_scratch: Vec<u32>,
 }
@@ -143,12 +147,17 @@ impl VirtualStreamer {
             overflow_slabs: Vec::new(),
             req_scratch: Vec::with_capacity(256),
             evict_scratch: Vec::with_capacity(256),
+            ancestor_chain: Vec::with_capacity(32),
+            ancestor_stack: Vec::with_capacity(32),
             clean_scratch: Vec::with_capacity(256),
         }
     }
 
     pub fn clear(&mut self) {
         self.assets.clear();
+        // A repack renumbers residency words. Drain an outstanding map, but
+        // never apply its old cluster offsets to the new allocation.
+        self.readback_len = 0;
         self.resident_bytes = 0;
         self.latest_stats = StreamingStats::default();
     }

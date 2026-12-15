@@ -1272,6 +1272,7 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
     let mut max_resident = 1u32;
     let mut saw_eviction = false;
     let mut saw_upload = false;
+    let mut refreshed_cached_cut = false;
     for f in 0..14 {
         let tr = scene.transform_mut(camera)?;
         let side = if f < 7 { -25.0 } else { 25.0 };
@@ -1282,6 +1283,8 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
 
         let g = gpu::lock_scene(&pipe.scene_gpu);
         let st = g.pool.streamer.latest_stats;
+        assert!(st.resident_bytes <= 96 * 1024);
+        assert!(st.uploaded_bytes_frame <= 16 * 1024);
         assert!(
             g.pool.streamer.verify_top_down_invariant(),
             "frame {f}: top-down parent-before-child residency invariant violated!"
@@ -1289,6 +1292,17 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         max_resident = max_resident.max(st.resident_groups);
         if st.uploaded_bytes_frame > 0 {
             saw_upload = true;
+            for (i, entry) in pipe.extractor.shadow_cache.entries.iter().enumerate() {
+                if pipe.extractor.cache_plan.hit_mask & (1 << i) != 0
+                    && pipe.static_streams[i].total_dag_tiles > 0
+                {
+                    assert!(
+                        !entry.static_valid,
+                        "cached root must be refined after admission"
+                    );
+                    refreshed_cached_cut = true;
+                }
+            }
         }
         if st.evicted_groups_frame > 0 {
             saw_eviction = true;
@@ -1303,6 +1317,17 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
             saw_eviction,
             "expected LRU leaf-first eviction under 96 KiB cap (max_resident={max_resident})"
         );
+        assert!(refreshed_cached_cut);
+        // Lazily discovering an ordinary mesh level must not discard the
+        // streamed terrain or its outstanding residency feedback.
+        let mut g = gpu::lock_scene(&pipe.scene_gpu);
+        let bytes = g.pool.streamer.resident_bytes;
+        let capacity = g.pool.vertex_capacity;
+        let next = Geometry::sphere_geometry(1., 128, 128)?;
+        g.pool.ensure(&device, &queue, &next)?;
+        assert!(g.pool.vertex_capacity > capacity);
+        assert_eq!(g.pool.streamer.resident_bytes, bytes);
+        assert!(g.pool.streamer.verify_top_down_invariant());
     }
     Ok(())
 }

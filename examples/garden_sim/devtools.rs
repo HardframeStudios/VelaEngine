@@ -137,6 +137,7 @@ impl GardenDevtools {
                         )
                         .metric("DAG levels", usize::from(snap.world.dag_levels))
                         .metric("DAG groups", snap.world.dag_groups)
+                        .metric("Selected crown LODs", snap.world.crown_levels(snap.view))
                         .metric("Static meshes", snap.world.stats.static_meshes)
                         .metric("Movable meshes", snap.world.stats.movable_meshes)
                         .metric("Local lights (total)", snap.world.stats.local_lights)

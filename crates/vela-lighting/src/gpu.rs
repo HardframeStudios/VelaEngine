@@ -131,6 +131,9 @@ pub struct LitRenderer {
     pub last_lights_count: u32,
     pub active_stages: u32,
     pub frame_index: u32,
+    /// Rotate GTAO and contact samples only when the caller accumulates frames.
+    /// Without temporal filtering this makes stationary foliage shimmer.
+    pub temporal_jitter: bool,
     pub timers: Option<StageTimers>,
 }
 
@@ -630,6 +633,7 @@ impl LitRenderer {
             last_lights_count: u32::MAX,
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
+            temporal_jitter: false,
             timers,
         }
     }

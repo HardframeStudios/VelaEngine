@@ -274,7 +274,10 @@ impl GeometryPool {
         device.create_buffer(&w::BufferDescriptor {
             label: Some("vela vertex pool"),
             size: capacity * Self::VERTEX_BYTES,
-            usage: w::BufferUsages::VERTEX | w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            usage: w::BufferUsages::VERTEX
+                | w::BufferUsages::STORAGE
+                | w::BufferUsages::COPY_SRC
+                | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -283,7 +286,10 @@ impl GeometryPool {
         device.create_buffer(&w::BufferDescriptor {
             label: Some("vela index pool"),
             size: capacity * 4,
-            usage: w::BufferUsages::INDEX | w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            usage: w::BufferUsages::INDEX
+                | w::BufferUsages::STORAGE
+                | w::BufferUsages::COPY_SRC
+                | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -360,6 +366,9 @@ impl GeometryPool {
                 continue;
             }
             let dead = self.streamer.assets.swap_remove(i);
+            // A new asset can reuse these words before the asynchronous
+            // feedback for the old owner completes.
+            self.streamer.readback_len = 0;
             for a in dead.groups {
                 if !a.resident {
                     continue;
@@ -405,6 +414,48 @@ impl GeometryPool {
             return Some(offset);
         }
         None
+    }
+
+    /// Growing for a newly visible mesh LOD must not reset unrelated streamed
+    /// cuts to their roots. Keep offsets (including flat cluster references)
+    /// intact. Fall back to compaction if only packing can fit the new data.
+    pub fn grow_base_buffers(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        extra_vertices: u64,
+        extra_indices: u64,
+    ) -> bool {
+        let vertices = self.vertex_len + extra_vertices;
+        let indices = self.index_len + extra_indices;
+        let limit = Self::storage_limit(device);
+        let max_vertices = limit / Self::VERTEX_BYTES;
+        let max_indices = limit / 4;
+        if vertices > max_vertices || indices > max_indices {
+            return false;
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if vertices > self.vertex_capacity {
+            self.vertex_capacity = vertices.next_power_of_two().min(max_vertices);
+            let next = Self::vertex_buffer(device, self.vertex_capacity);
+            encoder.copy_buffer_to_buffer(
+                &self.vertices,
+                0,
+                &next,
+                0,
+                self.vertex_len * Self::VERTEX_BYTES,
+            );
+            self.vertices = next;
+        }
+        if indices > self.index_capacity {
+            self.index_capacity = indices.next_power_of_two().min(max_indices);
+            let next = Self::index_buffer(device, self.index_capacity);
+            encoder.copy_buffer_to_buffer(&self.indices, 0, &next, 0, self.index_len * 4);
+            self.indices = next;
+        }
+        queue.submit([encoder.finish()]);
+        self.generation += 1;
+        true
     }
 
     /// Upload a geometry once. Tries free-list hole reuse and bump allocation before repacking.
@@ -465,7 +516,13 @@ impl GeometryPool {
             self.cluster_tri_capacity,
             ct_need,
         ) {
-            self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+            let grew = c_need == 0
+                && matches!(self.policy, StreamingPolicy::Budgeted { .. })
+                && !self.streamer.assets.is_empty()
+                && self.grow_base_buffers(device, queue, v_need, i_need);
+            if !grew {
+                self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+            }
         }
         self.write(device, queue, g)?;
         Ok(())

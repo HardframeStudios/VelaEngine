@@ -221,6 +221,21 @@ fn verify_dag_invariants(
 }
 
 #[test]
+fn single_group_mesh_has_a_renderable_intermediate_cut() -> Result<()> {
+    let sphere = Geometry::sphere_geometry(2.0, 20, 14)?.virtualized(128)?;
+    let dag = sphere.dag().context("missing sphere DAG")?;
+    assert!((3..=DAG_GROUP_SIZE as u32).contains(&dag.leaf_clusters));
+    let eye = Vec3::new(0., 0., 10.);
+    let mut cuts = (0..20)
+        .map(|step| evaluate_dag_cut(dag, eye, 2.0_f32.powi(step - 5)).1)
+        .collect::<Vec<_>>();
+    cuts.dedup();
+    assert!(cuts.len() >= 3, "expected intermediate cuts: {cuts:?}");
+    assert!(cuts.is_sorted());
+    Ok(())
+}
+
+#[test]
 fn dag_hierarchy_is_monotone_watertight_and_terminates_at_single_root() -> Result<()> {
     // 1. Wavy 80x80 terrain (`12,800` tris).
     let terrain = Geometry::surface(80, 80, |u, v| {

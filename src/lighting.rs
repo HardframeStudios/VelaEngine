@@ -346,6 +346,26 @@ impl LightingPipeline {
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
+        // Extraction precedes feedback processing. A cache hit still contains
+        // last frame's cut; expire only layers using a changed asset for the
+        // next extraction. Layers being rebuilt already see the new pages.
+        #[cfg(feature = "shadow-cache")]
+        if !matches!(
+            gpu.pool.policy,
+            crate::streaming::StreamingPolicy::Immediate
+        ) {
+            let streamer = &gpu.pool.streamer;
+            for (i, entry) in extracted.shadow_cache.entries.iter_mut().enumerate() {
+                if entry.static_valid
+                    && streamer.assets.iter().any(|asset| {
+                        asset.changed_frame == streamer.frame_counter
+                            && self.static_streams[i].keys.contains(&asset.key)
+                    })
+                {
+                    entry.static_valid = false;
+                }
+            }
+        }
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
 
@@ -425,10 +445,10 @@ impl LightingPipeline {
             occ.pyramid.resize(&device, extent);
         }
 
-        let (cluster_budget, color_budget, shadow_budget) = if self.reserve_dag_leaves {
-            (u32::MAX, u32::MAX, u32::MAX)
+        let (cluster_budget, color_budget) = if self.reserve_dag_leaves {
+            (u32::MAX, u32::MAX)
         } else {
-            (65_536, 2_097_152, 1_048_576)
+            (65_536, 2_097_152)
         };
         if self.renderer.supports_gpu_cull {
             let pool_ref = gpu::GpuClusterPoolRef {
@@ -498,7 +518,11 @@ impl LightingPipeline {
                     sun,
                     state: csm_state,
                     cluster_budget,
-                    shadow_budget,
+                    shadow_budget: if self.reserve_dag_leaves {
+                        u32::MAX
+                    } else {
+                        1_048_576
+                    },
                 });
             } else {
                 for i in 0..csm::MAX_CASCADES {
@@ -594,6 +618,8 @@ impl LightingPipeline {
     ) {
         let shared = std::sync::Arc::clone(&self.scene_gpu);
         let mut gpu = lock_scene(&shared);
+        #[cfg(not(feature = "csm"))]
+        let _ = extracted;
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;

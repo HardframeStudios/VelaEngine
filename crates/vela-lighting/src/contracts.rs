@@ -154,7 +154,7 @@ pub fn cluster_compact_contract() -> ShaderContract {
 /// Contract for `src/shaders/instance_cull.glsl` (whole-instance batched GPU Hi-Z occlusion).
 pub fn instance_cull_contract() -> ShaderContract {
     ShaderContract::new("instance_cull")
-        .uniform(0, 0, "params", StageMask::COMPUTE, Some(96))
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(192))
         .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
         .storage_ro(0, 2, "batches", StageMask::COMPUTE, Some(64))
         .storage_ro(0, 3, "src_rows", StageMask::COMPUTE, Some(4))

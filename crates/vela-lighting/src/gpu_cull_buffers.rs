@@ -60,6 +60,8 @@ pub struct InstCullParams {
     pub hiz_clip: [[f32; 4]; 4],
     pub hiz_size: [f32; 4],
     pub state: [u32; 4],
+    /// Always the current view, even when testing last frame's depth.
+    pub planes: [[f32; 4]; 6],
 }
 
 /// Whole-mesh batch descriptor matching `GpuWholeBatch` in `instance_cull.glsl` (`64 B`).

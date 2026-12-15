@@ -98,16 +98,32 @@ impl CasterList {
             }
         }
         let clustered = lod.clustered && mesh.use_clusters;
-        if !mesh.has_lod() || lod.width == 0. {
-            self.push(
-                super::shadow_geometry(mesh, &table.instances[row], lod.error),
-                row,
-                clustered,
-            );
-            return;
+        let instance = &table.instances[row];
+        let draws = if !mesh.has_lod() || lod.width == 0. {
+            lod::LodDraws::single(super::shadow_geometry(mesh, instance, lod.error))
+        } else {
+            let scale = stretch(instance.world().matrix3).max(1e-6);
+            lod::blend_lod(mesh, lod.error / scale, lod.width)
+        };
+        // Dense whole draws amortize a second, tighter test. Keep both
+        // polarities whenever either cut can touch the scissor. Never crop
+        // persistent pages or rely on source bounds for virtualized cuts.
+        if let Some(volume) = lod.receivers
+            && draws.first.indices().len() >= 3 * 512
+            && draws.first.dag().is_none()
+        {
+            let overlaps = |g: &Geometry| {
+                let b = g.bounds();
+                volume.overlaps_raster(&instance.rows, b.center, b.half_size)
+            };
+            if !overlaps(draws.first)
+                && draws
+                    .second
+                    .is_none_or(|(g, _)| g.dag().is_none() && !overlaps(g))
+            {
+                return;
+            }
         }
-        let scale = stretch(table.instances[row].world().matrix3).max(1e-6);
-        let draws = lod::blend_lod(mesh, lod.error / scale, lod.width);
         if let Some((coarse, split)) = draws.second {
             let fine_row = row as u32 | (u32::from(split) << lod::ROW_BITS);
             self.push_draw(draws.first, fine_row, clustered);

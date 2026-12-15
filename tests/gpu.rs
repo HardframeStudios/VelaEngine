@@ -1028,6 +1028,15 @@ fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result
         .add("visible_front")
         .at(-1.0, 0.0, -4.0)
         .with(Mesh::new(cube, 0x40c080));
+    // The union box touches the camera, but only the fine level is
+    // selected. It begins outside, then enters after an abrupt move.
+    let dense = Geometry::sphere_geometry(0.55, 24, 16)?;
+    let oversized = Geometry::box_geometry(80., 2., 2.)?;
+    let moving = scene
+        .add("wide LOD bounds")
+        .at(20., 0., -3.)
+        .with(Mesh::new(dense, 0xb08040).with_lod(oversized, 1.)?)
+        .id();
     let camera = scene
         .add("camera")
         .at(0., 0., 2.)
@@ -1055,6 +1064,15 @@ fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result
             px_a == px_b,
             "frame {frame}: whole-instance occlusion pixels match"
         );
+        if frame == 0 {
+            if culled.supports_gpu_cull() {
+                assert!(
+                    stats.skipped >= 1,
+                    "reject the fine cut without previous depth"
+                );
+            }
+            scene.transform_mut(moving)?.position.x = 1.;
+        }
         if frame == 1 && culled.supports_gpu_cull() {
             assert!(
                 stats.candidates >= 24 && stats.skipped >= 20,

@@ -663,7 +663,15 @@ impl RenderList {
             if self.stats.fading > 0 {
                 self.lod_rows.resize(self.visible.len(), 0);
                 self.lod_tags.resize(self.visible.len(), 0);
-                self.place_with_clusters_instanced(meshes_col, camera);
+                if self.gpu_clusters
+                    && self.skip_cpu_instances
+                    && self.table.instanced_meta.is_empty()
+                    && let Some(meshes) = meshes_col
+                {
+                    self.place_gpu_fades(meshes);
+                } else {
+                    self.place_with_clusters_instanced(meshes_col, camera);
+                }
             } else if self.partial.is_empty() {
                 if self.table.instanced_meta.is_empty() {
                     if let Some(meshes) = meshes_col {

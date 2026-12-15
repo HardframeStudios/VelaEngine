@@ -234,6 +234,28 @@ fn receiver_footprints_keep_offscreen_casters_across_fades() -> Result<()> {
                 for corner in v.corners {
                     // The sunward end of every corner ray can cast into this layer.
                     assert!(v.accepts(corner + sun * 100., Vec3::splat(0.01)));
+                    let model = Affine3A::from_scale_rotation_translation(
+                        Vec3::new(-1., 0.3, 1.7),
+                        Quat::from_rotation_y(0.63),
+                        corner + sun * 100.,
+                    );
+                    let rows = vela::view::Instance::new(model, Material::default()).rows;
+                    // Off-centre frustum corners can lie outside the finite
+                    // texture. Reference the actual scissor, not the sweep.
+                    let ndc = slice.view_projection.transform_point3(corner + sun * 100.);
+                    let texel =
+                        (Vec2::new(ndc.x, -ndc.y) + Vec2::ONE) * (cfg.shadow_size as f32 * 0.5);
+                    let inside = texel.x >= x as f32 - 1.
+                        && texel.x <= r as f32 + 1.
+                        && texel.y >= y as f32 - 1.
+                        && texel.y <= b as f32 + 1.;
+                    assert_eq!(v.overlaps_raster(&rows, Vec3::ZERO, Vec3::ZERO), inside);
+                    // An offset local box may touch the raster despite its
+                    // origin being far outside. A small box there must not.
+                    let outside = slice.basis.x_axis * (slice.radius * 5.);
+                    let local = model.inverse().transform_vector3(outside);
+                    assert!(!v.overlaps_raster(&rows, local, Vec3::splat(0.01)));
+                    assert!(v.overlaps_raster(&rows, local, local.abs() + Vec3::ONE));
                 }
                 assert!(!v.accepts(Vec3::new(-1000., 0., 0.), Vec3::ONE));
             }

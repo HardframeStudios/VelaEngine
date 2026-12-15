@@ -153,6 +153,15 @@ fn lod_bands_keep_one_object_and_at_most_two_adjacent_draws() -> anyhow::Result<
     let mesh = Mesh::new(fine.clone(), Vec3::ONE)
         .with_lod(mid.clone(), 0.125)?
         .with_lod(coarse.clone(), 0.13)?;
+    let tied = mesh.clone().with_lod(coarse.clone(), 0.125)?;
+    for budget in [0.124, 0.125, 0.126] {
+        let draws = blend_lod(&tied, budget, DEFAULT_FADE);
+        assert_eq!(draws.first.key(), fine.key());
+        let (next, _) = draws
+            .second
+            .context("missing transition at repeated error")?;
+        assert_eq!(next.key(), tied.select(0.125).key());
+    }
     let gap = blend_lod(&mesh, 0.1275, 0.5);
     assert_eq!(gap.first.key(), mid.key());
     assert!(gap.second.is_none());

@@ -16,6 +16,10 @@ pub struct ReceiverFootprint {
     /// Half-open raster bounds, in shadow texels, with and without reuse padding.
     pub scissor: [u32; 4],
     pub required: [u32; 4],
+    /// World to shadow NDC in the two raster axes (orthographic projection).
+    pub raster_axes: [Vec4; 2],
+    /// Scissor midpoint and half-size in NDC, padded by one texel for rounding.
+    pub raster_rect: Vec4,
 }
 
 impl ReceiverFootprint {
@@ -95,13 +99,17 @@ impl ReceiverFootprint {
         ]
         .map(|p| p / p.truncate().length() + Vec4::W * pad);
         let sun_dot = planes.map(|p| p.truncate().dot(slice.basis.z_axis));
+        let scissor = rect(pad);
+        let [l, t, r, b] = scissor.map(|v| v as f32 / size);
         Some(Self {
             corners,
             planes,
             sun_dot,
             filter,
-            scissor: rect(pad),
+            scissor,
             required: rect(filter),
+            raster_axes: [slice.view_projection.row(0), slice.view_projection.row(1)],
+            raster_rect: Vec4::new(l + r - 1., 1. - t - b, r - l + 2. / size, b - t + 2. / size),
         })
     }
 
@@ -127,6 +135,23 @@ impl ReceiverFootprint {
             }
         }
         true
+    }
+
+    /// Test the selected cut, not the union of every LOD. Transform the
+    /// scissor axes into object space to avoid boxing a rotated tree twice.
+    /// No depth test: a distant off-camera blocker can still reach the slice.
+    #[inline]
+    pub fn overlaps_raster(&self, rows: &[[f32; 4]; 3], center: Vec3, half: Vec3) -> bool {
+        let [a, b, c] = rows.map(Vec4::from);
+        let axis_overlaps = |axis: Vec4, mid: f32, radius: f32| {
+            let local = a * axis.x + b * axis.y + c * axis.z;
+            let offset = local.dot(center.extend(1.)) + (axis.w - mid);
+            let extent = local.truncate().abs().dot(half);
+            offset.abs() <= radius + extent
+        };
+        let rect = self.raster_rect;
+        axis_overlaps(self.raster_axes[0], rect.x, rect.z)
+            && axis_overlaps(self.raster_axes[1], rect.y, rect.w)
     }
 
     /// A staggered layer remains valid only while both the cropped raster

@@ -11,6 +11,7 @@ layout(std140, set = 0, binding = 0) uniform InstCullParams {
     // (total_instances, num_batches, flags, max_rejects)
     // flags: bit 0 = is_late, bit 1 = prev_valid
     uvec4 state;
+    vec4 planes[6];
 } params;
 
 struct Instance {
@@ -177,11 +178,23 @@ void main() {
     uint local_idx = i - (batch.count_prefix.y - batch.count_prefix.x);
     uint row = src_rows[batch.draw_base.w + local_idx];
 
+    Instance inst = instances[instance_row(row)];
+    vec4 c4 = vec4(batch.local_center.xyz, 1.0);
+    vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
+    vec3 h = batch.local_half.xyz;
+    // CPU culling encloses all levels. For expensive draws test just this
+    // cut's oriented box. Only the current frustum can reject permanently;
+    // old depth rejects must still go through the late pass after a camera cut.
+    if (batch.draw_base.y >= 1536u) {
+        for (int p = 0; p < 6; ++p) {
+            vec4 plane = params.planes[p];
+            vec3 axis = inst.a.xyz * plane.x + inst.b.xyz * plane.y + inst.c.xyz * plane.z;
+            float radius = dot(abs(axis), h);
+            float margin = 1e-5 * (1.0 + dot(abs(plane.xyz), abs(wc)) + abs(plane.w));
+            if (dot(plane, vec4(wc, 1.0)) < -radius - margin) { return; }
+        }
+    }
     if ((params.state.z & 2u) != 0u) {
-        Instance inst = instances[instance_row(row)];
-        vec4 c4 = vec4(batch.local_center.xyz, 1.0);
-        vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
-        vec3 h = batch.local_half.xyz;
         vec3 wh = vec3(
             abs(inst.a.x) * h.x + abs(inst.a.y) * h.y + abs(inst.a.z) * h.z,
             abs(inst.b.x) * h.x + abs(inst.b.y) * h.y + abs(inst.b.z) * h.z,

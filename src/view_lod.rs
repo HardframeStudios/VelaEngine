@@ -41,18 +41,28 @@ pub fn blend_lod(mesh: &Mesh, budget: f32, width: f32) -> LodDraws<'_> {
     let i = levels.partition_point(|l| l.error <= budget);
     let below = levels[..i].last();
     let above = levels.get(i);
-    let level = match (below, above) {
+    let index = match (below, above) {
         (None, None) => return LodDraws::single(mesh.geometry()),
-        (Some(a), Some(b)) if budget - a.error <= b.error - budget => a,
-        (_, Some(b)) => b,
-        (Some(a), None) => a,
+        (Some(a), Some(b)) if budget - a.error <= b.error - budget => i - 1,
+        (_, Some(_)) => i,
+        (Some(_), None) => i - 1,
     };
+    let level = &levels[index];
     let delta = budget - level.error;
     if delta.abs() >= width * level.error {
         return LodDraws::single(below.map_or(mesh.geometry(), |l| &l.geometry));
     }
-    let start = levels.partition_point(|l| l.error < level.error);
-    let end = levels.partition_point(|l| l.error <= level.error);
+    // The first search already found one end of the equal-error run.
+    // Unique thresholds (the common case) need no more binary searches.
+    let mut start = index;
+    let mut end = index + 1;
+    if index < i {
+        if start > 0 && levels[start - 1].error == level.error {
+            start = levels[..start].partition_point(|l| l.error < level.error);
+        }
+    } else if levels.get(end).is_some_and(|l| l.error == level.error) {
+        end += levels[end..].partition_point(|l| l.error == level.error);
+    }
     let level = &levels[end - 1];
     let (prev, fine) = levels[..start]
         .last()
@@ -263,6 +273,44 @@ impl LodChunk {
 }
 
 impl RenderList {
+    /// GPU-only mesh columns need neither per-draw object lookup through
+    /// InstancedMesh nor remapping CPU cluster ranges. Walk the whole-mesh
+    /// runs between consecutive clustered draws without testing every row.
+    pub fn place_gpu_fades(&mut self, meshes: &Column<Mesh>) {
+        let mut start = 0;
+        for stop in self
+            .partial
+            .iter()
+            .map(|&v| v as usize)
+            .chain([self.visible.len()])
+        {
+            for (&(batch, row), &tag) in self.visible[start..stop]
+                .iter()
+                .zip(&self.lod_tags[start..stop])
+            {
+                let end = &mut self.batches[batch].instances.end;
+                let dst = *end as usize;
+                *end += 1;
+                self.objects[dst] = meshes.ids[row];
+                self.rows[dst] = row as u32;
+                self.lod_rows[dst] = row as u32 | (u32::from(tag) << ROW_BITS);
+            }
+            if stop == self.visible.len() {
+                break;
+            }
+            let (batch, row) = self.visible[stop];
+            let dst = self.tails[batch] as usize;
+            self.tails[batch] += 1;
+            self.objects[dst] = meshes.ids[row];
+            self.rows[dst] = row as u32;
+            self.lod_rows[dst] = row as u32 | (u32::from(self.lod_tags[stop]) << ROW_BITS);
+            start = stop + 1;
+        }
+        for (batch, &tail) in self.batches.iter_mut().zip(&self.tails) {
+            batch.instances.end = tail;
+        }
+    }
+
     /// Each worker owns a contiguous range of visibility words. Merge in row
     /// order, retaining the serial batch order and the exact complementary tags.
     pub fn classify_gpu_parallel(

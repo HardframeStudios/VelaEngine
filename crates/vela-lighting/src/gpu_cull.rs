@@ -701,6 +701,7 @@ impl GpuClusterCuller {
         ];
         let early_p = InstCullParams {
             hiz_clip: pyr.clip.to_cols_array_2d(),
+            planes: cam.planes(),
             hiz_size,
             state: [
                 whole.total_instances,
@@ -711,6 +712,7 @@ impl GpuClusterCuller {
         };
         let late_p = InstCullParams {
             hiz_clip: cam.clip.to_cols_array_2d(),
+            planes: early_p.planes,
             hiz_size,
             state: [
                 whole.total_instances,

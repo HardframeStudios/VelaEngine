@@ -116,6 +116,31 @@ mod gpu_tests {
                     .sum::<u64>();
             }
             assert_eq!(pool.streamer.resident_bytes, bytes);
+            for asset in &mut pool.streamer.assets {
+                let dag = &asset.dag;
+                match policy {
+                    StreamingPolicy::Budgeted { .. } => {
+                        // Even a very fine view can draw only the pinned fallback.
+                        assert_eq!(
+                            asset.resident_cut_bound(0., 0., 12, true),
+                            dag.orthographic_cut_bound(f32::MAX, f32::MAX, true)
+                        );
+                    }
+                    StreamingPolicy::Immediate => {
+                        let leaves = (dag.leaf_clusters, dag.leaf_triangles);
+                        assert_eq!(asset.resident_cut_bound(0., 0., 12, true), leaves);
+                        for g in asset.groups.iter_mut().skip(dag.pinned_group_count()) {
+                            g.admission_stamp = 10;
+                        }
+                        assert_eq!(
+                            asset.resident_cut_bound(0., 0., 12, true),
+                            dag.orthographic_cut_bound(0., 0., false)
+                        );
+                        assert_eq!(asset.resident_cut_bound(0., 0., 12, false), leaves);
+                        assert_eq!(asset.resident_cut_bound(0., 0., 18, true), leaves);
+                    }
+                }
+            }
             pool.ensure(&device, &queue, &flat)?;
             pool.ensure_base(&device, &queue, &fallback)?;
             let mut stream = Stream::default();

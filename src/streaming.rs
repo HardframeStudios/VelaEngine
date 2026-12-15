@@ -59,6 +59,8 @@ pub struct ResidentGroupAlloc {
     pub tri_count: u32,
     pub payload_bytes: u64,
     pub last_used_frame: u64,
+    /// GPU admission stamp (0 for eager pages); unlike last use this never changes on a hit.
+    pub admission_stamp: u32,
     /// Maximum projected error / pass budget, in 1/64 units, at last use.
     pub priority: u16,
     pub active_child_refs: u16,
@@ -110,10 +112,47 @@ pub struct StreamedAsset {
 }
 
 impl StreamedAsset {
+    /// Bound a parallel view after all frame uploads. Only resident pages can
+    /// emit a cluster. Its replacement hides it only once that page covers
+    /// all pixel ranks, including the independent streaming admission fade.
+    /// This mirrors `dag_cull.glsl` without a GPU readback or an overflow frame.
+    pub fn resident_cut_bound(&self, lo: f32, hi: f32, frame: u32, fading: bool) -> (u32, u32) {
+        let mut counts = (0, 0);
+        for (page, group) in self.groups.iter().zip(&self.dag.groups) {
+            if !page.resident || (group.error < 1e29 && group.error <= lo) {
+                continue;
+            }
+            // No child can displace any of this page if none is resident.
+            if page.active_child_refs == 0 {
+                counts.0 += u32::from(group.cluster_count);
+                counts.1 += group.tri_count;
+                continue;
+            }
+            let start = group.first_cluster as usize;
+            for c in &self.dag.clusters[start..start + usize::from(group.cluster_count)] {
+                let child = c.generating_group as usize;
+                if let Some(replacement) = self.groups.get(child)
+                    && replacement.resident
+                    && self.dag.groups[child].error > hi
+                    && (!fading
+                        || replacement.admission_stamp == 0
+                        || frame.wrapping_sub(replacement.admission_stamp)
+                            >= ADMISSION_FRAMES as u32)
+                {
+                    continue;
+                }
+                counts.0 += 1;
+                counts.1 += u32::from(c.tri_count);
+            }
+        }
+        counts
+    }
+
     pub fn record_change(&mut self, frame: u64, gid: usize, admitted: bool) {
         self.changed_frame = frame;
         if admitted {
             self.admitted_frame = Some(frame);
+            self.groups[gid].admission_stamp = frame as u32;
         }
         self.changes[(frame % ADMISSION_FRAMES) as usize].record(
             frame,
@@ -477,6 +516,7 @@ pub fn upload_dag_group(
         tri_count: g.tri_count,
         payload_bytes: dag.group_payload_bytes(local_gid),
         last_used_frame: pool.streamer.frame_counter,
+        admission_stamp: 0,
         priority: 0,
         active_child_refs: 0,
         resident: true,

@@ -344,6 +344,9 @@ impl Stream {
             if cam.is_some_and(|c| c.is_ortho && !c.immediate) {
                 self.dag_min_errors.reserve(self.keys.len());
             }
+            let budgeted_ortho = cam.is_some_and(|c| c.is_ortho && !c.immediate);
+            let mut cached_asset = None;
+            let mut last_cut = None;
             let mut cached_key = usize::MAX;
             let mut cached_data: Option<std::sync::Arc<crate::geometry::Data>> = None;
             for &(key, encoded) in &self.clustered_instances {
@@ -363,6 +366,10 @@ impl Stream {
                     {
                         if key != cached_key {
                             cached_key = key;
+                            if budgeted_ortho {
+                                cached_asset = pool.streamer.assets.iter().find(|a| a.key == key);
+                                last_cut = None;
+                            }
                             cached_data = slot.owner.upgrade();
                         }
                         if let Some(dag) = cached_data
@@ -394,7 +401,23 @@ impl Stream {
                                 ((d - wr).max(0.), d + 2. * wr)
                             };
                             let (lo, hi) = (min * 0.98 * inv_sl, max * 1.02 * inv_sl);
-                            if hint.is_ortho {
+                            if let Some(asset) = cached_asset {
+                                // Instances in a batch often share the same scale.
+                                if let Some((scale, bound)) = last_cut
+                                    && scale == inv_sl
+                                {
+                                    bound
+                                } else {
+                                    let bound = asset.resident_cut_bound(
+                                        lo,
+                                        hi * (1. + 2. * hint.lod_fade),
+                                        pool.streamer.frame_counter as u32,
+                                        hint.lod_fade > 0.,
+                                    );
+                                    last_cut = Some((inv_sl, bound));
+                                    bound
+                                }
+                            } else if hint.is_ortho {
                                 dag.orthographic_cut_bound(
                                     lo,
                                     hi * (1. + 2. * hint.lod_fade),

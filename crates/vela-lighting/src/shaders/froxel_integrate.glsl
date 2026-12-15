@@ -9,6 +9,7 @@ layout(std140, set = 0, binding = 0) uniform FroxelUniform {
     mat4 inv_clip_rel;
     mat4 prev_clip_rel;
     mat4 cascade_vp[4];
+    mat4 movable_vp[4];
     vec4 cascade_end;
     vec4 view_z_row;
     vec4 eye_and_near;
@@ -35,8 +36,44 @@ layout(std140, set = 0, binding = 0) uniform FroxelUniform {
 layout(set = 0, binding = 1) uniform texture3D scatter_in;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D integrated_out;
 
+layout(set = 0, binding = 3) uniform texture3D history_tex;
+layout(set = 0, binding = 4) uniform sampler linear_sampler;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D history_out;
+
 float froxel_depth_edge(float slice) {
-    return max(exp2(slice / fx.froxel_z_params.z) - fx.froxel_z_params.y, 0.0) / max(fx.froxel_z_params.x, 1e-6);
+    return max(exp2(slice / fx.froxel_z_params.z) - fx.froxel_z_params.y, 0.0) / max(fx.froxel_z_params.x, 1e-12);
+}
+
+// Scatter has finished on the whole grid. Read the six axial neighbours
+// from this frame, including across workgroup boundaries, never from history.
+vec4 resolve_scatter(ivec3 cell, vec3 center_rel) {
+    vec4 raw = texelFetch(scatter_in, cell, 0);
+    vec4 curr = vec4(raw.xyz, abs(raw.w));
+    if ((fx.flags.w & 256u) == 0u || raw.w <= 0.0) { return curr; }
+    vec4 prev = fx.prev_clip_rel * vec4(center_rel, 1.0);
+    if (prev.w <= 1e-4) { return curr; }
+    vec2 uv = vec2(0.5) + vec2(0.5, -0.5) * (prev.xy / prev.w);
+    float depth = (fx.camera_depth.z > 0.5) ? mix(fx.camera_depth.y, fx.camera_depth.x, prev.z / prev.w) : prev.w;
+    vec4 zp = fx.froxel_z_params;
+    float w = log2(max(depth * zp.x + zp.y, 1.0)) * zp.z * zp.w;
+    vec3 uvw = vec3(uv, w);
+    if (any(lessThanEqual(uvw, vec3(0.0))) || any(greaterThanEqual(uvw, vec3(1.0)))) { return curr; }
+    vec4 history = textureLod(sampler3D(history_tex, linear_sampler), uvw, 0.0);
+    vec4 lo = curr;
+    vec4 hi = curr;
+    ivec3 last = ivec3(fx.froxel_dims.xyz) - ivec3(1);
+    for (int axis = 0; axis < 3; axis = axis + 1) {
+        ivec3 delta = ivec3(0);
+        delta[axis] = 1;
+        vec4 a = abs(texelFetch(scatter_in, max(cell - delta, ivec3(0)), 0));
+        vec4 b = abs(texelFetch(scatter_in, min(cell + delta, last), 0));
+        lo = min(lo, min(a, b));
+        hi = max(hi, max(a, b));
+    }
+    // Reject disocclusions and large lighting steps even on a high-contrast edge.
+    vec4 difference = abs(curr - history);
+    if (any(greaterThan(difference, max(curr, history) * 0.5))) { return curr; }
+    return mix(curr, clamp(history, lo, hi), fx.sun_rad_hist.w);
 }
 
 #ifdef ENTRY_froxel_integrate_cs
@@ -52,8 +89,9 @@ void main() {
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     vec4 h = fx.inv_clip_rel * vec4(ndc.x, ndc.y, 0.0, 1.0);
     float wh = (abs(h.w) < 1e-18) ? ((h.w < 0.0) ? -1e-18 : 1e-18) : h.w;
-    vec3 ray_dir = normalize(h.xyz / wh);
-    float inv_cos = clamp(1.0 / max(dot(fx.view_z_row.xyz, ray_dir), 0.15), 1.0, 3.5);
+    vec3 offset;
+    vec3 ray_dir = volume_ray(h.xyz / wh, fx.view_z_row.xyz, fx.camera_depth.z > 0.5, offset);
+    float inv_cos = 1.0 / axial_rate(fx.view_z_row.xyz, ray_dir);
 
     vec3 accum_l = vec3(0.0);
     float accum_t = 1.0;
@@ -65,7 +103,10 @@ void main() {
         float ds = max(z_next - z_prev, 1e-5) * inv_cos;
         z_prev = z_next;
 
-        vec4 s_ext = texelFetch(scatter_in, ivec3(gid.x, gid.y, z), 0);
+        ivec3 cell = ivec3(gid.x, gid.y, z);
+        float center = froxel_depth_edge(float(z) + 0.5);
+        vec4 s_ext = resolve_scatter(cell, offset + ray_dir * (center * inv_cos));
+        imageStore(history_out, cell, s_ext);
         float sigma_t = max(s_ext.w, 0.0);
         float u = sigma_t * ds;
         float t_slice = exp(-u);
@@ -73,7 +114,7 @@ void main() {
 
         accum_l = accum_l + accum_t * step_l;
         accum_t = accum_t * t_slice;
-        imageStore(integrated_out, ivec3(gid.x, gid.y, z), vec4(accum_l, accum_t));
+        imageStore(integrated_out, cell, sanitize_positive_finite(vec4(accum_l, accum_t)));
     }
 }
 #endif

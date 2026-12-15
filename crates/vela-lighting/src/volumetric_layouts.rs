@@ -6,8 +6,8 @@ use crate::volumetric::{FogSettings, FroxelFogConfig, GodRayConfig, PrecomputedP
 use glam::{Mat4, Vec3, Vec4};
 use wgpu as w;
 
-/// 256-byte std140 uniform shared by `forward_lit.glsl` (`vis_resolve_fs` + `fragment`) and
-/// `froxel_scatter.glsl` for analytic height fog, Mie phase, LFV tiles, god-ray JBU, and froxel sampling.
+/// Shared 256-byte std140 medium parameters for `forward_lit.glsl`, `god_rays.glsl`
+/// and `froxel_scatter.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuFogUniform {
@@ -31,7 +31,7 @@ pub struct GpuFogUniform {
     pub clear_and_observer: [f32; 4],
     /// `(B, O, S, inv_slices)` matching [`crate::volumetric::compute_froxel_z_params`].
     pub froxel_z_params: [f32; 4],
-    /// `(uv_max_x, uv_max_y, half_inv_w, half_inv_h)` for dynamic-resolution safe 3D/2D sampling.
+    /// `(uv_max_x, uv_max_y, inv_alloc_x, inv_alloc_y)` for clamped froxel filtering.
     pub froxel_uv_clamp: [f32; 4],
     /// `(nx, ny, nz, tile_shift)`.
     pub froxel_dims: [u32; 4],
@@ -41,7 +41,7 @@ pub struct GpuFogUniform {
     pub vol_flags: [u32; 4],
     /// `(god_ray_intensity, depth_sigma, half_w, half_h)`.
     pub god_ray_params: [f32; 4],
-    /// `(camera_near, camera_far, is_ortho_f32, 0.0)` for fast depth linearization in JBU.
+    /// `(camera_near, camera_far, is_ortho_f32, standalone_shaft_extinction)` for JBU.
     pub camera_depth: [f32; 4],
 }
 
@@ -99,12 +99,13 @@ impl GpuFogVolume {
     }
 }
 
-/// 512-byte std140 uniform for `god_rays.glsl` (half-res pre-split CSM + bounded local light shafts).
+/// 768-byte std140 uniform for `god_rays.glsl` (half-res pre-split CSM + bounded local light shafts).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuGodRayUniform {
     pub inv_clip_rel: [[f32; 4]; 4],
     pub cascade_vp: [[[f32; 4]; 4]; 4],
+    pub movable_vp: [[[f32; 4]; 4]; 4],
     pub cascade_end: [f32; 4],
     pub view_z_row: [f32; 4],
     pub eye_and_max: [f32; 4],
@@ -120,15 +121,16 @@ pub struct GpuGodRayUniform {
     pub camera_depth: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuGodRayUniform>() == 512);
+const _: () = assert!(size_of::<GpuGodRayUniform>() == 768);
 
-/// 592-byte std140 uniform for `froxel_scatter.glsl` and `froxel_integrate.glsl`.
+/// 976-byte std140 uniform for `froxel_scatter.glsl` and `froxel_integrate.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuFroxelUniform {
     pub inv_clip_rel: [[f32; 4]; 4],
     pub prev_clip_rel: [[f32; 4]; 4],
     pub cascade_vp: [[[f32; 4]; 4]; 4],
+    pub movable_vp: [[[f32; 4]; 4]; 4],
     pub cascade_end: [f32; 4],
     pub view_z_row: [f32; 4],
     pub eye_and_near: [f32; 4],
@@ -138,6 +140,7 @@ pub struct GpuFroxelUniform {
     pub ground_ambient: [f32; 4],
     pub froxel_z_params: [f32; 4],
     pub light_z_params: [f32; 4],
+    /// `(viewport width, viewport height, temporal z jitter, octave attenuation)`.
     pub jitter_and_ms: [f32; 4],
     pub ms_params: [f32; 4],
     pub layer0: [f32; 4],
@@ -152,7 +155,7 @@ pub struct GpuFroxelUniform {
     pub camera_depth: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuFroxelUniform>() == 720);
+const _: () = assert!(size_of::<GpuFroxelUniform>() == 976);
 
 /// Bundled parameters for building [`GpuFogUniform`] without exceeding Clippy's 7-arg limit.
 pub struct FogUniformInput {
@@ -242,7 +245,7 @@ impl GpuFogUniform {
                 max_obs_y,
             ],
             froxel_z_params: z_params.to_array(),
-            froxel_uv_clamp: [uv_max_x, uv_max_y, 1.0 / half_w, 1.0 / half_h],
+            froxel_uv_clamp: [uv_max_x, uv_max_y, 1.0 / alloc_x, 1.0 / alloc_y],
             froxel_dims: inp.froxel_dims,
             lfv_dims: inp.lfv_dims,
             vol_flags: [
@@ -261,7 +264,7 @@ impl GpuFogUniform {
                 inp.camera_near.max(1e-4),
                 inp.camera_far.max(inp.camera_near + 1.0),
                 if inp.orthographic { 1.0 } else { 0.0 },
-                view_x / alloc_x,
+                inp.god_rays.extinction.max(0.0),
             ],
         }
     }
@@ -282,6 +285,7 @@ pub fn create_god_rays_bgl(device: &w::Device) -> w::BindGroupLayout {
             storage_ro_entry(6, cs),
             storage_ro_entry(7, cs),
             storage_tex2d_entry(8, cs, w::TextureFormat::Rgba16Float),
+            uniform_entry(13, cs),
         ],
     })
 }
@@ -297,14 +301,13 @@ pub fn create_froxel_scatter_bgl(device: &w::Device) -> w::BindGroupLayout {
             depth_array_entry(2, cs),
             cmp_sampler_entry(3, cs),
             tex2d_entry(4, cs, false),
-            tex3d_entry(5, cs, true),
-            sampler_entry(6, cs),
             storage_ro_entry(7, cs),
             storage_ro_entry(8, cs),
             storage_ro_entry(9, cs),
             storage_ro_entry(10, cs),
             storage_ro_entry(11, cs),
             storage_tex3d_entry(12, cs, w::TextureFormat::Rgba16Float),
+            uniform_entry(13, cs),
         ],
     })
 }
@@ -319,6 +322,9 @@ pub fn create_froxel_integrate_bgl(device: &w::Device) -> w::BindGroupLayout {
             uniform_entry(0, cs),
             tex3d_entry(1, cs, false),
             storage_tex3d_entry(2, cs, w::TextureFormat::Rgba16Float),
+            tex3d_entry(3, cs, true),
+            sampler_entry(4, cs),
+            storage_tex3d_entry(5, cs, w::TextureFormat::Rgba16Float),
         ],
     })
 }

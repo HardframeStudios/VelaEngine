@@ -7,10 +7,11 @@ use crate::{
     view::RenderList,
 };
 
-/// Identity of a movable depth layer. Placement and light basis are pinned
-/// by the static cache; a static miss always invalidates its movable partner.
+/// Identity of a movable depth layer. Even during a stagger interval we
+/// must never sample previously rasterized depth with a different projection.
 #[derive(Clone, Copy, Default)]
 pub struct MovableLayer {
+    pub clip: glam::Mat4,
     pub content: (u32, u64),
     pub coverage: Option<super::receivers::ReceiverFootprint>,
     pub min_far_texels: f32,
@@ -19,7 +20,8 @@ pub struct MovableLayer {
 
 impl MovableLayer {
     pub fn covers(&self, next: &Self) -> bool {
-        self.min_far_texels == next.min_far_texels
+        self.clip == next.clip
+            && self.min_far_texels == next.min_far_texels
             && self.clustered == next.clustered
             && match (&self.coverage, &next.coverage) {
                 (Some(old), Some(required)) => old.covers(required),
@@ -121,6 +123,7 @@ impl LightingPipeline {
                     )?;
                 }
                 let next = MovableLayer {
+                    clip: cascades.movable_slices[i].view_projection,
                     content: extracted.shadow_content,
                     coverage: extracted.receivers[i],
                     min_far_texels: settings.csm.min_far_caster_texels,
@@ -205,7 +208,10 @@ impl LightingPipeline {
             let shd_hint = crate::gpu::DagCameraHint {
                 eye: shd_dir,
                 lod_fade: state.lod_fade,
-                lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
+                lod_scale: crate::view::lod::dag_demand_scale(
+                    ctx.cascades.movable_slices[i].lod_error(i).recip(),
+                    state.lod_fade,
+                ),
                 is_ortho: true,
                 immediate,
                 instances: &ctx.view.table.instances,
@@ -217,7 +223,13 @@ impl LightingPipeline {
                         ctx.queue,
                         ctx.pool,
                         ds,
-                        Some(shd_hint),
+                        Some(crate::gpu::DagCameraHint {
+                            lod_scale: crate::view::lod::dag_demand_scale(
+                                ctx.cascades.slices[i].lod_error(i).recip(),
+                                state.lod_fade,
+                            ),
+                            ..shd_hint
+                        }),
                     );
                 }
                 if (state.movable_update_mask & bit) != 0 {
@@ -254,17 +266,51 @@ impl LightingPipeline {
             self.renderer.culler.shadow_combined_clusters[i].active_flat_tris = 0;
             self.renderer.culler.shadow_combined_clusters[i].active_dag_tiles = 0;
         }
+        // Static slots own only transient cull state: cached depths live in
+        // the texture array. Lend idle slots to rebuilding layers, never to
+        // two simultaneous passes. Move the bind groups with their buffers.
+        if ctx.state.caching {
+            let slots = &mut self.renderer.culler.shadow_static_clusters;
+            let mask = ctx.state.rebuild_mask;
+            for i in 0..ctx.state.count {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let requested = self.static_streams[i]
+                    .total_gpu_tris
+                    .saturating_add(
+                        self.static_streams[i]
+                            .max_dag_cut_tris
+                            .min(ctx.shadow_budget),
+                    )
+                    .saturating_mul(3);
+                if slots[i].indices_cap >= requested {
+                    continue;
+                }
+                if let Some(donor) = (0..slots.len())
+                    .filter(|&j| mask & (1 << j) == 0)
+                    .max_by_key(|&j| slots[j].indices_cap)
+                    && slots[donor].indices_cap > slots[i].indices_cap
+                {
+                    slots.swap(i, donor);
+                    self.static_idle_frames.swap(i, donor);
+                }
+            }
+        }
         let shd_size = [self.renderer.shadow_targets.size.max(1); 2];
         let shd_dir = -ctx.sun.direction.normalize_or_zero();
         for i in 0..ctx.state.count {
             let bit = 1u8 << i;
             let shd_cam = gpu::CullCamera {
                 scissor: ctx.receiver_rects[i],
-                clip: ctx.cascades.slices[i].view_projection,
+                clip: ctx.cascades.movable_slices[i].view_projection,
                 view: glam::Mat4::IDENTITY,
                 proj: glam::Mat4::IDENTITY,
                 eye: shd_dir,
-                lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
+                lod_scale: crate::view::lod::dag_demand_scale(
+                    ctx.cascades.movable_slices[i].lod_error(i).recip(),
+                    ctx.state.lod_fade,
+                ),
                 near: 0.0,
                 is_ortho: true,
                 size: shd_size,
@@ -282,20 +328,21 @@ impl LightingPipeline {
                         &ctx,
                         gpu::CullCamera {
                             scissor: None,
+                            clip: ctx.cascades.slices[i].view_projection,
+                            lod_scale: crate::view::lod::dag_demand_scale(
+                                ctx.cascades.slices[i].lod_error(i).recip(),
+                                ctx.state.lod_fade,
+                            ),
                             ..shd_cam
                         },
                     );
                 } else {
-                    // Travel typically revisits a slot every 8–30 frames.
-                    // Keep modest scratch warm, but release large outliers immediately.
+                    // Keep the high-water slot through ordinary 8–30 frame
+                    // revisit intervals, then release it on a stationary view.
                     let idle = &mut self.static_idle_frames[i];
                     *idle = idle.saturating_add(1);
-                    let slot = &mut self.renderer.culler.shadow_static_clusters[i];
-                    let scratch = slot.indices_early.size()
-                        + slot.vis_early.size()
-                        + slot.dag_queues_buf.size();
-                    if *idle == 60 || (*idle == 1 && scratch > 8 * 1024 * 1024) {
-                        slot.shrink_to_idle(ctx.device);
+                    if *idle == 60 {
+                        self.renderer.culler.shadow_static_clusters[i].shrink_to_idle(ctx.device);
                     }
                 }
                 if (ctx.state.movable_update_mask & bit) != 0 {

@@ -1,6 +1,6 @@
 #version 450
 // Unified Forward+ HDR / LDR Lit Shader (Stages 1-6):
-// - Stage 1: 4-cascade CSM + tangential distance-scaled normal offset + 4-tap bilinear tent PCF
+// - Stage 1: 4-cascade CSM + tangential distance-scaled normal offset + receiver-plane PCSS
 // - Stage 2: Cache hit/miss overlay support
 // - Stage 3: Orthogonal direct/indirect radiance split (linear HDR or inline ACES fallback)
 // - Stage 4: Screen-space GTAO multi-bounce + specular occlusion + world Bent Normal hemisphere
@@ -33,6 +33,9 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     mat4 clip;
     mat4 inv_clip_rel;
     mat4 cascade_vp[4];
+    mat4 movable_vp[4];
+    vec4 movable_texel;
+    vec4 movable_depth_bias;
     vec4 cascade_end;
     vec4 cascade_fade_plane;
     vec4 cascade_fade_inv;
@@ -45,7 +48,7 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     vec4 radiance;      // xyz = sun radiance, w = inv_shadow_size
     vec4 sky;           // xyz = sky ambient, w = normal_bias
     vec4 ground;        // xyz = ground ambient, w = texel_normal_bias
-    vec4 shadow_tuning; // receiver_depth_bias, pcf_radius, inv_focal_x, shadow_size_f
+    vec4 shadow_tuning; // tan(sun radius), PCSS limit (world), inv_focal_x, shadow_size_f
     vec4 viewport;      // width, height, inv_w, inv_h
     vec4 z_params;      // b, o, s, 0
     uvec4 grid_dims;    // tiles_x, tiles_y, z_slices, pixel_shift
@@ -57,7 +60,7 @@ struct GpuLocalLight {
     vec4 world_pos_radius;
     vec4 color_falloff;
     vec4 spot_dir_cos;
-    vec4 view_pos_inv_cos;
+    vec4 attenuation;
 };
 
 struct Instance {
@@ -142,6 +145,10 @@ void main() {
         float dz = float((w1 >> 10u) & 0x1FFFFFu);
         vp = fma(vec3(dx, dy, dz), vec3(q), vec3(ox, oy, oz));
         vn = unpack_oct_normal(w2);
+    } else if ((vis.y & 0x40000000u) != 0u) {
+        uint pv = (vis.y & 0x3FFFFFFFu) + local_v * 6u;
+        vp = uintBitsToFloat(uvec3(v_cluster_verts[pv], v_cluster_verts[pv + 1u], v_cluster_verts[pv + 2u]));
+        vn = uintBitsToFloat(uvec3(v_cluster_verts[pv + 3u], v_cluster_verts[pv + 4u], v_cluster_verts[pv + 5u]));
     } else {
         uint gv = v_cluster_verts[vis.y + local_v] * 6u;
         vp = vec3(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
@@ -192,24 +199,8 @@ layout(std430, set = 0, binding = 8) readonly buffer CellIndicesBuf {
     uint cell_indices[];
 };
 layout(set = 0, binding = 9) uniform texture2DArray static_shadow_array;
-layout(std140, set = 0, binding = 10) uniform FogUniform {
-    vec4 layer0;
-    vec4 layer1;
-    vec4 layer0_albedo;
-    vec4 layer1_albedo;
-    vec4 inscatter_params;
-    vec4 distance_params;
-    vec4 sun_phase_a;
-    vec4 sun_phase_b;
-    vec4 clear_and_observer;
-    vec4 froxel_z_params;
-    vec4 froxel_uv_clamp;
-    uvec4 froxel_dims;
-    uvec4 lfv_dims;
-    uvec4 vol_flags;
-    vec4 god_ray_params;
-    vec4 camera_depth;
-} fog_u;
+layout(set = 0, binding = 16) uniform texture2DArray active_blockers;
+layout(set = 0, binding = 17) uniform texture2DArray static_blockers;
 layout(std430, set = 0, binding = 11) readonly buffer LfvInstancesBuf {
     GpuFogVolume lfv_instances[];
 };
@@ -220,171 +211,179 @@ layout(set = 0, binding = 13) uniform texture3D froxel_lut;
 layout(set = 0, binding = 14) uniform texture2D god_rays_tex;
 layout(set = 0, binding = 15) uniform texture2D half_depth_tex;
 
-// Sample half-res god-rays via scale-invariant 2x2 Joint Bilateral Upsampling (Toth / Killzone).
-vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth, float ray_dist) {
-    vec2 half_size = max(fog_u.god_ray_params.zw, vec2(1.0));
+// Reconstruct the direct source from half-resolution radiance and extinction.
+// A farthest-depth mip may contain no matching tap for a foreground leaf. Use
+// its actual full-resolution optical depth rather than fog behind the leaf.
+vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth, float tau) {
+    vec2 half_size = fog_u.god_ray_params.zw;
     vec2 p = screen_uv * half_size - vec2(0.5);
     ivec2 b = ivec2(floor(p));
-    vec2 f = clamp(p - vec2(b), vec2(0.0), vec2(1.0));
-    ivec2 max_c = ivec2(half_size) - ivec2(1);
+    vec2 f = fract(p);
     float inv_ref = 1.0 / max(view_depth, 1e-3);
-    // Convert the radial march limit to the same axial depth as the mip.
-    float limit_z = fog_u.sun_phase_b.w * view_depth / max(ray_dist, 1e-3);
-    float eps = max(fog_u.god_ray_params.y, 1e-4);
-    bool is_ortho = fog_u.camera_depth.z > 0.5;
-
     vec4 sum_v = vec4(0.0);
     float sum_w = 0.0;
-    float best_diff = 1e9;
-    vec4 best_v = vec4(0.0, 0.0, 0.0, 1.0);
-
     for (int j = 0; j < 2; j = j + 1) {
         float wy = (j == 0) ? (1.0 - f.y) : f.y;
         for (int i = 0; i < 2; i = i + 1) {
             float wx = (i == 0) ? (1.0 - f.x) : f.x;
-            ivec2 tc = clamp(b + ivec2(i, j), ivec2(0), max_c);
-            float z_lo_ndc = texelFetch(half_depth_tex, tc, 0).r;
-            float z_lo = (z_lo_ndc > 1e-7)
-                ? view_depth_from_ndc(z_lo_ndc, fog_u.camera_depth.x, fog_u.camera_depth.y, is_ortho)
+            ivec2 tc = clamp(b + ivec2(i, j), ivec2(0), ivec2(half_size) - ivec2(1));
+            float depth = texelFetch(half_depth_tex, tc, 0).r;
+            float z = (depth > 1e-7)
+                ? view_depth_from_ndc(depth, fog_u.camera_depth.x, fog_u.camera_depth.y, fog_u.camera_depth.z > 0.5)
                 : fog_u.camera_depth.y;
-            vec4 v_lo = texelFetch(god_rays_tex, tc, 0);
-            // The depth mip retains the farthest of four samples. Thin leaves
-            // can have *no* matching sample: don't integrate light behind them.
-            float march_end = min(z_lo, limit_z);
-            v_lo.rgb *= min(view_depth / max(march_end, 1e-3), 1.0);
-            float rel_diff = abs(view_depth - z_lo) * inv_ref;
-            if (rel_diff < best_diff) {
-                best_diff = rel_diff;
-                best_v = v_lo;
-            }
-            float w = (wx * wy) / (eps + rel_diff);
-            sum_v = sum_v + v_lo * w;
-            sum_w = sum_w + w;
+            float w = wx * wy / (fog_u.god_ray_params.y + abs(view_depth - z) * inv_ref);
+            sum_v += texelFetch(god_rays_tex, tc, 0) * w;
+            sum_w += w;
         }
     }
-    return (sum_w > 1e-5) ? (sum_v / sum_w) : best_v;
+    vec4 gr = sum_v / max(sum_w, 1e-20);
+    float opacity = tau * phi1_neg(tau);
+    // Alpha can round to one in FP16 for optically thin paths.
+    float correction = (gr.a < 1.0) ? min(opacity / max(1.0 - gr.a, 1e-7), 2.0) : 1.0;
+    return vec4(gr.rgb * correction, exp(-tau));
 }
 
-// Sample integrated 3D froxel scattering LUT with dynamic-resolution half-texel UV clamp.
+// Integration writes the far edge of each slice. Texel 0 is edge 1; the
+// implicit edge 0 has zero in-scatter and unit transmission.
 vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
-    float slice = log2(max(view_depth * fog_u.froxel_z_params.x + fog_u.froxel_z_params.y, 1.0)) * fog_u.froxel_z_params.z;
-    float w_coord = clamp(slice * fog_u.froxel_z_params.w, 0.0, 1.0);
-    vec2 uv_clamped = clamp(screen_uv * vec2(fog_u.camera_depth.w, 1.0), vec2(0.0), fog_u.froxel_uv_clamp.xy);
-    vec3 uvw = vec3(uv_clamped, w_coord);
+    vec4 zp = fog_u.froxel_z_params;
+    float slice = log2(max(view_depth * zp.x + zp.y, 1.0)) * zp.z;
+    float w = clamp((slice - 0.5) * zp.w, 0.5 * zp.w, 1.0 - 0.5 * zp.w);
+    vec2 hi = fog_u.froxel_uv_clamp.xy;
+    vec2 lo = 0.5 * fog_u.froxel_uv_clamp.zw;
+    vec2 grid_uv = screen_uv * (hi + lo);
+    vec4 value = vec4(0.0);
     if (fog_u.vol_flags.z == 0u) {
-        return textureLod(sampler3D(froxel_lut, linear_sampler), uvw, 0.0);
+        value = textureLod(sampler3D(froxel_lut, linear_sampler), vec3(clamp(grid_uv, lo, hi), w), 0.0);
+    } else {
+        for (int j = -1; j <= 1; j += 2) {
+            for (int i = -1; i <= 1; i += 2) {
+                vec2 uv = clamp(grid_uv + lo * vec2(i, j), lo, hi);
+                value += 0.25 * textureLod(sampler3D(froxel_lut, linear_sampler), vec3(uv, w), 0.0);
+            }
+        }
     }
-    vec2 duv = fog_u.froxel_uv_clamp.zw * 0.5;
-    vec4 s0 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3(-duv.x, -duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
-    vec4 s1 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3( duv.x, -duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
-    vec4 s2 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3(-duv.x,  duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
-    vec4 s3 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3( duv.x,  duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
-    return (s0 + s1 + s2 + s3) * 0.25;
+    return mix(vec4(0.0, 0.0, 0.0, 1.0), value, clamp(slice, 0.0, 1.0));
 }
 
-// Composite all active volumetric & fog layers in linear HDR (returns (inscatter_rgb, transmittance)).
+#include "volume_shadow.glsl"
+
+float fog_sun(vec3 p, float depth) {
+    float beam = 1.0;
+    if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
+        beam = exp(-sun_optical_depth(height_density(p.y), frame.sun.y));
+    }
+    if ((frame.flags.x & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
+    uint count = min(frame.flags.y, 4u);
+    uint c = 0u;
+    for (; c < count; c += 1u) {
+        if (depth < frame.cascade_end[c]) { break; }
+    }
+    if (c >= count) { return beam; }
+    uint layers = ((frame.flags.x & STAGE_SHADOW_CACHE) != 0u)
+        ? (15u | ((frame.flags.w >> 4u) & 240u)) : 240u;
+    return beam * volume_shadow(c, volume_uvz(frame.cascade_vp[c], p),
+                                volume_uvz(frame.movable_vp[c], p), layers);
+}
+
+// Composite disjoint intervals in linear HDR, returning (in-scatter, transmission).
 vec4 evaluate_volumetric_stack(
-    vec2 pixel,
-    vec2 screen_uv,
-    vec3 ray_dir,
-    float ray_dist,
-    float view_depth,
-    out uint tile_lfv_count
+    vec2 pixel, vec2 screen_uv, vec3 direction, float distance_in, float view_depth, out uint tile_lfv_count
 ) {
     uint vmask = fog_u.vol_flags.x;
     tile_lfv_count = 0u;
+    vec3 ray_dir = direction;
+    float ray_dist = distance_in;
+    vec3 eye = frame.eye.xyz;
+    if (fog_u.camera_depth.z > 0.5) {
+        vec2 ndc = screen_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+        vec4 far_point = frame.inv_clip_rel * vec4(ndc, 0.0, 1.0);
+        vec3 offset;
+        ray_dir = volume_ray(far_point.xyz / far_point.w, frame.view_z_row.xyz, true, offset);
+        eye += offset;
+        if (ray_dist != fog_u.distance_params.z) { ray_dist = view_depth; }
+    }
+    float rate = axial_rate(frame.view_z_row.xyz, ray_dir);
+    float axial_depth = ray_dist * rate;
+    float handoff = froxel_handoff(rate);
+    bool height_on = (vmask & STAGE_HEIGHT_FOG) != 0u;
+    float start = height_on ? max(fog_u.distance_params.x, handoff) : handoff;
+    float cutoff = fog_u.distance_params.y;
+    uint curve = uint(fog_u.layer0_albedo.w + 0.5);
+    float obs_y = min(eye.y, fog_u.clear_and_observer.w);
     vec3 acc_inscatter = vec3(0.0);
     float acc_trans = 1.0;
-
-    // 1. Far-field analytic height/distance fog (automatically excludes [0..froxel_max_dist] when froxels are active!).
-    bool froxel_on = (vmask & STAGE_FROXEL_FOG) != 0u;
-    if ((vmask & STAGE_HEIGHT_FOG) != 0u) {
-        float exclude_d = froxel_on ? fog_u.sun_phase_b.z : 0.0;
-        float t_start = max(fog_u.distance_params.x, exclude_d);
-        float cutoff = fog_u.distance_params.y;
-        uint curve_mode = uint(fog_u.layer0_albedo.w + 0.5);
-        if (ray_dist > t_start && (cutoff <= 0.0 || curve_mode == 2u || ray_dist <= cutoff)) {
-            float dt = max(ray_dist - t_start, 0.0);
-            float obs_y = min(frame.eye.y, fog_u.clear_and_observer.w);
-            float y_a = obs_y + t_start * ray_dir.y;
-            float tau = 0.0;
-            if (fog_u.layer0.x > 0.0) {
-                float s0 = (t_start <= 1e-5)
-                    ? fog_u.layer0.w
-                    : (fog_u.layer0.x * exp(clamp(-fog_u.layer0.z * (y_a - fog_u.layer0.y), -85.0, 40.0)));
-                tau = tau + max(s0 * dt * phi1_neg(fog_u.layer0.z * ray_dir.y * dt), 0.0);
-            }
-            if (fog_u.layer1.x > 0.0) {
-                float s1 = (t_start <= 1e-5)
-                    ? fog_u.layer1.w
-                    : (fog_u.layer1.x * exp(clamp(-fog_u.layer1.z * (y_a - fog_u.layer1.y), -85.0, 40.0)));
-                tau = tau + max(s1 * dt * phi1_neg(fog_u.layer1.z * ray_dir.y * dt), 0.0);
-            }
-            float trans = exp(-tau);
-            if (curve_mode == 1u) {
-                trans = exp(-(tau * tau));
-            } else if (curve_mode == 2u) {
-                float end_d = max(cutoff, t_start + 1.0);
-                trans = 1.0 - clamp((ray_dist - t_start) / (end_d - t_start), 0.0, 1.0);
+    if (ray_dist > start && (!height_on || cutoff <= 0.0 || curve == 2u || ray_dist <= cutoff)) {
+        // Shafts replace direct lighting after the froxel grid. When height fog
+        // is on both passes use its density, not a second homogeneous medium.
+        float end_gr = start;
+        if ((vmask & STAGE_GOD_RAYS) != 0u && fog_u.god_ray_params.x > 0.0 && fog_u.sun_phase_b.w > start) {
+            end_gr = min(ray_dist, fog_u.sun_phase_b.w);
+            float tau = height_on ? height_tau(obs_y, ray_dir.y, start, end_gr)
+                                  : fog_u.camera_depth.w * (end_gr - start);
+            vec4 gr = sample_god_rays_jbu(screen_uv, axial_depth, tau);
+            acc_inscatter = gr.rgb;
+            acc_trans = gr.a;
+        }
+        if (height_on) {
+            float tail_tau = height_tau(obs_y, ray_dir.y, end_gr, ray_dist);
+            float trans = acc_trans * exp(-tail_tau);
+            float physical_opacity = 1.0 - trans;
+            if (curve == 1u) {
+                float tau = height_tau(obs_y, ray_dir.y, start, ray_dist);
+                trans = exp(-tau * tau);
+            } else if (curve == 2u) {
+                trans = 1.0 - clamp((ray_dist - start) / max(cutoff - start, 1.0), 0.0, 1.0);
             }
             trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
             float fog_f = 1.0 - trans;
-            float mu = dot(ray_dir, frame.sun.xyz);
-            float ph = eval_phase_fn(fog_u.vol_flags.y, fog_u.sun_phase_a, fog_u.sun_phase_b, mu);
-            float sun_gate = (ray_dist > fog_u.distance_params.w)
-                ? (1.0 - exp(-tau * clamp((ray_dist - fog_u.distance_params.w) / max(dt, 1e-4), 0.0, 1.0)))
-                : 0.0;
-            vec3 sun_add = frame.radiance.rgb * (fog_u.sun_phase_a.x * ph * sun_gate);
+            float lit_start = max(end_gr, fog_u.distance_params.w);
+            if (lit_start < ray_dist && fog_u.sun_phase_a.x > 0.0) {
+                float prior_tau = height_tau(obs_y, ray_dir.y, end_gr, lit_start);
+                float lit_tau = height_tau(obs_y, ray_dir.y, lit_start, ray_dist);
+                float weight = acc_trans * exp(-prior_tau) * (lit_tau * phi1_neg(lit_tau));
+                float t = (lit_start + ray_dist) * 0.5;
+                float beam = fog_sun(eye + ray_dir * t, rate * t);
+                float ph = eval_phase_fn(fog_u.vol_flags.y, fog_u.sun_phase_a, fog_u.sun_phase_b, dot(ray_dir, frame.sun.xyz));
+                acc_inscatter += frame.radiance.rgb * (fog_u.sun_phase_a.x * ph * weight * beam);
+            }
             float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
-            vec3 sky_horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
-            vec3 base_col = mix(fog_u.inscatter_params.rgb, sky_horizon, dissolve);
-            acc_inscatter = base_col * fog_f + sun_add;
+            vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
+            acc_inscatter = base * fog_f + acc_inscatter * (fog_f / max(physical_opacity, 1e-7));
             acc_trans = trans;
         }
     }
 
-    // 2. Closed-form analytical Local Fog Volumes (back-to-front per culled screen tile).
+    // Only voxelized volumes lose their near interval. The ray may cross a
+    // local volume on both sides of the handoff, even on a sky pixel.
     if ((vmask & STAGE_LOCAL_FOG) != 0u && fog_u.lfv_dims.w > 0u) {
-        uvec2 px = uvec2(pixel);
-        uvec2 tile_xy = min(px >> uvec2(fog_u.lfv_dims.z), fog_u.lfv_dims.xy - uvec2(1u));
-        uint tile_idx = tile_xy.y * fog_u.lfv_dims.x + tile_xy.x;
-        uint hdr = lfv_tiles[tile_idx];
-        uint count = min(hdr & 0xFFFFu, 32u);
-        uint word_off = hdr >> 16u;
-        tile_lfv_count = count;
+        uvec2 tile = min(uvec2(pixel) >> uvec2(fog_u.lfv_dims.z), fog_u.lfv_dims.xy - uvec2(1u));
+        uint hdr = lfv_tiles[tile.y * fog_u.lfv_dims.x + tile.x];
+        tile_lfv_count = min(hdr & 0xFFFFu, fog_u.lfv_dims.w);
         float mu = dot(ray_dir, frame.sun.xyz);
-        for (uint k = 0u; k < count; k = k + 1u) {
-            uint word = lfv_tiles[word_off + (k >> 1u)];
-            uint v_idx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
-            GpuFogVolume vol = lfv_instances[v_idx];
-            if (froxel_on && vol.meta.y != 0u && ray_dist <= fog_u.sun_phase_b.z) {
-                continue;
-            }
-            float tau_v = eval_lfv_optical_depth(vol, frame.eye.xyz, ray_dir, ray_dist);
-            if (tau_v > 1e-5) {
-                float tv = exp(-tau_v);
-                float cov = 1.0 - tv;
-                float lph = hg_phase(mu, vol.albedo_phase.w);
-                vec3 lit = (frame.radiance.rgb * lph + frame.sky.rgb * 0.55) * vol.albedo_phase.rgb + vol.emissive_scale.rgb;
-                acc_inscatter = acc_inscatter * tv + lit * cov;
-                acc_trans = acc_trans * tv;
+        for (uint k = 0u; k < tile_lfv_count; k += 1u) {
+            uint word = lfv_tiles[(hdr >> 16u) + (k >> 1u)];
+            uint idx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+            GpuFogVolume vol = lfv_instances[idx];
+            float a = (vol.meta.y != 0u) ? handoff : 0.0;
+            if (ray_dist <= a) { continue; }
+            float t;
+            float tau = eval_lfv_optical_depth(vol, eye, ray_dir, a, ray_dist, t);
+            if (tau > 1e-5) {
+                float tv = exp(-tau);
+                float ph = hg_phase(mu, vol.albedo_phase.w) * fog_sun(eye + ray_dir * t, rate * t);
+                vec3 lit = (frame.radiance.rgb * ph + frame.sky.rgb * 0.55) * vol.albedo_phase.rgb + vol.emissive_scale.rgb;
+                acc_inscatter = acc_inscatter * tv + lit * (1.0 - tv);
+                acc_trans *= tv;
             }
         }
     }
-
-    // 3. Half-resolution pre-split CSM & local light god-rays via 2x2 JBU.
-    if ((vmask & STAGE_GOD_RAYS) != 0u) {
-        vec4 gr_val = sample_god_rays_jbu(screen_uv, view_depth, ray_dist);
-        acc_inscatter = acc_inscatter + gr_val.rgb;
+    if ((vmask & STAGE_FROXEL_FOG) != 0u) {
+        vec4 fx = sample_froxel_volume(screen_uv, min(axial_depth, fog_u.sun_phase_b.z));
+        acc_inscatter = fx.rgb + acc_inscatter * fx.a;
+        acc_trans *= fx.a;
     }
-
-    // 4. Unified 3D Froxel Volumetric Scattering over near field [0..froxel_max_dist].
-    if (froxel_on) {
-        vec4 fx_val = sample_froxel_volume(screen_uv, min(view_depth, fog_u.sun_phase_b.z));
-        acc_inscatter = fx_val.rgb + acc_inscatter * fx_val.a;
-        acc_trans = fx_val.a * acc_trans;
-    }
-
     return vec4(acc_inscatter, clamp(acc_trans, 0.0, 1.0));
 }
 
@@ -409,140 +408,132 @@ uint select_cascade(float view_depth, uint count) {
     return min(idx, count);
 }
 
-float tent4_active(vec2 base, vec2 off0, vec2 off1, vec2 w0, vec2 w1, int layer, float ref_z) {
-    float flayer = float(layer);
-    float s00 = texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off0.y), flayer, ref_z));
-    float s10 = texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off0.y), flayer, ref_z));
-    float s01 = texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off1.y), flayer, ref_z));
-    float s11 = texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off1.y), flayer, ref_z));
-    return ((w0.x * s00 + w1.x * s10) * w0.y + (w0.x * s01 + w1.x * s11) * w1.y) * 0.0625;
+// Coordinates are in texels, with sample centres at half integers. The
+// reversed-Z receiver plane must be evaluated at the *actual* sample, even
+// when the footprint is clipped by the edge of a map.
+struct ShadowPlane {
+    vec2 center;
+    vec2 slope;
+    float reference;
+    int layer;
+    bool pinned;
+};
+
+float shadow_compare(ShadowPlane plane, vec2 offset) {
+    vec2 tap = clamp(plane.center + offset, vec2(0.5), vec2(frame.shadow_tuning.w - 0.5));
+    float ref_z = plane.reference + dot(plane.slope, tap - plane.center);
+    vec4 lookup = vec4(tap * frame.radiance.w, float(plane.layer), clamp(ref_z, 0.0, 1.0));
+    if (plane.pinned) {
+        return texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), lookup);
+    }
+    return texture(sampler2DArrayShadow(shadow_array, shadow_sampler), lookup);
 }
 
-float tent4_static(vec2 base, vec2 off0, vec2 off1, vec2 w0, vec2 w1, int layer, float ref_z) {
-    float flayer = float(layer);
-    float s00 = texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off0.y), flayer, ref_z));
-    float s10 = texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off0.y), flayer, ref_z));
-    float s01 = texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off1.y), flayer, ref_z));
-    float s11 = texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off1.y), flayer, ref_z));
-    return ((w0.x * s00 + w1.x * s10) * w0.y + (w0.x * s01 + w1.x * s11) * w1.y) * 0.0625;
+// Return (depth sum, count) for a blocker, not a comparison result. Raw
+// fetches alias the comparison views and require neither blits nor mips.
+vec2 shadow_blocker(ShadowPlane plane, vec2 offset) {
+    ivec2 xy = ivec2(clamp(plane.center + offset, vec2(0.0), vec2(frame.shadow_tuning.w - 1.0)));
+    ivec3 cell = ivec3(xy, plane.layer);
+    float z;
+    if (plane.pinned) {
+        z = texelFetch(static_blockers, cell, 0).r;
+    } else {
+        z = texelFetch(active_blockers, cell, 0).r;
+    }
+    float ref_z = plane.reference + dot(plane.slope, vec2(xy) + vec2(0.5) - plane.center);
+    return (z > max(0.0, ref_z)) ? vec2(z, 1.0) : vec2(0.0);
 }
 
-float tent9_active(
-    vec2 base,
-    vec2 off0,
-    vec2 off1,
-    vec2 off2,
-    vec2 w0,
-    vec2 w1,
-    vec2 w2,
-    int layer,
-    float ref_z
-) {
-    float flayer = float(layer);
-    float r0 = w0.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off0.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off0.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off0.y), flayer, ref_z));
-    float r1 = w0.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off1.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off1.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off1.y), flayer, ref_z));
-    float r2 = w0.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off2.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off2.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off2.y), flayer, ref_z));
-    return (w0.y * r0 + w1.y * r1 + w2.y * r2) * (1.0 / 81.0);
+// Four symmetric taps per equal-area disk annulus. Rotating successive
+// rings avoids lining all taps up on a horizontal or vertical shadow edge.
+float shadow_ring(ShadowPlane plane, vec2 r) {
+    vec2 t = vec2(-r.y, r.x);
+    return shadow_compare(plane, r) + shadow_compare(plane, -r)
+         + shadow_compare(plane, t) + shadow_compare(plane, -t);
 }
 
-float tent9_static(
-    vec2 base,
-    vec2 off0,
-    vec2 off1,
-    vec2 off2,
-    vec2 w0,
-    vec2 w1,
-    vec2 w2,
-    int layer,
-    float ref_z
-) {
-    float flayer = float(layer);
-    float r0 = w0.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off0.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off0.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off0.y), flayer, ref_z));
-    float r1 = w0.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off1.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off1.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off1.y), flayer, ref_z));
-    float r2 = w0.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off0.x, off2.y), flayer, ref_z))
-        + w1.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off1.x, off2.y), flayer, ref_z))
-        + w2.x * texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(base + vec2(off2.x, off2.y), flayer, ref_z));
-    return (w0.y * r0 + w1.y * r1 + w2.y * r2) * (1.0 / 81.0);
+float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texel) {
+    // In an orthographic light volume texel_z = world texel / depth span.
+    // Search up to the nearest possible caster, including the lit side of
+    // a penumbra where the centre alone cannot see the blocker.
+    float scale = frame.shadow_tuning.x / texel_z;
+    float limit = min(frame.shadow_tuning.y / texel, (1.0 - receiver_z) * scale);
+    if (limit <= 0.0) {
+        return shadow_compare(plane, vec2(0.0));
+    }
+    vec2 blockers = shadow_blocker(plane, vec2(0.0));
+    vec2 inner = vec2(0.707107, 0.707107) * min(2.0, limit);
+    blockers += shadow_blocker(plane, inner) + shadow_blocker(plane, -inner)
+              + shadow_blocker(plane, vec2(-inner.x, inner.y))
+              + shadow_blocker(plane, vec2(inner.x, -inner.y));
+    vec2 outer = vec2(0.90, 0.12) * limit;
+    blockers += shadow_blocker(plane, outer) + shadow_blocker(plane, -outer)
+              + shadow_blocker(plane, vec2(-outer.y, outer.x))
+              + shadow_blocker(plane, vec2(outer.y, -outer.x));
+    // Radius in world space = blocker separation along the ray * tan(a).
+    // Shrinking to contact converges to a single bilinear comparison.
+    float radius = min(limit, (blockers.x / max(blockers.y, 1.0) - receiver_z) * scale);
+    if (radius <= 0.0) {
+        return shadow_compare(plane, vec2(0.0));
+    }
+    return (shadow_ring(plane, vec2(0.327, 0.135) * radius)
+          + shadow_ring(plane, vec2(0.234, 0.566) * radius)
+          + shadow_ring(plane, vec2(0.775, 0.154) * radius)
+          + shadow_ring(plane, vec2(0.594, 0.723) * radius)) * 0.0625;
 }
 
-// Exact hardware-bilinear separable Castano tent PCF: 4-tap 3x3 (spread <= 1.15)
-// or 9-tap 5x5 (spread > 1.15) with strictly 1-texel-unit offsets for C0 monotonicity.
-float sample_cascade_tent4(vec3 world_p, vec3 n, float nl, float cam_dist, uint cascade) {
-    float texel_world = frame.cascade_texel[cascade];
-    float dist_bias = max(0.0002, frame.sky.w * cam_dist * frame.shadow_tuning.z);
-    float offset_len = max(dist_bias, texel_world * frame.ground.w);
-
-    // Shift purely perpendicular to the sun ray so surface XY clears shadow texel steps
-    // without introducing light-space depth detachment (Peter-Panning).
-    vec3 l = frame.sun.xyz;
-    vec3 perp = n - l * dot(n, l);
-    float perp_len = length(perp);
-    vec3 n_perp = (perp_len > 1e-4) ? (perp / max(perp_len, 1e-5)) : n;
-    float slope_scale = sqrt(max(1.0 - nl * nl, 0.0));
-    vec3 biased_p = world_p + n_perp * (offset_len * max(slope_scale, 0.25)) + l * (texel_world * 0.25);
-
-    vec4 q = frame.cascade_vp[cascade] * vec4(biased_p, 1.0);
-    vec3 ndc = q.xyz / q.w;
+float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thin) {
+    mat4 vp = frame.movable_vp[c];
+    float texel = frame.movable_texel[c];
+    float bias = frame.movable_depth_bias[c];
+    if (pinned) {
+        vp = frame.cascade_vp[c];
+        texel = frame.cascade_texel[c];
+        bias = frame.cascade_depth_bias[c];
+    }
+    vec3 ndc = (vp * vec4(p, 1.0)).xyz;
     if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-
-    vec2 uv = ndc.xy * vec2(0.5, -0.5) + vec2(0.5);
-    float ref_z = min(ndc.z + frame.cascade_depth_bias[cascade], 1.0);
-
     float size = frame.shadow_tuning.w;
-    float inv_size = frame.radiance.w;
-    vec2 tc = uv * size - vec2(0.5);
-    vec2 f = fract(tc);
-    vec2 base_center = (floor(tc) + vec2(0.5)) * inv_size;
-
-    float spread = frame.shadow_tuning.y * max(frame.sun.w, 0.25);
-    int layer = int(cascade);
-    bool use_cache = (frame.flags.x & STAGE_SHADOW_CACHE) != 0u;
-    bool has_movable = ((frame.flags.w >> 8u) & (1u << cascade)) != 0u;
-
-    if (spread <= 1.15) {
-        vec2 w0 = vec2(3.0) - 2.0 * f;
-        vec2 w1 = vec2(1.0) + 2.0 * f;
-        vec2 off0 = (-(vec2(1.0) - f) / w0) * inv_size;
-        vec2 off1 = (vec2(1.0) + f / w1) * inv_size;
-        if (use_cache) {
-            float vis_static = tent4_static(base_center, off0, off1, w0, w1, layer, ref_z);
-            if (vis_static > 0.001 && has_movable) {
-                return min(vis_static, tent4_active(base_center, off0, off1, w0, w1, layer, ref_z));
-            }
-            return vis_static;
-        }
-        return tent4_active(base_center, off0, off1, w0, w1, layer, ref_z);
+    vec2 center = (ndc.xy * vec2(0.5, -0.5) + vec2(0.5)) * size;
+    // Orthogonal VP rows have lengths 1/r, 1/r and 1/depth_span. Project
+    // the geometric normal into *this* grid (a static hit can have an older
+    // sun direction). Raster Y is inverted. Positive depth faces the sun.
+    vec3 projected = (vp * vec4(n, 0.0)).xyz;
+    vec3 row_z = vec3(vp[0].z, vp[1].z, vp[2].z);
+    float inv_span = length(row_z);
+    float texel_z = texel * inv_span;
+    vec2 normal_xy = projected.xy * (0.5 * size * texel) * vec2(1.0, -1.0);
+    float normal_z = projected.z / inv_span;
+    float offset = max(max(0.0002, frame.sky.w * cam_dist * frame.shadow_tuning.z) / texel, frame.ground.w);
+    vec2 shift = normal_xy * offset;
+    vec2 slope = vec2(0.0);
+    if (!thin && abs(normal_z) > 1e-6) {
+        slope = -normal_xy * (texel_z / normal_z);
     }
-
-    vec2 w0 = vec2(3.0) - 2.0 * f;
-    vec2 w1 = vec2(5.0);
-    vec2 w2 = vec2(1.0) + 2.0 * f;
-    vec2 off0 = (vec2(-1.0) - (vec2(1.0) - f) / w0) * inv_size;
-    vec2 off1 = ((vec2(2.0) + f) * 0.2) * inv_size;
-    vec2 off2 = (vec2(2.0) + f / w2) * inv_size;
-    if (use_cache) {
-        float vis_static = tent9_static(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z);
-        if (vis_static > 0.001 && has_movable) {
-            return min(vis_static, tent9_active(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z));
-        }
-        return vis_static;
-    }
-    return tent9_active(base_center, off0, off1, off2, w0, w1, w2, layer, ref_z);
+    // Bias is applied once, not multiplied by kernel width. The hardware
+    // compares four neighbours at each tap; cover their residual plane rise
+    // after accounting for the relief already supplied by the normal shift.
+    float residual = dot(slope, shift) + abs(slope.x) + abs(slope.y);
+    float reference = ndc.z + max(bias + 0.25 * texel_z, residual + 1e-6);
+    ShadowPlane plane = ShadowPlane(center + shift, slope, reference, int(c), pinned);
+    return shadow_disk(plane, ndc.z, texel_z, texel);
 }
 
-vec2 evaluate_csm(vec3 world_p, vec3 n, float nl, float view_depth, float cam_dist) {
+float sample_cascade(vec3 p, vec3 n, float cam_dist, uint c, bool thin) {
+    bool cached = (frame.flags.x & STAGE_SHADOW_CACHE) != 0u;
+    float vis = 1.0;
+    if (cached) {
+        vis = shadow_layer(p, n, cam_dist, c, true, thin);
+    }
+    if (vis > 0.0 && (!cached || ((frame.flags.w >> 8u) & (1u << c)) != 0u)) {
+        vis = min(vis, shadow_layer(p, n, cam_dist, c, false, thin));
+    }
+    return vis;
+}
+
+vec2 evaluate_csm(vec3 world_p, vec3 n, vec3 ng, bool thin, float view_depth, float cam_dist) {
     uint count = frame.flags.y;
     if ((frame.flags.x & STAGE_CSM) == 0u || count == 0u) {
         return vec2(1.0, 0.0);
@@ -551,14 +542,15 @@ vec2 evaluate_csm(vec3 world_p, vec3 n, float nl, float view_depth, float cam_di
     if (idx >= count) {
         return vec2(1.0, float(count));
     }
-
-    float vis = sample_cascade_tent4(world_p, n, nl, cam_dist, idx);
+    // Thin foliage transmits from either side and is not a continuous plane.
+    vec3 normal = (!thin && dot(ng, ng) > 1e-20) ? normalize(ng) : n;
+    float vis = sample_cascade(world_p, normal, cam_dist, idx, thin);
     float fade_start = frame.cascade_fade_plane[idx];
     float fade_inv = frame.cascade_fade_inv[idx];
     if (fade_inv > 0.0 && view_depth > fade_start) {
         float t = smoothstep(0.0, 1.0, (view_depth - fade_start) * fade_inv);
         if (idx + 1u < count) {
-            float next_vis = sample_cascade_tent4(world_p, n, nl, cam_dist, idx + 1u);
+            float next_vis = sample_cascade(world_p, normal, cam_dist, idx + 1u, thin);
             vis = mix(vis, next_vis, t);
         } else {
             vis = mix(vis, 1.0, t);
@@ -609,6 +601,7 @@ struct Surface {
     vec3 p;
     vec3 n;
     vec3 ng;
+    bool oriented;
     vec4 base;
     vec4 glow;
     vec2 pixel;
@@ -622,9 +615,17 @@ vec3 sky_radiance(vec3 ray_dir) {
     vec3 sky = fog_u.clear_and_observer.rgb;
     float radius = frame.environment.w;
     if (radius > 0.0) {
-        float r = length(ray_dir - frame.sun.xyz) / radius;
-        float disk = 1.0 - smoothstep(0.9, 1.1, r);
-        float halo = 1.0 / (1.0 + r * r);
+        // The direct-light input is normal irradiance E. A uniform disk of
+        // angular radius theta subtends projected solid angle pi*sin^2(theta).
+        // Smooth symmetrically in projected area to retain its flux. Chord
+        // length avoids cancellation for small angles: sin^2(t) = c^2(1-c^2/4).
+        float sin_radius = sin(clamp(radius, 1e-6, 1.57079633));
+        float sin2 = sin_radius * sin_radius;
+        vec3 chord = ray_dir - frame.sun.xyz;
+        float c2 = dot(chord, chord);
+        float projected = c2 * (1.0 - 0.25 * c2);
+        float edge = max(min(0.1 * sin2, 1.0 - sin2), 1e-15);
+        float disk = (c2 < 2.0) ? smoothstep(-edge, edge, sin2 - projected) : 0.0;
         // At grazing solar elevations, long paths through the atmosphere
         // tint the horizon while preserving the original color overhead.
         float dusk = 1.0 - smoothstep(0.0, 0.4, abs(frame.sun.y));
@@ -638,7 +639,7 @@ vec3 sky_radiance(vec3 ray_dir) {
         float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
         float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
         sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
-        sky += frame.radiance.rgb * (12.0 * disk + 1.35 * halo);
+        sky += frame.radiance.rgb * (disk / (3.14159265 * sin2));
     }
     return sky;
 }
@@ -651,20 +652,23 @@ vec4 shade(Surface i) {
     vec3 to_eye = frame.eye.xyz - i.p;
     float cam_dist = length(to_eye);
     vec3 v = (frame.parallel.w > 0.0) ? frame.parallel.xyz : (to_eye / max(cam_dist, 1e-5));
-    vec3 front = normalize(i.n);
-    vec3 raw_ng = i.ng;
-    vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
-    bool flip_n = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
-    vec3 n = flip_n ? -front : front;
+    vec3 n = normalize(i.n);
+    vec3 ng = i.ng;
+    if (!i.oriented) {
+        ng = (dot(i.ng, v) < 0.0) ? -i.ng : i.ng;
+        bool flip_n = (dot(ng, ng) > 1e-20) ? (dot(n, ng) < 0.0) : (dot(n, v) < 0.0);
+        n = flip_n ? -n : n;
+    }
     vec3 l_sun = frame.sun.xyz;
-    float nl = max(dot(n, l_sun), 0.0);
-    float nv = max(dot(n, v), 0.001);
+    float nv = clamp(dot(n, v), 0.001, 1.0);
     float view_depth = max(dot(frame.view_z_row, vec4(i.p, 1.0)), 0.001);
 
-    vec3 f0 = mix(vec3(0.04), i.base.rgb, metal);
-    vec3 albedo = surface_color(i, n, rough, cam_dist, i.base.rgb * (1.0 - metal));
+    vec3 base = clamp(i.base.rgb, vec3(0.0), vec3(1.0));
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    vec3 albedo = clamp(surface_color(i, n, rough, cam_dist, base * (1.0 - metal)), vec3(0.0), vec3(1.0));
+    BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
 
-    vec2 csm = evaluate_csm(i.p, n, nl, view_depth, cam_dist);
+    vec2 csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
     float sun_vis = csm.x;
     uint cascade_idx = uint(csm.y);
 
@@ -677,7 +681,7 @@ vec4 shade(Surface i) {
     }
 
     // Orthogonal Stage 3 direct split: sun + clustered local lights.
-    BrdfSplit sun_brdf = eval_pbr_split(albedo, f0, rough, n, v, l_sun);
+    BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
     if (i.base.w == FOLIAGE) {
         sun_brdf.diffuse += transmitted_sun(albedo, n, v);
     }
@@ -706,20 +710,13 @@ vec4 shade(Surface i) {
                 continue;
             }
             vec3 l_dir = to_light * inversesqrt(dist_sq);
-            float falloff_exp = light.color_falloff.w;
-            float atten = 0.0;
-            if (falloff_exp <= 0.0) {
-                float win = clamp(1.0 - ratio_sq * ratio_sq, 0.0, 1.0);
-                atten = (win * win) / (dist_sq + 1.0);
-            } else {
-                atten = pow(clamp(1.0 - ratio_sq, 0.0, 1.0), falloff_exp);
-            }
+            float atten = distance_attenuation(dist_sq, ratio_sq, light.attenuation.x, light.color_falloff.w);
             if (light.spot_dir_cos.w > -1.5) {
-                float cone = clamp((dot(l_dir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.view_pos_inv_cos.w, 0.0, 1.0);
+                float cone = clamp((dot(l_dir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
                 atten = atten * cone * cone;
             }
             if (atten > 1e-5) {
-                BrdfSplit lb = eval_pbr_split(albedo, f0, rough, n, v, l_dir);
+                BrdfSplit lb = eval_pbr_split(energy, f0, rough, n, v, l_dir);
                 vec3 l_rad = light.color_falloff.rgb * atten;
                 direct_diff = direct_diff + lb.diffuse * l_rad;
                 direct_spec = direct_spec + lb.specular * l_rad;
@@ -742,13 +739,15 @@ vec4 shade(Surface i) {
     }
 
     vec3 hemi = mix(frame.ground.rgb, frame.sky.rgb, indirect_n.y * 0.5 + 0.5);
-    vec3 refl = reflect(-v, indirect_n);
-    vec3 env_spec = mix(frame.ground.rgb, frame.sky.rgb, refl.y * 0.5 + 0.5);
-    vec2 env_brdf = env_brdf_approx(nv, rough);
+    // The bent normal guides diffuse access to the sky; the reflecting
+    // hemisphere is still defined by the surface, even with GTAO enabled.
+    vec3 refl = reflect(-v, n);
+    float sky_weight = specular_sky_weight(n.y, refl.y, rough);
+    vec3 env_spec = mix(frame.ground.rgb, frame.sky.rgb, sky_weight);
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
-    vec3 indirect_diff = hemi * albedo * (vec3(1.0) - f0) * diff_ao;
-    vec3 indirect_spec = env_spec * (f0 * env_brdf.x + vec3(env_brdf.y)) * spec_ao;
+    vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
+    vec3 indirect_spec = env_spec * energy.specular * spec_ao;
 
     vec3 direct_total = direct_diff + direct_spec;
     vec3 indirect_total = indirect_diff + indirect_spec;
@@ -821,7 +820,7 @@ void main() {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
-    o_color = shade(Surface(v_object_p, v_p, v_n, ng, v_base, v_glow, gl_FragCoord.xy));
+    o_color = shade(Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy));
 }
 #endif
 
@@ -889,14 +888,14 @@ void main() {
     vec4 h = frame.inv_clip_rel * vec4(ndc.x, ndc.y, z_ndc, 1.0);
     vec3 world_p = frame.eye.xyz + h.xyz * (1.0 / h.w);
 
-    // `n` was already oriented against `ng = cross(dFdx(p), dFdy(p))` in `prepass_fs`,
-    // so passing `ng = n` preserves smooth grazing silhouette normals without double-flipping.
+    // The prepass oriented n against the rasterized face. Preserve it even
+    // where a smooth silhouette normal points slightly away from the eye.
     vec3 rel = world_p - vec3(inst.a.w, inst.b.w, inst.c.w);
     vec3 x = cross(inst.b.xyz, inst.c.xyz);
     vec3 y = cross(inst.c.xyz, inst.a.xyz);
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
-    vec4 hdr = shade(Surface(object_p, world_p, n, n, inst.base, inst.glow, gl_FragCoord.xy));
+    vec4 hdr = shade(Surface(object_p, world_p, n, vec3(0.0), true, inst.base, inst.glow, gl_FragCoord.xy));
     o_color = vec4(tonemap(hdr.rgb * frame.eye.w), 1.0);
 }
 #endif

@@ -4,7 +4,7 @@
 use super::{eval_phase_simd_x4, fast_erf_x4, fast_exp_x4, phi1_neg_x4};
 use crate::volumetric::{
     FogFalloffCurve, FogSettings, LocalFogShape, LocalFogVolume, PrecomputedPhase, SQRT_PI_OVER_2,
-    phi1_neg_scalar,
+    phi1_neg_scalar, quadratic_integral,
 };
 use glam::{Affine3A, Vec3};
 
@@ -18,6 +18,11 @@ pub struct SimdHeightFogCtx {
     pub sun_dir: Vec3,
     pub sun_radiance: Vec3,
     pub sky_color: Vec3,
+    pub ground_color: Vec3,
+    pub max_observer_y: f32,
+    /// End of the direct-light segment already integrated by the god-ray pass.
+    pub shaft_end: f32,
+    /// Radial start distance for single rays. For a view, use `HeightFogPaths::exclude`.
     pub exclude_distance: f32,
 }
 
@@ -30,7 +35,7 @@ impl SimdHeightFogCtx {
         sky_color: Vec3,
         exclude_distance: f32,
     ) -> Self {
-        let (collapsed, _) = settings.collapsed_origin_densities(eye_y);
+        let (collapsed, max_observer_y) = settings.collapsed_origin_densities(eye_y);
         Self {
             settings,
             phase: PrecomputedPhase::from_model(settings.phase),
@@ -39,6 +44,9 @@ impl SimdHeightFogCtx {
             sun_dir: sun_dir.normalize_or_zero(),
             sun_radiance,
             sky_color,
+            ground_color: sky_color,
+            max_observer_y,
+            shaft_end: 0.0,
             exclude_distance: exclude_distance.max(0.0),
         }
     }
@@ -52,6 +60,17 @@ pub struct SimdRayPacket<'a> {
     pub dist: &'a [f32],
 }
 
+/// Optional per-ray information for camera rendering. Empty slices use the context defaults.
+#[derive(Default)]
+pub struct HeightFogPaths<'a> {
+    pub origins: &'a [Vec3],
+    /// Radial distance of the last froxel edge: `max_view_depth / dot(ray, forward)`.
+    pub exclude: &'a [f32],
+    pub visibility: Option<&'a (dyn Fn(Vec3) -> f32 + Sync)>,
+    /// Integrated direct source on [start, shaft_end], already attenuated along that segment.
+    pub shafts: &'a [Vec3],
+}
+
 /// Scalar reference implementation of dual-layer height fog + Mie phase + sky dissolve.
 pub fn eval_height_fog_batch_scalar(
     ctx: &SimdHeightFogCtx,
@@ -59,81 +78,85 @@ pub fn eval_height_fog_batch_scalar(
     out_inscatter: &mut [[f32; 3]],
     out_transmittance: &mut [f32],
 ) {
-    let n = rays
-        .dist
-        .len()
-        .min(rays.dir_x.len())
-        .min(rays.dir_y.len())
-        .min(rays.dir_z.len())
-        .min(out_inscatter.len())
-        .min(out_transmittance.len());
-    let s = &ctx.settings;
-    let t_start = s.start_distance.max(ctx.exclude_distance).max(0.0);
-    let min_t = 1.0 - s.max_opacity.clamp(0.0, 1.0);
-    let cutoff = s.cutoff_distance;
-    for i in 0..n {
-        let d = rays.dist[i];
-        if d <= t_start || (cutoff > 0.0 && s.curve != FogFalloffCurve::Linear && d > cutoff) {
-            out_inscatter[i] = [0.0; 3];
-            out_transmittance[i] = 1.0;
-            continue;
-        }
-        let dx = rays.dir_x[i];
-        let dy = rays.dir_y[i];
-        let dz = rays.dir_z[i];
-        let dt = (d - t_start).max(0.0);
-        let y_a = ctx.eye_y + t_start * dy;
-
-        let mut tau = 0.0f32;
-        for (k, layer) in s.layers.iter().enumerate() {
-            if layer.density <= 0.0 {
-                continue;
-            }
-            let sigma_a = if t_start <= 1e-5 {
-                ctx.collapsed[k]
-            } else {
-                layer.density
-                    * (-layer.falloff.max(0.0) * (y_a - layer.height))
-                        .clamp(-85.0, 40.0)
-                        .exp()
-            };
-            let u = layer.falloff.max(0.0) * dy * dt;
-            tau += (sigma_a * dt * phi1_neg_scalar(u)).max(0.0);
-        }
-
-        let trans = match s.curve {
-            FogFalloffCurve::Exponential => (-tau).exp(),
-            FogFalloffCurve::Gaussian => (-(tau * tau)).exp(),
-            FogFalloffCurve::Linear => {
-                let end = cutoff.max(t_start + 1.0);
-                1.0 - ((d - t_start) / (end - t_start)).clamp(0.0, 1.0)
-            }
-        }
-        .max(min_t)
-        .clamp(0.0, 1.0);
-
-        let fog_f = 1.0 - trans;
-        let mu = dx * ctx.sun_dir.x + dy * ctx.sun_dir.y + dz * ctx.sun_dir.z;
-        let phase = ctx.phase.evaluate_scalar(mu);
-        let sun_gate = if d > s.sun_inscatter_start {
-            let sun_frac = ((d - s.sun_inscatter_start) / dt.max(1e-4)).clamp(0.0, 1.0);
-            1.0 - (-(tau * sun_frac)).exp()
-        } else {
-            0.0
-        };
-        let sun_add = ctx.sun_radiance * (s.sun_inscatter_intensity * phase * sun_gate);
-        let dissolve = (fog_f * fog_f * s.sky_dissolve).clamp(0.0, 1.0);
-        let base_col = s.inscatter_color.lerp(ctx.sky_color, dissolve);
-        let inscat = base_col * fog_f + sun_add;
-        out_inscatter[i] = inscat.to_array();
-        out_transmittance[i] = trans;
-    }
+    eval_height_fog_paths::<false>(
+        ctx,
+        rays,
+        &HeightFogPaths::default(),
+        out_inscatter,
+        out_transmittance,
+    );
 }
 
-/// Vectorized 4-wide SIMD dual-layer analytic height fog + Mie (`HG + Draine`) + sky dissolve.
+/// Explicit four-wide SIMD height fog and phase kernels.
 pub fn eval_height_fog_batch_simd(
     ctx: &SimdHeightFogCtx,
     rays: &SimdRayPacket<'_>,
+    out_inscatter: &mut [[f32; 3]],
+    out_transmittance: &mut [f32],
+) {
+    eval_height_fog_paths::<true>(
+        ctx,
+        rays,
+        &HeightFogPaths::default(),
+        out_inscatter,
+        out_transmittance,
+    );
+}
+
+#[inline]
+pub fn height_exp<const SIMD: bool>(v: [f32; 4]) -> [f32; 4] {
+    if SIMD {
+        fast_exp_x4(v)
+    } else {
+        v.map(f32::exp)
+    }
+}
+
+#[inline]
+pub fn height_phi<const SIMD: bool>(v: [f32; 4]) -> [f32; 4] {
+    if SIMD {
+        phi1_neg_x4(v)
+    } else {
+        v.map(phi1_neg_scalar)
+    }
+}
+
+/// Optical depths for four finite segments. Choose the denser endpoint so that
+/// `phi1` only sees nonnegative inputs (including on long descending rays).
+#[inline]
+pub fn height_depth_x4<const SIMD: bool>(
+    fog: &FogSettings,
+    eye: [f32; 4],
+    dy: [f32; 4],
+    a: [f32; 4],
+    b: [f32; 4],
+) -> [f32; 4] {
+    if !SIMD {
+        return std::array::from_fn(|i| super::height_tau(fog, eye[i], dy[i], a[i], b[i]));
+    }
+    let dt: [f32; 4] = std::array::from_fn(|i| (b[i] - a[i]).max(0.0));
+    let low: [f32; 4] =
+        std::array::from_fn(|i| eye[i] + dy[i] * if dy[i] < 0.0 { b[i] } else { a[i] });
+    let mut tau = [0.0; 4];
+    for layer in &fog.layers {
+        if layer.density > 0.0 {
+            let f = layer.falloff.max(0.0);
+            let e = fast_exp_x4(low.map(|y| (-f * (y - layer.height)).clamp(-85.0, 40.0)));
+            let phi = phi1_neg_x4(std::array::from_fn(|i| f * dy[i].abs() * dt[i]));
+            for i in 0..4 {
+                tau[i] += layer.density * e[i] * dt[i] * phi[i];
+            }
+        }
+    }
+    tau
+}
+
+/// The analytic tail adds sunlight only after any shaft segment. Global ambient
+/// and extinction cover the entire non-froxel interval exactly once.
+pub fn eval_height_fog_paths<const SIMD: bool>(
+    ctx: &SimdHeightFogCtx,
+    rays: &SimdRayPacket<'_>,
+    paths: &HeightFogPaths<'_>,
     out_inscatter: &mut [[f32; 3]],
     out_transmittance: &mut [f32],
 ) {
@@ -146,155 +169,107 @@ pub fn eval_height_fog_batch_simd(
         .min(out_inscatter.len())
         .min(out_transmittance.len());
     let s = &ctx.settings;
-    let t_start = s.start_distance.max(ctx.exclude_distance).max(0.0);
     let min_t = 1.0 - s.max_opacity.clamp(0.0, 1.0);
-    let cutoff = s.cutoff_distance;
-    let l0 = s.layers[0];
-    let l1 = s.layers[1];
-    let use_origin = t_start <= 1e-5;
-
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let d = [
-            rays.dist[i],
-            rays.dist[i + 1],
-            rays.dist[i + 2],
-            rays.dist[i + 3],
-        ];
-        let dx = [
-            rays.dir_x[i],
-            rays.dir_x[i + 1],
-            rays.dir_x[i + 2],
-            rays.dir_x[i + 3],
-        ];
-        let dy = [
-            rays.dir_y[i],
-            rays.dir_y[i + 1],
-            rays.dir_y[i + 2],
-            rays.dir_y[i + 3],
-        ];
-        let dz = [
-            rays.dir_z[i],
-            rays.dir_z[i + 1],
-            rays.dir_z[i + 2],
-            rays.dir_z[i + 3],
-        ];
-
-        let dt = [
-            (d[0] - t_start).max(0.0),
-            (d[1] - t_start).max(0.0),
-            (d[2] - t_start).max(0.0),
-            (d[3] - t_start).max(0.0),
-        ];
-        let mut tau = [0.0f32; 4];
-
-        for (k, layer) in [l0, l1].iter().enumerate() {
-            if layer.density <= 0.0 {
-                continue;
-            }
-            let b = layer.falloff.max(0.0);
-            let sigma_a = if use_origin {
-                [ctx.collapsed[k]; 4]
+    let default_origin = Vec3::Y * ctx.eye_y;
+    for base in (0..n).step_by(4) {
+        let ids: [usize; 4] = std::array::from_fn(|j| (base + j).min(n - 1));
+        let origins = ids.map(|i| paths.origins.get(i).copied().unwrap_or(default_origin));
+        let eye = origins.map(|o| o.y.min(ctx.max_observer_y));
+        let dir = ids.map(|i| Vec3::new(rays.dir_x[i], rays.dir_y[i], rays.dir_z[i]));
+        let dy = dir.map(|d| d.y);
+        let end = ids.map(|i| rays.dist[i]);
+        let start = ids.map(|i| {
+            paths
+                .exclude
+                .get(i)
+                .copied()
+                .unwrap_or(ctx.exclude_distance)
+                .max(s.start_distance)
+                .max(0.0)
+        });
+        let active: [bool; 4] = std::array::from_fn(|j| {
+            end[j] > start[j]
+                && (s.cutoff_distance <= 0.0
+                    || s.curve == FogFalloffCurve::Linear
+                    || end[j] <= s.cutoff_distance)
+        });
+        let lanes = (n - base).min(4);
+        out_inscatter[base..base + lanes].fill([0.0; 3]);
+        out_transmittance[base..base + lanes].fill(1.0);
+        if !active.iter().any(|&a| a) {
+            continue;
+        }
+        let tau = height_depth_x4::<SIMD>(s, eye, dy, start, end);
+        let physical_t = height_exp::<SIMD>(tau.map(|t| -t));
+        let raw_t = match s.curve {
+            FogFalloffCurve::Exponential => physical_t,
+            FogFalloffCurve::Gaussian => height_exp::<SIMD>(tau.map(|t| -t * t)),
+            FogFalloffCurve::Linear => std::array::from_fn(|j| {
+                1.0 - ((end[j] - start[j]) / (s.cutoff_distance - start[j]).max(1.0))
+                    .clamp(0.0, 1.0)
+            }),
+        };
+        let lit_start = start.map(|a| a.max(ctx.shaft_end).max(s.sun_inscatter_start));
+        let mut direct = [0.0; 4];
+        if s.sun_inscatter_intensity > 0.0 && (0..4).any(|j| active[j] && lit_start[j] < end[j]) {
+            let (prior, lit) = if lit_start == start {
+                ([0.0; 4], tau)
             } else {
-                let e = fast_exp_x4([
-                    (-b * (ctx.eye_y + t_start * dy[0] - layer.height)).clamp(-85.0, 40.0),
-                    (-b * (ctx.eye_y + t_start * dy[1] - layer.height)).clamp(-85.0, 40.0),
-                    (-b * (ctx.eye_y + t_start * dy[2] - layer.height)).clamp(-85.0, 40.0),
-                    (-b * (ctx.eye_y + t_start * dy[3] - layer.height)).clamp(-85.0, 40.0),
-                ]);
-                [
-                    layer.density * e[0],
-                    layer.density * e[1],
-                    layer.density * e[2],
-                    layer.density * e[3],
-                ]
+                (
+                    height_depth_x4::<SIMD>(s, eye, dy, start, lit_start),
+                    height_depth_x4::<SIMD>(s, eye, dy, lit_start, end),
+                )
             };
-            let p1 = phi1_neg_x4([
-                b * dy[0] * dt[0],
-                b * dy[1] * dt[1],
-                b * dy[2] * dt[2],
-                b * dy[3] * dt[3],
-            ]);
-            for lane in 0..4 {
-                tau[lane] += (sigma_a[lane] * dt[lane] * p1[lane]).max(0.0);
+            let pos: [Vec3; 4] =
+                std::array::from_fn(|j| origins[j] + dir[j] * (0.5 * (lit_start[j] + end[j])));
+            let mut sun_tau = prior;
+            for layer in &s.layers {
+                if layer.density <= 0.0 {
+                    continue;
+                }
+                let f = layer.falloff.max(0.0);
+                let exp =
+                    height_exp::<SIMD>(pos.map(|p| (-f * (p.y - layer.height)).clamp(-85.0, 40.0)));
+                for j in 0..4 {
+                    sun_tau[j] += super::sun_path_tau(layer.density * exp[j], f, ctx.sun_dir.y);
+                }
+            }
+            let beam = height_exp::<SIMD>(sun_tau.map(|t| -t));
+            let phi = height_phi::<SIMD>(lit);
+            let mu = dir.map(|d| d.dot(ctx.sun_dir));
+            let phase = if SIMD {
+                eval_phase_simd_x4(&ctx.phase, mu)
+            } else {
+                mu.map(|m| ctx.phase.evaluate_scalar(m))
+            };
+            for j in 0..lanes {
+                if active[j] && lit_start[j] < end[j] && beam[j] > 0.0 {
+                    let vis = paths
+                        .visibility
+                        .map_or(1.0, |sample| sample(pos[j]).clamp(0.0, 1.0));
+                    direct[j] =
+                        s.sun_inscatter_intensity * phase[j] * (lit[j] * phi[j]) * vis * beam[j];
+                }
             }
         }
-
-        let raw_t = match s.curve {
-            FogFalloffCurve::Exponential => fast_exp_x4([-tau[0], -tau[1], -tau[2], -tau[3]]),
-            FogFalloffCurve::Gaussian => fast_exp_x4([
-                -(tau[0] * tau[0]),
-                -(tau[1] * tau[1]),
-                -(tau[2] * tau[2]),
-                -(tau[3] * tau[3]),
-            ]),
-            FogFalloffCurve::Linear => {
-                let inv_span = 1.0 / (cutoff.max(t_start + 1.0) - t_start);
-                [
-                    1.0 - ((d[0] - t_start) * inv_span).clamp(0.0, 1.0),
-                    1.0 - ((d[1] - t_start) * inv_span).clamp(0.0, 1.0),
-                    1.0 - ((d[2] - t_start) * inv_span).clamp(0.0, 1.0),
-                    1.0 - ((d[3] - t_start) * inv_span).clamp(0.0, 1.0),
-                ]
-            }
-        };
-
-        let mu = [
-            dx[0] * ctx.sun_dir.x + dy[0] * ctx.sun_dir.y + dz[0] * ctx.sun_dir.z,
-            dx[1] * ctx.sun_dir.x + dy[1] * ctx.sun_dir.y + dz[1] * ctx.sun_dir.z,
-            dx[2] * ctx.sun_dir.x + dy[2] * ctx.sun_dir.y + dz[2] * ctx.sun_dir.z,
-            dx[3] * ctx.sun_dir.x + dy[3] * ctx.sun_dir.y + dz[3] * ctx.sun_dir.z,
-        ];
-        let phase = eval_phase_simd_x4(&ctx.phase, mu);
-        let sun_exp = fast_exp_x4([
-            -(tau[0] * ((d[0] - s.sun_inscatter_start) / dt[0].max(1e-4)).clamp(0.0, 1.0)),
-            -(tau[1] * ((d[1] - s.sun_inscatter_start) / dt[1].max(1e-4)).clamp(0.0, 1.0)),
-            -(tau[2] * ((d[2] - s.sun_inscatter_start) / dt[2].max(1e-4)).clamp(0.0, 1.0)),
-            -(tau[3] * ((d[3] - s.sun_inscatter_start) / dt[3].max(1e-4)).clamp(0.0, 1.0)),
-        ]);
-
-        for lane in 0..4 {
-            let idx = i + lane;
-            if d[lane] <= t_start
-                || (cutoff > 0.0 && s.curve != FogFalloffCurve::Linear && d[lane] > cutoff)
-            {
-                out_inscatter[idx] = [0.0; 3];
-                out_transmittance[idx] = 1.0;
+        for j in 0..lanes {
+            if !active[j] {
                 continue;
             }
-            let trans = raw_t[lane].max(min_t).clamp(0.0, 1.0);
-            let fog_f = 1.0 - trans;
-            let sun_gate = if d[lane] > s.sun_inscatter_start {
-                1.0 - sun_exp[lane]
-            } else {
-                0.0
-            };
-            let sun_scale = s.sun_inscatter_intensity * phase[lane] * sun_gate;
-            let dissolve = (fog_f * fog_f * s.sky_dissolve).clamp(0.0, 1.0);
-            let base = s.inscatter_color.lerp(ctx.sky_color, dissolve);
-            out_inscatter[idx] = [
-                base.x * fog_f + ctx.sun_radiance.x * sun_scale,
-                base.y * fog_f + ctx.sun_radiance.y * sun_scale,
-                base.z * fog_f + ctx.sun_radiance.z * sun_scale,
-            ];
+            let idx = base + j;
+            let trans = raw_t[j].max(min_t).clamp(0.0, 1.0);
+            let opacity = 1.0 - trans;
+            let dissolve = opacity * opacity * s.sky_dissolve.clamp(0.0, 1.0);
+            let horizon = ctx
+                .ground_color
+                .lerp(ctx.sky_color, (dy[j] * 0.5 + 0.5).clamp(0.0, 1.0));
+            let ambient = s.inscatter_color.lerp(horizon, dissolve);
+            let shafts = paths.shafts.get(idx).copied().unwrap_or(Vec3::ZERO);
+            let scale = opacity / (1.0 - physical_t[j]).max(1e-7);
+            out_inscatter[idx] =
+                (ambient * opacity + (shafts + ctx.sun_radiance * direct[j]) * scale).to_array();
             out_transmittance[idx] = trans;
         }
-        i += 4;
-    }
-
-    if i < n {
-        let tail = SimdRayPacket {
-            dir_x: &rays.dir_x[i..n],
-            dir_y: &rays.dir_y[i..n],
-            dir_z: &rays.dir_z[i..n],
-            dist: &rays.dist[i..n],
-        };
-        eval_height_fog_batch_scalar(
-            ctx,
-            &tail,
-            &mut out_inscatter[i..n],
-            &mut out_transmittance[i..n],
-        );
     }
 }
 
@@ -313,10 +288,33 @@ pub struct LocalFogRayQuad {
 pub fn eval_local_fog_x4_simd(
     vol: &LocalFogVolume,
     inv_world: &Affine3A,
-    uniform_scale: f32,
+    _uniform_scale: f32,
     rays: &LocalFogRayQuad,
 ) -> [f32; 4] {
-    let o_u = inv_world.transform_point3(rays.origin);
+    eval_local_fog_clipped_x4(vol, inv_world, rays, [0.0; 4])
+}
+
+/// Exclude the already-voxelised interval independently for each ray in a packet.
+pub fn eval_local_fog_clipped_x4(
+    vol: &LocalFogVolume,
+    inv_world: &Affine3A,
+    rays: &LocalFogRayQuad,
+    min_t: [f32; 4],
+) -> [f32; 4] {
+    eval_local_fog_segment_x4(vol, inv_world, rays, [rays.origin; 4], min_t).0
+}
+
+/// Return both optical depths and the midpoints of the actual clipped intersections.
+pub fn eval_local_fog_segment_x4(
+    vol: &LocalFogVolume,
+    inv_world: &Affine3A,
+    rays: &LocalFogRayQuad,
+    origins: [Vec3; 4],
+    min_t: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    let origins = origins.map(|o| inv_world.transform_point3(o));
+    let mut midpoint = [0.0; 4];
+    let mut scale = [0.0; 4];
     let m = inv_world.matrix3;
     let mut d_u = [Vec3::ZERO; 4];
     let mut t_start_u = [0.0f32; 4];
@@ -326,22 +324,21 @@ pub fn eval_local_fog_x4_simd(
     for k in 0..4 {
         let raw = m * Vec3::new(rays.dir_x[k], rays.dir_y[k], rays.dir_z[k]);
         let len_sq = raw.length_squared();
-        if len_sq > 1e-14 && rays.max_t[k] > vol.start_distance {
+        let start = min_t[k].max(vol.start_distance).max(0.0);
+        if origins[k].is_finite() && len_sq.is_finite() && len_sq > 1e-14 && rays.max_t[k] > start {
             let len = len_sq.sqrt();
             d_u[k] = raw / len;
-            t_start_u[k] = vol.start_distance.max(0.0) * len;
+            scale[k] = len.recip();
+            t_start_u[k] = start * len;
             t_end_u[k] = rays.max_t[k] * len;
             active[k] = true;
         }
     }
-    let scale = uniform_scale.max(1e-4);
 
-    match vol.shape {
+    let depth = match vol.shape {
         LocalFogShape::SphereGaussian => {
             let inv_sigma = 3.0f32;
             let sigma_g = 1.0 / 3.0;
-            let o_len2 = o_u.length_squared();
-            let c = o_len2 - 1.0;
             let mut a0 = [0.0f32; 4];
             let mut a1 = [0.0f32; 4];
             let mut d_perp_exp_arg = [0.0f32; 4];
@@ -350,8 +347,10 @@ pub fn eval_local_fog_x4_simd(
                 if !active[k] {
                     continue;
                 }
+                let o_u = origins[k];
                 let b = d_u[k].dot(o_u);
-                let h = b * b - c;
+                let d_perp_sq = (o_u - b * d_u[k]).length_squared();
+                let h = 1.0 - d_perp_sq;
                 if h <= 0.0 {
                     continue;
                 }
@@ -362,26 +361,25 @@ pub fn eval_local_fog_x4_simd(
                     continue;
                 }
                 let tc = -b;
-                let d_perp_sq = (o_len2 - tc * tc).max(0.0);
                 a0[k] = (t0 - tc) * inv_sigma;
                 a1[k] = (t1 - tc) * inv_sigma;
                 d_perp_exp_arg[k] = -d_perp_sq * inv_sigma * inv_sigma;
+                midpoint[k] = 0.5 * (t0 + t1) * scale[k];
                 valid[k] = true;
             }
             let erf0 = fast_erf_x4(a0);
             let erf1 = fast_erf_x4(a1);
             let radial_exp = fast_exp_x4(d_perp_exp_arg);
-            let pref = vol.radial_density.max(0.0) * SQRT_PI_OVER_2 * sigma_g * scale;
+            let pref = vol.radial_density.max(0.0) * SQRT_PI_OVER_2 * sigma_g;
             let mut out = [0.0f32; 4];
             for k in 0..4 {
                 if valid[k] {
-                    out[k] = pref * radial_exp[k] * (erf1[k] - erf0[k]).max(0.0);
+                    out[k] = pref * scale[k] * radial_exp[k] * (erf1[k] - erf0[k]).max(0.0);
                 }
             }
             out
         }
         LocalFogShape::SphereQuadratic => {
-            let c = o_u.length_squared() - 1.0;
             let mut tau_r = [0.0f32; 4];
             let mut u_h = [0.0f32; 4];
             let mut exp_h_arg = [0.0f32; 4];
@@ -392,8 +390,10 @@ pub fn eval_local_fog_x4_simd(
                 if !active[k] {
                     continue;
                 }
+                let o_u = origins[k];
                 let b = d_u[k].dot(o_u);
-                let h = b * b - c;
+                let d_perp_sq = (o_u - b * d_u[k]).length_squared();
+                let h = 1.0 - d_perp_sq;
                 if h <= 0.0 {
                     continue;
                 }
@@ -403,13 +403,12 @@ pub fn eval_local_fog_x4_simd(
                 if t1 <= t0 {
                     continue;
                 }
-                let int_fn = |t: f32| -(c * t + b * t * t + (t * t * t) / 3.0);
-                tau_r[k] =
-                    (0.75 * vol.radial_density.max(0.0) * (int_fn(t1) - int_fn(t0))).max(0.0);
+                tau_r[k] = 0.75 * vol.radial_density.max(0.0) * quadratic_integral(h, b, t0, t1);
                 dt_arr[k] = t1 - t0;
                 u_h[k] = falloff * d_u[k].y * dt_arr[k];
                 exp_h_arg[k] =
                     (-falloff * (o_u.y + t0 * d_u[k].y - vol.height_offset)).clamp(-80.0, 35.0);
+                midpoint[k] = 0.5 * (t0 + t1) * scale[k];
                 valid[k] = true;
             }
             let p1 = phi1_neg_x4(u_h);
@@ -422,21 +421,7 @@ pub fn eval_local_fog_x4_simd(
                     }
                 }
             }
-            let tr = fast_exp_x4([-tau_r[0], -tau_r[1], -tau_r[2], -tau_r[3]]);
-            let th = fast_exp_x4([-tau_h[0], -tau_h[1], -tau_h[2], -tau_h[3]]);
-            let mut out = [0.0f32; 4];
-            for k in 0..4 {
-                if !valid[k] {
-                    continue;
-                }
-                let unit = if tau_r[k] > 0.0 && tau_h[k] > 0.0 {
-                    -(1.0 - (1.0 - tr[k]) * (1.0 - th[k])).max(1e-7).ln()
-                } else {
-                    tau_r[k] + tau_h[k]
-                };
-                out[k] = unit * scale;
-            }
-            out
+            std::array::from_fn(|k| (tau_r[k] + tau_h[k]) * scale[k])
         }
         LocalFogShape::OrientedBox => {
             let mut u_h = [0.0f32; 4];
@@ -444,11 +429,12 @@ pub fn eval_local_fog_x4_simd(
             let mut dt_arr = [0.0f32; 4];
             let mut valid = [false; 4];
             let falloff = vol.height_falloff.max(0.0);
-            let o_arr = o_u.to_array();
             for k in 0..4 {
                 if !active[k] {
                     continue;
                 }
+                let o_u = origins[k];
+                let o_arr = o_u.to_array();
                 let mut t0 = t_start_u[k];
                 let mut t1 = t_end_u[k];
                 let d_arr = d_u[k].to_array();
@@ -457,7 +443,7 @@ pub fn eval_local_fog_x4_simd(
                     let da = d_arr[axis];
                     let oa = o_arr[axis];
                     if da.abs() < 1e-7 {
-                        if oa < -1.0 || oa > 1.0 {
+                        if !(-1.0..=1.0).contains(&oa) {
                             hit = false;
                             break;
                         }
@@ -476,6 +462,7 @@ pub fn eval_local_fog_x4_simd(
                 u_h[k] = falloff * d_u[k].y * dt_arr[k];
                 exp_arg[k] =
                     (-falloff * (o_u.y + t0 * d_u[k].y - vol.height_offset)).clamp(-80.0, 35.0);
+                midpoint[k] = 0.5 * (t0 + t1) * scale[k];
                 valid[k] = true;
             }
             let p1 = phi1_neg_x4(u_h);
@@ -489,10 +476,11 @@ pub fn eval_local_fog_x4_simd(
             let mut out = [0.0f32; 4];
             for k in 0..4 {
                 if valid[k] {
-                    out[k] = (base_d * exp_h[k] * dt_arr[k] * p1[k]).max(0.0) * scale;
+                    out[k] = (base_d * exp_h[k] * dt_arr[k] * p1[k]).max(0.0) * scale[k];
                 }
             }
             out
         }
-    }
+    };
+    (depth, midpoint)
 }

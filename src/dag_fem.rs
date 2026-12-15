@@ -111,8 +111,10 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
     let (m0, m1) = (min_a[ax0], min_a[ax1]);
     let (inv0, inv1) = (7.999 / ext_a[ax0], 7.999 / ext_a[ax1]);
 
-    let n_coarse = ws.fem_alive.len().min(512);
-    let mut grid = [[0u64; 8]; 64];
+    // A constrained group can retain all eight 128-triangle members.
+    let n_coarse = ws.fem_alive.len().min(1024);
+    let words = n_coarse.div_ceil(64);
+    let mut grid = [[0u64; 16]; 64];
     for (ci, &ti) in ws.fem_alive.iter().take(n_coarse).enumerate() {
         let t = ws.tris[ti];
         let p0 = ws.local_pos[t[0] as usize].to_array();
@@ -188,7 +190,7 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
 
             let mut best_ti = fallback_ti;
             let mut best_dist2 = f32::INFINITY;
-            let mut best_l = [1.0 / 3.0; 3];
+            let mut best_l = [0.0; 3];
 
             for &ti_u in &ws.local_vtris[rep0] {
                 let ti = ti_u as usize;
@@ -237,7 +239,7 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
                 let gx = (((qpa[ax0] - m0) * inv0).floor().clamp(0.0, 7.0)) as usize;
                 let gy = (((qpa[ax1] - m1) * inv1).floor().clamp(0.0, 7.0)) as usize;
                 let cell = (gy << 3) + gx;
-                for (w_idx, &bits_init) in grid[cell].iter().enumerate() {
+                for (w_idx, &bits_init) in grid[cell][..words].iter().enumerate() {
                     let mut bits = bits_init;
                     while bits != 0 {
                         let tz = bits.trailing_zeros() as usize;
@@ -264,11 +266,16 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
                 }
             }
 
+            // No surviving one-ring or grid hit (e.g. a pruned card):
+            // never project its normal onto an unrelated fallback face.
+            if !best_dist2.is_finite() {
+                continue;
+            }
             let ct = ws.tris[best_ti];
             let mut locked_contrib = [0.0_f64; 3];
             for k in 0..3 {
                 let vk = ct[k] as usize;
-                if ws.local_locked[vk] {
+                if ws.local_locked[vk] || ws.wedge_next[vk] as usize != vk {
                     let lk = f64::from(best_l[k]);
                     let nk = ws.local_nrm[vk];
                     locked_contrib[0] += lk * f64::from(nk.x);

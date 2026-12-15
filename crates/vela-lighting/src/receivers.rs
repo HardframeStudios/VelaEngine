@@ -67,12 +67,12 @@ impl ReceiverFootprint {
             hi = hi.max(uv);
         }
         // Bound forward_lit's distance/texel normal offset, sun offset,
-        // 5x5 PCF including bilinear taps, and finite precision at the edges.
+        // PCSS search/filter, bilinear neighbours and edge rounding.
         let texel = slice.texel_size;
         let filter = (cfg.normal_bias * farthest.sqrt() / projection.x_axis.x.abs().max(1e-6))
             .max(0.0002)
             .max(cfg.texel_normal_bias * texel)
-            + 5. * texel;
+            + (cfg.filter_radius() + 2.) * texel;
         let pad = filter + margin.max(0.) * slice.radius;
         let size = cfg.shadow_size.max(1) as f32;
         let rect = |margin: f32| {

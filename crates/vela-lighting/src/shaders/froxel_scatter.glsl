@@ -8,7 +8,7 @@
 // - Dual-layer exponential height fog + tile-culled LocalFogVolume density voxelization
 // - CSM + Static Shadow Cache directional sun + Jendersie-d'Eon Mie phase + Wrenninge multi-scattering
 // - Forward+ LightGrid clustered point/spot volumetric scattering with singularity guard
-// - Temporal reprojection via prev_clip_rel + 7-tap cross variance clamping + MakePositiveFinite
+// - Unfiltered current scatter for reprojection and clamping in the integration pass
 
 #include "common.glsl"
 #include "fog_common.glsl"
@@ -17,6 +17,7 @@ layout(std140, set = 0, binding = 0) uniform FroxelUniform {
     mat4 inv_clip_rel;
     mat4 prev_clip_rel;
     mat4 cascade_vp[4];
+    mat4 movable_vp[4];
     vec4 cascade_end;
     vec4 view_z_row;
     vec4 eye_and_near;      // xyz = eye, w = near
@@ -26,7 +27,7 @@ layout(std140, set = 0, binding = 0) uniform FroxelUniform {
     vec4 ground_ambient;    // xyz = ground, w = 0
     vec4 froxel_z_params;   // b, o, s, inv_nz
     vec4 light_z_params;    // b, o, s, 0
-    vec4 jitter_and_ms;     // jx, jy, jz, ms_attenuation
+    vec4 jitter_and_ms;     // viewport width, height, jz, ms_attenuation
     vec4 ms_params;         // ms_contribution, ms_eccentricity, hiz_mip_f, inv_nz
     vec4 layer0;            // density, height, falloff, 0
     vec4 layer1;            // density, height, falloff, 0
@@ -44,15 +45,13 @@ struct GpuLocalLight {
     vec4 world_pos_radius;
     vec4 color_falloff;
     vec4 spot_dir_cos;
-    vec4 view_pos_inv_cos;
+    vec4 attenuation;
 };
 
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform texture2DArray static_shadow_array;
 layout(set = 0, binding = 3) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 4) uniform texture2D hiz_pyramid;
-layout(set = 0, binding = 5) uniform texture3D history_tex;
-layout(set = 0, binding = 6) uniform sampler linear_sampler;
 layout(std430, set = 0, binding = 7) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };
@@ -71,7 +70,7 @@ layout(std430, set = 0, binding = 11) readonly buffer LfvTilesBuf {
 layout(set = 0, binding = 12, rgba16f) uniform writeonly image3D scatter_out;
 
 float froxel_depth_from_slice_gl(float slice) {
-    return max(exp2(slice / fx.froxel_z_params.z) - fx.froxel_z_params.y, 0.0) / max(fx.froxel_z_params.x, 1e-6);
+    return max(exp2(slice / fx.froxel_z_params.z) - fx.froxel_z_params.y, 0.0) / max(fx.froxel_z_params.x, 1e-12);
 }
 
 float froxel_slice_from_depth_gl(float depth) {
@@ -91,10 +90,10 @@ float sample_csm_froxel(vec3 world_p, float view_depth) {
         (view_depth >= fx.cascade_end.z) ? 1.0 : 0.0,
         (view_depth >= fx.cascade_end.w) ? 1.0 : 0.0
     );
-    uint c = min(uint(gt.x + gt.y + gt.z + gt.w), count - 1u);
-    vec4 sc = fx.cascade_vp[c] * vec4(world_p, 1.0);
-    vec2 uv = vec2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
-    return volume_shadow(c, vec3(uv, sc.z), fx.flags.z);
+    uint c = uint(gt.x + gt.y + gt.z + gt.w);
+    if (c >= count) { return 1.0; }
+    return volume_shadow(c, volume_uvz(fx.cascade_vp[c], world_p),
+                            volume_uvz(fx.movable_vp[c], world_p), fx.flags.z);
 }
 
 #ifdef ENTRY_froxel_scatter_cs
@@ -152,40 +151,31 @@ void main() {
     vec2 ndc = vec2(uv_center.x * 2.0 - 1.0, 1.0 - uv_center.y * 2.0);
     vec4 h_dir = fx.inv_clip_rel * vec4(ndc.x, ndc.y, 0.0, 1.0);
     float w_dir = (abs(h_dir.w) < 1e-18) ? ((h_dir.w < 0.0) ? -1e-18 : 1e-18) : h_dir.w;
-    vec3 ray_dir = normalize(h_dir.xyz / w_dir);
-    float inv_cos = clamp(1.0 / max(dot(fx.view_z_row.xyz, ray_dir), 0.15), 1.0, 3.5);
-    vec3 rel_pos = ray_dir * (sample_depth * inv_cos);
-    vec3 world_p = fx.eye_and_near.xyz + rel_pos;
+    vec3 offset;
+    vec3 ray_dir = volume_ray(h_dir.xyz / w_dir, fx.view_z_row.xyz, fx.camera_depth.z > 0.5, offset);
+    float distance_along_ray = sample_depth / axial_rate(fx.view_z_row.xyz, ray_dir);
+    vec3 world_p = fx.eye_and_near.xyz + offset + ray_dir * distance_along_ray;
 
-    // 1. Media injection: dual-layer exponential height fog + voxelized Local Fog Volumes.
-    float sigma_t = 0.0;
-    vec3 sigma_s = vec3(0.0);
+    // 1. Add extinction and scattering in world units. The sun sees the
+    // global height layers along the light path, not along the eye ray.
+    vec2 density = height_density(world_p.y);
+    float sigma_t = density.x + density.y;
+    vec3 sigma_s = vec3(sigma_t);
     vec3 emissive = vec3(0.0);
-    if (fx.layer0.x > 0.0) {
-        float d0 = fx.layer0.x * exp(clamp(-fx.layer0.z * (world_p.y - fx.layer0.y), -85.0, 40.0));
-        sigma_t = sigma_t + d0;
-        sigma_s = sigma_s + vec3(d0);
-    }
-    if (fx.layer1.x > 0.0) {
-        float d1 = fx.layer1.x * exp(clamp(-fx.layer1.z * (world_p.y - fx.layer1.y), -85.0, 40.0));
-        sigma_t = sigma_t + d1;
-        sigma_s = sigma_s + vec3(d1);
-    }
-
+    uvec2 px = uvec2(uv_center * fx.jitter_and_ms.xy);
     if ((fx.flags.x & STAGE_LOCAL_FOG) != 0u && fx.lfv_dims.w > 0u) {
-        uvec2 px_approx = gid.xy << uvec2(fx.froxel_dims.w);
-        uvec2 lfv_tile = min(px_approx >> uvec2(fx.lfv_dims.z), fx.lfv_dims.xy - uvec2(1u));
+        uvec2 lfv_tile = min(px >> uvec2(fx.lfv_dims.z), fx.lfv_dims.xy - uvec2(1u));
         uint tile_idx = lfv_tile.y * fx.lfv_dims.x + lfv_tile.x;
         uint hdr = lfv_tiles[tile_idx];
-        uint lfv_count = min(hdr & 0xFFFFu, 16u);
+        uint lfv_count = min(hdr & 0xFFFFu, fx.lfv_dims.w);
         uint lfv_word = hdr >> 16u;
         for (uint k = 0u; k < lfv_count; k = k + 1u) {
             uint packed_idx = lfv_tiles[lfv_word + (k >> 1u)];
             uint v_idx = ((k & 1u) == 0u) ? (packed_idx & 0xFFFFu) : (packed_idx >> 16u);
             GpuFogVolume vol = lfv_instances[v_idx];
-            if (vol.meta.y != 0u) {
+            if (vol.meta.y != 0u && distance_along_ray >= uintBitsToFloat(vol.meta.z)) {
                 float d_lfv = eval_lfv_point_density(vol, world_p);
-                if (d_lfv > 1e-6) {
+                if (d_lfv > 0.0) {
                     sigma_t = sigma_t + d_lfv;
                     sigma_s = sigma_s + vol.albedo_phase.rgb * d_lfv;
                     emissive = emissive + vol.emissive_scale.rgb * d_lfv;
@@ -194,8 +184,9 @@ void main() {
         }
     }
 
+    bool shadowed = false;
     vec3 total_scatter = emissive;
-    if (sigma_t > 1e-6) {
+    if (sigma_t > 0.0) {
         // 2. Directional sun + CSM/Static shadow cache + Wrenninge multi-scattering octaves.
         float vis = sample_csm_froxel(world_p, sample_depth);
         float mu = dot(ray_dir, fx.sun_dir_max.xyz);
@@ -207,11 +198,11 @@ void main() {
         float oct_ecc = 1.0;
         float oct_atten = 1.0;
         float sun_phase_sum = 0.0;
-        float approx_tau = max(sigma_t * 6.0, 0.0);
+        float beam = vis * exp(-sun_optical_depth(density, fx.sun_dir_max.y));
+        shadowed = vis <= 0.0;
         for (uint o = 0u; o < ms_octaves; o = o + 1u) {
-            vec4 pa = vec4(fx.phase_a.x, fx.phase_a.y * oct_ecc, fx.phase_a.z * oct_ecc, fx.phase_a.w);
-            float ph = eval_phase_fn(phase_mode, pa, fx.phase_b, mu);
-            float shadow_oct = mix(exp(-approx_tau * oct_atten), 1.0, vis);
+            float ph = octave_phase(phase_mode, fx.phase_a, fx.phase_b, mu, oct_ecc);
+            float shadow_oct = (beam > 0.0) ? pow(beam, oct_atten) : 0.0;
             sun_phase_sum = sun_phase_sum + oct_contrib * ph * shadow_oct;
             oct_contrib = oct_contrib * ms_b;
             oct_ecc = oct_ecc * ms_c;
@@ -227,13 +218,12 @@ void main() {
         // 4. Clustered Forward+ local lights with cell-radius singularity guard.
         vec3 local_lit = vec3(0.0);
         if (fx.light_grid_dims.x > 0u && fx.light_grid_dims.y > 0u) {
-            uvec2 px_approx = gid.xy << uvec2(fx.froxel_dims.w);
-            uvec2 ltile = min(px_approx >> uvec2(fx.light_grid_dims.w), fx.light_grid_dims.xy - uvec2(1u));
+            uvec2 ltile = min(px >> uvec2(fx.light_grid_dims.w), fx.light_grid_dims.xy - uvec2(1u));
             float lz_arg = max(sample_depth * fx.light_z_params.x + fx.light_z_params.y, 1.0);
             uint lz_slice = min(uint(max(log2(lz_arg) * fx.light_z_params.z, 0.0)), fx.light_grid_dims.z - 1u);
             uint cell_idx = (lz_slice * fx.light_grid_dims.y + ltile.y) * fx.light_grid_dims.x + ltile.x;
             uvec2 header = cell_headers[cell_idx];
-            uint lcount = min(header.x, 16u);
+            uint lcount = header.x;
             uint lstart = header.y;
             float cell_bias_sq = max(0.25 * (z_far_slice - z_near_slice), 0.25);
             cell_bias_sq = cell_bias_sq * cell_bias_sq;
@@ -247,10 +237,9 @@ void main() {
                     continue;
                 }
                 vec3 ldir = to_l * inversesqrt(max(d2, 1e-6));
-                float win = clamp(1.0 - r2 * r2, 0.0, 1.0);
-                float att = (win * win) / (d2 + cell_bias_sq);
+                float att = distance_attenuation(max(d2, cell_bias_sq), r2, light.attenuation.x, light.color_falloff.w);
                 if (light.spot_dir_cos.w > -1.5) {
-                    float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.view_pos_inv_cos.w, 0.0, 1.0);
+                    float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
                     att = att * cone * cone;
                 }
                 float lphase = hg_phase(dot(ray_dir, ldir), clamp(fx.phase_a.y, -0.85, 0.85));
@@ -262,35 +251,9 @@ void main() {
 
     vec4 curr = sanitize_positive_finite(vec4(total_scatter, sigma_t));
 
-    // 5. Temporal reprojection using unjittered center + 7-tap cross history variance clamp.
-    float hist_w = fx.sun_rad_hist.w;
-    if (hist_valid && hist_w > 0.001) {
-        float unj_depth = froxel_depth_from_slice_gl(float(gid.z) + 0.5);
-        vec3 unj_rel = ray_dir * (unj_depth * inv_cos);
-        vec4 prev_clip = fx.prev_clip_rel * vec4(unj_rel, 1.0);
-        if (prev_clip.w > 1e-4) {
-            vec2 prev_ndc = prev_clip.xy / prev_clip.w;
-            vec2 prev_uv = vec2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            float prev_view_z = prev_clip.w;
-            float prev_w = froxel_slice_from_depth_gl(prev_view_z) * fx.froxel_z_params.w;
-            if (prev_uv.x > 0.0 && prev_uv.x < 1.0 && prev_uv.y > 0.0 && prev_uv.y < 1.0 && prev_w > 0.0 && prev_w < 1.0) {
-                vec3 uvw = vec3(prev_uv, prev_w);
-                vec4 h_c = textureLod(sampler3D(history_tex, linear_sampler), uvw, 0.0);
-                // Soft variance clamp against current-frame value to suppress moving-light ghosting.
-                vec3 duvw = vec3(inv_xy, fx.froxel_z_params.w);
-                vec4 h_px = textureLod(sampler3D(history_tex, linear_sampler), clamp(uvw + vec3(duvw.x, 0.0, 0.0), vec3(0.0), vec3(1.0)), 0.0);
-                vec4 h_nx = textureLod(sampler3D(history_tex, linear_sampler), clamp(uvw - vec3(duvw.x, 0.0, 0.0), vec3(0.0), vec3(1.0)), 0.0);
-                vec4 h_py = textureLod(sampler3D(history_tex, linear_sampler), clamp(uvw + vec3(0.0, duvw.y, 0.0), vec3(0.0), vec3(1.0)), 0.0);
-                vec4 h_ny = textureLod(sampler3D(history_tex, linear_sampler), clamp(uvw - vec3(0.0, duvw.y, 0.0), vec3(0.0), vec3(1.0)), 0.0);
-                vec4 m1 = (curr + h_c + h_px + h_nx + h_py + h_ny) * (1.0 / 6.0);
-                vec4 m2 = (curr * curr + h_c * h_c + h_px * h_px + h_nx * h_nx + h_py * h_py + h_ny * h_ny) * (1.0 / 6.0);
-                vec4 sig = sqrt(max(m2 - m1 * m1, vec4(0.0)));
-                vec4 clamped_h = clamp(h_c, m1 - sig * 1.35, m1 + sig * 1.35);
-                curr = sanitize_positive_finite(mix(curr, clamped_h, hist_w));
-            }
-        }
-    }
-
+    // The sign of raw extinction carries the hard-occlusion bit for resolve.
+    // Never blend illuminated history back into a fully shadowed sample.
+    if (shadowed) { curr.w = -curr.w; }
     imageStore(scatter_out, ivec3(gid), curr);
 }
 #endif

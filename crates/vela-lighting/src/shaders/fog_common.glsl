@@ -31,12 +31,88 @@ struct GpuFogVolume {
     uvec4 meta;
 };
 
+// The forward and compute passes must use exactly the same medium and handoff.
+#if defined(STAGE_FRAGMENT) || defined(ENTRY_god_rays_cs) || defined(ENTRY_froxel_scatter_cs)
+#ifdef STAGE_FRAGMENT
+layout(std140, set = 0, binding = 10)
+#else
+layout(std140, set = 0, binding = 13)
+#endif
+uniform FogUniform {
+    vec4 layer0;
+    vec4 layer1;
+    vec4 layer0_albedo;
+    vec4 layer1_albedo;
+    vec4 inscatter_params;
+    vec4 distance_params;
+    vec4 sun_phase_a;
+    vec4 sun_phase_b;
+    vec4 clear_and_observer;
+    vec4 froxel_z_params;
+    vec4 froxel_uv_clamp;
+    uvec4 froxel_dims;
+    uvec4 lfv_dims;
+    uvec4 vol_flags;
+    vec4 god_ray_params;
+    vec4 camera_depth;
+} fog_u;
+#endif
+
+// Perspective rays fan out from the eye. Parallel rays start on its image plane.
+vec3 volume_ray(vec3 far_position, vec3 forward, bool ortho, out vec3 offset) {
+    offset = ortho ? far_position - forward * dot(forward, far_position) : vec3(0.0);
+    return ortho ? forward : normalize(far_position);
+}
+
+float axial_rate(vec3 forward, vec3 ray_dir) {
+    return clamp(dot(forward, ray_dir), 1e-5, 1.0);
+}
+
 float phi1_neg(float u) {
     if (abs(u) < 1e-2) {
         return 1.0 + u * (-0.5 + u * (0.16666667 - u * 0.041666668));
     }
     return (1.0 - exp(clamp(-u, -85.0, 40.0))) / u;
 }
+
+#if defined(STAGE_FRAGMENT) || defined(ENTRY_god_rays_cs) || defined(ENTRY_froxel_scatter_cs)
+vec2 height_density(float y) {
+    vec2 base = vec2(fog_u.layer0.x, fog_u.layer1.x);
+    vec2 heights = vec2(fog_u.layer0.y, fog_u.layer1.y);
+    vec2 falloff = vec2(fog_u.layer0.z, fog_u.layer1.z);
+    return base * exp(clamp(-falloff * (y - heights), vec2(-85.0), vec2(40.0)));
+}
+
+// Integrate from the denser endpoint so even long downward rays avoid 0 * inf.
+vec2 height_depths(float eye_y, float dy, float a, float b) {
+    float dt = max(b - a, 0.0);
+    vec2 sigma = height_density(eye_y + dy * ((dy < 0.0) ? b : a));
+    float dh = abs(dy) * dt;
+    return sigma * dt * vec2(phi1_neg(fog_u.layer0.z * dh), phi1_neg(fog_u.layer1.z * dh));
+}
+
+float height_tau(float eye_y, float dy, float a, float b) {
+    vec2 depths = height_depths(eye_y, dy, a, b);
+    return depths.x + depths.y;
+}
+
+// A nonempty layer with a nondecaying sun path has infinite optical
+// depth. A disabled layer contributes nothing, including at the horizon.
+float layer_sun_depth(float sigma, float rate) {
+    if (sigma <= 0.0) { return 0.0; }
+    if (rate <= 0.0) { return 1e30; }
+    return sigma / rate;
+}
+
+float sun_optical_depth(vec2 sigma, float sun_y) {
+    return layer_sun_depth(sigma.x, fog_u.layer0.z * sun_y)
+         + layer_sun_depth(sigma.y, fog_u.layer1.z * sun_y);
+}
+
+float froxel_handoff(float z_rate) {
+    return ((fog_u.vol_flags.x & STAGE_FROXEL_FOG) != 0u) ? (fog_u.sun_phase_b.z / z_rate) : 0.0;
+}
+#endif
 
 float erf_approx(float x) {
     float ax = min(abs(x), 4.0);
@@ -86,9 +162,23 @@ float eval_phase_fn(uint mode, vec4 phase_a, vec4 phase_b, float cos_theta) {
     return mix(p_hg, p_d, phase_b.x);
 }
 
-// Closed-form analytical optical depth for one Local Fog Volume along unit ray (origin, dir) in [0, max_t].
-float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, float max_t) {
-    float start_d = uintBitsToFloat(vol.meta.z);
+// CS and Draine normalization depend on the scaled, not the base, g.
+float octave_phase(uint mode, vec4 pa, vec4 pb, float mu, float eccentricity) {
+    vec4 a = vec4(pa.x, pa.yz * eccentricity, pa.w);
+    vec4 b = pb;
+    if (mode == 4u) {
+        float g2 = a.y * a.y;
+        b.y = 1.5 * INV_FOUR_PI * (1.0 - g2) / (2.0 + g2);
+    } else if (mode == 6u) {
+        b.y = 1.0 / (1.0 + a.w * (1.0 + 2.0 * a.z * a.z) / 3.0);
+    }
+    return eval_phase_fn(mode, a, b, mu);
+}
+
+// Integrate only the part not already represented in the froxel grid.
+float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, float min_t, float max_t, out float sample_t) {
+    sample_t = 0.0;
+    float start_d = max(min_t, uintBitsToFloat(vol.meta.z));
     if (max_t <= start_d) {
         return 0.0;
     }
@@ -100,20 +190,20 @@ float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, fl
         dot(vol.inv_row_z.xyz, ray_dir)
     );
     float d_len2 = dot(d_raw, d_raw);
-    if (d_len2 <= 1e-14) {
+    if (!(d_len2 > 1e-14) || d_len2 > 3.4e38) {
         return 0.0;
     }
     float d_len = sqrt(d_len2);
     vec3 d_u = d_raw / d_len;
     float t_start_u = start_d * d_len;
     float t_end_u = max_t * d_len;
-    float unit_scale = max(vol.emissive_scale.w, 1e-4);
+    float unit_scale = 1.0 / d_len;
     uint shape = vol.meta.x;
 
     if (shape == 0u) {
         float b = dot(d_u, o_u);
-        float c = dot(o_u, o_u) - 1.0;
-        float h = b * b - c;
+        vec3 perp = o_u - b * d_u;
+        float h = 1.0 - dot(perp, perp);
         if (h <= 0.0) {
             return 0.0;
         }
@@ -123,9 +213,11 @@ float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, fl
         if (t1 <= t0) {
             return 0.0;
         }
-        float i0 = -(c * t0 + b * t0 * t0 + (t0 * t0 * t0) * 0.33333334);
-        float i1 = -(c * t1 + b * t1 * t1 + (t1 * t1 * t1) * 0.33333334);
-        float tau_r = max(0.75 * vol.density_params.x * (i1 - i0), 0.0);
+        float span = t1 - t0;
+        float mid = 0.5 * (t0 + t1) + b;
+        sample_t = 0.5 * (t0 + t1) * unit_scale;
+        float integral = span * max(h - mid * mid - span * span / 12.0, 0.0);
+        float tau_r = 0.75 * vol.density_params.x * integral;
         float tau_h = 0.0;
         if (vol.density_params.y > 0.0) {
             float dt = t1 - t0;
@@ -134,19 +226,14 @@ float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, fl
             float sigma_a = vol.density_params.y * exp(clamp(-falloff * (y0 - vol.density_params.w), -80.0, 35.0));
             tau_h = max(sigma_a * dt * phi1_neg(falloff * d_u.y * dt), 0.0);
         }
-        float tau_unit = tau_r + tau_h;
-        if (tau_r > 0.0 && tau_h > 0.0) {
-            float tr = exp(-tau_r);
-            float th = exp(-tau_h);
-            tau_unit = -log(max(1.0 - (1.0 - tr) * (1.0 - th), 1e-7));
-        }
-        return tau_unit * unit_scale;
+        return (tau_r + tau_h) * unit_scale;
     }
 
     if (shape == 1u) {
         float b = dot(d_u, o_u);
-        float o2 = dot(o_u, o_u);
-        float h = b * b - (o2 - 1.0);
+        vec3 perp = o_u - b * d_u;
+        float d_perp2 = dot(perp, perp);
+        float h = 1.0 - d_perp2;
         if (h <= 0.0) {
             return 0.0;
         }
@@ -157,7 +244,7 @@ float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, fl
             return 0.0;
         }
         float tc = -b;
-        float d_perp2 = max(o2 - tc * tc, 0.0);
+        sample_t = 0.5 * (t0 + t1) * unit_scale;
         float inv_sigma = 3.0;
         float sigma_g = 0.33333334;
         float pref = vol.density_params.x * SQRT_PI_OVER_2 * sigma_g * exp(-d_perp2 * 9.0);
@@ -198,6 +285,7 @@ float eval_lfv_optical_depth(GpuFogVolume vol, vec3 ray_origin, vec3 ray_dir, fl
     if (t1 <= t0) {
         return 0.0;
     }
+    sample_t = 0.5 * (t0 + t1) * unit_scale;
     float dt = t1 - t0;
     float base_d = (vol.density_params.y > 0.0) ? vol.density_params.y : vol.density_params.x;
     float y0 = o_u.y + t0 * d_u.y;

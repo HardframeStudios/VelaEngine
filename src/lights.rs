@@ -15,7 +15,7 @@ pub struct DirectionalLight {
     pub cast_shadow: bool,
     /// Half-extent in meters for `gpu::Renderer::render`'s single shadow map (`0.0` = auto-fit).
     pub shadow_extent: f32,
-    /// Angular source radius for penumbra / PCSS / contact shadows in `LightingPipeline`.
+    /// Sun angular radius in radians for soft shadows in `LightingPipeline`.
     pub source_radius: f32,
 }
 impl DirectionalLight {
@@ -26,7 +26,7 @@ impl DirectionalLight {
             target: Vec3::ZERO,
             cast_shadow: false,
             shadow_extent: 0.0,
-            source_radius: 1.0,
+            source_radius: 0.00465,
         }
     }
     pub fn with_target(mut self, target: Vec3) -> Self {
@@ -108,7 +108,13 @@ impl PointLight {
             self.distance.max(0.05)
         } else {
             let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
-            (energy * 100.0).sqrt().clamp(1.0, 500.0)
+            if self.decay == 2.0 {
+                (energy * 100.0).sqrt().clamp(1.0, 500.0)
+            } else if self.decay > 0.0 {
+                (energy * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
+            } else {
+                500.0
+            }
         }
     }
 }
@@ -163,7 +169,13 @@ impl SpotLight {
             self.distance.max(0.05)
         } else {
             let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
-            (energy * 100.0).sqrt().clamp(1.0, 500.0)
+            if self.decay == 2.0 {
+                (energy * 100.0).sqrt().clamp(1.0, 500.0)
+            } else if self.decay > 0.0 {
+                (energy * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
+            } else {
+                500.0
+            }
         }
     }
 }

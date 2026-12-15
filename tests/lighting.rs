@@ -416,18 +416,18 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert_eq!(p2.rebuild_static_mask, 0);
     assert_eq!(p2.composite_clean_mask, 0x0F);
 
-    // Bug 3 regression: tiny sun rotation inside `sun_cos_epsilon` must keep one consistent basis
-    // across `cascades.basis` and every slice (never mixing live and cached light bases).
-    let tiny_sun = (sun + Vec3::new(0.001, 0.0, 0.0)).normalize();
-    assert!(tiny_sun.dot(sun) >= cache_cfg.sun_cos_epsilon);
+    // A sub-texel sun change keeps each pinned projection intact. Movable
+    // culling still uses a single live basis, never the older page bases.
+    let tiny_sun = (sun + Vec3::new(0.000001, 0.0, 0.0)).normalize();
     let mut c_tiny = build_cascades(&input, tiny_sun, &cfg);
     let p_tiny = cache.evaluate(&cache_cfg, &cfg, tiny_sun, 1, &mut c_tiny);
     assert_eq!(p_tiny.frame_hits, 4);
-    for sl in c_tiny.slices.iter().take(c_tiny.count) {
+    for i in 0..c_tiny.count {
         assert_eq!(
-            sl.basis, c_tiny.basis,
-            "cached basis must match cascades.basis"
+            c_tiny.slices[i].view_projection,
+            c2.slices[i].view_projection
         );
+        assert_eq!(c_tiny.movable_slices[i].basis, c_tiny.basis);
     }
 
     // Bug 2 regression: target texture recreation/resize bumps generation and invalidates cache.

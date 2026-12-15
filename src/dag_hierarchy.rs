@@ -1,5 +1,5 @@
 //! Parallel bottom-up watertight DAG construction, dynamic work-stealing level simplification
-//! and packing, watertight multi-group fallback, and coarse-to-fine reversal with 1-cluster root.
+//! and packing, watertight multi-group fallback, and coarse-to-fine reversal with a pinned terminal cut.
 
 #[path = "dag_group_simplify.rs"]
 pub mod group_simplify;
@@ -92,6 +92,8 @@ pub fn simplify_level_groups(
     if n == 0 {
         return Vec::new();
     }
+    // A caller asking for root quality cannot bypass a multi-group seam.
+    let unlock_all = unlock_all && n == 1;
     if inp.workers <= 1 || n < 4 {
         let mut results: Vec<GroupSimplifyOut> = Vec::with_capacity(n);
         let mut ws = SimplifyWorkspace::default();
@@ -215,6 +217,38 @@ pub fn repartition_shifted_groups(groups_idx: &[Vec<usize>], max_g: usize) -> Ve
     shifted
 }
 
+impl ClusterDag {
+    /// Number of leading pages required to draw the complete coarsest cut.
+    /// Normally one meshlet; irreducible topology can require multiple pages.
+    pub fn pinned_group_count(&self) -> usize {
+        self.groups.partition_point(|g| g.error == f32::MAX)
+    }
+}
+
+/// Do not commit identical copies of an irreducible level, empty parents, or
+/// more outputs per group than its input (which also bounds the parent list).
+pub fn reduced_cluster_count(
+    groups: &[Vec<usize>],
+    current: &[MeshletRaw],
+    results: &[GroupSimplifyOut],
+) -> Option<usize> {
+    let mut count = 0;
+    let mut fewer_triangles = false;
+    if groups.len() != results.len() {
+        return None;
+    }
+    for (group, output) in groups.iter().zip(results) {
+        if output.clusters.is_empty() || output.clusters.len() > group.len() {
+            return None;
+        }
+        count += output.clusters.len();
+        let before: usize = group.iter().map(|&i| current[i].tris.len()).sum();
+        let after: usize = output.clusters.iter().map(|c| c.tris.len()).sum();
+        fewer_triangles |= after < before;
+    }
+    (count < current.len() && fewer_triangles).then_some(count)
+}
+
 /// Intermediate bottom-up group record prior to coarse-to-fine reversal.
 pub struct BottomUpGroup {
     pub sphere: BoundingSphere,
@@ -249,7 +283,11 @@ pub fn build_cluster_dag(
     let err_floor = (lattice.quantum * 0.5).max(1e-9);
 
     while cur_clusters.len() > 1 {
-        let (pos_remap, canon_count) = weld_positions(&level_verts, &lattice);
+        let (pos_remap, canon_count) = if cfg.quantize_vertices {
+            weld_positions(&level_verts, &lattice)
+        } else {
+            weld_positions_exact(&level_verts)
+        };
         let open_canon = detect_open_border_verts(&cur_clusters, &pos_remap, canon_count as usize);
         let mut groups_idx = group_level_clusters(
             &cur_clusters,
@@ -288,50 +326,35 @@ pub fn build_cluster_dag(
         let mut results =
             simplify_level_groups(&groups_idx, &inp, is_final_merge && !intermediate, half);
 
-        // Guarantee monotonic cluster reduction per level while preserving watertight cross-group borders.
-        let mut next_total_clusters: usize = results.iter().map(|r| r.clusters.len()).sum();
-        if intermediate && next_total_clusters >= cur_clusters.len() {
+        let mut next_count = reduced_cluster_count(&groups_idx, &cur_clusters, &results);
+        if next_count.is_none() && intermediate {
             results = simplify_level_groups(&groups_idx, &inp, true, None);
-            next_total_clusters = results.iter().map(|r| r.clusters.len()).sum();
+            next_count = reduced_cluster_count(&groups_idx, &cur_clusters, &results);
         }
-        if !is_final_merge && next_total_clusters >= cur_clusters.len() {
-            let agg_target = (max_t / 2).max(8);
-            results = simplify_level_groups(&groups_idx, &inp, false, Some(agg_target));
-            next_total_clusters = results.iter().map(|r| r.clusters.len()).sum();
-            if next_total_clusters >= cur_clusters.len() {
-                // Shift / pair-merge groups (`<= DAG_GROUP_SIZE`) so locked seams become internal
-                // while keeping `unlock_all = false` on multi-group levels (watertight `B-4`).
-                groups_idx = repartition_shifted_groups(&groups_idx, target_g);
-                locked_canon = lock_group_boundaries(
-                    &groups_idx,
-                    &cur_clusters,
-                    &pos_remap,
-                    canon_count as usize,
-                );
-                let now_final = groups_idx.len() == 1 && cur_clusters.len() <= target_g;
-                let inp_shifted = LevelSimplifyInputs {
-                    cur_clusters: &cur_clusters,
-                    level_verts: &level_verts,
-                    pos_remap: &pos_remap,
-                    locked_canon: &locked_canon,
-                    open_canon: &open_canon,
-                    lattice: &lattice,
-                    cfg,
-                    workers,
-                    max_t,
-                };
-                let deep_target = (max_t / 4).max(8);
-                results =
-                    simplify_level_groups(&groups_idx, &inp_shifted, now_final, Some(deep_target));
-                next_total_clusters = results.iter().map(|r| r.clusters.len()).sum();
-                if !now_final && next_total_clusters >= cur_clusters.len() {
-                    // Last-resort termination guard if every single vertex lies on a group boundary.
-                    results =
-                        simplify_level_groups(&groups_idx, &inp_shifted, true, Some(deep_target));
-                    next_total_clusters = results.iter().map(|r| r.clusters.len()).sum();
-                }
-            }
+        if next_count.is_none() && !is_final_merge {
+            // Shift the partition, not the constraints. Only vertices internal
+            // to the new partition can become unlocked.
+            groups_idx = repartition_shifted_groups(&groups_idx, target_g);
+            locked_canon =
+                lock_group_boundaries(&groups_idx, &cur_clusters, &pos_remap, canon_count as usize);
+            let inp_shifted = LevelSimplifyInputs {
+                cur_clusters: &cur_clusters,
+                level_verts: &level_verts,
+                pos_remap: &pos_remap,
+                locked_canon: &locked_canon,
+                open_canon: &open_canon,
+                lattice: &lattice,
+                cfg,
+                workers,
+                max_t,
+            };
+            results =
+                simplify_level_groups(&groups_idx, &inp_shifted, false, Some((max_t / 4).max(1)));
+            next_count = reduced_cluster_count(&groups_idx, &cur_clusters, &results);
         }
+        let Some(next_total_clusters) = next_count else {
+            break;
+        };
 
         // Pack member clusters into bottom-up groups via dynamic work stealing and assemble
         // the next level's vertex/cluster arrays in deterministic group order.
@@ -437,16 +460,18 @@ pub fn build_cluster_dag(
         }
     }
 
-    // Emit the pinned 1-cluster root group (`is_root = true`, `error = f32::MAX`).
-    {
-        let mut vw = Vec::with_capacity(cur_clusters.len() * 256);
-        let mut lt = Vec::with_capacity(cur_clusters.len() * max_t);
-        let mut packed = Vec::with_capacity(cur_clusters.len());
-        let mut r_sphere = cur_clusters.first().map_or(
+    // Pin the entire last valid cut. In particular never truncate an oversized
+    // root to a u16 cluster count, even when the depth cap stops construction.
+    let terminal_pages = cur_clusters.len().div_ceil(target_g);
+    for page in cur_clusters.chunks(target_g) {
+        let mut vw = Vec::with_capacity(page.len() * 256);
+        let mut lt = Vec::with_capacity(page.len() * max_t);
+        let mut packed = Vec::with_capacity(page.len());
+        let mut r_sphere = page.first().map_or(
             BoundingSphere::new(bounds.center, bounds.half_size.length()),
             |c| c.sphere,
         );
-        for c in &cur_clusters {
+        for c in page {
             r_sphere = merge_spheres(r_sphere, c.sphere);
             if c.generating_group != INVALID_GROUP {
                 r_sphere = merge_spheres(r_sphere, bu_groups[c.generating_group as usize].sphere);
@@ -474,8 +499,19 @@ pub fn build_cluster_dag(
         });
     }
 
-    // Order coarse-to-fine with intra-level 30-bit 3D Morton sorting so `groups[0]` is ALWAYS the
-    // pinned 1-cluster root, `parent_gid < child_gid`, and 32-group tiles have tight 3D bounds.
+    // Group zero also supplies the whole-object sphere for cut budgeting.
+    if terminal_pages > 1 {
+        let start = bu_groups.len() - terminal_pages;
+        let mut root = bu_groups[start].sphere;
+        for page in &bu_groups[start + 1..] {
+            root = merge_spheres(root, page.sphere);
+        }
+        if let Some(last) = bu_groups.last_mut() {
+            last.sphere = root;
+        }
+    }
+    // Coarse-to-fine with intra-level Morton sorting preserves the terminal
+    // prefix and parent_gid < child_gid on every edge.
     let ng = bu_groups.len();
     let bu_spheres: Vec<BoundingSphere> = bu_groups.iter().map(|g| g.sphere).collect();
     let bu_levels: Vec<u16> = bu_groups.iter().map(|g| g.lod_level).collect();
@@ -495,7 +531,10 @@ pub fn build_cluster_dag(
     let mut final_clusters = Vec::with_capacity(total_clusters);
     let mut final_vw = Vec::with_capacity(total_vw);
     let mut final_lt = Vec::with_capacity(total_lt);
-    let mut max_child_error = 0.0_f32;
+    // The shader treats >= 1e29 as always refining. Disable its group-zero
+    // shortcut when there are additional terminal pages, while keeping the
+    // cut-table logarithmic range finite.
+    let mut max_child_error = if terminal_pages > 1 { 1e29_f32 } else { 0.0 };
     let mut bu_slots: Vec<Option<BottomUpGroup>> = bu_groups.into_iter().map(Some).collect();
 
     for (new_gid, &old_idx) in order.iter().enumerate() {
@@ -540,7 +579,8 @@ pub fn build_cluster_dag(
         if child != INVALID_GROUP && (child as usize) < final_groups.len() {
             let cg = &mut final_groups[child as usize];
             let pc = cg.parent_count as usize;
-            if !cg.parents[..pc].contains(&parent) && pc < 16 {
+            // At most DAG_GROUP_SIZE output clusters were admitted above.
+            if !cg.parents[..pc].contains(&parent) {
                 cg.parents[pc] = parent;
                 cg.parent_count = (pc + 1) as u8;
             }
@@ -559,6 +599,7 @@ pub fn build_cluster_dag(
         max_lod: lod_level,
         leaf_clusters,
         leaf_triangles,
+        cut_events: Vec::with_capacity(order.len()),
         cut_thresholds: [0.0; DAG_CUT_BUCKETS],
         cut_band_clusters: [[0; DAG_CUT_BUCKETS]; DAG_CUT_BUCKETS],
         cut_band_tris: [[0; DAG_CUT_BUCKETS]; DAG_CUT_BUCKETS],

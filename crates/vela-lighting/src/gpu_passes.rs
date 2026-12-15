@@ -441,6 +441,8 @@ impl LitRenderer {
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
                 // and movable casters render into an independent array with `LoadOp::Clear(0.0)`.
                 if rebuild_static {
+                    // Active/combined views occupy slots 0..4, static pages 4..8.
+                    let dyn_off = (4 + i as u32) * self.shadow_stride;
                     let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("vela-lighting shadow static"),
@@ -632,7 +634,7 @@ impl LitRenderer {
         pass.set_pipeline(&self.grid_reset_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.grid_inject_pipeline);
-        pass.dispatch_workgroups(gx, gy, gz);
+        pass.dispatch_workgroups(gx, gy, 1);
     }
 
     #[cfg(feature = "gtao")]
@@ -714,6 +716,10 @@ impl LitRenderer {
         clear: Vec3,
         hdr_on: bool,
     ) {
+        #[cfg(feature = "hdr")]
+        if hdr_on && self.screen.set_hdr_scratch(&self.device, true) {
+            self.rebuild_bind_groups();
+        }
         let clear_color = w::Color {
             r: clear.x as f64,
             g: clear.y as f64,

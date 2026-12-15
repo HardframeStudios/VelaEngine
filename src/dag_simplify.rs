@@ -5,7 +5,7 @@
 //! - Coupled canonical seam-wedge Probabilistic QEM (Trettner & Kobbelt 2020) with exact
 //!   scale-invariant `f64` Cramer solver, strict link-condition & foldover guard
 //! - 64-cell bitmask-accelerated Hammer-Stroud degree-2 FEM $L^2$ normal refitting (`dag_fem.rs`)
-//! - Strictly monotone 4-ULP sphere & error propagation with 1-cluster root guarantee.
+//! - Strictly monotone 4-ULP sphere & error propagation with a pinned terminal cut.
 
 #[path = "dag_fem.rs"]
 pub mod fem;
@@ -16,6 +16,9 @@ pub use hierarchy::*;
 #[path = "dag_partition.rs"]
 pub mod partition;
 pub use partition::*;
+#[path = "dag_surface_error.rs"]
+pub mod surface_error;
+pub use surface_error::*;
 
 use crate::{
     dag::{DyadicLattice, MeshletScratch},
@@ -158,6 +161,7 @@ impl Quadric {
 /// Reusable per-worker scratch buffers so parallel group simplification performs zero heap churn.
 #[derive(Default)]
 pub struct SimplifyWorkspace {
+    pub surface: SurfaceScratch,
     pub g_to_l_keys: Vec<u32>,
     pub g_to_l_vals: Vec<u32>,
     pub local_pos: Vec<Vec3>,
@@ -177,6 +181,7 @@ pub struct SimplifyWorkspace {
     pub tris: Vec<[u32; 3]>,
     pub tri_alive: Vec<bool>,
     pub tri_fn: Vec<Vec3>,
+    pub projection_axis: Option<usize>,
     /// Group-start geometric face normal (or `Vec3::ZERO` for initially degenerate triangles).
     pub tri_orig_fn: Vec<Vec3>,
     pub orig_tris: Vec<[u32; 3]>,
@@ -241,6 +246,17 @@ pub fn eval_collapse_cost(
     v: usize,
     lattice: &DyadicLattice,
 ) -> Option<(f32, Vec3, f32)> {
+    eval_collapse_candidate(ws, u, v, lattice, false)
+}
+
+/// Evaluate the QEM optimum, or a fixed endpoint for a constrained retry.
+pub fn eval_collapse_candidate(
+    ws: &SimplifyWorkspace,
+    u: usize,
+    v: usize,
+    lattice: &DyadicLattice,
+    fixed: bool,
+) -> Option<(f32, Vec3, f32)> {
     if u == v || ws.local_locked[u] {
         return None;
     }
@@ -269,7 +285,7 @@ pub fn eval_collapse_cost(
         q
     };
 
-    let p_opt = if ws.local_locked[v] || ws.local_open[v] {
+    let p_opt = if fixed || ws.local_locked[v] || ws.local_open[v] {
         p_v
     } else {
         Vec3::from(
@@ -325,6 +341,55 @@ pub fn eval_collapse_cost(
     Some((cost, p_opt, world_err))
 }
 
+/// Update a canonical edge, choosing the less destructive direction for a
+/// perimeter slide. On a stalled heap, also try fixed endpoints: an optimal
+/// off-edge position can flip a skinny face even when an endpoint is legal.
+pub fn queue_collapse(
+    ws: &mut SimplifyWorkspace,
+    ei: usize,
+    lattice: &DyadicLattice,
+    retry_min_area2: Option<f32>,
+) {
+    let (a, b) = ws.edges[ei];
+    ws.edge_cost[ei] = f32::INFINITY;
+    if a == b {
+        return;
+    }
+    let reverse =
+        retry_min_area2.is_some() || (ws.local_open[a as usize] && ws.local_open[b as usize]);
+    for (u, v) in [(a, b), (b, a)] {
+        if u == b && !reverse {
+            break;
+        }
+        let Some((cost, pos, err)) = eval_collapse_candidate(
+            ws,
+            u as usize,
+            v as usize,
+            lattice,
+            retry_min_area2.is_some(),
+        ) else {
+            continue;
+        };
+        let cost = cost.max(0.0);
+        if cost >= ws.edge_cost[ei] {
+            continue;
+        }
+        if let Some(area2) = retry_min_area2
+            && !can_collapse_topological_scaled(ws, u as usize, v as usize, pos, area2)
+        {
+            continue;
+        }
+        ws.edges[ei] = (u, v);
+        ws.edge_cost[ei] = cost;
+        ws.edge_opt[ei] = pos;
+        ws.edge_err[ei] = err;
+    }
+    if ws.edge_cost[ei].is_finite() {
+        ws.heap
+            .push(Reverse((ws.edge_cost[ei].to_bits(), ei as u32)));
+    }
+}
+
 /// Exact topological Link Condition, locked-boundary half-edge guard, and scale-invariant
 /// foldover guard executed lazily when an edge pops at the top of the heap.
 pub fn can_collapse_topological_scaled(
@@ -351,12 +416,22 @@ pub fn can_collapse_topological_scaled(
     let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
     let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
 
-    // Collect canonical neighbor IDs across all wedges of `u`, plus `shared_tris` & opposite `shared_w`.
+    // A partial ring would move only some of the wedges, opening a crack.
+    if ws.wedge_next[ru[nu - 1] as usize] as usize != u
+        || ws.wedge_next[rv[nv - 1] as usize] as usize != v
+    {
+        return false;
+    }
+
+    // Count each geometric face once in the link. A second incidence with the
+    // same opposite vertex must be its reversed twin, not a third sheet.
+
     let mut u_nbs = [0u32; 64];
     let mut u_cnt = [0u8; 64];
     let mut u_deg = 0usize;
-    let mut shared_tris = 0u32;
-    let mut shared_w = [0u32; 2];
+    let mut shared_tris = 0usize;
+    let mut shared_w = [u32::MAX; 2];
+    let mut winding = [0u8; 2];
 
     for &wu in &ru[..nu] {
         for &ti_u in &ws.local_vtris[wu as usize] {
@@ -372,18 +447,34 @@ pub fn can_collapse_topological_scaled(
             ];
             let has_v = cs[0] == lc_v || cs[1] == lc_v || cs[2] == lc_v;
             if has_v {
-                if shared_tris >= 2 {
+                let k = if cs[0] == lc_u {
+                    0
+                } else if cs[1] == lc_u {
+                    1
+                } else {
+                    2
+                };
+                let (w, side) = if cs[(k + 1) % 3] == lc_v {
+                    (cs[(k + 2) % 3], 1)
+                } else {
+                    (cs[(k + 1) % 3], 2)
+                };
+                let slot = if shared_w[0] == w {
+                    0
+                } else if shared_w[1] == w {
+                    1
+                } else {
+                    if shared_tris == 2 {
+                        return false;
+                    }
+                    shared_w[shared_tris] = w;
+                    shared_tris += 1;
+                    shared_tris - 1
+                };
+                if winding[slot] & side != 0 {
                     return false;
                 }
-                let w = if cs[0] != lc_u && cs[0] != lc_v {
-                    cs[0]
-                } else if cs[1] != lc_u && cs[1] != lc_v {
-                    cs[1]
-                } else {
-                    cs[2]
-                };
-                shared_w[shared_tris as usize] = w;
-                shared_tris += 1;
+                winding[slot] |= side;
             }
             for &nb in &cs {
                 if nb == lc_u || nb == lc_v {
@@ -409,13 +500,35 @@ pub fn can_collapse_topological_scaled(
             }
         }
     }
-    if shared_tris == 0 {
+    if shared_tris == 0 || (shared_tris == 2 && (winding[0] == 3) != (winding[1] == 3)) {
+        return false;
+    }
+    let layers = if winding[0] == 3 { 2 } else { 1 };
+    if ws.local_open[u] {
+        // Never pinch the boundary across an interior chord, collapse an
+        // isolated face, or cut off a sharp corner of the perimeter.
+        if shared_tris != 1 || u_deg < 2 {
+            return false;
+        }
+        let mut other = None;
+        for k in 0..u_deg {
+            if u_cnt[k] == layers && other.replace(u_nbs[k]).is_some() {
+                return false;
+            }
+        }
+        let Some(w) = other else { return false };
+        let incoming = ws.local_pos[u] - ws.local_pos[ws.canon_head[w as usize] as usize];
+        let outgoing = ws.local_pos[v] - ws.local_pos[u];
+        if incoming.dot(outgoing) < 0.25 * incoming.length() * outgoing.length() {
+            return false;
+        }
+    } else if shared_tris != 2 {
         return false;
     }
 
     // Locked-boundary edge preservation using already-counted `u_cnt` (zero nested loops).
     if ws.local_locked[v] {
-        for &w_lc in &shared_w[..shared_tris as usize] {
+        for &w_lc in &shared_w[..shared_tris] {
             let w_head = ws.canon_head[w_lc as usize] as usize;
             if ws.local_locked[w_head] {
                 let mut uw_tris = 0u8;
@@ -425,7 +538,7 @@ pub fn can_collapse_topological_scaled(
                         break;
                     }
                 }
-                if uw_tris < 2 {
+                if uw_tris < 2 * layers {
                     return false;
                 }
             }
@@ -433,7 +546,7 @@ pub fn can_collapse_topological_scaled(
     }
 
     // Single pass over alive triangles of all wedges of `v` for strict Link Condition `|N(u) ∩ N(v)| == shared_tris`.
-    let mut common = 0u32;
+    let mut common = 0usize;
     for &wv in &rv[..nv] {
         for &ti_v in &ws.local_vtris[wv as usize] {
             let ti = ti_v as usize;
@@ -464,6 +577,9 @@ pub fn can_collapse_topological_scaled(
         return false;
     }
 
+    // The full link also contains edges. A common edge between the
+    // two opposite vertices would collapse a tetrahedron to a double face.
+    let mut has_link_edge = [false; 2];
     // Scale-invariant, `sqrt`-free normal-flip and cumulative-foldover guard across all wedges of `u` and `v`.
     for ring in [&ru[..nu], &rv[..nv]] {
         for &cw in ring {
@@ -480,6 +596,15 @@ pub fn can_collapse_topological_scaled(
                 let has_v = c0 == lc_v || c1 == lc_v || c2 == lc_v;
                 if has_u && has_v {
                     continue;
+                }
+                if shared_tris == 2
+                    && [c0, c1, c2].contains(&shared_w[0])
+                    && [c0, c1, c2].contains(&shared_w[1])
+                {
+                    has_link_edge[usize::from(has_v)] = true;
+                    if has_link_edge == [true, true] {
+                        return false;
+                    }
                 }
                 let p0 = if c0 == lc_u || c0 == lc_v {
                     p_opt
@@ -506,6 +631,13 @@ pub fn can_collapse_topological_scaled(
                     return false;
                 }
                 let orig = ws.tri_orig_fn[ti];
+                // A steep heightfield face can flip its footprint while its
+                // 3D normal still has a positive dot with the original.
+                if let Some(axis) = ws.projection_axis
+                    && cross[axis] * orig[axis] <= 0.0
+                {
+                    return false;
+                }
                 if orig.length_squared() > 0.5 && cross.dot(orig) <= 0.0 {
                     return false;
                 }

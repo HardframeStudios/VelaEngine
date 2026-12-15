@@ -30,10 +30,26 @@ pub const MESH_ROW_ATTRS: [VertexAttrSpec; 1] = [VertexAttrSpec {
     format: AttrFormat::Uint32,
 }];
 
+/// Unfiltered aliases of the same depth views used for comparison sampling.
+/// Like vis_depth_tex, load as float to keep GLSL texelFetch's vector result.
+pub fn blocker_array(binding: u32, name: &'static str) -> vela_shader::BindingSpec {
+    vela_shader::BindingSpec {
+        group: 0,
+        binding,
+        name: name.into(),
+        visibility: StageMask::FRAGMENT,
+        kind: vela_shader::BindingKind::Texture {
+            dim: vela_shader::TextureDim::D2Array,
+            sample: vela_shader::SampleKind::Float { filterable: false },
+            multisampled: false,
+        },
+    }
+}
+
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
 pub fn forward_lit_contract() -> ShaderContract {
     ShaderContract::new("forward_lit")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(672))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(960))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
         .comparison_sampler(0, 2, "shadow_sampler", StageMask::FRAGMENT)
         .texture_2d(0, 3, "gtao_tex", StageMask::FRAGMENT, true)
@@ -43,6 +59,8 @@ pub fn forward_lit_contract() -> ShaderContract {
         .storage_ro(0, 7, "cell_headers", StageMask::FRAGMENT, Some(8))
         .storage_ro(0, 8, "cell_indices", StageMask::FRAGMENT, Some(4))
         .depth_texture_2d_array(0, 9, "static_shadow_array", StageMask::FRAGMENT)
+        .with_binding(blocker_array(16, "active_blockers"))
+        .with_binding(blocker_array(17, "static_blockers"))
         .uniform(0, 10, "fog_u", StageMask::FRAGMENT, Some(256))
         .storage_ro(0, 11, "lfv_instances", StageMask::FRAGMENT, Some(112))
         .storage_ro(0, 12, "lfv_tiles", StageMask::FRAGMENT, Some(4))
@@ -263,7 +281,7 @@ pub fn light_grid_contract() -> ShaderContract {
 /// Contract for `src/shaders/god_rays.glsl` (Implementation 4: half-res CSM & local light shafts).
 pub fn god_rays_contract() -> ShaderContract {
     ShaderContract::new("god_rays")
-        .uniform(0, 0, "gr", StageMask::COMPUTE, Some(512))
+        .uniform(0, 0, "gr", StageMask::COMPUTE, Some(768))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
         .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
         .comparison_sampler(0, 3, "shadow_sampler", StageMask::COMPUTE)
@@ -279,19 +297,18 @@ pub fn god_rays_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256))
         .compute_entry("god_rays_cs", [8, 8, 1])
 }
 
 /// Contract for `src/shaders/froxel_scatter.glsl` (Implementation 5 Pass 1: 3D froxel scattering).
 pub fn froxel_scatter_contract() -> ShaderContract {
     ShaderContract::new("froxel_scatter")
-        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(720))
+        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(976))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
         .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
         .comparison_sampler(0, 3, "shadow_sampler", StageMask::COMPUTE)
         .texture_2d(0, 4, "hiz_pyramid", StageMask::COMPUTE, false)
-        .texture_3d(0, 5, "history_tex", StageMask::COMPUTE, true)
-        .sampler(0, 6, "linear_sampler", StageMask::COMPUTE)
         .storage_ro(0, 7, "lights", StageMask::COMPUTE, Some(64))
         .storage_ro(0, 8, "cell_headers", StageMask::COMPUTE, Some(8))
         .storage_ro(0, 9, "cell_indices", StageMask::COMPUTE, Some(4))
@@ -305,18 +322,29 @@ pub fn froxel_scatter_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256))
         .compute_entry("froxel_scatter_cs", [4, 4, 4])
 }
 
 /// Contract for `src/shaders/froxel_integrate.glsl` (Implementation 5 Pass 2: Hillaire slice march).
 pub fn froxel_integrate_contract() -> ShaderContract {
     ShaderContract::new("froxel_integrate")
-        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(720))
+        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(976))
         .texture_3d(0, 1, "scatter_in", StageMask::COMPUTE, false)
         .storage_texture_3d(
             0,
             2,
             "integrated_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .texture_3d(0, 3, "history_tex", StageMask::COMPUTE, true)
+        .sampler(0, 4, "linear_sampler", StageMask::COMPUTE)
+        .storage_texture_3d(
+            0,
+            5,
+            "history_out",
             StageMask::COMPUTE,
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,

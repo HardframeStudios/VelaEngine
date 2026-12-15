@@ -2,7 +2,7 @@
 //! texel-grid origin snapping, and 4-wide SIMD shared-basis light-box culling.
 
 use crate::CameraSliceInput;
-use glam::{Affine3A, Mat3, Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec3, Vec4};
 
 pub const MAX_CASCADES: usize = 4;
 
@@ -26,7 +26,8 @@ pub struct CascadeConfig {
     pub texel_normal_bias: f32,
     /// Receiver depth bias expressed in shadow texels (converted per-cascade to NDC).
     pub receiver_depth_bias: f32,
-    /// Filter width multiplier in shadow texels (`<= 1.15`: 4-tap 3x3 tent, `> 1.15`: 9-tap 5x5 tent).
+    /// Maximum PCSS search/filter radius in near-layer texels. Zero selects hard
+    /// (bilinear comparison) shadows. Actual width follows sun size and blocker distance.
     pub pcf_radius_texels: f32,
     /// Minimum caster world extent (in cascade texels) required in far cascades (`c >= 2`).
     pub min_far_caster_texels: f32,
@@ -46,14 +47,23 @@ impl Default for CascadeConfig {
             normal_bias: 0.0032,
             texel_normal_bias: 1.35,
             receiver_depth_bias: 1.5,
-            pcf_radius_texels: 1.4,
+            pcf_radius_texels: 256.0,
             min_far_caster_texels: 0.5,
             receiver_culling: true,
         }
     }
 }
 
-/// Shadow LOD error threshold in cascade texels, scaling smoothly within the 5x5 PCF tent footprint.
+impl CascadeConfig {
+    /// Limit even very wide light sources to an eighth of the layer width.
+    /// Both the receiver sweep and shader use this exact upper bound.
+    pub fn filter_radius(&self) -> f32 {
+        self.pcf_radius_texels
+            .clamp(0., self.shadow_size as f32 / 8.)
+    }
+}
+
+/// Shadow LOD error threshold in cascade texels.
 #[inline]
 pub fn cascade_lod_texels(cascade_idx: usize) -> f32 {
     1.5 + 0.5 * (cascade_idx as f32)
@@ -123,9 +133,22 @@ impl Default for CascadeSlice {
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeSet {
     pub count: usize,
+    /// Pinned static pages (combined layers when caching is disabled). Each
+    /// static hit keeps the basis with which that particular page was drawn.
     pub slices: [CascadeSlice; MAX_CASCADES],
+    /// Live unpadded fit for transient casters. Never overwritten by the cache.
+    pub movable_slices: [CascadeSlice; MAX_CASCADES],
+    /// Live basis and SIMD bounds describe movable_slices, not pinned pages.
     pub basis: Mat3,
     pub simd: CascadeBoundsSimd,
+}
+
+impl CascadeSet {
+    /// A single world-space cap avoids a step at the split even if the light
+    /// is wide enough that the physical search would saturate the budget.
+    pub fn filter_radius_world(&self, cfg: &CascadeConfig) -> f32 {
+        cfg.filter_radius() * self.movable_slices[0].texel_size
+    }
 }
 
 /// Closed-form O(1) geometric split cumulative fraction in `[0, 1]`.
@@ -225,12 +248,9 @@ pub fn snap_cascade_to_texel_grid(
     let texel_size = (2.0 * radius) / shadow_size.max(1) as f32;
     let step_xy = texel_size * snap_texels.max(1) as f32;
     let step_z = (texel_size * 16.0).max(0.25);
-    let ls = basis.transpose() * world_center;
-    let snapped_ls = Vec3::new(
-        (ls.x / step_xy).round() * step_xy,
-        (ls.y / step_xy).round() * step_xy,
-        (ls.z / step_z).round() * step_z,
-    );
+    let ls = basis.as_dmat3().transpose() * world_center.as_dvec3();
+    let snap = |value: f64, step: f32| ((value / f64::from(step)).round() * f64::from(step)) as f32;
+    let snapped_ls = Vec3::new(snap(ls.x, step_xy), snap(ls.y, step_xy), snap(ls.z, step_z));
     (basis * snapped_ls, snapped_ls, texel_size)
 }
 
@@ -262,21 +282,21 @@ pub fn build_snapped_slice(
         params.shadow_size,
         params.snap_texels,
     );
-    let sun_dir = params.basis.z_axis;
     let back = params.caster_back_distance.max(radius * 2.0);
     let step_z = (texel_size * 16.0).max(0.25);
-    let near = 0.05_f32;
-    let far = 2.0 * radius + back + near + step_z;
-    let eye_light = snapped_center + sun_dir * (radius + back + near + 0.5 * step_z);
-    let view = Mat4::from(Affine3A::from_mat3_translation(params.basis, eye_light).inverse());
-    let inv_span = 1.0 / (far - near);
-    let proj = Mat4::from_cols(
-        Vec4::new(1.0 / radius, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, 1.0 / radius, 0.0, 0.0),
-        Vec4::new(0.0, 0.0, inv_span, 0.0),
-        Vec4::new(0.0, 0.0, far * inv_span, 1.0),
-    );
-    let clip = proj * view;
+    let min_z_ls = center_ls.z - radius - 0.5 * step_z;
+    let inv_span = (2.0 * radius + back + step_z).recip();
+    // Orthonormal light basis: use the transpose directly, avoiding the
+    // inverse of a distant world-space eye. Form XY translations from integer
+    // texel indices so even large translations advance by whole grid cells.
+    let origin = (center_ls / texel_size).round() * (-2.0 / params.shadow_size.max(1) as f32);
+    let clip = Mat4::from_cols(
+        (params.basis.x_axis / radius).extend(origin.x),
+        (params.basis.y_axis / radius).extend(origin.y),
+        (params.basis.z_axis * inv_span).extend(-min_z_ls * inv_span),
+        Vec4::W,
+    )
+    .transpose();
     let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
     let planes = [w + x, w - x, w + y, w - y, z, w - z];
     CascadeSlice {
@@ -292,12 +312,16 @@ pub fn build_snapped_slice(
         raw_far,
         fade_plane,
         fade_length,
-        min_z_ls: center_ls.z - radius - 0.5 * step_z,
+        min_z_ls,
         max_z_ls: center_ls.z + radius + back + 0.5 * step_z,
     }
 }
 
 /// Build all active directional cascades for a camera and sun direction.
+///
+/// GPU vertex positions are still f32. For fine near-field shadows beyond
+/// roughly 250 m from the origin, use WorldPos anchors and Scene::rebase_origin
+/// (e.g. 256 m cells) before view extraction, including camera and casters.
 pub fn build_cascades(
     cam: &CameraSliceInput,
     sun_direction: Vec3,
@@ -347,6 +371,7 @@ pub fn build_cascades(
     CascadeSet {
         count,
         slices,
+        movable_slices: slices,
         basis,
         simd,
     }

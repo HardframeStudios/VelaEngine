@@ -67,8 +67,14 @@ vec4 load_clip_pos_q(Instance inst, uint qoff, vec3 origin, float q, uint local_
 }
 
 vec4 load_clip_pos_raw(Instance inst, uint vert_off, uint local_v) {
-    uint gv = cluster_verts[vert_off + local_v] * 6u;
-    vec3 vp = vec3(pool_verts[gv], pool_verts[gv + 1u], pool_verts[gv + 2u]);
+    vec3 vp;
+    if ((vert_off & 0x40000000u) != 0u) {
+        uint pv = (vert_off & 0x3FFFFFFFu) + local_v * 6u;
+        vp = uintBitsToFloat(uvec3(cluster_verts[pv], cluster_verts[pv + 1u], cluster_verts[pv + 2u]));
+    } else {
+        uint gv = cluster_verts[vert_off + local_v] * 6u;
+        vp = vec3(pool_verts[gv], pool_verts[gv + 1u], pool_verts[gv + 2u]);
+    }
     vec4 p4 = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     return params.clip * vec4(world, 1.0);

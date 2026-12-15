@@ -183,6 +183,18 @@ impl Stream {
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
+        input: StreamInput<'_>,
+        pool: &mut GeometryPool,
+    ) -> Result<(), BufferTooLarge> {
+        self.upload_with_culling(device, queue, input, pool, true)
+    }
+
+    /// Disable GPU cluster jobs for renderers which only issue indexed draws,
+    /// even if the input list was extracted for a GPU-culling renderer.
+    pub fn upload_with_culling(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
         StreamInput {
             rows,
             batches,
@@ -190,6 +202,7 @@ impl Stream {
             boxes,
         }: StreamInput<'_>,
         pool: &mut GeometryPool,
+        gpu_culling: bool,
     ) -> Result<(), BufferTooLarge> {
         self.draws.clear();
         self.draw_bounds.clear();
@@ -241,26 +254,25 @@ impl Stream {
         if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, bytes);
         }
-        let supports_indirect = device
-            .features()
-            .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        let gpu_culling = gpu_culling
+            && device
+                .features()
+                .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         for batch in batches {
-            pool.ensure(device, queue, &batch.geometry)?;
             let key = batch.geometry.key();
             let bounds = batch.geometry.bounds();
             let local_bounds = (bounds.center.to_array(), bounds.half_size.to_array());
             self.keys.push(key);
-            if batch.clustered > 0 && clusters.is_empty() && !supports_indirect {
-                if !batch.instances.is_empty() {
-                    self.draws.push(Draw {
-                        key,
-                        instances: batch.instances.clone(),
-                    });
-                    self.draw_bounds.push(local_bounds);
-                }
-                continue;
+            let gpu_tail = batch.clustered > 0 && clusters.is_empty();
+            let mut whole = batch.instances.clone();
+            if !gpu_tail || gpu_culling {
+                whole.end -= batch.clustered;
             }
-            let whole = batch.instances.start..batch.instances.end - batch.clustered;
+            // Some instances of one geometry can disable clustering while others
+            // use the DAG. CPU cluster runs also read the indexed representation.
+            if !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty()) {
+                pool.ensure_base(device, queue, &batch.geometry)?;
+            }
             if !whole.is_empty() {
                 self.draws.push(Draw {
                     key,
@@ -268,7 +280,8 @@ impl Stream {
                 });
                 self.draw_bounds.push(local_bounds);
             }
-            if batch.clustered > 0 && clusters.is_empty() {
+            if gpu_tail && gpu_culling {
+                pool.ensure(device, queue, &batch.geometry)?;
                 let tail = whole.end..batch.instances.end;
                 self.clustered_instances.reserve(tail.len());
                 for idx in tail {
@@ -381,7 +394,13 @@ impl Stream {
                                 ((d - wr).max(0.), d + 2. * wr)
                             };
                             let (lo, hi) = (min * 0.98 * inv_sl, max * 1.02 * inv_sl);
-                            if hint.lod_fade > 0. {
+                            if hint.is_ortho {
+                                dag.orthographic_cut_bound(
+                                    lo,
+                                    hi * (1. + 2. * hint.lod_fade),
+                                    hint.immediate,
+                                )
+                            } else if hint.lod_fade > 0. {
                                 dag.upper_bound_band(
                                     lo,
                                     hi * (1. + 2. * hint.lod_fade),

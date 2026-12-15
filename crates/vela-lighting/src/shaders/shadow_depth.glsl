@@ -91,6 +91,9 @@ void main() {
         float dy = float((w0 >> 21u) | ((w1 & 0x3FFu) << 11u));
         float dz = float((w1 >> 10u) & 0x1FFFFFu);
         vp = fma(vec3(dx, dy, dz), vec3(q), vec3(ox, oy, oz));
+    } else if ((vis.y & 0x40000000u) != 0u) {
+        uint pv = (vis.y & 0x3FFFFFFFu) + local_v * 6u;
+        vp = uintBitsToFloat(uvec3(v_cluster_verts[pv], v_cluster_verts[pv + 1u], v_cluster_verts[pv + 2u]));
     } else {
         uint gv = v_cluster_verts[vis.y + local_v] * 6u;
         vp = vec3(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);

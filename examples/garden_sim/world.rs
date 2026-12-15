@@ -121,7 +121,7 @@ pub fn sun_from_angles(azimuth: f32, elevation: f32) -> SunLight {
         radiance: Vec3::new(10.2, 5.25, 1.87),
         sky: Vec3::new(0.204, 0.267, 0.338),
         ground: Vec3::new(0.097, 0.072, 0.048),
-        source_radius: 1.25,
+        source_radius: 0.021,
     }
 }
 

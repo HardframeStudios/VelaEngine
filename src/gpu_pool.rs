@@ -31,7 +31,8 @@ pub struct GpuClusterMeta {
     /// Low half: ceil-rounded `f16` half depth. High half: dense meshlet counts
     /// (`triangles - 1` in 7 bits, vertex count in 9 bits).
     pub half_z_tris_flags: u32,
-    /// Offset into [`GeometryPool::cluster_verts`] (stores global pool vertex indices).
+    /// Word offset into [`GeometryPool::cluster_verts`]. The top two bits distinguish
+    /// quantized DAG vertices, full DAG vertices and untagged flat pool indices.
     pub vert_offset: u32,
     /// Offset into [`GeometryPool::cluster_tris`] (stores packed 3x9-bit local triangle indices).
     pub tri_offset: u32,
@@ -125,8 +126,9 @@ impl RangeFreeList {
     }
 }
 
-/// Where one geometry lives in the pool.
-#[derive(Clone, Debug)]
+/// Where one geometry lives in the pool. DAG pages and indexed ranges are
+/// independent: `index_count == 0` until a draw actually needs the base mesh.
+#[derive(Clone, Debug, Default)]
 pub struct Slot {
     /// Keeps the allocation behind the key from being reused while pooled.
     pub owner: Weak<Data>,
@@ -205,6 +207,8 @@ pub struct GeometryPool {
 impl GeometryPool {
     pub const VERTEX_BYTES: u64 = size_of::<Vertex>() as u64;
     pub const CLUSTER_BYTES: u64 = size_of::<GpuClusterMeta>() as u64;
+    /// Leave the two high bits of every cluster vertex offset available for format tags.
+    pub const MAX_CLUSTER_VERT_WORDS: u64 = crate::dag::FULL_VERT_FLAG as u64;
 
     pub fn new(device: &w::Device) -> Self {
         Self::with_capacity(device, 4096, 16_384)
@@ -449,19 +453,23 @@ impl GeometryPool {
         if vertices > self.vertex_capacity {
             self.vertex_capacity = vertices.next_power_of_two().min(max_vertices);
             let next = Self::vertex_buffer(device, self.vertex_capacity);
-            encoder.copy_buffer_to_buffer(
-                &self.vertices,
-                0,
-                &next,
-                0,
-                self.vertex_len * Self::VERTEX_BYTES,
-            );
+            if self.vertex_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.vertices,
+                    0,
+                    &next,
+                    0,
+                    self.vertex_len * Self::VERTEX_BYTES,
+                );
+            }
             self.vertices = next;
         }
         if indices > self.index_capacity {
             self.index_capacity = indices.next_power_of_two().min(max_indices);
             let next = Self::index_buffer(device, self.index_capacity);
-            encoder.copy_buffer_to_buffer(&self.indices, 0, &next, 0, self.index_len * 4);
+            if self.index_len > 0 {
+                encoder.copy_buffer_to_buffer(&self.indices, 0, &next, 0, self.index_len * 4);
+            }
             self.indices = next;
         }
         queue.submit([encoder.finish()]);
@@ -469,78 +477,116 @@ impl GeometryPool {
         true
     }
 
-    /// Upload a geometry once. Tries free-list hole reuse and bump allocation before repacking.
+    /// Pool the geometry for GPU cluster culling. DAGs need only their streamed
+    /// payload; call [`Self::ensure_base`] for indexed draws of the same key.
     pub fn ensure(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
         g: &Geometry,
     ) -> Result<(), BufferTooLarge> {
-        let key = g.key();
-        if self
-            .slots
-            .get(&key)
-            .is_some_and(|slot| slot.owner.strong_count() > 0)
-        {
+        if g.dag().is_none() {
+            return self.ensure_base(device, queue, g);
+        }
+        if self.slot(g.key()).is_some_and(|s| s.dag_group_count > 0) {
+            return Ok(());
+        }
+        self.write(device, queue, g)
+    }
+
+    /// Request the indexed representation for whole meshes or CPU cluster runs.
+    /// A fallback-only DAG does not consume any streaming budget.
+    pub fn ensure_base(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+    ) -> Result<(), BufferTooLarge> {
+        if self.slot(g.key()).is_some_and(|s| s.index_count > 0) {
             return Ok(());
         }
         let (v_need, i_need) = (g.vertices().len() as u64, g.indices().len() as u64);
-        let has_dag = g.dag().is_some();
-        let (c_need, cv_need, ct_need) = if has_dag {
-            (0, 0, 0)
-        } else {
-            g.clusters().map_or((0, 0, 0), |c| {
-                (
-                    c.gpu_clusters.len() as u64,
-                    c.local_verts.len() as u64,
-                    c.local_tris.len() as u64,
-                )
-            })
-        };
+        let (c_need, cv_need, ct_need) =
+            g.clusters()
+                .filter(|c| c.dag.is_none())
+                .map_or((0, 0, 0), |c| {
+                    (
+                        c.gpu_clusters.len() as u64,
+                        c.local_verts.len() as u64,
+                        c.local_tris.len() as u64,
+                    )
+                });
 
         let can_fit = |free: &RangeFreeList, cursor: u64, cap: u64, len: u64| {
             len == 0 || cursor + len <= cap || free.ranges.iter().any(|&[_, avail]| avail >= len)
         };
-        if !can_fit(
+        let base_fits = can_fit(
             &self.free_vertices,
             self.vertex_len,
             self.vertex_capacity,
             v_need,
-        ) || !can_fit(
+        ) && can_fit(
             &self.free_indices,
             self.index_len,
             self.index_capacity,
             i_need,
-        ) || !can_fit(
-            &self.free_clusters,
-            self.cluster_len,
-            self.cluster_capacity,
-            c_need,
-        ) || !can_fit(
-            &self.free_cluster_verts,
-            self.cluster_vert_len,
-            self.cluster_vert_capacity,
-            cv_need,
-        ) || !can_fit(
-            &self.free_cluster_tris,
-            self.cluster_tri_len,
-            self.cluster_tri_capacity,
-            ct_need,
-        ) {
-            let grew = c_need == 0
-                && matches!(self.policy, StreamingPolicy::Budgeted { .. })
+        );
+        let cluster_fits = |meta, verts, tris| {
+            can_fit(&self.free_clusters, self.cluster_len, meta, c_need)
+                && can_fit(
+                    &self.free_cluster_verts,
+                    self.cluster_vert_len,
+                    verts,
+                    cv_need,
+                )
+                && can_fit(&self.free_cluster_tris, self.cluster_tri_len, tris, ct_need)
+        };
+        if !base_fits
+            || !cluster_fits(
+                self.cluster_capacity,
+                self.cluster_vert_capacity,
+                self.cluster_tri_capacity,
+            )
+        {
+            // Flat meshlets can grow their own buffers in-place via alloc_cluster_*.
+            // Prefer that to throwing away streamed refinements and pending feedback.
+            let limit = Self::storage_limit(device);
+            let preserve = matches!(self.policy, StreamingPolicy::Budgeted { .. })
                 && !self.streamer.assets.is_empty()
-                && self.grow_base_buffers(device, queue, v_need, i_need);
-            if !grew {
+                && cluster_fits(
+                    limit / Self::CLUSTER_BYTES,
+                    (limit / 4).min(Self::MAX_CLUSTER_VERT_WORDS),
+                    (limit / 4).min(1 << 31),
+                )
+                && (base_fits || self.grow_base_buffers(device, queue, v_need, i_need));
+            if !preserve {
                 self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
             }
         }
-        self.write(device, queue, g)?;
+        self.write_base(device, queue, g)
+    }
+
+    /// Write the default representation, preserving any existing fallback ranges.
+    pub fn write(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+    ) -> Result<(), BufferTooLarge> {
+        let Some(dag) = g.clusters().and_then(|c| c.dag.as_ref()) else {
+            return self.write_base(device, queue, g);
+        };
+        let mut slot = self.slot(g.key()).cloned().unwrap_or_default();
+        if slot.dag_group_count == 0 {
+            slot.owner = Arc::downgrade(&g.0);
+            self.upload_dag_for_slot(device, queue, g, dag, &mut slot)?;
+            self.slots.insert(g.key(), slot);
+        }
         Ok(())
     }
 
-    /// Allocate ranges (free-list first, then bump cursor) and write one geometry.
-    pub fn write(
+    /// Allocate indexed ranges and optional flat meshlet data after capacity checks.
+    pub fn write_base(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
@@ -642,33 +688,20 @@ impl GeometryPool {
             (ct_off, ct_cnt) = (cto as u32, ctn as u32);
         }
 
-        let mut slot = Slot {
-            owner: Arc::downgrade(&g.0),
-            base_vertex: base_vertex as u32,
-            first_index: first_index as u32,
-            vertex_count: v_len as u32,
-            index_count: i_len as u32,
-            cluster_offset: c_off,
-            cluster_count: c_cnt,
-            cluster_vert_offset: cv_off,
-            cluster_vert_count: cv_cnt,
-            cluster_tri_offset: ct_off,
-            cluster_tri_count: ct_cnt,
-            dag_tile_offset: 0,
-            dag_tile_count: 0,
-            dag_group_offset: 0,
-            dag_group_count: 0,
-            residency_offset: 0,
-            root_cluster_global: 0,
-            dag_leaf_clusters: 0,
-            dag_leaf_tris: 0,
-        };
-        if let Some(clusters) = g.clusters()
-            && let Some(dag) = &clusters.dag
-        {
-            self.upload_dag_for_slot(device, queue, g, dag, &mut slot)?;
-        }
-        self.slots.insert(g.key(), slot);
+        // A repack during capacity checks may have moved this DAG. Update the
+        // current slot without registering a second copy of its streaming groups.
+        let slot = self.slots.entry(g.key()).or_default();
+        slot.owner = Arc::downgrade(&g.0);
+        slot.base_vertex = base_vertex as u32;
+        slot.first_index = first_index as u32;
+        slot.vertex_count = v_len as u32;
+        slot.index_count = i_len as u32;
+        slot.cluster_offset = c_off;
+        slot.cluster_count = c_cnt;
+        slot.cluster_vert_offset = cv_off;
+        slot.cluster_vert_count = cv_cnt;
+        slot.cluster_tri_offset = ct_off;
+        slot.cluster_tri_count = ct_cnt;
         Ok(())
     }
 
@@ -679,39 +712,31 @@ impl GeometryPool {
         queue: &w::Queue,
         extra: [u64; 5],
     ) -> Result<(), BufferTooLarge> {
-        let live: Vec<Geometry> = self
-            .slots
-            .values()
-            .filter_map(|slot| slot.owner.upgrade().map(Geometry))
-            .collect();
+        let mut live = Vec::with_capacity(self.slots.len());
         let mut need = extra;
-        for g in &live {
-            need[0] += g.vertices().len() as u64;
-            need[1] += g.indices().len() as u64;
-            if let Some(c) = g.clusters() {
-                if let Some(dag) = &c.dag {
-                    match self.policy {
-                        StreamingPolicy::Immediate => {
-                            for grp in &dag.groups {
-                                need[2] += u64::from(grp.cluster_count);
-                                need[3] += u64::from(grp.vert_word_count);
-                                need[4] += u64::from(grp.tri_count);
-                            }
-                        }
-                        StreamingPolicy::Budgeted { .. } => {
-                            if let Some(root) = dag.groups.first() {
-                                need[2] += u64::from(root.cluster_count);
-                                need[3] += u64::from(root.vert_word_count);
-                                need[4] += u64::from(root.tri_count);
-                            }
-                        }
-                    }
-                } else {
-                    need[2] += c.gpu_clusters.len() as u64;
-                    need[3] += c.local_verts.len() as u64;
-                    need[4] += c.local_tris.len() as u64;
+        for slot in self.slots.values() {
+            let Some(owner) = slot.owner.upgrade() else {
+                continue;
+            };
+            let g = Geometry(owner);
+            // Count only resident representations. In particular a CPU-only DAG
+            // has base ranges but no pages, and a GPU-only DAG has the reverse.
+            need[0] += u64::from(slot.vertex_count);
+            need[1] += u64::from(slot.index_count);
+            need[2] += u64::from(slot.cluster_count);
+            need[3] += u64::from(slot.cluster_vert_count);
+            need[4] += u64::from(slot.cluster_tri_count);
+            if slot.dag_group_count > 0
+                && let Some(dag) = g.dag()
+            {
+                let upload_count = self.policy.initial_group_count(dag);
+                for grp in dag.groups.iter().take(upload_count) {
+                    need[2] += u64::from(grp.cluster_count);
+                    need[3] += u64::from(grp.vert_word_count);
+                    need[4] += u64::from(grp.tri_count);
                 }
             }
+            live.push((g, slot.index_count > 0, slot.dag_group_count > 0));
         }
         let limit = Self::storage_limit(device);
         let bytes = [
@@ -733,6 +758,12 @@ impl GeometryPool {
                 .unwrap_or(limit / elem_bytes)
                 .min(limit / elem_bytes)
         };
+        if need[3] > Self::MAX_CLUSTER_VERT_WORDS {
+            return Err(BufferTooLarge {
+                required: need[3] * 4,
+                limit: Self::MAX_CLUSTER_VERT_WORDS * 4,
+            });
+        }
         if need[0] > self.vertex_capacity {
             self.vertex_capacity = grow(need[0], Self::VERTEX_BYTES);
             self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
@@ -782,8 +813,13 @@ impl GeometryPool {
         self.dag_vec4_len = 0;
         self.residency_len = 0;
         self.generation += 1;
-        for g in &live {
-            self.write(device, queue, g)?;
+        for (g, base, dag) in live {
+            if base {
+                self.write_base(device, queue, &g)?;
+            }
+            if dag {
+                self.write(device, queue, &g)?;
+            }
         }
         Ok(())
     }

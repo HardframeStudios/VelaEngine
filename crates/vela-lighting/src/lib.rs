@@ -187,8 +187,21 @@ pub struct SunLight {
     pub radiance: Vec3,
     pub sky: Vec3,
     pub ground: Vec3,
-    /// Angular penumbra spread scale for soft shadow filtering.
+    /// Angular radius in radians (Earth's sun ≈ 0.00465). A positive visible
+    /// solar disk radius overrides this so the sky and shadows agree.
     pub source_radius: f32,
+}
+
+impl SunLight {
+    /// Effective angular radius in radians, with the same bound as volumetric shafts.
+    pub fn angular_radius(&self, disk_radius: f32) -> f32 {
+        let radius = if disk_radius > 0. {
+            disk_radius
+        } else {
+            self.source_radius
+        };
+        radius.clamp(0., 0.1)
+    }
 }
 
 impl Default for SunLight {
@@ -198,7 +211,7 @@ impl Default for SunLight {
             radiance: Vec3::new(4.2, 3.7, 3.2),
             sky: Vec3::new(0.32, 0.46, 0.72),
             ground: Vec3::new(0.14, 0.10, 0.08),
-            source_radius: 1.0,
+            source_radius: 0.00465,
         }
     }
 }

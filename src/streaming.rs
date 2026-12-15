@@ -3,7 +3,7 @@
 //! and multi-chunk virtual buffer slabs.
 
 use crate::{
-    dag::{ClusterDag, INVALID_GROUP, QUANTIZED_VERT_FLAG, RESIDENT_GROUP_FLAG},
+    dag::{ClusterDag, FULL_VERT_FLAG, INVALID_GROUP, QUANTIZED_VERT_FLAG, RESIDENT_GROUP_FLAG},
     geometry::Data,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, RangeFreeList, wgpu as w},
 };
@@ -18,12 +18,22 @@ pub enum StreamingPolicy {
     /// Upload all DAG groups eagerly on `GeometryPool::ensure` (zero warmup latency; default).
     #[default]
     Immediate,
-    /// Pin only the 1-cluster root group on `ensure`; stream finer groups on GPU demand
+    /// Pin only the complete terminal cut on `ensure`; stream finer groups on GPU demand
     /// within `upload_bytes_per_frame` and evict coldest leaf groups above `max_resident_bytes`.
     Budgeted {
         upload_bytes_per_frame: u64,
         max_resident_bytes: u64,
     },
+}
+
+impl StreamingPolicy {
+    /// Number of leading pages to reserve and upload on first use or compaction.
+    pub fn initial_group_count(self, dag: &ClusterDag) -> usize {
+        match self {
+            Self::Immediate => dag.groups.len(),
+            Self::Budgeted { .. } => dag.pinned_group_count(),
+        }
+    }
 }
 
 /// Live streaming and residency counters exposed to DevTools, HUDs, and integration tests.
@@ -224,7 +234,12 @@ impl VirtualStreamer {
     pub fn rank_leaves(&mut self) {
         self.evict_scratch.clear();
         for (ai, asset) in self.assets.iter().enumerate() {
-            for (gid, alloc) in asset.groups.iter().enumerate().skip(1) {
+            for (gid, alloc) in asset
+                .groups
+                .iter()
+                .enumerate()
+                .skip(asset.dag.pinned_group_count())
+            {
                 if !alloc.resident
                     || alloc.active_child_refs != 0
                     || alloc.priority == 0 && alloc.last_used_frame == self.frame_counter
@@ -379,7 +394,7 @@ pub fn upload_dag_group(
     let v_off = pool.alloc_cluster_vert_range(device, queue, v_cnt)?;
     let t_off = pool.alloc_cluster_tri_range(device, queue, t_cnt)?;
 
-    // Upload quantized/local vertex words and packed triangles for this group.
+    // Upload self-contained vertex words and packed triangles for this group.
     let vw_s = g.vert_word_offset as usize;
     let vw_e = vw_s + g.vert_word_count as usize;
     if vw_s < vw_e {
@@ -409,8 +424,12 @@ pub fn upload_dag_group(
             crate::simd::f32_to_f16_ceil_x4([dc.half[0], dc.half[1], dc.half[2], 0.0]);
         let rel_v = dc.vert_word_offset - g.vert_word_offset;
         let rel_t = dc.tri_offset - g.tri_offset;
-        let vert_off_u =
-            (v_off as u32 + rel_v) | if dc.quantized { QUANTIZED_VERT_FLAG } else { 0 };
+        let format = if dc.quantized {
+            QUANTIZED_VERT_FLAG
+        } else {
+            FULL_VERT_FLAG
+        };
+        let vert_off_u = (v_off as u32 + rel_v) | format;
         let tri_off_u = t_off as u32 + rel_t;
         let gen_err = if dc.generating_group != INVALID_GROUP {
             dag.groups[dc.generating_group as usize].error
@@ -464,7 +483,7 @@ pub fn upload_dag_group(
     })
 }
 
-/// Evict one leaf-most resident group (`active_child_refs == 0 && local_gid != 0`),
+/// Evict one unpinned resident leaf (`active_child_refs == 0`),
 /// writing `0u` to `group_residency` and returning its ranges to [`GeometryPool`]'s free-lists.
 pub fn evict_dag_group(
     pool: &mut GeometryPool,

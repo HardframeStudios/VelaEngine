@@ -44,7 +44,7 @@ pub struct LightingPipeline {
     pub bound_instances: u64,
     /// Bytes written to the instance buffer during the last `prepare`.
     pub uploaded_bytes: u64,
-    /// Reserve the full submitted DAG leaf cut for each pass, within device limits.
+    /// Reserve the full conservative DAG cut bound for each pass, within device limits.
     /// Useful for dense instancing where fixed scratch budgets can truncate draws.
     pub reserve_dag_leaves: bool,
     pub color: Stream,
@@ -366,7 +366,15 @@ impl LightingPipeline {
         } else {
             0.05
         };
-        let main_lod_scale = (extent[1].max(1) as f32 * 0.5 * proj.y_axis.y.abs()) / eff_lod_px;
+        let lod_fade = if view.lod_pixels > 0. {
+            view.fade_width()
+        } else {
+            0.
+        };
+        let main_lod_scale = crate::view::lod::dag_demand_scale(
+            (extent[1].max(1) as f32 * 0.5 * proj.y_axis.y.abs()) / eff_lod_px,
+            lod_fade,
+        );
         let main_eye = view.parallel().map_or_else(|| view.eye(), |d| -d);
         let immediate = matches!(
             gpu.pool.policy,
@@ -376,11 +384,7 @@ impl LightingPipeline {
         let main_hint = crate::gpu::DagCameraHint {
             eye: main_eye,
             lod_scale: main_lod_scale,
-            lod_fade: if view.lod_pixels > 0. {
-                view.fade_width()
-            } else {
-                0.
-            },
+            lod_fade,
             is_ortho: view.parallel().is_some(),
             immediate,
             instances: &view.table.instances,

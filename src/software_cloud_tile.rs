@@ -42,7 +42,8 @@ impl Default for TileScratch {
 ///
 /// # Safety
 /// `canvas.depth` must be valid for reads and writes of `ctx.width * ctx.height`
-/// floats and `canvas.pixels` for three bytes per texel, with `canvas.width ==
+/// floats, `canvas.hdr` (when present) for that many Vec3s and `canvas.pixels`
+/// for three bytes per texel, with `canvas.width ==
 /// ctx.width` and `tid < ctx.tiles_x * ctx.tiles_y`. No other thread may access
 /// the texels of tile `tid` during the call.
 pub unsafe fn rasterize_tile(
@@ -363,6 +364,14 @@ pub unsafe fn rasterize_tile(
                 let vis = ctx
                     .shadow
                     .map_or(1.0, |sm| sm.visibility(p_world, n.dot(ctx.light.direction)));
+                if let Some(hdr) = canvas.hdr {
+                    let rgb = super::simd_tile::shade_cloud_hdr(s, n, v, ctx.light, vis);
+                    // SAFETY: HDR covers all pixels and this tile exclusively owns `dst`.
+                    unsafe {
+                        *hdr.add(dst) = rgb + glow;
+                    }
+                    continue;
+                }
                 let mut rgb = shade_cloud(s, n, v, ctx.light, vis);
                 if glow.length_squared() > 1e-6 {
                     let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))
@@ -373,6 +382,11 @@ pub unsafe fn rasterize_tile(
                 // SAFETY: `dst * 3 .. dst * 3 + 3` is inside tile `tid`'s exclusive pixel rectangle.
                 unsafe {
                     std::ptr::copy_nonoverlapping(out_rgb.as_ptr(), canvas.pixels.add(dst * 3), 3);
+                }
+            } else if let Some(hdr) = canvas.hdr {
+                // SAFETY: HDR covers all pixels and this tile exclusively owns `dst`.
+                unsafe {
+                    *hdr.add(dst) += glow;
                 }
             } else {
                 let g_tone = (glow * (glow * 2.51 + Vec3::splat(0.03)))

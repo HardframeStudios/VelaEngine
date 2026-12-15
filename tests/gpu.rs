@@ -1179,7 +1179,13 @@ fn shadow_only_lod_blends_on_the_receiver_and_survives_cache_hits() -> Result<()
         pipe.settings.clustered_shadows = clustered;
         scene.get_mut::<Mesh>(id).context("caster")?.static_caster = fixed;
         pipe.render(&queue, &mut scene, cam, &view)?;
-        let budget = pipe.extractor.cascades.context("cascade")?.slices[0].lod_error(0);
+        let grids = pipe.extractor.cascades.context("cascade")?;
+        let budget = if fixed {
+            grids.slices[0]
+        } else {
+            grids.movable_slices[0]
+        }
+        .lod_error(0);
         let mut values = [0usize; 4];
         for (i, factor) in [1.2, 1., 1., 0.8].into_iter().enumerate() {
             if i != 2 {
@@ -1326,8 +1332,14 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
         Vertex::new(Vec3::new(x, y, z), n)
     })?
     .virtualized(64)?;
-    let dag_leaf_count = ridge.dag().context("dag")?.leaf_clusters;
-    assert!(dag_leaf_count > 64);
+    let dag = ridge.dag().context("dag")?;
+    assert!(dag.leaf_clusters > 64);
+    let child = &dag.groups[dag.clusters[0].generating_group as usize];
+    let child_count = u32::from(child.cluster_count);
+    let transition = Vec3::new(0.0, 500.0, 2400.0);
+    let focal = height as f32 * 0.5 / 25_f32.to_radians().tan();
+    let projected = child.error * focal
+        / (transition.distance(child.sphere.center_vec()) - child.sphere.radius);
 
     let mut scene = Scene::new();
     scene.background = Color::hex(0x203858);
@@ -1356,10 +1368,9 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
         (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
         (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
         (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
-        // At 2400 m the first refinement projects to 1.11 px: root and
-        // both children contribute. At 3400 m (0.77 px) only the root does.
-        (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
-        (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
+        // At budget the parent is gone; at 1.1x budget both levels contribute.
+        (transition, -0.20_f32),
+        (transition, -0.20_f32),
         (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
         (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
     ];
@@ -1367,6 +1378,12 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
     let mut close_cands = 0u32;
     let mut far_cands = u32::MAX;
     for (idx, (pos, pitch)) in poses.into_iter().enumerate() {
+        if idx >= 4 {
+            scene
+                .get_mut::<Camera>(camera)
+                .context("camera")?
+                .lod_pixels = if idx == 4 { projected } else { projected * 1.1 };
+        }
         let tr = scene.transform_mut(camera)?;
         tr.position = pos;
         tr.rotation = Quat::from_rotation_x(pitch);
@@ -1395,8 +1412,15 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
             if idx == 1 {
                 close_cands = stats.candidates;
             }
+            if idx == 4 {
+                assert_eq!(stats.candidates, child_count, "no coarse pixels at budget");
+            }
             if idx == 5 {
-                assert_eq!(stats.candidates, 3, "the two cuts must overlap");
+                assert_eq!(
+                    stats.candidates,
+                    child_count + 1,
+                    "the two cuts must overlap"
+                );
             }
             if idx == 7 {
                 far_cands = stats.candidates;

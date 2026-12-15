@@ -7,7 +7,7 @@ description = "Vela multi-stage directional and clustered lighting pipeline"
 
 [features]
 default = []
-csm = []
+csm = ["glam/f64"]
 shadow-cache = ["csm"]
 hdr = []
 gtao = ["hdr"]

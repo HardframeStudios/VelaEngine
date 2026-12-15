@@ -1,0 +1,231 @@
+//! Optical depth, shadow and resolve regressions independent of GPU availability.
+#![cfg(all(feature = "lighting", feature = "software"))]
+
+use anyhow::Result;
+use vela::{
+    lighting::{
+        CameraSliceInput, LightingSettings, STAGE_GOD_RAYS, STAGE_HEIGHT_FOG, SunLight,
+        simd_fog::{
+            HeightFogPaths, LocalFogRayQuad, ShaftRay, SimdHeightFogCtx, SimdRayPacket,
+            SoftwareFogLighting, eval_height_fog_paths, eval_local_fog_clipped_x4,
+        },
+        simd_fog_cull::{ExtractedFogVolume, SoftwareFroxelGrid},
+        volumetric::{INV_FOUR_PI, eval_local_fog_optical_depth_scalar, froxel_depth_from_slice},
+    },
+    prelude::*,
+    simd_volumetric::SoftwareVolumetricScratch,
+    software::{srgb, tonemap},
+};
+
+#[test]
+fn ellipsoid_optical_depth_is_additive_and_clipped_per_lane() {
+    let vol = LocalFogVolume {
+        radial_density: 0.3,
+        height_density: 0.2,
+        height_falloff: 0.0,
+        ..Default::default()
+    };
+    let inv = Affine3A::from_scale(Vec3::new(0.5, 0.25, 1.0));
+    let origin = -3.0 * Vec3::X;
+    let depth = eval_local_fog_optical_depth_scalar(&vol, &inv, 4.0, origin, Vec3::X, 8.0);
+    // Integral of 0.75*(1-x²) over the diameter is one; height density covers four metres.
+    assert!((depth - 1.4).abs() < 1e-5);
+    let q = LocalFogRayQuad {
+        origin,
+        dir_x: [1.0; 4],
+        dir_y: [0.0; 4],
+        dir_z: [0.0; 4],
+        max_t: [8.0; 4],
+    };
+    let result = eval_local_fog_clipped_x4(&vol, &inv, &q, [0.0, 3.0, 5.0, 8.0]);
+    for (got, want) in result.into_iter().zip([1.4, 0.7, 0.0, 0.0]) {
+        assert!((got - want).abs() < 1e-5);
+    }
+    let bad = Affine3A::from_scale(Vec3::splat(f32::NAN));
+    assert_eq!(
+        eval_local_fog_optical_depth_scalar(&vol, &bad, 0.0, origin, Vec3::X, 8.0),
+        0.0
+    );
+    assert_eq!(
+        eval_local_fog_clipped_x4(&vol, &bad, &q, [0.0; 4]),
+        [0.0; 4]
+    );
+    let collapsed =
+        ExtractedFogVolume::from_transform(vol, Affine3A::from_scale(Vec3::ZERO), origin, 0);
+    assert!(collapsed.inv_world.is_finite());
+    assert_eq!(collapsed.bounding_radius, 0.0);
+}
+
+#[test]
+fn integrated_edges_and_shadowed_octaves_survive_resize() -> Result<()> {
+    let proj = Camera::perspective(55.0, 0.1, 100.0).projection_matrix(1.0)?;
+    let cam =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 100.0, false);
+    let sun = SunLight {
+        direction: Vec3::Y,
+        radiance: Vec3::ONE,
+        sky: Vec3::ZERO,
+        ground: Vec3::ZERO,
+        ..Default::default()
+    };
+    let fog = FogSettings {
+        layers: [
+            HeightFogLayer {
+                density: 0.1,
+                falloff: 0.2,
+                ..Default::default()
+            },
+            HeightFogLayer::default(),
+        ],
+        phase: PhaseModel::Isotropic,
+        inscatter_color: Vec3::ZERO,
+        sun_inscatter_intensity: 1.0,
+        ..Default::default()
+    };
+    let cfg = FroxelFogConfig {
+        max_distance: 10.0,
+        z_slices: 16,
+        ..Default::default()
+    };
+    let mut grid = SoftwareFroxelGrid::new();
+    let mut lighting = SoftwareFogLighting::new(&sun, &fog);
+    lighting.visibility = Some(&|_| 0.0);
+    grid.scatter_lit(&cam, &lighting, &cfg, 48, 48);
+    grid.integrate_simd();
+    assert_eq!(grid.sample_trilinear(0.5, 0.5, 10.0).0, Vec3::ZERO);
+    lighting.visibility = Some(&|_| 0.25);
+    grid.scatter_lit(&cam, &lighting, &cfg, 16, 16);
+    grid.integrate_simd();
+    assert_eq!(grid.sample_trilinear(0.5, 0.5, 0.0), (Vec3::ZERO, 1.0));
+    let beam = 0.25 * (-0.5_f32).exp();
+    for edge in [1.0, 5.0, 16.0] {
+        let depth = froxel_depth_from_slice(cfg.z_params(), edge);
+        let (l, t) = grid.sample_trilinear(0.5, 0.5, depth);
+        assert!((t - (-0.1 * depth).exp()).abs() < 1e-5);
+        assert!((l.x - (1.0 - t) * INV_FOUR_PI * (beam + 0.5 * beam.sqrt())).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn shafts_replace_analytic_sun_without_repeating_extinction() {
+    let sun = SunLight {
+        direction: Vec3::Y,
+        radiance: Vec3::ONE,
+        ..Default::default()
+    };
+    let fog = FogSettings {
+        layers: [
+            HeightFogLayer {
+                density: 0.1,
+                falloff: 0.2,
+                ..Default::default()
+            },
+            HeightFogLayer::default(),
+        ],
+        phase: PhaseModel::Isotropic,
+        inscatter_color: Vec3::ZERO,
+        sun_inscatter_intensity: 1.0,
+        sun_inscatter_start: 0.0,
+        ..Default::default()
+    };
+    let light = SoftwareFogLighting::new(&sun, &fog);
+    let mut ctx = SimdHeightFogCtx::new(fog, 0.0, sun.direction, sun.radiance, Vec3::ZERO, 0.0);
+    ctx.shaft_end = 12.0;
+    let cfg = GodRayConfig {
+        max_distance: 12.0,
+        steps: 64,
+        intensity: 1.0,
+        ..Default::default()
+    };
+    let ray = ShaftRay {
+        origin: Vec3::ZERO,
+        dir: Vec3::NEG_Z,
+        start: 5.0,
+        end: 20.0,
+        jitter: 0.5,
+        shared_fog: true,
+    };
+    let (source, _) = ray.integrate(&light, &cfg, &ctx.phase);
+    let pkt = SimdRayPacket {
+        dir_x: &[0.0; 5],
+        dir_y: &[0.0; 5],
+        dir_z: &[-1.0; 5],
+        dist: &[20.0; 5],
+    };
+    let paths = HeightFogPaths {
+        exclude: &[5.0; 5],
+        shafts: &[source; 5],
+        ..Default::default()
+    };
+    let mut l = [[0.0; 3]; 5];
+    let mut t = [0.0; 5];
+    eval_height_fog_paths::<true>(&ctx, &pkt, &paths, &mut l, &mut t);
+    let expected = (-1.5_f32).exp();
+    for i in 0..5 {
+        assert!((t[i] - expected).abs() < 1e-5);
+        assert!((l[i][0] - (1.0 - expected) * INV_FOUR_PI * (-0.5_f32).exp()).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn standalone_shafts_attenuate_hdr_before_tonemap() -> Result<()> {
+    let mut scene = Scene::new();
+    scene.background = Vec3::splat(4.0);
+    let camera = scene
+        .add("eye")
+        .with(Camera::perspective(55.0, 0.1, 100.0))
+        .id();
+    let mut settings = LightingSettings {
+        stages: STAGE_GOD_RAYS,
+        god_rays: GodRayConfig {
+            extinction: 0.2,
+            max_distance: 10.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut canvas = Canvas::new(1, 1)?;
+    let mut scratch = SoftwareVolumetricScratch::new();
+    canvas.render_volumetric(&mut scene, camera, &settings, None, &mut scratch)?;
+    let expected = srgb(tonemap(scene.background * (-2.0_f32).exp()));
+    assert_eq!(canvas.pixels(), &expected);
+    settings.stages |= STAGE_HEIGHT_FOG;
+    canvas.render_volumetric(&mut scene, camera, &settings, None, &mut scratch)?;
+    assert_eq!(canvas.pixels(), &srgb(tonemap(scene.background)));
+    Ok(())
+}
+
+#[test]
+fn voxelized_box_crossing_handoff_is_counted_once() -> Result<()> {
+    use vela::lighting::{DebugView, STAGE_FROXEL_FOG, STAGE_LOCAL_FOG};
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("eye")
+        .with(Camera::perspective(55.0, 0.1, 100.0))
+        .id();
+    scene
+        .add("box")
+        .at(0.0, 0.0, -10.0)
+        .scale(Vec3::splat(10.0))
+        .with(LocalFogVolume::box_height(0.05, 0.0, Vec3::ONE));
+    let settings = LightingSettings {
+        stages: STAGE_LOCAL_FOG | STAGE_FROXEL_FOG,
+        debug_view: DebugView::FogTransmittance,
+        froxel_fog: FroxelFogConfig {
+            max_distance: 10.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut canvas = Canvas::new(1, 1)?;
+    let mut scratch = SoftwareVolumetricScratch::new();
+    canvas.render_volumetric(&mut scene, camera, &settings, None, &mut scratch)?;
+    let (_, near_t) = scratch.froxel_grid.sample_trilinear(0.5, 0.5, 10.0);
+    assert!((near_t - (-0.5_f32).exp()).abs() < 1e-5);
+    assert_eq!(
+        canvas.pixels(),
+        &srgb(tonemap(Vec3::splat((-1.0_f32).exp())))
+    );
+    Ok(())
+}

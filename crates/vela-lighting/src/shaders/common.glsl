@@ -1,9 +1,21 @@
 #pragma once
 // Shared Vela lighting math helpers compiled into GLSL shaders.
 
-vec3 tonemap(vec3 radiance) {
-    vec3 c = max(radiance, vec3(0.0));
-    return (c * (c * 2.51 + 0.03)) / (c * (c * 2.43 + 0.59) + 0.14);
+#include "../../../../src/shaders/lighting.glsl"
+
+// Separate emitter decay from the smooth range window. Keep this in sync
+// with cluster::distance_attenuation for surfaces, froxels and ray marches.
+float distance_attenuation(float d2, float ratio2, float decay, float window_exponent) {
+    float w = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
+    float window = w * w;
+    if (window_exponent > 0.0) {
+        window = pow(clamp(1.0 - ratio2, 0.0, 1.0), window_exponent);
+    }
+    float power = d2;
+    if (decay != 2.0) {
+        power = pow(max(d2, 1e-12), 0.5 * decay);
+    }
+    return window / max(power, 0.01);
 }
 
 // Low-discrepancy spatial hash with temporal phase modulation.
@@ -93,15 +105,6 @@ float specular_ao(float nv, float ao, float rough) {
     return clamp(pow(max(nv + ao, 0.0), exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
-// Karis analytical GGX split-sum directional albedo fit (F0 * ab.x + ab.y).
-vec2 env_brdf_approx(float nv, float rough) {
-    vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = rough * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    return clamp(vec2(-1.04, 1.04) * a004 + r.zw, vec2(0.0), vec2(1.0));
-}
-
 // Multi-bounce ambient occlusion approximation preserving colored inter-reflection.
 vec3 ao_multibounce(float ao, vec3 albedo) {
     vec3 a = 2.0404 * albedo - 0.3324;
@@ -117,7 +120,7 @@ struct BrdfSplit {
 
 // Height-correlated Smith-GGX BRDF split into diffuse and specular components.
 BrdfSplit eval_pbr_split(
-    vec3 albedo,
+    BrdfEnergy energy,
     vec3 f0,
     float rough,
     vec3 n,
@@ -128,21 +131,21 @@ BrdfSplit eval_pbr_split(
     if (nl <= 0.0) {
         return BrdfSplit(vec3(0.0), vec3(0.0));
     }
-    vec3 h = normalize(v + l);
-    float nv = max(dot(n, v), 0.001);
-    float nh = max(dot(n, h), 0.0);
+    vec3 sum_dir = v + l;
+    vec3 h = sum_dir * inversesqrt(max(dot(sum_dir, sum_dir), 1e-20));
+    float nv = clamp(dot(n, v), 0.001, 1.0);
+    float nh = clamp(dot(n, h), 0.0, 1.0);
     float a2 = rough * rough * rough * rough;
-    float denom = nh * nh * (a2 - 1.0) + 1.0;
-    float d = a2 / max(3.14159265 * denom * denom, 1e-7);
-    float smith = 0.5 / max(
-        nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2),
-        0.00001
-    );
+    // >= rough^4 (rough >= 0.08); no epsilon on its square: that clips the peak.
+    float denom = (1.0 - nh * nh) + nh * nh * a2;
+    float d = a2 / (3.14159265 * denom * denom);
+    float smith = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2)
+        + nv * sqrt(nl * nl * (1.0 - a2) + a2));
     float vh = 1.0 - clamp(dot(v, h), 0.0, 1.0);
     float vh2 = vh * vh;
     vec3 f = f0 + (vec3(1.0) - f0) * (vh2 * vh2 * vh);
-    vec3 diff = albedo * (vec3(1.0) - f) * (nl / 3.14159265);
-    vec3 spec = f * (d * smith * nl);
+    vec3 diff = energy.diffuse * (nl / 3.14159265);
+    vec3 spec = f * energy.gain * (d * smith * nl);
     return BrdfSplit(diff, spec);
 }
 

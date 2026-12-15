@@ -186,8 +186,8 @@ bool group_refines(Instance inst, float stretch, vec4 local_sphere, float obj_er
 // function is evaluated on both sides of each group boundary.
 uint group_rank(Instance inst, float stretch, vec4 sphere, float error, uint admitted) {
     float width = uintBitsToFloat(params.tile_reject_info.z);
-    // Fade on the fine side of the demand threshold. Beyond it the root
-    // shortcut and tile rejection remain valid and request no extra pages.
+    // CPU scales demand (including root and tile rejection) by 1 + 2w,
+    // so the end of this interval is the requested projected-error limit.
     if (!group_refines(inst, stretch, sphere, error)) {
         return 0u;
     }

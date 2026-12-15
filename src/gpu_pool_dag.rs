@@ -82,7 +82,7 @@ impl GeometryPool {
         }
         let need = self.cluster_vert_len + count;
         if need > self.cluster_vert_capacity {
-            let limit = Self::storage_limit(device) / 4;
+            let limit = (Self::storage_limit(device) / 4).min(Self::MAX_CLUSTER_VERT_WORDS);
             if need > limit {
                 self.ensure_overflow_slab(device);
                 return Err(BufferTooLarge {
@@ -277,8 +277,8 @@ impl GeometryPool {
     }
 
     /// Upload a [`ClusterDag`]'s hierarchy (`tiles + groups`), initialize `group_residency`,
-    /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned root
-    /// group `0` (`StreamingPolicy::Budgeted`).
+    /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned
+    /// terminal cut (`StreamingPolicy::Budgeted`).
     pub fn upload_dag_for_slot(
         &mut self,
         device: &w::Device,
@@ -354,10 +354,7 @@ impl GeometryPool {
         }
 
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
-        let upload_count = match self.policy {
-            StreamingPolicy::Immediate => dag.groups.len(),
-            StreamingPolicy::Budgeted { .. } => 1.min(dag.groups.len()),
-        };
+        let upload_count = self.policy.initial_group_count(dag);
         for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
             let alloc = upload_dag_group(self, device, queue, dag, res_off as u32, gid)?;
             self.streamer.resident_bytes = self
@@ -489,7 +486,11 @@ impl GeometryPool {
                             let Some(demand) = words.get(base..base + asset.groups.len()) else {
                                 continue;
                             };
-                            for (gid, &priority) in demand.iter().enumerate().skip(1) {
+                            for (gid, &priority) in demand
+                                .iter()
+                                .enumerate()
+                                .skip(asset.dag.pinned_group_count())
+                            {
                                 if priority == 0 {
                                     continue;
                                 }
@@ -642,7 +643,10 @@ impl GeometryPool {
     /// Release a resident non-root leaf, updating its parents and shadow dependencies.
     pub fn evict_leaf(&mut self, queue: &w::Queue, v_ai: usize, v_gid: usize) {
         let alloc = &self.streamer.assets[v_ai].groups[v_gid];
-        if v_gid == 0 || !alloc.resident || alloc.active_child_refs != 0 {
+        if !alloc.resident
+            || alloc.active_child_refs != 0
+            || v_gid < self.streamer.assets[v_ai].dag.pinned_group_count()
+        {
             return;
         }
         let (res_off, freed_bytes, parents, pcnt) = {
@@ -677,7 +681,12 @@ impl GeometryPool {
     ) -> Option<(usize, usize)> {
         let mut best: Option<(u8, u64, u16, usize, usize)> = None;
         for (ai, asset) in self.streamer.assets.iter().enumerate() {
-            for (gid, alloc) in asset.groups.iter().enumerate().skip(1) {
+            for (gid, alloc) in asset
+                .groups
+                .iter()
+                .enumerate()
+                .skip(asset.dag.pinned_group_count())
+            {
                 if !alloc.resident || alloc.active_child_refs > 0 {
                     continue;
                 }

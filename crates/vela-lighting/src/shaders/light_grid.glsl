@@ -1,8 +1,7 @@
 #version 450
-// Stage 6 — Zero-contention 64-lane cooperative Forward+ 3D froxel light culling.
-// Each workgroup owns one froxel cell, tests 64 local lights per SIMD wave against
-// the cell's positive-Z view-space AABB + acute spot cone, and skips global atomic
-// allocation completely for empty cells.
+// One workgroup per XY column. All lanes cull lights against its four side
+// planes once, then each depth slice consumes just the compacted candidates.
+#include "common.glsl"
 
 layout(std140, set = 0, binding = 0) uniform GridUniform {
     vec4 view_rot_x;
@@ -19,7 +18,7 @@ struct GpuLocalLight {
     vec4 world_pos_radius; // xyz = world pos, w = radius
     vec4 color_falloff;    // xyz = linear intensity, w = falloff exponent
     vec4 spot_dir_cos;     // xyz = world spot axis, w = cos(outer), -2 for point
-    vec4 view_pos_inv_cos; // xyz = pos-Z view pos (vx, vy, -vz), w = inv_cos_diff
+    vec4 attenuation; // x = distance power, w = inv_cos_diff
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer LightsBuf {
@@ -48,7 +47,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 shared uint wg_count;
-shared uint wg_start;
+shared vec4 wg_spheres[256];
 shared uint wg_items[256];
 
 float depth_for_slice(uint slice) {
@@ -96,108 +95,150 @@ bool sphere_overlaps_cone(
     return closest <= sphere_r;
 }
 
-void main() {
-    uvec3 wgid = gl_WorkGroupID;
-    uint lane = gl_LocalInvocationIndex;
+vec4 view_sphere(uint id) {
+    vec4 sphere = lights[id].world_pos_radius;
+    vec4 p = vec4(sphere.xyz, 1.0);
+    return vec4(dot(g.view_rot_x, p), dot(g.view_rot_y, p), -dot(g.view_rot_z, p), sphere.w);
+}
 
-    if (any(greaterThanEqual(wgid, g.grid_dims.xyz))) {
-        return;
+bool overlaps_cell(uint id, vec4 sphere, vec3 center, vec3 extent) {
+    if (sq_dist_point_aabb(sphere.xyz, center, extent) >= sphere.w * sphere.w) {
+        return false;
     }
+    vec4 cone = lights[id].spot_dir_cos;
+    if (cone.w <= -1.5) {
+        return true;
+    }
+    return sphere_overlaps_cone(sphere.xyz, world_dir_to_posz_view(cone.xyz),
+        sphere.w, cone.w, center, length(extent));
+}
 
+// Only used for oversubscribed cells. Keep the highest peak RGB irradiance
+// estimates, with stable index tie-breaking instead of atomic arrival order.
+float priority(uint id, vec3 center, vec3 extent) {
+    vec4 sphere = view_sphere(id);
+    float d2 = sq_dist_point_aabb(sphere.xyz, center, extent);
+    vec4 c = lights[id].color_falloff;
+    return max(max(c.x, c.y), c.z) * distance_attenuation(d2, d2 / (sphere.w * sphere.w), lights[id].attenuation.x, c.w);
+}
+
+bool weaker(uint a, uint b, vec3 center, vec3 extent) {
+    float pa = priority(a, center, extent);
+    float pb = priority(b, center, extent);
+    return pa < pb || (pa == pb && a > b);
+}
+
+// One invocation owns this whole range. Maintaining a min-heap in its final
+// destination avoids a large per-lane scratch array for the dense case.
+void sift_down(uint start, uint size, uint root, uint item, vec3 center, vec3 extent) {
+    uint pos = root;
+    while (pos * 2u + 1u < size) {
+        uint child = pos * 2u + 1u;
+        if (child + 1u < size && weaker(cell_indices[start + child + 1u], cell_indices[start + child], center, extent)) {
+            child += 1u;
+        }
+        uint next = cell_indices[start + child];
+        if (!weaker(next, item, center, extent)) {
+            break;
+        }
+        cell_indices[start + pos] = next;
+        pos = child;
+    }
+    cell_indices[start + pos] = item;
+}
+
+void main() {
+    uvec2 tile = gl_WorkGroupID.xy;
+    uint lane = gl_LocalInvocationIndex;
     if (lane == 0u) {
         wg_count = 0u;
-        wg_start = 0u;
     }
     barrier();
-
-    uint cell_index = (wgid.z * g.grid_dims.y + wgid.y) * g.grid_dims.x + wgid.x;
-    float min_z = depth_for_slice(wgid.z);
-    float max_z = depth_for_slice(wgid.z + 1u);
-
-    float tile_px = float(1u << g.grid_dims.w);
-    vec2 ndc_step = vec2(2.0, -2.0) * (tile_px * g.viewport.zw);
-    vec2 tile_ndc_a = vec2(-1.0, 1.0) + vec2(wgid.xy) * ndc_step;
-    vec2 tile_ndc_b = tile_ndc_a + ndc_step;
-    vec2 ndc_lo = min(tile_ndc_a, tile_ndc_b);
-    vec2 ndc_hi = max(tile_ndc_a, tile_ndc_b);
-
-    bool is_ortho = g.z_params.w > 0.5;
-    float s_near = is_ortho ? 1.0 : min_z;
-    float s_far = is_ortho ? 1.0 : max_z;
-
-    vec2 lo_near = ndc_lo * g.proj_params.xy * s_near;
-    vec2 hi_near = ndc_hi * g.proj_params.xy * s_near;
-    vec2 lo_far = ndc_lo * g.proj_params.xy * s_far;
-    vec2 hi_far = ndc_hi * g.proj_params.xy * s_far;
-
-    vec3 aabb_min = vec3(min(lo_near, lo_far), min_z);
-    vec3 aabb_max = vec3(max(hi_near, hi_far), max_z);
-    vec3 cell_center = (aabb_min + aabb_max) * 0.5;
-    vec3 cell_extent = (aabb_max - aabb_min) * 0.5;
-    float cell_sphere_r = length(cell_extent);
-
-    uint num_lights = g.counts.x;
-    uint cap = min(g.counts.y, 256u);
-
-    for (uint base = 0u; base < num_lights; base = base + 64u) {
-        uint idx = base + lane;
-        if (idx < num_lights) {
-            GpuLocalLight light = lights[idx];
-            vec3 lpos = light.view_pos_inv_cos.xyz;
-            float rad = light.world_pos_radius.w;
-            if (sq_dist_point_aabb(lpos, cell_center, cell_extent) < rad * rad) {
-                bool overlaps = true;
-                float cos_outer = light.spot_dir_cos.w;
-                if (cos_outer > -1.5) {
-                    vec3 axis_v = normalize(world_dir_to_posz_view(light.spot_dir_cos.xyz));
-                    overlaps = sphere_overlaps_cone(
-                        lpos,
-                        axis_v,
-                        rad,
-                        cos_outer,
-                        cell_center,
-                        cell_sphere_r
-                    );
-                }
-                if (overlaps) {
-                    uint slot = atomicAdd(wg_count, 1u);
-                    if (slot < cap) {
-                        wg_items[slot] = idx;
-                    }
-                }
+    vec2 step_xy = vec2(2.0, -2.0) * (float(1u << g.grid_dims.w) * g.viewport.zw);
+    vec2 a = vec2(-1.0, 1.0) + vec2(tile) * step_xy;
+    vec2 b = a + step_xy;
+    vec2 lo = min(a, b) * g.proj_params.xy;
+    vec2 hi = max(a, b) * g.proj_params.xy;
+    bool ortho = g.z_params.w > 0.5;
+    vec2 lo_norm = ortho ? vec2(1.0) : sqrt(vec2(1.0) + lo * lo);
+    vec2 hi_norm = ortho ? vec2(1.0) : sqrt(vec2(1.0) + hi * hi);
+    for (uint id = lane; id < g.counts.x; id += 64u) {
+        vec4 sphere = view_sphere(id);
+        float z = ortho ? 1.0 : sphere.z;
+        if (all(greaterThanEqual(sphere.xy, lo * z - sphere.w * lo_norm)) &&
+            all(lessThanEqual(sphere.xy, hi * z + sphere.w * hi_norm))) {
+            uint slot = atomicAdd(wg_count, 1u);
+            if (slot < 256u) {
+                wg_items[slot] = id;
+                wg_spheres[slot] = sphere;
             }
         }
     }
-
     barrier();
+    if (lane >= g.grid_dims.z) {
+        return;
+    }
+    uint cell = (lane * g.grid_dims.y + tile.y) * g.grid_dims.x + tile.x;
+    float near_z = depth_for_slice(lane);
+    float far_z = depth_for_slice(lane + 1u);
+    vec3 lower = vec3(ortho ? lo : min(lo * near_z, lo * far_z), near_z);
+    vec3 upper = vec3(ortho ? hi : max(hi * near_z, hi * far_z), far_z);
+    vec3 center = 0.5 * (lower + upper);
+    vec3 extent = 0.5 * (upper - lower);
 
-    uint total_found = min(wg_count, cap);
-    if (lane == 0u) {
-        if (total_found == 0u) {
-            cell_headers[cell_index] = uvec2(0u, 0u);
-        } else {
-            uint offset = atomicAdd(allocator[0], total_found);
-            uint max_entries = g.counts.z;
-            if (offset < max_entries) {
-                uint writable = min(total_found, max_entries - offset);
-                wg_start = offset;
-                cell_headers[cell_index] = uvec2(writable, offset);
-            } else {
-                atomicAdd(allocator[1], 1u);
-                wg_start = max_entries;
-                cell_headers[cell_index] = uvec2(0u, 0u);
-            }
+    // A dense column must not truncate lights that only overlap its far cells.
+    // Fall back to the full input only for these columns.
+    bool dense = wg_count > 256u;
+    uint candidates = dense ? g.counts.x : wg_count;
+    uint count = 0u;
+    uint mask = 0u;
+    for (uint k = 0u; k < candidates; k += 1u) {
+        uint id = dense ? k : wg_items[k & 255u];
+        vec4 sphere = dense ? view_sphere(id) : wg_spheres[k & 255u];
+        if (overlaps_cell(id, sphere, center, extent)) {
+            mask |= 1u << (k & 31u);
+            count += 1u;
         }
     }
-
-    barrier();
-
-    uint start = wg_start;
-    uint max_entries = g.counts.z;
-    if (start < max_entries) {
-        uint writable = min(total_found, max_entries - start);
-        for (uint k = lane; k < writable; k = k + 64u) {
-            cell_indices[start + k] = wg_items[k];
+    if (count == 0u) {
+        cell_headers[cell] = uvec2(0u);
+        return;
+    }
+    uint needed = min(count, g.counts.y);
+    uint start = atomicAdd(allocator[0], needed);
+    uint size = min(needed, g.counts.z - min(start, g.counts.z));
+    if (size < needed) {
+        atomicAdd(allocator[1], 1u);
+    }
+    cell_headers[cell] = uvec2(size, start);
+    if (size == 0u) {
+        return;
+    }
+    uint written = 0u;
+    for (uint k = 0u; k < candidates; k += 1u) {
+        if ((mask & (1u << (k & 31u))) == 0u) {
+            continue;
+        }
+        uint id = dense ? k : wg_items[k & 255u];
+        if (candidates > 32u) {
+            vec4 sphere = dense ? view_sphere(id) : wg_spheres[k & 255u];
+            if (!overlaps_cell(id, sphere, center, extent)) {
+                continue;
+            }
+        }
+        if (written < size) {
+            cell_indices[start + written] = id;
+            written += 1u;
+            if (written == size) {
+                if (size == count) {
+                    break;
+                }
+                for (uint h = size / 2u; h > 0u; h -= 1u) {
+                    sift_down(start, size, h - 1u, cell_indices[start + h - 1u], center, extent);
+                }
+            }
+        } else if (weaker(cell_indices[start], id, center, extent)) {
+            sift_down(start, size, 0u, id, center, extent);
         }
     }
 }

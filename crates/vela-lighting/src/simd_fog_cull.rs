@@ -3,10 +3,10 @@
 
 use crate::{
     CameraSliceInput, SunLight,
-    simd_fog::{eval_phase_simd_x4, fast_exp_x4, phi1_neg_x4},
+    simd_fog::{SoftwareFogLighting, fast_exp_x4, phi1_neg_x4},
     volumetric::{
-        FogSettings, FroxelFogConfig, LocalFogVolume, PrecomputedPhase, froxel_depth_from_slice,
-        froxel_slice_from_depth, lfv_sort_key,
+        FogSettings, FroxelFogConfig, LocalFogVolume, froxel_depth_from_slice,
+        froxel_slice_from_depth, lfv_sort_key, volume_inverse,
     },
 };
 use glam::{Affine3A, Mat4, Vec3, Vec4};
@@ -22,12 +22,29 @@ pub struct ExtractedFogVolume {
     pub inv_world: Affine3A,
     pub center_world: Vec3,
     pub bounding_radius: f32,
+    /// Maximum axis length for culling/legacy callers; not an optical path scale.
     pub uniform_scale: f32,
     pub sort_key: u64,
 }
 
 impl ExtractedFogVolume {
     pub fn from_transform(volume: LocalFogVolume, world: Affine3A, eye: Vec3, index: u16) -> Self {
+        let Some(inv_world) = volume_inverse(world) else {
+            // Keep the packed data finite and optically empty even when used without culling.
+            return Self {
+                volume: LocalFogVolume {
+                    radial_density: 0.0,
+                    height_density: 0.0,
+                    ..volume
+                },
+                world,
+                inv_world: Affine3A::IDENTITY,
+                center_world: Vec3::ZERO,
+                bounding_radius: 0.0,
+                uniform_scale: 0.0,
+                sort_key: lfv_sort_key(volume.priority, 0.0, index),
+            };
+        };
         let sx = Vec3::from(world.matrix3.x_axis).length().max(1e-4);
         let sy = Vec3::from(world.matrix3.y_axis).length().max(1e-4);
         let sz = Vec3::from(world.matrix3.z_axis).length().max(1e-4);
@@ -41,7 +58,7 @@ impl ExtractedFogVolume {
         Self {
             volume,
             world,
-            inv_world: world.inverse(),
+            inv_world,
             center_world,
             bounding_radius,
             uniform_scale,
@@ -240,6 +257,12 @@ impl FogVolumeTileCuller {
         sorted_volumes: &[ExtractedFogVolume],
     ) {
         self.prepare_frustum(camera.projection, width, height, tile_shift);
+        // Larger viewports exceed the fixed SIMD plane scratch. The scalar culler
+        // works directly from the dynamically sized plane buffers.
+        if self.tiles_x > 128 || self.tiles_y > 128 {
+            self.cull_tiles_scalar(camera, width, height, tile_shift, sorted_volumes);
+            return;
+        }
         let count = self.load_volumes(&camera.view, sorted_volumes);
         let nx = self.tiles_x as usize;
         let ny = self.tiles_y as usize;
@@ -610,111 +633,8 @@ impl SoftwareFroxelGrid {
         width: u32,
         height: u32,
     ) {
-        let dims = cfg.grid_dims(width, height);
-        self.resize(
-            dims[0] as usize,
-            dims[1] as usize,
-            dims[2] as usize,
-            cfg.z_params(),
-        );
-        let phase = PrecomputedPhase::from_model(fog.phase);
-        let inv_proj = camera.projection.inverse();
-        let inv_view = camera.view.inverse();
-        let cols = self.nx * self.ny;
-
-        // Precompute column world directions and `1 / |v_z|`.
-        let mut dir_x = Vec::with_capacity(cols);
-        let mut dir_y = Vec::with_capacity(cols);
-        let mut dir_z = Vec::with_capacity(cols);
-        for iy in 0..self.ny {
-            let v_ndc = 1.0 - ((iy as f32 + 0.5) / self.ny as f32) * 2.0;
-            for ix in 0..self.nx {
-                let u_ndc = ((ix as f32 + 0.5) / self.nx as f32) * 2.0 - 1.0;
-                let view_h = inv_proj * Vec4::new(u_ndc, v_ndc, 0.5, 1.0);
-                let view_dir = (view_h.truncate() / view_h.w.max(1e-6)).normalize_or_zero();
-                let inv_cos = (1.0 / (-view_dir.z).max(0.15)).min(3.5);
-                let col_idx = iy * self.nx + ix;
-                self.col_inv_cos[col_idx] = inv_cos;
-                let wdir = inv_view.transform_vector3(view_dir).normalize_or_zero();
-                dir_x.push(wdir.x);
-                dir_y.push(wdir.y);
-                dir_z.push(wdir.z);
-            }
-        }
-
-        let sun_dir = sun.direction.normalize_or_zero();
-        for iz in 0..self.nz {
-            let z_mid = 0.5
-                * (froxel_depth_from_slice(self.z_params, iz as f32)
-                    + froxel_depth_from_slice(self.z_params, (iz + 1) as f32));
-            let slice_base = iz * cols;
-            let mut c = 0usize;
-            while c + 4 <= cols {
-                let mu = [
-                    dir_x[c] * sun_dir.x + dir_y[c] * sun_dir.y + dir_z[c] * sun_dir.z,
-                    dir_x[c + 1] * sun_dir.x + dir_y[c + 1] * sun_dir.y + dir_z[c + 1] * sun_dir.z,
-                    dir_x[c + 2] * sun_dir.x + dir_y[c + 2] * sun_dir.y + dir_z[c + 2] * sun_dir.z,
-                    dir_x[c + 3] * sun_dir.x + dir_y[c + 3] * sun_dir.y + dir_z[c + 3] * sun_dir.z,
-                ];
-                let ph = eval_phase_simd_x4(&phase, mu);
-                let y = [
-                    camera.eye.y + dir_y[c] * z_mid * self.col_inv_cos[c],
-                    camera.eye.y + dir_y[c + 1] * z_mid * self.col_inv_cos[c + 1],
-                    camera.eye.y + dir_y[c + 2] * z_mid * self.col_inv_cos[c + 2],
-                    camera.eye.y + dir_y[c + 3] * z_mid * self.col_inv_cos[c + 3],
-                ];
-                let mut sigma_t = [0.0f32; 4];
-                for layer in &fog.layers {
-                    if layer.density <= 0.0 {
-                        continue;
-                    }
-                    let b = layer.falloff.max(0.0);
-                    let e = fast_exp_x4([
-                        (-b * (y[0] - layer.height)).clamp(-85.0, 40.0),
-                        (-b * (y[1] - layer.height)).clamp(-85.0, 40.0),
-                        (-b * (y[2] - layer.height)).clamp(-85.0, 40.0),
-                        (-b * (y[3] - layer.height)).clamp(-85.0, 40.0),
-                    ]);
-                    for lane in 0..4 {
-                        sigma_t[lane] += (layer.density * e[lane]).max(0.0);
-                    }
-                }
-                for lane in 0..4 {
-                    let idx = slice_base + c + lane;
-                    let st = sigma_t[lane];
-                    let direct = sun.radiance * (fog.sun_inscatter_intensity * ph[lane]);
-                    let hemi = fog.inscatter_color;
-                    let s_rgb = (hemi + direct) * st;
-                    self.scatter_r[idx] = s_rgb.x;
-                    self.scatter_g[idx] = s_rgb.y;
-                    self.scatter_b[idx] = s_rgb.z;
-                    self.extinction[idx] = st;
-                }
-                c += 4;
-            }
-            while c < cols {
-                let mu = dir_x[c] * sun_dir.x + dir_y[c] * sun_dir.y + dir_z[c] * sun_dir.z;
-                let ph = phase.evaluate_scalar(mu);
-                let y = camera.eye.y + dir_y[c] * z_mid * self.col_inv_cos[c];
-                let mut st = 0.0f32;
-                for layer in &fog.layers {
-                    if layer.density > 0.0 {
-                        st += layer.density
-                            * (-layer.falloff.max(0.0) * (y - layer.height))
-                                .clamp(-85.0, 40.0)
-                                .exp();
-                    }
-                }
-                let idx = slice_base + c;
-                let s_rgb =
-                    (fog.inscatter_color + sun.radiance * (fog.sun_inscatter_intensity * ph)) * st;
-                self.scatter_r[idx] = s_rgb.x;
-                self.scatter_g[idx] = s_rgb.y;
-                self.scatter_b[idx] = s_rgb.z;
-                self.extinction[idx] = st;
-                c += 1;
-            }
-        }
+        let lighting = SoftwareFogLighting::new(sun, fog);
+        self.scatter_lit(camera, &lighting, cfg, width, height);
     }
 
     /// SIMD 4-column front-to-back Hillaire `phi1(-u)` energy-conserving slice integration.
@@ -826,6 +746,23 @@ impl SoftwareFroxelGrid {
         }
     }
 
+    /// Optional four-tap tent filter matching the GPU's `tricubic_upsample` option.
+    pub fn sample_filtered(&self, x: f32, y: f32, depth: f32, tent: bool) -> (Vec3, f32) {
+        if !tent || self.nx == 0 || self.ny == 0 {
+            return self.sample_trilinear(x, y, depth);
+        }
+        let dx = 0.5 / self.nx as f32;
+        let dy = 0.5 / self.ny as f32;
+        let mut sum = Vec4::ZERO;
+        for u in [x - dx, x + dx] {
+            for v in [y - dy, y + dy] {
+                let (l, t) = self.sample_trilinear(u, v, depth);
+                sum += l.extend(t);
+            }
+        }
+        (sum.truncate() * 0.25, sum.w * 0.25)
+    }
+
     /// Trilinear sample of integrated `(inscatter_rgb, transmittance)` at screen UV + linear view depth.
     #[inline]
     pub fn sample_trilinear(&self, uv_x: f32, uv_y: f32, view_depth: f32) -> (Vec3, f32) {
@@ -834,8 +771,10 @@ impl SoftwareFroxelGrid {
         }
         let fx = (uv_x.clamp(0.0, 1.0) * self.nx as f32 - 0.5).clamp(0.0, (self.nx - 1) as f32);
         let fy = (uv_y.clamp(0.0, 1.0) * self.ny as f32 - 0.5).clamp(0.0, (self.ny - 1) as f32);
-        let fz = (froxel_slice_from_depth(self.z_params, view_depth) - 0.5)
-            .clamp(0.0, (self.nz - 1) as f32);
+        // Texel z stores the integral through edge z+1. Edge zero is a virtual
+        // transparent texel, not the already integrated first cell.
+        let slice = froxel_slice_from_depth(self.z_params, view_depth);
+        let fz = (slice - 1.0).clamp(0.0, (self.nz - 1) as f32);
         let x0 = fx.floor() as usize;
         let y0 = fy.floor() as usize;
         let z0 = fz.floor() as usize;
@@ -861,6 +800,7 @@ impl SoftwareFroxelGrid {
         let c01 = fetch(x0, y0, z1).lerp(fetch(x1, y0, z1), tx);
         let c11 = fetch(x0, y1, z1).lerp(fetch(x1, y1, z1), tx);
         let v = c00.lerp(c10, ty).lerp(c01.lerp(c11, ty), tz);
+        let v = Vec4::W.lerp(v, slice.min(1.0));
         (v.truncate(), v.w.clamp(0.0, 1.0))
     }
 }

@@ -14,6 +14,18 @@ pub fn shade_cloud(
     light: Light,
     visibility: f32,
 ) -> Vec3 {
+    crate::software::tonemap(shade_cloud_hdr(s, n_world, v_world, light, visibility))
+}
+
+/// Linear sphere radiance for rendering before fog and exposure.
+#[inline]
+pub fn shade_cloud_hdr(
+    s: &Sphere,
+    n_world: Vec3,
+    v_world: Vec3,
+    light: Light,
+    visibility: f32,
+) -> Vec3 {
     let mat = s.material();
     let base = mat.color;
     let rough = mat.roughness.clamp(0.08, 1.0);
@@ -50,8 +62,7 @@ pub fn shade_cloud(
     let ambient = (hemi * albedo * (Vec3::ONE - f0)
         + env_spec * (f0 * env_brdf.x + Vec3::splat(env_brdf.y)))
         * ao;
-    let c = (emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim).max(Vec3::ZERO);
-    (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
+    (emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim).max(Vec3::ZERO)
 }
 
 /// 4-wide SIMD cancellation-free Hearn–Baker perspective ray-sphere discriminant test:

@@ -391,6 +391,137 @@ pub fn build_meshlets_slice(
     )
 }
 
+/// One triangle centroid plus its original ID, packed into 16 bytes.
+#[derive(Clone, Copy)]
+pub struct SpatialFace {
+    pub center: Vec3,
+    pub source: u32,
+}
+
+/// Bisect on the longest physical axis, at a multiple of the triangle
+/// budget. Only the final leaf can be short. Unlike taking consecutive
+/// Morton runs this does not bridge discontinuities in the space-filling curve.
+pub fn partition_faces(faces: &mut [SpatialFace], budget: usize) {
+    let budget = budget.max(1);
+    if faces.len() <= budget {
+        return;
+    }
+    let mut lo = Vec3::INFINITY;
+    let mut hi = Vec3::NEG_INFINITY;
+    for face in faces.iter() {
+        lo = lo.min(face.center);
+        hi = hi.max(face.center);
+    }
+    let span = hi - lo;
+    let axis = if span.x >= span.y && span.x >= span.z {
+        0
+    } else if span.y >= span.z {
+        1
+    } else {
+        2
+    };
+    let mid = faces.len().div_ceil(budget) / 2 * budget;
+    faces.select_nth_unstable_by(mid, |a, b| a.center[axis].total_cmp(&b.center[axis]));
+    let (left, right) = faces.split_at_mut(mid);
+    partition_faces(left, budget);
+    partition_faces(right, budget);
+}
+
+/// Pack spatial leaves directly. A leaf of disconnected or split-normal
+/// faces can exceed the vertex limit; use the adjacency builder for just
+/// that leaf instead of splitting all leaves at the worst-case 3 verts/tri.
+pub fn spatial_meshlets(
+    scratch: &mut MeshletScratch,
+    vertices: &[Vertex],
+    triangles: &[[u32; 3]],
+    ids: &[(u32, u32)],
+    max_tris: usize,
+    max_verts: usize,
+) -> Vec<MeshletRaw> {
+    let max_tris = max_tris.clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
+    let max_verts = max_verts.clamp(3, MAX_CLUSTER_VERTICES);
+    let mut faces = Vec::with_capacity(ids.len());
+    for &(_, source) in ids {
+        let [a, b, c] =
+            triangles[source as usize].map(|i| Vec3::from(vertices[i as usize].position));
+        faces.push(SpatialFace {
+            center: (a + b + c) * (1.0 / 3.0),
+            source,
+        });
+    }
+    partition_faces(&mut faces, max_tris);
+    let mut out = Vec::with_capacity(ids.len().div_ceil(max_tris));
+    let mut keys = [u32::MAX; MAX_CLUSTER_VERTICES * 2];
+    scratch.scratch_pts.clear();
+    scratch.scratch_tpos.clear();
+    scratch.scratch_tnrm.clear();
+    scratch.scratch_pts.reserve(max_verts);
+    scratch.scratch_tpos.reserve(max_tris);
+    scratch.scratch_tnrm.reserve(max_tris);
+    'leaves: for leaf in faces.chunks(max_tris) {
+        keys.fill(u32::MAX);
+        scratch.scratch_pts.clear();
+        scratch.scratch_tpos.clear();
+        scratch.scratch_tnrm.clear();
+        let mut lo = Vec3::INFINITY;
+        let mut hi = Vec3::NEG_INFINITY;
+        for face in leaf {
+            let tri = triangles[face.source as usize];
+            let v = tri.map(|i| vertices[i as usize]);
+            scratch.scratch_tpos.push(v.map(|v| v.position));
+            scratch.scratch_tnrm.push(v.map(|v| v.normal));
+            for (id, vertex) in tri.into_iter().zip(v) {
+                let mut h = (id.wrapping_mul(0x9E37_79B9) >> (32 - keys.len().ilog2())) as usize;
+                while keys[h] != u32::MAX && keys[h] != id {
+                    h = (h + 1) & (keys.len() - 1);
+                }
+                if keys[h] == id {
+                    continue;
+                }
+                if scratch.scratch_pts.len() == max_verts {
+                    let mut subset = [(0, 0); MAX_GPU_CLUSTER_TRIANGLES];
+                    for (dst, src) in subset.iter_mut().zip(leaf) {
+                        dst.1 = src.source;
+                    }
+                    out.extend(build_meshlets_slice_with_scratch(
+                        scratch,
+                        vertices,
+                        triangles,
+                        &subset[..leaf.len()],
+                        max_tris,
+                        max_verts,
+                    ));
+                    continue 'leaves;
+                }
+                keys[h] = id;
+                scratch.scratch_pts.push(vertex.position);
+                let p = Vec3::from(vertex.position);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+        let center = (lo + hi) * 0.5;
+        let r2 = scratch
+            .scratch_pts
+            .iter()
+            .map(|&p| Vec3::from(p).distance_squared(center))
+            .fold(0.0, f32::max);
+        out.push(MeshletRaw {
+            tris: leaf.iter().map(|f| triangles[f.source as usize]).collect(),
+            source_tris: leaf.iter().map(|f| f.source).collect(),
+            center,
+            box_radius: r2.sqrt() * (1.0 + 4.0 * f32::EPSILON),
+            sphere: compute_sphere_epos14(&scratch.scratch_pts),
+            cone: compute_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm))
+                .pack_snorm8x4(),
+            aabb_min: lo,
+            aabb_max: hi,
+            generating_group: INVALID_GROUP,
+        });
+    }
+    out
+}
+
 /// Build LOD-0 meshlets in parallel across persistent workers using fixed core-count-independent
 /// Morton slices, plus compatible flat [`Clusters`] streams for CPU picking and bounds queries.
 pub fn build_lod0_meshlets(
@@ -403,7 +534,9 @@ pub fn build_lod0_meshlets(
     let nt = triangles.len();
     let min_b = bounds.center - bounds.half_size;
     let extent = (bounds.half_size * 2.0).max(Vec3::splat(1e-12));
-    let inv_extent = Vec3::ONE / extent;
+    // Preserve physical aspect ratio: normalizing each axis independently
+    // turns a shallow heightfield into a fragmented stack of Morton slabs.
+    let inv_extent = Vec3::splat(extent.max_element().recip());
 
     let mut morton = vec![(0u32, 0u32); nt];
     let workers = if nt >= 16_384 {
@@ -449,7 +582,7 @@ pub fn build_lod0_meshlets(
         let mut scratch = MeshletScratch::default();
         let mut all = Vec::with_capacity(nt.div_ceil(max_tris) + 8);
         for sub in morton.chunks(slice_target) {
-            all.extend(build_meshlets_slice_with_scratch(
+            all.extend(spatial_meshlets(
                 &mut scratch,
                 vertices,
                 triangles,
@@ -476,7 +609,7 @@ pub fn build_lod0_meshlets(
                 }
                 let start = si * slice_target;
                 let end = (start + slice_target).min(nt);
-                let built = build_meshlets_slice_with_scratch(
+                let built = spatial_meshlets(
                     &mut scratch,
                     vertices,
                     triangles,

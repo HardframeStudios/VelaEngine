@@ -331,6 +331,10 @@ impl LitRenderer {
         clear: Vec3,
         hdr_on: bool,
     ) {
+        #[cfg(feature = "hdr")]
+        if hdr_on && self.screen.set_hdr_scratch(&self.device, true) {
+            self.rebuild_bind_groups();
+        }
         let clear_color = w::Color {
             r: clear.x as f64,
             g: clear.y as f64,

@@ -2,8 +2,8 @@
 //! zero-churn compaction, and coarse meshlet emission.
 
 use super::super::{
-    Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_wedge_ring,
-    eval_collapse_cost, find_rep, refit_normals_fem,
+    Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_wedge_ring, find_rep,
+    queue_collapse, refit_normals_fem,
 };
 use super::weld::merge_small_meshlets;
 use crate::{
@@ -87,7 +87,7 @@ pub fn count_live_vertices_ws(ws: &mut SimplifyWorkspace) -> usize {
 
 /// Prune smallest unlocked disconnected components (e.g. individual foliage leaf cards) when
 /// manifold edge collapses alone cannot reach `target_tris`, pricing each pruned component with
-/// a conservative Hausdorff upper bound to the nearest surviving component.
+/// a feature-size floor; bidirectional sampling then charges the distance to surviving geometry.
 pub fn prune_disconnected_components(
     ws: &mut SimplifyWorkspace,
     target_tris: usize,
@@ -278,7 +278,7 @@ pub fn execute_collapse(
     v_u: u32,
     p_opt: Vec3,
     min_area: f32,
-    unlock_all: bool,
+    _unlock_all: bool,
     alive_count: &mut usize,
 ) {
     let (u, v) = (u_u as usize, v_u as usize);
@@ -366,7 +366,7 @@ pub fn execute_collapse(
 
         let mut best_vw = None;
         let mut best_dot = 0.95_f32;
-        let force_merge = unlock_all || ws.v_wedges.len() >= 24;
+        let force_merge = ws.v_wedges.len() >= 24;
         if force_merge {
             best_dot = f32::NEG_INFINITY;
         }
@@ -502,7 +502,7 @@ pub fn simplify_one_group(
     let q = ctx.lattice.quantum;
     let min_area = (q * q * 1e-4).max(1e-24);
     let area_floor = (f64::from(q) * f64::from(q) * 1e-2).max(1e-24);
-    let min_len2 = (q * q * 1e-6).max(1e-24);
+    let min_area2 = min_area * min_area;
 
     // Map unique group vertices into coupled canonical seam-wedge rings (split when normal dot <= 0.95).
     for c in group_clusters {
@@ -523,7 +523,7 @@ pub fn simplify_one_group(
                         let mut cur = head;
                         let mut ring_count = 0usize;
                         loop {
-                            if ctx.unlock_all || nrm.dot(ws.local_nrm[cur]) > 0.95 {
+                            if nrm.dot(ws.local_nrm[cur]) > 0.95 {
                                 found = Some(cur as u32);
                                 break;
                             }
@@ -567,11 +567,14 @@ pub fn simplify_one_group(
                         ws.g_to_l_keys[h] = cv;
                         ws.g_to_l_vals[h] = lc;
                         ws.canon_head.push(next);
-                        ws.local_pos.push(Vec3::from(ctx.lattice.snap(v.position)));
+                        ws.local_pos.push(Vec3::from(if ctx.cfg.quantize_vertices {
+                            ctx.lattice.snap(v.position)
+                        } else {
+                            v.position
+                        }));
                         ws.local_nrm.push(nrm);
-                        ws.local_locked
-                            .push(!ctx.unlock_all && ctx.locked_canon[cv as usize]);
-                        // Always preserve open outer-perimeter flags even on root `unlock_all` merges.
+                        // Even a forced target cannot override a cross-group constraint.
+                        ws.local_locked.push(ctx.locked_canon[cv as usize]);
                         ws.local_open.push(ctx.open_canon[cv as usize]);
                         ws.local_rep.push(next);
                         ws.local_canon.push(lc);
@@ -629,6 +632,18 @@ pub fn simplify_one_group(
         }
     }
 
+    // Preserve a common non-grazing projection when one exists. Use absolute
+    // values so the choice is identical for a sheet and its reversed copy.
+    let projection = ws.tri_orig_fn.iter().fold(Vec3::ONE, |m, n| m.min(n.abs()));
+    let axis = if projection.x >= projection.y.max(projection.z) {
+        0
+    } else if projection.y >= projection.z {
+        1
+    } else {
+        2
+    };
+    ws.projection_axis = (projection[axis] > 0.15).then_some(axis);
+
     // Add Garland-Heckbert border penalty planes on open outer perimeter edges (canonical-aware).
     let edge_min_len = (q * 0.25).max(1e-12);
     let mut ring_a = [0u32; 32];
@@ -645,7 +660,7 @@ pub fn simplify_one_group(
             let lc_b = ws.local_canon[b];
             let head_a = ws.canon_head[ws.local_canon[a] as usize] as usize;
             let na = collect_wedge_ring(&ws.wedge_next, head_a, &mut ring_a);
-            let mut shared = 0usize;
+            let mut opposite = None;
             for &wa in &ring_a[..na] {
                 for &ti2 in &ws.local_vtris[wa as usize] {
                     let t2 = ws.tris[ti2 as usize];
@@ -653,11 +668,20 @@ pub fn simplify_one_group(
                         || ws.local_canon[t2[1] as usize] == lc_b
                         || ws.local_canon[t2[2] as usize] == lc_b
                     {
-                        shared += 1;
+                        for v in t2 {
+                            let cv = ws.local_canon[v as usize];
+                            if cv != lc_b && cv != ws.local_canon[a] {
+                                if opposite.is_some_and(|prev| prev != cv) {
+                                    opposite = Some(u32::MAX);
+                                } else {
+                                    opposite = Some(cv);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if shared == 1 {
+            if opposite != Some(u32::MAX) {
                 let pa = ws.local_pos[a];
                 let pb = ws.local_pos[b];
                 let dir = pb - pa;
@@ -665,8 +689,11 @@ pub fn simplify_one_group(
                 if elen > edge_min_len {
                     let perp = dir.cross(orig_n).normalize_or_zero();
                     if perp.length_squared() > 0.5 {
-                        let bw = f64::from(elen * elen) * 6.0 + f64::from(q * q);
-                        let bq = Quadric::from_plane(perp, pa, bw, 0.0);
+                        // Constrain the full border line, including out-of-plane
+                        // movement of a heightfield silhouette.
+                        let bw = f64::from(elen * elen) * 32.0 + f64::from(q * q);
+                        let bq = Quadric::from_plane(perp, pa, bw, 0.0)
+                            .sum(&Quadric::from_plane(orig_n, pa, bw, 0.0));
                         ws.local_quadrics[a].add_assign(&bq);
                         ws.local_quadrics[b].add_assign(&bq);
                     }
@@ -715,17 +742,12 @@ pub fn simplify_one_group(
     ws.edge_opt.resize(ws.edges.len(), Vec3::ZERO);
     ws.edge_err.resize(ws.edges.len(), 0.0);
 
-    for (ei, &(u, v)) in ws.edges.iter().enumerate() {
+    for ei in 0..ws.edges.len() {
+        let (u, v) = ws.edges[ei];
         let ei_u = ei as u32;
         ws.local_vedges[u as usize].push(ei_u);
         ws.local_vedges[v as usize].push(ei_u);
-        if let Some((c, p, err)) = eval_collapse_cost(ws, u as usize, v as usize, ctx.lattice) {
-            let c_pos = c.max(0.0);
-            ws.edge_cost[ei] = c_pos;
-            ws.edge_opt[ei] = p;
-            ws.edge_err[ei] = err;
-            ws.heap.push(Reverse((c_pos.to_bits(), ei_u)));
-        }
+        queue_collapse(ws, ei, ctx.lattice, None);
     }
 
     let max_t = (ctx.cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
@@ -733,9 +755,17 @@ pub fn simplify_one_group(
     let mut alive_count = ws.tris.len();
     let mut max_err = 0.0_f32;
 
+    let mut retried = false;
     while alive_count > ctx.target_tris {
         let Some(Reverse((cost_bits, best_ei_u))) = ws.heap.pop() else {
-            break;
+            if retried {
+                break;
+            }
+            retried = true;
+            for ei in 0..ws.edges.len() {
+                queue_collapse(ws, ei, ctx.lattice, Some(min_area2));
+            }
+            continue;
         };
         let best_ei = best_ei_u as usize;
         if ws.edge_cost[best_ei].to_bits() != cost_bits {
@@ -750,7 +780,7 @@ pub fn simplify_one_group(
 
         let p_opt = ws.edge_opt[best_ei];
         let err = ws.edge_err[best_ei];
-        if !can_collapse_topological_scaled(ws, u, v, p_opt, min_len2) {
+        if !can_collapse_topological_scaled(ws, u, v, p_opt, min_area2) {
             continue;
         }
 
@@ -824,63 +854,34 @@ pub fn simplify_one_group(
         for di in 0..ws.dirty_edges.len() {
             let ei_u = ws.dirty_edges[di];
             let ei = ei_u as usize;
-            let (a, b) = ws.edges[ei];
-            if a == b {
-                ws.edge_cost[ei] = f32::INFINITY;
-                continue;
-            }
-            if let Some((c, p, e)) = eval_collapse_cost(ws, a as usize, b as usize, ctx.lattice) {
-                let c_pos = c.max(0.0);
-                ws.edge_cost[ei] = c_pos;
-                ws.edge_opt[ei] = p;
-                ws.edge_err[ei] = e;
-                ws.heap.push(Reverse((c_pos.to_bits(), ei_u)));
-            } else {
-                ws.edge_cost[ei] = f32::INFINITY;
-            }
+            queue_collapse(ws, ei, ctx.lattice, retried.then_some(min_area2));
         }
     }
 
     // Prune smallest disconnected foliage/card components when edge collapses alone stall.
-    if !ctx.unlock_all && alive_count > ctx.target_tris {
+    if alive_count > ctx.target_tris {
         prune_disconnected_components(ws, ctx.target_tris, &mut alive_count, &mut max_err);
     }
 
-    // Guaranteed single-cluster fit on unconstrained final root merge (`alive <= max_t` AND `verts <= max_v`).
-    if ctx.unlock_all && (alive_count > ctx.target_tris || count_live_vertices_ws(ws) > max_v) {
-        let mut ranked: Vec<(f32, usize)> = Vec::with_capacity(alive_count);
-        for (ti, &a) in ws.tri_alive.iter().enumerate() {
-            if !a {
-                continue;
-            }
-            let t = ws.tris[ti];
-            let p0 = ws.local_pos[t[0] as usize];
-            let p1 = ws.local_pos[t[1] as usize];
-            let p2 = ws.local_pos[t[2] as usize];
-            ranked.push(((p1 - p0).cross(p2 - p0).length() * 0.5, ti));
-        }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut cursor = 0usize;
-        while cursor < ranked.len()
-            && alive_count > 1
-            && (alive_count > ctx.target_tris || count_live_vertices_ws(ws) > max_v)
-        {
-            let ti = ranked[cursor].1;
-            cursor += 1;
-            ws.tri_alive[ti] = false;
-            alive_count = alive_count.saturating_sub(1);
-            let t = ws.tris[ti];
-            let p0 = ws.local_pos[t[0] as usize];
-            let p1 = ws.local_pos[t[1] as usize];
-            let p2 = ws.local_pos[t[2] as usize];
-            let diam = p0.distance(p1).max(p1.distance(p2)).max(p2.distance(p0));
-            max_err = max_err.max(diam * 0.6);
-        }
-    }
-
+    // Never delete arbitrary triangles to fit one root meshlet. A stalled
+    // simplification remains renderable as a bounded terminal cut.
     // Zero-allocation Hammer-Stroud FEM L2 normal refitting on surviving unlocked smooth vertices.
     if ctx.cfg.fem_normals {
         refit_normals_fem(ws, max_err);
+    }
+
+    // Charge actual surface deviation in both directions, including pruned
+    // components and border slides. This is sampled, not a continuous bound.
+    if alive_count < ws.tris.len() {
+        let fine = (ws.orig_tris.as_slice(), ws.orig_pos.as_slice());
+        let coarse = (ws.tris.as_slice(), ws.local_pos.as_slice());
+        let err2 = ws
+            .surface
+            .measure(fine, coarse, &ws.tri_alive, true, max_err * max_err);
+        max_err = ws
+            .surface
+            .measure(coarse, fine, &ws.tri_alive, false, err2)
+            .sqrt();
     }
 
     // Zero-churn compaction into reusable workspace buffers + coarse meshlet emission.
@@ -938,6 +939,31 @@ pub fn simplify_one_group(
     );
     merge_small_meshlets(&ws.out_verts, &mut out_clusters, max_t, max_v);
 
+    if out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
+        // Tight vertex budgets can make a new packing worse than the input.
+        // Keep this group unchanged without blocking unrelated groups or
+        // increasing the number of parents that a child must record.
+        out_clusters.clear();
+        ws.out_verts.clear();
+        ws.g_to_l_keys.fill(u32::MAX);
+        for &c in group_clusters {
+            let mut copy = c.clone();
+            for index in copy.tris.iter_mut().flatten() {
+                let mut h = index.wrapping_mul(0x9E37_79B9) as usize & mask;
+                while ws.g_to_l_keys[h] != u32::MAX && ws.g_to_l_keys[h] != *index {
+                    h = (h + 1) & mask;
+                }
+                if ws.g_to_l_keys[h] == u32::MAX {
+                    ws.g_to_l_keys[h] = *index;
+                    ws.g_to_l_vals[h] = ws.out_verts.len() as u32;
+                    ws.out_verts.push(ctx.vertices[*index as usize]);
+                }
+                *index = ws.g_to_l_vals[h];
+            }
+            out_clusters.push(copy);
+        }
+        max_err = 0.0;
+    }
     let mut vertices = Vec::with_capacity(ws.out_verts.len());
     vertices.extend_from_slice(&ws.out_verts);
     GroupSimplifyOut {

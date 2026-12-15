@@ -516,10 +516,16 @@ impl ClusterSlotBuffers {
         let need_idx = (u64::from(total_tris) * 3).min(u64::from(max_idx_fit)) as u32;
         let need_idx = need_idx.max(4096).min(max_idx_fit);
         if need_idx > self.indices_cap {
-            self.indices_cap = need_idx
-                .checked_next_power_of_two()
-                .unwrap_or(max_idx_fit)
-                .min(max_idx_fit);
+            // Shadow views have no late phase. Round large transient draws
+            // to 1/8-power-of-two steps rather than reserving up to 2x.
+            let upper = need_idx.checked_next_power_of_two().unwrap_or(max_idx_fit);
+            self.indices_cap = if !self.has_late && upper >= 65_536 {
+                let step = upper / 8;
+                need_idx.div_ceil(step).saturating_mul(step)
+            } else {
+                upper
+            }
+            .min(max_idx_fit);
             self.indices_early = device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela compacted idx early"),
                 size: u64::from(self.indices_cap) * 4,

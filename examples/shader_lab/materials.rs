@@ -23,7 +23,7 @@ use vela::{
 /// Rows `>= STATIC_MESH_COUNT` are animated hero sculptures with wave displacement & iridescence.
 pub const STATIC_MESH_COUNT: u32 = 8;
 
-/// Shared Vela lighting helpers (`tonemap`, `env_brdf_approx`) included by [`CUSTOM_GLSL_SHADER`].
+/// Shared Vela lighting helpers (`tonemap`, `karis_approx`) included by [`CUSTOM_GLSL_SHADER`].
 pub const LIGHTING_GLSL: &str = include_str!("../../src/shaders/lighting.glsl");
 
 /// Custom animated procedural surface shader authored in GLSL `#version 450` targeting
@@ -222,7 +222,7 @@ void main() {
     vec3 albedo = base_rgb * (1.0 - metal);
     vec3 diffuse = albedo * (vec3(1.0) - f);
     vec3 direct = (diffuse / 3.1415927 + f * (d * smith)) * frame.radiance.rgb * (nl * visibility(v_p, n, nl));
-    vec2 ab = env_brdf_approx(nv, rough);
+    vec2 ab = karis_approx(nv, rough);
     vec3 f_env = clamp(f0 * ab.x + vec3(ab.y), vec3(0.0), vec3(1.0));
     vec3 r_dir = reflect(-v, n);
     vec3 hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);

@@ -128,9 +128,9 @@ void main() {
     vec3 h = normalize(v + l);
     float nl = max(dot(n, l), 0.0);
     float nv = max(dot(n, v), 0.001);
-    float nh = max(dot(n, h), 0.0);
+    float nh = clamp(dot(n, h), 0.0, 1.0);
     float a2 = rough * rough * rough * rough;
-    float denom = nh * nh * (a2 - 1.0) + 1.0;
+    float denom = (1.0 - nh * nh) + nh * nh * a2;
     float d = a2 / (3.14159265 * denom * denom);
     float smith = 0.5 / max(
         nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2),
@@ -139,14 +139,12 @@ void main() {
     vec3 f0 = mix(vec3(0.04), v_base.rgb, metal);
     vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
     vec3 albedo = v_base.rgb * (1.0 - metal);
-    vec3 diffuse = albedo * (vec3(1.0) - f);
-    vec3 direct = (diffuse / 3.14159265 + f * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
-    vec2 ab = env_brdf_approx(nv, rough);
-    vec3 f_env = clamp(f0 * ab.x + vec3(ab.y), vec3(0.0), vec3(1.0));
+    BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
+    vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
     vec3 r_dir = reflect(-v, n);
     vec3 hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
-    vec3 hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, r_dir.y * 0.5 + 0.5);
-    vec3 ambient = hemi_diff * albedo * (vec3(1.0) - f_env) + hemi_spec * f_env;
+    vec3 hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, specular_sky_weight(n.y, r_dir.y, rough));
+    vec3 ambient = hemi_diff * energy.diffuse + hemi_spec * energy.specular;
     o_color = vec4(tonemap(v_glow.rgb + ambient + direct), 1.0);
 }
 #endif

@@ -24,7 +24,7 @@ use vela_lighting::{STAGE_SHADOW_CACHE, cache};
 #[cfg(feature = "csm")]
 use crate::{geometry::Geometry, simd};
 
-/// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with explicit angular penumbra scale.
+/// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with angular source radius in radians.
 pub fn sun_from_light(light: crate::view::Light, source_radius: f32) -> SunLight {
     SunLight {
         direction: light.direction,
@@ -483,13 +483,18 @@ impl SceneLightingExtractor {
         };
         self.shadow_content = content;
         self.movable_cascade_mask = 0;
-        for i in 0..count {
-            self.receivers[i] = super::receivers::ReceiverFootprint::with_margin(
-                cam,
-                &set.slices[i],
-                &settings.csm,
-                guard,
-            );
+        let filter_world = set.filter_radius_world(&settings.csm);
+        let cone = sun.angular_radius(settings.fog.sun_angular_radius).tan();
+        for (i, slice) in set.movable_slices.iter().take(count).enumerate() {
+            // Bound the shadow cone by this layer's actual depth range. Distant
+            // layers need far fewer texels to cover the same world footprint.
+            let reach = filter_world.min(cone / slice.view_projection.row(2).truncate().length());
+            let filtered = csm::CascadeConfig {
+                pcf_radius_texels: reach / slice.texel_size,
+                ..settings.csm
+            };
+            self.receivers[i] =
+                super::receivers::ReceiverFootprint::with_margin(cam, slice, &filtered, guard);
             self.static_lists[i].clear();
             self.movable_lists[i].clear();
             self.combined_lists[i].clear();
@@ -506,15 +511,10 @@ impl SceneLightingExtractor {
         }
 
         let cascade_bounds = set.simd;
-        let texels = [
-            set.slices[0].texel_size,
-            set.slices[1].texel_size,
-            set.slices[2].texel_size,
-            set.slices[3].texel_size,
-        ];
+        let texels = set.movable_slices.map(|slice| slice.texel_size);
         let caster_lods: [_; csm::MAX_CASCADES] = std::array::from_fn(|i| casters::ShadowLod {
             receivers: self.receivers[i].as_ref(),
-            error: set.slices[i].lod_error(i),
+            error: set.movable_slices[i].lod_error(i),
             width: self.shadow_lod_fade,
             clustered: settings.clustered_shadows,
         });
@@ -523,7 +523,6 @@ impl SceneLightingExtractor {
         // A single recentered near cascade must not walk every static row
         // of the other (often much larger) layers.
         let use_movable_fast_path = caching_active
-            && rebuild_static_mask != cascade_bounds.active_mask
             && self.initialized
             && self.last_scene_id == Some(scene.id)
             && instanced.is_none()
@@ -568,8 +567,7 @@ impl SceneLightingExtractor {
                     hy: &self.mov_hy,
                     hz: &self.mov_hz,
                 };
-                let mut slabs = cascade_slabs(&cascade_bounds);
-                slabs.active &= !rebuild_static_mask;
+                let slabs = cascade_slabs(&cascade_bounds);
                 simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
                 let classify = |c: usize, movables: &mut CasterList| {
                     if slabs.active & (1 << c) == 0 {
@@ -623,8 +621,7 @@ impl SceneLightingExtractor {
                         continue;
                     }
                     let bounds = table.bounds(row);
-                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size)
-                        & !rebuild_static_mask;
+                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
                     if mask == 0 {
                         continue;
                     }
@@ -643,20 +640,47 @@ impl SceneLightingExtractor {
                 }
             }
         }
-        if !use_movable_fast_path || rebuild_static_mask != 0 {
-            let mut slabs = cascade_slabs(&cascade_bounds);
-            if use_movable_fast_path {
-                slabs.active &= rebuild_static_mask;
-            }
-            simd::cull_boxes_slabs(&slabs, table.boxes(), &mut self.cascade_rows);
-            let base_rows = table.base_mesh_rows;
-            for c in 0..count {
-                let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
-                if use_movable_fast_path && !rebuild_static {
+        // A rebuild uses a different, padded grid. Only miss lanes are
+        // current-basis static pages; hits need neither culling nor drawing.
+        for static_pass in [false, true] {
+            let slabs = if static_pass {
+                if !caching_active || rebuild_static_mask == 0 {
                     continue;
                 }
+                let mut s = cascade_slabs(&csm::CascadeBoundsSimd::from_slices(
+                    set.basis,
+                    &set.slices,
+                    count,
+                ));
+                s.active &= rebuild_static_mask;
+                s
+            } else if use_movable_fast_path {
+                continue;
+            } else {
+                cascade_slabs(&cascade_bounds)
+            };
+            simd::cull_boxes_slabs(&slabs, table.boxes(), &mut self.cascade_rows);
+            let base_rows = table.base_mesh_rows;
+            for (c, &live_lod) in caster_lods.iter().take(count).enumerate() {
+                if slabs.active & (1u8 << c) == 0 {
+                    continue;
+                }
+                let (lod, texel) = if static_pass {
+                    // A static page can outlive the current camera footprint.
+                    let page = &set.slices[c];
+                    (
+                        casters::ShadowLod {
+                            receivers: None,
+                            error: page.lod_error(c),
+                            ..live_lod
+                        },
+                        page.texel_size,
+                    )
+                } else {
+                    (live_lod, texels[c])
+                };
                 let min_half = if c >= 2 && min_far_texels > 0.0 {
-                    0.5 * min_far_texels * texels[c]
+                    0.5 * min_far_texels * texel
                 } else {
                     0.0
                 };
@@ -688,17 +712,12 @@ impl SceneLightingExtractor {
                         };
                         &im.mesh
                     };
-                    if !mesh.cast_shadows
-                        || (caching_active && mesh.static_caster && !rebuild_static)
-                    {
+                    if !mesh.cast_shadows || (caching_active && mesh.static_caster != static_pass) {
                         return;
                     }
-                    let mut lod = caster_lods[c];
                     if !caching_active {
                         combined.push_caster(mesh, table, row, lod);
                     } else if mesh.static_caster {
-                        // A static page can outlive the current camera footprint.
-                        lod.receivers = None;
                         statics.push_caster(mesh, table, row, lod);
                     } else {
                         movables.push_caster(mesh, table, row, lod);
@@ -820,6 +839,7 @@ impl SceneLightingExtractor {
         );
         let out = &mut self.local_lights;
         let sources = &self.light_sources;
+        out.reserve(sources.len());
         light_simd::for_each_bit(&self.light_mask, |idx| {
             let (kind, row_u32) = sources[idx];
             let row = row_u32 as usize;
@@ -845,13 +865,11 @@ impl SceneLightingExtractor {
                         && let Some(&world) = scene.slot_world(id)
                     {
                         let pos = Vec3::from(world.translation);
-                        let mut ll = cluster::LocalLight::point(
+                        let ll = cluster::LocalLight::point(
                             pt.color * pt.intensity.max(0.0),
                             pt.effective_radius(),
-                        );
-                        if (pt.decay - 2.0).abs() > 1e-4 {
-                            ll = ll.with_falloff_exponent(pt.decay);
-                        }
+                        )
+                        .with_decay(pt.decay);
                         out.push(ll.pack_gpu(pos, Vec3::NEG_Y, view_affine));
                     }
                 }
@@ -863,15 +881,13 @@ impl SceneLightingExtractor {
                         let pos = Vec3::from(world.translation);
                         let outer = sp.angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01);
                         let inner = (outer * (1.0 - sp.penumbra.clamp(0.0, 1.0))).max(0.0);
-                        let mut ll = cluster::LocalLight::spot(
+                        let ll = cluster::LocalLight::spot(
                             sp.color * sp.intensity.max(0.0),
                             sp.effective_radius(),
                             inner,
                             outer,
-                        );
-                        if (sp.decay - 2.0).abs() > 1e-4 {
-                            ll = ll.with_falloff_exponent(sp.decay);
-                        }
+                        )
+                        .with_decay(sp.decay);
                         let dir = match sp.target {
                             Some(target) => target - pos,
                             None => -Vec3::from(world.matrix3.z_axis),

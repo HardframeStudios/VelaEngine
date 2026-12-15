@@ -351,11 +351,16 @@ impl Renderer {
             self.bound_instances = gpu.instances.generation;
         }
         self.color
-            .upload(&self.device, queue, view.into(), &mut gpu.pool)?;
+            .upload_with_culling(&self.device, queue, view.into(), &mut gpu.pool, false)?;
         self.shadows = shadow.is_some();
         if let Some(s) = shadow {
-            self.casters
-                .upload(&self.device, queue, s.into(), &mut gpu.pool)?;
+            self.casters.upload_with_culling(
+                &self.device,
+                queue,
+                s.into(),
+                &mut gpu.pool,
+                false,
+            )?;
             self.casters
                 .resolve_clusters(&self.device, queue, &gpu.pool);
         }

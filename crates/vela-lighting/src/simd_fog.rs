@@ -1,5 +1,5 @@
 //! Explicit `unsafe` SIMD transcendental and participating-media kernels for volumetric & fog
-//! rendering across `aarch64` NEON, `x86_64` AVX2+FMA / SSE2, `wasm32` `simd128`, and scalar.
+//! rendering across `aarch64` NEON, `x86_64` AVX2+FMA / SSE2, and scalar.
 //!
 //! All `unsafe` blocks carry documented safety invariants; portable fallbacks preserve parity
 //! on every architecture without any `#[allow(...)]` suppressions.
@@ -22,7 +22,6 @@ pub enum VolumetricSimdIsa {
     Neon,
     Avx2Fma,
     Sse2,
-    Wasm128,
     Scalar,
 }
 
@@ -41,15 +40,7 @@ impl VolumetricSimdIsa {
                 Self::Sse2
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            Self::Wasm128
-        }
-        #[cfg(not(any(
-            target_arch = "aarch64",
-            target_arch = "x86_64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             Self::Scalar
         }
@@ -60,7 +51,6 @@ impl VolumetricSimdIsa {
             Self::Neon => "ARM64 NEON",
             Self::Avx2Fma => "x86_64 AVX2+FMA",
             Self::Sse2 => "x86_64 SSE2",
-            Self::Wasm128 => "WASM SIMD128",
             Self::Scalar => "Scalar",
         }
     }
@@ -81,7 +71,7 @@ pub mod neon;
 pub mod x86;
 
 // ---------------------------------------------------------------------------
-// Portable 4-Wide Public SIMD Primitives (NEON / SSE2 / WASM128 / Scalar)
+// Portable 4-Wide Public SIMD Primitives (NEON / SSE2 / Scalar)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -523,3 +513,7 @@ pub fn hg_phase_x4(mu: [f32; 4], g: f32) -> [f32; 4] {
 
 pub mod media;
 pub use media::*;
+pub mod scatter;
+pub use scatter::*;
+pub mod shafts;
+pub use shafts::*;

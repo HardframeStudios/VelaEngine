@@ -178,6 +178,9 @@ impl LitRenderer {
             clip: clip.to_cols_array_2d(),
             inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
+            movable_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
+            movable_texel: [0.01; 4],
+            movable_depth_bias: [0.0001; 4],
             cascade_end: [f32::MAX; 4],
             cascade_fade_plane: [f32::MAX; 4],
             cascade_fade_inv: [0.0; 4],
@@ -186,7 +189,9 @@ impl LitRenderer {
             view_z_row: (-view_mat.row(2)).to_array(),
             eye: cam.eye.extend(exposure).to_array(),
             parallel: parallel_vec,
-            sun: sun_dir.extend(inputs.sun.source_radius).to_array(),
+            sun: sun_dir
+                .extend(inputs.sun.angular_radius(s.fog.sun_angular_radius))
+                .to_array(),
             radiance: inputs
                 .sun
                 .radiance
@@ -194,7 +199,7 @@ impl LitRenderer {
                 .to_array(),
             sky: inputs.sun.sky.extend(0.003).to_array(),
             ground: inputs.sun.ground.extend(1.25).to_array(),
-            shadow_tuning: [0.0, 1.4, inv_fx, self.shadow_targets.size.max(1) as f32],
+            shadow_tuning: [0.0, 0.0, inv_fx, self.shadow_targets.size.max(1) as f32],
             viewport: [w, h, 1.0 / w, 1.0 / h],
             z_params: [1.0, 1.0, 4.0, 0.0],
             grid_dims: [0, 0, 1, 5],
@@ -213,15 +218,20 @@ impl LitRenderer {
             lit.flags[1] = count as u32;
             lit.sky[3] = s.csm.normal_bias;
             lit.ground[3] = s.csm.texel_normal_bias;
-            lit.shadow_tuning[0] = s.csm.receiver_depth_bias;
-            lit.shadow_tuning[1] = s.csm.pcf_radius_texels;
+            lit.shadow_tuning[0] = lit.sun[3].tan();
+            lit.shadow_tuning[1] = cascades.filter_radius_world(&s.csm);
             let stride = self.shadow_stride as usize;
-            let total_bytes = count * stride;
-            let mut shadow_pack = [0u8; 4 * 256];
+            let caching = mask & crate::STAGE_SHADOW_CACHE != 0;
+            let total_bytes = (count + if caching { 4 } else { 0 }) * stride;
+            let mut shadow_pack = [0u8; 8 * 256];
             let pack_contiguous = total_bytes <= shadow_pack.len();
             for i in 0..count {
                 let sl = &cascades.slices[i];
-                let depth_span = (sl.max_z_ls - sl.min_z_ls).max(1.0);
+                let live = &cascades.movable_slices[i];
+                let bias = |slice: &crate::csm::CascadeSlice| {
+                    let inv_span = slice.view_projection.row(2).truncate().length();
+                    (s.csm.receiver_depth_bias * slice.texel_size * inv_span).max(1e-6)
+                };
                 lit.cascade_vp[i] = sl.view_projection.to_cols_array_2d();
                 lit.cascade_end[i] = sl.split_far;
                 lit.cascade_fade_plane[i] = sl.fade_plane;
@@ -231,18 +241,25 @@ impl LitRenderer {
                     0.0
                 };
                 lit.cascade_texel[i] = sl.texel_size;
-                lit.cascade_depth_bias[i] =
-                    (s.csm.receiver_depth_bias * sl.texel_size / depth_span).max(1e-6);
-                let sv = ShadowViewUniform {
-                    clip: sl.view_projection.to_cols_array_2d(),
-                    origin: sl.texel_origin(),
-                };
-                let bytes = bytemuck::bytes_of(&sv);
-                if pack_contiguous {
-                    let off = i * stride;
-                    shadow_pack[off..off + bytes.len()].copy_from_slice(bytes);
-                } else {
-                    queue.write_buffer(&self.shadow_uniform, (i * stride) as u64, bytes);
+                lit.cascade_depth_bias[i] = bias(sl);
+                lit.movable_vp[i] = live.view_projection.to_cols_array_2d();
+                lit.movable_texel[i] = live.texel_size;
+                lit.movable_depth_bias[i] = bias(live);
+                for (slot, slice) in [(i, live), (4 + i, sl)] {
+                    if slot >= 4 && !caching {
+                        break;
+                    }
+                    let sv = ShadowViewUniform {
+                        clip: slice.view_projection.to_cols_array_2d(),
+                        origin: slice.texel_origin(),
+                    };
+                    let bytes = bytemuck::bytes_of(&sv);
+                    let off = slot * stride;
+                    if pack_contiguous {
+                        shadow_pack[off..off + bytes.len()].copy_from_slice(bytes);
+                    } else {
+                        queue.write_buffer(&self.shadow_uniform, off as u64, bytes);
+                    }
                 }
             }
             if pack_contiguous && total_bytes > 0 {
@@ -253,7 +270,7 @@ impl LitRenderer {
         #[cfg(feature = "clustered-lights")]
         {
             let dims = s.light_grid.grid_dims(inputs.width, inputs.height);
-            let zp = s.light_grid.z_params(cam.far);
+            let zp = s.light_grid.z_params_for_camera(cam.near, cam.far);
             lit.z_params = [zp.x, zp.y, zp.z, 0.0];
             lit.grid_dims = [
                 dims[0],
@@ -262,23 +279,20 @@ impl LitRenderer {
                 s.light_grid.pixel_size_shift.clamp(4, 6),
             ];
             self.active_grid_dims = dims;
-            self.active_local_lights = inputs.local_lights.len() as u32;
-            if !inputs.local_lights.is_empty() {
-                let words: &[u64] = bytemuck::cast_slice(inputs.local_lights);
-                let mut digest = 0xCBF2_9CE4_8422_2325_u64 ^ (self.active_local_lights as u64);
-                for &word in words {
-                    digest = (digest ^ word).wrapping_mul(0x0100_0000_01B3);
-                }
-                if digest != self.last_lights_digest
-                    || self.active_local_lights != self.last_lights_count
-                {
-                    queue.write_buffer(
-                        &self.lights_buffer,
-                        0,
-                        bytemuck::cast_slice(inputs.local_lights),
-                    );
-                    self.last_lights_digest = digest;
-                    self.last_lights_count = self.active_local_lights;
+            let lights = &inputs.local_lights
+                [..inputs.local_lights.len().min(self.lights_capacity as usize)];
+            self.active_local_lights = lights.len() as u32;
+            if mask & STAGE_CLUSTERED_LIGHTS == 0 {
+                // Volume shaders use the grid dimensions as their enable flag.
+                lit.grid_dims = [0; 4];
+            } else {
+                let bytes: &[u8] = bytemuck::cast_slice(lights);
+                // Unlike a digest this short-circuits on moving lights, with no
+                // collision risk, serial multiply chain or u64 alignment requirement.
+                if bytes != bytemuck::cast_slice::<_, u8>(&self.uploaded_lights) {
+                    queue.write_buffer(&self.lights_buffer, 0, bytes);
+                    self.uploaded_lights.clear();
+                    self.uploaded_lights.extend_from_slice(lights);
                 }
             }
             let gu = GridUniform {
@@ -292,7 +306,7 @@ impl LitRenderer {
                 counts: [
                     self.active_local_lights,
                     s.light_grid.max_lights_per_cell.clamp(1, 256),
-                    self.indices_capacity,
+                    self.indices_capacity.min(s.light_grid.max_culled_entries),
                     0,
                 ],
             };

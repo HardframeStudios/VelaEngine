@@ -151,6 +151,22 @@ pub fn weld_positions(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>
 }
 
 pub fn weld_positions_small(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>, u32) {
+    weld_position_keys(vertices, |v| lattice.quantize(v.position))
+}
+
+/// The full-precision stream never snaps LOD 0. Keep distinct input positions
+/// distinct so a boundary wedge always matches its exact leaf counterpart.
+pub fn weld_positions_exact(vertices: &[Vertex]) -> (Vec<u32>, u32) {
+    weld_position_keys(vertices, |v| {
+        v.position.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+    })
+}
+
+/// Weld by a deterministic finite-position key (`u32::MAX` is reserved).
+pub fn weld_position_keys(
+    vertices: &[Vertex],
+    key: impl Fn(&Vertex) -> [u32; 3],
+) -> (Vec<u32>, u32) {
     let nv = vertices.len();
     let cap = (nv * 2).next_power_of_two().max(16);
     let mask = cap - 1;
@@ -160,12 +176,12 @@ pub fn weld_positions_small(vertices: &[Vertex], lattice: &DyadicLattice) -> (Ve
     let mut unique = 0u32;
 
     for (i, v) in vertices.iter().enumerate() {
-        let q = lattice.quantize(v.position);
-        let mut h = (q[0]
+        let q = key(v);
+        let hash = q[0]
             .wrapping_mul(0x9E37_79B1)
             .wrapping_add(q[1].wrapping_mul(0x85EB_CA77))
-            .wrapping_add(q[2].wrapping_mul(0xC2B2_AE3D)) as usize)
-            & mask;
+            .wrapping_add(q[2].wrapping_mul(0xC2B2_AE3D));
+        let mut h = (hash ^ (hash >> 16)) as usize & mask;
         loop {
             if keys[h] == q {
                 remap[i] = vals[h];
@@ -184,7 +200,7 @@ pub fn weld_positions_small(vertices: &[Vertex], lattice: &DyadicLattice) -> (Ve
     (remap, unique)
 }
 
-/// Detect canonical vertices lying on open outer mesh edges (1 incident triangle across the mesh),
+/// Detect edges with one distinct opposite vertex, including reversed copies of a border face,
 /// sharded across 64 L2-resident buckets in parallel for large triangle counts (`>= 16,384`).
 pub fn detect_open_border_verts(
     clusters: &[MeshletRaw],
@@ -205,13 +221,13 @@ pub fn detect_open_border_verts(
 
     // Phase A: extract canonical undirected edge keys into 64 hash shards per worker.
     let chunk = clusters.len().div_ceil(workers);
-    let mut worker_buckets: Vec<Vec<Vec<u64>>> = Vec::with_capacity(workers);
+    let mut worker_buckets = Vec::with_capacity(workers);
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         for c_slice in clusters.chunks(chunk) {
             handles.push(s.spawn(move || {
                 let est = (c_slice.len() * 384 / WELD_SHARDS).saturating_add(32);
-                let mut buckets: Vec<Vec<u64>> =
+                let mut buckets: Vec<Vec<[u32; 3]>> =
                     (0..WELD_SHARDS).map(|_| Vec::with_capacity(est)).collect();
                 for c in c_slice {
                     for &t in &c.tris {
@@ -222,13 +238,14 @@ pub fn detect_open_border_verts(
                         ];
                         for e in 0..3 {
                             let (a, b) = (cs[e], cs[(e + 1) % 3]);
-                            if a == b {
+                            let opposite = cs[(e + 2) % 3];
+                            if a == b || a == opposite || b == opposite {
                                 continue;
                             }
                             let k = (u64::from(a.min(b)) << 32) | u64::from(a.max(b));
                             let sh = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize)
                                 & (WELD_SHARDS - 1);
-                            buckets[sh].push(k);
+                            buckets[sh].push([a.min(b), a.max(b), opposite]);
                         }
                     }
                 }
@@ -242,7 +259,7 @@ pub fn detect_open_border_verts(
         }
     });
 
-    // Phase B: count edge multiplicities per shard in reusable L2-resident tables.
+    // Phase B: track distinct opposite vertices per shard in reusable L2-resident tables.
     let shards_per_worker = WELD_SHARDS.div_ceil(workers);
     let wb_ref = &worker_buckets;
     let mut open_lists: Vec<Vec<u32>> = Vec::with_capacity(workers);
@@ -253,7 +270,7 @@ pub fn detect_open_border_verts(
             let s_end = (s_start + shards_per_worker).min(WELD_SHARDS);
             handles.push(s.spawn(move || {
                 let mut edge_key: Vec<u64> = Vec::new();
-                let mut edge_cnt: Vec<u16> = Vec::new();
+                let mut edge_opp: Vec<u32> = Vec::new();
                 let mut open_verts = Vec::with_capacity(1024);
                 for sh in s_start..s_end {
                     let total: usize = wb_ref.iter().map(|wb| wb[sh].len()).sum();
@@ -265,21 +282,24 @@ pub fn detect_open_border_verts(
                     let mask = cap - 1;
                     edge_key.clear();
                     edge_key.resize(cap, u64::MAX);
-                    edge_cnt.clear();
-                    edge_cnt.resize(cap, 0);
+                    edge_opp.clear();
+                    edge_opp.resize(cap, u32::MAX);
                     for wb in wb_ref {
-                        for &k in &wb[sh] {
+                        for &[a, b, opposite] in &wb[sh] {
+                            let k = (u64::from(a) << 32) | u64::from(b);
                             let mut h =
                                 ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & mask;
                             loop {
                                 let cur = edge_key[h];
                                 if cur == k {
-                                    edge_cnt[h] = edge_cnt[h].saturating_add(1);
+                                    if edge_opp[h] != opposite {
+                                        edge_opp[h] = u32::MAX;
+                                    }
                                     break;
                                 }
                                 if cur == u64::MAX {
                                     edge_key[h] = k;
-                                    edge_cnt[h] = 1;
+                                    edge_opp[h] = opposite;
                                     break;
                                 }
                                 h = (h + 1) & mask;
@@ -287,7 +307,7 @@ pub fn detect_open_border_verts(
                         }
                     }
                     for (idx, &k) in edge_key.iter().enumerate() {
-                        if k != u64::MAX && edge_cnt[idx] == 1 {
+                        if k != u64::MAX && edge_opp[idx] != u32::MAX {
                             open_verts.push((k >> 32) as u32);
                             open_verts.push((k & 0xFFFF_FFFF) as u32);
                         }
@@ -323,7 +343,7 @@ pub fn detect_open_border_small(
     let cap = (total_tris * 6).next_power_of_two().max(32);
     let mask = cap - 1;
     let mut edge_key = vec![u64::MAX; cap];
-    let mut edge_cnt = vec![0u16; cap];
+    let mut edge_opp = vec![u32::MAX; cap];
 
     for c in clusters {
         for &t in &c.tris {
@@ -334,19 +354,22 @@ pub fn detect_open_border_small(
             ];
             for e in 0..3 {
                 let (a, b) = (cs[e], cs[(e + 1) % 3]);
-                if a == b {
+                let opposite = cs[(e + 2) % 3];
+                if a == b || a == opposite || b == opposite {
                     continue;
                 }
                 let k = (u64::from(a.min(b)) << 32) | u64::from(a.max(b));
                 let mut h = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
                 loop {
                     if edge_key[h] == k {
-                        edge_cnt[h] = edge_cnt[h].saturating_add(1);
+                        if edge_opp[h] != opposite {
+                            edge_opp[h] = u32::MAX;
+                        }
                         break;
                     }
                     if edge_key[h] == u64::MAX {
                         edge_key[h] = k;
-                        edge_cnt[h] = 1;
+                        edge_opp[h] = opposite;
                         break;
                     }
                     h = (h + 1) & mask;
@@ -357,7 +380,7 @@ pub fn detect_open_border_small(
 
     let mut is_open = vec![false; canon_count];
     for (idx, &k) in edge_key.iter().enumerate() {
-        if k != u64::MAX && edge_cnt[idx] == 1 {
+        if k != u64::MAX && edge_opp[idx] != u32::MAX {
             let a = (k >> 32) as usize;
             let b = (k & 0xFFFF_FFFF) as usize;
             if a < canon_count {

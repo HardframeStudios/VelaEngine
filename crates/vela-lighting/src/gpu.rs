@@ -130,9 +130,7 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub active_local_lights: u32,
     #[cfg(feature = "clustered-lights")]
-    pub last_lights_digest: u64,
-    #[cfg(feature = "clustered-lights")]
-    pub last_lights_count: u32,
+    pub uploaded_lights: Vec<GpuLocalLight>,
     pub active_stages: u32,
     pub frame_index: u32,
     /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
@@ -215,7 +213,7 @@ impl LitRenderer {
         let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline, shadow_masked) = {
             let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
             let stride = (size_of::<ShadowViewUniform>() as u32).next_multiple_of(align);
-            let buf = uniform_buffer(device, "vela-lighting shadow views", (stride * 4) as u64);
+            let buf = uniform_buffer(device, "vela-lighting shadow views", (stride * 8) as u64);
             let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
                 label: Some("vela-lighting shadow bgl"),
                 entries: &[w::BindGroupLayoutEntry {
@@ -694,9 +692,7 @@ impl LitRenderer {
             #[cfg(feature = "clustered-lights")]
             active_local_lights: 0,
             #[cfg(feature = "clustered-lights")]
-            last_lights_digest: 0,
-            #[cfg(feature = "clustered-lights")]
-            last_lights_count: u32::MAX,
+            uploaded_lights: Vec::with_capacity(lights_capacity as usize),
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
             temporal_jitter: false,
@@ -870,6 +866,16 @@ impl LitRenderer {
             dirty = true;
         }
 
+        #[cfg(feature = "hdr")]
+        {
+            let settings = &inputs.settings;
+            let edge_aa = settings.hdr.enabled
+                && settings.hdr.edge_aa
+                && settings.stage_enabled(crate::STAGE_HDR)
+                && settings.debug_view == crate::DebugView::Lit;
+            dirty |= self.screen.set_hdr_scratch(&self.device, edge_aa);
+        }
+
         #[cfg(feature = "csm")]
         {
             let target_shadow = inputs.settings.csm.shadow_size.max(1);
@@ -897,7 +903,7 @@ impl LitRenderer {
                     "vela-lighting local lights",
                     (self.lights_capacity as u64) * size_of::<GpuLocalLight>() as u64,
                 );
-                self.last_lights_count = u32::MAX;
+                self.uploaded_lights.clear();
                 dirty = true;
             }
             let max_cells = ((storage_limit / 8) as u32).max(1);

@@ -11,6 +11,14 @@ use glam::Affine3A;
 
 /// Default half-width as a fraction of a projected-error threshold.
 pub const DEFAULT_FADE: f32 = 0.1;
+/// The DAG shader moves from rank zero to full rank over [1, 1 + 2w].
+/// Advance the entire demand test so *full* refinement, not the first fine
+/// pixel, falls at the error budget. Apply before CPU sizing and GPU pruning.
+#[inline]
+pub fn dag_demand_scale(scale: f32, width: f32) -> f32 {
+    scale * (1.0 + 2.0 * width)
+}
+
 /// 26 bits address more than 4 GiB of instance data. The other six encode
 /// a 1..31 split and its polarity. Cluster jobs carry sidedness separately.
 pub const ROW_BITS: u32 = 26;

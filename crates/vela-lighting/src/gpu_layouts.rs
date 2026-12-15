@@ -145,7 +145,12 @@ pub struct FrameInputs<'a> {
 pub struct LitFrameUniform {
     pub clip: [[f32; 4]; 4],
     pub inv_clip_rel: [[f32; 4]; 4],
+    /// Static page (or uncached combined map) projections.
     pub cascade_vp: [[[f32; 4]; 4]; 4],
+    /// Independent, unpadded active-layer projections (also used by volume shadows).
+    pub movable_vp: [[[f32; 4]; 4]; 4],
+    pub movable_texel: [f32; 4],
+    pub movable_depth_bias: [f32; 4],
     pub cascade_end: [f32; 4],
     pub cascade_fade_plane: [f32; 4],
     pub cascade_fade_inv: [f32; 4],
@@ -298,6 +303,14 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
                 resource: w::BindingResource::TextureView(i.static_shadow_array),
             },
             w::BindGroupEntry {
+                binding: 16,
+                resource: w::BindingResource::TextureView(i.shadow_array),
+            },
+            w::BindGroupEntry {
+                binding: 17,
+                resource: w::BindingResource::TextureView(i.static_shadow_array),
+            },
+            w::BindGroupEntry {
                 binding: 10,
                 resource: i.fog_uniform.as_entire_binding(),
             },
@@ -413,6 +426,16 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
 }
 
 pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
+    let blocker_array = |binding| w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::FRAGMENT,
+        ty: w::BindingType::Texture {
+            sample_type: w::TextureSampleType::Float { filterable: false },
+            view_dimension: w::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    };
     let ro_storage = |binding| w::BindGroupLayoutEntry {
         binding,
         visibility: w::ShaderStages::FRAGMENT,
@@ -497,6 +520,8 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
             tex3d_entry(13, w::ShaderStages::FRAGMENT, true),
             tex2d_entry(14, w::ShaderStages::FRAGMENT, true),
             tex2d_entry(15, w::ShaderStages::FRAGMENT, false),
+            blocker_array(16),
+            blocker_array(17),
         ],
     })
 }

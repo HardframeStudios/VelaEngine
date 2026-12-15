@@ -7,10 +7,9 @@
 //! [`ShadowCache::confirm_rendered`], preventing stale hits on dropped frames.
 
 use crate::csm::{
-    CascadeBoundsSimd, CascadeConfig, CascadeSet, CascadeSlice, MAX_CASCADES, SliceBuildParams,
-    build_snapped_slice,
+    CascadeConfig, CascadeSet, CascadeSlice, MAX_CASCADES, SliceBuildParams, build_snapped_slice,
 };
-use glam::{Mat3, Vec3};
+use glam::Vec3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CascadeCacheConfig {
@@ -19,7 +18,9 @@ pub struct CascadeCacheConfig {
     pub padding_scale: f32,
     /// Snap static cache centers to coarse light-space pages (in shadow texels).
     pub page_snap_texels: u32,
-    /// Minimum dot product between previous and current sun directions to retain cache.
+    /// Maximum projected ground displacement in cached texels per layer.
+    pub sun_error_texels: f32,
+    /// Optional additional angular cutoff, never a substitute for projected error.
     pub sun_cos_epsilon: f32,
     /// Frame update cadence for movable shadow cascades starting at `far_movable_start_cascade` (`<= 1` updates every frame).
     pub far_movable_cadence: u8,
@@ -33,6 +34,7 @@ impl Default for CascadeCacheConfig {
             enabled: true,
             padding_scale: 1.18,
             page_snap_texels: 32,
+            sun_error_texels: 0.5,
             sun_cos_epsilon: 0.999995,
             far_movable_cadence: 2,
             far_movable_start_cascade: 2,
@@ -89,11 +91,6 @@ pub struct ShadowCache {
     pub entries: [CascadeCacheEntry; MAX_CASCADES],
     /// Generation of the paired GPU [`crate::gpu_targets::ShadowTargets`]; mismatch auto-invalidates.
     pub target_generation: u64,
-    /// Canonical sun direction and light basis shared across all cached layers to prevent
-    /// mixing live and cached bases inside [`CascadeBoundsSimd::from_slices`].
-    pub cached_sun: Vec3,
-    pub cached_basis: Mat3,
-    pub has_basis: bool,
     pub total_hits: u64,
     pub total_misses: u64,
 }
@@ -103,9 +100,6 @@ impl Default for ShadowCache {
         Self {
             entries: [CascadeCacheEntry::default(); MAX_CASCADES],
             target_generation: 0,
-            cached_sun: Vec3::Y,
-            cached_basis: Mat3::IDENTITY,
-            has_basis: false,
             total_hits: 0,
             total_misses: 0,
         }
@@ -123,7 +117,6 @@ impl ShadowCache {
             e.pending_valid = false;
             e.composite_clean = false;
         }
-        self.has_basis = false;
     }
 
     /// Synchronize with the owning GPU shadow target texture generation.
@@ -180,33 +173,19 @@ impl ShadowCache {
 
         if !cache_cfg.enabled {
             self.invalidate();
+            cascades.slices = cascades.movable_slices;
             plan.rebuild_static_mask = ((1u16 << count) - 1) as u8;
             plan.frame_misses = count as u32;
             self.total_misses += count as u64;
             return plan;
         }
 
-        // Keep one consistent light basis across all four slices: if the sun rotated within
-        // `sun_cos_epsilon`, reuse the cached basis everywhere; otherwise invalidate all layers.
-        let use_sun = if self.has_basis && self.cached_sun.dot(sun) >= cache_cfg.sun_cos_epsilon {
-            cascades.basis = self.cached_basis;
-            for slice in cascades.slices.iter_mut().take(count) {
-                slice.basis = self.cached_basis;
-            }
-            self.cached_sun
-        } else {
-            self.invalidate();
-            self.cached_sun = sun;
-            self.cached_basis = cascades.basis;
-            self.has_basis = true;
-            sun
-        };
-
         let padding = cache_cfg.padding_scale.clamp(1.0, 2.0);
         for i in 0..count {
-            let live = cascades.slices[i];
+            let live = cascades.movable_slices[i];
             let entry = &mut self.entries[i];
-            let live_center_ls = cascades.basis.transpose() * live.snapped_center;
+            // Test containment in the actual page basis, not the live one.
+            let live_center_ls = entry.cached_slice.basis.transpose() * live.snapped_center;
             let live_back = csm_cfg.caster_back_distance.max(live.radius * 2.0);
             let max_cached_radius = live.radius * padding * 1.25 + 0.25;
 
@@ -215,14 +194,21 @@ impl ShadowCache {
                 && entry.shadow_size == csm_cfg.shadow_size
                 && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
                 && entry.cached_slice.radius <= max_cached_radius
-                && entry.sun_direction.dot(use_sun) >= cache_cfg.sun_cos_epsilon
+                && (entry.sun_direction == sun
+                    || (entry.sun_direction.dot(sun) >= cache_cfg.sun_cos_epsilon
+                        && projected_sun_error(entry, sun) <= cache_cfg.sun_error_texels.max(0.)))
                 && (slice_contained_in_cache(
                     &entry.cached_slice,
                     live_center_ls,
                     live.radius,
                     live_back,
                 ) || camera.is_some_and(|cam| {
-                    receiver_slice_contained(cam, csm_cfg, &entry.cached_slice, &live, live_back)
+                    let filtered = CascadeConfig {
+                        pcf_radius_texels: cascades.filter_radius_world(csm_cfg)
+                            / entry.cached_slice.texel_size,
+                        ..*csm_cfg
+                    };
+                    receiver_slice_contained(cam, &filtered, &entry.cached_slice, &live, live_back)
                 }));
 
             if hit {
@@ -260,7 +246,7 @@ impl ShadowCache {
                 entry.static_valid = false;
                 entry.pending_valid = true;
                 entry.composite_clean = false;
-                entry.sun_direction = use_sun;
+                entry.sun_direction = sun;
                 entry.static_revision = static_revision;
                 entry.shadow_size = csm_cfg.shadow_size;
                 entry.caster_back_distance = csm_cfg.caster_back_distance;
@@ -272,7 +258,6 @@ impl ShadowCache {
             }
         }
 
-        cascades.simd = CascadeBoundsSimd::from_slices(cascades.basis, &cascades.slices, count);
         plan
     }
 
@@ -311,6 +296,24 @@ impl ShadowCache {
             entry.composite_clean = entry.static_valid && !has_movable;
         }
     }
+}
+
+/// Worst ground-plane shadow displacement in cached texels. A cached ray
+/// of length d spans height d * old.y, so a new ray spanning the same height
+/// has length d * old.y / sun.y. Bound d by the entire caster/receiver depth
+/// range of this page. Unlike acos(dot), subtraction resolves sub-milliradian
+/// changes near the horizon and accounts for both elevation and azimuth.
+pub fn projected_sun_error(entry: &CascadeCacheEntry, sun: Vec3) -> f32 {
+    let old = entry.sun_direction;
+    if old == sun {
+        return 0.;
+    }
+    if old.y * sun.y <= 0. {
+        return f32::INFINITY;
+    }
+    let page = &entry.cached_slice;
+    let delta = old - sun * (old.y / sun.y);
+    delta.length() * (page.max_z_ls - page.min_z_ls) / page.texel_size
 }
 
 /// The eight corners bound the convex receiver slice in every light-space

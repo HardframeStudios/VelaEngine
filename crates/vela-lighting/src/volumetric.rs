@@ -176,6 +176,19 @@ impl PrecomputedPhase {
         }
     }
 
+    /// Recompute the g-dependent normalizations after narrowing the anisotropy for an octave.
+    pub fn scaled_eccentricity(mut self, scale: f32) -> Self {
+        self.g1 *= scale;
+        self.g2 *= scale;
+        if self.mode == PHASE_CORNETTE_SHANKS {
+            let g2 = self.g1 * self.g1;
+            self.norm_draine = 3.0 * (1.0 - g2) / (8.0 * PI * (2.0 + g2));
+        } else if self.mode == PHASE_JENDERSIE_DEON_MIE {
+            self.norm_draine = (1.0 + self.alpha * (1.0 + 2.0 * self.g2 * self.g2) / 3.0).recip();
+        }
+        self
+    }
+
     /// Scalar evaluation of the normalized phase function for `cos_theta = dot(view_dir, sun_dir)`.
     #[inline]
     pub fn evaluate_scalar(&self, cos_theta: f32) -> f32 {
@@ -567,7 +580,9 @@ impl Default for WeatherZone {
 impl WeatherZone {
     /// Evaluate smooth proximity influence `in [0, weight]` at `eye`.
     pub fn influence_at(&self, world: &Affine3A, eye: Vec3) -> f32 {
-        let inv = world.inverse();
+        let Some(inv) = volume_inverse(*world) else {
+            return 0.0;
+        };
         let local = inv.transform_point3(eye);
         let att = match self.shape {
             WeatherZoneShape::Sphere { radius } => {
@@ -766,12 +781,62 @@ pub fn froxel_depth_from_slice(z_params: Vec4, slice: f32) -> f32 {
     ((slice / z_params.z).exp2() - z_params.y).max(0.0) / z_params.x
 }
 
+/// A collapsed local volume has no medium. Reject it before calling glam's inverse.
+pub fn volume_inverse(world: Affine3A) -> Option<Affine3A> {
+    let det = world.matrix3.determinant();
+    if !det.is_finite() || !det.recip().is_finite() {
+        return None;
+    }
+    let inv = world.inverse();
+    inv.is_finite().then_some(inv)
+}
+
+/// Point extinction in the same medium as the analytic integral, in inverse world units.
+#[inline]
+pub fn local_fog_density(vol: &LocalFogVolume, u: Vec3) -> f32 {
+    if !u.is_finite() || u.abs().max_element() > 1.0 {
+        return 0.0;
+    }
+    let height = || {
+        (-vol.height_falloff.max(0.0) * (u.y - vol.height_offset))
+            .clamp(-80.0, 35.0)
+            .exp()
+    };
+    let radial = vol.radial_density.max(0.0);
+    let r2 = u.length_squared();
+    match vol.shape {
+        LocalFogShape::OrientedBox => {
+            let base = if vol.height_density > 0.0 {
+                vol.height_density
+            } else {
+                radial
+            };
+            base * height()
+        }
+        _ if r2 >= 1.0 => 0.0,
+        LocalFogShape::SphereGaussian => radial * (-9.0 * r2).exp(),
+        LocalFogShape::SphereQuadratic => {
+            0.75 * radial * (1.0 - r2) + vol.height_density.max(0.0) * height()
+        }
+    }
+}
+
+/// Exact integral of `h - (b + t)^2` about the interval midpoint. Avoid subtracting
+/// two large cubic terms for small or distant spheres.
+#[inline]
+pub fn quadratic_integral(h: f32, b: f32, t0: f32, t1: f32) -> f32 {
+    let mid = 0.5 * (t0 + t1) + b;
+    let dt = t1 - t0;
+    dt * (h - mid * mid - dt * dt / 12.0).max(0.0)
+}
+
 /// Scalar closed-form analytical optical depth of a [`LocalFogVolume`] along unit ray `o + t * d`
-/// clipped to `[0, max_t]`, given world-to-unit-volume affine transform `inv_world` and `uniform_scale`.
+/// clipped to `[0, max_t]`, given world-to-unit-volume affine transform `inv_world`.
+/// The legacy uniform-scale argument is ignored; the Jacobian depends on ray direction.
 pub fn eval_local_fog_optical_depth_scalar(
     vol: &LocalFogVolume,
     inv_world: &Affine3A,
-    uniform_scale: f32,
+    _uniform_scale: f32,
     ray_origin: Vec3,
     ray_dir: Vec3,
     max_t: f32,
@@ -779,19 +844,24 @@ pub fn eval_local_fog_optical_depth_scalar(
     let o_u = inv_world.transform_point3(ray_origin);
     let d_raw = inv_world.transform_vector3(ray_dir);
     let d_len = d_raw.length();
-    if d_len <= 1e-7 || max_t <= vol.start_distance {
+    if !o_u.is_finite()
+        || !d_len.is_finite()
+        || d_len <= 1e-7
+        || max_t.is_nan()
+        || max_t <= vol.start_distance.max(0.0)
+    {
         return 0.0;
     }
     let d_u = d_raw / d_len;
     let t_start_u = vol.start_distance.max(0.0) * d_len;
     let t_end_u = max_t * d_len;
-    let unit_to_world = uniform_scale.max(1e-4);
+    let unit_to_world = d_len.recip();
 
     match vol.shape {
         LocalFogShape::SphereQuadratic => {
             let b = d_u.dot(o_u);
-            let c = o_u.length_squared() - 1.0;
-            let h = b * b - c;
+            let d_perp_sq = (o_u - b * d_u).length_squared();
+            let h = 1.0 - d_perp_sq;
             if h <= 0.0 {
                 return 0.0;
             }
@@ -801,9 +871,7 @@ pub fn eval_local_fog_optical_depth_scalar(
             if t1 <= t0 {
                 return 0.0;
             }
-            let integral = |t: f32| -(c * t + b * t * t + (t * t * t) / 3.0);
-            let tau_r =
-                (0.75 * vol.radial_density.max(0.0) * (integral(t1) - integral(t0))).max(0.0);
+            let tau_r = 0.75 * vol.radial_density.max(0.0) * quadratic_integral(h, b, t0, t1);
             let tau_h = if vol.height_density > 0.0 {
                 let dt = t1 - t0;
                 let y0 = o_u.y + t0 * d_u.y;
@@ -816,20 +884,12 @@ pub fn eval_local_fog_optical_depth_scalar(
             } else {
                 0.0
             };
-            let tau_unit = if tau_r > 0.0 && tau_h > 0.0 {
-                let tr = (-tau_r).exp();
-                let th = (-tau_h).exp();
-                let t_comb = (1.0 - (1.0 - tr) * (1.0 - th)).max(1e-7);
-                -t_comb.ln()
-            } else {
-                tau_r + tau_h
-            };
-            tau_unit * unit_to_world
+            (tau_r + tau_h) * unit_to_world
         }
         LocalFogShape::SphereGaussian => {
             let b = d_u.dot(o_u);
-            let c = o_u.length_squared() - 1.0;
-            let h = b * b - c;
+            let d_perp_sq = (o_u - b * d_u).length_squared();
+            let h = 1.0 - d_perp_sq;
             if h <= 0.0 {
                 return 0.0;
             }
@@ -843,7 +903,6 @@ pub fn eval_local_fog_optical_depth_scalar(
             let inv_sigma = 3.0f32;
             let sigma_g = 1.0 / 3.0;
             let t_closest = -b;
-            let d_perp_sq = (o_u.length_squared() - t_closest * t_closest).max(0.0);
             let pref = vol.radial_density.max(0.0)
                 * SQRT_PI_OVER_2
                 * sigma_g
@@ -862,7 +921,7 @@ pub fn eval_local_fog_optical_depth_scalar(
                 let d_a = d_arr[axis];
                 let o_a = o_arr[axis];
                 if d_a.abs() < 1e-7 {
-                    if o_a < -1.0 || o_a > 1.0 {
+                    if !(-1.0..=1.0).contains(&o_a) {
                         return 0.0;
                     }
                 } else {

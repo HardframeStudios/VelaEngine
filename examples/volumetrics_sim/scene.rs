@@ -166,7 +166,7 @@ pub fn build_world() -> Result<VolumetricWorld> {
     let sun = scene
         .add("sun")
         .at(sun_dir.x * 80.0, sun_dir.y * 80.0, sun_dir.z * 80.0)
-        .with(DirectionalLight::new(Vec3::new(1.0, 0.86, 0.68), 5.2).with_source_radius(1.1))
+        .with(DirectionalLight::new(Vec3::new(1.0, 0.86, 0.68), 5.2).with_source_radius(0.005115))
         .id();
     scene.add("hemi").with(HemisphereLight::new(
         Vec3::new(0.30, 0.44, 0.68),

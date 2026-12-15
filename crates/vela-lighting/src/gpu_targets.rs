@@ -7,7 +7,6 @@ pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
 pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
-pub const NORMAL_FORMAT: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
@@ -81,7 +80,7 @@ impl ShadowTargets {
     }
 }
 
-/// Screen-sized targets for Depth+Normal prepass, HDR color, GTAO, and Contact Shadows.
+/// Screen-sized targets for depth and visibility prepass, HDR color, GTAO, and Contact Shadows.
 pub struct ScreenTargets {
     pub width: u32,
     pub height: u32,
@@ -90,14 +89,11 @@ pub struct ScreenTargets {
     pub depth_texture: w::Texture,
     pub depth_view: w::TextureView,
     #[cfg(feature = "hdr")]
-    pub normal_texture: w::Texture,
-    #[cfg(feature = "hdr")]
-    pub normal_view: w::TextureView,
-    #[cfg(feature = "hdr")]
     pub vis_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub vis_view: w::TextureView,
     #[cfg(feature = "hdr")]
+    /// Full-size only for edge-AA or explicit forward HDR draws.
     pub hdr_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub hdr_view: w::TextureView,
@@ -120,6 +116,34 @@ pub struct ScreenTargets {
 }
 
 impl ScreenTargets {
+    #[cfg(feature = "hdr")]
+    pub fn hdr_color(device: &w::Device, width: u32, height: u32) -> w::Texture {
+        create_2d(
+            device,
+            "vela-lighting hdr color",
+            width,
+            height,
+            HDR_FORMAT,
+            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+        )
+    }
+
+    /// Returns true if the resolve bind group needs a new view.
+    #[cfg(feature = "hdr")]
+    pub fn set_hdr_scratch(&mut self, device: &w::Device, enabled: bool) -> bool {
+        let (w, h) = if enabled {
+            (self.width, self.height)
+        } else {
+            (1, 1)
+        };
+        if self.hdr_texture.width() == w && self.hdr_texture.height() == h {
+            return false;
+        }
+        self.hdr_texture = Self::hdr_color(device, w, h);
+        self.hdr_view = self.hdr_texture.create_view(&Default::default());
+        true
+    }
+
     pub fn new(device: &w::Device, width: u32, height: u32, gtao_downsample: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
@@ -136,16 +160,7 @@ impl ScreenTargets {
         let depth_view = depth_texture.create_view(&Default::default());
 
         #[cfg(feature = "hdr")]
-        let (normal_texture, normal_view, vis_texture, vis_view, hdr_texture, hdr_view) = {
-            let nt = create_2d(
-                device,
-                "vela-lighting prepass normal",
-                width,
-                height,
-                NORMAL_FORMAT,
-                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
-            );
-            let nv = nt.create_view(&Default::default());
+        let (vis_texture, vis_view, hdr_texture, hdr_view) = {
             let vt = create_2d(
                 device,
                 "vela-lighting vis buffer",
@@ -155,16 +170,10 @@ impl ScreenTargets {
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
             );
             let vv = vt.create_view(&Default::default());
-            let ht = create_2d(
-                device,
-                "vela-lighting hdr color",
-                width,
-                height,
-                HDR_FORMAT,
-                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
-            );
+            // The common visibility resolve writes directly to the target.
+            let ht = Self::hdr_color(device, 1, 1);
             let hv = ht.create_view(&Default::default());
-            (nt, nv, vt, vv, ht, hv)
+            (vt, vv, ht, hv)
         };
 
         #[cfg(feature = "gtao")]
@@ -214,10 +223,6 @@ impl ScreenTargets {
             generation: NEXT_SCREEN_GEN.fetch_add(1, Ordering::Relaxed),
             depth_texture,
             depth_view,
-            #[cfg(feature = "hdr")]
-            normal_texture,
-            #[cfg(feature = "hdr")]
-            normal_view,
             #[cfg(feature = "hdr")]
             vis_texture,
             #[cfg(feature = "hdr")]

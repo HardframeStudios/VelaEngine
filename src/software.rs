@@ -103,15 +103,7 @@ impl Canvas {
             let v = list
                 .parallel()
                 .unwrap_or_else(|| (list.eye() - p).normalize_or_zero());
-            // Two-sided orientation against the triangle's geometric face normal avoids
-            // inverting smooth silhouette vertex normals on front-facing triangles.
-            let ng = if raw_ng.dot(v) < 0. { -raw_ng } else { raw_ng };
-            let flip = if ng.length_squared() > 1e-20 {
-                n.dot(ng) < 0.
-            } else {
-                n.dot(v) < 0.
-            };
-            let n = if flip { -n } else { n };
+            let n = orient_normal(n, raw_ng, v);
             let visibility = shadow.map_or(1., |s| s.visibility_oriented(p, n, light.direction));
             let rgb = shade(instance, n, v, light, visibility);
             self.pixels[i * 3..i * 3 + 3].copy_from_slice(&srgb(rgb));
@@ -135,9 +127,10 @@ impl Canvas {
         let captured = list.capture(scene, camera, self.width(), self.height());
         if captured.is_ok() {
             let light = Light::from_scene(scene);
-            self.render_lit(&list, light, scene.background, shadow);
-            crate::simd_volumetric::apply_volumetric_fog_simd(
-                self, scene, &list, light, settings, shadow, scratch,
+            scratch.prepare(scene, &list, settings, self.width(), self.height());
+            scratch.render_hdr(self, &list, light, scene.background, shadow);
+            crate::simd_volumetric::resolve_volumetric_hdr(
+                self, &list, light, settings, shadow, scratch,
             );
         }
         self.list = list;
@@ -169,7 +162,7 @@ impl ShadowMap {
         self.depth.draw(light_view, |_, _, _, _| {});
     }
     /// Fraction of a 3×3 neighbourhood that is lit at a world position using
-    /// tangential normal offset matched to `scene.glsl`.
+    /// tangential normal offset and per-texel receiver-plane depth.
     pub fn visibility_oriented(&self, position: Vec3, normal: Vec3, light_dir: Vec3) -> f32 {
         let l = light_dir.normalize_or_zero();
         let nl = normal.dot(l).clamp(0., 1.);
@@ -193,15 +186,30 @@ impl ShadowMap {
             return 1.;
         }
         let size = self.depth.width as i32;
-        let x = ((ndc.x * 0.5 + 0.5) * size as f32) as i32;
-        let y = ((0.5 - ndc.y * 0.5) * size as f32) as i32;
-        let reference = (ndc.z + self.bias * 0.5).min(1.);
+        let center = (ndc.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * size as f32;
+        let (x, y) = (center.x as i32, center.y as i32);
+        // Cofactors of d(NDC)/d(world), dropping the common 1/w. This
+        // transforms normals by the inverse transpose for perspective too.
+        let rw = self.clip.row(3).truncate();
+        let rx = self.clip.row(0).truncate() - rw * ndc.x;
+        let ry = self.clip.row(1).truncate() - rw * ndc.y;
+        let rz = self.clip.row(2).truncate() - rw * ndc.z;
+        let nz = normal.dot(rx.cross(ry));
+        let slope = if nz.abs() > 1e-12 {
+            Vec2::new(-normal.dot(ry.cross(rz)), normal.dot(rz.cross(rx)))
+                * (2. / (nz * size as f32))
+        } else {
+            Vec2::ZERO
+        };
         let mut lit = 0;
         for j in y - 1..=y + 1 {
+            let row = j.clamp(0, size - 1);
+            let reference = ndc.z + self.bias * 0.5 + slope.y * (row as f32 + 0.5 - center.y);
             for i in x - 1..=x + 1 {
-                let idx =
-                    j.clamp(0, size - 1) as usize * size as usize + i.clamp(0, size - 1) as usize;
-                lit += (reference >= self.depth.values[idx]) as i32;
+                let col = i.clamp(0, size - 1);
+                let idx = row as usize * size as usize + col as usize;
+                let depth = reference + slope.x * (col as f32 + 0.5 - center.x);
+                lit += (depth.max(0.) >= self.depth.values[idx]) as i32;
             }
         }
         lit as f32 / 9.
@@ -228,14 +236,31 @@ impl ShadowMap {
     }
 }
 
-/// Karis analytical GGX split-sum directional albedo fit matching `lighting.glsl`.
+pub use vela_shader::ggx::specular_sky_weight;
+
+/// Correlated Smith GGX directional albedo: `F0 * A + B`.
 #[inline]
 pub fn env_brdf_approx(nv: f32, rough: f32) -> Vec2 {
-    let c0 = Vec4::new(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = Vec4::new(1.0, 0.0425, 1.04, -0.04);
-    let r = rough * c0 + c1;
-    let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
-    (Vec2::new(-1.04, 1.04) * a004 + Vec2::new(r.z, r.w)).clamp(Vec2::ZERO, Vec2::ONE)
+    Vec2::from(vela_shader::ggx::env_brdf_approx(nv, rough))
+}
+
+#[inline]
+pub fn orient_normal(n: Vec3, raw_ng: Vec3, v: Vec3) -> Vec3 {
+    // Two-sided orientation against the triangle's geometric face normal avoids
+    // inverting smooth silhouette vertex normals on front-facing triangles.
+    let ng = if raw_ng.dot(v) < 0. { -raw_ng } else { raw_ng };
+    let flip = if ng.length_squared() > 1e-20 {
+        n.dot(ng) < 0.
+    } else {
+        n.dot(v) < 0.
+    };
+    if flip { -n } else { n }
+}
+
+#[inline]
+pub fn tonemap(c: Vec3) -> Vec3 {
+    let c = c.max(Vec3::ZERO);
+    (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
 }
 
 pub fn srgb(c: Vec3) -> [u8; 3] {
@@ -251,6 +276,10 @@ pub fn srgb(c: Vec3) -> [u8; 3] {
 // GGX distribution, Schlick Fresnel, height-correlated Smith visibility.
 // Keep in sync with scene.glsl. A hemisphere stands in for a diffuse probe.
 pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
+    tonemap(shade_hdr(i, n, v, light, visibility))
+}
+
+pub fn shade_hdr(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
     let [r, g, b, metal] = i.color_metallic;
     let metal = metal.max(0.);
     let base = Vec3::new(r, g, b);
@@ -262,9 +291,9 @@ pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> V
     let h = (v + l).normalize_or_zero();
     let nl = n.dot(l).max(0.);
     let nv = n.dot(v).max(0.001);
-    let nh = n.dot(h).max(0.);
+    let nh = n.dot(h).clamp(0., 1.);
     let a2 = rough.powi(4);
-    let denom = nh * nh * (a2 - 1.) + 1.;
+    let denom = (1. - nh * nh) + nh * nh * a2;
     let d = a2 / (std::f32::consts::PI * denom * denom);
     let smith = 0.5
         / (nl * (nv * nv * (1. - a2) + a2).sqrt() + nv * (nl * nl * (1. - a2) + a2).sqrt())
@@ -272,19 +301,21 @@ pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> V
     let f0 = Vec3::splat(0.04).lerp(base, metal);
     let f = f0.lerp(Vec3::ONE, (1. - v.dot(h).clamp(0., 1.)).powi(5));
     let albedo = base * (1. - metal);
-    let diffuse = albedo * (Vec3::ONE - f);
-    let direct = (diffuse * std::f32::consts::FRAC_1_PI + f * d * smith)
+    let ab = env_brdf_approx(nv, rough);
+    let gain = Vec3::ONE + f0 * ((ab.x + ab.y).recip() - 1.0);
+    let f_env = ((f0 * ab.x + Vec3::splat(ab.y)) * gain).min(Vec3::ONE);
+    let diffuse = albedo * (Vec3::ONE - f_env);
+    let direct = (diffuse * std::f32::consts::FRAC_1_PI + f * gain * d * smith)
         * light.radiance
         * (nl * visibility);
-    let ab = env_brdf_approx(nv, rough);
-    let f_env = (f0 * ab.x + Vec3::splat(ab.y)).clamp(Vec3::ZERO, Vec3::ONE);
     let r_dir = (-v).reflect(n);
     let hemi_diff = light.ground.lerp(light.sky, n.y * 0.5 + 0.5);
-    let hemi_spec = light.ground.lerp(light.sky, r_dir.y * 0.5 + 0.5);
+    let hemi_spec = light
+        .ground
+        .lerp(light.sky, specular_sky_weight(n.y, r_dir.y, rough));
     // Ambient is independent of the sun: split-sum Fresnel directional albedo.
-    let ambient = hemi_diff * albedo * (Vec3::ONE - f_env) + hemi_spec * f_env;
-    let c = (emission + ambient + direct).max(Vec3::ZERO);
-    (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
+    let ambient = hemi_diff * diffuse + hemi_spec * f_env;
+    (emission + ambient + direct).max(Vec3::ZERO)
 }
 
 #[derive(Clone, Copy, Default)]

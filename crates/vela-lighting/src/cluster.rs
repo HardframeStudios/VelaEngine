@@ -9,7 +9,9 @@ pub struct LocalLight {
     pub color: Vec3,
     /// Maximum influence radius in meters (smooth window reaches 0 at `radius`).
     pub radius: f32,
-    /// `0.0` = damped non-singular inverse-square `win^2 / (d^2 + 1)`; `> 0.0` = radial exponent falloff.
+    /// Distance power: zero for constant intensity, two for inverse square.
+    pub decay: f32,
+    /// Optional custom cutoff window `(1 - d²/r²)^exponent`; zero uses `(1 - d⁴/r⁴)²`.
     pub falloff_exponent: f32,
     /// Optional explicit world-space spot emission axis; if `None`, uses node local `-Z`.
     pub spot_direction: Option<Vec3>,
@@ -31,6 +33,7 @@ impl LocalLight {
         Self {
             color,
             radius: radius.max(0.05),
+            decay: 2.0,
             falloff_exponent: 0.0,
             spot_direction: None,
             spot_cos_outer: -2.0,
@@ -47,6 +50,7 @@ impl LocalLight {
         Self {
             color,
             radius: radius.max(0.05),
+            decay: 2.0,
             falloff_exponent: 0.0,
             spot_direction: None,
             spot_cos_outer: cos_outer,
@@ -56,6 +60,11 @@ impl LocalLight {
 
     pub fn with_direction(mut self, direction: Vec3) -> Self {
         self.spot_direction = direction.try_normalize();
+        self
+    }
+
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay.max(0.0);
         self
     }
 
@@ -70,10 +79,9 @@ impl LocalLight {
 
     /// Pack into a 64-byte cache-line-aligned GPU light record.
     ///
-    /// View position is stored in positive-depth camera space `(vx, vy, -vz)` so
-    /// froxel depth bounds and cone culling operate directly on positive depths.
-    pub fn pack_gpu(&self, world_pos: Vec3, world_dir: Vec3, view: Affine3A) -> GpuLocalLight {
-        let vp = view.transform_point3(world_pos);
+    /// The view is accepted for compatibility. Only the column culler needs it;
+    /// camera motion alone must not invalidate an otherwise identical upload.
+    pub fn pack_gpu(&self, world_pos: Vec3, world_dir: Vec3, _view: Affine3A) -> GpuLocalLight {
         let dir = if self.is_spot() {
             let raw = self.spot_direction.unwrap_or(world_dir);
             let len2 = raw.length_squared();
@@ -96,7 +104,7 @@ impl LocalLight {
                 self.falloff_exponent,
             ],
             spot_dir_cos: [dir.x, dir.y, dir.z, self.spot_cos_outer],
-            view_pos_inv_cos: [vp.x, vp.y, -vp.z, self.spot_inv_cos_diff],
+            attenuation: [self.decay.max(0.0), 0.0, 0.0, self.spot_inv_cos_diff],
         }
     }
 }
@@ -109,12 +117,12 @@ impl LocalLight {
 pub struct GpuLocalLight {
     /// `xyz` = world position, `w` = influence radius (meters).
     pub world_pos_radius: [f32; 4],
-    /// `xyz` = linear RGB intensity, `w` = falloff exponent (`0` = smooth inverse-square).
+    /// `xyz` = linear RGB intensity, `w` = custom window exponent.
     pub color_falloff: [f32; 4],
     /// `xyz` = unit world emission axis, `w` = `cos(outer_half_angle)` (`-2` = point light).
     pub spot_dir_cos: [f32; 4],
-    /// `xyz` = positive-Z view position `(vx, vy, -vz)`, `w` = `1 / (cos_inner - cos_outer)`.
-    pub view_pos_inv_cos: [f32; 4],
+    /// `x` = distance decay, `yz` reserved, `w` = `1 / (cos_inner - cos_outer)`.
+    pub attenuation: [f32; 4],
 }
 
 /// Configuration for the 3D logarithmic froxel light culling grid.
@@ -166,8 +174,24 @@ impl LightGridConfig {
 
     #[inline]
     pub fn z_params(&self, camera_far: f32) -> Vec3 {
-        let max_d = self.max_distance.min(camera_far).max(1.0);
-        compute_z_params(self.z_slices.clamp(1, 64), self.log_z_scale, max_d)
+        self.z_params_for_camera(0.0, camera_far)
+    }
+
+    /// Map camera near to slice zero and the configured range to the last edge.
+    /// A steeper curve than log(depth / near) would waste slices before near
+    /// and lose precision to cancellation in `depth * B + O`.
+    pub fn z_params_for_camera(&self, camera_near: f32, camera_far: f32) -> Vec3 {
+        let near = camera_near.max(0.0);
+        let far = self.max_distance.min(camera_far).max(near + 1e-4);
+        let n = self.z_slices.clamp(1, 64);
+        let min_scale = if near > 0.0 {
+            n as f32 / (far / near).log2()
+        } else {
+            0.0
+        };
+        let mut params = compute_z_params(n, self.log_z_scale.max(min_scale), far - near);
+        params.y = 1.0 - near * params.x;
+        params
     }
 }
 
@@ -176,10 +200,11 @@ impl LightGridConfig {
 #[inline]
 pub fn compute_z_params(z_slices: u32, log_z_scale: f32, max_distance: f32) -> Vec3 {
     let n = z_slices.max(1) as f64;
-    let min_s = n / 80.0;
+    // Without a camera near plane, limit the dynamic range to 14 stops.
+    let min_s = n / 14.0;
     let s = f64::from(log_z_scale).max(0.25).max(min_s);
     let o = 1.0_f64;
-    let b = ((n / s).exp2() - o) / f64::from(max_distance.max(1.0));
+    let b = ((n / s).exp2() - o) / f64::from(max_distance.max(1e-4));
     Vec3::new(b as f32, o as f32, s as f32)
 }
 
@@ -197,7 +222,29 @@ pub fn depth_from_z_slice(z_params: Vec3, slice: f32) -> f32 {
     ((slice / z_params.z.max(1e-4)).exp2() - z_params.y) / z_params.x.max(1e-7)
 }
 
-/// Smooth inverse-square + spotlight cone attenuation for CPU reference and tests.
+/// Finite source guard in distance-power space, matching the GLSL lighting paths.
+#[inline]
+pub fn distance_attenuation(
+    distance_sq: f32,
+    ratio_sq: f32,
+    decay: f32,
+    window_exponent: f32,
+) -> f32 {
+    let win = if window_exponent > 0.0 {
+        (1.0 - ratio_sq).clamp(0.0, 1.0).powf(window_exponent)
+    } else {
+        let w = (1.0 - ratio_sq * ratio_sq).clamp(0.0, 1.0);
+        w * w
+    };
+    let power = if decay == 2.0 {
+        distance_sq
+    } else {
+        distance_sq.max(1e-12).powf(0.5 * decay.max(0.0))
+    };
+    win / power.max(0.01)
+}
+
+/// Distance, range window and spotlight cone attenuation.
 #[inline]
 pub fn evaluate_local_attenuation(
     light: &LocalLight,
@@ -214,14 +261,7 @@ pub fn evaluate_local_attenuation(
     let inv_dist = dist_sq.sqrt().recip();
     let l = to_light * inv_dist;
     let ratio_sq = dist_sq / r2;
-    let mut atten = if light.falloff_exponent <= 0.0 {
-        let win = (1.0 - ratio_sq * ratio_sq).clamp(0.0, 1.0);
-        (win * win) / (dist_sq + 1.0)
-    } else {
-        (1.0 - ratio_sq)
-            .clamp(0.0, 1.0)
-            .powf(light.falloff_exponent)
-    };
+    let mut atten = distance_attenuation(dist_sq, ratio_sq, light.decay, light.falloff_exponent);
     if light.is_spot() {
         let dir = light
             .spot_direction

@@ -118,6 +118,88 @@ pub fn build_cluster_graph_csr(
     ClusterGraphCsr { off, nbr, weight }
 }
 
+impl ClusterGraphCsr {
+    /// Total weight of edges from a cluster to one group.
+    pub fn affinity(&self, cluster: usize, group: u32, assignment: &[u32]) -> i32 {
+        let mut weight = 0;
+        for i in self.off[cluster] as usize..self.off[cluster + 1] as usize {
+            let nb = self.nbr[i] as usize;
+            if assignment[nb] == group {
+                weight += i32::from(self.weight[i]);
+            }
+        }
+        weight
+    }
+
+    /// Ordinary moves cannot improve two full groups. Exchange a boundary
+    /// pair when doing so internalizes strictly more shared vertices. Cache
+    /// internal weights for the current sweep and update only touched edges.
+    pub fn refine_exchanges(&self, groups: &mut [Vec<usize>], assignment: &mut [u32]) {
+        let mut internal: Vec<_> = assignment
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| self.affinity(i, g, assignment))
+            .collect();
+        for a in 0..assignment.len() {
+            let src = assignment[a];
+            let mut best = None;
+            let mut gain = 0;
+            let mut seen = [u32::MAX; 16];
+            let mut len = 0;
+            for i in self.off[a] as usize..self.off[a + 1] as usize {
+                let dst = assignment[self.nbr[i] as usize];
+                if dst == src || seen[..len].contains(&dst) {
+                    continue;
+                }
+                if len == seen.len() {
+                    break;
+                }
+                seen[len] = dst;
+                len += 1;
+                let to_dst = self.affinity(a, dst, assignment) - internal[a];
+                for (pos, &b) in groups[dst as usize].iter().enumerate() {
+                    // Each external a-b edge is included in both affinities,
+                    // but would still be external after the exchange.
+                    let mut delta = to_dst - internal[b];
+                    for j in self.off[b] as usize..self.off[b + 1] as usize {
+                        let nb = self.nbr[j] as usize;
+                        if nb == a {
+                            delta -= i32::from(self.weight[j]);
+                        } else if assignment[nb] == src {
+                            delta += i32::from(self.weight[j]);
+                        }
+                    }
+                    if delta > gain {
+                        gain = delta;
+                        best = Some((dst, b, pos));
+                    }
+                }
+            }
+            let Some((dst, b, dst_pos)) = best else {
+                continue;
+            };
+            let Some(src_pos) = groups[src as usize].iter().position(|&i| i == a) else {
+                continue;
+            };
+            groups[src as usize][src_pos] = b;
+            groups[dst as usize][dst_pos] = a;
+            assignment.swap(a, b);
+            for (moved, old, new) in [(a, src, dst), (b, dst, src)] {
+                for i in self.off[moved] as usize..self.off[moved + 1] as usize {
+                    let nb = self.nbr[i] as usize;
+                    if assignment[nb] == old {
+                        internal[nb] -= i32::from(self.weight[i]);
+                    } else if assignment[nb] == new {
+                        internal[nb] += i32::from(self.weight[i]);
+                    }
+                }
+            }
+            internal[a] = self.affinity(a, dst, assignment);
+            internal[b] = self.affinity(b, src, assignment);
+        }
+    }
+}
+
 /// Group active level clusters into shared-border-minimizing groups of size `target_g` (`<= DAG_GROUP_SIZE`).
 pub fn group_level_clusters(
     clusters: &[MeshletRaw],
@@ -131,6 +213,7 @@ pub fn group_level_clusters(
         return Vec::new();
     }
     let max_g = target_g.clamp(2, DAG_GROUP_SIZE);
+    let target_g = max_g;
     if nc <= max_g {
         return vec![(0..nc).collect()];
     }
@@ -149,6 +232,16 @@ pub fn group_level_clusters(
     }
 
     let graph = build_cluster_graph_csr(clusters, pos_remap, canon_count);
+    let total_weights: Vec<i64> = graph
+        .off
+        .windows(2)
+        .map(|range| {
+            graph.weight[range[0] as usize..range[1] as usize]
+                .iter()
+                .map(|&w| i64::from(w))
+                .sum()
+        })
+        .collect();
 
     // Seed boundary / lowest-degree clusters first (in Morton tie-break order) to avoid stranding singletons.
     let mut seed_order: Vec<(u32, u32, u32)> = Vec::with_capacity(nc);
@@ -215,13 +308,7 @@ pub fn group_level_clusters(
             let seed_rank = morton_rank[seed] as i64;
             for &nb in &cand_list {
                 let shared = i64::from(cand_shared[nb]);
-                let s = graph.off[nb] as usize;
-                let e = graph.off[nb + 1] as usize;
-                let mut total_w = 0i64;
-                for &w in &graph.weight[s..e] {
-                    total_w += i64::from(w);
-                }
-                let ext_w = (total_w - shared).max(0);
+                let ext_w = (total_weights[nb] - shared).max(0);
                 // Reward internal shared verts heavily and penalize exposed external boundary verts.
                 let rank_pen = ((morton_rank[nb] as i64) - seed_rank).abs().min(4096);
                 let score = shared * 65_536 - ext_w * 4_096 - rank_pen;
@@ -358,6 +445,7 @@ pub fn group_level_clusters(
         }
     }
 
+    graph.refine_exchanges(&mut groups, &mut cluster_group);
     groups.retain(|g| !g.is_empty());
     groups
 }

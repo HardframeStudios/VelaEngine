@@ -12,6 +12,7 @@
 
 pub mod contract;
 pub mod error;
+pub mod ggx;
 #[cfg(feature = "glsl")]
 pub mod glsl;
 #[cfg(feature = "glsl")]

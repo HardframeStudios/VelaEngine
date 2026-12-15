@@ -440,6 +440,7 @@ impl ShardAccess {
 pub struct CanvasAccess {
     pub depth: *mut f32,
     pub pixels: *mut u8,
+    pub hdr: Option<*mut Vec3>,
     pub width: usize,
 }
 // SAFETY: Distinct 16×16 tiles `(tx, ty)` write to pairwise-disjoint `[tx*16..tx*16+16) x
@@ -455,6 +456,18 @@ pub fn render_spheres(
     shadow: Option<&ShadowMap>,
     time_seconds: f32,
 ) {
+    render_spheres_to(canvas, list, light, shadow, time_seconds, None);
+}
+
+/// Render to the provided linear HDR surface, or to the standard packed sRGB canvas.
+pub fn render_spheres_to(
+    canvas: &mut Canvas,
+    list: &RenderList,
+    light: Light,
+    shadow: Option<&ShadowMap>,
+    time_seconds: f32,
+    hdr: Option<&mut [Vec3]>,
+) {
     let width = canvas.width();
     let height = canvas.height();
     if width == 0 || height == 0 || !list.has_clouds() {
@@ -463,12 +476,14 @@ pub fn render_spheres(
     // The tile workers write through raw pointers: both buffers must cover the
     // whole frame. The fields are public, so a caller may have resized them.
     let texels = (width as usize).checked_mul(height as usize);
-    if texels != Some(canvas.depth.values.len())
+    if hdr.as_ref().is_some_and(|buf| Some(buf.len()) != texels)
+        || texels != Some(canvas.depth.values.len())
         || texels.and_then(|n| n.checked_mul(3)) != Some(canvas.pixels.len())
     {
         return;
     }
 
+    let hdr = hdr.map(<[Vec3]>::as_mut_ptr);
     let inv_view = list.view_matrix().inverse();
     let proj = list.projection_matrix();
     let tiles_x = width.div_ceil(16);
@@ -516,6 +531,7 @@ pub fn render_spheres(
         let canvas_acc = CanvasAccess {
             depth: canvas.depth.values.as_mut_ptr(),
             pixels: canvas.pixels.as_mut_ptr(),
+            hdr,
             width: width as usize,
         };
         for tid in 0..num_tiles {
@@ -539,6 +555,7 @@ pub fn render_spheres(
     let canvas_acc = CanvasAccess {
         depth: canvas.depth.values.as_mut_ptr(),
         pixels: canvas.pixels.as_mut_ptr(),
+        hdr,
         width: width as usize,
     };
     let next_proj = AtomicUsize::new(0);

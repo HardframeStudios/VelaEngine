@@ -71,6 +71,7 @@ pub struct Options {
     pub software: bool,
     pub frozen: bool,
     pub sun_move: bool,
+    pub camera_move: bool,
     pub frames: Option<u32>,
     pub output: Option<String>,
     pub json: Option<String>,
@@ -107,6 +108,7 @@ impl Default for Options {
             software: false,
             frozen: false,
             sun_move: false,
+            camera_move: false,
             frames: None,
             output: None,
             json: None,
@@ -210,6 +212,7 @@ pub fn parse_args() -> Result<Options> {
             "--no-hud" => o.hud = false,
             "--frozen" => o.frozen = true,
             "--sun-move" => o.sun_move = true,
+            "--camera-move" => o.camera_move = true,
             other => anyhow::bail!("unknown option: {other}"),
         }
     }
@@ -453,7 +456,15 @@ impl GardenDemo {
         let k = self.keys.map(|b| if b { 1.0_f32 } else { 0. });
         self.yaw += (k[5] - k[6]) * seconds * 1.65;
         self.pitch = (self.pitch + (k[7] - k[8]) * seconds * 1.3).clamp(-1.48, 1.48);
-        if !self.opts.headless {
+        if self.opts.camera_move {
+            // Fixed 60 Hz replay for comparable camera-only and wind runs.
+            let t = (self.time.frame - 1) as f32 / 60.;
+            self.cam_pos.x = 2. * (1. - (t * 1.25).cos());
+            self.cam_pos.z = -12. * t;
+            self.cam_pos.y = world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y;
+            self.yaw = 0.9 * (1.7 * t).sin();
+            self.pitch = -0.04 + 0.15 * (t * 1.1).sin();
+        } else if !self.opts.headless {
             let speed = seconds * (5. + k[9] * 12.);
             self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
             if self.keys[..5].contains(&true) {

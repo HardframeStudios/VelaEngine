@@ -84,6 +84,11 @@ pub struct RowResult {
     pub visible_meshes: usize,
     pub fading_meshes: usize,
     pub receiver_culling: bool,
+    pub camera_move: bool,
+    pub frozen: bool,
+    pub static_rebuilds: [u32; 4],
+    pub movable_updates: [u32; 4],
+    pub shadow_stats: Option<Stats>,
     pub movable_shadow_instances: u32,
     pub updated_shadow_layers: u32,
     pub lod_fade: f32,
@@ -172,6 +177,7 @@ pub fn apply_mesh_edits(scene: &mut Scene, targets: &[Object], tick: u32) {
 }
 
 pub fn reset_pose(demo: &mut GardenDemo) {
+    demo.time.frame = 0;
     demo.cam_pos = super::world::START;
     demo.yaw = 0.;
     demo.pitch = -0.04;
@@ -223,6 +229,8 @@ pub fn measure_row(
     let mut early_samples = Vec::with_capacity(cap);
     let mut late_samples = Vec::with_capacity(cap);
     let mut skip_samples = Vec::with_capacity(cap);
+    let mut static_rebuilds = [0; 4];
+    let mut movable_updates = [0; 4];
 
     let wall_start = Instant::now();
     for frame in 0..frames {
@@ -240,8 +248,19 @@ pub fn measure_row(
         frame_samples.push(frame_ms);
 
         let tm: PassTimings = demo.pipeline.renderer.poll_timings();
+        let plan = demo.extractor.cache_plan;
+        for i in 0..demo.extractor.telemetry.active_cascades as usize {
+            static_rebuilds[i] +=
+                u32::from(plan.caching_active && plan.rebuild_static_mask & (1 << i) != 0);
+            movable_updates[i] += u32::from(demo.pipeline.movable_update_mask & (1 << i) != 0);
+        }
+        // A fully cached frame has no shadow timestamp, not a missing sample.
+        let idle = plan.caching_active
+            && plan.rebuild_static_mask == 0
+            && demo.pipeline.movable_update_mask == 0;
         let vals = [
-            tm.shadows_ms,
+            tm.shadows_ms
+                .or_else(|| (idle && tm.total_ms().is_some()).then_some(0.)),
             tm.occlusion_early_ms,
             tm.prepass_ms,
             tm.pyramid_ms,
@@ -269,8 +288,9 @@ pub fn measure_row(
     let st = demo.view.stats();
     let cpu = Stats::compute(&mut cpu_samples);
     let frame = Stats::compute(&mut frame_samples);
+    let shadow_stats = (!slot_samples[0].is_empty()).then(|| Stats::compute(&mut slot_samples[0]));
     let gpu = PassP50 {
-        shadows_ms: median_opt(&mut slot_samples[0]),
+        shadows_ms: shadow_stats.map(|s| s.p50),
         occlusion_early_ms: median_opt(&mut slot_samples[1]),
         prepass_ms: median_opt(&mut slot_samples[2]),
         pyramid_ms: median_opt(&mut slot_samples[3]),
@@ -297,6 +317,11 @@ pub fn measure_row(
         visible_meshes: st.considered - st.culled,
         fading_meshes: st.fading,
         receiver_culling: demo.settings.csm.receiver_culling,
+        camera_move: demo.opts.camera_move,
+        frozen: demo.opts.frozen,
+        static_rebuilds,
+        movable_updates,
+        shadow_stats,
         movable_shadow_instances: demo.extractor.telemetry.movable_shadow_instances,
         updated_shadow_layers: demo.pipeline.movable_update_mask.count_ones(),
         lod_fade: demo.view.fade_width(),
@@ -486,6 +511,14 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
             fmt_opt(r.gpu.total_ms),
             r.wall_fps,
         );
+        if r.camera_move
+            && let Some(s) = r.shadow_stats
+        {
+            println!(
+                "Moving camera: shadow mean {:.3} ms, p95 {:.3} ms | static rebuilds {:?} | movable updates {:?}",
+                s.mean, s.p95, r.static_rebuilds, r.movable_updates
+            );
+        }
     }
 }
 
@@ -531,6 +564,8 @@ pub fn row_to_json(r: &RowResult) -> Value {
             "clusters": r.clustered,
             "clustered_shadows": r.clustered_shadows,
             "receiver_culling": r.receiver_culling,
+            "camera_move": r.camera_move,
+            "frozen": r.frozen,
             "occlusion": r.occlusion,
             "edit_meshes": r.edit_meshes,
         },
@@ -540,6 +575,10 @@ pub fn row_to_json(r: &RowResult) -> Value {
         "fading_meshes": r.fading_meshes,
         "movable_shadow_instances": r.movable_shadow_instances,
         "updated_movable_layers": r.updated_shadow_layers,
+        "static_rebuilds": r.static_rebuilds,
+        "movable_updates": r.movable_updates,
+        "shadow_ms_mean": opt_round3(r.shadow_stats.map(|s| s.mean)),
+        "shadow_ms_p95": opt_round3(r.shadow_stats.map(|s| s.p95)),
         "lod_fade": r.lod_fade,
         "total_meshes": r.total_meshes,
         "triangles": r.triangles,

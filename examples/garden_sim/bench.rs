@@ -89,6 +89,12 @@ pub struct RowResult {
     pub static_rebuilds: [u32; 4],
     pub movable_updates: [u32; 4],
     pub shadow_stats: Option<Stats>,
+    pub geometry_stats: Option<Stats>,
+    pub streamed_bytes: u64,
+    pub evicted_groups: u64,
+    pub peak_resident_bytes: u64,
+    pub stream_budget_kb: u64,
+    pub stream_cap_mb: u64,
     pub movable_shadow_instances: u32,
     pub updated_shadow_layers: u32,
     pub lod_fade: f32,
@@ -231,6 +237,10 @@ pub fn measure_row(
     let mut skip_samples = Vec::with_capacity(cap);
     let mut static_rebuilds = [0; 4];
     let mut movable_updates = [0; 4];
+    let mut geometry = Vec::with_capacity(cap);
+    let mut streamed_bytes = 0;
+    let mut evicted_groups = 0;
+    let mut peak_resident_bytes = 0;
 
     let wall_start = Instant::now();
     for frame in 0..frames {
@@ -248,6 +258,23 @@ pub fn measure_row(
         frame_samples.push(frame_ms);
 
         let tm: PassTimings = demo.pipeline.renderer.poll_timings();
+        // Include culling, compaction, both visibility passes and Hi-Z. A
+        // cheaper prepass alone can just mean more work moved to compute.
+        if let Some(pre) = tm.prepass_ms {
+            geometry.push(
+                pre + tm.occlusion_early_ms.unwrap_or_default()
+                    + tm.pyramid_ms.unwrap_or_default()
+                    + tm.occlusion_late_ms.unwrap_or_default()
+                    + tm.prepass_late_ms.unwrap_or_default(),
+            );
+        }
+        let stream = vela::gpu::lock_scene(&demo.pipeline.scene_gpu)
+            .pool
+            .streamer
+            .latest_stats;
+        streamed_bytes += stream.uploaded_bytes_frame;
+        evicted_groups += u64::from(stream.evicted_groups_frame);
+        peak_resident_bytes = peak_resident_bytes.max(stream.resident_bytes);
         let plan = demo.extractor.cache_plan;
         for i in 0..demo.extractor.telemetry.active_cascades as usize {
             static_rebuilds[i] +=
@@ -322,6 +349,12 @@ pub fn measure_row(
         static_rebuilds,
         movable_updates,
         shadow_stats,
+        geometry_stats: (!geometry.is_empty()).then(|| Stats::compute(&mut geometry)),
+        streamed_bytes,
+        evicted_groups,
+        peak_resident_bytes,
+        stream_budget_kb: demo.opts.stream_budget_kb,
+        stream_cap_mb: demo.opts.stream_cap_mb,
         movable_shadow_instances: demo.extractor.telemetry.movable_shadow_instances,
         updated_shadow_layers: demo.pipeline.movable_update_mask.count_ones(),
         lod_fade: demo.view.fade_width(),
@@ -512,6 +545,18 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
             r.wall_fps,
         );
         if r.camera_move
+            && let Some(s) = r.geometry_stats
+        {
+            println!(
+                "Moving camera: geometry GPU p50 {:.3} ms, p95 {:.3} ms | streamed {} KiB | evicted {} groups | peak {} KiB",
+                s.p50,
+                s.p95,
+                r.streamed_bytes / 1024,
+                r.evicted_groups,
+                r.peak_resident_bytes / 1024
+            );
+        }
+        if r.camera_move
             && let Some(s) = r.shadow_stats
         {
             println!(
@@ -577,6 +622,15 @@ pub fn row_to_json(r: &RowResult) -> Value {
         "updated_movable_layers": r.updated_shadow_layers,
         "static_rebuilds": r.static_rebuilds,
         "movable_updates": r.movable_updates,
+        "geometry": {
+            "gpu_ms_p50": opt_round3(r.geometry_stats.map(|s| s.p50)),
+            "gpu_ms_p95": opt_round3(r.geometry_stats.map(|s| s.p95)),
+            "stream_budget_kb": r.stream_budget_kb,
+            "stream_cap_mb": r.stream_cap_mb,
+            "streamed_bytes": r.streamed_bytes,
+            "evicted_groups": r.evicted_groups,
+            "peak_resident_bytes": r.peak_resident_bytes,
+        },
         "shadow_ms_mean": opt_round3(r.shadow_stats.map(|s| s.mean)),
         "shadow_ms_p95": opt_round3(r.shadow_stats.map(|s| s.p95)),
         "lod_fade": r.lod_fade,

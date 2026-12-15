@@ -21,7 +21,7 @@ struct DagCullParams {
     // (total_tiles, job_count, flags, max_vis_clusters)
     // flags: bit 0 = is_late, bit 1 = test_hiz, bit 2 = record_stats, bit 3 = prev_valid
     state: vec4u,
-    // (frame_stamp, max_cand_groups, max_reject_clusters, reject_offset)
+    // (feedback word offset, max_cand_groups, max_reject_clusters, reject_offset)
     stream_info: vec4u,
     // (reject_tile_offset, max_reject_tiles, fade_width_bits, frame_counter)
     tile_reject_info: vec4u,
@@ -56,8 +56,8 @@ struct GpuClusterMeta {
 //   jobs[2*j]     = (instance_row, tile_offset_vec4, tile_count, tile_prefix_end)
 //   jobs[2*j + 1] = (group_offset_vec4, residency_offset, group_count, flags: bit0=double_sided)
 @group(0) @binding(4) var<storage, read> jobs: array<vec4u>;
-// 32-bit group residency: bit 31 = resident (`bits 1..30 = cluster_offset`, `bit 0 = GPU ref bit`),
-// bit 31 = 0 -> non-resident (`bits 0..30 = (frame_stamp << 16) | prio` via atomicMax).
+// Persistent residency (bit 31 resident, bits 1..30 cluster offset) followed
+// by independent transient feedback, cleared after each async copy.
 @group(0) @binding(5) var<storage, read_write> group_residency: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> vis_clusters: array<vec4u>;
 // Dual/Triple work queue (all in one storage buffer to stay <= 8 storage bindings):
@@ -308,11 +308,9 @@ fn hidden_sphere_hiz(world_center: vec3f, r_world: f32) -> bool {
     return nearest < farthest;
 }
 
-// Only missing pages pay for the distance calculation. Rank by projected error
-// relative to the pass budget, not by object size (which favors distant ridges).
+// Compare visible and missing pages on the same projected error scale.
 fn request_group_stream(res_idx: u32, inst: Instance, stretch: f32, sphere: vec4f, error: f32) {
-    let stamp = params.stream_info.x & 0x7FFFu;
-    if stamp == 0u {
+    if params.stream_info.x == 0u {
         return;
     }
     var excess = error * stretch * params.eye_lod.w;
@@ -322,9 +320,10 @@ fn request_group_stream(res_idx: u32, inst: Instance, stretch: f32, sphere: vec4
         excess /= max(nearest, max(params.hiz_near_ortho.z, 1e-5));
     }
     let prio = u32(clamp(excess * 64.0, 1.0, 65535.0));
-    let req = (stamp << 16u) | prio;
-    // Resident entries have bit 31 = 1 (`>= 0x80000000u`), so atomicMax with bit 31 = 0 never corrupts them!
-    atomicMax(&group_residency[res_idx], req);
+    let word = params.stream_info.x + res_idx;
+    if atomicLoad(&group_residency[word]) < prio {
+        atomicMax(&group_residency[word], prio);
+    }
 }
 
 @compute @workgroup_size(1)
@@ -469,15 +468,10 @@ fn cut_group(invocation: u32, late: bool) {
 
     let res_idx = job1.y + local_gid;
     let res = atomicLoad(&group_residency[res_idx]);
-    if (res & 0x80000000u) == 0u {
-        if lane == 0u {
-            request_group_stream(res_idx, inst, stretch, g_sphere, g_err);
-        }
-        return;
+    if lane == 0u && local_gid != 0u {
+        request_group_stream(res_idx, inst, stretch, g_sphere, g_err);
     }
-    if lane == 0u && (res & 1u) == 0u {
-        atomicOr(&group_residency[res_idx], 1u);
-    }
+    if (res & 0x80000000u) == 0u { return; }
 
     let c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
     let double_sided = (job1.w & 1u) != 0u;
@@ -501,15 +495,10 @@ fn cut_group(invocation: u32, late: bool) {
             if child_rank > 0u {
                 let child_res_idx = job1.y + child_gid;
                 let child_res = atomicLoad(&group_residency[child_res_idx]);
+                request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
                 if (child_res & 0x80000000u) != 0u {
-                    if (child_res & 1u) == 0u {
-                        atomicOr(&group_residency[child_res_idx], 1u);
-                    }
                     low = child_rank;
                     if low >= high { continue; }
-                } else {
-                    // Without a resident child the parent keeps its entire interval.
-                    request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
                 }
             }
         }

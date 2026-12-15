@@ -1418,6 +1418,8 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
     let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 256);
     // Keep the first render's cache valid instead of resizing to the default 2048.
     pipe.settings.csm.shadow_size = 256;
+    // Keep the outer cascade coarser than even the first admitted pages.
+    pipe.settings.csm.max_distance = 900.;
     {
         let mut g = gpu::lock_scene(&pipe.scene_gpu);
         g.pool.policy = StreamingPolicy::Budgeted {
@@ -1450,10 +1452,33 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
     let mut saw_upload = false;
     let mut refreshed_cached_cut = false;
     let mut retained_coarse_cut = false;
-    for f in 0..15 {
+    let mut stable_under_pressure = false;
+    for f in 0..24 {
+        if f == 12 {
+            // Fly to a different asset so the old leaves really go cold.
+            // A full cache alone must no longer force a visible-page eviction.
+            let island = Geometry::surface(96, 96, |u, v| {
+                let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+                Vertex::new(
+                    Vec3::new(x, 6. * (x * 0.09).cos() * (z * 0.08).sin(), z),
+                    Vec3::Y,
+                )
+            })?
+            .virtualized(64)?;
+            scene
+                .add("island")
+                .at(3000., 0., 0.)
+                .with(Mesh::new(island, 0x608850).as_static());
+        }
         if f > 0 {
             let tr = scene.transform_mut(camera)?;
-            let side = if f <= 7 { -25.0 } else { 25.0 };
+            let side = if f >= 12 {
+                3000.
+            } else if f <= 7 {
+                -25.0
+            } else {
+                25.0
+            };
             tr.position = Vec3::new(side, 10.0, 35.0);
             tr.rotation = Quat::from_rotation_x(-0.22);
         }
@@ -1469,7 +1494,7 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
             "frame {f}: top-down parent-before-child residency invariant violated!"
         );
         max_resident = max_resident.max(st.resident_groups);
-        if st.uploaded_bytes_frame > 0 {
+        if st.uploaded_bytes_frame > 0 && f < 12 {
             saw_upload = true;
             // The one terrain instance has unit stretch. Only layers whose
             // projected cut can reach an admitted group need another pass.
@@ -1496,7 +1521,11 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
                 }
             }
         }
-        if st.evicted_groups_frame > 0 {
+        if (8..12).contains(&f) && st.requested_groups_frame > 0 && st.uploaded_bytes_frame == 0 {
+            assert_eq!(st.evicted_groups_frame, 0);
+            stable_under_pressure = true;
+        }
+        if f >= 13 && st.evicted_groups_frame > 0 {
             saw_eviction = true;
         }
     }
@@ -1511,6 +1540,10 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         );
         assert!(refreshed_cached_cut);
         assert!(retained_coarse_cut);
+        assert!(
+            stable_under_pressure,
+            "visible pages should settle despite outstanding requests"
+        );
         // Let the same view finish loading without eviction pressure.
         gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted {
             upload_bytes_per_frame: 4 * 1024 * 1024,

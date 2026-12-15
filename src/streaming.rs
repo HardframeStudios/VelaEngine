@@ -49,6 +49,8 @@ pub struct ResidentGroupAlloc {
     pub tri_count: u32,
     pub payload_bytes: u64,
     pub last_used_frame: u64,
+    /// Maximum projected error / pass budget, in 1/64 units, at last use.
+    pub priority: u16,
     pub active_child_refs: u16,
     pub resident: bool,
 }
@@ -169,9 +171,10 @@ pub struct VirtualStreamer {
     /// Reusable scratch queues (zero per-frame allocations).
     pub req_scratch: Vec<(u16, u16, usize, usize)>,
     pub evict_scratch: Vec<(u64, usize, usize)>,
+    pub victims: Vec<(usize, usize)>,
     pub ancestor_chain: Vec<usize>,
     pub ancestor_stack: Vec<usize>,
-    /// Contiguous resident residency-word run scratch for coalesced GPU ref-bit clearing.
+    /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
 }
 
@@ -194,6 +197,7 @@ impl VirtualStreamer {
             overflow_slabs: Vec::new(),
             req_scratch: Vec::with_capacity(256),
             evict_scratch: Vec::with_capacity(256),
+            victims: Vec::with_capacity(16),
             ancestor_chain: Vec::with_capacity(32),
             ancestor_stack: Vec::with_capacity(32),
             clean_scratch: Vec::with_capacity(256),
@@ -209,8 +213,83 @@ impl VirtualStreamer {
         self.latest_stats = StreamingStats::default();
     }
 
-    /// Record async GPU -> CPU copy of the compact `group_residency` table (`4 B/group`)
-    /// when `Budgeted` streaming is active. Never stalls the render thread.
+    /// Visible pages outrank cold leaves. Preserve the same coarse-to-fine
+    /// order as admissions, then compare projected errors within a tier.
+    pub fn retention_score(depth: u16, priority: u32) -> u64 {
+        (1 << 63) | (u64::from(u16::MAX - depth) << 32) | u64::from(priority)
+    }
+
+    /// Build once on first pressure. Newly uploaded groups cannot themselves
+    /// be evicted until a later readback, even if the frame has budget left.
+    pub fn rank_leaves(&mut self) {
+        self.evict_scratch.clear();
+        for (ai, asset) in self.assets.iter().enumerate() {
+            for (gid, alloc) in asset.groups.iter().enumerate().skip(1) {
+                if !alloc.resident
+                    || alloc.active_child_refs != 0
+                    || alloc.priority == 0 && alloc.last_used_frame == self.frame_counter
+                {
+                    continue;
+                }
+                let score = if self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1 {
+                    let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                    // Require a 25% improvement to displace visible detail.
+                    let priority = u32::from(alloc.priority);
+                    Self::retention_score(depth, priority + priority / 4)
+                } else {
+                    alloc.last_used_frame
+                };
+                self.evict_scratch.push((score, ai, gid));
+            }
+        }
+        self.evict_scratch.sort_unstable_by(|a, b| b.cmp(a));
+    }
+
+    /// Reserve enough eligible bytes before evicting anything. A failed
+    /// admission must not degrade the current cut. Recheck child counts:
+    /// a leaf in the snapshot may have gained children earlier in this tick.
+    pub fn plan_evictions(
+        &mut self,
+        mut missing: u64,
+        asset: usize,
+        parents: &[u32],
+        depth: u16,
+        priority: u16,
+    ) -> bool {
+        self.victims.clear();
+        let limit = Self::retention_score(depth, u32::from(priority));
+        let protected = |ai, gid: usize| ai == asset && parents.contains(&(gid as u32));
+        let mut start = self.evict_scratch.len();
+        for &(score, ai, gid) in self.evict_scratch.iter().rev() {
+            if score >= limit {
+                break;
+            }
+            start -= 1;
+            let leaf = &self.assets[ai].groups[gid];
+            if leaf.active_child_refs == 0 && !protected(ai, gid) {
+                missing = missing.saturating_sub(leaf.payload_bytes);
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
+        if missing > 0 {
+            return false;
+        }
+        for (_, ai, gid) in self
+            .evict_scratch
+            .extract_if(start.., |&mut (_, ai, gid)| !protected(ai, gid))
+        {
+            if self.assets[ai].groups[gid].active_child_refs == 0 {
+                self.victims.push((ai, gid));
+            }
+        }
+        true
+    }
+
+    /// Record async GPU -> CPU copy of just the demand plane (`4 B/group`).
+    /// Clear it on the GPU after the copy, without modifying persistent offsets.
+    /// Never stalls the render thread.
     pub fn record_readback(
         &mut self,
         device: &w::Device,
@@ -243,7 +322,9 @@ impl VirtualStreamer {
             return;
         };
         let bytes = u64::from(residency_len) * 4;
-        encoder.copy_buffer_to_buffer(residency_buf, 0, staging, 0, bytes);
+        let feedback = residency_buf.size() / 2;
+        encoder.copy_buffer_to_buffer(residency_buf, feedback, staging, 0, bytes);
+        encoder.clear_buffer(residency_buf, feedback, Some(bytes));
         let tx = self.readback_tx.clone();
         encoder.map_buffer_on_submit(staging, w::MapMode::Read, 0..bytes, move |r| {
             let _ = tx.try_send(r.is_ok());
@@ -360,8 +441,8 @@ pub fn upload_dag_group(
         );
     }
 
-    // Resident entry layout: bit 31 = resident, bits 1..30 = cluster_offset, bit 0 = GPU ref bit.
-    let res_word = RESIDENT_GROUP_FLAG | ((c_off as u32) << 1) | 1u32;
+    // Keep the existing resident address layout. Demand is written separately.
+    let res_word = RESIDENT_GROUP_FLAG | ((c_off as u32) << 1);
     queue.write_buffer(
         &pool.group_residency,
         u64::from(residency_offset + local_gid as u32) * 4,
@@ -377,6 +458,7 @@ pub fn upload_dag_group(
         tri_count: g.tri_count,
         payload_bytes: dag.group_payload_bytes(local_gid),
         last_used_frame: pool.streamer.frame_counter,
+        priority: 0,
         active_child_refs: 0,
         resident: true,
     })

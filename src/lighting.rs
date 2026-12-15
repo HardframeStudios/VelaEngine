@@ -484,7 +484,11 @@ impl LightingPipeline {
                 pool_generation: gpu.pool.generation,
                 instances: &gpu.instances.buffer,
                 instances_generation: gpu.instances.generation,
-                frame_stamp: gpu.pool.streamer.frame_stamp,
+                frame_stamp: if immediate {
+                    0
+                } else {
+                    gpu.pool.streamer.frame_stamp
+                },
                 frame_counter: gpu.pool.streamer.frame_counter as u32,
             };
             let pyr_ref = if occ_active {

@@ -241,7 +241,7 @@ impl GeometryPool {
             group_residency: Self::storage_buffer(
                 device,
                 "vela group residency",
-                residency_capacity * 4,
+                residency_capacity * 8,
             ),
             vertex_capacity,
             index_capacity,

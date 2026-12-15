@@ -3,7 +3,7 @@
 //! overflow virtual slabs, and per-frame budgeted streaming tick.
 
 use crate::{
-    dag::{ClusterDag, INVALID_GROUP, RESIDENT_GROUP_FLAG},
+    dag::{ClusterDag, INVALID_GROUP},
     geometry::Geometry,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
     streaming::{
@@ -211,7 +211,7 @@ impl GeometryPool {
         Ok(off)
     }
 
-    /// Allocate `count` 32-bit entries in `group_residency` (reusing holes).
+    /// Allocate parallel residency and transient feedback planes in one binding.
     pub fn alloc_residency(
         &mut self,
         device: &w::Device,
@@ -223,11 +223,11 @@ impl GeometryPool {
         }
         let need = self.residency_len + count;
         if need > self.residency_capacity {
-            let limit = Self::storage_limit(device) / 4;
+            let limit = Self::storage_limit(device) / 8;
             if need > limit {
                 return Err(BufferTooLarge {
-                    required: need * 4,
-                    limit: limit * 4,
+                    required: need * 8,
+                    limit: limit * 8,
                 });
             }
             let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
@@ -236,7 +236,7 @@ impl GeometryPool {
                 Self::make_buffer(
                     device,
                     "vela group residency",
-                    cap * 4,
+                    cap * 8,
                     w::BufferUsages::STORAGE
                         | w::BufferUsages::COPY_SRC
                         | w::BufferUsages::COPY_DST,
@@ -249,6 +249,13 @@ impl GeometryPool {
                     0,
                     &self.group_residency,
                     0,
+                    self.residency_len * 4,
+                );
+                enc.copy_buffer_to_buffer(
+                    &old,
+                    self.residency_capacity * 4,
+                    &self.group_residency,
+                    cap * 4,
                     self.residency_len * 4,
                 );
             }
@@ -335,13 +342,16 @@ impl GeometryPool {
             );
         }
 
-        // Zero residency entries for all groups before uploading pinned root / immediate groups.
-        let zeros = vec![0u32; dag.groups.len()];
-        queue.write_buffer(
-            &self.group_residency,
-            res_off * 4,
-            bytemuck::cast_slice(&zeros),
-        );
+        // Recycled offsets may still contain feedback for a previous owner.
+        self.streamer.clean_scratch.clear();
+        self.streamer.clean_scratch.resize(dag.groups.len(), 0);
+        for base in [0, self.residency_capacity] {
+            queue.write_buffer(
+                &self.group_residency,
+                (base + res_off) * 4,
+                bytemuck::cast_slice(&self.streamer.clean_scratch),
+            );
+        }
 
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
         let upload_count = match self.policy {
@@ -395,7 +405,33 @@ impl GeometryPool {
         {
             self.ensure_overflow_slab(device);
         }
-        self.refresh_streaming_stats(0, 0, 0);
+        // Camera motion can introduce a new DAG after this frame's tick.
+        // Its fallback root outranks every refinement. Only a set of pinned
+        // roots larger than the cap can exceed the requested payload budget.
+        let stats = self.streamer.latest_stats;
+        let mut evicted = stats.evicted_groups_frame;
+        if let StreamingPolicy::Budgeted {
+            max_resident_bytes, ..
+        } = self.policy
+        {
+            while max_resident_bytes > 0 && self.streamer.resident_bytes > max_resident_bytes {
+                let Some((ai, gid)) = self.find_lru_leaf_victim(
+                    self.streamer.assets.len(),
+                    0,
+                    &[],
+                    self.streamer.frame_counter,
+                ) else {
+                    break;
+                };
+                self.evict_leaf(queue, ai, gid);
+                evicted += 1;
+            }
+        }
+        self.refresh_streaming_stats(
+            stats.uploaded_bytes_frame,
+            evicted,
+            stats.requested_groups_frame,
+        );
         Ok(())
     }
 
@@ -448,74 +484,25 @@ impl GeometryPool {
                     {
                         let words: &[u32] = bytemuck::cast_slice(&view);
                         let now_frame = self.streamer.frame_counter;
-                        let rb_stamp = self.streamer.readback_stamp;
-                        let mut clean_buf = std::mem::take(&mut self.streamer.clean_scratch);
                         for (ai, asset) in self.streamer.assets.iter_mut().enumerate() {
                             let base = asset.residency_offset as usize;
-                            let len = asset.groups.len();
-                            if base + len > words.len() {
+                            let Some(demand) = words.get(base..base + asset.groups.len()) else {
                                 continue;
-                            }
-                            let slice = &words[base..base + len];
-                            // Coalesce contiguous runs of resident groups containing dirty ref-bits
-                            // into single `queue.write_buffer` calls without touching non-resident request words.
-                            let mut run_start = 0usize;
-                            let mut run_dirty = false;
-                            clean_buf.clear();
-                            for (gid, &w) in slice.iter().enumerate() {
-                                if (w & RESIDENT_GROUP_FLAG) != 0 {
-                                    let is_ref = (w & 1) != 0;
-                                    if is_ref {
-                                        asset.groups[gid].last_used_frame = now_frame;
-                                    }
-                                    if gid > 0 {
-                                        if clean_buf.is_empty() {
-                                            run_start = gid;
-                                        }
-                                        run_dirty |= is_ref;
-                                        clean_buf.push(w & !1u32);
-                                    }
+                            };
+                            for (gid, &priority) in demand.iter().enumerate().skip(1) {
+                                if priority == 0 {
+                                    continue;
+                                }
+                                let alloc = &mut asset.groups[gid];
+                                if alloc.resident {
+                                    alloc.last_used_frame = now_frame;
+                                    alloc.priority = priority as u16;
                                 } else {
-                                    if run_dirty && !clean_buf.is_empty() {
-                                        queue.write_buffer(
-                                            &self.group_residency,
-                                            u64::from(asset.residency_offset + run_start as u32)
-                                                * 4,
-                                            bytemuck::cast_slice(&clean_buf),
-                                        );
-                                    }
-                                    clean_buf.clear();
-                                    run_dirty = false;
-                                    if w != 0 {
-                                        let stamp = (w >> 16) & 0x7FFF;
-                                        let age = rb_stamp.wrapping_add(32767).wrapping_sub(stamp)
-                                            % 32767;
-                                        if stamp != 0 && age <= 4 {
-                                            let prio = (w & 0xFFFF) as u16;
-                                            let depth =
-                                                asset.dag.max_lod - asset.dag.groups[gid].lod_level;
-                                            reqs.push((depth, u16::MAX - prio, ai, gid));
-                                        } else {
-                                            // Clear expired non-resident request stamp so 15-bit
-                                            // `frame_stamp` wrap-around cannot starve future `atomicMax` writes.
-                                            queue.write_buffer(
-                                                &self.group_residency,
-                                                u64::from(asset.residency_offset + gid as u32) * 4,
-                                                &[0u8; 4],
-                                            );
-                                        }
-                                    }
+                                    let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                                    reqs.push((depth, u16::MAX - priority as u16, ai, gid));
                                 }
                             }
-                            if run_dirty && !clean_buf.is_empty() {
-                                queue.write_buffer(
-                                    &self.group_residency,
-                                    u64::from(asset.residency_offset + run_start as u32) * 4,
-                                    bytemuck::cast_slice(&clean_buf),
-                                );
-                            }
                         }
-                        self.streamer.clean_scratch = clean_buf;
                     }
                     staging.unmap();
                 }
@@ -528,7 +515,8 @@ impl GeometryPool {
                 let mut stack = std::mem::take(&mut self.streamer.ancestor_stack);
 
                 let budget = upload_bytes_per_frame.max(1);
-                for &(_, _, ai, req_gid) in &reqs {
+                let mut ranked = false;
+                for &(_, inverse_priority, ai, req_gid) in &reqs {
                     if uploaded_bytes >= budget {
                         break;
                     }
@@ -572,51 +560,33 @@ impl GeometryPool {
                             break;
                         }
 
-                        // Evict leaf-most coldest groups when exceeding `max_resident_bytes`,
-                        // strictly protecting `gid` and all of its parents so the top-down
-                        // parent-before-child invariant can never be violated mid-admission!
-                        let (gid_parents, gid_pcnt) = {
-                            let g = &self.streamer.assets[ai].dag.groups[gid];
-                            (g.parents, g.parent_count as usize)
+                        let group = &self.streamer.assets[ai].dag.groups[gid];
+                        let gid_parents = group.parents;
+                        let gid_pcnt = group.parent_count as usize;
+                        let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
+                        let missing = if max_resident_bytes == 0 {
+                            0
+                        } else {
+                            (self.streamer.resident_bytes + need_bytes)
+                                .saturating_sub(max_resident_bytes)
                         };
-                        while max_resident_bytes > 0
-                            && self.streamer.resident_bytes + need_bytes > max_resident_bytes
-                        {
-                            let victim = self.find_lru_leaf_victim(
-                                ai,
-                                gid,
-                                &gid_parents[..gid_pcnt],
-                                self.streamer.frame_counter,
-                            );
-                            let Some((v_ai, v_gid)) = victim else {
-                                break;
-                            };
-                            let (res_off, freed_bytes, parents, pcnt) = {
-                                let asset = &self.streamer.assets[v_ai];
-                                let g = &asset.dag.groups[v_gid];
-                                (
-                                    asset.residency_offset,
-                                    asset.groups[v_gid].payload_bytes,
-                                    g.parents,
-                                    g.parent_count as usize,
-                                )
-                            };
-                            let mut alloc = self.streamer.assets[v_ai].groups[v_gid];
-                            evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
-                            self.streamer.assets[v_ai].groups[v_gid] = alloc;
-                            self.streamer.assets[v_ai].record_change(
-                                self.streamer.frame_counter,
-                                v_gid,
-                                false,
-                            );
-                            for &p in &parents[..pcnt] {
-                                if p != INVALID_GROUP {
-                                    let pr = &mut self.streamer.assets[v_ai].groups[p as usize];
-                                    pr.active_child_refs = pr.active_child_refs.saturating_sub(1);
-                                }
+                        if missing > 0 {
+                            if !ranked {
+                                self.streamer.rank_leaves();
+                                ranked = true;
                             }
-                            self.streamer.resident_bytes =
-                                self.streamer.resident_bytes.saturating_sub(freed_bytes);
+                            if !self.streamer.plan_evictions(
+                                missing,
+                                ai,
+                                &gid_parents[..gid_pcnt],
+                                depth,
+                                u16::MAX - inverse_priority,
+                            ) {
+                                continue;
+                            }
+                        }
+                        while let Some((v_ai, v_gid)) = self.streamer.victims.pop() {
+                            self.evict_leaf(queue, v_ai, v_gid);
                             evicted_count += 1;
                         }
 
@@ -667,6 +637,35 @@ impl GeometryPool {
             }
         }
         self.refresh_streaming_stats(uploaded_bytes, evicted_count, requested_count);
+    }
+
+    /// Release a resident non-root leaf, updating its parents and shadow dependencies.
+    pub fn evict_leaf(&mut self, queue: &w::Queue, v_ai: usize, v_gid: usize) {
+        let alloc = &self.streamer.assets[v_ai].groups[v_gid];
+        if v_gid == 0 || !alloc.resident || alloc.active_child_refs != 0 {
+            return;
+        }
+        let (res_off, freed_bytes, parents, pcnt) = {
+            let asset = &self.streamer.assets[v_ai];
+            let g = &asset.dag.groups[v_gid];
+            (
+                asset.residency_offset,
+                asset.groups[v_gid].payload_bytes,
+                g.parents,
+                g.parent_count as usize,
+            )
+        };
+        let mut alloc = self.streamer.assets[v_ai].groups[v_gid];
+        evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
+        self.streamer.assets[v_ai].groups[v_gid] = alloc;
+        self.streamer.assets[v_ai].record_change(self.streamer.frame_counter, v_gid, false);
+        for &p in &parents[..pcnt] {
+            if p != INVALID_GROUP {
+                let pr = &mut self.streamer.assets[v_ai].groups[p as usize];
+                pr.active_child_refs = pr.active_child_refs.saturating_sub(1);
+            }
+        }
+        self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
     }
 
     pub fn find_lru_leaf_victim(

@@ -276,7 +276,11 @@ pub fn prepare_dag_slot(
     let early_flags =
         (u32::from(test_hiz) << 1) | (u32::from(record_stats) << 2) | (u32::from(prev_valid) << 3);
     let stream_info = [
-        pool.frame_stamp,
+        if pool.frame_stamp == 0 {
+            0
+        } else {
+            (pool.group_residency.size() / 8) as u32
+        },
         slot.dag_cand_cap,
         slot.dag_reject_cap,
         slot.dag_cand_cap,

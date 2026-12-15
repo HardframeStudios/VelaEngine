@@ -1,7 +1,12 @@
 //! Complementary screen-door coverage for adjacent mesh LODs. Only the GPU row
 //! stream carries the fade; object IDs and retained instance records stay stable.
-use super::{Batch, MeshExtractCtx, RenderList, select_mesh_lod, stretch};
+use super::{Batch, InstanceTable, MeshExtractCtx, RenderList, select_mesh_lod, stretch};
 use crate::geometry::{Bounds, Geometry, Mesh};
+use crate::{
+    simd,
+    store::{Column, KeyMap},
+    workers,
+};
 use glam::Affine3A;
 
 /// Default half-width as a fraction of a projected-error threshold.
@@ -103,25 +108,10 @@ impl RenderList {
         row: usize,
         last: &mut (usize, usize, bool),
     ) {
-        let draws = if let Some(model) = world
-            && mesh.has_lod()
-            && ctx.budget > 0.
-        {
-            let bounds = self.table.bounds(row);
-            let width = self.fade_width();
-            if width > 0. && !ctx.casters_only {
-                blend_lod(mesh, local_budget(ctx, model, bounds, mesh.radius()), width)
-            } else {
-                LodDraws::single(select_mesh_lod(ctx, mesh, model, bounds))
-            }
-        } else {
-            LodDraws::single(mesh.geometry())
-        };
-        if draws.first.key() != mesh.geometry().key()
-            || draws
-                .second
-                .is_some_and(|(_, split)| split >= FADE_STEPS / 2)
-        {
+        let draws = self
+            .table
+            .select_draws(ctx, mesh, world, row, self.fade_width());
+        if draws.simplified(mesh) {
             self.stats.simplified += 1;
         }
         if let Some((_, split)) = draws.second {
@@ -130,19 +120,7 @@ impl RenderList {
             self.lod_tags.extend([split, split | FADE_STEPS]);
         }
         for g in std::iter::once(draws.first).chain(draws.second.map(|(g, _)| g)) {
-            let key = g.key();
-            if last.0 != key {
-                let batch = *self.groups.entry(key).or_insert_with(|| {
-                    self.batches.push(Batch {
-                        geometry: g.clone(),
-                        instances: 0..0,
-                        clustered: 0,
-                    });
-                    self.batches.len() - 1
-                });
-                *last = (key, batch, g.clusters().is_some());
-            }
-            let (_, batch, clustered) = *last;
+            let (batch, clustered) = batch_for(g, &mut self.groups, &mut self.batches, last);
             if clustered
                 && mesh.use_clusters
                 && let Some(clusters) = g.clusters()
@@ -157,6 +135,217 @@ impl RenderList {
             }
             self.batches[batch].instances.end += 1;
             self.visible.push((batch, row));
+        }
+    }
+}
+
+impl LodDraws<'_> {
+    pub fn simplified(&self, mesh: &Mesh) -> bool {
+        self.first.key() != mesh.geometry().key()
+            || self
+                .second
+                .is_some_and(|(_, split)| split >= FADE_STEPS / 2)
+    }
+}
+
+impl InstanceTable {
+    #[inline]
+    pub fn select_draws<'a>(
+        &self,
+        ctx: &MeshExtractCtx<'_>,
+        mesh: &'a Mesh,
+        world: Option<Affine3A>,
+        row: usize,
+        width: f32,
+    ) -> LodDraws<'a> {
+        if let Some(model) = world
+            && mesh.has_lod()
+            && ctx.budget > 0.
+        {
+            let bounds = self.bounds(row);
+            if width > 0. && !ctx.casters_only {
+                blend_lod(mesh, local_budget(ctx, model, bounds, mesh.radius()), width)
+            } else {
+                LodDraws::single(select_mesh_lod(ctx, mesh, model, bounds))
+            }
+        } else {
+            LodDraws::single(mesh.geometry())
+        }
+    }
+}
+
+#[inline]
+pub fn batch_for(
+    g: &Geometry,
+    groups: &mut KeyMap<usize>,
+    batches: &mut Vec<Batch>,
+    last: &mut (usize, usize, bool),
+) -> (usize, bool) {
+    let key = g.key();
+    if last.0 != key {
+        let batch = *groups.entry(key).or_insert_with(|| {
+            batches.push(Batch {
+                geometry: g.clone(),
+                instances: 0..0,
+                clustered: 0,
+            });
+            batches.len() - 1
+        });
+        *last = (key, batch, g.clusters().is_some());
+    }
+    (last.1, last.2)
+}
+
+/// Split on visible work, not total scene size: most rows may be behind the camera.
+pub const PARALLEL_VISIBLE: usize = 8192;
+
+#[derive(Default)]
+pub struct LodChunk {
+    pub groups: KeyMap<usize>,
+    pub batches: Vec<Batch>,
+    pub remap: Vec<usize>,
+    pub draws: Vec<(usize, u32, u8, bool)>,
+    pub simplified: usize,
+    pub fading: usize,
+    pub clusters: usize,
+}
+
+impl LodChunk {
+    pub fn classify(
+        &mut self,
+        mask: &[u64],
+        first: usize,
+        meshes: &Column<Mesh>,
+        table: &InstanceTable,
+        ctx: &MeshExtractCtx<'_>,
+        width: f32,
+    ) {
+        self.groups.clear();
+        self.batches.clear();
+        self.draws.clear();
+        self.simplified = 0;
+        self.fading = 0;
+        self.clusters = 0;
+        let found = mask
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
+        self.draws.reserve(found * if width > 0. { 2 } else { 1 });
+        self.batches.reserve(found.min(256));
+        self.groups.reserve(found.min(256));
+        let mut last = (usize::MAX, 0, false);
+        simd::for_each_bit(mask, |offset| {
+            let row = first + offset;
+            let mesh = &meshes.values[row];
+            if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
+                return;
+            }
+            let model = ctx.worlds.get(meshes.ids[row].index()).copied();
+            let draws = table.select_draws(ctx, mesh, model, row, width);
+            self.simplified += usize::from(draws.simplified(mesh));
+            self.fading += usize::from(draws.second.is_some());
+            let tag = draws.second.map_or(0, |(_, split)| split);
+            for (g, code) in std::iter::once((draws.first, tag))
+                .chain(draws.second.map(|(g, split)| (g, split | FADE_STEPS)))
+            {
+                let (batch, clustered) =
+                    batch_for(g, &mut self.groups, &mut self.batches, &mut last);
+                let clustered = clustered && mesh.use_clusters;
+                if clustered {
+                    self.clusters += g.clusters().map_or(0, |c| c.len());
+                    self.batches[batch].clustered += 1;
+                }
+                self.batches[batch].instances.end += 1;
+                self.draws.push((batch, row as u32, code, clustered));
+            }
+        });
+    }
+}
+
+impl RenderList {
+    /// Each worker owns a contiguous range of visibility words. Merge in row
+    /// order, retaining the serial batch order and the exact complementary tags.
+    pub fn classify_gpu_parallel(
+        &mut self,
+        ctx: &MeshExtractCtx<'_>,
+        meshes: &Column<Mesh>,
+        found: usize,
+    ) {
+        let count = workers::cpu_count().min(8).min(found.div_ceil(3072)).max(1);
+        let width = self.fade_width();
+        let mask = &self.mask;
+        let table = &self.table;
+        let mut ends = [0usize; 9];
+        let mut next = 1;
+        let mut done = 0;
+        for (i, word) in mask.iter().enumerate() {
+            done += word.count_ones() as usize;
+            if next < count && done >= found.div_ceil(count) * next {
+                ends[next] = i + 1;
+                next += 1;
+            }
+        }
+        ends[next..].fill(mask.len());
+        if self.lod_chunks.len() < count {
+            self.lod_chunks.resize_with(count, Default::default);
+        }
+        let chunks = &mut self.lod_chunks[..count];
+        workers::parallel_workers(count, |i| {
+            let mut chunk = chunks[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            chunk.classify(
+                &mask[ends[i]..ends[i + 1]],
+                ends[i] * 64,
+                meshes,
+                table,
+                ctx,
+                width,
+            );
+        });
+        let fading = chunks.iter_mut().any(|c| {
+            c.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fading
+                > 0
+        });
+        self.partial.reserve(found);
+        for chunk in chunks {
+            let chunk = chunk
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stats.simplified += chunk.simplified;
+            self.stats.fading += chunk.fading;
+            self.stats.clusters += chunk.clusters;
+            chunk.remap.clear();
+            chunk.remap.reserve(chunk.batches.len());
+            for batch in chunk.batches.drain(..) {
+                let entry = self.groups.entry(batch.geometry.key());
+                let index = match entry {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let global = &mut self.batches[*e.get()];
+                        global.instances.end += batch.instances.end;
+                        global.clustered += batch.clustered;
+                        *e.get()
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let index = self.batches.len();
+                        e.insert(index);
+                        self.batches.push(batch);
+                        index
+                    }
+                };
+                chunk.remap.push(index);
+            }
+            for &(local, row, tag, clustered) in &chunk.draws {
+                if clustered {
+                    self.partial.push(self.visible.len() as u32);
+                }
+                if fading {
+                    self.lod_tags.push(tag);
+                }
+                self.visible.push((chunk.remap[local], row as usize));
+            }
         }
     }
 }

@@ -301,6 +301,8 @@ pub struct RenderList {
     pub lod_rows: Vec<u32>,
     /// Coverage and polarity in classification order, before batch placement.
     pub lod_tags: Vec<u8>,
+    /// Per-worker scratch for large GPU views. No retained geometry references between frames.
+    pub lod_chunks: Vec<std::sync::Mutex<lod::LodChunk>>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
     pub cloud_batches: Vec<CloudBatch>,
@@ -614,7 +616,15 @@ impl RenderList {
             };
             if self.table.instanced_meta.is_empty() {
                 if let Some(meshes) = meshes_col {
-                    self.classify(&ctx, meshes);
+                    if self.gpu_clusters
+                        && self.table.any_lod
+                        && found >= lod::PARALLEL_VISIBLE
+                        && crate::workers::cpu_count() > 1
+                    {
+                        self.classify_gpu_parallel(&ctx, meshes, found);
+                    } else {
+                        self.classify(&ctx, meshes);
+                    }
                 }
             } else {
                 self.classify_with_instanced(&ctx, meshes_col, instanced_col);

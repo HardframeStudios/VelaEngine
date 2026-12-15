@@ -128,6 +128,12 @@ pub struct MicroResults {
     pub extract_edited_512_ms: f64,
 }
 
+/// Without a visibility prepass (e.g. forward-only mode), geometry is
+/// included in shading and cannot be timed independently.
+pub fn geometry_ms(tm: &PassTimings) -> Option<f64> {
+    Some(tm.prepass_ms? + tm.occlusion_overhead_ms().unwrap_or_default())
+}
+
 pub fn median_opt(samples: &mut [f64]) -> Option<f64> {
     if samples.is_empty() {
         return None;
@@ -260,13 +266,8 @@ pub fn measure_row(
         let tm: PassTimings = demo.pipeline.renderer.poll_timings();
         // Include culling, compaction, both visibility passes and Hi-Z. A
         // cheaper prepass alone can just mean more work moved to compute.
-        if let Some(pre) = tm.prepass_ms {
-            geometry.push(
-                pre + tm.occlusion_early_ms.unwrap_or_default()
-                    + tm.pyramid_ms.unwrap_or_default()
-                    + tm.occlusion_late_ms.unwrap_or_default()
-                    + tm.prepass_late_ms.unwrap_or_default(),
-            );
+        if let Some(ms) = geometry_ms(&tm) {
+            geometry.push(ms);
         }
         let stream = vela::gpu::lock_scene(&demo.pipeline.scene_gpu)
             .pool

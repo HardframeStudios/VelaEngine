@@ -31,7 +31,7 @@ pub const MAX_CLUSTER_VERTICES: usize = 256;
 pub const INVALID_GROUP: u32 = u32::MAX;
 /// Bit 31 set on `GpuClusterMeta::vert_offset` marks 12-byte dyadic-quantized vertices.
 pub const QUANTIZED_VERT_FLAG: u32 = 0x8000_0000;
-/// Bit 31 set on `group_residency[gid]` marks a resident group (`bits 0..30 = cluster_offset`).
+/// Bit 31 set on `group_residency[gid]` marks a resident group (`bits 1..30 = cluster_offset`).
 pub const RESIDENT_GROUP_FLAG: u32 = 0x8000_0000;
 
 /// Builder parameters for [`crate::geometry::Geometry::virtualized_with`].

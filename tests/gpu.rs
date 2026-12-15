@@ -1233,7 +1233,7 @@ fn lod_masks_partition_depth_and_reverse_without_history() -> Result<()> {
     let coarse = Geometry::box_geometry(1., 3., 0.2)?.clustered(64)?;
     let mut im = InstancedMesh::new(fine, Vec3::ONE, 1);
     im.mesh.add_level(coarse, 4. / 64.)?;
-    scene.add("cross").with(im);
+    let cross = scene.add("cross").with(im).id();
     for hdr in [true, false] {
         pipe.settings.set_stage(STAGE_HDR, hdr);
         let mut midpoint = None;
@@ -1266,6 +1266,21 @@ fn lod_masks_partition_depth_and_reverse_without_history() -> Result<()> {
                 assert!(pipe.list.lod_rows.is_empty());
             }
         }
+    }
+    if pipe.supports_gpu_cull() {
+        // Each stream fits separately, but their sum grows the shared
+        // visibility buffer. Both arms must render on that very first frame.
+        let cap = pipe.renderer.culler.main_clusters.vis_cap;
+        scene
+            .get_mut::<InstancedMesh>(cross)
+            .context("cross")?
+            .transforms
+            .resize((cap / 2 + 1) as usize, Affine3A::IDENTITY);
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let grown = read_pixels(&device, &queue, &tex)?;
+        assert!(pipe.renderer.culler.main_clusters.vis_cap > cap);
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        assert!(grown == read_pixels(&device, &queue, &tex)?);
     }
     Ok(())
 }

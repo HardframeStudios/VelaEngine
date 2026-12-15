@@ -336,50 +336,33 @@ pub fn prepare_one_shadow_slot(
     ctx: &ShadowSlotPrepCtx<'_>,
     shd_cam: gpu::CullCamera,
 ) {
-    if stream.total_gpu_clusters > 0 {
-        gpu::GpuClusterCuller::prepare_cluster_slot(
-            slot,
-            ctx.device,
-            ctx.queue,
-            gpu::ClusterSlotPrepare {
-                layouts,
-                stats_buf,
-                fallback_pyramid,
-                pool: ctx.pool_ref,
-                jobs: gpu::GpuClusterJobsRef {
-                    jobs: &stream.cluster_jobs,
-                    total_clusters: stream.total_gpu_clusters,
-                    total_tris: stream.total_gpu_tris,
-                },
-                cam: shd_cam,
-                pyramid: None,
-                record_stats: false,
+    gpu::GpuClusterCuller::prepare_geometry_slot(
+        slot,
+        ctx.device,
+        ctx.queue,
+        gpu::ClusterSlotPrepare {
+            layouts,
+            stats_buf,
+            fallback_pyramid,
+            pool: ctx.pool_ref,
+            jobs: gpu::GpuClusterJobsRef {
+                jobs: &stream.cluster_jobs,
+                total_clusters: stream.total_gpu_clusters,
+                total_tris: stream.total_gpu_tris,
             },
-        );
-    }
-    if stream.total_dag_tiles > 0 {
-        gpu::prepare_dag_slot(
-            slot,
-            ctx.device,
-            ctx.queue,
-            gpu::DagSlotPrepare {
-                layouts,
-                fallback_pyramid,
-                pool: ctx.pool_ref,
-                jobs: gpu::GpuDagJobsRef {
-                    jobs: &stream.dag_jobs,
-                    lod_fade: ctx.state.lod_fade,
-                    total_tiles: stream.total_dag_tiles,
-                    total_groups: stream.total_dag_groups,
-                    max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
-                    max_cut_tris: stream.max_dag_cut_tris.min(ctx.shadow_budget),
-                },
-                cam: shd_cam,
-                pyramid: None,
-                record_stats: false,
-            },
-        );
-    }
+            cam: shd_cam,
+            pyramid: None,
+            record_stats: false,
+        },
+        gpu::GpuDagJobsRef {
+            jobs: &stream.dag_jobs,
+            lod_fade: ctx.state.lod_fade,
+            total_tiles: stream.total_dag_tiles,
+            total_groups: stream.total_dag_groups,
+            max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
+            max_cut_tris: stream.max_dag_cut_tris.min(ctx.shadow_budget),
+        },
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

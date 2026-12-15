@@ -382,6 +382,39 @@ impl GpuClusterCuller {
         }
     }
 
+    /// Flat clusters and DAG cuts append to the same visibility and index
+    /// buffers. Reserve their sum before binding either writer: a growth
+    /// during the second prepare would leave the first writing to old storage.
+    pub fn prepare_geometry_slot(
+        slot: &mut ClusterSlotBuffers,
+        device: &w::Device,
+        queue: &w::Queue,
+        flat: ClusterSlotPrepare<'_>,
+        jobs: GpuDagJobsRef<'_>,
+    ) {
+        if flat.jobs.total_clusters > 0 && jobs.total_tiles > 0 {
+            slot.ensure_capacity(
+                device,
+                flat.jobs.jobs.len() as u32,
+                flat.jobs
+                    .total_clusters
+                    .saturating_add(jobs.max_cut_clusters),
+                flat.jobs.total_tris.saturating_add(jobs.max_cut_tris),
+            );
+        }
+        let dag = DagSlotPrepare {
+            layouts: flat.layouts,
+            fallback_pyramid: flat.fallback_pyramid,
+            pool: flat.pool,
+            jobs,
+            cam: flat.cam,
+            pyramid: flat.pyramid,
+            record_stats: flat.record_stats,
+        };
+        Self::prepare_cluster_slot(slot, device, queue, flat);
+        prepare_dag_slot(slot, device, queue, dag);
+    }
+
     pub fn prepare_cluster_slot(
         slot: &mut ClusterSlotBuffers,
         device: &w::Device,

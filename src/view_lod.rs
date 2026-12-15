@@ -278,9 +278,10 @@ impl RenderList {
         let mut ends = [0usize; 9];
         let mut next = 1;
         let mut done = 0;
+        let per_chunk = found.div_ceil(count);
         for (i, word) in mask.iter().enumerate() {
             done += word.count_ones() as usize;
-            if next < count && done >= found.div_ceil(count) * next {
+            if next < count && done >= per_chunk * next {
                 ends[next] = i + 1;
                 next += 1;
             }
@@ -309,7 +310,10 @@ impl RenderList {
                 .fading
                 > 0
         });
-        self.partial.reserve(found);
+        let max_draws = if fading { 2 * found } else { found };
+        self.partial.reserve(max_draws);
+        self.batches.reserve(found.min(256));
+        self.groups.reserve(found.min(256));
         for chunk in chunks {
             let chunk = chunk
                 .get_mut()

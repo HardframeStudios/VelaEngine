@@ -168,7 +168,7 @@ pub struct VirtualStreamer {
     pub resident_bytes: u64,
     pub latest_stats: StreamingStats,
     pub overflow_slabs: Vec<VirtualSlab>,
-    /// Reusable scratch queues (zero per-frame allocations).
+    /// Reusable scratch queues, retained at the high-water mark.
     pub req_scratch: Vec<(u16, u16, usize, usize)>,
     pub evict_scratch: Vec<(u64, usize, usize)>,
     pub victims: Vec<(usize, usize)>,
@@ -245,8 +245,8 @@ impl VirtualStreamer {
         self.evict_scratch.sort_unstable_by(|a, b| b.cmp(a));
     }
 
-    /// Reserve enough eligible bytes before evicting anything. A failed
-    /// admission must not degrade the current cut. Recheck child counts:
+    /// Reserve enough eligible bytes before evicting anything. An oversize
+    /// request must not degrade the current cut. Recheck child counts:
     /// a leaf in the snapshot may have gained children earlier in this tick.
     pub fn plan_evictions(
         &mut self,
@@ -361,7 +361,7 @@ impl Default for VirtualStreamer {
 }
 
 /// Upload one [`ClusterDag`] group into [`GeometryPool`] (reusing `RangeFreeList` holes)
-/// and flip `group_residency[residency_offset + local_gid] = RESIDENT_GROUP_FLAG | cluster_offset`.
+/// and flip `group_residency[residency_offset + local_gid] = RESIDENT_GROUP_FLAG | (cluster_offset << 1)`.
 pub fn upload_dag_group(
     pool: &mut GeometryPool,
     device: &w::Device,

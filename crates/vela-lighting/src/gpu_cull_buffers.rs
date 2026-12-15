@@ -84,12 +84,14 @@ pub struct GpuClusterPoolRef<'a> {
     pub cluster_verts: &'a w::Buffer,
     pub cluster_tris: &'a w::Buffer,
     pub dag_hierarchy: &'a w::Buffer,
+    /// Two equal planes of u32s: persistent cluster addresses then transient demand.
     pub group_residency: &'a w::Buffer,
     pub pool_generation: u64,
     pub instances: &'a w::Buffer,
     pub instances_generation: u64,
+    /// Set to zero for eager geometry to skip demand feedback.
     pub frame_stamp: u32,
-    /// Full rolling frame clock, independent of the 15-bit request stamp.
+    /// Full rolling frame clock for admission fades.
     pub frame_counter: u32,
 }
 

@@ -496,7 +496,7 @@ impl LightingPipeline {
             } else {
                 None
             };
-            gpu::GpuClusterCuller::prepare_cluster_slot(
+            gpu::GpuClusterCuller::prepare_geometry_slot(
                 &mut self.renderer.culler.main_clusters,
                 &device,
                 queue,
@@ -514,26 +514,13 @@ impl LightingPipeline {
                     pyramid: pyr_ref,
                     record_stats: occ_active,
                 },
-            );
-            gpu::prepare_dag_slot(
-                &mut self.renderer.culler.main_clusters,
-                &device,
-                queue,
-                gpu::DagSlotPrepare {
-                    layouts: &self.renderer.culler.layouts,
-                    fallback_pyramid: &self.renderer.culler.fallback_pyramid,
-                    pool: pool_ref,
-                    jobs: gpu::GpuDagJobsRef {
-                        jobs: &self.color.dag_jobs,
-                        lod_fade: main_hint.lod_fade,
-                        total_tiles: self.color.total_dag_tiles,
-                        total_groups: self.color.total_dag_groups,
-                        max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
-                        max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
-                    },
-                    cam: frame_cam,
-                    pyramid: pyr_ref,
-                    record_stats: occ_active,
+                gpu::GpuDagJobsRef {
+                    jobs: &self.color.dag_jobs,
+                    lod_fade: main_hint.lod_fade,
+                    total_tiles: self.color.total_dag_tiles,
+                    total_groups: self.color.total_dag_groups,
+                    max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
+                    max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
                 },
             );
 

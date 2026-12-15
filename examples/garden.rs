@@ -640,12 +640,13 @@ impl GardenDemo {
             .latest_stats;
         let _ = write!(
             out,
-            "{} | {} crown LODs | {}/{} groups +{}KiB | {} fading | Hi-Z {} {}/{}",
+            "{} | {} crown LODs | {}/{} groups +{}KiB -{}pg | {} fading | Hi-Z {} {}/{}",
             mode,
             self.world.crown_levels(&self.view),
             pages.resident_groups,
             pages.total_groups,
             pages.uploaded_bytes_frame / 1024,
+            pages.evicted_groups_frame,
             self.view.stats().fading,
             if hiz { "ON" } else { "OFF" },
             t.skipped,
@@ -708,8 +709,9 @@ impl GardenDemo {
             self.world.stats.local_lights,
         );
         let line3 = format!(
-            "PASS MS  Shd:{}  Pre:{}  Grid:{}  GTAO:{}  Cnt:{}  Lit:{}  Tone:{}",
+            "PASS MS  Shd:{}  Geo:{}  Pre:{}  Grid:{}  GTAO:{}  Cnt:{}  Lit:{}  Tone:{}",
             fmt_ms(tm.shadows_ms),
+            fmt_ms(bench::geometry_ms(&tm)),
             fmt_ms(tm.prepass_ms),
             fmt_ms(tm.light_grid_ms),
             fmt_ms(tm.gtao_ms),

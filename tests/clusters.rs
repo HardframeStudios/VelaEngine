@@ -10,6 +10,66 @@ pub fn hills(n: u32) -> Result<Geometry> {
 }
 
 #[test]
+fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
+    let source = Mesh::new(hills(12)?.virtualized(64)?, Vec3::ONE)
+        .with_lod(hills(8)?, 0.125)?
+        .with_lod(hills(3)?, 0.25)?;
+    let mesh = source.clone().with_clustered_lods(64, 128)?;
+    assert_eq!(mesh.geometry().key(), source.geometry().key());
+    assert!(mesh.select(0.125).clusters().is_some());
+    assert!(source.select(0.125).clusters().is_none());
+    assert_eq!(mesh.select(0.25).key(), source.select(0.25).key());
+
+    let rows = vela::view::lod::PARALLEL_VISIBLE + 127;
+    let mut scene = Scene::new();
+    scene.reserve(rows + 2);
+    let camera = scene
+        .add("view")
+        .with(Camera::orthographic(64., 0.1, 200.))
+        .id();
+    for row in 0..rows {
+        let mut m = mesh.clone();
+        m.use_clusters = row % 3 != 0;
+        if row % 11 == 0 {
+            m.layers = 0;
+        }
+        scene.add("patch").at(0., 0., -50.).with(m);
+    }
+    let mut list = RenderList {
+        gpu_clusters: true,
+        skip_cpu_instances: true,
+        lod_fade: 0.1,
+        ..Default::default()
+    };
+    list.capture(&mut scene, camera, 512, 512)?;
+    assert!(list.stats().fading > 0 && !list.partial.is_empty());
+    let batches = |v: &RenderList| {
+        v.batches()
+            .iter()
+            .map(|b| (b.geometry.key(), b.instances.clone(), b.clustered))
+            .collect::<Vec<_>>()
+    };
+    // An off-screen instanced row forces the serial mixed-column path.
+    scene
+        .add("offscreen")
+        .at(1000., 0., 0.)
+        .with(InstancedMesh::new(mesh.geometry().clone(), Vec3::ONE, 1));
+    let mut serial = RenderList {
+        gpu_clusters: true,
+        skip_cpu_instances: true,
+        lod_fade: 0.1,
+        ..Default::default()
+    };
+    serial.capture(&mut scene, camera, 512, 512)?;
+    assert_eq!(list.visible, serial.visible);
+    assert_eq!(list.partial, serial.partial);
+    assert_eq!(list.objects, serial.objects);
+    assert_eq!(list.lod_rows, serial.lod_rows);
+    assert_eq!(batches(&list), batches(&serial));
+    Ok(())
+}
+
+#[test]
 fn clustering_keeps_every_triangle_and_boxes_its_runs() -> Result<()> {
     let source = hills(40)?;
     let geometry = source.clustered(50)?;

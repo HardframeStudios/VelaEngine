@@ -209,6 +209,11 @@ impl LitRenderer {
             self.encode_contact_shadows(encoder);
         }
 
+        #[cfg(feature = "volumetric-fog")]
+        if hdr_on {
+            self.encode_volumetrics(encoder);
+        }
+
         #[cfg(feature = "hdr")]
         if hdr_on {
             self.encode_vis_resolve(encoder, target, main_stream, clear);

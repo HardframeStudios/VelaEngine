@@ -293,7 +293,7 @@ fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
     #[cfg(feature = "lighting")]
     {
         use vela::lighting::{contracts::all_lighting_contracts, gpu as lg};
-        let table: [(&str, &str); 13] = [
+        let table: [(&str, &str); 16] = [
             ("forward_lit", lg::FORWARD_LIT_SHADER),
             ("depth_pyramid", lg::DEPTH_PYRAMID_SHADER),
             ("occlusion", lg::OCCLUSION_SHADER),
@@ -307,9 +307,12 @@ fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
             ("gtao", lg::GTAO_SHADER),
             ("contact_shadows", lg::CONTACT_SHADER),
             ("light_grid", lg::LIGHT_GRID_SHADER),
+            ("god_rays", lg::GOD_RAYS_SHADER),
+            ("froxel_scatter", lg::FROXEL_SCATTER_SHADER),
+            ("froxel_integrate", lg::FROXEL_INTEGRATE_SHADER),
         ];
         let lighting = all_lighting_contracts();
-        assert_eq!(lighting.len(), 13);
+        assert_eq!(lighting.len(), 16);
         for contract in lighting {
             let wgsl = table
                 .iter()

@@ -13,9 +13,10 @@ hdr = []
 gtao = ["hdr"]
 contact-shadows = ["hdr"]
 clustered-lights = ["hdr"]
+volumetric-fog = ["hdr"]
 software = []
 gpu = ["dep:wgpu", "dep:bytemuck", "vela-shader/glsl"]
-full = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights"]
+full = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
 [build-dependencies]
 vela-shader = { path = "../vela-shader", default-features = false }

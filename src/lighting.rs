@@ -428,20 +428,27 @@ impl LightingPipeline {
                 }
             }
         }
+        let eff_settings = extracted.volumetrics.effective_settings(settings);
         let inputs = gpu::FrameInputs {
             camera: camera_slice_from_view(view),
             sun,
-            settings,
+            settings: eff_settings,
+            clear_color: extracted.volumetrics.clear_color,
             width: extent[0],
             height: extent[1],
             cache_hit_mask: hit_mask,
             movable_cascade_mask: extracted.movable_cascade_mask,
+            fog_volumes: &extracted.volumetrics.gpu_volumes,
+            fog_volume_tiles: &extracted.volumetrics.culler.packed_tiles,
+            fog_volume_tile_dims: [
+                extracted.volumetrics.culler.tiles_x.max(1),
+                extracted.volumetrics.culler.tiles_y.max(1),
+                extracted.volumetrics.culler.tile_shift,
+            ],
             #[cfg(feature = "csm")]
             cascades: extracted.cascades.as_ref(),
             #[cfg(feature = "clustered-lights")]
             local_lights: &extracted.local_lights,
-            #[cfg(not(any(feature = "csm", feature = "clustered-lights")))]
-            _marker: std::marker::PhantomData,
         };
         self.renderer.upload_frame(queue, &inputs);
 

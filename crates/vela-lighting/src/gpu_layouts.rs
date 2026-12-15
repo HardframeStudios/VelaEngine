@@ -9,7 +9,11 @@ use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::VIS_FORMAT;
+use crate::volumetric_layouts::{
+    GpuFogVolume, tex2d_entry, tex3d_entry, uniform_entry,
+};
 use crate::{CameraSliceInput, LightingSettings, SunLight};
+use glam::Vec3;
 use std::ops::Range;
 use wgpu as w;
 
@@ -124,16 +128,18 @@ pub struct FrameInputs<'a> {
     pub camera: CameraSliceInput,
     pub sun: SunLight,
     pub settings: LightingSettings,
+    pub clear_color: Vec3,
     pub width: u32,
     pub height: u32,
     pub cache_hit_mask: u8,
     pub movable_cascade_mask: u8,
+    pub fog_volumes: &'a [GpuFogVolume],
+    pub fog_volume_tiles: &'a [u32],
+    pub fog_volume_tile_dims: [u32; 3],
     #[cfg(feature = "csm")]
     pub cascades: Option<&'a CascadeSet>,
     #[cfg(feature = "clustered-lights")]
     pub local_lights: &'a [GpuLocalLight],
-    #[cfg(not(any(feature = "csm", feature = "clustered-lights")))]
-    pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
 #[repr(C)]
@@ -240,6 +246,12 @@ pub struct LitBindInputs<'a> {
     pub lights: &'a w::Buffer,
     pub headers: &'a w::Buffer,
     pub indices: &'a w::Buffer,
+    pub fog_uniform: &'a w::Buffer,
+    pub lfv_instances: &'a w::Buffer,
+    pub lfv_tiles: &'a w::Buffer,
+    pub froxel_lut: &'a w::TextureView,
+    pub god_rays_view: &'a w::TextureView,
+    pub half_depth_view: &'a w::TextureView,
 }
 
 pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
@@ -286,6 +298,30 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
             w::BindGroupEntry {
                 binding: 9,
                 resource: w::BindingResource::TextureView(i.static_shadow_array),
+            },
+            w::BindGroupEntry {
+                binding: 10,
+                resource: i.fog_uniform.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 11,
+                resource: i.lfv_instances.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 12,
+                resource: i.lfv_tiles.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 13,
+                resource: w::BindingResource::TextureView(i.froxel_lut),
+            },
+            w::BindGroupEntry {
+                binding: 14,
+                resource: w::BindingResource::TextureView(i.god_rays_view),
+            },
+            w::BindGroupEntry {
+                binding: 15,
+                resource: w::BindingResource::TextureView(i.half_depth_view),
             },
         ],
     })
@@ -457,6 +493,12 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
                 },
                 count: None,
             },
+            uniform_entry(10, w::ShaderStages::FRAGMENT),
+            ro_storage(11),
+            ro_storage(12),
+            tex3d_entry(13, w::ShaderStages::FRAGMENT, true),
+            tex2d_entry(14, w::ShaderStages::FRAGMENT, true),
+            tex2d_entry(15, w::ShaderStages::FRAGMENT, false),
         ],
     })
 }

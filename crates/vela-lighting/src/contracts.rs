@@ -43,6 +43,12 @@ pub fn forward_lit_contract() -> ShaderContract {
         .storage_ro(0, 7, "cell_headers", StageMask::FRAGMENT, Some(8))
         .storage_ro(0, 8, "cell_indices", StageMask::FRAGMENT, Some(4))
         .depth_texture_2d_array(0, 9, "static_shadow_array", StageMask::FRAGMENT)
+        .uniform(0, 10, "fog_u", StageMask::FRAGMENT, Some(256))
+        .storage_ro(0, 11, "lfv_instances", StageMask::FRAGMENT, Some(112))
+        .storage_ro(0, 12, "lfv_tiles", StageMask::FRAGMENT, Some(4))
+        .texture_3d(0, 13, "froxel_lut", StageMask::FRAGMENT, true)
+        .texture_2d(0, 14, "god_rays_tex", StageMask::FRAGMENT, true)
+        .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false)
         .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
         .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
         .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
@@ -254,7 +260,71 @@ pub fn light_grid_contract() -> ShaderContract {
         .compute_entry("light_grid_injection_cs", [64, 1, 1])
 }
 
-/// Return all 13 compiled `vela-lighting` shader contracts.
+/// Contract for `src/shaders/god_rays.glsl` (Implementation 4: half-res CSM & local light shafts).
+pub fn god_rays_contract() -> ShaderContract {
+    ShaderContract::new("god_rays")
+        .uniform(0, 0, "gr", StageMask::COMPUTE, Some(512))
+        .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
+        .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
+        .comparison_sampler(0, 3, "shadow_sampler", StageMask::COMPUTE)
+        .texture_2d(0, 4, "half_depth_tex", StageMask::COMPUTE, false)
+        .storage_ro(0, 5, "lights", StageMask::COMPUTE, Some(64))
+        .storage_ro(0, 6, "cell_headers", StageMask::COMPUTE, Some(8))
+        .storage_ro(0, 7, "cell_indices", StageMask::COMPUTE, Some(4))
+        .storage_texture_2d(
+            0,
+            8,
+            "god_rays_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("god_rays_cs", [8, 8, 1])
+}
+
+/// Contract for `src/shaders/froxel_scatter.glsl` (Implementation 5 Pass 1: 3D froxel scattering).
+pub fn froxel_scatter_contract() -> ShaderContract {
+    ShaderContract::new("froxel_scatter")
+        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(720))
+        .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
+        .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
+        .comparison_sampler(0, 3, "shadow_sampler", StageMask::COMPUTE)
+        .texture_2d(0, 4, "hiz_pyramid", StageMask::COMPUTE, false)
+        .texture_3d(0, 5, "history_tex", StageMask::COMPUTE, true)
+        .sampler(0, 6, "linear_sampler", StageMask::COMPUTE)
+        .storage_ro(0, 7, "lights", StageMask::COMPUTE, Some(64))
+        .storage_ro(0, 8, "cell_headers", StageMask::COMPUTE, Some(8))
+        .storage_ro(0, 9, "cell_indices", StageMask::COMPUTE, Some(4))
+        .storage_ro(0, 10, "lfv_instances", StageMask::COMPUTE, Some(112))
+        .storage_ro(0, 11, "lfv_tiles", StageMask::COMPUTE, Some(4))
+        .storage_texture_3d(
+            0,
+            12,
+            "scatter_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("froxel_scatter_cs", [4, 4, 4])
+}
+
+/// Contract for `src/shaders/froxel_integrate.glsl` (Implementation 5 Pass 2: Hillaire slice march).
+pub fn froxel_integrate_contract() -> ShaderContract {
+    ShaderContract::new("froxel_integrate")
+        .uniform(0, 0, "fx", StageMask::COMPUTE, Some(720))
+        .texture_3d(0, 1, "scatter_in", StageMask::COMPUTE, false)
+        .storage_texture_3d(
+            0,
+            2,
+            "integrated_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("froxel_integrate_cs", [8, 8, 1])
+}
+
+/// Return all 16 compiled `vela-lighting` shader contracts.
 pub fn all_lighting_contracts() -> Vec<ShaderContract> {
     vec![
         forward_lit_contract(),
@@ -270,5 +340,8 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         gtao_contract(),
         contact_shadows_contract(),
         light_grid_contract(),
+        god_rays_contract(),
+        froxel_scatter_contract(),
+        froxel_integrate_contract(),
     ]
 }

@@ -32,6 +32,8 @@ pub mod scene;
 pub mod shader;
 pub mod shader_contracts;
 pub mod simd;
+#[cfg(all(feature = "software", any(feature = "csm", feature = "hdr")))]
+pub mod simd_volumetric;
 #[cfg(feature = "software")]
 pub mod software;
 pub mod store;
@@ -44,6 +46,11 @@ pub mod workers;
 pub mod prelude {
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
+    #[cfg(any(feature = "csm", feature = "hdr"))]
+    pub use crate::lighting::{
+        FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,
+        LocalFogVolume, PhaseModel, WeatherZone, WeatherZoneShape,
+    };
     pub use crate::{
         cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},

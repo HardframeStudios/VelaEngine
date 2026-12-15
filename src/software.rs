@@ -120,6 +120,29 @@ impl Canvas {
             cloud::render_spheres(self, list, light, shadow, time_seconds);
         }
     }
+
+    /// Render the scene and composite Vela's SIMD volumetric & fog pipeline over 16x16 tiles.
+    #[cfg(any(feature = "csm", feature = "hdr"))]
+    pub fn render_volumetric(
+        &mut self,
+        scene: &mut Scene,
+        camera: Object,
+        settings: &crate::lighting::LightingSettings,
+        shadow: Option<&ShadowMap>,
+        scratch: &mut crate::simd_volumetric::SoftwareVolumetricScratch,
+    ) -> Result<(), ViewError> {
+        let mut list = std::mem::take(&mut self.list);
+        let captured = list.capture(scene, camera, self.width(), self.height());
+        if captured.is_ok() {
+            let light = Light::from_scene(scene);
+            self.render_lit(&list, light, scene.background, shadow);
+            crate::simd_volumetric::apply_volumetric_fog_simd(
+                self, scene, &list, light, settings, shadow, scratch,
+            );
+        }
+        self.list = list;
+        captured
+    }
 }
 
 /// Independent light-camera view: offscreen objects can still cast shadows.

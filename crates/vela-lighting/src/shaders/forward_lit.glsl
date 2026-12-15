@@ -8,6 +8,7 @@
 // - Stage 6: Forward+ 3D logarithmic froxel clustered point & spot lights
 
 #include "common.glsl"
+#include "fog_common.glsl"
 
 const uint STAGE_CSM = 1u;
 const uint STAGE_SHADOW_CACHE = 2u;
@@ -191,6 +192,195 @@ layout(std430, set = 0, binding = 8) readonly buffer CellIndicesBuf {
     uint cell_indices[];
 };
 layout(set = 0, binding = 9) uniform texture2DArray static_shadow_array;
+layout(std140, set = 0, binding = 10) uniform FogUniform {
+    vec4 layer0;
+    vec4 layer1;
+    vec4 layer0_albedo;
+    vec4 layer1_albedo;
+    vec4 inscatter_params;
+    vec4 distance_params;
+    vec4 sun_phase_a;
+    vec4 sun_phase_b;
+    vec4 clear_and_observer;
+    vec4 froxel_z_params;
+    vec4 froxel_uv_clamp;
+    uvec4 froxel_dims;
+    uvec4 lfv_dims;
+    uvec4 vol_flags;
+    vec4 god_ray_params;
+    vec4 camera_depth;
+} fog_u;
+layout(std430, set = 0, binding = 11) readonly buffer LfvInstancesBuf {
+    GpuFogVolume lfv_instances[];
+};
+layout(std430, set = 0, binding = 12) readonly buffer LfvTilesBuf {
+    uint lfv_tiles[];
+};
+layout(set = 0, binding = 13) uniform texture3D froxel_lut;
+layout(set = 0, binding = 14) uniform texture2D god_rays_tex;
+layout(set = 0, binding = 15) uniform texture2D half_depth_tex;
+
+// Sample half-res god-rays via scale-invariant 2x2 Joint Bilateral Upsampling (Toth / Killzone).
+vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth) {
+    vec2 half_size = max(fog_u.god_ray_params.zw, vec2(1.0));
+    vec2 p = screen_uv * half_size - vec2(0.5);
+    ivec2 b = ivec2(floor(p));
+    vec2 f = clamp(p - vec2(b), vec2(0.0), vec2(1.0));
+    ivec2 max_c = ivec2(half_size) - ivec2(1);
+    float inv_ref = 1.0 / max(view_depth, 1e-3);
+    float eps = max(fog_u.god_ray_params.y, 1e-4);
+    bool is_ortho = fog_u.camera_depth.z > 0.5;
+
+    vec4 sum_v = vec4(0.0);
+    float sum_w = 0.0;
+    float best_diff = 1e9;
+    vec4 best_v = vec4(0.0, 0.0, 0.0, 1.0);
+
+    for (int j = 0; j < 2; j = j + 1) {
+        float wy = (j == 0) ? (1.0 - f.y) : f.y;
+        for (int i = 0; i < 2; i = i + 1) {
+            float wx = (i == 0) ? (1.0 - f.x) : f.x;
+            ivec2 tc = clamp(b + ivec2(i, j), ivec2(0), max_c);
+            float z_lo_ndc = texelFetch(half_depth_tex, tc, 0).r;
+            float z_lo = (z_lo_ndc > 1e-7)
+                ? view_depth_from_ndc(z_lo_ndc, fog_u.camera_depth.x, fog_u.camera_depth.y, is_ortho)
+                : fog_u.camera_depth.y;
+            vec4 v_lo = texelFetch(god_rays_tex, tc, 0);
+            float rel_diff = abs(view_depth - z_lo) * inv_ref;
+            if (rel_diff < best_diff) {
+                best_diff = rel_diff;
+                best_v = v_lo;
+            }
+            float w = (wx * wy) / (eps + rel_diff);
+            sum_v = sum_v + v_lo * w;
+            sum_w = sum_w + w;
+        }
+    }
+    return (sum_w > 1e-5) ? (sum_v / sum_w) : best_v;
+}
+
+// Sample integrated 3D froxel scattering LUT with dynamic-resolution half-texel UV clamp.
+vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
+    float slice = log2(max(view_depth * fog_u.froxel_z_params.x + fog_u.froxel_z_params.y, 1.0)) * fog_u.froxel_z_params.z;
+    float w_coord = clamp(slice * fog_u.froxel_z_params.w, 0.0, 1.0);
+    vec2 uv_clamped = clamp(screen_uv * vec2(fog_u.camera_depth.w, 1.0), vec2(0.0), fog_u.froxel_uv_clamp.xy);
+    vec3 uvw = vec3(uv_clamped, w_coord);
+    if (fog_u.vol_flags.z == 0u) {
+        return textureLod(sampler3D(froxel_lut, linear_sampler), uvw, 0.0);
+    }
+    vec2 duv = fog_u.froxel_uv_clamp.zw * 0.5;
+    vec4 s0 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3(-duv.x, -duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
+    vec4 s1 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3( duv.x, -duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
+    vec4 s2 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3(-duv.x,  duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
+    vec4 s3 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3( duv.x,  duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);
+    return (s0 + s1 + s2 + s3) * 0.25;
+}
+
+// Composite all active volumetric & fog layers in linear HDR (returns (inscatter_rgb, transmittance)).
+vec4 evaluate_volumetric_stack(
+    vec2 pixel,
+    vec2 screen_uv,
+    vec3 ray_dir,
+    float ray_dist,
+    float view_depth,
+    out uint tile_lfv_count
+) {
+    uint vmask = fog_u.vol_flags.x;
+    tile_lfv_count = 0u;
+    vec3 acc_inscatter = vec3(0.0);
+    float acc_trans = 1.0;
+
+    // 1. Far-field analytic height/distance fog (automatically excludes [0..froxel_max_dist] when froxels are active!).
+    bool froxel_on = (vmask & STAGE_FROXEL_FOG) != 0u;
+    if ((vmask & STAGE_HEIGHT_FOG) != 0u) {
+        float exclude_d = froxel_on ? fog_u.sun_phase_b.z : 0.0;
+        float t_start = max(fog_u.distance_params.x, exclude_d);
+        float cutoff = fog_u.distance_params.y;
+        uint curve_mode = uint(fog_u.layer0_albedo.w + 0.5);
+        if (ray_dist > t_start && (cutoff <= 0.0 || curve_mode == 2u || ray_dist <= cutoff)) {
+            float dt = max(ray_dist - t_start, 0.0);
+            float obs_y = min(frame.eye.y, fog_u.clear_and_observer.w);
+            float y_a = obs_y + t_start * ray_dir.y;
+            float tau = 0.0;
+            if (fog_u.layer0.x > 0.0) {
+                float s0 = (t_start <= 1e-5)
+                    ? fog_u.layer0.w
+                    : (fog_u.layer0.x * exp(clamp(-fog_u.layer0.z * (y_a - fog_u.layer0.y), -85.0, 40.0)));
+                tau = tau + max(s0 * dt * phi1_neg(fog_u.layer0.z * ray_dir.y * dt), 0.0);
+            }
+            if (fog_u.layer1.x > 0.0) {
+                float s1 = (t_start <= 1e-5)
+                    ? fog_u.layer1.w
+                    : (fog_u.layer1.x * exp(clamp(-fog_u.layer1.z * (y_a - fog_u.layer1.y), -85.0, 40.0)));
+                tau = tau + max(s1 * dt * phi1_neg(fog_u.layer1.z * ray_dir.y * dt), 0.0);
+            }
+            float trans = exp(-tau);
+            if (curve_mode == 1u) {
+                trans = exp(-(tau * tau));
+            } else if (curve_mode == 2u) {
+                float end_d = max(cutoff, t_start + 1.0);
+                trans = 1.0 - clamp((ray_dist - t_start) / (end_d - t_start), 0.0, 1.0);
+            }
+            trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
+            float fog_f = 1.0 - trans;
+            float mu = dot(ray_dir, frame.sun.xyz);
+            float ph = eval_phase_fn(fog_u.vol_flags.y, fog_u.sun_phase_a, fog_u.sun_phase_b, mu);
+            float sun_gate = (ray_dist > fog_u.distance_params.w)
+                ? (1.0 - exp(-tau * clamp((ray_dist - fog_u.distance_params.w) / max(dt, 1e-4), 0.0, 1.0)))
+                : 0.0;
+            vec3 sun_add = frame.radiance.rgb * (fog_u.sun_phase_a.x * ph * sun_gate);
+            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
+            vec3 sky_horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 base_col = mix(fog_u.inscatter_params.rgb, sky_horizon, dissolve);
+            acc_inscatter = base_col * fog_f + sun_add;
+            acc_trans = trans;
+        }
+    }
+
+    // 2. Closed-form analytical Local Fog Volumes (back-to-front per culled screen tile).
+    if ((vmask & STAGE_LOCAL_FOG) != 0u && fog_u.lfv_dims.w > 0u) {
+        uvec2 px = uvec2(pixel);
+        uvec2 tile_xy = min(px >> uvec2(fog_u.lfv_dims.z), fog_u.lfv_dims.xy - uvec2(1u));
+        uint tile_idx = tile_xy.y * fog_u.lfv_dims.x + tile_xy.x;
+        uint hdr = lfv_tiles[tile_idx];
+        uint count = min(hdr & 0xFFFFu, 32u);
+        uint word_off = hdr >> 16u;
+        tile_lfv_count = count;
+        float mu = dot(ray_dir, frame.sun.xyz);
+        for (uint k = 0u; k < count; k = k + 1u) {
+            uint word = lfv_tiles[word_off + (k >> 1u)];
+            uint v_idx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+            GpuFogVolume vol = lfv_instances[v_idx];
+            if (froxel_on && vol.meta.y != 0u && ray_dist <= fog_u.sun_phase_b.z) {
+                continue;
+            }
+            float tau_v = eval_lfv_optical_depth(vol, frame.eye.xyz, ray_dir, ray_dist);
+            if (tau_v > 1e-5) {
+                float tv = exp(-tau_v);
+                float cov = 1.0 - tv;
+                float lph = hg_phase(mu, vol.albedo_phase.w);
+                vec3 lit = (frame.radiance.rgb * lph + frame.sky.rgb * 0.55) * vol.albedo_phase.rgb + vol.emissive_scale.rgb;
+                acc_inscatter = acc_inscatter * tv + lit * cov;
+                acc_trans = acc_trans * tv;
+            }
+        }
+    }
+
+    // 3. Half-resolution pre-split CSM & local light god-rays via 2x2 JBU.
+    if ((vmask & STAGE_GOD_RAYS) != 0u) {
+        vec4 gr_val = sample_god_rays_jbu(screen_uv, view_depth);
+        acc_inscatter = acc_inscatter + gr_val.rgb;
+    }
+
+    // 4. Unified 3D Froxel Volumetric Scattering over near field [0..froxel_max_dist].
+    if (froxel_on) {
+        vec4 fx_val = sample_froxel_volume(screen_uv, min(view_depth, fog_u.sun_phase_b.z));
+        acc_inscatter = fx_val.rgb + acc_inscatter * fx_val.a;
+        acc_trans = fx_val.a * acc_trans;
+    }
+
+    return vec4(acc_inscatter, clamp(acc_trans, 0.0, 1.0));
+}
 
 // Pool offsets are stable across culling passes, unlike compacted draw slots.
 vec4 cluster_debug(uint key, vec3 n) {
@@ -535,7 +725,13 @@ vec4 shade(Surface i) {
     vec3 indirect_total = indirect_diff + indirect_spec;
     vec3 hdr = i.glow.rgb + indirect_total + direct_total;
 
-    if (frame.environment.x > 0.0) {
+    uint tile_lfv_count = 0u;
+    vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
+    if (fog_u.vol_flags.x != 0u) {
+        vec3 ray_dir = (cam_dist > 1e-5) ? ((i.p - frame.eye.xyz) / cam_dist) : -v;
+        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, cam_dist, view_depth, tile_lfv_count);
+        hdr = hdr * vol_result.a + vol_result.rgb;
+    } else if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }
@@ -554,6 +750,13 @@ vec4 shade(Surface i) {
     } else if (debug_mode == DEBUG_LIGHT_CLUSTERS) {
         vec3 heat = heatmap_color(float(cell_light_count) / 24.0);
         hdr = (cell_light_count > 0u) ? mix(hdr * 0.3, heat * 1.4, 0.72) : (hdr * 0.25);
+    } else if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
+        hdr = vec3(vol_result.a);
+    } else if (debug_mode == DEBUG_VOLUMETRIC_INSCATTER) {
+        hdr = vol_result.rgb;
+    } else if (debug_mode == DEBUG_LOCAL_FOG_TILES) {
+        vec3 heat = heatmap_color(float(tile_lfv_count) / 8.0);
+        hdr = (tile_lfv_count > 0u) ? mix(hdr * 0.35, heat * 1.35, 0.75) : (hdr * 0.25);
     }
 
     if ((frame.flags.x & STAGE_HDR) == 0u) {
@@ -615,7 +818,28 @@ void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     uvec4 vis = texelFetch(vis_tex, px, 0);
     if (vis.x == 0u) {
-        discard;
+        if (fog_u.vol_flags.x == 0u) {
+            discard;
+        }
+        vec2 sky_ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
+        vec4 sh = frame.inv_clip_rel * vec4(sky_ndc.x, sky_ndc.y, 0.0, 1.0);
+        float sw = (abs(sh.w) < 1e-18) ? ((sh.w < 0.0) ? -1e-18 : 1e-18) : sh.w;
+        vec3 ray_dir = normalize(sh.xyz / sw);
+        float sky_dist = fog_u.distance_params.z;
+        float sky_view_z = max(dot(frame.view_z_row.xyz, ray_dir) * sky_dist, 1.0);
+        uint sky_lfv_count = 0u;
+        vec4 vol = evaluate_volumetric_stack(gl_FragCoord.xy, screen_uv, ray_dir, sky_dist, sky_view_z, sky_lfv_count);
+        vec3 sky_hdr = fog_u.clear_and_observer.rgb * vol.a + vol.rgb;
+        if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
+            sky_hdr = vec3(vol.a);
+        } else if (debug_mode == DEBUG_VOLUMETRIC_INSCATTER) {
+            sky_hdr = vol.rgb;
+        } else if (debug_mode == DEBUG_LOCAL_FOG_TILES) {
+            vec3 heat = heatmap_color(float(sky_lfv_count) / 8.0);
+            sky_hdr = (sky_lfv_count > 0u) ? heat : vec3(0.05);
+        }
+        o_color = vec4(tonemap(sky_hdr * frame.eye.w), 1.0);
+        return;
     }
     if (debug_mode == DEBUG_GEOMETRY_CLUSTERS) {
         o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));

@@ -6,7 +6,7 @@ use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const STAGE_SLOTS: usize = 11;
+pub const STAGE_SLOTS: usize = 13;
 pub const MAX_TIMER_SPANS: usize = 32;
 pub const QUERY_COUNT: u32 = (MAX_TIMER_SPANS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
@@ -23,6 +23,8 @@ pub const SLOT_OCCLUSION_EARLY: usize = 7;
 pub const SLOT_PYRAMID: usize = 8;
 pub const SLOT_OCCLUSION_LATE: usize = 9;
 pub const SLOT_PREPASS_LATE: usize = 10;
+pub const SLOT_GOD_RAYS: usize = 11;
+pub const SLOT_FROXEL_FOG: usize = 12;
 
 pub struct StageTimers {
     pub queries: w::QuerySet,
@@ -141,6 +143,8 @@ impl StageTimers {
                         light_grid_ms: slot_ms(SLOT_LIGHT_GRID),
                         gtao_ms: slot_ms(SLOT_GTAO),
                         contact_ms: slot_ms(SLOT_CONTACT),
+                        god_rays_ms: slot_ms(SLOT_GOD_RAYS),
+                        froxel_fog_ms: slot_ms(SLOT_FROXEL_FOG),
                         lighting_ms: slot_ms(SLOT_LIGHTING),
                         tonemap_ms: slot_ms(SLOT_TONEMAP),
                     };

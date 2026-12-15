@@ -119,3 +119,57 @@ pub fn compose_surface_ldr(
     let hdr = split.compose(sun_visibility, diff_ao, spec_ao);
     aces_tonemap(hdr, exposure)
 }
+
+/// Evaluate analytic dual-layer height fog + Mie phase + sky dissolve along a single ray on CPU,
+/// returning `(inscatter_rgb, transmittance)`.
+#[cfg(feature = "hdr")]
+pub fn evaluate_volumetric_ray(
+    fog: &crate::volumetric::FogSettings,
+    sun: &SunLight,
+    eye: Vec3,
+    ray_dir: Vec3,
+    ray_dist: f32,
+    exclude_distance: f32,
+) -> (Vec3, f32) {
+    let ctx = crate::simd_fog::SimdHeightFogCtx::new(
+        *fog,
+        eye.y,
+        sun.direction,
+        sun.radiance,
+        sun.sky,
+        exclude_distance,
+    );
+    let dx = [ray_dir.x];
+    let dy = [ray_dir.y];
+    let dz = [ray_dir.z];
+    let dist = [ray_dist];
+    let pkt = crate::simd_fog::SimdRayPacket {
+        dir_x: &dx,
+        dir_y: &dy,
+        dir_z: &dz,
+        dist: &dist,
+    };
+    let mut out_l = [[0.0f32; 3]; 1];
+    let mut out_t = [1.0f32; 1];
+    crate::simd_fog::eval_height_fog_batch_scalar(&ctx, &pkt, &mut out_l, &mut out_t);
+    (Vec3::from(out_l[0]), out_t[0])
+}
+
+/// Compose split radiance with sun shadow/contact occlusion, GTAO, analytic volumetric fog, and ACES tonemap.
+#[cfg(feature = "hdr")]
+pub fn compose_surface_volumetric_ldr(
+    surface: &SurfacePoint,
+    split: &RadiantSplit,
+    sun_visibility: f32,
+    gtao: f32,
+    exposure: f32,
+    fog_inscatter: Vec3,
+    fog_transmittance: f32,
+) -> Vec3 {
+    let albedo = surface.base_color * (1.0 - surface.metallic.clamp(0.0, 1.0));
+    let nv = surface.normal.dot(surface.view_dir).max(0.001);
+    let diff_ao = ao_multibounce(gtao, albedo);
+    let spec_ao = compute_specular_occlusion(nv, gtao, surface.roughness);
+    let hdr = split.compose(sun_visibility, diff_ao, spec_ao) * fog_transmittance + fog_inscatter;
+    aces_tonemap(hdr, exposure)
+}

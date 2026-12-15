@@ -577,6 +577,20 @@ impl TslProgram {
         TextureRef { id, name }
     }
 
+    /// Declare a sampled `texture_3d<f32>` binding.
+    pub fn texture_3d(
+        &mut self,
+        group: u32,
+        binding: u32,
+        name: impl Into<Cow<'static, str>>,
+    ) -> TextureRef {
+        let name = name.into();
+        let decl = format!("@group({group}) @binding({binding}) var {name}: texture_3d<f32>;");
+        with_arena(|a| a.add_resource(group, binding, name.clone(), decl));
+        let id = with_arena(|a| a.intern(TslType::Void, NodeOp::Ident(name.clone()), true));
+        TextureRef { id, name }
+    }
+
     /// Declare a `texture_depth_2d` binding.
     pub fn depth_texture_2d(
         &mut self,
@@ -603,6 +617,24 @@ impl TslProgram {
         let fmt = format.wgsl_name();
         let decl = format!(
             "@group({group}) @binding({binding}) var {name}: texture_storage_2d<{fmt}, write>;"
+        );
+        with_arena(|a| a.add_resource(group, binding, name.clone(), decl));
+        let id = with_arena(|a| a.intern(TslType::Void, NodeOp::Ident(name.clone()), true));
+        TextureRef { id, name }
+    }
+
+    /// Declare a write-only `texture_storage_3d<format, write>` binding.
+    pub fn storage_texture_3d(
+        &mut self,
+        group: u32,
+        binding: u32,
+        name: impl Into<Cow<'static, str>>,
+        format: StorageFormat,
+    ) -> TextureRef {
+        let name = name.into();
+        let fmt = format.wgsl_name();
+        let decl = format!(
+            "@group({group}) @binding({binding}) var {name}: texture_storage_3d<{fmt}, write>;"
         );
         with_arena(|a| a.add_resource(group, binding, name.clone(), decl));
         let id = with_arena(|a| a.intern(TslType::Void, NodeOp::Ident(name.clone()), true));

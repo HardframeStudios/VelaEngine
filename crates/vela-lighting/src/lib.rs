@@ -33,6 +33,15 @@ pub mod cluster;
 #[cfg(feature = "clustered-lights")]
 pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight};
 
+pub mod volumetric;
+pub use volumetric::{
+    FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,
+    LocalFogVolume, PhaseModel, PrecomputedPhase, WeatherZone, WeatherZoneShape,
+};
+
+pub mod simd_fog;
+pub mod simd_fog_cull;
+
 #[cfg(feature = "software")]
 pub mod software;
 
@@ -66,6 +75,12 @@ pub mod gpu_upload;
 #[cfg(all(feature = "gpu", feature = "hdr"))]
 pub mod gpu_vis;
 
+#[cfg(feature = "gpu")]
+pub mod volumetric_layouts;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_volumetric;
+
 use glam::{Affine3A, Mat4, Vec3};
 
 /// Stage enablement bitmask shared between CPU orchestration and GPU shaders.
@@ -76,6 +91,12 @@ pub const STAGE_GTAO: u32 = 1 << 3;
 pub const STAGE_BENT_NORMAL: u32 = 1 << 4;
 pub const STAGE_CONTACT_SHADOWS: u32 = 1 << 5;
 pub const STAGE_CLUSTERED_LIGHTS: u32 = 1 << 6;
+pub const STAGE_HEIGHT_FOG: u32 = 1 << 7;
+pub const STAGE_LOCAL_FOG: u32 = 1 << 8;
+pub const STAGE_GOD_RAYS: u32 = 1 << 9;
+pub const STAGE_FROXEL_FOG: u32 = 1 << 10;
+pub const STAGE_VOLUMETRICS: u32 =
+    STAGE_HEIGHT_FOG | STAGE_LOCAL_FOG | STAGE_GOD_RAYS | STAGE_FROXEL_FOG;
 pub const STAGE_ALL: u32 = STAGE_CSM
     | STAGE_SHADOW_CACHE
     | STAGE_HDR
@@ -83,6 +104,7 @@ pub const STAGE_ALL: u32 = STAGE_CSM
     | STAGE_BENT_NORMAL
     | STAGE_CONTACT_SHADOWS
     | STAGE_CLUSTERED_LIGHTS;
+pub const STAGE_ALL_WITH_VOLUMETRICS: u32 = STAGE_ALL | STAGE_VOLUMETRICS;
 
 /// Mobility classification for static vs. dynamic shadow map caching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -107,10 +129,13 @@ pub enum DebugView {
     ContactShadows = 7,
     LightClusters = 8,
     GeometryClusters = 9,
+    FogTransmittance = 10,
+    VolumetricInscatter = 11,
+    LocalFogTiles = 12,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Lit,
         Self::Cascades,
         Self::CacheStatus,
@@ -121,6 +146,9 @@ impl DebugView {
         Self::ContactShadows,
         Self::LightClusters,
         Self::GeometryClusters,
+        Self::FogTransmittance,
+        Self::VolumetricInscatter,
+        Self::LocalFogTiles,
     ];
 
     pub fn next(self) -> Self {
@@ -144,6 +172,9 @@ impl DebugView {
             Self::ContactShadows => "Contact Shadows",
             Self::LightClusters => "Forward+ Light Clusters",
             Self::GeometryClusters => "Geometry clusters",
+            Self::FogTransmittance => "Fog Transmittance",
+            Self::VolumetricInscatter => "Volumetric In-Scattering",
+            Self::LocalFogTiles => "Local Fog Volume Tiles",
         }
     }
 }
@@ -233,6 +264,8 @@ pub struct PassTimings {
     pub light_grid_ms: Option<f64>,
     pub gtao_ms: Option<f64>,
     pub contact_ms: Option<f64>,
+    pub god_rays_ms: Option<f64>,
+    pub froxel_fog_ms: Option<f64>,
     pub lighting_ms: Option<f64>,
     pub tonemap_ms: Option<f64>,
 }
@@ -284,6 +317,8 @@ impl PassTimings {
             self.light_grid_ms,
             self.gtao_ms,
             self.contact_ms,
+            self.god_rays_ms,
+            self.froxel_fog_ms,
             self.lighting_ms,
             self.tonemap_ms,
         ];
@@ -321,6 +356,8 @@ pub struct LightingTelemetry {
     pub movable_shadow_instances: u32,
     pub visible_local_lights: u32,
     pub grid_cells: u32,
+    pub visible_fog_volumes: u32,
+    pub active_froxels: u32,
 }
 
 /// Composable runtime settings for all enabled lighting stages.
@@ -335,6 +372,9 @@ pub struct LightingSettings {
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
     pub clustered_shadows: bool,
+    pub fog: volumetric::FogSettings,
+    pub god_rays: volumetric::GodRayConfig,
+    pub froxel_fog: volumetric::FroxelFogConfig,
     #[cfg(feature = "csm")]
     pub csm: csm::CascadeConfig,
     #[cfg(feature = "shadow-cache")]
@@ -354,10 +394,13 @@ impl Default for LightingSettings {
         Self {
             fog_density: 0.0,
             surface_grain: 0.,
-            stages: Self::compiled_stage_mask(),
+            stages: Self::compiled_stage_mask() & STAGE_ALL,
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,
+            fog: volumetric::FogSettings::default(),
+            god_rays: volumetric::GodRayConfig::default(),
+            froxel_fog: volumetric::FroxelFogConfig::default(),
             #[cfg(feature = "csm")]
             csm: csm::CascadeConfig::default(),
             #[cfg(feature = "shadow-cache")]
@@ -396,6 +439,11 @@ impl LightingSettings {
             })
             | (if cfg!(feature = "clustered-lights") {
                 STAGE_CLUSTERED_LIGHTS
+            } else {
+                0
+            })
+            | (if cfg!(feature = "volumetric-fog") {
+                STAGE_VOLUMETRICS
             } else {
                 0
             })

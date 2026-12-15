@@ -588,7 +588,75 @@ pub fn render_markdown(root: &Value) -> String {
     if let Some(tn) = root.get("terrain_no_shadows") {
         render_terrain_md(&mut out, "Terrain Clusters (No Shadows / Main View)", tn);
     }
+    if let Some(vol) = root.get("volumetrics") {
+        render_volumetrics_md(&mut out, vol);
+    }
     out
+}
+
+pub fn render_volumetrics_md(out: &mut String, section: &Value) {
+    let _ = writeln!(out, "\n## Volumetric & Fog Implementations\n");
+    if let Some(rows) = section.get("gpu_presets").and_then(Value::as_array) {
+        let _ = writeln!(
+            out,
+            "| Preset | CPU p50 (ms) | Frame p50 (ms) | FPS | God-Rays (ms) | Froxel (ms) | Lighting (ms) | GPU Total (ms) | LFVs | Froxels |"
+        );
+        let _ = writeln!(
+            out,
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for r in rows {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                r.get("label").and_then(Value::as_str).unwrap_or(""),
+                opt_f(r.get("cpu_ms_p50"), 2),
+                opt_f(r.get("frame_ms_p50"), 2),
+                opt_f(r.get("wall_fps"), 1),
+                opt_f(r.get("god_rays_ms"), 2),
+                opt_f(r.get("froxel_fog_ms"), 2),
+                opt_f(r.get("lighting_ms"), 2),
+                opt_f(r.get("total_ms"), 2),
+                r.get("visible_fog_volumes").and_then(Value::as_u64).unwrap_or(0),
+                r.get("active_froxels").and_then(Value::as_u64).unwrap_or(0),
+            );
+        }
+    }
+    if let Some(s) = section.get("simd_micro") {
+        let isa = s.get("isa").and_then(Value::as_str).unwrap_or("SIMD");
+        let _ = writeln!(out, "\n### Volumetric CPU & SIMD Micro-benchmarks (`{isa}`)\n");
+        let _ = writeln!(out, "| Kernel | Scalar (ms) | SIMD (ms) | Speedup |");
+        let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| `fast_exp2` + `fast_erf` (1M floats) | {} | {} | {}x |",
+            opt_f(s.get("transcendentals_scalar_ms"), 3),
+            opt_f(s.get("transcendentals_simd_ms"), 3),
+            opt_f(s.get("transcendentals_speedup"), 2),
+        );
+        let _ = writeln!(
+            out,
+            "| Dual-Layer Height + Mie23 (1280x720 rays) | {} | {} | {}x |",
+            opt_f(s.get("height_fog_scalar_ms"), 3),
+            opt_f(s.get("height_fog_simd_ms"), 3),
+            opt_f(s.get("height_fog_speedup"), 2),
+        );
+        let _ = writeln!(
+            out,
+            "| LFV 3-Stage `Z->Y->X` Tile Cull (256 vols, {} dedup hits) | {} | {} | {}x |",
+            s.get("lfv_dedup_hits").and_then(Value::as_u64).unwrap_or(0),
+            opt_f(s.get("lfv_cull_scalar_ms"), 3),
+            opt_f(s.get("lfv_cull_simd_ms"), 3),
+            opt_f(s.get("lfv_cull_speedup"), 2),
+        );
+        let _ = writeln!(
+            out,
+            "| Froxel `phi1(-u)` Integration (80x45x64) | {} | {} | {}x |",
+            opt_f(s.get("froxel_integrate_scalar_ms"), 3),
+            opt_f(s.get("froxel_integrate_simd_ms"), 3),
+            opt_f(s.get("froxel_integrate_speedup"), 2),
+        );
+    }
 }
 
 pub fn save_section(req: SaveRequest<'_>) -> Result<()> {

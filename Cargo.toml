@@ -33,7 +33,8 @@ hdr = ["dep:vela-lighting", "vela-lighting/hdr"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
 clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
-lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights"]
+volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
+lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
 [build-dependencies]
 vela-shader = { path = "crates/vela-shader", default-features = false }
@@ -78,6 +79,10 @@ required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 [[example]]
 name = "shaders"
 required-features = ["desktop", "hud", "diagnostics", "devtools"]
+
+[[example]]
+name = "volumetrics"
+required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 
 [lints]
 workspace = true

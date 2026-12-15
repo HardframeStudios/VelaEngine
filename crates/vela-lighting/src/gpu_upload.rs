@@ -287,6 +287,7 @@ impl LitRenderer {
         }
 
         queue.write_buffer(&self.lit_uniform, 0, bytemuck::bytes_of(&lit));
+        self.upload_volumetrics(queue, inputs, &lit, clip);
 
         #[cfg(feature = "hdr")]
         if hdr_on {

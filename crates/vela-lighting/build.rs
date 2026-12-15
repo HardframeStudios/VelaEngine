@@ -30,6 +30,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compile("contact_shadows", &all)?;
         #[cfg(feature = "clustered-lights")]
         compile("light_grid", &all)?;
+        #[cfg(feature = "volumetric-fog")]
+        {
+            compile("god_rays", &all)?;
+            compile("froxel_scatter", &all)?;
+            compile("froxel_integrate", &all)?;
+        }
     }
     Ok(())
 }

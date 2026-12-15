@@ -454,6 +454,28 @@ impl ShaderContract {
         self
     }
 
+    pub fn texture_3d(
+        mut self,
+        group: u32,
+        binding: u32,
+        name: impl Into<Cow<'static, str>>,
+        visibility: StageMask,
+        filterable: bool,
+    ) -> Self {
+        self.bindings.push(BindingSpec {
+            group,
+            binding,
+            name: name.into(),
+            visibility,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D3,
+                sample: SampleKind::Float { filterable },
+                multisampled: false,
+            },
+        });
+        self
+    }
+
     pub fn utexture_2d(
         mut self,
         group: u32,
@@ -533,6 +555,29 @@ impl ShaderContract {
             visibility,
             kind: BindingKind::StorageTexture {
                 dim: TextureDim::D2,
+                format,
+                access,
+            },
+        });
+        self
+    }
+
+    pub fn storage_texture_3d(
+        mut self,
+        group: u32,
+        binding: u32,
+        name: impl Into<Cow<'static, str>>,
+        visibility: StageMask,
+        format: StorageFormat,
+        access: StorageTextureAccess,
+    ) -> Self {
+        self.bindings.push(BindingSpec {
+            group,
+            binding,
+            name: name.into(),
+            visibility,
+            kind: BindingKind::StorageTexture {
+                dim: TextureDim::D3,
                 format,
                 access,
             },

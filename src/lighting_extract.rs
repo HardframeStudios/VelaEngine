@@ -78,6 +78,10 @@ pub mod casters;
 #[cfg(feature = "csm")]
 pub use casters::CasterList;
 
+#[path = "lighting_volumetrics.rs"]
+pub mod volumetrics;
+pub use volumetrics::VolumetricExtractState;
+
 /// The light-space cascade boxes in the layout of the batched slab kernel.
 #[cfg(feature = "csm")]
 pub fn cascade_slabs(bounds: &csm::CascadeBoundsSimd) -> simd::Slabs4 {
@@ -186,6 +190,7 @@ pub struct SceneLightingExtractor {
     #[cfg(feature = "clustered-lights")]
     pub light_mask: Vec<u64>,
     pub movable_cascade_mask: u8,
+    pub volumetrics: VolumetricExtractState,
     pub telemetry: LightingTelemetry,
 }
 
@@ -404,6 +409,10 @@ impl SceneLightingExtractor {
 
         #[cfg(feature = "clustered-lights")]
         self.extract_local_lights(scene, view, settings, width, height);
+
+        self.volumetrics.extract(scene, &cam, settings, width, height);
+        self.telemetry.visible_fog_volumes = self.volumetrics.visible_volumes;
+        self.telemetry.active_froxels = self.volumetrics.active_froxels;
     }
 
     #[cfg(feature = "csm")]

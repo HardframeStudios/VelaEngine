@@ -6,6 +6,8 @@ pub use crate::gpu_cull::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
 pub use crate::gpu_pyramid::*;
+pub use crate::gpu_volumetric::*;
+pub use crate::volumetric_layouts::*;
 
 #[cfg(feature = "clustered-lights")]
 use crate::cluster::GpuLocalLight;
@@ -136,6 +138,7 @@ pub struct LitRenderer {
     /// Rotate GTAO and contact samples only when the caller accumulates frames.
     /// Without temporal filtering this makes stationary foliage shimmer.
     pub temporal_jitter: bool,
+    pub volumetric: VolumetricGpuState,
     pub timers: Option<StageTimers>,
 }
 
@@ -506,6 +509,8 @@ impl LitRenderer {
             &grid_allocator,
         );
 
+        let volumetric = VolumetricGpuState::new(device);
+
         let lit_bg = {
             #[cfg(feature = "gtao")]
             let gtao_v = &screen.gtao_filtered_view;
@@ -544,6 +549,12 @@ impl LitRenderer {
                 lights: lb,
                 headers: hb,
                 indices: ib,
+                fog_uniform: &volumetric.fog_ubo,
+                lfv_instances: &volumetric.lfv_instances,
+                lfv_tiles: &volumetric.lfv_tiles,
+                froxel_lut: volumetric.froxel_lut_view(),
+                god_rays_view: volumetric.god_rays_view(),
+                half_depth_view: volumetric.half_depth_view(),
             })
         };
 
@@ -689,6 +700,7 @@ impl LitRenderer {
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
             temporal_jitter: false,
+            volumetric,
             timers,
         }
     }
@@ -803,6 +815,12 @@ impl LitRenderer {
             lights: lb,
             headers: hb,
             indices: ib,
+            fog_uniform: &self.volumetric.fog_ubo,
+            lfv_instances: &self.volumetric.lfv_instances,
+            lfv_tiles: &self.volumetric.lfv_tiles,
+            froxel_lut: self.volumetric.froxel_lut_view(),
+            god_rays_view: self.volumetric.god_rays_view(),
+            half_depth_view: self.volumetric.half_depth_view(),
         });
 
         #[cfg(feature = "hdr")]
@@ -822,6 +840,7 @@ impl LitRenderer {
                 &self.screen.depth_view,
             );
         }
+        self.rebuild_volumetric_bind_groups();
     }
 
     /// Resize screen targets, shadow arrays, or light-grid buffers lazily as needed.
@@ -917,6 +936,11 @@ impl LitRenderer {
                 );
                 dirty = true;
             }
+        }
+
+        let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
+        if self.volumetric.ensure_resources(&self.device, inputs, vol_mask) {
+            dirty = true;
         }
 
         if dirty {

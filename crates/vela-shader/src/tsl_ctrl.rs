@@ -7,8 +7,8 @@ use crate::{
         UniformRef, with_arena,
     },
     tsl_ops::{
-        Bool, Float, IVec2Node, Int, TslValue, UVec2Node, UVec3Node, Uint, Vec2Node, Vec3Node,
-        Vec4Node, call_pure,
+        Bool, Float, IVec2Node, IVec3Node, Int, TslValue, UVec2Node, UVec3Node, Uint, Vec2Node,
+        Vec3Node, Vec4Node, call_pure,
     },
 };
 use std::borrow::Cow;
@@ -252,6 +252,11 @@ impl TextureRef {
     }
 
     #[inline]
+    pub fn sample_3d_lod(&self, samp: &SamplerRef, uvw: Vec3Node, lod: Float) -> Vec4Node {
+        call_pure("textureSampleLevel", &[self.id, samp.id, uvw.0, lod.0])
+    }
+
+    #[inline]
     pub fn sample_compare_level(
         &self,
         cmp_samp: &SamplerRef,
@@ -266,6 +271,11 @@ impl TextureRef {
 
     #[inline]
     pub fn load(&self, coord: IVec2Node, level: Int) -> Vec4Node {
+        call_pure("textureLoad", &[self.id, coord.0, level.0])
+    }
+
+    #[inline]
+    pub fn load_3d(&self, coord: IVec3Node, level: Int) -> Vec4Node {
         call_pure("textureLoad", &[self.id, coord.0, level.0])
     }
 
@@ -285,7 +295,27 @@ impl TextureRef {
     }
 
     #[inline]
+    pub fn store_texel_3d(&self, coord: IVec3Node, val: Vec4Node) {
+        let expr = with_arena(|a| {
+            a.intern(
+                TslType::Void,
+                NodeOp::Call {
+                    name: Cow::Borrowed("textureStore"),
+                    args: vec![self.id, coord.0, val.0],
+                },
+                false,
+            )
+        });
+        with_arena(|a| a.push_stmt(Stmt::Expr(expr)));
+    }
+
+    #[inline]
     pub fn dimensions(&self) -> UVec2Node {
+        call_pure("textureDimensions", &[self.id])
+    }
+
+    #[inline]
+    pub fn dimensions_3d(&self) -> UVec3Node {
         call_pure("textureDimensions", &[self.id])
     }
 }

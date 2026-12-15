@@ -69,7 +69,7 @@ float visibility(vec3 p, vec3 n, float nl) {
     return texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, min(ndc.z + frame.sun.w * 0.5, 1.0)));
 }
 void main() {
-    float metal = v_base.w; float rough = abs(v_glow.w); vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
+    float metal = max(v_base.w, 0.0); float rough = abs(v_glow.w); vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
     vec3 front = normalize(v_n); vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p)); uint split = (v_draw >> 26u) & 31u;
     if (split != 0u) { vec2 p = gl_FragCoord.xy + vec2(5.588238 * float(v_draw & 255u)); if ((fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y)) * 32.0 < float(split)) != ((v_draw >> 31u) != 0u)) { discard; } }
     vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng; vec3 n = ((dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0)) ? -front : front;

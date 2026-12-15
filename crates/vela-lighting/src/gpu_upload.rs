@@ -153,6 +153,8 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             self.vis_resolve.last_exposure = exposure;
+            self.vis_resolve.edge_aa =
+                hdr_on && s.hdr.edge_aa && s.debug_view == crate::DebugView::Lit;
         }
         let inv_fx = 1.0 / cam.projection.x_axis.x.abs().max(1e-6);
         let inv_fy = 1.0 / cam.projection.y_axis.y.abs().max(1e-6);
@@ -312,7 +314,7 @@ impl LitRenderer {
                 exposure,
                 debug_view: s.debug_view.as_u32(),
                 stage_mask: mask,
-                pad: 0,
+                edge_aa: u32::from(self.vis_resolve.edge_aa),
             };
             queue.write_buffer(&self.resolve_uniform, 0, bytemuck::bytes_of(&ru));
         }

@@ -19,9 +19,12 @@ pub fn granite(x: f32, z: f32, seed: f32) -> f32 {
     let t = (1. - x * x - z * z).max(0.);
     let ridge = noise(3. * x + seed, 3. * z);
     let fracture = (noise(8. * x, 8. * z + seed) - 0.5).abs();
-    -0.32
-        + t.powf(0.42)
-            * (1.08 + 0.69 * ridge + 0.28 * fracture + 0.085 * noise(17. * x + seed, 17. * z))
+    // Close the downhill side below the steepest bank. A shallow square
+    // perimeter would leave a ruler-straight floating edge on a slope.
+    let skirt = (1. - t * 5.).max(0.);
+    -0.3 - 1.65 * skirt * skirt
+        + t.powf(0.47)
+            * (1.02 + 0.78 * ridge + 0.31 * fracture + 0.14 * noise(17. * x + seed, 17. * z))
 }
 
 pub fn outcrop(seed: f32) -> Result<Geometry> {
@@ -67,8 +70,10 @@ impl Bedrock {
             let soil = ground((i % 2) as f32 * SIZE, (i / 2) as f32 * SIZE)?;
             let stone = outcrop(13.7 * i as f32)?;
             surfaces.push((
-                make(soil, Vec3::new(0.151, 0.088, 0.039))?,
-                make(stone, Vec3::new(0.21, 0.19, 0.139))?,
+                make(soil, Vec3::new(0.191, 0.111, 0.052))?
+                    .with_surface_detail(SurfaceDetail::Soil),
+                make(stone, Vec3::new(0.24, 0.218, 0.182))?
+                    .with_surface_detail(SurfaceDetail::WeatheredStone),
             ));
         }
         Ok(Self {

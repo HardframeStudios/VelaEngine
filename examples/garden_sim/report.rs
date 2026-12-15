@@ -272,7 +272,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
         let _ = writeln!(out, "\n## Garden Lighting Stage Sweep\n");
         let _ = writeln!(
             out,
-            "| Stage Config | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre | Grd | AO | Cnt | Rays | Lit | Ton | GPU p50 (ms) | Wall FPS |"
+            "| Stage Config | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre | Grd | AO | Cnt | Rays | Lit | AA | GPU p50 (ms) | Wall FPS |"
         );
         let _ = writeln!(
             out,

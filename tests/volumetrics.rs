@@ -488,7 +488,10 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
                 pipe.settings.stages = vela::lighting::STAGE_ALL | stages;
                 pipe.settings.fog.sky_fade_start = 100.;
                 pipe.settings.fog.sun_angular_radius = 0.02;
+                let filter = stages & STAGE_GOD_RAYS != 0;
+                pipe.settings.hdr.edge_aa = filter;
                 pipe.render(&queue, &mut scene, cam, &view)?;
+                assert_eq!(pipe.renderer.vis_resolve.edge_aa, filter);
                 if stages & STAGE_GOD_RAYS != 0 {
                     assert_eq!(pipe.renderer.volumetric.god_rays_size, [81, 46]);
                 }
@@ -498,6 +501,7 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
             assert!(pipe.extractor.telemetry.active_froxels > 0);
             pipe.settings.set_stage(vela::lighting::STAGE_HDR, false);
             pipe.render(&queue, &mut scene, cam, &view)?;
+            assert!(!pipe.renderer.vis_resolve.edge_aa);
             assert_eq!(
                 pipe.renderer.active_stages & vela::lighting::STAGE_VOLUMETRICS,
                 0

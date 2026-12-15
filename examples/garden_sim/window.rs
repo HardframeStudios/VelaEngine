@@ -207,6 +207,7 @@ impl Session {
                 "7" => {
                     d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
                 }
+                "8" => d.settings.hdr.edge_aa = !d.settings.hdr.edge_aa,
                 "i" => {
                     d.detailed_hud = !d.detailed_hud;
                     d.opts.hud = true;

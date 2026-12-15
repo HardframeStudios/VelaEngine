@@ -290,7 +290,7 @@ impl NodeMaterial {
                     view_dir: v,
                     sun_dir: sun.xyz(),
                     base_color: base_in.rgb(),
-                    metalness: base_in.w(),
+                    metalness: base_in.w().max(float(0.0)),
                     roughness: glow_in.w().abs(),
                     emissive: glow_in.rgb(),
                     time: eye.w(),

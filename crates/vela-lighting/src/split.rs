@@ -6,6 +6,8 @@ use glam::Vec3;
 pub struct HdrConfig {
     pub enabled: bool,
     pub exposure: f32,
+    /// Filter high-contrast subpixel silhouettes after ACES. Lit view only.
+    pub edge_aa: bool,
 }
 
 impl Default for HdrConfig {
@@ -13,6 +15,7 @@ impl Default for HdrConfig {
         Self {
             enabled: true,
             exposure: 1.0,
+            edge_aa: false,
         }
     }
 }

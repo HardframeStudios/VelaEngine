@@ -187,7 +187,7 @@ pub struct ResolveUniform {
     pub exposure: f32,
     pub debug_view: u32,
     pub stage_mask: u32,
-    pub pad: u32,
+    pub edge_aa: u32,
 }
 
 #[repr(C)]

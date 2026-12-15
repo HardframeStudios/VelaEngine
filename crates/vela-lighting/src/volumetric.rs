@@ -282,7 +282,8 @@ pub struct FogSettings {
     /// Fade distant geometry into the same atmosphere as sky rays by `sky_max_distance`.
     /// Zero disables the fade. Distances are measured along the camera ray.
     pub sky_fade_start: f32,
-    /// Apparent solar radius in radians in the HDR sky. Zero disables the disk and aureole.
+    /// Apparent solar radius in radians for the HDR sky and shaft penumbra.
+    /// Zero keeps the plain background and point-sampled shadow rays.
     pub sun_angular_radius: f32,
     /// Directional sun in-scattering multiplier using `phase`.
     pub sun_inscatter_intensity: f32,

@@ -555,11 +555,24 @@ pub struct Level {
     /// Tight object-space bounding sphere for sphere-based LOD evaluation.
     pub sphere: crate::simd::BoundingSphere,
 }
+/// Optional dielectric surface response for the lighting pipeline. A metallic
+/// material keeps its regular PBR response. Other renderers use the base material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SurfaceDetail {
+    #[default]
+    Standard = 0,
+    Foliage = 1,
+    Bark = 2,
+    WeatheredStone = 3,
+    Soil = 4,
+}
 /// `bounds` and `radius` cover every level and `levels` is sorted by ascending
 /// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.
 #[derive(Clone)]
 pub struct Mesh {
     pub material: Material,
+    pub surface_detail: SurfaceDetail,
     pub layers: u32,
     pub geometry: Geometry,
     pub bounds: Bounds,
@@ -588,6 +601,7 @@ impl Mesh {
             sphere: crate::simd::BoundingSphere::new(bounds.center, radius),
             geometry,
             material: material.into(),
+            surface_detail: SurfaceDetail::Standard,
             layers: 1,
             levels: None,
             cast_shadows: true,
@@ -638,6 +652,10 @@ impl Mesh {
         self.bounds = bounds;
         self.radius = bounds.half_size.length();
         self.sphere = sphere;
+    }
+    pub fn with_surface_detail(mut self, detail: SurfaceDetail) -> Self {
+        self.surface_detail = detail;
+        self
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {
         self.cast_shadows = cast;

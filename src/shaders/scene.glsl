@@ -106,7 +106,7 @@ float visibility(vec3 p, vec3 n, float nl) {
 }
 
 void main() {
-    float metal = v_base.w;
+    float metal = max(v_base.w, 0.0);
     // The sign carries the contact-shadow flag of the instance table.
     float rough = abs(v_glow.w);
     vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));

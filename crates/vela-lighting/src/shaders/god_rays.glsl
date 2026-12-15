@@ -17,7 +17,7 @@ layout(std140, set = 0, binding = 0) uniform GodRayUniform {
     vec4 sun_dir_g;        // xyz = sun_dir, w = phase_mode_f
     vec4 sun_rad_ext;      // xyz = sun_radiance, w = extinction
     vec4 half_viewport;    // half_w, half_h, inv_half_w, inv_half_h
-    vec4 light_z_params;   // b, o, s, 0
+    vec4 light_z_params;   // b, o, s, sun angular radius
     uvec4 light_grid_dims; // tiles_x, tiles_y, z_slices, pixel_shift
     uvec4 counts_and_flags;// steps, local_steps, cascade_count, shadow layers | (frame << 8)
     vec4 phase_a;
@@ -108,6 +108,16 @@ void main() {
     float accum_t = 1.0;
 
     if (cascade_count > 0u && ray_len > 0.05) {
+        // Distribute the existing taps across a finite solar disk. Rotate by
+        // the golden angle at each step, avoiding a second shadow fetch or
+        // a per-step trig call. A zero radius preserves the point-light path.
+        bool soft_sun = gr.light_z_params.w > 0.0;
+        vec2 disk = vec2(0.0);
+        if (soft_sun) {
+            float angle = 6.2831853 * spatial_noise(vec2(gid.yx), frame_phase + 17.0);
+            disk = vec2(cos(angle), sin(angle));
+        }
+        mat2 turn = mat2(-0.737369, 0.675490, -0.675490, -0.737369);
         for (uint c = 0u; c < cascade_count; c = c + 1u) {
             float ta = splits[c] / view_z_rate;
             float tb = min(ray_len, splits[c + 1u] / view_z_rate);
@@ -126,8 +136,18 @@ void main() {
             vec3 uvw = world_to_csm_uvz(c, p0);
             vec3 duvw = world_to_csm_uvz(c, p1) - uvw;
 
+            // A representative blocker distance converts the angular radius
+            // to a world footprint; keep it continuous across cascade scales.
+            vec3 row_x = vec3(gr.cascade_vp[c][0].x, gr.cascade_vp[c][1].x, gr.cascade_vp[c][2].x);
+            float penumbra = 0.5 * length(row_x) * min(6.0, max_dist * 0.15) * gr.light_z_params.w;
             for (uint s = 0u; s < steps_c; s = s + 1u) {
-                float vis = volume_shadow(c, uvw, layers);
+                vec3 tap = uvw;
+                if (soft_sun) {
+                    float radius = penumbra * sqrt(fract(jitter + float(s) * 0.754878));
+                    tap += vec3(disk * radius, 0.0);
+                    disk = turn * disk;
+                }
+                float vis = volume_shadow(c, tap, layers);
                 accum_lit = accum_lit + accum_t * vis * step_int;
                 accum_t = accum_t * step_trans;
                 uvw = uvw + duvw;

@@ -99,7 +99,7 @@ impl GpuFogVolume {
     }
 }
 
-/// 448-byte std140 uniform for `god_rays.glsl` (half-res pre-split CSM + bounded local light shafts).
+/// 512-byte std140 uniform for `god_rays.glsl` (half-res pre-split CSM + bounded local light shafts).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuGodRayUniform {
@@ -111,6 +111,7 @@ pub struct GpuGodRayUniform {
     pub sun_dir_g: [f32; 4],
     pub sun_rad_ext: [f32; 4],
     pub half_viewport: [f32; 4],
+    /// XYZ: light grid depth transform. W: solar angular radius in radians.
     pub light_z_params: [f32; 4],
     pub light_grid_dims: [u32; 4],
     pub counts_and_flags: [u32; 4],

@@ -194,6 +194,8 @@ impl std::error::Error for ViewError {}
 #[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct Instance {
     pub rows: [[f32; 4]; 3],
+    /// Linear RGB and metalness. Negative W encodes `-SurfaceDetail` for
+    /// dielectrics; custom shaders should use `max(base.w, 0.0)` for metalness.
     pub color_metallic: [f32; 4],
     pub emission_roughness: [f32; 4],
 }

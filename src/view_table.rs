@@ -202,6 +202,13 @@ pub fn pack_row(mesh: &Mesh, world: Affine3A, visible: bool) -> (Bounds, Instanc
         bounds.center = Vec3::NAN;
     }
     let mut instance = Instance::new(world, mesh.material);
+    // Dielectrics have zero metalness, so their detail ID fits in the unused
+    // negative range without another vertex stream or a larger instance row.
+    if mesh.surface_detail != crate::geometry::SurfaceDetail::Standard
+        && instance.color_metallic[3] == 0.
+    {
+        instance.color_metallic[3] = -f32::from(mesh.surface_detail as u8);
+    }
     if !mesh.cast_contact_shadows {
         instance.emission_roughness[3] = -instance.emission_roughness[3];
     }

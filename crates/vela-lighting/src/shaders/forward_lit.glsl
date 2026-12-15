@@ -614,6 +614,8 @@ struct Surface {
     vec2 pixel;
 };
 
+#include "surface_detail.glsl"
+
 // Angular separation via chord length retains precision at the solar limb.
 // Geometry occludes the disk before the atmosphere attenuates its radiance.
 vec3 sky_radiance(vec3 ray_dir) {
@@ -627,8 +629,16 @@ vec3 sky_radiance(vec3 ray_dir) {
         // tint the horizon while preserving the original color overhead.
         float dusk = 1.0 - smoothstep(0.0, 0.4, abs(frame.sun.y));
         float haze = exp(-4.5 * abs(ray_dir.y)) * dusk;
-        sky = mix(sky, frame.radiance.rgb * 0.14, haze);
-        sky += frame.radiance.rgb * (12.0 * disk + 1.8 * halo);
+        vec3 amber = frame.radiance.rgb * vec3(0.147, 0.105, 0.060);
+        sky = mix(sky, amber, haze);
+        // Long, wind-stretched wisps on the upper hemisphere. Use direction
+        // rather than screen UVs so the pattern stays put while looking around.
+        vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
+        float banks = grain_noise(p);
+        float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
+        float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
+        sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
+        sky += frame.radiance.rgb * (12.0 * disk + 1.35 * halo);
     }
     return sky;
 }
@@ -652,18 +662,7 @@ vec4 shade(Surface i) {
     float view_depth = max(dot(frame.view_z_row, vec4(i.p, 1.0)), 0.001);
 
     vec3 f0 = mix(vec3(0.04), i.base.rgb, metal);
-    vec3 albedo = i.base.rgb * (1.0 - metal);
-    if (frame.environment.y > 0.0 && cam_dist < 28.0) {
-        float weight = clamp(frame.environment.y, 0.0, 1.0)
-            * smoothstep(0.55, 0.9, rough)
-            * (1.0 - smoothstep(12.0, 28.0, cam_dist));
-        vec3 p = i.object_p * vec3(1.0, 0.15 + 0.85 * abs(n.y), 1.0);
-        float coarse = grain_noise(p * 4.0);
-        float ridges = grain_noise(p * 27.0 + vec3(coarse));
-        float fine = grain_noise(p * 114.0);
-        float grain = clamp(0.93 + (coarse - 0.5) * 0.92 + (ridges - 0.5) * 1.32 + (fine - 0.5) * 1.1, 0.13, 1.95);
-        albedo *= mix(1.0, grain, weight);
-    }
+    vec3 albedo = surface_color(i, n, rough, cam_dist, i.base.rgb * (1.0 - metal));
 
     vec2 csm = evaluate_csm(i.p, n, nl, view_depth, cam_dist);
     float sun_vis = csm.x;
@@ -679,6 +678,9 @@ vec4 shade(Surface i) {
 
     // Orthogonal Stage 3 direct split: sun + clustered local lights.
     BrdfSplit sun_brdf = eval_pbr_split(albedo, f0, rough, n, v, l_sun);
+    if (i.base.w == FOLIAGE) {
+        sun_brdf.diffuse += transmitted_sun(albedo, n, v);
+    }
     vec3 direct_diff = sun_brdf.diffuse * frame.radiance.rgb * sun_vis;
     vec3 direct_spec = sun_brdf.specular * frame.radiance.rgb * sun_vis;
 

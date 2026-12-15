@@ -696,7 +696,12 @@ impl LitRenderer {
                     s.god_rays.extinction.max(1e-4),
                 ],
                 half_viewport: [hw, hh, 1.0 / hw, 1.0 / hh],
-                light_z_params: lit.z_params,
+                light_z_params: [
+                    lit.z_params[0],
+                    lit.z_params[1],
+                    lit.z_params[2],
+                    s.fog.sun_angular_radius.clamp(0., 0.1),
+                ],
                 light_grid_dims: lit.grid_dims,
                 counts_and_flags: [
                     s.god_rays.steps.clamp(4, 64),

@@ -17,6 +17,8 @@ pub mod readback;
 pub mod report;
 #[path = "garden_sim/shader_bench.rs"]
 pub mod shader_bench;
+#[path = "garden_sim/trail.rs"]
+pub mod trail;
 #[path = "garden_sim/window.rs"]
 pub mod window;
 #[path = "garden_sim/world.rs"]
@@ -61,6 +63,7 @@ pub struct Options {
     pub clustered_shadows: bool,
     pub receiver_culling: bool,
     pub shadows: bool,
+    pub edge_aa: bool,
     pub occlusion: bool,
     pub retained_table: bool,
     pub single: bool,
@@ -100,6 +103,7 @@ impl Default for Options {
             clustered_shadows: true,
             receiver_culling: true,
             shadows: true,
+            edge_aa: true,
             occlusion: true,
             retained_table: true,
             single: false,
@@ -198,6 +202,7 @@ pub fn parse_args() -> Result<Options> {
             "--no-receiver-culling" => o.receiver_culling = false,
             "--shadows" => o.shadows = true,
             "--no-shadows" => o.shadows = false,
+            "--no-aa" => o.edge_aa = false,
             "--occlusion" => o.occlusion = true,
             "--no-occlusion" => o.occlusion = false,
             "--retained-table" => o.retained_table = true,
@@ -276,17 +281,17 @@ impl GardenDemo {
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings {
-            surface_grain: 0.72,
+            surface_grain: 0.94,
             fog: FogSettings {
-                inscatter_color: Vec3::new(0.16, 0.178, 0.195),
+                inscatter_color: Vec3::new(0.118, 0.152, 0.179),
                 sky_max_distance: world::HORIZON,
                 sky_fade_start: world::HORIZON * 0.6,
                 sun_angular_radius: 0.021,
                 sky_dissolve: 0.,
-                sun_inscatter_intensity: 0.065,
+                sun_inscatter_intensity: 0.045,
                 sun_inscatter_start: 15.,
-                phase: PhaseModel::HenyeyGreenstein { g: 0.51 },
-                ..FogSettings::dual_layer_valley(0.012, 1.4, 0.097, 12.)
+                phase: PhaseModel::HenyeyGreenstein { g: 0.56 },
+                ..FogSettings::dual_layer_valley(0.009, 1.4, 0.098, 12.)
             },
             god_rays: GodRayConfig {
                 intensity: world::SHAFT_INTENSITY,
@@ -305,6 +310,7 @@ impl GardenDemo {
         // At four layers keep the near trail sharp, then cover the grove
         // and outer trees with increasingly coarse, overlapping cuts.
         settings.set_stage(ATMOSPHERE, true);
+        settings.hdr.edge_aa = opts.edge_aa;
         settings.csm.max_distance = 108.;
         settings.csm.caster_back_distance = 112.;
         settings.csm.distribution_ratio = 2.25;
@@ -355,7 +361,7 @@ impl GardenDemo {
             frames: FrameTimes::default(),
             cam_pos: world::START + Vec3::Y * altitude,
             yaw: 0.,
-            pitch: world::START_PITCH - altitude * 0.009,
+            pitch: world::flight_pitch(altitude),
             paused,
             detailed_hud: false,
             hud_summary: String::with_capacity(128),
@@ -511,7 +517,7 @@ impl GardenDemo {
             self.cam_pos.y =
                 world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y + self.altitude;
             self.yaw = 0.9 * (1.7 * t).sin();
-            self.pitch = world::START_PITCH - self.altitude * 0.009 + 0.15 * (t * 1.1).sin();
+            self.pitch = world::flight_pitch(self.altitude) + 0.15 * (t * 1.1).sin();
         } else if !self.opts.headless {
             let speed = seconds * (5. + k[9] * 12.);
             self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
@@ -661,7 +667,7 @@ impl GardenDemo {
         self.status.clear();
         let _ = write!(
             self.status,
-            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B cpu tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/rays/lit/ton {}/{}/{}/{}/{}/{}/{}/{}",
+            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B cpu tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/rays/lit/aa {}/{}/{}/{}/{}/{}/{}/{}",
             PRESETS[self.world.preset_index].name,
             sum.fps,
             sum.mean_ms,
@@ -798,7 +804,7 @@ impl GardenDemo {
             self.world.stats.local_lights,
         );
         let line3 = format!(
-            "PASS MS  Shd:{}  Geo:{}  Grid:{}  GTAO:{}  Cnt:{}  Rays:{}  Lit:{}  Tone:{}",
+            "PASS MS  Shd:{}  Geo:{}  Grid:{}  GTAO:{}  Cnt:{}  Rays:{}  Lit:{}  AA:{}",
             fmt_ms(tm.shadows_ms),
             fmt_ms(bench::geometry_ms(&tm)),
             fmt_ms(tm.light_grid_ms),
@@ -809,7 +815,7 @@ impl GardenDemo {
             fmt_ms(tm.tonemap_ms),
         );
         let line4 = format!(
-            "{} {} {} {} {} {} {}  VIEW: {}",
+            "{} {} {} {} {} {} {} 8:AA:{}  VIEW: {}",
             on(STAGE_CSM, "1:CSM"),
             on(STAGE_SHADOW_CACHE, "2:CACHE"),
             on(STAGE_HDR, "3:HDR"),
@@ -817,6 +823,11 @@ impl GardenDemo {
             on(STAGE_CONTACT_SHADOWS, "5:CNT"),
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
             on(STAGE_GOD_RAYS, "7:RAYS"),
+            if self.settings.hdr.edge_aa {
+                "ON"
+            } else {
+                "OFF"
+            },
             self.settings.debug_view.label(),
         );
         let line5 = "C geometry | G clusters | O Hi-Z | M shader | Tab view | T sun orbit | Q/E sun | WASD move | H HUD";

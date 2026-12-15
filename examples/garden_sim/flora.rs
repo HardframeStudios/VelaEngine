@@ -176,7 +176,8 @@ impl Shape {
             let count = (source.vertices().len() / vertices).div_ceil(stride);
             // Beyond the first tier the ridge is sub-pixel. Keep the two
             // shoulders and the tip rather than drawing six tiny triangles.
-            let simple = level > 0 && matches!(cards, Cards::Grass | Cards::Blade);
+            // The hairline fern stem also disappears into the leaflets here.
+            let simple = level > 0 && !matches!(cards, Cards::Leaf);
             let mut verts = Vec::with_capacity(count * if simple { 4 } else { vertices });
             let mut tris = Vec::with_capacity(count * if simple { 6 } else { indices });
             // Recover much of the lost projected area without inflating the
@@ -256,15 +257,34 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
     let birch = kind % 3 == 1;
     let mut wood = Shape::new(8900);
     let mut limbs = Shape::new(600);
-    let mut twigs = Shape::new(3300);
+    let mut twigs = Shape::new(3360);
     let mut distant_trunk = Shape::new(72);
     let mut trunk = Shape::new(3840);
     let mut markings = Shape::new(if birch { 4240 } else { 0 });
     let mut leaves = [Shape::new(24000), Shape::new(24000)];
-    let h = if fir { 15. } else { 11. };
-    let r = if birch { 0.16 } else { 0.28 };
-    let lean = radial(rng.f32() * TAU) * if fir { 0.23 } else { 0.95 };
-    let stem = |v: f32| Vec3::Y * (v * h) + lean * v * v + Vec3::X * (v * 9.).sin() * 0.09;
+    let h = [17., 13., 10., 14., 11., 9.5, 18., 11.5, 13., 13., 10., 10.5][kind % 12];
+    let r = if birch {
+        0.155
+    } else if fir {
+        0.248
+    } else {
+        0.34
+    };
+    let lean = radial(rng.f32() * TAU)
+        * if fir {
+            0.52
+        } else if birch {
+            1.65
+        } else {
+            2.15
+        };
+    let stem = |v: f32| {
+        let bend = if fir { 0.06 } else { 0.26 };
+        Vec3::Y * (v * h)
+            + lean * (1.42 * v - 0.42 * v * v)
+            + Vec3::X * (v * 10.).sin() * bend
+            + Vec3::Z * (v * 16.).sin() * bend * 0.48
+    };
     for i in 0..6 {
         let a = i as f32 / 6.;
         let b = (i + 1) as f32 / 6.;
@@ -350,6 +370,25 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
             );
         }
     }
+    // A few thicker scaffolds carry a broad crown; the remaining branches
+    // grow from these forks rather than radiating from a perfectly straight pole.
+    let fork = |j: usize, t: f32| {
+        let parent = 0.16 + 0.034 * (j % 4) as f32;
+        let dir = radial((j % 4) as f32 * 2.4 + kind as f32);
+        stem(parent).lerp(stem(0.93), t) + dir * (t * (2.6 - t) * 1.18)
+    };
+    if !fir && !birch {
+        for j in 0..4 {
+            for k in 0..5 {
+                let t = k as f32 * 0.2;
+                let a = fork(j, t);
+                let b = fork(j, t + 0.2);
+                wood.tube(a, b, 0.16 - 0.14 * t, 0.132 - 0.14 * t, 8);
+                twigs.tube(a, b, 0.16 - 0.14 * t, 0.132 - 0.14 * t, 5);
+                limbs.tube(a, b, 0.16 - 0.14 * t, 0.132 - 0.14 * t, 4);
+            }
+        }
+    }
     let count = if fir { 96 } else { 38 };
     for j in 0..count {
         let t = j as f32 / count as f32;
@@ -358,9 +397,24 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         } else {
             0.31 + 0.66 * t
         };
-        let a = stem(v);
-        let angle = j as f32 * 2.4 + rng.range(-0.2, 0.2);
-        let length = rng.range(1.7, 3.35) * if fir { 1.05 - t } else { (1. - t * t).sqrt() };
+        let oak = !fir && !birch;
+        let a = if oak {
+            fork(j, 0.22 + 0.78 * t)
+        } else {
+            stem(v)
+        };
+        let axis = if oak {
+            (j % 4) as f32 * 2.4 + kind as f32 + 1.3 * (j as f32 * 1.74).sin()
+        } else {
+            j as f32 * 2.4
+        };
+        let angle = axis + rng.range(-0.2, 0.2);
+        let length = rng.range(1.7, 3.35)
+            * if fir {
+                (1.09 - t) * (1.05 + 0.18 * (j as f32 * 0.82).cos())
+            } else {
+                (1. - t * t).sqrt()
+            };
         let dir = radial(angle);
         let b = a
             + dir * length
@@ -375,12 +429,12 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         twigs.tube(a, b, radius, 0.012, 4);
         limbs.tube(a, b, radius, 0.012, 3);
         for k in 0..if fir { 9 } else { 12 } {
-            let u = 0.25 + 0.75 * k as f32 / 12.;
+            let u = 0.25 + 0.75 * k as f32 / if fir { 8. } else { 11. };
             let start = a.lerp(b, u);
             let side = if k % 2 == 0 { 1. } else { -1. };
             let twig = radial(angle + side * rng.range(0.4, 1.55));
             let tip = if fir {
-                start + (twig * 0.36 - Vec3::Y * 0.13) * length
+                start + (twig * (0.50 - 0.29 * u) - Vec3::Y * (0.21 - 0.18 * u)) * length
             } else {
                 start + twig * rng.range(0.45, 1.28) + Vec3::Y * rng.range(0.15, 1.1)
             };
@@ -396,32 +450,34 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
                     let spray = (d * 0.32 + twig * 0.32 - Vec3::Y * rng.range(0.06, 0.48))
                         * (1.15 - t * 0.65);
                     let side = spray.cross(Vec3::Y).normalize_or(Vec3::X);
-                    leaves[layer].leaf(p, spray, 0.039);
+                    leaves[layer].leaf(p, spray, 0.053);
                     for sign in [-1., 1.] {
                         leaves[layer].leaf(
                             p + spray * 0.23,
                             spray * 0.63 + side * sign * 0.15 + Vec3::Y * (0.055 * sign),
-                            0.031,
+                            0.043,
                         );
                     }
                 } else {
                     let q = p + d * rng.range(0.15, 0.5) + Vec3::Y * rng.range(-0.29, 0.34);
-                    leaves[layer].blade(p, (q - p) * 0.8, if birch { 0.083 } else { 0.118 });
+                    leaves[layer].blade(p, (q - p) * 0.93, if birch { 0.091 } else { 0.124 });
                 }
             }
         }
     }
     let [shade, sun] = leaves;
     let bark = if birch {
-        [0.52, 0.47, 0.38]
+        [0.42, 0.36, 0.273]
     } else {
-        [0.125, 0.063, 0.032]
+        [0.16, 0.096, 0.057]
     };
     let (dark, light) = match kind % 6 {
-        0 | 3 => ([0.024, 0.086, 0.044], [0.067, 0.165, 0.061]),
-        4 => ([0.31, 0.12, 0.018], [0.69, 0.34, 0.034]),
-        1 => ([0.12, 0.23, 0.021], [0.34, 0.47, 0.055]),
-        _ => ([0.045, 0.14, 0.019], [0.17, 0.32, 0.036]),
+        0 => ([0.024, 0.075, 0.042], [0.065, 0.151, 0.067]),
+        3 => ([0.034, 0.088, 0.024], [0.109, 0.207, 0.039]),
+        4 => ([0.20, 0.086, 0.015], [0.549, 0.292, 0.036]),
+        1 => ([0.105, 0.188, 0.026], [0.27, 0.39, 0.055]),
+        2 => ([0.042, 0.12, 0.023], [0.11, 0.255, 0.042]),
+        _ => ([0.063, 0.137, 0.032], [0.197, 0.292, 0.041]),
     };
     let mut parts = Vec::with_capacity(4 + usize::from(birch));
     let virtual_part = |shape: Shape, color: [f32; 3]| -> Result<Mesh> {
@@ -431,22 +487,45 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         {
             mesh = mesh.with_virtual_geometry(size)?;
         }
-        Ok(mesh)
+        Ok(mesh.with_surface_detail(SurfaceDetail::Bark).as_static())
     };
     let cards = if fir { Cards::Leaf } else { Cards::Blade };
     parts.push(virtual_part(trunk, bark)?.with_lod(
         Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
         0.105,
     )?);
-    parts.push(shade.card_mesh(dark, cards, Layer::Shade)?);
-    parts.push(sun.card_mesh(light, cards, Layer::Sun)?);
+    parts.push(
+        shade
+            .card_mesh(dark, cards, Layer::Shade)?
+            .with_surface_detail(SurfaceDetail::Foliage),
+    );
+    parts.push(
+        sun.card_mesh(light, cards, Layer::Sun)?
+            .with_surface_detail(SurfaceDetail::Foliage),
+    );
     parts.push(
         virtual_part(wood, bark)?
             .with_lod(Geometry::new(twigs.vertices, twigs.indices)?, 0.038)?
             .with_lod(Geometry::new(limbs.vertices, limbs.indices)?, 0.085)?,
     );
     if birch {
-        parts.push(virtual_part(markings, [0.082, 0.05, 0.031])?);
+        // Lenticels are millimetres thick: drop them once unresolved and
+        // keep only the root silhouette. No extra shadow draw for the stripes.
+        let mut roots = Shape::new(48);
+        for i in 0..8 {
+            roots.tube(
+                Vec3::Y * 0.4,
+                radial(i as f32 * 2.4) * 0.83 - Vec3::Y * 0.13,
+                0.12,
+                0.02,
+                3,
+            );
+        }
+        parts.push(
+            virtual_part(markings, [0.082, 0.05, 0.031])?
+                .with_lod(Geometry::new(roots.vertices, roots.indices)?, 0.021)?
+                .with_shadows(false),
+        );
     }
     Ok(parts)
 }
@@ -474,7 +553,7 @@ pub fn grass(rng: &mut Rng, fern: bool) -> Shape {
                     root + lean * 0.11,
                     lean,
                     h * rng.range(0.62, 1.16),
-                    rng.range(0.008, 0.021),
+                    rng.range(0.005, 0.015),
                 );
             }
         }

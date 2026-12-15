@@ -75,6 +75,7 @@ pub struct PassP50 {
 pub struct RowResult {
     pub label: String,
     pub stages_mask: u32,
+    pub edge_aa: bool,
     pub retained_table: bool,
     pub clustered: bool,
     pub clustered_shadows: bool,
@@ -193,7 +194,7 @@ pub fn reset_pose(demo: &mut GardenDemo) {
     demo.time.frame = 0;
     demo.cam_pos = super::world::START + Vec3::Y * demo.altitude;
     demo.yaw = 0.;
-    demo.pitch = super::world::START_PITCH - demo.altitude * 0.009;
+    demo.pitch = super::world::flight_pitch(demo.altitude);
     demo.world.time = 0.0;
     demo.paused = true;
     demo.last = None;
@@ -338,6 +339,7 @@ pub fn measure_row(
     Ok(RowResult {
         label: spec.label.to_string(),
         stages_mask: spec.stages,
+        edge_aa: demo.pipeline.renderer.vis_resolve.edge_aa,
         retained_table: spec.retained_table,
         clustered: spec.clustered,
         clustered_shadows: spec.clustered_shadows,
@@ -528,7 +530,7 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
         "Cnt",
         "Rays",
         "Lit",
-        "Ton",
+        "AA",
         "GPU p50",
         "Wall FPS"
     );
@@ -612,6 +614,7 @@ pub fn row_to_json(r: &RowResult) -> Value {
         "stages_mask": r.stages_mask,
         "features": {
             "retained_table": r.retained_table,
+            "edge_aa": r.edge_aa,
             "clusters": r.clustered,
             "clustered_shadows": r.clustered_shadows,
             "receiver_culling": r.receiver_culling,

@@ -48,14 +48,18 @@ pub fn proxy(parts: &[Mesh]) -> Result<[Mesh; 3]> {
         let (_, first) = tiers
             .next()
             .ok_or_else(|| anyhow::anyhow!("missing outer canopy"))?;
-        let mut mesh = Mesh::new(first.clone(), part.material).as_static();
+        let mut mesh = Mesh::new(first.clone(), part.material)
+            .with_surface_detail(part.surface_detail)
+            .as_static();
         for (error, geometry) in tiers {
             mesh.add_level(geometry.clone(), error)?;
         }
         Ok(mesh)
     };
     Ok([
-        Mesh::new(parts[0].select(f32::MAX).clone(), parts[0].material).as_static(),
+        Mesh::new(parts[0].select(f32::MAX).clone(), parts[0].material)
+            .with_surface_detail(parts[0].surface_detail)
+            .as_static(),
         crown(&parts[1])?,
         crown(&parts[2])?,
     ])
@@ -67,6 +71,7 @@ pub fn soils(material: Material) -> Result<Vec<Mesh>> {
             let x = (i % 2) as f32 * SIZE;
             let z = (i / 2) as f32 * SIZE;
             Ok(Mesh::new(ground_grid(x, z, 14)?, material)
+                .with_surface_detail(SurfaceDetail::Soil)
                 .with_lod(ground_grid(x, z, 7)?, 0.19)?
                 .as_static())
         })

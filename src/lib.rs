@@ -54,7 +54,10 @@ pub mod prelude {
     pub use crate::{
         cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},
-        geometry::{Bounds, Color, ColorHex, Geometry, Material, Mesh, Vertex, VertexAttributes},
+        geometry::{
+            Bounds, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex,
+            VertexAttributes,
+        },
         large_world::WorldPos,
         lights::{DirectionalLight, HemisphereLight, PointLight, SpotLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},

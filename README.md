@@ -27,13 +27,17 @@
 
 Explore a procedurally seeded forest with a moving 14×14 grid of 12 m plots.
 Eight surrounding grids replay the same seeded trees at lower detail out to a 228 m
-horizon. Low sunlight scatters through the moving canopy and fades into height fog.
+horizon. Follow the winding trail past mossy granite, bracken and seeding grass.
+The sun illuminates both sides of leaves. Its angular size softens the shafts
+cast by gaps in the canopy. Only the two crown layers sway; trunks and branch
+forks stay in the static shadow cache.
 WASD moves, left Shift accelerates, and holding Space climbs up to 36 m above eye level.
 Release Space to land. Click once to capture the mouse for free look. Click again to walk toward the ground
 at the centre of the view. WASD or Space cancels the walk. Esc releases the mouse,
 then Esc exits. Dragging and arrow keys also work without capture.
-Q/E rotates the sun, P pauses animation, 7 toggles sun shafts, I expands the live
-statistics and H hides the HUD.
+Q/E rotates the sun, P pauses animation, 7 toggles sun shafts, 8 toggles edge
+smoothing (`--no-aa` starts without it), I expands the live statistics and H hides
+the HUD. The AA time uses the `tonemap` timing slot; ACES runs in the lighting pass.
 
 The default preset runs GPU virtual geometry on the terrain, granite and trunks.
 Leaves, twigs and grass stay instanced to preserve thin silhouettes. It uses

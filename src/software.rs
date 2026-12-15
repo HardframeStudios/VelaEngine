@@ -252,6 +252,7 @@ pub fn srgb(c: Vec3) -> [u8; 3] {
 // Keep in sync with scene.glsl. A hemisphere stands in for a diffuse probe.
 pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
     let [r, g, b, metal] = i.color_metallic;
+    let metal = metal.max(0.);
     let base = Vec3::new(r, g, b);
     let [r, g, b, rough] = i.emission_roughness;
     // The sign carries the contact-shadow flag of the instance table.

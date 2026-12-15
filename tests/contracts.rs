@@ -394,6 +394,28 @@ pub fn reference_view(
 }
 
 #[test]
+fn surface_detail_preserves_metal_and_shadow_flags() -> anyhow::Result<()> {
+    let mut mesh =
+        Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE).with_contact_shadows(false);
+    let pack = |m: &Mesh| vela::view::table::pack_row(m, Affine3A::IDENTITY, true).1;
+    assert_eq!(pack(&mesh).color_metallic[3], 0.);
+    for (detail, code) in [
+        (SurfaceDetail::Foliage, -1.),
+        (SurfaceDetail::Bark, -2.),
+        (SurfaceDetail::WeatheredStone, -3.),
+        (SurfaceDetail::Soil, -4.),
+    ] {
+        mesh.surface_detail = detail;
+        let row = pack(&mesh);
+        assert_eq!(row.color_metallic[3], code);
+        assert_eq!(row.emission_roughness[3], -mesh.material.roughness);
+    }
+    mesh.material.metalness = 0.25;
+    assert_eq!(pack(&mesh).color_metallic[3], 0.25);
+    Ok(())
+}
+
+#[test]
 fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let camera = scene

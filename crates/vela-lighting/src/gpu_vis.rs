@@ -109,6 +109,9 @@ pub struct VisResolveState {
     pub bgl: w::BindGroupLayout,
     pub bg: w::BindGroup,
     pub pipeline: w::RenderPipeline,
+    pub shader: w::ShaderModule,
+    pub filtered_pipeline: Option<w::RenderPipeline>,
+    pub edge_aa: bool,
     pub dummy_instances: w::Buffer,
     pub dummy_instances_bg: w::BindGroup,
     pub last_exposure: f32,
@@ -152,6 +155,9 @@ impl VisResolveState {
             bgl,
             bg,
             pipeline,
+            shader: lit_mod.clone(),
+            filtered_pipeline: None,
+            edge_aa: false,
             dummy_instances,
             dummy_instances_bg,
             last_exposure: 1.0,
@@ -169,7 +175,8 @@ impl VisResolveState {
 }
 
 impl LitRenderer {
-    /// Encode single-pass Visibility Buffer shading + fused ACES tonemapping directly into `target`.
+    /// Keep the fused ACES resolve. Only the opt-in edge filter needs an
+    /// intermediate image, reusing the existing full-size HDR allocation.
     #[cfg(feature = "hdr")]
     pub fn encode_vis_resolve(
         &mut self,
@@ -178,6 +185,21 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
+        let (output, pipeline) = if self.vis_resolve.edge_aa {
+            let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
+                create_vis_resolve_pipeline(
+                    &self.device,
+                    &self.lit_bgl,
+                    &self.instances_bgl,
+                    &self.vis_resolve.bgl,
+                    &self.vis_resolve.shader,
+                    crate::gpu_targets::HDR_FORMAT,
+                )
+            });
+            (&self.screen.hdr_view, &*pipeline)
+        } else {
+            (target, &self.vis_resolve.pipeline)
+        };
         let tc = tonemap_aces_cpu(clear * self.vis_resolve.last_exposure);
         let clear_color = w::Color {
             r: tc.x as f64,
@@ -196,7 +218,7 @@ impl LitRenderer {
             label: Some("vela-lighting vis resolve"),
             timestamp_writes: ts,
             color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: target,
+                view: output,
                 depth_slice: None,
                 resolve_target: None,
                 ops: w::Operations {
@@ -207,10 +229,14 @@ impl LitRenderer {
             depth_stencil_attachment: None,
             ..Default::default()
         });
-        pass.set_pipeline(&self.vis_resolve.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);
         pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        if self.vis_resolve.edge_aa {
+            self.encode_tonemap(encoder, target);
+        }
     }
 }

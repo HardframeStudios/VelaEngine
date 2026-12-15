@@ -140,15 +140,17 @@ pub fn run_volumetrics_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> 
     );
 
     let mut rows = Vec::with_capacity(PRESET_COUNT + 1);
-    let mut baseline = LightingSettings::default();
-    baseline.stages = STAGE_ALL;
-    baseline.fog_density = 0.0;
+    let baseline = LightingSettings {
+        stages: STAGE_ALL,
+        fog_density: 0.0,
+        ..LightingSettings::default()
+    };
     rows.push(ctx.measure("0: Baseline (No Volumetrics)", baseline)?);
 
-    for idx in 0..PRESET_COUNT {
+    for (idx, preset) in PRESETS.iter().enumerate().take(PRESET_COUNT) {
         let mut s = LightingSettings::default();
         apply_preset(&mut s, idx, 12.0);
-        rows.push(ctx.measure(PRESETS[idx].short_name, s)?);
+        rows.push(ctx.measure(preset.short_name, s)?);
     }
 
     println!(

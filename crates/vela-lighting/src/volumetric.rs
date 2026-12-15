@@ -200,9 +200,8 @@ impl PrecomputedPhase {
             }
             _ => {
                 let p_hg = hg_phase_scalar(mu, self.g1);
-                let p_d = hg_phase_scalar(mu, self.g2)
-                    * (1.0 + self.alpha * mu * mu)
-                    * self.norm_draine;
+                let p_d =
+                    hg_phase_scalar(mu, self.g2) * (1.0 + self.alpha * mu * mu) * self.norm_draine;
                 p_hg * (1.0 - self.weight) + p_d * self.weight
             }
         }
@@ -408,13 +407,20 @@ impl FogSettings {
         let mut collapsed = [0.0f32; 2];
         for (i, layer) in self.layers.iter().enumerate() {
             if layer.density > 0.0 {
-                let exponent =
-                    (-f64::from(layer.falloff) * (f64::from(obs_y) - f64::from(layer.height)))
-                        .clamp(-85.0, 40.0);
+                let exponent = (-f64::from(layer.falloff)
+                    * (f64::from(obs_y) - f64::from(layer.height)))
+                .clamp(-85.0, 40.0);
                 collapsed[i] = (f64::from(layer.density) * exponent.exp()) as f32;
             }
         }
-        (collapsed, if max_obs_y.is_finite() { max_obs_y } else { 1e9 })
+        (
+            collapsed,
+            if max_obs_y.is_finite() {
+                max_obs_y
+            } else {
+                1e9
+            },
+        )
     }
 }
 
@@ -515,8 +521,13 @@ pub fn lfv_sort_key(priority: i16, distance: f32, index: u16) -> u64 {
 /// Spatial region shape for [`WeatherZone`] (iX-Ray `CEnvModifier`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WeatherZoneShape {
-    Sphere { radius: f32 },
-    Box { half_extents: Vec3, blend_margin: f32 },
+    Sphere {
+        radius: f32,
+    },
+    Box {
+        half_extents: Vec3,
+        blend_margin: f32,
+    },
 }
 
 /// Spatial environment weather modifier that smoothly morphs local fog & god-ray parameters
@@ -712,7 +723,11 @@ impl FroxelFogConfig {
 
     /// Compute exponential slice parameters `Vec4(B, O, S, 1 / N)` matching `LightGrid` math.
     pub fn z_params(&self) -> Vec4 {
-        compute_froxel_z_params(self.z_slices.clamp(16, 128), self.log_z_scale, self.max_distance)
+        compute_froxel_z_params(
+            self.z_slices.clamp(16, 128),
+            self.log_z_scale,
+            self.max_distance,
+        )
     }
 }
 
@@ -778,7 +793,8 @@ pub fn eval_local_fog_optical_depth_scalar(
                 return 0.0;
             }
             let integral = |t: f32| -(c * t + b * t * t + (t * t * t) / 3.0);
-            let tau_r = (0.75 * vol.radial_density.max(0.0) * (integral(t1) - integral(t0))).max(0.0);
+            let tau_r =
+                (0.75 * vol.radial_density.max(0.0) * (integral(t1) - integral(t0))).max(0.0);
             let tau_h = if vol.height_density > 0.0 {
                 let dt = t1 - t0;
                 let y0 = o_u.y + t0 * d_u.y;
@@ -823,9 +839,9 @@ pub fn eval_local_fog_optical_depth_scalar(
                 * SQRT_PI_OVER_2
                 * sigma_g
                 * (-d_perp_sq * inv_sigma * inv_sigma).exp();
-            let erf_diff =
-                (erf_scalar((t1 - t_closest) * inv_sigma) - erf_scalar((t0 - t_closest) * inv_sigma))
-                    .max(0.0);
+            let erf_diff = (erf_scalar((t1 - t_closest) * inv_sigma)
+                - erf_scalar((t0 - t_closest) * inv_sigma))
+            .max(0.0);
             pref * erf_diff * unit_to_world
         }
         LocalFogShape::OrientedBox => {

@@ -6,14 +6,14 @@
 //!
 //! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | P pause | WASD move
 
-#[path = "atom_sim/readback.rs"]
-pub mod readback;
-#[path = "garden_sim/report.rs"]
-pub mod report;
 #[path = "volumetrics_sim/bench.rs"]
 pub mod bench;
 #[path = "volumetrics_sim/devtools.rs"]
 pub mod devtools;
+#[path = "atom_sim/readback.rs"]
+pub mod readback;
+#[path = "garden_sim/report.rs"]
+pub mod report;
 #[path = "volumetrics_sim/scene.rs"]
 pub mod scene;
 
@@ -100,7 +100,10 @@ pub fn parse_args() -> Result<Options> {
             }
             "--droplet" => {
                 let v = it.next().context("--droplet requires micrometers")?;
-                opts.droplet_um = v.parse::<f32>().context("invalid --droplet")?.clamp(1.5, 50.0);
+                opts.droplet_um = v
+                    .parse::<f32>()
+                    .context("invalid --droplet")?
+                    .clamp(1.5, 50.0);
             }
             "--frames" => {
                 let v = it.next().context("--frames requires count")?;
@@ -135,7 +138,7 @@ fn run_software(opts: &Options) -> Result<()> {
         .scene
         .add("sw_sun_cam")
         .at(-42.0, 26.0, -52.0)
-        .looking_at(Vec3::new(0.0, 4.0, -14.0), Vec3::Y)
+        .look_at(Vec3::new(0.0, 4.0, -14.0))
         .with(Camera::orthographic(85.0, 1.0, 180.0))
         .id();
     world.scene.update_world();
@@ -236,16 +239,12 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         tm.total_ms().unwrap_or(0.0),
     );
     if let Some(path) = &opts.output {
-        let mut pixels = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
-        readback::read_texture(&device, &queue, &target, WIDTH, HEIGHT, &mut pixels)?;
-        readback::write_ppm(path, WIDTH, HEIGHT, &pixels)?;
-        println!("Wrote {path}");
+        readback::save(&device, &queue, &target, path)?;
     }
     Ok(())
 }
 
 struct InteractiveApp {
-    opts: Options,
     window: Option<Arc<Window>>,
     surface: Option<w::Surface<'static>>,
     config: Option<w::SurfaceConfiguration>,
@@ -284,12 +283,14 @@ impl ApplicationHandler for InteractiveApp {
             event_loop.exit();
             return;
         };
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .ok() else {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+                power_preference: w::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+            .ok()
+        else {
             event_loop.exit();
             return;
         };
@@ -299,26 +300,15 @@ impl ApplicationHandler for InteractiveApp {
         };
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(w::TextureFormat::is_srgb)
-            .unwrap_or(w::TextureFormat::Bgra8UnormSrgb);
-        let config = w::SurfaceConfiguration {
-            usage: w::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: w::PresentMode::AutoNoVsync,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(w::CompositeAlphaMode::Opaque),
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+        let (Some(mut config), Some(format)) = (
+            surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)),
+            caps.formats.iter().copied().find(w::TextureFormat::is_srgb),
+        ) else {
+            event_loop.exit();
+            return;
         };
+        config.format = format;
+        config.present_mode = w::PresentMode::AutoNoVsync;
         surface.configure(&device, &config);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, config.width, config.height, 2048);
@@ -432,8 +422,21 @@ impl ApplicationHandler for InteractiveApp {
                 ) else {
                     return;
                 };
-                let Ok(frame_tex) = surf.get_current_texture() else {
-                    return;
+                let frame_tex = match surf.get_current_texture() {
+                    w::CurrentSurfaceTexture::Success(frame)
+                    | w::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                    w::CurrentSurfaceTexture::Outdated | w::CurrentSurfaceTexture::Lost => {
+                        surf.configure(dev, cfg);
+                        return;
+                    }
+                    w::CurrentSurfaceTexture::Timeout
+                    | w::CurrentSurfaceTexture::Occluded
+                    | w::CurrentSurfaceTexture::Validation => {
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
                 };
                 let view = frame_tex
                     .texture
@@ -444,7 +447,8 @@ impl ApplicationHandler for InteractiveApp {
                     .is_ok()
                 {
                     let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    self.frames.push(Duration::from_secs_f32(dt.max(1e-4)));
+                    self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
+                    let fps = self.frames.summary().fps;
                     let tm = pipeline.renderer.poll_timings();
                     self.time.frame = self.time.frame.wrapping_add(1);
                     self.time.elapsed += Duration::from_secs_f32(dt);
@@ -454,7 +458,7 @@ impl ApplicationHandler for InteractiveApp {
                         self.hud_text,
                         "{} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
                         PRESETS[self.preset_idx].short_name,
-                        self.frames.fps(),
+                        fps,
                         cpu_ms,
                         VolumetricSimdIsa::active().label()
                     );
@@ -473,23 +477,49 @@ impl ApplicationHandler for InteractiveApp {
                             pipeline.settings.debug_view.label()
                         }
                     );
+                    hud.begin(cfg.width, cfg.height);
+                    let box_w = self
+                        .hud_text
+                        .lines()
+                        .map(|line| line.chars().count() as f32 * 8.0)
+                        .fold(0.0_f32, f32::max);
+                    hud.rect([12.0, 12.0, box_w + 20.0, 44.0], [8, 12, 22, 200]);
+                    hud.text([22.0, 22.0], 1.0, [235, 245, 255, 255], &self.hud_text);
                     let mut enc = dev.create_command_encoder(&Default::default());
-                    hud.draw(dev, queue, &mut enc, &view, [cfg.width, cfg.height], &self.hud_text);
+                    {
+                        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                            label: Some("volumetrics hud"),
+                            color_attachments: &[Some(w::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: w::Operations {
+                                    load: w::LoadOp::Load,
+                                    store: w::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        hud.draw_without_depth(dev, queue, &mut pass);
+                    }
                     queue.submit([enc.finish()]);
-                    self.dt_bridge.maybe_publish(&VolumetricDevtoolsSnapshot {
-                        scene: &self.world.scene,
-                        time: self.time,
-                        camera: self.world.camera,
-                        view: &pipeline.list,
-                        settings: &pipeline.settings,
-                        telemetry: pipeline.extractor.telemetry,
-                        preset_label: PRESETS[self.preset_idx].short_name,
-                        droplet_um: self.droplet_um,
-                        fps: f64::from(self.frames.fps()),
-                        cpu_ms,
-                    });
+                    self.dt_bridge.maybe_publish(
+                        self.paused,
+                        &VolumetricDevtoolsSnapshot {
+                            scene: &self.world.scene,
+                            time: self.time,
+                            camera: self.world.camera,
+                            view: &pipeline.list,
+                            settings: &pipeline.settings,
+                            telemetry: pipeline.extractor.telemetry,
+                            preset_label: PRESETS[self.preset_idx].short_name,
+                            droplet_um: self.droplet_um,
+                            fps,
+                            cpu_ms,
+                        },
+                    );
                 }
-                frame_tex.present();
+                queue.present(frame_tex);
             }
             _ => {}
         }
@@ -516,7 +546,6 @@ fn main() -> Result<()> {
     let mut app = InteractiveApp {
         preset_idx: opts.preset,
         droplet_um: opts.droplet_um,
-        opts,
         window: None,
         surface: None,
         config: None,

@@ -410,7 +410,8 @@ impl SceneLightingExtractor {
         #[cfg(feature = "clustered-lights")]
         self.extract_local_lights(scene, view, settings, width, height);
 
-        self.volumetrics.extract(scene, &cam, settings, width, height);
+        self.volumetrics
+            .extract(scene, &cam, settings, width, height);
         self.telemetry.visible_fog_volumes = self.volumetrics.visible_volumes;
         self.telemetry.active_froxels = self.volumetrics.active_froxels;
     }

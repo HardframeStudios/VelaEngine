@@ -157,7 +157,7 @@ pub fn build_world() -> Result<VolumetricWorld> {
     let camera = scene
         .add("camera")
         .at(0.0, 5.2, 28.0)
-        .looking_at(Vec3::new(0.0, 4.2, -16.0), Vec3::Y)
+        .look_at(Vec3::new(0.0, 4.2, -16.0))
         .with(Camera::perspective(55.0, 0.2, 600.0))
         .id();
 
@@ -176,14 +176,22 @@ pub fn build_world() -> Result<VolumetricWorld> {
 
     // Ground basin + distant canyon ridge slabs.
     let floor_geo = Geometry::box_geometry(280.0, 1.0, 280.0)?;
-    let floor_mat = Material::new(Vec3::new(0.24, 0.27, 0.22)).with_roughness(0.92);
+    let floor_mat = Material {
+        color: Vec3::new(0.24, 0.27, 0.22),
+        roughness: 0.92,
+        ..Default::default()
+    };
     scene
         .add("basin_floor")
         .at(0.0, -0.5, -40.0)
-        .with(Mesh::new(floor_geo, floor_mat).with_static_caster(true));
+        .with(Mesh::new(floor_geo, floor_mat).as_static());
 
     let ridge_geo = Geometry::box_geometry(36.0, 28.0, 14.0)?;
-    let ridge_mat = Material::new(Vec3::new(0.30, 0.28, 0.25)).with_roughness(0.88);
+    let ridge_mat = Material {
+        color: Vec3::new(0.30, 0.28, 0.25),
+        roughness: 0.88,
+        ..Default::default()
+    };
     for (idx, &(x, y, z, yaw)) in [
         (-46.0, 11.0, -45.0, 0.25),
         (46.0, 13.0, -52.0, -0.3),
@@ -197,15 +205,19 @@ pub fn build_world() -> Result<VolumetricWorld> {
         scene
             .add(format!("ridge_{idx}"))
             .at(x, y, z)
-            .rotate_y(yaw)
-            .with(Mesh::new(ridge_geo.clone(), ridge_mat).with_static_caster(true));
+            .rotate(Quat::from_rotation_y(yaw))
+            .with(Mesh::new(ridge_geo.clone(), ridge_mat).as_static());
     }
 
     // Colonnade pillars + cross-lintels generating strong crepuscular shadow shafts.
     let pillar_geo = Geometry::box_geometry(1.6, 13.5, 1.6)?;
     let lintel_geo = Geometry::box_geometry(2.0, 1.2, 6.2)?;
     let arch_geo = Geometry::box_geometry(16.0, 1.6, 2.2)?;
-    let stone_mat = Material::new(Vec3::new(0.56, 0.52, 0.46)).with_roughness(0.78);
+    let stone_mat = Material {
+        color: Vec3::new(0.56, 0.52, 0.46),
+        roughness: 0.78,
+        ..Default::default()
+    };
     for row in 0..8 {
         let z = 14.0 - row as f32 * 8.5;
         for side in [-1.0f32, 1.0] {
@@ -213,19 +225,19 @@ pub fn build_world() -> Result<VolumetricWorld> {
             scene
                 .add(format!("pillar_{row}_{side}"))
                 .at(x, 6.75, z)
-                .with(Mesh::new(pillar_geo.clone(), stone_mat).with_static_caster(true));
+                .with(Mesh::new(pillar_geo.clone(), stone_mat).as_static());
             if row < 7 {
                 scene
                     .add(format!("lintel_{row}_{side}"))
                     .at(x, 13.9, z - 4.25)
-                    .with(Mesh::new(lintel_geo.clone(), stone_mat).with_static_caster(true));
+                    .with(Mesh::new(lintel_geo.clone(), stone_mat).as_static());
             }
         }
         if (row & 1) == 0 {
             scene
                 .add(format!("arch_{row}"))
                 .at(0.0, 14.2, z)
-                .with(Mesh::new(arch_geo.clone(), stone_mat).with_static_caster(true));
+                .with(Mesh::new(arch_geo.clone(), stone_mat).as_static());
         }
     }
 
@@ -234,20 +246,25 @@ pub fn build_world() -> Result<VolumetricWorld> {
     scene
         .add("obelisk")
         .at(0.0, 4.5, -24.0)
-        .rotate_y(0.4)
-        .with(Mesh::new(obelisk_geo, Material::new(Vec3::new(0.44, 0.47, 0.50)).with_roughness(0.52)));
+        .rotate(Quat::from_rotation_y(0.4))
+        .with(Mesh::new(
+            obelisk_geo,
+            Material {
+                color: Vec3::new(0.44, 0.47, 0.50),
+                roughness: 0.52,
+                ..Default::default()
+            },
+        ));
     let orb_geo = Geometry::sphere_geometry(1.5, 24, 16)?;
-    scene
-        .add("hero_orb")
-        .at(0.0, 10.6, -24.0)
-        .with(
-            Mesh::new(
-                orb_geo.clone(),
-                Material::new(Vec3::new(0.85, 0.72, 0.48))
-                    .with_metallic(0.85)
-                    .with_roughness(0.22),
-            ),
-        );
+    scene.add("hero_orb").at(0.0, 10.6, -24.0).with(Mesh::new(
+        orb_geo.clone(),
+        Material {
+            color: Vec3::new(0.85, 0.72, 0.48),
+            metalness: 0.85,
+            roughness: 0.22,
+            ..Default::default()
+        },
+    ));
 
     // Warm lanterns (`PointLight` + `SpotLight`) to illuminate 3D froxels & local light shafts.
     let lantern_geo = Geometry::sphere_geometry(0.32, 12, 8)?;
@@ -267,23 +284,21 @@ pub fn build_world() -> Result<VolumetricWorld> {
             .at(side, 3.2, z)
             .with(Mesh::new(
                 lantern_geo.clone(),
-                Material::new(col).with_emission(col * 3.0),
+                Material {
+                    color: col,
+                    emissive: col * 3.0,
+                    ..Default::default()
+                },
             ))
-            .with(PointLight::new(col, 24.0).with_distance(22.0))
+            .with(PointLight::new(col, 24.0, 22.0))
             .id();
         lantern_nodes.push(id);
     }
     // Overhead temple spotlight cone.
-    scene
-        .add("sanctuary_spot")
-        .at(0.0, 13.0, -14.0)
-        .with(
-            SpotLight::new(Vec3::new(1.0, 0.85, 0.55), 48.0)
-                .with_distance(32.0)
-                .with_angle(0.42)
-                .with_penumbra(0.35)
-                .with_target(Vec3::new(0.0, 0.0, -18.0)),
-        );
+    scene.add("sanctuary_spot").at(0.0, 13.0, -14.0).with(
+        SpotLight::new(Vec3::new(1.0, 0.85, 0.55), 48.0, 32.0, 0.42, 0.35)
+            .with_target(Vec3::new(0.0, 0.0, -18.0)),
+    );
 
     // Closed-form Analytical Local Fog Volumes (all 3 mathematical shapes represented!).
     let mut mist_nodes = Vec::with_capacity(12);
@@ -303,7 +318,11 @@ pub fn build_world() -> Result<VolumetricWorld> {
             1 => LocalFogVolume::sphere_gaussian(0.14, Vec3::new(0.95, 0.88, 0.78)),
             _ => LocalFogVolume::box_height(0.12, 1.4, Vec3::new(0.76, 0.88, 0.98)),
         };
-        lfv.height_density = if shape_id == 0 { 0.04 } else { lfv.height_density };
+        lfv.height_density = if shape_id == 0 {
+            0.04
+        } else {
+            lfv.height_density
+        };
         lfv.emissive = if idx == 2 {
             Vec3::new(0.05, 0.08, 0.12)
         } else {

@@ -230,15 +230,14 @@ impl VolumetricGpuState {
                 bind_group_layouts: &[Some(&god_rays_bgl)],
                 immediate_size: 0,
             });
-            let god_rays_pipeline =
-                device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                    label: Some("vela-lighting god rays cs"),
-                    layout: Some(&gr_pl),
-                    module: &gr_mod,
-                    entry_point: Some("god_rays_cs"),
-                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                    cache: None,
-                });
+            let god_rays_pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("vela-lighting god rays cs"),
+                layout: Some(&gr_pl),
+                module: &gr_mod,
+                entry_point: Some("god_rays_cs"),
+                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                cache: None,
+            });
 
             // SAFETY: Build-time Naga-validated GLSL shader matching froxel_scatter_contract().
             let fs_mod = unsafe {
@@ -356,7 +355,12 @@ impl VolumetricGpuState {
 
     /// Ensure volumetric buffers/textures cover current frame dimensions (dynamic-resolution safe).
     /// Returns `true` if any texture/buffer was reallocated and bind groups must be rebuilt.
-    pub fn ensure_resources(&mut self, device: &w::Device, inputs: &FrameInputs<'_>, active_mask: u32) -> bool {
+    pub fn ensure_resources(
+        &mut self,
+        device: &w::Device,
+        inputs: &FrameInputs<'_>,
+        active_mask: u32,
+    ) -> bool {
         let mut dirty = false;
         let vol_mask = active_mask & STAGE_VOLUMETRICS;
         self.active_vol_mask = vol_mask;
@@ -456,8 +460,8 @@ impl LitRenderer {
 
         let half_depth = self.volumetric.half_depth_view();
         if let Some(gr_out) = self.volumetric.god_rays_view.as_ref() {
-            self.volumetric.god_rays_bg = Some(self.device.create_bind_group(
-                &w::BindGroupDescriptor {
+            self.volumetric.god_rays_bg =
+                Some(self.device.create_bind_group(&w::BindGroupDescriptor {
                     label: Some("vela-lighting god rays bg"),
                     layout: &self.volumetric.god_rays_bgl,
                     entries: &[
@@ -500,8 +504,7 @@ impl LitRenderer {
                             resource: w::BindingResource::TextureView(gr_out),
                         },
                     ],
-                },
-            ));
+                }));
         }
 
         let hiz_full = self
@@ -667,7 +670,12 @@ impl LitRenderer {
                 cascade_vp: lit.cascade_vp,
                 cascade_end: lit.cascade_end,
                 view_z_row: lit.view_z_row,
-                eye_and_max: [cam.eye.x, cam.eye.y, cam.eye.z, s.god_rays.max_distance.max(1.0)],
+                eye_and_max: [
+                    cam.eye.x,
+                    cam.eye.y,
+                    cam.eye.z,
+                    s.god_rays.max_distance.max(1.0),
+                ],
                 sun_dir_g: [lit.sun[0], lit.sun[1], lit.sun[2], phase.mode as f32],
                 sun_rad_ext: [
                     lit.radiance[0],
@@ -700,7 +708,8 @@ impl LitRenderer {
             let jitter = froxel_jitter(self.frame_index);
             let hiz_mip = (froxel_dims[3].saturating_sub(1))
                 .min(self.volumetric.vol_pyramid.levels.len().saturating_sub(1) as u32);
-            let hist_flag = u32::from(self.volumetric.history_valid && s.froxel_fog.history_weight > 0.0);
+            let hist_flag =
+                u32::from(self.volumetric.history_valid && s.froxel_fog.history_weight > 0.0);
             let fx_u = GpuFroxelUniform {
                 inv_clip_rel: lit.inv_clip_rel,
                 prev_clip_rel: compute_prev_clip_rel(self.volumetric.prev_clip, cam.eye),

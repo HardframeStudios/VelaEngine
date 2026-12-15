@@ -939,7 +939,10 @@ impl LitRenderer {
         }
 
         let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
-        if self.volumetric.ensure_resources(&self.device, inputs, vol_mask) {
+        if self
+            .volumetric
+            .ensure_resources(&self.device, inputs, vol_mask)
+        {
             dirty = true;
         }
 

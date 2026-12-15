@@ -6,13 +6,12 @@ use anyhow::Result;
 use std::f32::consts::PI;
 use vela::{
     lighting::{
-        CameraSliceInput, FogSettings, FroxelFogConfig, LightingSettings, LocalFogVolume,
-        PhaseModel, PrecomputedPhase, STAGE_ALL_WITH_VOLUMETRICS, STAGE_FROXEL_FOG,
-        STAGE_HEIGHT_FOG, STAGE_LOCAL_FOG, SunLight, WeatherZone, WeatherZoneShape,
+        CameraSliceInput, FogSettings, FroxelFogConfig, LocalFogVolume, PhaseModel,
+        PrecomputedPhase, SunLight,
         simd_fog::{
             LocalFogRayQuad, SimdHeightFogCtx, SimdRayPacket, eval_height_fog_batch_scalar,
             eval_height_fog_batch_simd, eval_local_fog_x4_simd, eval_phase_simd_x4, fast_erf_x4,
-            fast_exp2_x4, fast_exp_x4, fast_log2_x4, fast_rsqrt_x4, phi1_neg_x4,
+            fast_exp_x4, fast_exp2_x4, fast_log2_x4, fast_rsqrt_x4, phi1_neg_x4,
         },
         simd_fog_cull::{ExtractedFogVolume, FogVolumeTileCuller, SoftwareFroxelGrid},
         volumetric::{
@@ -90,21 +89,26 @@ fn jendersie_deon_mie_and_all_phase_functions_normalize_to_one() {
             droplet_diameter_um: 48.0,
         },
     ];
+    // Forward Mie lobes reach g = 0.99, a peak ~1e-4 wide in mu: a uniform 4096-step grid
+    // misses up to 18 % of it. Midpoint rule in s with mu = 1 - 2 s^4 packs samples at mu = 1.
     let steps = 4096usize;
-    let dmu = 2.0 / steps as f64;
+    let ds = 1.0 / steps as f64;
     for model in models {
         let pre = PrecomputedPhase::from_model(model);
         let mut integral = 0.0f64;
         for i in 0..steps {
-            let mu = (-1.0 + (i as f64 + 0.5) * dmu) as f32;
-            let p = pre.evaluate_scalar(mu);
-            assert!(p.is_finite() && p >= 0.0, "negative/NaN phase for {model:?}");
-            integral += f64::from(p) * dmu;
+            let s = (i as f64 + 0.5) * ds;
+            let mu = 1.0 - 2.0 * s.powi(4);
+            let p = pre.evaluate_scalar(mu as f32);
+            assert!(
+                p.is_finite() && p >= 0.0,
+                "negative/NaN phase for {model:?}"
+            );
+            integral += f64::from(p) * 8.0 * s.powi(3) * ds;
         }
         let sphere_norm = 2.0 * f64::from(PI) * integral;
-        // High-g forward peaks have fine support near mu=1; 4096 midpoint steps integrate within 2%.
         assert!(
-            (sphere_norm - 1.0).abs() < 0.025,
+            (sphere_norm - 1.0).abs() < 1e-3,
             "phase {model:?} integral = {sphere_norm}, expected ~1.0"
         );
 
@@ -185,7 +189,8 @@ fn closed_form_local_fog_volumes_match_riemann_raymarch() {
         let p = origin + dir * ((i as f32 + 0.5) * dt);
         let u = inv_world.transform_point3(p);
         if u.x.abs() <= 1.0 && u.y.abs() <= 1.0 && u.z.abs() <= 1.0 {
-            let d = box_vol.height_density * (-box_vol.height_falloff * (u.y - box_vol.height_offset)).exp();
+            let d = box_vol.height_density
+                * (-box_vol.height_falloff * (u.y - box_vol.height_offset)).exp();
             riemann_box += f64::from(d) * f64::from(dt);
         }
     }
@@ -208,12 +213,11 @@ fn closed_form_local_fog_volumes_match_riemann_raymarch() {
         (box_vol, closed_box),
     ] {
         let simd = eval_local_fog_x4_simd(&vol, &inv_world, 4.0, &ray_quad);
-        for lane in 0..4 {
+        for (lane, got) in simd.into_iter().enumerate() {
             assert!(
-                (simd[lane] - expected).abs() < 1e-4,
-                "SIMD LFV {:?} lane {lane}: got {} expected {expected}",
+                (got - expected).abs() < 1e-4,
+                "SIMD LFV {:?} lane {lane}: got {got} expected {expected}",
                 vol.shape,
-                simd[lane]
             );
         }
     }
@@ -276,21 +280,32 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     eval_height_fog_batch_scalar(&ctx, &pkt, &mut l_s, &mut t_s);
     eval_height_fog_batch_simd(&ctx, &pkt, &mut l_v, &mut t_v);
     for i in 0..n {
-        assert!((t_s[i] - t_v[i]).abs() < 1e-4, "transmittance mismatch at {i}");
+        assert!(
+            (t_s[i] - t_v[i]).abs() < 1e-4,
+            "transmittance mismatch at {i}"
+        );
         for c in 0..3 {
-            assert!((l_s[i][c] - l_v[i][c]).abs() < 1e-3, "inscatter mismatch at {i}[{c}]");
+            assert!(
+                (l_s[i][c] - l_v[i][c]).abs() < 1e-3,
+                "inscatter mismatch at {i}[{c}]"
+            );
         }
     }
 
     // 3. Filament 3-stage Z->Y->X SIMD tile culler vs scalar bit-exact parity.
     let proj = Camera::perspective(55.0, 0.1, 400.0).projection_matrix(16.0 / 9.0)?;
-    let cam = CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);
+    let cam =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);
     let mut vols = Vec::with_capacity(48);
     for i in 0..48usize {
         let xf = Affine3A::from_scale_rotation_translation(
             Vec3::splat(5.0),
             Quat::IDENTITY,
-            Vec3::new(((i % 8) as f32 - 3.5) * 9.0, ((i / 8) as f32 - 2.5) * 4.0, -20.0 - i as f32 * 2.0),
+            Vec3::new(
+                ((i % 8) as f32 - 3.5) * 9.0,
+                ((i / 8) as f32 - 2.5) * 4.0,
+                -20.0 - i as f32 * 2.0,
+            ),
         );
         vols.push(ExtractedFogVolume::from_transform(
             LocalFogVolume::sphere_quadratic(0.1, Vec3::ONE),
@@ -304,9 +319,18 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     let mut cv = FogVolumeTileCuller::new();
     cs.cull_tiles_scalar(&cam, 640, 360, 5, &vols);
     cv.cull_tiles_simd(&cam, 640, 360, 5, &vols);
-    assert_eq!(cs.tile_masks, cv.tile_masks, "SIMD LFV tile masks must match scalar bit-for-bit");
-    assert_eq!(cs.packed_tiles, cv.packed_tiles, "2D deduplicated packed tiles must match bit-for-bit");
-    assert!(cv.dedup_hits > 0, "expected 2D horizontal/vertical deduplication hits");
+    assert_eq!(
+        cs.tile_masks, cv.tile_masks,
+        "SIMD LFV tile masks must match scalar bit-for-bit"
+    );
+    assert_eq!(
+        cs.packed_tiles, cv.packed_tiles,
+        "2D deduplicated packed tiles must match bit-for-bit"
+    );
+    assert!(
+        cv.dedup_hits > 0,
+        "expected 2D horizontal/vertical deduplication hits"
+    );
 
     // 4. Seamless Froxel [0..D_froxel] + Analytic ExcludeDistance [D_froxel..D_far] conservation!
     let mut homo = FogSettings::from_koschmieder_visibility(200.0, Vec3::new(0.4, 0.5, 0.6));
@@ -353,16 +377,26 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
 }
 
 #[test]
+#[cfg(any(
+    feature = "software",
+    all(feature = "gpu", not(target_arch = "wasm32"))
+))]
 fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
+    use vela::lighting::{
+        LightingSettings, STAGE_ALL_WITH_VOLUMETRICS, WeatherZone, WeatherZoneShape,
+    };
     let mut scene = Scene::new();
     scene.background = Vec3::new(0.12, 0.22, 0.38);
     let cam = scene
         .add("cam")
         .at(0.0, 3.0, 14.0)
-        .looking_at(Vec3::new(0.0, 2.0, -10.0), Vec3::Y)
+        .look_at(Vec3::new(0.0, 2.0, -10.0))
         .with(Camera::perspective(55.0, 0.2, 300.0))
         .id();
-    scene.add("sun").at(20.0, 18.0, 15.0).with(DirectionalLight::new(Vec3::ONE, 4.0));
+    scene
+        .add("sun")
+        .at(20.0, 18.0, 15.0)
+        .with(DirectionalLight::new(Vec3::ONE, 4.0));
     scene.add("floor").at(0.0, -0.5, -10.0).with(Mesh::new(
         Geometry::box_geometry(60.0, 1.0, 60.0)?,
         Vec3::new(0.3, 0.35, 0.28),
@@ -375,7 +409,10 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
         .add("mist")
         .at(0.0, 2.0, -2.0)
         .scale(Vec3::splat(6.0))
-        .with(LocalFogVolume::sphere_gaussian(0.14, Vec3::new(0.85, 0.9, 1.0)));
+        .with(LocalFogVolume::sphere_gaussian(
+            0.14,
+            Vec3::new(0.85, 0.9, 1.0),
+        ));
     scene.add("zone").at(0.0, 3.0, 12.0).with(WeatherZone {
         shape: WeatherZoneShape::Sphere { radius: 15.0 },
         weight: 1.0,
@@ -386,9 +423,11 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
     });
     scene.update_world();
 
-    let mut settings = LightingSettings::default();
-    settings.stages = STAGE_ALL_WITH_VOLUMETRICS;
-    settings.fog = FogSettings::dual_layer_valley(0.015, 1.0, 0.1, 10.0);
+    let settings = LightingSettings {
+        stages: STAGE_ALL_WITH_VOLUMETRICS,
+        fog: FogSettings::dual_layer_valley(0.015, 1.0, 0.1, 10.0),
+        ..LightingSettings::default()
+    };
 
     // Software SIMD volumetric smoke test.
     #[cfg(feature = "software")]
@@ -397,12 +436,16 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
         let mut scratch = vela::simd_volumetric::SoftwareVolumetricScratch::new();
         canvas.render_volumetric(&mut scene, cam, &settings, None, &mut scratch)?;
         let non_zero = canvas.pixels().iter().filter(|&&b| b > 0).count();
-        assert!(non_zero > 1000, "software volumetric render produced blank image");
+        assert!(
+            non_zero > 1000,
+            "software volumetric render produced blank image"
+        );
     }
 
     // GPU wgpu volumetric smoke test (gracefully skips if no adapter is available).
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     {
+        use vela::lighting::{STAGE_FROXEL_FOG, STAGE_HEIGHT_FOG, STAGE_LOCAL_FOG};
         let instance = vela::gpu::wgpu::Instance::default();
         if let Ok(adapter) = pollster::block_on(instance.request_adapter(
             &vela::gpu::wgpu::RequestAdapterOptions {
@@ -427,7 +470,8 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
                 view_formats: &[],
             });
             let view = tex.create_view(&vela::gpu::wgpu::TextureViewDescriptor::default());
-            let mut pipe = vela::lighting::LightingPipeline::new(&device, &queue, format, 160, 90, 512);
+            let mut pipe =
+                vela::lighting::LightingPipeline::new(&device, &queue, format, 160, 90, 512);
             for stages in [
                 STAGE_HEIGHT_FOG,
                 STAGE_HEIGHT_FOG | STAGE_LOCAL_FOG,

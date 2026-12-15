@@ -617,14 +617,19 @@ pub fn render_volumetrics_md(out: &mut String, section: &Value) {
                 opt_f(r.get("froxel_fog_ms"), 2),
                 opt_f(r.get("lighting_ms"), 2),
                 opt_f(r.get("total_ms"), 2),
-                r.get("visible_fog_volumes").and_then(Value::as_u64).unwrap_or(0),
+                r.get("visible_fog_volumes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
                 r.get("active_froxels").and_then(Value::as_u64).unwrap_or(0),
             );
         }
     }
     if let Some(s) = section.get("simd_micro") {
         let isa = s.get("isa").and_then(Value::as_str).unwrap_or("SIMD");
-        let _ = writeln!(out, "\n### Volumetric CPU & SIMD Micro-benchmarks (`{isa}`)\n");
+        let _ = writeln!(
+            out,
+            "\n### Volumetric CPU & SIMD Micro-benchmarks (`{isa}`)\n"
+        );
         let _ = writeln!(out, "| Kernel | Scalar (ms) | SIMD (ms) | Speedup |");
         let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
         let _ = writeln!(

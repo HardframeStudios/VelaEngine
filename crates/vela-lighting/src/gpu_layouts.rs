@@ -9,9 +9,7 @@ use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::VIS_FORMAT;
-use crate::volumetric_layouts::{
-    GpuFogVolume, tex2d_entry, tex3d_entry, uniform_entry,
-};
+use crate::volumetric_layouts::{GpuFogVolume, tex2d_entry, tex3d_entry, uniform_entry};
 use crate::{CameraSliceInput, LightingSettings, SunLight};
 use glam::Vec3;
 use std::ops::Range;

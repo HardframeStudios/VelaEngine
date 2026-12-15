@@ -3,13 +3,13 @@
 
 use crate::scene::Scene;
 use glam::{Affine3A, Vec3};
+#[cfg(feature = "gpu")]
+use vela_lighting::volumetric_layouts::GpuFogVolume;
 use vela_lighting::{
     CameraSliceInput, FogSettings, LightingSettings, LocalFogVolume, STAGE_FROXEL_FOG,
     STAGE_LOCAL_FOG, STAGE_VOLUMETRICS, WeatherZone,
     simd_fog_cull::{ExtractedFogVolume, FogVolumeTileCuller, MAX_LOCAL_FOG_VOLUMES},
 };
-#[cfg(feature = "gpu")]
-use vela_lighting::volumetric_layouts::GpuFogVolume;
 
 /// Reusable per-frame scratch state extracting `WeatherZone`s and `LocalFogVolume`s from a [`Scene`].
 pub struct VolumetricExtractState {
@@ -65,7 +65,8 @@ impl VolumetricExtractState {
         #[cfg(feature = "gpu")]
         self.gpu_volumes.clear();
 
-        let active_vol = settings.stages & LightingSettings::compiled_stage_mask() & STAGE_VOLUMETRICS;
+        let active_vol =
+            settings.stages & LightingSettings::compiled_stage_mask() & STAGE_VOLUMETRICS;
         if active_vol == 0 {
             return;
         }
@@ -116,7 +117,8 @@ impl VolumetricExtractState {
                 }
                 self.visible_volumes = self.volumes.len() as u32;
             } else {
-                self.culler.prepare_frustum(cam.projection, width, height, 5);
+                self.culler
+                    .prepare_frustum(cam.projection, width, height, 5);
                 self.culler.pack_with_2d_dedup();
             }
         }

@@ -8,7 +8,7 @@ use crate::{
         simd_fog::{
             LocalFogRayQuad, SimdHeightFogCtx, SimdRayPacket, VolumetricSimdIsa,
             eval_height_fog_batch_scalar, eval_height_fog_batch_simd, eval_local_fog_x4_simd,
-            fast_erf_slice, fast_exp2_slice, fast_exp_x4,
+            fast_erf_slice, fast_exp_x4, fast_exp2_slice,
         },
         simd_fog_cull::{ExtractedFogVolume, FogVolumeTileCuller, SoftwareFroxelGrid},
         volumetric::{LocalFogVolume, WeatherZone, erf_scalar, hg_phase_scalar},
@@ -119,7 +119,12 @@ pub fn apply_volumetric_fog_simd(
         }
     }
     let (eff_fog, eff_god_intensity) = if !scratch.weather_zones.is_empty() {
-        WeatherZone::blend_zones(cam.eye, &settings.fog, settings.god_rays.intensity, &scratch.weather_zones)
+        WeatherZone::blend_zones(
+            cam.eye,
+            &settings.fog,
+            settings.god_rays.intensity,
+            &scratch.weather_zones,
+        )
     } else {
         (settings.fog, settings.god_rays.intensity)
     };
@@ -251,10 +256,8 @@ pub fn apply_volumetric_fog_simd(
                         &mut trans[..count],
                     );
                 } else {
-                    for k in 0..count {
-                        inscatter[k] = [0.0; 3];
-                        trans[k] = 1.0;
-                    }
+                    inscatter[..count].fill([0.0; 3]);
+                    trans[..count].fill(1.0);
                 }
 
                 // 2. Closed-form analytical Local Fog Volumes in 4-wide SIMD over culled tile list.
@@ -271,12 +274,11 @@ pub fn apply_volumetric_fog_simd(
                             let mut qy = [dir_y[k]; 4];
                             let mut qz = [dir_z[k]; 4];
                             let mut qt = [dists[k]; 4];
-                            for lane in 0..rem {
-                                qx[lane] = dir_x[k + lane];
-                                qy[lane] = dir_y[k + lane];
-                                qz[lane] = dir_z[k + lane];
-                                qt[lane] = dists[k + lane];
-                            }
+                            let lanes = k..k + rem;
+                            qx[..rem].copy_from_slice(&dir_x[lanes.clone()]);
+                            qy[..rem].copy_from_slice(&dir_y[lanes.clone()]);
+                            qz[..rem].copy_from_slice(&dir_z[lanes.clone()]);
+                            qt[..rem].copy_from_slice(&dists[lanes]);
                             let quad = LocalFogRayQuad {
                                 origin: cam.eye,
                                 dir_x: qx,
@@ -488,7 +490,8 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     let proj = Camera::perspective(55.0, 0.1, 400.0)
         .projection_matrix(16.0 / 9.0)
         .unwrap_or(Mat4::IDENTITY);
-    let cam = CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);
+    let cam =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);
     let mut vols = Vec::with_capacity(256);
     for i in 0..256usize {
         let fx = ((i % 16) as f32 - 7.5) * 14.0;

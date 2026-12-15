@@ -5,8 +5,8 @@ use crate::{
     CameraSliceInput, SunLight,
     simd_fog::{eval_phase_simd_x4, fast_exp_x4, phi1_neg_x4},
     volumetric::{
-        FogSettings, FroxelFogConfig, LocalFogVolume, PrecomputedPhase,
-        froxel_depth_from_slice, froxel_slice_from_depth, lfv_sort_key,
+        FogSettings, FroxelFogConfig, LocalFogVolume, PrecomputedPhase, froxel_depth_from_slice,
+        froxel_slice_from_depth, lfv_sort_key,
     },
 };
 use glam::{Affine3A, Mat4, Vec3, Vec4};
@@ -138,7 +138,11 @@ impl FogVolumeTileCuller {
     }
 
     /// Transform sorted volumes into SoA view-space spheres (`<= MAX_LOCAL_FOG_VOLUMES`).
-    pub fn load_volumes(&mut self, view: &Affine3A, sorted_volumes: &[ExtractedFogVolume]) -> usize {
+    pub fn load_volumes(
+        &mut self,
+        view: &Affine3A,
+        sorted_volumes: &[ExtractedFogVolume],
+    ) -> usize {
         let count = sorted_volumes.len().min(MAX_LOCAL_FOG_VOLUMES);
         self.view_x.clear();
         self.view_y.clear();
@@ -423,7 +427,9 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
     {
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= n` verified.
         unsafe {
-            use core::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps};
+            use core::arch::x86_64::{
+                _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+            };
             let vx = _mm_set1_ps(p.x);
             let vy = _mm_set1_ps(p.y);
             let vz = _mm_set1_ps(p.z);
@@ -437,8 +443,14 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
                 let nz = [p0.z, p1.z, p2.z, p3.z];
                 let nw = [p0.w, p1.w, p2.w, p3.w];
                 let d = _mm_add_ps(
-                    _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(nx.as_ptr()), vx), _mm_mul_ps(_mm_loadu_ps(ny.as_ptr()), vy)),
-                    _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(nz.as_ptr()), vz), _mm_loadu_ps(nw.as_ptr())),
+                    _mm_add_ps(
+                        _mm_mul_ps(_mm_loadu_ps(nx.as_ptr()), vx),
+                        _mm_mul_ps(_mm_loadu_ps(ny.as_ptr()), vy),
+                    ),
+                    _mm_add_ps(
+                        _mm_mul_ps(_mm_loadu_ps(nz.as_ptr()), vz),
+                        _mm_loadu_ps(nw.as_ptr()),
+                    ),
                 );
                 _mm_storeu_ps(out.as_mut_ptr().add(i), d);
                 i += 4;
@@ -498,7 +510,9 @@ pub fn find_convex_x_span_simd(x_dists: &[f32], r: f32) -> (usize, usize) {
             while ix + 4 <= nx {
                 let dl = _mm_loadu_ps(x_dists.as_ptr().add(ix));
                 let dr = _mm_loadu_ps(x_dists.as_ptr().add(ix + 1));
-                let bits = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(dl, v_neg), _mm_cmple_ps(dr, v_pos))) as u32;
+                let bits =
+                    _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(dl, v_neg), _mm_cmple_ps(dr, v_pos)))
+                        as u32;
                 if bits != 0 {
                     let first = bits.trailing_zeros() as usize;
                     let last = 31 - bits.leading_zeros() as usize;
@@ -597,7 +611,12 @@ impl SoftwareFroxelGrid {
         height: u32,
     ) {
         let dims = cfg.grid_dims(width, height);
-        self.resize(dims[0] as usize, dims[1] as usize, dims[2] as usize, cfg.z_params());
+        self.resize(
+            dims[0] as usize,
+            dims[1] as usize,
+            dims[2] as usize,
+            cfg.z_params(),
+        );
         let phase = PrecomputedPhase::from_model(fog.phase);
         let inv_proj = camera.projection.inverse();
         let inv_view = camera.view.inverse();
@@ -687,7 +706,8 @@ impl SoftwareFroxelGrid {
                     }
                 }
                 let idx = slice_base + c;
-                let s_rgb = (fog.inscatter_color + sun.radiance * (fog.sun_inscatter_intensity * ph)) * st;
+                let s_rgb =
+                    (fog.inscatter_color + sun.radiance * (fog.sun_inscatter_intensity * ph)) * st;
                 self.scatter_r[idx] = s_rgb.x;
                 self.scatter_g[idx] = s_rgb.y;
                 self.scatter_b[idx] = s_rgb.z;

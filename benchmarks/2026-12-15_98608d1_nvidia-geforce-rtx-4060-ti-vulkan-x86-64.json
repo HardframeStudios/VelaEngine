@@ -1,0 +1,80 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27109,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 3.356,
+        "cpu_ms_p95": 4.391,
+        "fading_meshes": 3731,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 22.533,
+        "frame_ms_p95": 26.851,
+        "frames": 60,
+        "gpu_ms_p50": {
+          "contact": 0.054,
+          "gtao": 0.212,
+          "light_grid": 0.14,
+          "lighting": 0.198,
+          "occlusion_early": 0.09,
+          "occlusion_late": 0.041,
+          "prepass": 3.6,
+          "prepass_late": 0.005,
+          "pyramid": 0.027,
+          "shadows": 5.984,
+          "tonemap": null,
+          "total": 12.078
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5490,
+        "occlusion_stats": {
+          "candidates": 38591,
+          "early_drawn": 16643,
+          "late_drawn": 51,
+          "skipped": 21830
+        },
+        "stages_mask": 127,
+        "total_meshes": 95291,
+        "triangles": 8779112,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28747,
+        "wall_fps": 44.6,
+        "warmup": 30
+      }
+    ],
+    "micro": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "98608d115e9c6fc6a40dfd0116fd01a65d2a18471128ceeffc77b6ac55136097",
+    "commit_short": "98608d1",
+    "date": "2026-12-15",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

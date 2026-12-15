@@ -289,7 +289,7 @@ pub fn measure_row(
         edit_meshes: spec.edit_meshes,
         warmup,
         frames,
-        visible_meshes: demo.view.instances().len(),
+        visible_meshes: demo.view.rows().len().max(demo.view.instances().len()),
         total_meshes: st.considered,
         triangles: st.triangles,
         uploaded_bytes: demo.pipeline.uploaded_bytes,

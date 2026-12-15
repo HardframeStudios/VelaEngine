@@ -91,6 +91,8 @@ pub struct ShadowPassInputs<'a> {
     pub rebuild_static_mask: u8,
     pub composite_clean_mask: u8,
     pub hit_mask: u8,
+    /// Bit `i` is 1 when cascade `i` should re-render movable casters into `active_layer_views[i]`.
+    pub movable_update_mask: u8,
     pub static_streams: [MeshStreamRef<'a>; 4],
     pub movable_streams: [MeshStreamRef<'a>; 4],
     pub combined_streams: [MeshStreamRef<'a>; 4],
@@ -104,6 +106,7 @@ impl Default for ShadowPassInputs<'_> {
             rebuild_static_mask: 0,
             composite_clean_mask: 0,
             hit_mask: 0,
+            movable_update_mask: 0x0F,
             static_streams: [MeshStreamRef::EMPTY; 4],
             movable_streams: [MeshStreamRef::EMPTY; 4],
             combined_streams: [MeshStreamRef::EMPTY; 4],

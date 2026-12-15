@@ -15,10 +15,45 @@ use crate::{
     three::InstancedMesh,
 };
 use glam::{Affine3A, Vec3};
-use std::{
-    sync::atomic::{AtomicU32, Ordering},
-    thread,
-};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Disjoint slice pointers for parallel [`InstanceTable::rebuild`] across persistent workers.
+pub struct RebuildPtrs {
+    pub boxes: [*mut f32; 6],
+    pub instances: *mut Instance,
+    pub double_sided: *mut u8,
+    pub len: usize,
+}
+
+// SAFETY: Each worker `wid` writes exclusively to its disjoint `[r0..r1)` row sub-slice.
+unsafe impl Sync for RebuildPtrs {}
+
+impl RebuildPtrs {
+    /// Borrow `[r0..r1)` as a disjoint [`Rows`] chunk.
+    ///
+    /// # Safety
+    /// Caller must ensure `r0 <= r1 <= self.len` and no other thread accesses `[r0..r1)`.
+    #[inline]
+    pub unsafe fn rows_mut(&self, r0: usize, r1: usize) -> Rows<'_> {
+        let count = r1 - r0;
+        // SAFETY: Upheld by caller.
+        unsafe {
+            Rows {
+                first: r0,
+                boxes: [
+                    core::slice::from_raw_parts_mut(self.boxes[0].add(r0), count),
+                    core::slice::from_raw_parts_mut(self.boxes[1].add(r0), count),
+                    core::slice::from_raw_parts_mut(self.boxes[2].add(r0), count),
+                    core::slice::from_raw_parts_mut(self.boxes[3].add(r0), count),
+                    core::slice::from_raw_parts_mut(self.boxes[4].add(r0), count),
+                    core::slice::from_raw_parts_mut(self.boxes[5].add(r0), count),
+                ],
+                instances: core::slice::from_raw_parts_mut(self.instances.add(r0), count),
+                double_sided: core::slice::from_raw_parts_mut(self.double_sided.add(r0), count),
+            }
+        }
+    }
+}
 
 /// Row count from which a full rebuild is split across scoped threads.
 /// Measured for 56k rows: 0.29 ms on one thread, 0.14 ms on eight.
@@ -39,6 +74,12 @@ pub struct InstanceTable {
     pub scene_id: u32,
     pub mesh_epoch: u64,
     pub graph_epoch: u64,
+    /// `graph_epoch` before the latest incremental [`InstanceTable::sync`].
+    pub prev_graph_epoch: u64,
+    /// True when the latest sync incrementally inspected `scene.graph.last_synced`.
+    pub incremental_move_sync: bool,
+    /// True when any slot in `scene.graph.last_synced` had `mesh.static_caster == true`.
+    pub moved_static_caster: bool,
     pub instanced_epoch: u64,
     /// Number of rows belonging to the `Mesh` column; rows `base_mesh_rows..` belong to [`InstancedMesh`].
     pub base_mesh_rows: usize,
@@ -82,6 +123,9 @@ impl InstanceTable {
             scene_id: 0,
             mesh_epoch: 0,
             graph_epoch: 0,
+            prev_graph_epoch: 0,
+            incremental_move_sync: false,
+            moved_static_caster: false,
             instanced_epoch: 0,
             base_mesh_rows: 0,
             instanced_meta: Vec::new(),
@@ -226,11 +270,14 @@ impl InstanceTable {
             self.instanced_epoch = 0;
             self.any_clustered = false;
             self.any_lod = false;
+            self.incremental_move_sync = false;
+            self.moved_static_caster = false;
             self.stamp(scene, 0);
             self.refreshed = 0;
             return 0;
         };
         let graph = &scene.graph;
+        let old_graph_epoch = self.graph_epoch;
         let same_rows = !self.force_rebuild
             && self.scene_id == scene.id.get()
             && self.len() == meshes.ids.len();
@@ -243,14 +290,24 @@ impl InstanceTable {
         };
         let edited = meshes.changed_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
-            (Some([]), Some(([], []))) if same_rows => 0,
+            (Some([]), Some(([], []))) if same_rows => {
+                self.prev_graph_epoch = old_graph_epoch;
+                self.incremental_move_sync = true;
+                self.moved_static_caster = false;
+                0
+            }
             (Some(slots), Some(edited_runs)) if same_rows => {
                 self.dirty.clear();
                 self.version = self.version.wrapping_add(1);
+                self.prev_graph_epoch = old_graph_epoch;
+                self.incremental_move_sync = true;
+                self.moved_static_caster = false;
                 self.refresh_incremental(meshes, edited_runs, slots, graph)
             }
             _ => {
                 self.version = self.version.wrapping_add(1);
+                self.incremental_move_sync = false;
+                self.moved_static_caster = false;
                 self.rebuild(meshes, &graph.worlds, &graph.inherited)
             }
         };
@@ -344,6 +401,8 @@ impl InstanceTable {
         self.instanced_epoch = inst_epoch;
         self.any_clustered = any_clustered;
         self.any_lod = any_lod;
+        self.incremental_move_sync = false;
+        self.moved_static_caster = false;
         self.stamp(scene, mesh_epoch);
         self.refreshed = total;
         total
@@ -429,6 +488,9 @@ impl InstanceTable {
             if row >= len {
                 continue;
             }
+            if meshes.values.get(row).is_some_and(|m| m.static_caster) {
+                self.moved_static_caster = true;
+            }
             let w = row >> 6;
             let bit = 1u64 << (row & 63);
             if (self.seen_words[w] & bit) != 0 {
@@ -486,9 +548,7 @@ impl InstanceTable {
         self.dirty.clear();
         self.rebuilds += 1;
         let workers = if rows >= PARALLEL_ROWS {
-            thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(8)
+            crate::workers::cpu_count().min(8)
         } else {
             1
         };
@@ -510,44 +570,41 @@ impl InstanceTable {
             return rows;
         }
         let chunk = rows.div_ceil(workers).max(1);
-        let mut boxes = [
-            self.cx.chunks_mut(chunk),
-            self.cy.chunks_mut(chunk),
-            self.cz.chunks_mut(chunk),
-            self.hx.chunks_mut(chunk),
-            self.hy.chunks_mut(chunk),
-            self.hz.chunks_mut(chunk),
-        ];
-        let instances = self.instances.chunks_mut(chunk);
-        let mut ds_chunks = self.double_sided.chunks_mut(chunk);
-        let mut chunk_flags = [(false, false); 8];
-        // A panicking worker propagates out of the scope: no rows are dropped silently.
-        thread::scope(|scope| {
-            for ((i, instances), flag_slot) in instances.enumerate().zip(chunk_flags.iter_mut()) {
-                let [cx, cy, cz, hx, hy, hz] = boxes.each_mut().map(Iterator::next);
-                let (Some(cx), Some(cy), Some(cz), Some(hx), Some(hy), Some(hz), Some(ds)) =
-                    (cx, cy, cz, hx, hy, hz, ds_chunks.next())
-                else {
-                    break;
-                };
-                let part = Rows {
-                    first: i * chunk,
-                    boxes: [cx, cy, cz, hx, hy, hz],
-                    instances,
-                    double_sided: ds,
-                };
-                scope.spawn(move || {
-                    *flag_slot = part.fill(meshes, worlds, inherited);
-                });
+        let active = rows.div_ceil(chunk).min(workers);
+        let ptrs = RebuildPtrs {
+            boxes: [
+                self.cx.as_mut_ptr(),
+                self.cy.as_mut_ptr(),
+                self.cz.as_mut_ptr(),
+                self.hx.as_mut_ptr(),
+                self.hy.as_mut_ptr(),
+                self.hz.as_mut_ptr(),
+            ],
+            instances: self.instances.as_mut_ptr(),
+            double_sided: self.double_sided.as_mut_ptr(),
+            len: rows,
+        };
+        let any_clustered = AtomicBool::new(false);
+        let any_lod = AtomicBool::new(false);
+        crate::workers::parallel_workers(active, |wid| {
+            let r0 = wid * chunk;
+            let r1 = (r0 + chunk).min(ptrs.len);
+            if r0 >= r1 {
+                return;
+            }
+            // SAFETY: `[r0..r1)` ranges are pairwise disjoint across `wid in 0..active`
+            // and lie within `0..ptrs.len`.
+            let part = unsafe { ptrs.rows_mut(r0, r1) };
+            let (c, l) = part.fill(meshes, worlds, inherited);
+            if c {
+                any_clustered.store(true, Ordering::Relaxed);
+            }
+            if l {
+                any_lod.store(true, Ordering::Relaxed);
             }
         });
-        let (mut any_clustered, mut any_lod) = (false, false);
-        for (c, l) in chunk_flags {
-            any_clustered |= c;
-            any_lod |= l;
-        }
-        self.any_clustered = any_clustered;
-        self.any_lod = any_lod;
+        self.any_clustered = any_clustered.load(Ordering::Relaxed);
+        self.any_lod = any_lod.load(Ordering::Relaxed);
         rows
     }
 }

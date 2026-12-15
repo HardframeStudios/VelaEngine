@@ -227,6 +227,8 @@ pub struct ClusterSlotBuffers {
     pub active_flat_tris: u32,
     pub active_dag_tiles: u32,
     pub active_dag_jobs: u32,
+    pub dag_jobs_digest: u64,
+    pub dag_jobs_uploaded_words: u32,
     pub has_late: bool,
 }
 
@@ -338,6 +340,8 @@ impl ClusterSlotBuffers {
             active_flat_tris: 0,
             active_dag_tiles: 0,
             active_dag_jobs: 0,
+            dag_jobs_digest: 0,
+            dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
         }
     }
@@ -371,6 +375,7 @@ impl ClusterSlotBuffers {
                 usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.dag_jobs_uploaded_words = u32::MAX;
             grew = true;
         }
         let max_q_entries = (max_bytes / 8) as u32;
@@ -499,6 +504,84 @@ impl ClusterSlotBuffers {
         }
         if grew {
             self.self_gen = self.self_gen.wrapping_add(1);
+        }
+    }
+
+    /// Release oversized (> 256 KiB) transient cluster/index/queue buffers on idle shadow slots.
+    pub fn shrink_to_idle(&mut self, device: &w::Device) {
+        let mut shrank = false;
+        if u64::from(self.indices_cap) * 4 > 256 * 1024 {
+            let init_idx = 4096u32;
+            self.indices_cap = init_idx;
+            self.indices_early = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela compacted idx early"),
+                size: u64::from(init_idx) * 4,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
+                mapped_at_creation: false,
+            });
+            if self.has_late {
+                self.indices_late = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela compacted idx late"),
+                    size: u64::from(init_idx) * 4,
+                    usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
+                    mapped_at_creation: false,
+                });
+            }
+            shrank = true;
+        }
+        if u64::from(self.vis_cap) * 16 > 256 * 1024 {
+            let init_vis = 64u32;
+            self.vis_cap = init_vis;
+            self.vis_early = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela vis early"),
+                size: u64::from(init_vis) * 16,
+                usage: w::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            if self.has_late {
+                self.vis_late = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela vis late"),
+                    size: u64::from(init_vis) * 16,
+                    usage: w::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+                self.reject_cap = init_vis;
+                self.reject_buf = device.create_buffer(&w::BufferDescriptor {
+                    label: Some("vela reject clusters"),
+                    size: u64::from(init_vis) * 4,
+                    usage: w::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+            }
+            shrank = true;
+        }
+        if (u64::from(self.dag_cand_cap)
+            + u64::from(self.dag_reject_cap)
+            + u64::from(self.dag_tile_reject_cap))
+            * 8
+            > 256 * 1024
+        {
+            self.dag_cand_cap = 128;
+            self.dag_reject_cap = 128;
+            self.dag_tile_reject_cap = 64;
+            self.dag_queues_buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela dag queues"),
+                size: 320 * 8,
+                usage: w::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            shrank = true;
+        }
+        if shrank {
+            self.self_gen = self.self_gen.wrapping_add(1);
+            self.cull_bg_early = None;
+            self.cull_bg_late = None;
+            self.dag_bg_early = None;
+            self.dag_bg_late = None;
+            self.compact_bg_early = None;
+            self.compact_bg_late = None;
+            self.virtual_bg_early = None;
+            self.virtual_bg_late = None;
         }
     }
 }

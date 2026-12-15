@@ -322,6 +322,9 @@ pub struct RenderList {
     /// When `true`, clustered meshes are routed directly to GPU cluster culling
     /// without running CPU `ClusterCull::run` or returning early on wholly-inside boxes.
     pub gpu_clusters: bool,
+    /// When `true`, GPU-only extraction skips copying 80-byte [`Instance`] records into
+    /// `self.instances`, leaving `self.rows` + `self.table.instances` as the source of truth.
+    pub skip_cpu_instances: bool,
     /// SphereCloud key to cloud batch index.
     pub cloud_groups: HashMap<usize, usize>,
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
@@ -332,10 +335,43 @@ impl RenderList {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Configure whether extraction skips copying 80-byte [`Instance`] structs into
+    /// `self.instances` (for GPU pipelines reading `self.rows()` + `self.table`).
+    #[inline]
+    pub fn with_skip_cpu_instances(mut self, skip: bool) -> Self {
+        self.skip_cpu_instances = skip;
+        self
+    }
+    /// Return the packed [`Instance`] for draw slot `draw_index`, transparently falling back
+    /// to `self.table.instances[self.rows[draw_index]]` when [`Self::skip_cpu_instances`] is set.
+    #[inline]
+    pub fn instance_at(&self, draw_index: usize) -> Option<&Instance> {
+        if !self.instances.is_empty() {
+            self.instances.get(draw_index)
+        } else {
+            let row = *self.rows.get(draw_index)? as usize;
+            self.table.instances.get(row)
+        }
+    }
     /// Retain exactly the draw streams for historical picking and software
     /// rendering, not extraction scratch space. A snapshot has no `rows` and no
     /// `table`, so the GPU renderers draw none of its meshes.
     pub fn snapshot(&self) -> Self {
+        let instances = if self.instances.is_empty() && !self.rows.is_empty() {
+            let mut out = Vec::with_capacity(self.rows.len());
+            for &r in &self.rows {
+                out.push(
+                    self.table
+                        .instances
+                        .get(r as usize)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            }
+            out
+        } else {
+            self.instances.clone()
+        };
         Self {
             scene_id: self.scene_id,
             graph_epoch: self.graph_epoch,
@@ -349,7 +385,7 @@ impl RenderList {
             lod_pixels: self.lod_pixels,
             eye: self.eye,
             parallel: self.parallel,
-            instances: self.instances.clone(),
+            instances,
             objects: self.objects.clone(),
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
@@ -583,20 +619,34 @@ impl RenderList {
                 }
             }
             self.stats.culled = self.stats.considered - self.visible.len();
-            self.instances
-                .resize(self.visible.len(), Instance::default());
+            if self.skip_cpu_instances {
+                self.instances.clear();
+            } else {
+                self.instances
+                    .resize(self.visible.len(), Instance::default());
+            }
             self.objects.resize(self.visible.len(), camera);
             self.rows.resize(self.visible.len(), 0);
             if self.partial.is_empty() {
                 if self.table.instanced_meta.is_empty() {
                     if let Some(meshes) = meshes_col {
-                        for &(batch, i) in &self.visible {
-                            let end = &mut self.batches[batch].instances.end;
-                            let dst = *end as usize;
-                            *end += 1;
-                            self.objects[dst] = meshes.ids[i];
-                            self.rows[dst] = i as u32;
-                            self.instances[dst] = self.table.instances[i];
+                        if self.skip_cpu_instances {
+                            for &(batch, i) in &self.visible {
+                                let end = &mut self.batches[batch].instances.end;
+                                let dst = *end as usize;
+                                *end += 1;
+                                self.objects[dst] = meshes.ids[i];
+                                self.rows[dst] = i as u32;
+                            }
+                        } else {
+                            for &(batch, i) in &self.visible {
+                                let end = &mut self.batches[batch].instances.end;
+                                let dst = *end as usize;
+                                *end += 1;
+                                self.objects[dst] = meshes.ids[i];
+                                self.rows[dst] = i as u32;
+                                self.instances[dst] = self.table.instances[i];
+                            }
                         }
                     }
                 } else {
@@ -667,7 +717,9 @@ impl RenderList {
             } as usize;
             self.objects[dst] = meshes.ids[i];
             self.rows[dst] = i as u32;
-            self.instances[dst] = self.table.instances[i];
+            if !self.skip_cpu_instances {
+                self.instances[dst] = self.table.instances[i];
+            }
         }
         for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
             b.instances.end = tail;

@@ -9,54 +9,22 @@
 use crate::simd::Slabs4;
 use glam::{Affine3A, Vec3, Vec3A, Vec4};
 
-/// Fast reciprocal `1.0 / d` using hardware estimate + Newton-Raphson refinement.
-///
-/// On `aarch64` uses NEON `vrecpeq_f32` + two `vrecpsq_f32` steps (~23-bit accuracy).
-/// On `x86_64` uses SSE `_mm_rcp_ss` + one Newton-Raphson step (~22-bit accuracy).
-/// Falls back to exact `1.0 / d` on other targets (including `wasm32`).
+/// Fast IEEE reciprocal `1.0 / d` (exact to 0.5 ULP and well-defined on `0.0`/`±inf`/subnormals).
 #[inline]
 pub fn rcp_nr_f32(d: f32) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64.
-        unsafe {
-            use core::arch::aarch64::{
-                vdupq_n_f32, vgetq_lane_f32, vmulq_f32, vrecpeq_f32, vrecpsq_f32,
-            };
-            let v = vdupq_n_f32(d);
-            let mut r = vrecpeq_f32(v);
-            r = vmulq_f32(r, vrecpsq_f32(v, r));
-            r = vmulq_f32(r, vrecpsq_f32(v, r));
-            vgetq_lane_f32::<0>(r)
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: SSE is mandatory on x86_64.
-        unsafe {
-            use core::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
-            let x = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(d)));
-            x * (2.0 - d * x)
-        }
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        1.0 / d
-    }
+    1.0 / d
 }
 
-/// Batched 4-wide hardware Newton-Raphson reciprocal `1.0 / d[i]`.
+/// Batched 4-wide IEEE hardware division `1.0 / d[i]`.
 #[inline]
 pub fn rcp_nr_x4(d: [f32; 4]) -> [f32; 4] {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on aarch64; `d` and `out` hold 4 contiguous floats.
         unsafe {
-            use core::arch::aarch64::{vld1q_f32, vmulq_f32, vrecpeq_f32, vrecpsq_f32, vst1q_f32};
+            use core::arch::aarch64::{vdivq_f32, vdupq_n_f32, vld1q_f32, vst1q_f32};
             let v = vld1q_f32(d.as_ptr());
-            let mut r = vrecpeq_f32(v);
-            r = vmulq_f32(r, vrecpsq_f32(v, r));
-            r = vmulq_f32(r, vrecpsq_f32(v, r));
+            let r = vdivq_f32(vdupq_n_f32(1.0), v);
             let mut out = [0.0_f32; 4];
             vst1q_f32(out.as_mut_ptr(), r);
             out
@@ -66,15 +34,11 @@ pub fn rcp_nr_x4(d: [f32; 4]) -> [f32; 4] {
     {
         // SAFETY: SSE2 is mandatory on x86_64; `d` and `out` hold 4 contiguous floats.
         unsafe {
-            use core::arch::x86_64::{
-                _mm_loadu_ps, _mm_mul_ps, _mm_rcp_ps, _mm_set1_ps, _mm_storeu_ps, _mm_sub_ps,
-            };
+            use core::arch::x86_64::{_mm_div_ps, _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps};
             let v = _mm_loadu_ps(d.as_ptr());
-            let r = _mm_rcp_ps(v);
-            let two = _mm_set1_ps(2.0);
-            let nr = _mm_mul_ps(r, _mm_sub_ps(two, _mm_mul_ps(v, r)));
+            let r = _mm_div_ps(_mm_set1_ps(1.0), v);
             let mut out = [0.0_f32; 4];
-            _mm_storeu_ps(out.as_mut_ptr(), nr);
+            _mm_storeu_ps(out.as_mut_ptr(), r);
             out
         }
     }
@@ -632,13 +596,17 @@ pub fn merge_spheres(a: BoundingSphere, b: BoundingSphere) -> BoundingSphere {
     let d = c2 - c1;
     let l2 = d.length_squared();
     let dr = big.radius - small.radius;
-    if l2 <= dr * dr {
+    let max_coord = c1.abs().max(c2.abs()).max_element();
+    let dr_safe = (dr * (1.0 - 4.0 * f32::EPSILON) - 2.0 * f32::EPSILON * max_coord).max(0.0);
+    if l2 == 0.0 || (dr > 0.0 && l2 <= dr_safe * dr_safe) {
         return big;
     }
     let l = l2.sqrt();
-    let new_r = 0.5 * (l + big.radius + small.radius) * (1.0 + 4.0 * f32::EPSILON);
-    let t = (l + small.radius - big.radius) * (0.5 * rcp_nr_f32(l));
-    BoundingSphere::new(c1 + d * t, new_r)
+    let t = (l + small.radius - big.radius) / (2.0 * l);
+    let c_new = c1 + d * t;
+    let new_r = 0.5 * (l + big.radius + small.radius) * (1.0 + 4.0 * f32::EPSILON)
+        + 2.0 * f32::EPSILON * c_new.abs().max_element();
+    BoundingSphere::new(c_new, new_r)
 }
 
 /// Normal cone and cone apex for division-free & `sqrt`-free cluster backface culling.

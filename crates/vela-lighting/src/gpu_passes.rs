@@ -33,20 +33,10 @@ use wgpu as w;
 pub fn shadow_pass_ts<'a>(
     timers: &'a mut Option<crate::gpu_timers::StageTimers>,
     idx: &mut usize,
-    total: usize,
+    _total: usize,
 ) -> Option<w::RenderPassTimestampWrites<'a>> {
-    let cur = *idx;
     *idx += 1;
-    let t = timers.as_mut()?;
-    if total == 1 {
-        t.render_writes(SLOT_SHADOWS)
-    } else if cur == 0 {
-        t.render_begin_only(SLOT_SHADOWS)
-    } else if cur + 1 == total {
-        t.render_end_only(SLOT_SHADOWS)
-    } else {
-        None
-    }
+    timers.as_mut()?.render_writes(SLOT_SHADOWS)
 }
 
 /// Emit all indexed instanced draws in a [`MeshStreamRef`]: shared buffers are
@@ -242,13 +232,16 @@ impl LitRenderer {
                                 self.culler.shadow_static_clusters[i].active_dag_tiles > 0;
                         }
                     }
-                    let movable_clusters =
-                        self.supports_gpu_cull && self.culler.shadow_movable_clusters[i].has_any();
-                    if !inputs.movable_streams[i].is_empty() || movable_clusters {
-                        total_passes += 1;
-                        any_shadow_clusters |= movable_clusters;
-                        any_shadow_dag |= self.supports_gpu_cull
-                            && self.culler.shadow_movable_clusters[i].active_dag_tiles > 0;
+                    let update_movable = (inputs.movable_update_mask & bit) != 0;
+                    if update_movable {
+                        let movable_clusters = self.supports_gpu_cull
+                            && self.culler.shadow_movable_clusters[i].has_any();
+                        if !inputs.movable_streams[i].is_empty() || movable_clusters {
+                            total_passes += 1;
+                            any_shadow_clusters |= movable_clusters;
+                            any_shadow_dag |= self.supports_gpu_cull
+                                && self.culler.shadow_movable_clusters[i].active_dag_tiles > 0;
+                        }
                     }
                 }
                 #[cfg(not(feature = "shadow-cache"))]
@@ -308,7 +301,9 @@ impl LitRenderer {
                             if (inputs.rebuild_static_mask & bit) != 0 {
                                 run(&self.culler.shadow_static_clusters[i]);
                             }
-                            run(&self.culler.shadow_movable_clusters[i]);
+                            if (inputs.movable_update_mask & bit) != 0 {
+                                run(&self.culler.shadow_movable_clusters[i]);
+                            }
                         }
                         #[cfg(not(feature = "shadow-cache"))]
                         run(&self.culler.shadow_combined_clusters[i]);
@@ -328,10 +323,12 @@ impl LitRenderer {
                                     &self.culler.shadow_static_clusters[i],
                                 );
                             }
-                            GpuClusterCuller::copy_cluster_dispatch(
-                                encoder,
-                                &self.culler.shadow_movable_clusters[i],
-                            );
+                            if (inputs.movable_update_mask & (1u8 << i)) != 0 {
+                                GpuClusterCuller::copy_cluster_dispatch(
+                                    encoder,
+                                    &self.culler.shadow_movable_clusters[i],
+                                );
+                            }
                         }
                         #[cfg(not(feature = "shadow-cache"))]
                         GpuClusterCuller::copy_cluster_dispatch(
@@ -347,27 +344,39 @@ impl LitRenderer {
                 }
             };
             {
+                let ts = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(SLOT_SHADOWS));
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster cull"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 run_stage(&mut cpass, 0);
             }
             copy_all(encoder);
             if any_shadow_dag {
                 {
+                    let ts = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_SHADOWS));
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting shadow dag groups"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts,
                     });
                     run_stage(&mut cpass, 1);
                 }
                 copy_all(encoder);
             }
             {
+                let ts = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(SLOT_SHADOWS));
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting shadow cluster compact"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 run_stage(&mut cpass, 2);
             }
@@ -384,9 +393,12 @@ impl LitRenderer {
                 let rebuild_static = (inputs.rebuild_static_mask & bit) != 0;
                 let static_clusters =
                     self.supports_gpu_cull && self.culler.shadow_static_clusters[i].has_any();
-                let movable_clusters =
-                    self.supports_gpu_cull && self.culler.shadow_movable_clusters[i].has_any();
-                let has_movable = !inputs.movable_streams[i].is_empty() || movable_clusters;
+                let update_movable = (inputs.movable_update_mask & bit) != 0;
+                let movable_clusters = update_movable
+                    && self.supports_gpu_cull
+                    && self.culler.shadow_movable_clusters[i].has_any();
+                let has_movable =
+                    update_movable && (!inputs.movable_streams[i].is_empty() || movable_clusters);
 
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
                 // and movable casters render into an independent array with `LoadOp::Clear(0.0)`.
@@ -578,7 +590,7 @@ impl LitRenderer {
             let ts0 = self
                 .timers
                 .as_mut()
-                .and_then(|t| t.compute_begin_only(SLOT_GTAO));
+                .and_then(|t| t.compute_writes(SLOT_GTAO));
             {
                 let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                     label: Some("vela-lighting gtao search"),
@@ -591,7 +603,7 @@ impl LitRenderer {
             let ts1 = self
                 .timers
                 .as_mut()
-                .and_then(|t| t.compute_end_only(SLOT_GTAO));
+                .and_then(|t| t.compute_writes(SLOT_GTAO));
             {
                 let fw_x = self.screen.width.div_ceil(8);
                 let fw_y = self.screen.height.div_ceil(8);

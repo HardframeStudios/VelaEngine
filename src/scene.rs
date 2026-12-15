@@ -128,6 +128,7 @@ pub struct Graph {
     pub removals: u64,
 }
 impl Graph {
+    #[inline]
     pub fn node(&self, id: Object) -> Option<&Node> {
         self.nodes
             .get(id.index())
@@ -136,6 +137,7 @@ impl Graph {
     /// Invariant: if a node is dirty its entire subtree is already queued.
     /// Traversing just the newly appended tail makes overlapping edits cheap.
     /// `id` and the handles below must be live: they index `nodes` directly.
+    #[inline]
     pub fn mark(&mut self, id: Object) {
         if self.nodes[id.index()].dirty {
             return;
@@ -300,9 +302,11 @@ impl Scene {
         self.graph.inherited.reserve(grow);
         self.graph.dirty.reserve(additional);
     }
+    #[inline]
     pub fn contains(&self, id: Object) -> bool {
         id.scene == self.id && self.graph.node(id).is_some()
     }
+    #[inline]
     pub fn node(&self, id: Object) -> Result<&Node, SceneError> {
         if id.scene == self.id
             && let Some(n) = self.graph.node(id)
@@ -495,14 +499,17 @@ impl Scene {
         self.graph.removals = self.graph.removals.wrapping_add(1);
         Ok(before - self.len)
     }
+    #[inline]
     pub fn transform(&self, id: Object) -> Result<&Transform, SceneError> {
         Ok(&self.node(id)?.local)
     }
+    #[inline]
     pub fn transform_mut(&mut self, id: Object) -> Result<&mut Transform, SceneError> {
         self.node(id)?;
         self.graph.mark(id);
         Ok(&mut self.graph.nodes[id.index()].local)
     }
+    #[inline]
     pub fn set_visible(&mut self, id: Object, visible: bool) -> Result<(), SceneError> {
         if self.node(id)?.visible != visible {
             self.graph.nodes[id.index()].visible = visible;
@@ -516,10 +523,12 @@ impl Scene {
         self.components.compact();
         self.graph.sync()
     }
+    #[inline]
     pub fn is_dirty(&self) -> bool {
         !self.graph.dirty.is_empty()
     }
     /// Returns `None` for stale, foreign or not-yet-updated objects.
+    #[inline]
     pub fn world_matrix(&self, id: Object) -> Option<Affine3A> {
         let n = self.node(id).ok()?;
         (!n.dirty).then(|| self.graph.worlds[id.index()])
@@ -539,6 +548,7 @@ impl Scene {
             .then(|| self.graph.worlds.get(idx))
             .flatten()
     }
+    #[inline]
     pub fn is_visible(&self, id: Object) -> bool {
         self.node(id)
             .is_ok_and(|n| !n.dirty && self.graph.inherited[id.index()] != 0)
@@ -554,9 +564,11 @@ impl Scene {
     pub fn take<T: 'static>(&mut self, id: Object) -> Option<T> {
         self.components.get_mut::<T>()?.remove(id)
     }
+    #[inline]
     pub fn get<T: 'static>(&self, id: Object) -> Option<&T> {
         self.components.get::<T>()?.get(id)
     }
+    #[inline]
     pub fn get_mut<T: 'static>(&mut self, id: Object) -> Option<&mut T> {
         self.components.get_mut::<T>()?.get_mut(id)
     }

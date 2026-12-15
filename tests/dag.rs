@@ -207,12 +207,12 @@ fn verify_dag_invariants(
                         "{name}: closed mesh had {open_edges} crack half-edges at dist {d} ({cut_c} clusters)"
                     );
                 }
-            } else if cut_c > 1 {
-                // Open terrain grid: interior cuts cannot introduce more open boundary edges than
-                // the original outer perimeter (simplifying outer perimeter only reduces or preserves it).
+            } else {
+                // Open terrain grid (including `cut_c == 1` root cut!): cuts cannot introduce more
+                // open boundary edges than the original outer perimeter.
                 assert!(
                     open_edges <= base_open,
-                    "{name}: interior cracks detected at dist {d}: {open_edges} open half-edges > base perimeter {base_open}"
+                    "{name}: interior cracks detected at dist {d} ({cut_c} clusters): {open_edges} open half-edges > base perimeter {base_open}"
                 );
             }
         }
@@ -412,5 +412,117 @@ fn large_world_floating_origin_eliminates_f32_jitter_and_invalidates_shadow_cach
         );
     }
 
+    Ok(())
+}
+
+/// Build a closed subdivided cube with strictly split hard-edge face normals per face.
+fn make_hard_edged_subdivided_cube(n: usize) -> Result<Geometry> {
+    let mut verts = Vec::with_capacity(6 * (n + 1) * (n + 1));
+    let mut idxs = Vec::with_capacity(6 * n * n * 6);
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (-Vec3::X, Vec3::Y, -Vec3::Z),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (-Vec3::Y, Vec3::Z, -Vec3::X),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (-Vec3::Z, Vec3::X, -Vec3::Y),
+    ];
+    for (normal, u_axis, v_axis) in faces {
+        let base = verts.len() as u32;
+        for iy in 0..=n {
+            let fv = (iy as f32 / n as f32) * 2.0 - 1.0;
+            for ix in 0..=n {
+                let fu = (ix as f32 / n as f32) * 2.0 - 1.0;
+                let p = normal + u_axis * fu + v_axis * fv;
+                verts.push(Vertex::new(p, normal));
+            }
+        }
+        let stride = (n + 1) as u32;
+        for iy in 0..n as u32 {
+            for ix in 0..n as u32 {
+                let a = base + iy * stride + ix;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                idxs.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+    }
+    Ok(Geometry::new(verts, idxs)?)
+}
+
+#[test]
+fn hard_edged_and_flat_shaded_meshes_remain_watertight_across_cuts() -> Result<()> {
+    // 1. Subdivided hard-edged cube (6 faces * 16x16 quads = 3,072 tris, split normals on all 12 edges).
+    let cube = make_hard_edged_subdivided_cube(16)?.virtualized(64)?;
+    verify_dag_invariants("hard_edged_cube_16", &cube, true)?;
+
+    // 2. Flat-shaded terrain (every triangle has unique unshared vertices + face normal).
+    let smooth = Geometry::surface(40, 40, |u, v| {
+        let (x, z) = ((u - 0.5) * 80.0, (v - 0.5) * 80.0);
+        let y = 4.0 * (x * 0.08).sin() * (z * 0.08).cos();
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?;
+    let sv = smooth.vertices();
+    let tris = smooth.indices().as_chunks::<3>().0;
+    let mut flat_verts = Vec::with_capacity(tris.len() * 3);
+    let mut flat_idxs = Vec::with_capacity(tris.len() * 3);
+    for &[a, b, c] in tris {
+        let p0 = Vec3::from(sv[a as usize].position);
+        let p1 = Vec3::from(sv[b as usize].position);
+        let p2 = Vec3::from(sv[c as usize].position);
+        let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y);
+        let base = flat_verts.len() as u32;
+        flat_verts.push(Vertex::new(p0, n));
+        flat_verts.push(Vertex::new(p1, n));
+        flat_verts.push(Vertex::new(p2, n));
+        flat_idxs.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    let flat_terrain = Geometry::new(flat_verts, flat_idxs)?.virtualized(64)?;
+    verify_dag_invariants("flat_shaded_terrain_40", &flat_terrain, true)?;
+    Ok(())
+}
+
+#[test]
+fn disconnected_foliage_cards_prune_with_honest_error_and_deterministic_meshlets() -> Result<()> {
+    // 320 disconnected leaf-card quads (640 tris) distributed inside a 4m tree crown volume.
+    let card_count = 320usize;
+    let mut verts = Vec::with_capacity(card_count * 4);
+    let mut idxs = Vec::with_capacity(card_count * 6);
+    for i in 0..card_count {
+        let fi = i as f32;
+        let angle = fi * 2.399_963_2;
+        let r = 0.4 + 1.6 * ((i % 19) as f32 / 18.0);
+        let y = ((i / 19) as f32 / 17.0) * 3.0;
+        let center = Vec3::new(angle.cos() * r, y, angle.sin() * r);
+        let u = Vec3::new(-angle.sin(), 0.25, angle.cos()).normalize() * 0.12;
+        let v = Vec3::new(0.15, 0.95, 0.2).normalize() * 0.14;
+        let n = u.cross(v).normalize_or(Vec3::Y);
+        let base = verts.len() as u32;
+        verts.push(Vertex::new(center - u - v, n));
+        verts.push(Vertex::new(center + u - v, n));
+        verts.push(Vertex::new(center + u + v, n));
+        verts.push(Vertex::new(center - u + v, n));
+        idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let crown_a = Geometry::new(verts.clone(), idxs.clone())?.virtualized(64)?;
+    let crown_b = Geometry::new(verts, idxs)?.virtualized(64)?;
+    verify_dag_invariants("foliage_cards_320", &crown_a, false)?;
+    let dag_a = crown_a.dag().context("crown_a dag")?;
+    let dag_b = crown_b.dag().context("crown_b dag")?;
+    assert!(
+        dag_a.max_child_error > 0.05,
+        "pruned foliage cards must record honest Hausdorff error (got {})",
+        dag_a.max_child_error
+    );
+    assert_eq!(
+        dag_a.leaf_clusters, dag_b.leaf_clusters,
+        "LOD-0 meshlet partitioning must be deterministic"
+    );
+    assert_eq!(
+        dag_a.groups.len(),
+        dag_b.groups.len(),
+        "DAG group hierarchy must be deterministic across repeated builds"
+    );
     Ok(())
 }

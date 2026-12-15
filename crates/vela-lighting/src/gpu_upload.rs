@@ -196,6 +196,10 @@ impl LitRenderer {
             lit.ground[3] = s.csm.texel_normal_bias;
             lit.shadow_tuning[0] = s.csm.receiver_depth_bias;
             lit.shadow_tuning[1] = s.csm.pcf_radius_texels;
+            let stride = self.shadow_stride as usize;
+            let total_bytes = count * stride;
+            let mut shadow_pack = [0u8; 4 * 256];
+            let pack_contiguous = total_bytes <= shadow_pack.len();
             for i in 0..count {
                 let sl = &cascades.slices[i];
                 let depth_span = (sl.max_z_ls - sl.min_z_ls).max(1.0);
@@ -213,11 +217,16 @@ impl LitRenderer {
                 let sv = ShadowViewUniform {
                     clip: sl.view_projection.to_cols_array_2d(),
                 };
-                queue.write_buffer(
-                    &self.shadow_uniform,
-                    (i as u32 * self.shadow_stride) as u64,
-                    bytemuck::bytes_of(&sv),
-                );
+                let bytes = bytemuck::bytes_of(&sv);
+                if pack_contiguous {
+                    let off = i * stride;
+                    shadow_pack[off..off + bytes.len()].copy_from_slice(bytes);
+                } else {
+                    queue.write_buffer(&self.shadow_uniform, (i * stride) as u64, bytes);
+                }
+            }
+            if pack_contiguous && total_bytes > 0 {
+                queue.write_buffer(&self.shadow_uniform, 0, &shadow_pack[..total_bytes]);
             }
         }
 

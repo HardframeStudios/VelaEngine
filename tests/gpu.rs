@@ -952,6 +952,31 @@ fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pool_repack_sizes_mixed_dag_and_flat_clusters_safely() -> Result<()> {
+    use vela::gpu::GeometryPool;
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let mut pool = GeometryPool::new(&device);
+    let dag_mesh = Geometry::sphere_geometry(2.0, 24, 16)?.virtualized(64)?;
+    let flat_mesh = Geometry::surface(44, 44, |u, v| {
+        Vertex::new(Vec3::new((u - 0.5) * 10.0, 0.0, (v - 0.5) * 10.0), Vec3::Y)
+    })?
+    .clustered(16)?;
+    pool.ensure(&device, &queue, &dag_mesh)?;
+    pool.ensure(&device, &queue, &flat_mesh)?;
+    assert!(pool.slot(dag_mesh.key()).is_some());
+    assert!(pool.slot(flat_mesh.key()).is_some());
+    assert!(pool.cluster_len <= pool.cluster_capacity);
+    assert!(pool.cluster_vert_len <= pool.cluster_vert_capacity);
+    assert!(pool.cluster_tri_len <= pool.cluster_tri_capacity);
+    queue.submit([]);
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
 #[cfg(feature = "lighting")]
 #[test]
 fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result<()> {

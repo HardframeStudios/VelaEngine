@@ -292,17 +292,13 @@ impl GardenDemo {
         if on && self.world.dag_groups == 0 {
             return self.rebuild_world(self.opts.scale, self.opts.lights);
         }
-        for plot in &self.world.plots {
-            let stems = plot
-                .plants
-                .iter()
-                .take_while(|p| p.sway > 0.)
-                .map(|p| p.parts[0]);
-            for id in [plot.tile, plot.rock].into_iter().chain(stems) {
-                if let Some(mesh) = self.world.scene.get_mut::<Mesh>(id) {
+        if let Some(meshes) = self.world.scene.components.get_mut::<Mesh>() {
+            for mesh in &mut meshes.values {
+                if mesh.geometry.clusters().is_some() {
                     mesh.use_clusters = on;
                 }
             }
+            meshes.epoch = meshes.epoch.wrapping_add(1);
         }
         self.world.virtualized = on;
         self.extractor.invalidate_static_shadows();
@@ -451,6 +447,7 @@ impl GardenDemo {
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
         self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
+        self.view.skip_cpu_instances = true;
         self.view.cluster_group =
             if !self.view.gpu_clusters && self.pipeline.renderer.occlusion.is_some() {
                 vela::clusters::OCCLUSION_GROUP
@@ -543,7 +540,7 @@ impl GardenDemo {
             sum.mean_ms,
             extract_ms,
             fmt_ms(tm.total_ms()),
-            self.view.instances().len(),
+            self.view.rows().len().max(self.view.instances().len()),
             st.considered,
             vela::simd::level().name(),
             st.refreshed,
@@ -616,7 +613,7 @@ impl GardenDemo {
         );
         let line2 = format!(
             "MESHES {}/{}  CULL {} sync {} up {}K  CPU TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
-            self.view.instances().len(),
+            self.view.rows().len().max(self.view.instances().len()),
             st.considered,
             vela::simd::level().name(),
             st.refreshed,

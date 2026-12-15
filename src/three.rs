@@ -223,7 +223,10 @@ impl Raycaster {
         for b in list.batches() {
             let geom = &b.geometry;
             for idx in b.instances.clone() {
-                let world = list.instances()[idx as usize].world();
+                let Some(inst) = list.instance_at(idx as usize) else {
+                    continue;
+                };
+                let world = inst.world();
                 let obj = list.objects()[idx as usize];
                 raycast_geometry(
                     geom,

@@ -36,6 +36,7 @@ pub mod store;
 pub mod streaming;
 pub mod three;
 pub mod view;
+pub mod workers;
 
 pub mod prelude {
     #[cfg(feature = "software")]

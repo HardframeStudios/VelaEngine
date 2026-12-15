@@ -414,7 +414,7 @@ pub fn build_auto_shadow_view(
     shadow_list
         .extract_casters_from_table(scene, table, light_world, proj, (near, far))
         .is_ok()
-        && !shadow_list.instances().is_empty()
+        && (!shadow_list.rows().is_empty() || !shadow_list.instances().is_empty())
 }
 
 /// The scene bind group of the main pipeline and the depth-only one of the

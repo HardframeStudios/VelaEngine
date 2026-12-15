@@ -63,7 +63,13 @@ pub fn groves(cluster: Option<u32>) -> Result<Vec<Mesh>> {
             [0.056, 0.121, 0.041],
             [0.095, 0.163, 0.03],
         ][i % 4];
-        meshes.push(group.mesh(col, cluster)?.with_shadows(false).as_static());
+        let mut mesh = group.mesh(col, None)?.with_shadows(false).as_static();
+        if let Some(size) = cluster
+            && mesh.geometry.indices().len() / 3 > size as usize
+        {
+            mesh = mesh.with_virtual_geometry(size)?;
+        }
+        meshes.push(mesh);
     }
     Ok(meshes)
 }
@@ -93,7 +99,7 @@ pub fn ridge_height(a: f32, t: f32) -> f32 {
     let peak = 34. + 9. * (a * 3.).sin() + 6. * (a * 9.).cos();
     -1.35 + peak * t * t * (3. - 2. * t) + relief * t
 }
-pub fn ridge() -> Result<Mesh> {
+pub fn ridge(cluster: Option<u32>) -> Result<Mesh> {
     let geom = Geometry::surface(1536, 96, |u, t| {
         let angle = u * TAU;
         let r = 152. + t * 81.;
@@ -103,7 +109,7 @@ pub fn ridge() -> Result<Mesh> {
         let n = (Vec3::Y - radial(angle) * slope - radial(angle + TAU * 0.25) * along).normalize();
         Vertex::new(radial(angle) * r + Vec3::Y * h, n)
     })?;
-    Ok(Mesh::new(
+    let mut mesh = Mesh::new(
         geom,
         Material {
             color: Vec3::new(0.073, 0.112, 0.093),
@@ -112,5 +118,11 @@ pub fn ridge() -> Result<Mesh> {
             metalness: 0.,
         },
     )
-    .with_shadows(false))
+    .with_shadows(false);
+    if let Some(size) = cluster
+        && mesh.geometry.indices().len() / 3 > size as usize
+    {
+        mesh = mesh.with_virtual_geometry(size)?;
+    }
+    Ok(mesh)
 }

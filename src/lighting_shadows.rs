@@ -1,0 +1,327 @@
+//! CSM shadow stream upload, cache-coherent far-cascade movable staggering, and GPU cluster/DAG
+//! slot preparation extracted from [`crate::lighting::LightingPipeline`].
+
+use super::{LightingPipeline, LightingSettings, SceneLightingExtractor, SunLight, csm, gpu};
+use crate::{
+    gpu::{BufferTooLarge, GeometryPool, Stream, wgpu as w},
+    view::RenderList,
+};
+
+/// Active shadow frame dispatch state computed in [`LightingPipeline::upload_csm_streams`].
+pub struct CsmFrameState {
+    pub count: usize,
+    pub caching: bool,
+    pub rebuild_mask: u8,
+    pub movable_update_mask: u8,
+}
+
+/// Bundled context for preparing all CSM shadow cluster & DAG slots in one frame.
+pub struct ShadowSlotPrepCtx<'a> {
+    pub device: &'a w::Device,
+    pub queue: &'a w::Queue,
+    pub pool_ref: gpu::GpuClusterPoolRef<'a>,
+    pub cascades: &'a csm::CascadeSet,
+    pub sun: SunLight,
+    pub state: CsmFrameState,
+    pub cluster_budget: u32,
+    pub shadow_budget: u32,
+}
+
+/// Bundled context for resolving CSM shadow cluster & DAG cuts.
+pub struct ShadowResolveCtx<'a> {
+    pub device: &'a w::Device,
+    pub queue: &'a w::Queue,
+    pub pool: &'a GeometryPool,
+    pub view: &'a RenderList,
+    pub cascades: &'a csm::CascadeSet,
+    pub sun: SunLight,
+}
+
+impl LightingPipeline {
+    /// Compute cache-coherent per-cascade movable update mask and upload active shadow streams.
+    pub fn upload_csm_streams(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &mut GeometryPool,
+        extracted: &mut SceneLightingExtractor,
+        settings: &LightingSettings,
+    ) -> Result<CsmFrameState, BufferTooLarge> {
+        self.shadow_frame_parity = self.shadow_frame_parity.wrapping_add(1);
+        let Some(cascades) = &extracted.cascades else {
+            self.movable_update_mask = 0;
+            return Ok(CsmFrameState {
+                count: 0,
+                caching: false,
+                rebuild_mask: 0,
+                movable_update_mask: 0,
+            });
+        };
+        let count = cascades.count.min(csm::MAX_CASCADES);
+        #[cfg(feature = "shadow-cache")]
+        let (caching, rebuild_mask, cadence, start_c) = (
+            extracted.cache_plan.caching_active,
+            extracted.cache_plan.rebuild_static_mask,
+            settings.cache.far_movable_cadence,
+            settings.cache.far_movable_start_cascade as usize,
+        );
+        #[cfg(not(feature = "shadow-cache"))]
+        let (caching, rebuild_mask, cadence, start_c) = (false, 0x0Fu8, 1u8, csm::MAX_CASCADES);
+
+        let target_resized = self.movable_target_gen != self.renderer.shadow_targets.generation
+            || settings.csm.shadow_size.max(1) != self.renderer.shadow_targets.size;
+        if !caching || target_resized {
+            self.movable_layer_valid = [false; csm::MAX_CASCADES];
+            self.movable_layer_nonempty = [false; csm::MAX_CASCADES];
+            self.movable_target_gen = self.renderer.shadow_targets.generation;
+        }
+
+        let mut movable_update_mask = 0u8;
+        let mut effective_movable_mask = 0u8;
+        for i in 0..count {
+            let bit = 1u8 << i;
+            if caching {
+                if (rebuild_mask & bit) != 0 {
+                    let list = &extracted.static_lists[i];
+                    self.static_streams[i].upload(
+                        device,
+                        queue,
+                        crate::gpu::StreamInput {
+                            rows: &list.rows,
+                            batches: &list.batches,
+                            clusters: &[],
+                            boxes: &[],
+                        },
+                        pool,
+                    )?;
+                }
+                let force = cadence <= 1
+                    || i < start_c
+                    || (rebuild_mask & bit) != 0
+                    || !self.movable_layer_valid[i];
+                let due = force
+                    || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);
+                if due {
+                    movable_update_mask |= bit;
+                    let list = &extracted.movable_lists[i];
+                    self.movable_streams[i].upload(
+                        device,
+                        queue,
+                        crate::gpu::StreamInput {
+                            rows: &list.rows,
+                            batches: &list.batches,
+                            clusters: &[],
+                            boxes: &[],
+                        },
+                        pool,
+                    )?;
+                    let nonempty = (extracted.movable_cascade_mask & bit) != 0;
+                    self.movable_layer_nonempty[i] = nonempty;
+                    if nonempty {
+                        effective_movable_mask |= bit;
+                    }
+                } else if self.movable_layer_nonempty[i] {
+                    effective_movable_mask |= bit;
+                }
+            } else {
+                movable_update_mask |= bit;
+                let list = &extracted.combined_lists[i];
+                self.combined_streams[i].upload(
+                    device,
+                    queue,
+                    crate::gpu::StreamInput {
+                        rows: &list.rows,
+                        batches: &list.batches,
+                        clusters: &[],
+                        boxes: &[],
+                    },
+                    pool,
+                )?;
+            }
+        }
+        if caching {
+            extracted.movable_cascade_mask = effective_movable_mask;
+        }
+        self.movable_update_mask = movable_update_mask;
+        Ok(CsmFrameState {
+            count,
+            caching,
+            rebuild_mask,
+            movable_update_mask,
+        })
+    }
+
+    /// Resolve per-cascade shadow cluster & DAG cuts using ortho texel-derived error hints.
+    pub fn resolve_csm_clusters(&mut self, ctx: ShadowResolveCtx<'_>, state: &CsmFrameState) {
+        let immediate = matches!(
+            ctx.pool.policy,
+            crate::streaming::StreamingPolicy::Immediate
+        );
+        let ds = &ctx.view.table.double_sided;
+        let shd_dir = -ctx.sun.direction.normalize_or_zero();
+        for i in 0..state.count {
+            let bit = 1u8 << i;
+            let shd_hint = crate::gpu::DagCameraHint {
+                eye: shd_dir,
+                lod_scale: 1.0
+                    / (ctx.cascades.slices[i].texel_size * csm::cascade_lod_texels(i)).max(1e-4),
+                is_ortho: true,
+                immediate,
+                instances: &ctx.view.table.instances,
+            };
+            if state.caching {
+                if (state.rebuild_mask & bit) != 0 {
+                    self.static_streams[i].resolve_clusters_with_camera(
+                        ctx.device,
+                        ctx.queue,
+                        ctx.pool,
+                        ds,
+                        Some(shd_hint),
+                    );
+                }
+                if (state.movable_update_mask & bit) != 0 {
+                    self.movable_streams[i].resolve_clusters_with_camera(
+                        ctx.device,
+                        ctx.queue,
+                        ctx.pool,
+                        ds,
+                        Some(shd_hint),
+                    );
+                }
+            } else {
+                self.combined_streams[i].resolve_clusters_with_camera(
+                    ctx.device,
+                    ctx.queue,
+                    ctx.pool,
+                    ds,
+                    Some(shd_hint),
+                );
+            }
+        }
+    }
+
+    /// Prepare active CSM GPU cluster & DAG culler slots, shrinking idle static/unused slots.
+    pub fn prepare_csm_gpu_slots(&mut self, ctx: ShadowSlotPrepCtx<'_>) {
+        for i in 0..csm::MAX_CASCADES {
+            self.renderer.culler.shadow_static_clusters[i].active_clusters = 0;
+            self.renderer.culler.shadow_static_clusters[i].active_flat_tris = 0;
+            self.renderer.culler.shadow_static_clusters[i].active_dag_tiles = 0;
+            self.renderer.culler.shadow_movable_clusters[i].active_clusters = 0;
+            self.renderer.culler.shadow_movable_clusters[i].active_flat_tris = 0;
+            self.renderer.culler.shadow_movable_clusters[i].active_dag_tiles = 0;
+            self.renderer.culler.shadow_combined_clusters[i].active_clusters = 0;
+            self.renderer.culler.shadow_combined_clusters[i].active_flat_tris = 0;
+            self.renderer.culler.shadow_combined_clusters[i].active_dag_tiles = 0;
+        }
+        let shd_size = [self.renderer.shadow_targets.size.max(1); 2];
+        let shd_dir = -ctx.sun.direction.normalize_or_zero();
+        for i in 0..ctx.state.count {
+            let bit = 1u8 << i;
+            let shd_cam = gpu::CullCamera {
+                clip: ctx.cascades.slices[i].view_projection,
+                view: glam::Mat4::IDENTITY,
+                proj: glam::Mat4::IDENTITY,
+                eye: shd_dir,
+                lod_scale: 1.0
+                    / (ctx.cascades.slices[i].texel_size * csm::cascade_lod_texels(i)).max(1e-4),
+                near: 0.0,
+                is_ortho: true,
+                size: shd_size,
+            };
+            if ctx.state.caching {
+                self.renderer.culler.shadow_combined_clusters[i].shrink_to_idle(ctx.device);
+                if (ctx.state.rebuild_mask & bit) != 0 {
+                    prepare_one_shadow_slot(
+                        &mut self.renderer.culler.shadow_static_clusters[i],
+                        &self.static_streams[i],
+                        &self.renderer.culler.layouts,
+                        &self.renderer.culler.stats_buf,
+                        &self.renderer.culler.fallback_pyramid,
+                        &ctx,
+                        shd_cam,
+                    );
+                } else {
+                    self.renderer.culler.shadow_static_clusters[i].shrink_to_idle(ctx.device);
+                }
+                if (ctx.state.movable_update_mask & bit) != 0 {
+                    prepare_one_shadow_slot(
+                        &mut self.renderer.culler.shadow_movable_clusters[i],
+                        &self.movable_streams[i],
+                        &self.renderer.culler.layouts,
+                        &self.renderer.culler.stats_buf,
+                        &self.renderer.culler.fallback_pyramid,
+                        &ctx,
+                        shd_cam,
+                    );
+                }
+            } else {
+                self.renderer.culler.shadow_static_clusters[i].shrink_to_idle(ctx.device);
+                self.renderer.culler.shadow_movable_clusters[i].shrink_to_idle(ctx.device);
+                prepare_one_shadow_slot(
+                    &mut self.renderer.culler.shadow_combined_clusters[i],
+                    &self.combined_streams[i],
+                    &self.renderer.culler.layouts,
+                    &self.renderer.culler.stats_buf,
+                    &self.renderer.culler.fallback_pyramid,
+                    &ctx,
+                    shd_cam,
+                );
+            }
+        }
+    }
+}
+
+/// Prepare one shadow cascade slot's flat clusters and virtual DAG tiles.
+pub fn prepare_one_shadow_slot(
+    slot: &mut gpu::ClusterSlotBuffers,
+    stream: &Stream,
+    layouts: &gpu::CullLayouts,
+    stats_buf: &w::Buffer,
+    fallback_pyramid: &w::TextureView,
+    ctx: &ShadowSlotPrepCtx<'_>,
+    shd_cam: gpu::CullCamera,
+) {
+    if stream.total_gpu_clusters > 0 {
+        gpu::GpuClusterCuller::prepare_cluster_slot(
+            slot,
+            ctx.device,
+            ctx.queue,
+            gpu::ClusterSlotPrepare {
+                layouts,
+                stats_buf,
+                fallback_pyramid,
+                pool: ctx.pool_ref,
+                jobs: gpu::GpuClusterJobsRef {
+                    jobs: &stream.cluster_jobs,
+                    total_clusters: stream.total_gpu_clusters,
+                    total_tris: stream.total_gpu_tris,
+                },
+                cam: shd_cam,
+                pyramid: None,
+                record_stats: false,
+            },
+        );
+    }
+    if stream.total_dag_tiles > 0 {
+        gpu::prepare_dag_slot(
+            slot,
+            ctx.device,
+            ctx.queue,
+            gpu::DagSlotPrepare {
+                layouts,
+                fallback_pyramid,
+                pool: ctx.pool_ref,
+                jobs: gpu::GpuDagJobsRef {
+                    jobs: &stream.dag_jobs,
+                    total_tiles: stream.total_dag_tiles,
+                    total_groups: stream.total_dag_groups,
+                    max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
+                    max_cut_tris: stream.max_dag_cut_tris.min(ctx.shadow_budget),
+                },
+                cam: shd_cam,
+                pyramid: None,
+                record_stats: false,
+            },
+        );
+    }
+}

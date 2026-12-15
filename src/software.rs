@@ -329,7 +329,10 @@ impl Depth {
                 batch.instances.end
             };
             let tris = batch.geometry.indices().as_chunks::<3>().0;
-            for instance in &list.instances()[batch.instances.start as usize..whole_end as usize] {
+            for draw_idx in batch.instances.start as usize..whole_end as usize {
+                let Some(instance) = list.instance_at(draw_idx) else {
+                    continue;
+                };
                 transform_vertices(&mut self.vertices, &batch.geometry, instance.world(), vp);
                 for t in tris {
                     let tri = t.map(|i| self.vertices[i as usize]);
@@ -344,12 +347,11 @@ impl Depth {
         }
         if has_cpu_clusters {
             let batches = list.batches();
-            let instances = list.instances();
             let mut cached = (u32::MAX, u32::MAX);
             for run in &list.clusters {
                 let (Some(batch), Some(instance)) = (
                     batches.get(run.batch as usize),
-                    instances.get(run.instance as usize),
+                    list.instance_at(run.instance as usize),
                 ) else {
                     continue;
                 };

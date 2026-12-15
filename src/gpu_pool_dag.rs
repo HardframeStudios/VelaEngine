@@ -487,6 +487,14 @@ impl GeometryPool {
                                             let prio = (w & 0xFFFF) as u16;
                                             let lod = asset.dag.groups[gid].lod_level;
                                             reqs.push((lod, prio, ai, gid));
+                                        } else {
+                                            // Clear expired non-resident request stamp so 15-bit
+                                            // `frame_stamp` wrap-around cannot starve future `atomicMax` writes.
+                                            queue.write_buffer(
+                                                &self.group_residency,
+                                                u64::from(asset.residency_offset + gid as u32) * 4,
+                                                &[0u8; 4],
+                                            );
                                         }
                                     }
                                 }

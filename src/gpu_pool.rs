@@ -480,20 +480,27 @@ impl GeometryPool {
     ) -> Result<(), BufferTooLarge> {
         let v_len = g.vertices().len() as u64;
         let i_len = g.indices().len() as u64;
+        let limit = Self::storage_limit(device);
         let base_vertex = Self::alloc_range(
             &mut self.free_vertices,
             &mut self.vertex_len,
             self.vertex_capacity,
             v_len,
         )
-        .unwrap_or(self.vertex_len);
+        .ok_or(BufferTooLarge {
+            required: (self.vertex_len + v_len) * Self::VERTEX_BYTES,
+            limit,
+        })?;
         let first_index = Self::alloc_range(
             &mut self.free_indices,
             &mut self.index_len,
             self.index_capacity,
             i_len,
         )
-        .unwrap_or(self.index_len);
+        .ok_or(BufferTooLarge {
+            required: (self.index_len + i_len) * 4,
+            limit,
+        })?;
 
         queue.write_buffer(
             &self.vertices,
@@ -515,27 +522,9 @@ impl GeometryPool {
             let cn = clusters.gpu_clusters.len() as u64;
             let cvn = clusters.local_verts.len() as u64;
             let ctn = clusters.local_tris.len() as u64;
-            let co = Self::alloc_range(
-                &mut self.free_clusters,
-                &mut self.cluster_len,
-                self.cluster_capacity,
-                cn,
-            )
-            .unwrap_or(self.cluster_len);
-            let cvo = Self::alloc_range(
-                &mut self.free_cluster_verts,
-                &mut self.cluster_vert_len,
-                self.cluster_vert_capacity,
-                cvn,
-            )
-            .unwrap_or(self.cluster_vert_len);
-            let cto = Self::alloc_range(
-                &mut self.free_cluster_tris,
-                &mut self.cluster_tri_len,
-                self.cluster_tri_capacity,
-                ctn,
-            )
-            .unwrap_or(self.cluster_tri_len);
+            let co = self.alloc_cluster_range(device, queue, cn)?;
+            let cvo = self.alloc_cluster_vert_range(device, queue, cvn)?;
+            let cto = self.alloc_cluster_tri_range(device, queue, ctn)?;
 
             self.scratch_meta.clear();
             self.scratch_meta.reserve(clusters.gpu_clusters.len());
@@ -628,12 +617,29 @@ impl GeometryPool {
         for g in &live {
             need[0] += g.vertices().len() as u64;
             need[1] += g.indices().len() as u64;
-            if let Some(c) = g.clusters()
-                && c.dag.is_none()
-            {
-                need[2] += c.gpu_clusters.len() as u64;
-                need[3] += c.local_verts.len() as u64;
-                need[4] += c.local_tris.len() as u64;
+            if let Some(c) = g.clusters() {
+                if let Some(dag) = &c.dag {
+                    match self.policy {
+                        StreamingPolicy::Immediate => {
+                            for grp in &dag.groups {
+                                need[2] += u64::from(grp.cluster_count);
+                                need[3] += u64::from(grp.vert_word_count);
+                                need[4] += u64::from(grp.tri_count);
+                            }
+                        }
+                        StreamingPolicy::Budgeted { .. } => {
+                            if let Some(root) = dag.groups.first() {
+                                need[2] += u64::from(root.cluster_count);
+                                need[3] += u64::from(root.vert_word_count);
+                                need[4] += u64::from(root.tri_count);
+                            }
+                        }
+                    }
+                } else {
+                    need[2] += c.gpu_clusters.len() as u64;
+                    need[3] += c.local_verts.len() as u64;
+                    need[4] += c.local_tris.len() as u64;
+                }
             }
         }
         let limit = Self::storage_limit(device);

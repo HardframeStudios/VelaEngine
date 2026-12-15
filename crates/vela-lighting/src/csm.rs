@@ -28,6 +28,8 @@ pub struct CascadeConfig {
     pub receiver_depth_bias: f32,
     /// Filter width multiplier in shadow texels (`<= 1.15`: 4-tap 3x3 tent, `> 1.15`: 9-tap 5x5 tent).
     pub pcf_radius_texels: f32,
+    /// Minimum caster world extent (in cascade texels) required in far cascades (`c >= 2`).
+    pub min_far_caster_texels: f32,
 }
 
 impl Default for CascadeConfig {
@@ -43,8 +45,15 @@ impl Default for CascadeConfig {
             texel_normal_bias: 1.35,
             receiver_depth_bias: 1.5,
             pcf_radius_texels: 1.4,
+            min_far_caster_texels: 0.5,
         }
     }
+}
+
+/// Shadow LOD error threshold in cascade texels, scaling smoothly within the 5x5 PCF tent footprint.
+#[inline]
+pub fn cascade_lod_texels(cascade_idx: usize) -> f32 {
+    1.5 + 0.5 * (cascade_idx as f32)
 }
 
 /// One fitted, texel-snapped directional shadow cascade slice.

@@ -236,7 +236,17 @@ pub fn prepare_dag_slot(
         jobs.max_cut_clusters,
         jobs.total_tiles,
     );
-    queue.write_buffer(&slot.dag_jobs_buf, 0, bytemuck::cast_slice(jobs.jobs));
+    let job_words: &[u64] = bytemuck::cast_slice(jobs.jobs);
+    let mut digest = 0xCBF2_9CE4_8422_2325_u64 ^ (job_words.len() as u64);
+    for &word in job_words {
+        digest = (digest ^ word).wrapping_mul(0x0100_0000_01B3);
+    }
+    let word_len = job_words.len() as u32;
+    if digest != slot.dag_jobs_digest || word_len != slot.dag_jobs_uploaded_words {
+        queue.write_buffer(&slot.dag_jobs_buf, 0, bytemuck::cast_slice(jobs.jobs));
+        slot.dag_jobs_digest = digest;
+        slot.dag_jobs_uploaded_words = word_len;
+    }
 
     let planes = frustum_planes(cam.clip);
     let test_hiz = pyramid.is_some();

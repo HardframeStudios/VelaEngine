@@ -108,7 +108,9 @@ impl RenderList {
                     .map_or(fallback, |&(id, _)| id)
             };
             self.rows[dst] = i as u32;
-            self.instances[dst] = self.table.instances[i];
+            if !self.skip_cpu_instances {
+                self.instances[dst] = self.table.instances[i];
+            }
         }
     }
 
@@ -148,7 +150,9 @@ impl RenderList {
                     .map_or(fallback, |&(id, _)| id)
             };
             self.rows[dst] = i as u32;
-            self.instances[dst] = self.table.instances[i];
+            if !self.skip_cpu_instances {
+                self.instances[dst] = self.table.instances[i];
+            }
         }
         for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
             b.instances.end = tail;
@@ -416,8 +420,12 @@ impl RenderList {
             slot: 0,
             generation: 0,
         };
-        self.instances
-            .resize(self.visible.len(), Instance::default());
+        if self.skip_cpu_instances {
+            self.instances.clear();
+        } else {
+            self.instances
+                .resize(self.visible.len(), Instance::default());
+        }
         self.objects.resize(self.visible.len(), fallback);
         self.rows.resize(self.visible.len(), 0);
         for &(batch, i) in &self.visible {
@@ -435,7 +443,9 @@ impl RenderList {
                     .map_or(fallback, |&(id, _)| id)
             };
             self.rows[dst] = i as u32;
-            self.instances[dst] = table.instances[i];
+            if !self.skip_cpu_instances {
+                self.instances[dst] = table.instances[i];
+            }
         }
         Ok(())
     }

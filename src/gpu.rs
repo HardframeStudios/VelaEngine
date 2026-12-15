@@ -2,8 +2,9 @@
 //! main pass and presentation. No polling or CPU readback in the render path.
 use crate::{
     geometry::Vertex,
-    view::{Batch, ClusterDraw, RenderList, ViewError},
+    view::{Batch, ClusterDraw, Instance, RenderList, ViewError},
 };
+use glam::Vec3;
 use std::ops::Range;
 pub use wgpu;
 use wgpu as w;
@@ -85,6 +86,49 @@ impl<'a> From<&'a RenderList> for StreamInput<'a> {
             boxes: &list.cluster_boxes,
         }
     }
+}
+
+/// Camera LOD hint for tight conservative [`Stream::resolve_clusters_with_camera`] DAG buffer sizing.
+#[derive(Clone, Copy)]
+pub struct DagCameraHint<'a> {
+    pub eye: Vec3,
+    pub lod_scale: f32,
+    pub is_ortho: bool,
+    pub immediate: bool,
+    pub instances: &'a [Instance],
+}
+
+/// Conservative upper bound on the maximum singular value of an [`Instance`]'s 3×3 transform,
+/// matching `dag_cull.wesl::instance_stretch`.
+#[inline]
+pub fn instance_stretch(inst: &Instance) -> f32 {
+    let [a, b, c] = inst.rows;
+    let col_x = Vec3::new(a[0], b[0], c[0]);
+    let col_y = Vec3::new(a[1], b[1], c[1]);
+    let col_z = Vec3::new(a[2], b[2], c[2]);
+    let xx = col_x.dot(col_x);
+    let yy = col_y.dot(col_y);
+    let zz = col_z.dot(col_z);
+    let xy = col_x.dot(col_y).abs();
+    let xz = col_x.dot(col_z).abs();
+    let yz = col_y.dot(col_z).abs();
+    (xx + xy + xz)
+        .max(xy + yy + yz)
+        .max(xz + yz + zz)
+        .min(xx + yy + zz)
+        .max(0.0)
+        .sqrt()
+}
+
+/// Transform a local point by a packed [`Instance`].
+#[inline]
+pub fn transform_instance_point(inst: &Instance, p: Vec3) -> Vec3 {
+    let [a, b, c] = inst.rows;
+    Vec3::new(
+        a[0] * p.x + a[1] * p.y + a[2] * p.z + a[3],
+        b[0] * p.x + b[1] * p.y + b[2] * p.z + b[3],
+        c[0] * p.x + c[1] * p.y + c[2] * p.z + c[3],
+    )
 }
 
 /// One view's draw calls and its row stream: a `u32` instance row per drawn instance.
@@ -246,6 +290,19 @@ impl Stream {
         pool: &GeometryPool,
         double_sided: &[u8],
     ) {
+        self.resolve_clusters_with_camera(device, queue, pool, double_sided, None);
+    }
+    /// Like [`Stream::resolve_clusters_with`], using an optional [`DagCameraHint`] to bound
+    /// `max_dag_cut_clusters` and `max_dag_cut_tris` tightly to the view's error band instead
+    /// of worst-case all-leaves sums.
+    pub fn resolve_clusters_with_camera(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &GeometryPool,
+        double_sided: &[u8],
+        cam: Option<DagCameraHint<'_>>,
+    ) {
         self.args.clear();
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
@@ -261,6 +318,8 @@ impl Stream {
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
             self.dag_jobs.reserve(self.clustered_instances.len() * 2);
+            let mut cached_key = usize::MAX;
+            let mut cached_data: Option<std::sync::Arc<crate::geometry::Data>> = None;
             for &(key, row) in &self.clustered_instances {
                 let Some(slot) = pool.slot(key) else {
                     continue;
@@ -271,12 +330,44 @@ impl Stream {
                     self.total_dag_tiles = self.total_dag_tiles.saturating_add(slot.dag_tile_count);
                     self.total_dag_groups =
                         self.total_dag_groups.saturating_add(slot.dag_group_count);
-                    self.max_dag_cut_clusters = self
-                        .max_dag_cut_clusters
-                        .saturating_add(slot.dag_leaf_clusters.max(1));
-                    self.max_dag_cut_tris = self
-                        .max_dag_cut_tris
-                        .saturating_add(slot.dag_leaf_tris.max(1));
+                    let (ub_c, ub_t) = if let Some(hint) = cam
+                        && hint.lod_scale > 0.0
+                        && let Some(inst) = hint.instances.get(row as usize)
+                    {
+                        if key != cached_key {
+                            cached_key = key;
+                            cached_data = slot.owner.upgrade();
+                        }
+                        if let Some(dag) = cached_data
+                            .as_ref()
+                            .and_then(|d| d.clusters.as_ref())
+                            .and_then(|c| c.dag.as_ref())
+                            && let Some(root) = dag.groups.first()
+                        {
+                            let stretch = instance_stretch(inst).max(1e-6);
+                            let inv_sl = 1.0 / (stretch * hint.lod_scale);
+                            if hint.is_ortho {
+                                dag.upper_bound_cut(0.98 * inv_sl, 1.02 * inv_sl, hint.immediate)
+                            } else {
+                                let wc = transform_instance_point(inst, root.sphere.center_vec());
+                                let wr = root.sphere.radius * stretch * 1.02;
+                                let d = wc.distance(hint.eye);
+                                let d_min = (d - wr).max(0.0);
+                                let d_max = d + 2.0 * wr;
+                                dag.upper_bound_cut(
+                                    d_min * 0.98 * inv_sl,
+                                    d_max * 1.02 * inv_sl,
+                                    hint.immediate,
+                                )
+                            }
+                        } else {
+                            (slot.dag_leaf_clusters.max(1), slot.dag_leaf_tris.max(1))
+                        }
+                    } else {
+                        (slot.dag_leaf_clusters.max(1), slot.dag_leaf_tris.max(1))
+                    };
+                    self.max_dag_cut_clusters = self.max_dag_cut_clusters.saturating_add(ub_c);
+                    self.max_dag_cut_tris = self.max_dag_cut_tris.saturating_add(ub_t);
                     self.dag_jobs.push([
                         row,
                         slot.dag_tile_offset,

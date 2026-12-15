@@ -27,9 +27,7 @@ pub fn weld_positions(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>
     if nv < 32_768 {
         return weld_positions_small(vertices, lattice);
     }
-    let workers = thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8);
+    let workers = crate::workers::cpu_count();
     if workers <= 1 {
         return weld_positions_small(vertices, lattice);
     }
@@ -200,9 +198,7 @@ pub fn detect_open_border_verts(
     if total_tris < 16_384 {
         return detect_open_border_small(clusters, pos_remap, canon_count, total_tris);
     }
-    let workers = thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8);
+    let workers = crate::workers::cpu_count();
     if workers <= 1 || clusters.len() < workers {
         return detect_open_border_small(clusters, pos_remap, canon_count, total_tris);
     }

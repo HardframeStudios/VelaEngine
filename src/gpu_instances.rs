@@ -48,6 +48,14 @@ impl InstanceScatterState {
     pub const HEADER_BYTES: u64 = 16;
     pub const ITEM_BYTES: u64 = size_of::<GpuScatterItem>() as u64;
 
+    /// Exact 16-byte-aligned SoA staging byte size for `count` scattered instances:
+    /// `16 B header + align16(4 * count) row indices + 80 * count instances`.
+    #[inline]
+    pub fn staged_bytes(count: u32) -> u64 {
+        let row_vec4s = u64::from(count).div_ceil(4);
+        Self::HEADER_BYTES + row_vec4s * 16 + u64::from(count) * size_of::<Instance>() as u64
+    }
+
     pub fn new(device: &w::Device) -> Self {
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("vela instance scatter"),
@@ -100,9 +108,7 @@ impl InstanceScatterState {
             staging_capacity: initial_cap,
             bg: None,
             bound_dst_gen: u64::MAX,
-            scratch: Vec::with_capacity(
-                Self::HEADER_BYTES as usize + initial_cap as usize * Self::ITEM_BYTES as usize,
-            ),
+            scratch: Vec::with_capacity(Self::staged_bytes(initial_cap) as usize),
             pending_count: 0,
         }
     }
@@ -110,7 +116,7 @@ impl InstanceScatterState {
     pub fn create_staging(device: &w::Device, capacity: u32) -> w::Buffer {
         device.create_buffer(&w::BufferDescriptor {
             label: Some("vela instance scatter staging"),
-            size: Self::HEADER_BYTES + u64::from(capacity.max(1)) * Self::ITEM_BYTES,
+            size: Self::staged_bytes(capacity.max(1)),
             usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -136,6 +142,8 @@ pub struct InstanceBuffer {
     /// Sorted dirty rows and coalesced runs: upload scratch.
     pub rows: Vec<u32>,
     pub runs: Vec<(u32, u32)>,
+    /// Retained `(start_idx, end_idx)` ranges into `self.rows` scheduled for GPU scatter.
+    pub scatter_ranges: Vec<(usize, usize)>,
     /// Lazy GPU scatter state used by [`InstanceBuffer::upload_scattered`] + [`InstanceBuffer::flush_scatter`].
     pub scatter: Option<InstanceScatterState>,
 }
@@ -155,6 +163,7 @@ impl InstanceBuffer {
             uploaded_bytes: 0,
             rows: Vec::with_capacity(1024),
             runs: Vec::with_capacity(64),
+            scatter_ranges: Vec::with_capacity(64),
             scatter: None,
         }
     }
@@ -289,9 +298,81 @@ impl InstanceBuffer {
         Ok(())
     }
 
+    /// Pack SoA scatter staging payload directly into a write-only mapped `wgpu` staging view.
+    pub fn write_scatter_payload_view(
+        view: &mut w::QueueWriteBufferView,
+        rows: &[u32],
+        scatter_ranges: &[(usize, usize)],
+        instances: &[Instance],
+        scatter_rows: u32,
+    ) {
+        let row_vec4s = scatter_rows.div_ceil(4);
+        let inst_vec4_offset = 1u32 + row_vec4s;
+        let row_bytes_padded = row_vec4s as usize * 16;
+        let inst_byte_offset = 16 + row_bytes_padded;
+        let header = [scatter_rows, inst_vec4_offset, 0, 0];
+        view.slice(..16)
+            .copy_from_slice(bytemuck::bytes_of(&header));
+        let used_row_bytes = scatter_rows as usize * 4;
+        if used_row_bytes < row_bytes_padded {
+            let zeros = [0u8; 16];
+            let pad = row_bytes_padded - used_row_bytes;
+            view.slice(16 + used_row_bytes..inst_byte_offset)
+                .copy_from_slice(&zeros[..pad]);
+        }
+        let mut row_dst = 16usize;
+        let mut inst_dst = inst_byte_offset;
+        for &(r0, r1) in scatter_ranges {
+            for &row in &rows[r0..r1] {
+                if let Some(inst) = instances.get(row as usize) {
+                    view.slice(row_dst..row_dst + 4)
+                        .copy_from_slice(&row.to_ne_bytes());
+                    row_dst += 4;
+                    view.slice(inst_dst..inst_dst + 80)
+                        .copy_from_slice(bytemuck::bytes_of(inst));
+                    inst_dst += 80;
+                }
+            }
+        }
+    }
+
+    /// Pack SoA scatter staging payload (`header`, `row` indices, `Instance` records) into `dst`.
+    pub fn write_scatter_payload(
+        dst: &mut [u8],
+        rows: &[u32],
+        scatter_ranges: &[(usize, usize)],
+        instances: &[Instance],
+        scatter_rows: u32,
+    ) {
+        let row_vec4s = scatter_rows.div_ceil(4);
+        let inst_vec4_offset = 1u32 + row_vec4s;
+        let row_bytes_padded = row_vec4s as usize * 16;
+        let inst_byte_offset = 16 + row_bytes_padded;
+        let header = [scatter_rows, inst_vec4_offset, 0, 0];
+        dst[..16].copy_from_slice(bytemuck::bytes_of(&header));
+        // Zero any 0..3 trailing padding lanes at the end of the packed `u32` row section.
+        let used_row_bytes = scatter_rows as usize * 4;
+        if used_row_bytes < row_bytes_padded {
+            dst[16 + used_row_bytes..inst_byte_offset].fill(0);
+        }
+        let mut row_dst = 16usize;
+        let mut inst_dst = inst_byte_offset;
+        for &(r0, r1) in scatter_ranges {
+            for &row in &rows[r0..r1] {
+                if let Some(inst) = instances.get(row as usize) {
+                    dst[row_dst..row_dst + 4].copy_from_slice(&row.to_ne_bytes());
+                    row_dst += 4;
+                    dst[inst_dst..inst_dst + 80].copy_from_slice(bytemuck::bytes_of(inst));
+                    inst_dst += 80;
+                }
+            }
+        }
+    }
+
     /// Hybrid upload for > [`MAX_UPLOAD_RUNS`] sparse runs: contiguous runs >= [`LARGE_RUN_ROWS`]
-    /// go through direct `queue.write_buffer`, while remaining scattered dirty rows are packed
-    /// into one staging buffer and scattered via one GPU compute dispatch.
+    /// go through direct `queue.write_buffer`, while remaining scattered dirty rows are written
+    /// directly into the staging belt via `queue.write_buffer_with` (falling back to `scratch`)
+    /// in compact 84 B/row SoA layout and scattered via one GPU compute dispatch.
     pub fn upload_hybrid_scatter(
         &mut self,
         device: &w::Device,
@@ -302,20 +383,13 @@ impl InstanceBuffer {
         let mut scatter_rows = 0u32;
         let mut row_cursor = 0usize;
         let n_rows = self.rows.len();
-
-        let scatter = self
-            .scatter
-            .get_or_insert_with(|| InstanceScatterState::new(device));
-        scatter.scratch.clear();
-        // Reserve 16-byte header `[scatter_count, 0, 0, 0]`, patched once all items are packed.
-        scatter.scratch.extend_from_slice(&[0u8; 16]);
+        self.scatter_ranges.clear();
 
         for idx in 0..self.runs.len() {
             let (a, b) = self.runs[idx];
             let len = b.saturating_sub(a) + 1;
             if len >= LARGE_RUN_ROWS && large_count < MAX_UPLOAD_RUNS {
                 large_count += 1;
-                // Advance row_cursor past rows covered by this large contiguous run.
                 while row_cursor < n_rows && self.rows[row_cursor] <= b {
                     row_cursor += 1;
                 }
@@ -326,17 +400,16 @@ impl InstanceBuffer {
                     self.uploaded_bytes += bytes.len() as u64;
                 }
             } else {
+                let start = row_cursor;
                 while row_cursor < n_rows && self.rows[row_cursor] <= b {
                     let row = self.rows[row_cursor];
                     row_cursor += 1;
-                    if let Some(&inst) = table.instances.get(row as usize) {
-                        let item = GpuScatterItem {
-                            header: [row, 0, 0, 0],
-                            instance: inst,
-                        };
-                        scatter.scratch.extend_from_slice(bytemuck::bytes_of(&item));
+                    if (row as usize) < table.instances.len() {
                         scatter_rows += 1;
                     }
+                }
+                if row_cursor > start {
+                    self.scatter_ranges.push((start, row_cursor));
                 }
             }
         }
@@ -345,25 +418,26 @@ impl InstanceBuffer {
             return Ok(());
         }
 
-        let header = [scatter_rows, 0, 0, 0];
-        scatter.scratch[..16].copy_from_slice(bytemuck::bytes_of(&header));
-
         let limit = GeometryPool::storage_limit(device);
-        let needed_bytes = InstanceScatterState::HEADER_BYTES
-            + u64::from(scatter_rows) * InstanceScatterState::ITEM_BYTES;
+        let needed_bytes = InstanceScatterState::staged_bytes(scatter_rows);
         if needed_bytes > limit {
             return Err(BufferTooLarge {
                 required: needed_bytes,
                 limit,
             });
         }
-        let max_items = ((limit - InstanceScatterState::HEADER_BYTES)
-            / InstanceScatterState::ITEM_BYTES) as u32;
+
+        let scatter = self
+            .scatter
+            .get_or_insert_with(|| InstanceScatterState::new(device));
+        let max_items = ((limit.saturating_sub(InstanceScatterState::HEADER_BYTES + 16))
+            / (Self::BYTES + 4)) as u32;
         if scatter_rows > scatter.staging_capacity {
             scatter.staging_capacity = scatter_rows
                 .checked_next_power_of_two()
                 .unwrap_or(max_items)
-                .min(max_items);
+                .min(max_items)
+                .max(scatter_rows);
             scatter.staging =
                 InstanceScatterState::create_staging(device, scatter.staging_capacity);
             scatter.bg = None;
@@ -385,8 +459,29 @@ impl InstanceBuffer {
             }));
             scatter.bound_dst_gen = self.generation;
         }
-        queue.write_buffer(&scatter.staging, 0, &scatter.scratch);
-        self.uploaded_bytes += scatter.scratch.len() as u64;
+        if let Some(size) = w::BufferSize::new(needed_bytes)
+            && let Some(mut view) = queue.write_buffer_with(&scatter.staging, 0, size)
+        {
+            Self::write_scatter_payload_view(
+                &mut view,
+                &self.rows,
+                &self.scatter_ranges,
+                &table.instances,
+                scatter_rows,
+            );
+        } else {
+            let len = needed_bytes as usize;
+            scatter.scratch.resize(len, 0);
+            Self::write_scatter_payload(
+                &mut scatter.scratch[..len],
+                &self.rows,
+                &self.scatter_ranges,
+                &table.instances,
+                scatter_rows,
+            );
+            queue.write_buffer(&scatter.staging, 0, &scatter.scratch[..len]);
+        }
+        self.uploaded_bytes += needed_bytes;
         scatter.pending_count = scatter_rows;
         Ok(())
     }

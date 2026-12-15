@@ -161,38 +161,53 @@ fn group_refines(inst: Instance, stretch: f32, local_sphere: vec4f, obj_error: f
     return d2 < limit * limit;
 }
 
-// Conservative single-sided normal-cone backface test (0 divisions, 0 sqrt).
-fn is_backface_cone(inst: Instance, world_center: vec3f, cone_packed: u32) -> bool {
+// Exact local-space conservative single-sided normal-cone backface test (0 divisions, 0 sqrt).
+// Handles perspective `+ radius` and arbitrary non-uniform scale / shear via adjugate columns.
+fn is_backface_cone(
+    inst: Instance,
+    world_center: vec3f,
+    local_radius: f32,
+    cone_packed: u32,
+) -> bool {
     let raw_cut = (cone_packed >> 24u) & 0xFFu;
     if raw_cut == 127u {
         return false;
     }
     let u = unpack4x8snorm(cone_packed);
-    let axis_l = u.xyz;
     let cutoff = u.w;
     if cutoff >= 0.99 {
         return false;
     }
-    // Transform normal cone axis by cofactor matrix (exact for non-uniform scale).
+    let al2 = dot(u.xyz, u.xyz);
+    if al2 <= 1e-8 {
+        return false;
+    }
+    let axis_l = u.xyz * inverseSqrt(al2);
+    // Adjugate columns: `adj(A) * w = cx * w.x + cy * w.y + cz * w.z = det(A) * A^{-1} * w`.
     let cx = cross(inst.b.xyz, inst.c.xyz);
     let cy = cross(inst.c.xyz, inst.a.xyz);
     let cz = cross(inst.a.xyz, inst.b.xyz);
-    let det_sign = sign(dot(cx, inst.a.xyz));
-    let axis_w_raw = vec3f(dot(cx, axis_l), dot(cy, axis_l), dot(cz, axis_l)) * det_sign;
-    let al2 = dot(axis_w_raw, axis_w_raw);
-    if al2 <= 1e-12 {
+    let det = dot(cx, inst.a.xyz);
+    if det <= 1e-12 {
         return false;
     }
-    let axis_w = axis_w_raw * inverseSqrt(al2);
     if params.hiz_near_ortho.w > 0.5 {
-        return dot(params.eye_lod.xyz, axis_w) >= cutoff;
+        let adj_d = cx * params.eye_lod.x + cy * params.eye_lod.y + cz * params.eye_lod.z;
+        let d2 = dot(adj_d, adj_d);
+        if d2 <= 1e-16 {
+            return false;
+        }
+        let proj = dot(adj_d, axis_l);
+        return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
     }
-    let v = world_center - params.eye_lod.xyz;
-    let proj = dot(v, axis_w);
+    let v_w = world_center - params.eye_lod.xyz;
+    let adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
+    let r_scaled = local_radius * det;
+    let proj = dot(adj_v, axis_l) - r_scaled;
     if proj <= 0.0 {
         return false;
     }
-    let v2 = dot(v, v);
+    let v2 = dot(adj_v, adj_v);
     return (proj * proj) >= (cutoff * cutoff) * v2;
 }
 
@@ -316,9 +331,14 @@ fn cull_dag_tiles(@builtin(global_invocation_id) id: vec3u) {
     let shortcut_root = (job1.z <= 1u) || !group_refines(inst, stretch, root_sphere, max_child_err);
     if shortcut_root {
         if local_tile == 0u {
-            let slot = atomicAdd(&ctrl[27], 1u);
-            if slot < params.stream_info.y {
-                work_queues[slot] = vec2u(j, 0u);
+            let base0 = job0.y;
+            let t0_c = bitcast<vec3f>(dag_hierarchy[base0 + 1u].xyz);
+            let t0_h = bitcast<vec3f>(dag_hierarchy[base0 + 2u].xyz);
+            if box_in_frustum_local(inst, t0_c, t0_h) {
+                let slot = atomicAdd(&ctrl[27], 1u);
+                if slot < params.stream_info.y {
+                    work_queues[slot] = vec2u(j, 0u);
+                }
             }
         }
         return;
@@ -452,7 +472,7 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
             continue;
         }
         let wc = transform_point(inst, cmeta.center_radius.xyz);
-        if !double_sided && is_backface_cone(inst, wc, cmeta.cone) {
+        if !double_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone) {
             continue;
         }
         if record_stats {
@@ -632,7 +652,7 @@ fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
             continue;
         }
         let wc = transform_point(inst, cmeta.center_radius.xyz);
-        if !double_sided && is_backface_cone(inst, wc, cmeta.cone) {
+        if !double_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone) {
             continue;
         }
         if record_stats {

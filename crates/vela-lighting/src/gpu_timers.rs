@@ -1,13 +1,16 @@
-//! Non-blocking multi-stage GPU timestamp profiler (22 queries = 11 pass pairs).
-//! Never polls the device or stalls submission.
+//! Non-blocking multi-stage GPU timestamp profiler with per-pass span summing.
+//! Never polls the device or stalls submission, and isolates inter-pass copy or
+//! shared-GPU scheduler gaps by timing individual passes and summing per stage.
 
 use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
 pub const STAGE_SLOTS: usize = 11;
-pub const QUERY_COUNT: u32 = (STAGE_SLOTS * 2) as u32;
+pub const MAX_TIMER_SPANS: usize = 32;
+pub const QUERY_COUNT: u32 = (MAX_TIMER_SPANS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
+pub const INVALID_SPAN: u8 = u8::MAX;
 
 pub const SLOT_SHADOWS: usize = 0;
 pub const SLOT_PREPASS: usize = 1;
@@ -30,6 +33,11 @@ pub struct StageTimers {
     pub pending: bool,
     pub inflight_mask: u16,
     pub frame_mask: u16,
+    pub span_slots: [u8; MAX_TIMER_SPANS],
+    pub span_count: usize,
+    pub inflight_slots: [u8; MAX_TIMER_SPANS],
+    pub inflight_count: usize,
+    pub open_spans: [u8; STAGE_SLOTS],
     pub ms_per_tick: f64,
     pub sample_seq: u64,
     pub latest: PassTimings,
@@ -69,10 +77,27 @@ impl StageTimers {
             pending: false,
             inflight_mask: 0,
             frame_mask: 0,
+            span_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
+            span_count: 0,
+            inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
+            inflight_count: 0,
+            open_spans: [INVALID_SPAN; STAGE_SLOTS],
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
             sample_seq: 0,
             latest: PassTimings::default(),
         })
+    }
+
+    /// Allocate one query pair for `slot` if capacity remains in the current frame.
+    #[inline]
+    pub fn alloc_span(&mut self, slot: usize) -> Option<u32> {
+        if self.pending || slot >= STAGE_SLOTS || self.span_count >= MAX_TIMER_SPANS {
+            return None;
+        }
+        let idx = self.span_count;
+        self.span_slots[idx] = slot as u8;
+        self.span_count += 1;
+        Some((idx * 2) as u32)
     }
 
     /// Consume any completed async GPU readback before beginning a new frame's passes.
@@ -81,19 +106,29 @@ impl StageTimers {
             self.pending = false;
             if mapped {
                 if let Ok(bytes) = self.staging.get_mapped_range(..) {
-                    let ticks = bytemuck::pod_read_unaligned::<[u64; STAGE_SLOTS * 2]>(&bytes);
-                    let mask = self.inflight_mask;
-                    let slot_ms = |slot: usize| -> Option<f64> {
-                        if (mask & (1u16 << slot)) == 0 {
-                            return None;
+                    let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
+                    let mut sums = [0.0f64; STAGE_SLOTS];
+                    let mut valid = [false; STAGE_SLOTS];
+                    for (span_idx, &slot_u8) in self.inflight_slots[..self.inflight_count]
+                        .iter()
+                        .enumerate()
+                    {
+                        let slot = slot_u8 as usize;
+                        if slot >= STAGE_SLOTS || (self.inflight_mask & (1u16 << slot)) == 0 {
+                            continue;
                         }
-                        let start = ticks[slot * 2];
-                        let end = ticks[slot * 2 + 1];
+                        let start = ticks[span_idx * 2];
+                        let end = ticks[span_idx * 2 + 1];
                         if start == 0 || end == 0 {
-                            return None;
+                            continue;
                         }
-                        end.checked_sub(start).map(|n| n as f64 * self.ms_per_tick)
-                    };
+                        if let Some(delta) = end.checked_sub(start) {
+                            sums[slot] += delta as f64 * self.ms_per_tick;
+                            valid[slot] = true;
+                        }
+                    }
+                    let slot_ms =
+                        |slot: usize| -> Option<f64> { valid[slot].then_some(sums[slot]) };
                     self.sample_seq = self.sample_seq.wrapping_add(1);
                     self.latest = PassTimings {
                         sample_seq: self.sample_seq,
@@ -114,15 +149,14 @@ impl StageTimers {
             }
         }
         self.frame_mask = 0;
+        self.span_count = 0;
+        self.open_spans = [INVALID_SPAN; STAGE_SLOTS];
         self.latest
     }
 
     pub fn render_writes(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
-            return None;
-        }
+        let base = self.alloc_span(slot)?;
         self.frame_mask |= 1u16 << slot;
-        let base = (slot * 2) as u32;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(base),
@@ -131,11 +165,8 @@ impl StageTimers {
     }
 
     pub fn compute_writes(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
-            return None;
-        }
+        let base = self.alloc_span(slot)?;
         self.frame_mask |= 1u16 << slot;
-        let base = (slot * 2) as u32;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(base),
@@ -143,12 +174,10 @@ impl StageTimers {
         })
     }
 
-    /// Mark start timestamp for multi-pass groups (e.g. multiple CSM shadow layers).
+    /// Mark start timestamp for multi-pass groups.
     pub fn render_begin_only(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
-            return None;
-        }
-        let base = (slot * 2) as u32;
+        let base = self.alloc_span(slot)?;
+        self.open_spans[slot] = (base / 2) as u8;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(base),
@@ -156,13 +185,18 @@ impl StageTimers {
         })
     }
 
-    /// Mark end timestamp for multi-pass groups.
+    /// Mark end timestamp for multi-pass groups opened by [`Self::render_begin_only`].
     pub fn render_end_only(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
+        let span = self.open_spans[slot];
+        if span == INVALID_SPAN {
+            return None;
+        }
+        self.open_spans[slot] = INVALID_SPAN;
         self.frame_mask |= 1u16 << slot;
-        let base = (slot * 2) as u32;
+        let base = u32::from(span) * 2;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
@@ -170,12 +204,10 @@ impl StageTimers {
         })
     }
 
-    /// Mark start timestamp for multi-pass compute groups (e.g. GTAO + bilateral filter).
+    /// Mark start timestamp for multi-pass compute groups.
     pub fn compute_begin_only(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
-            return None;
-        }
-        let base = (slot * 2) as u32;
+        let base = self.alloc_span(slot)?;
+        self.open_spans[slot] = (base / 2) as u8;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(base),
@@ -183,13 +215,18 @@ impl StageTimers {
         })
     }
 
-    /// Mark end timestamp for multi-pass compute groups.
+    /// Mark end timestamp for multi-pass compute groups opened by [`Self::compute_begin_only`].
     pub fn compute_end_only(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
         if self.pending || slot >= STAGE_SLOTS {
             return None;
         }
+        let span = self.open_spans[slot];
+        if span == INVALID_SPAN {
+            return None;
+        }
+        self.open_spans[slot] = INVALID_SPAN;
         self.frame_mask |= 1u16 << slot;
-        let base = (slot * 2) as u32;
+        let base = u32::from(span) * 2;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
@@ -199,16 +236,19 @@ impl StageTimers {
 
     /// Resolve all recorded timestamp pairs and schedule non-blocking readback on submission.
     pub fn finish(&mut self, encoder: &mut w::CommandEncoder) {
-        if self.pending || self.frame_mask == 0 {
+        if self.pending || self.frame_mask == 0 || self.span_count == 0 {
             return;
         }
-        encoder.resolve_query_set(&self.queries, 0..QUERY_COUNT, &self.resolve, 0);
+        let queries_used = (self.span_count * 2) as u32;
+        encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
         let tx = self.tx.clone();
         encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
             let _ = tx.try_send(r.is_ok());
         });
         self.inflight_mask = self.frame_mask;
+        self.inflight_slots = self.span_slots;
+        self.inflight_count = self.span_count;
         self.pending = true;
     }
 }

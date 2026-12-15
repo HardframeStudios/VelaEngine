@@ -641,7 +641,10 @@ impl RenderList {
             let all_tris = b.geometry.indices().as_chunks::<3>().0;
             let clusters = b.geometry.clusters();
             for index in b.instances.clone() {
-                let inv = self.instances[index as usize].world().inverse();
+                let Some(inst) = self.instance_at(index as usize) else {
+                    continue;
+                };
+                let inv = inst.world().inverse();
                 let o = inv.transform_point3(start);
                 let d = inv.transform_vector3(ray);
                 let bounds = b.geometry.bounds();

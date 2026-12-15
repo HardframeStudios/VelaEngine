@@ -292,6 +292,16 @@ impl SceneLightingExtractor {
     /// mesh transform, geometry, or shadow flag changed in `scene`. Material-only edits neither
     /// scan all meshes nor bump `static_revision`.
     pub fn refresh_static_revision(&mut self, scene: &Scene) -> u64 {
+        self.refresh_static_revision_with_table(scene, None)
+    }
+
+    /// Like [`Self::refresh_static_revision`], reusing [`InstanceTable::moved_static_caster`]
+    /// when `table` already incrementally walked `scene.graph.last_synced` on this frame.
+    pub fn refresh_static_revision_with_table(
+        &mut self,
+        scene: &Scene,
+        table: Option<&InstanceTable>,
+    ) -> u64 {
         let meshes = scene.components.get::<Mesh>();
         let mesh_epoch = meshes.map_or(0, |m| m.epoch);
         let scene_changed = self.last_scene_id != Some(scene.id);
@@ -332,17 +342,27 @@ impl SceneLightingExtractor {
             };
 
             if let (Some(moved_slots), Some((r0, r1))) = (moved, edited) {
-                let mut static_mutated = false;
-                for &slot in moved_slots {
-                    let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
-                    if row != VACANT
-                        && let Some(mesh) = meshes.values.get(row as usize)
-                        && mesh.static_caster
-                    {
-                        static_mutated = true;
-                        break;
+                let mut static_mutated = if let Some(t) = table
+                    && t.incremental_move_sync
+                    && t.is_current(scene)
+                    && t.prev_graph_epoch == self.last_graph_epoch
+                    && t.graph_epoch == scene.graph.epoch
+                {
+                    t.moved_static_caster
+                } else {
+                    let mut hit = false;
+                    for &slot in moved_slots {
+                        let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
+                        if row != VACANT
+                            && let Some(mesh) = meshes.values.get(row as usize)
+                            && mesh.static_caster
+                        {
+                            hit = true;
+                            break;
+                        }
                     }
-                }
+                    hit
+                };
                 let mut rebuild_movables = false;
                 for &row_u32 in r0.iter().chain(r1.iter()) {
                     let row = row_u32 as usize;
@@ -443,7 +463,7 @@ impl SceneLightingExtractor {
         height: u32,
     ) {
         let cam = camera_slice_from_view(view);
-        let static_rev = self.refresh_static_revision(scene);
+        let static_rev = self.refresh_static_revision_with_table(scene, Some(&view.table));
         let _ = (cam, static_rev, width, height, sun, settings);
 
         #[cfg(feature = "csm")]
@@ -535,6 +555,7 @@ impl SceneLightingExtractor {
             set.slices[3].texel_size,
         ];
         let clustered_shadows = settings.clustered_shadows;
+        let min_far_texels = settings.csm.min_far_caster_texels;
 
         let use_movable_fast_path = caching_active
             && rebuild_static_mask == 0
@@ -581,16 +602,27 @@ impl SceneLightingExtractor {
                     &mut self.cascade_rows,
                 );
                 for c in 0..count {
+                    let min_half = if c >= 2 && min_far_texels > 0.0 {
+                        0.5 * min_far_texels * texels[c]
+                    } else {
+                        0.0
+                    };
                     let movables = &mut self.movable_lists[c];
                     let valid = &self.mov_valid_rows;
+                    let (mhx, mhy, mhz) = (&self.mov_hx, &self.mov_hy, &self.mov_hz);
                     simd::for_each_bit(&self.cascade_rows[c], |idx| {
+                        if min_half > 0.0 && mhx[idx].max(mhy[idx]).max(mhz[idx]) < min_half {
+                            return;
+                        }
                         let row = valid[idx] as usize;
                         let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row))
                         else {
                             return;
                         };
                         let geom = match shadow_lod_scale(scene, mesh, *id) {
-                            Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                            Some(inv_scale) if c >= 1 => {
+                                mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
+                            }
                             _ => mesh.geometry(),
                         };
                         movables.push(geom, row, clustered_shadows && mesh.use_clusters);
@@ -611,13 +643,22 @@ impl SceneLightingExtractor {
                     if mask == 0 {
                         continue;
                     }
+                    let max_h = bounds.half_size.max_element();
                     let inv_scale = shadow_lod_scale(scene, mesh, *id);
                     let use_c = clustered_shadows && mesh.use_clusters;
                     while mask != 0 {
                         let c = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
+                        if c >= 2
+                            && min_far_texels > 0.0
+                            && max_h < 0.5 * min_far_texels * texels[c]
+                        {
+                            continue;
+                        }
                         let geom = match inv_scale {
-                            Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                            Some(inv_scale) if c >= 1 => {
+                                mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
+                            }
                             _ => mesh.geometry(),
                         };
                         self.movable_lists[c].push(geom, row, use_c);
@@ -633,12 +674,22 @@ impl SceneLightingExtractor {
             let base_rows = table.base_mesh_rows;
             for c in 0..count {
                 let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
+                let min_half = if c >= 2 && min_far_texels > 0.0 {
+                    0.5 * min_far_texels * texels[c]
+                } else {
+                    0.0
+                };
                 let (statics, movables, combined) = (
                     &mut self.static_lists[c],
                     &mut self.movable_lists[c],
                     &mut self.combined_lists[c],
                 );
                 simd::for_each_bit(&self.cascade_rows[c], |row| {
+                    if min_half > 0.0
+                        && table.hx[row].max(table.hy[row]).max(table.hz[row]) < min_half
+                    {
+                        return;
+                    }
                     let (mesh, id) = if row < base_rows {
                         let Some(meshes) = meshes else {
                             return;
@@ -666,7 +717,9 @@ impl SceneLightingExtractor {
                         return;
                     }
                     let geom = match shadow_lod_scale(scene, mesh, id) {
-                        Some(inv_scale) if c >= 1 => mesh.select(texels[c] * 1.5 * inv_scale),
+                        Some(inv_scale) if c >= 1 => {
+                            mesh.select(texels[c] * csm::cascade_lod_texels(c) * inv_scale)
+                        }
                         _ => mesh.geometry(),
                     };
                     let use_c = clustered_shadows && mesh.use_clusters;

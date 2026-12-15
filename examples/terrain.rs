@@ -479,6 +479,7 @@ impl TerrainDemo {
             std::mem::take(&mut self.pipeline.extractor),
         );
         view.gpu_clusters = self.pipeline.supports_gpu_cull();
+        view.skip_cpu_instances = true;
         view.cluster_group = if !view.gpu_clusters && self.occlusion() {
             vela::clusters::OCCLUSION_GROUP
         } else {

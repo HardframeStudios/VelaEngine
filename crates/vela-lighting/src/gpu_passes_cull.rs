@@ -80,15 +80,10 @@ impl LitRenderer {
 
         if has_gpu_clusters || has_whole_occ {
             #[cfg(feature = "hdr")]
-            let ts_e0 = if has_gpu_clusters {
-                self.timers
-                    .as_mut()
-                    .and_then(|t| t.compute_begin_only(SLOT_OCCLUSION_EARLY))
-            } else {
-                self.timers
-                    .as_mut()
-                    .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY))
-            };
+            let ts_e0 = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY));
             #[cfg(not(feature = "hdr"))]
             let ts_e0: Option<w::ComputePassTimestampWrites<'_>> = None;
 
@@ -120,9 +115,16 @@ impl LitRenderer {
             }
             if has_dag {
                 {
+                    #[cfg(feature = "hdr")]
+                    let ts_eg = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY));
+                    #[cfg(not(feature = "hdr"))]
+                    let ts_eg: Option<w::ComputePassTimestampWrites<'_>> = None;
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting gpu dag groups"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts_eg,
                     });
                     self.culler
                         .dag
@@ -135,7 +137,7 @@ impl LitRenderer {
                 let ts_ec = self
                     .timers
                     .as_mut()
-                    .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_EARLY));
+                    .and_then(|t| t.compute_writes(SLOT_OCCLUSION_EARLY));
                 #[cfg(not(feature = "hdr"))]
                 let ts_ec: Option<w::ComputePassTimestampWrites<'_>> = None;
                 let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
@@ -170,15 +172,10 @@ impl LitRenderer {
                     occ.pyramid
                         .set_camera_params(cam.view, cam.proj, cam.near, cam.is_ortho);
                 }
-                let ts_l0 = if has_cluster_occ {
-                    self.timers
-                        .as_mut()
-                        .and_then(|t| t.compute_begin_only(SLOT_OCCLUSION_LATE))
-                } else {
-                    self.timers
-                        .as_mut()
-                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_LATE))
-                };
+                let ts_l0 = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(SLOT_OCCLUSION_LATE));
                 {
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting gpu cull late"),
@@ -199,9 +196,13 @@ impl LitRenderer {
                 }
                 if has_dag_occ {
                     GpuClusterCuller::copy_cluster_dispatch(encoder, &self.culler.main_clusters);
+                    let ts_lg = self
+                        .timers
+                        .as_mut()
+                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_LATE));
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting gpu dag groups late"),
-                        timestamp_writes: None,
+                        timestamp_writes: ts_lg,
                     });
                     self.culler
                         .dag
@@ -212,7 +213,7 @@ impl LitRenderer {
                     let ts_lc = self
                         .timers
                         .as_mut()
-                        .and_then(|t| t.compute_end_only(SLOT_OCCLUSION_LATE));
+                        .and_then(|t| t.compute_writes(SLOT_OCCLUSION_LATE));
                     let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("vela-lighting gpu compact late"),
                         timestamp_writes: ts_lc,

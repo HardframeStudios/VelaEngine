@@ -240,19 +240,22 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         _ => ([0.045, 0.14, 0.019], [0.17, 0.32, 0.036]),
     };
     let mut parts = Vec::with_capacity(4 + usize::from(birch));
-    let mut stem = trunk.mesh(bark, None)?;
-    if let Some(size) = cluster {
-        stem = stem.with_virtual_geometry(size)?;
-    }
-    let cluster = None;
-    parts.extend([
-        stem,
-        shade.mesh(dark, cluster)?,
-        sun.mesh(light, cluster)?,
-        wood.mesh(bark, cluster)?,
-    ]);
+    let mut push_part = |shape: Shape, color: [f32; 3]| -> Result<()> {
+        let mut mesh = shape.mesh(color, None)?;
+        if let Some(size) = cluster
+            && mesh.geometry.indices().len() / 3 > size as usize
+        {
+            mesh = mesh.with_virtual_geometry(size)?;
+        }
+        parts.push(mesh);
+        Ok(())
+    };
+    push_part(trunk, bark)?;
+    push_part(shade, dark)?;
+    push_part(sun, light)?;
+    push_part(wood, bark)?;
     if birch {
-        parts.push(markings.mesh([0.082, 0.05, 0.031], cluster)?);
+        push_part(markings, [0.082, 0.05, 0.031])?;
     }
     Ok(parts)
 }

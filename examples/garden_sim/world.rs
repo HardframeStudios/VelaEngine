@@ -292,14 +292,17 @@ pub fn build_world_with(
     let count = (SIDE * SIDE) as usize;
     scene.reserve(count * (patches + 88) + light_count + 3);
     let mut rng = Rng(0xbad5eed);
+    let virtual_cluster = cluster;
     let bedrock = super::bedrock::Bedrock::shared(cluster)?;
     let trees = tree_library(&mut rng, cluster)?;
     let mut dag_groups = bedrock.groups;
     let mut dag_levels = bedrock.levels;
     for tree in &trees {
-        if let Some(dag) = tree[0].geometry.dag() {
-            dag_groups += dag.groups.len();
-            dag_levels = dag_levels.max(dag.max_lod + 1);
+        for part in tree {
+            if let Some(dag) = part.geometry.dag() {
+                dag_groups += dag.groups.len();
+                dag_levels = dag_levels.max(dag.max_lod + 1);
+            }
         }
     }
     let cluster = None;
@@ -339,7 +342,13 @@ pub fn build_world_with(
         }
         litter.push(shape.mesh([0.31, 0.132, 0.026], cluster)?.as_static());
     }
-    let groves = horizon::groves(cluster)?;
+    let groves = horizon::groves(virtual_cluster)?;
+    for mesh in &groves {
+        if let Some(dag) = mesh.geometry.dag() {
+            dag_groups += dag.groups.len();
+            dag_levels = dag_levels.max(dag.max_lod + 1);
+        }
+    }
     let mut plots = Vec::with_capacity(count);
     let mut stats = WorldStats {
         static_meshes: 0,
@@ -431,7 +440,12 @@ pub fn build_world_with(
             .with(LocalLight::point(Vec3::new(0.24, 0.32, 0.036), 1.25))
             .with(Firefly(p));
     }
-    let ridge = scene.add("mountains").with(horizon::ridge()?).id();
+    let ridge_mesh = horizon::ridge(virtual_cluster)?;
+    if let Some(dag) = ridge_mesh.geometry.dag() {
+        dag_groups += dag.groups.len();
+        dag_levels = dag_levels.max(dag.max_lod + 1);
+    }
+    let ridge = scene.add("mountains").with(ridge_mesh).id();
     stats.movable_meshes += 1;
     let floor = Mesh::new(
         Geometry::box_geometry(500., 0.2, 500.)?,

@@ -21,6 +21,10 @@ pub struct CascadeCacheConfig {
     pub page_snap_texels: u32,
     /// Minimum dot product between previous and current sun directions to retain cache.
     pub sun_cos_epsilon: f32,
+    /// Frame update cadence for movable shadow cascades starting at `far_movable_start_cascade` (`<= 1` updates every frame).
+    pub far_movable_cadence: u8,
+    /// First cascade index eligible for staggered far movable updates (default `2` -> cascades 2 and 3).
+    pub far_movable_start_cascade: u8,
 }
 
 impl Default for CascadeCacheConfig {
@@ -30,6 +34,8 @@ impl Default for CascadeCacheConfig {
             padding_scale: 1.18,
             page_snap_texels: 32,
             sun_cos_epsilon: 0.999995,
+            far_movable_cadence: 2,
+            far_movable_start_cascade: 2,
         }
     }
 }

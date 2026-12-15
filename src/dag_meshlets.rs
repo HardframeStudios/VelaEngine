@@ -1,0 +1,567 @@
+//! Cache-resident LOD-0 meshlet builder with reusable per-worker scratch buffers,
+//! core-count-deterministic fixed Morton slicing, and persistent worker pool dispatch.
+
+use crate::{
+    clusters::{Clusters, GpuClusterDesc, MAX_GPU_CLUSTER_TRIANGLES},
+    dag::{DagBuildConfig, INVALID_GROUP, MAX_CLUSTER_VERTICES, morton3d_10bit, radix_sort_morton},
+    geometry::{Bounds, Vertex},
+    simd::{BoundingSphere, compute_normal_cone, compute_sphere_epos14},
+};
+use glam::Vec3;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// One raw meshlet produced during LOD-0 or coarse re-partitioning.
+#[derive(Clone, Debug)]
+pub struct MeshletRaw {
+    pub tris: Vec<[u32; 3]>,
+    /// Original triangle indices corresponding 1:1 with `tris` for LOD-0 meshlets.
+    pub source_tris: Vec<u32>,
+    pub center: Vec3,
+    pub sphere: BoundingSphere,
+    pub box_radius: f32,
+    pub cone: u32,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub generating_group: u32,
+}
+
+/// Reusable per-worker scratch buffers for [`build_meshlets_slice_with_scratch`] (zero per-call heap churn).
+#[derive(Default)]
+pub struct MeshletScratch {
+    pub ht_key: Vec<u32>,
+    pub ht_val: Vec<u32>,
+    pub local_tris: Vec<[u32; 3]>,
+    pub vert_deg: Vec<u32>,
+    pub local_to_global: Vec<u32>,
+    pub csr_off: Vec<u32>,
+    pub csr_cur: Vec<u32>,
+    pub csr_adj: Vec<u32>,
+    pub used: Vec<bool>,
+    pub v_stamp: Vec<u32>,
+    pub f_stamp: Vec<u32>,
+    pub frontier: Vec<usize>,
+    pub scratch_pts: Vec<[f32; 3]>,
+    pub scratch_tpos: Vec<[[f32; 3]; 3]>,
+    pub scratch_tnrm: Vec<[[f32; 3]; 3]>,
+}
+
+/// Disjoint output slot pointer for parallel deterministic Morton slice collection.
+pub struct SliceOutPtr {
+    pub ptr: *mut Vec<MeshletRaw>,
+    pub len: usize,
+}
+
+// SAFETY: Each slice index `si in 0..len` is claimed at most once via atomic `fetch_add`.
+unsafe impl Sync for SliceOutPtr {}
+
+impl SliceOutPtr {
+    /// Store the meshlets built for slice `si`.
+    ///
+    /// # Safety
+    /// `si < self.len` and no other thread accesses slot `si`.
+    #[inline]
+    pub unsafe fn write_slot(&self, si: usize, value: Vec<MeshletRaw>) {
+        // SAFETY: Upheld by caller.
+        unsafe {
+            *self.ptr.add(si) = value;
+        }
+    }
+}
+
+/// Disjoint output pointer for parallel Morton code generation.
+pub struct MortonPtr {
+    pub ptr: *mut (u32, u32),
+    pub len: usize,
+}
+
+// SAFETY: Each worker `wid` writes exclusively to its disjoint `[start..end)` range.
+unsafe impl Sync for MortonPtr {}
+
+impl MortonPtr {
+    /// Fill Morton keys for triangles `start..end`.
+    ///
+    /// # Safety
+    /// `start <= end <= self.len` and no other thread accesses `start..end`.
+    #[inline]
+    pub unsafe fn fill_range(
+        &self,
+        vertices: &[Vertex],
+        triangles: &[[u32; 3]],
+        min_b: Vec3,
+        inv_extent: Vec3,
+        start: usize,
+        end: usize,
+    ) {
+        // SAFETY: Upheld by caller.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(start), end - start) };
+        for (j, t) in triangles[start..end].iter().enumerate() {
+            let c = (Vec3::from(vertices[t[0] as usize].position)
+                + Vec3::from(vertices[t[1] as usize].position)
+                + Vec3::from(vertices[t[2] as usize].position))
+                * (1.0 / 3.0);
+            dst[j] = (morton3d_10bit(c, min_b, inv_extent), (start + j) as u32);
+        }
+    }
+}
+
+/// Partition a slice of Morton-ordered triangles into connected, bounded meshlets
+/// (`<= max_tris`, `<= max_verts`) using local CSR adjacency and frontier scoring,
+/// reusing all intermediate buffers inside `scratch`.
+pub fn build_meshlets_slice_with_scratch(
+    scratch: &mut MeshletScratch,
+    vertices: &[Vertex],
+    triangles: &[[u32; 3]],
+    tri_ids: &[(u32, u32)],
+    max_tris: usize,
+    max_verts: usize,
+) -> Vec<MeshletRaw> {
+    let nt = tri_ids.len();
+    if nt == 0 {
+        return Vec::new();
+    }
+    let max_tris = max_tris.clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
+    let max_verts = max_verts.clamp(3, MAX_CLUSTER_VERTICES);
+
+    let cap = (nt * 3).next_power_of_two().max(16);
+    let mask = cap - 1;
+    scratch.ht_key.clear();
+    scratch.ht_key.resize(cap, u32::MAX);
+    scratch.ht_val.clear();
+    scratch.ht_val.resize(cap, 0);
+    scratch.local_tris.clear();
+    scratch.local_tris.reserve(nt);
+    scratch.vert_deg.clear();
+    scratch.vert_deg.reserve(nt);
+    scratch.local_to_global.clear();
+    scratch.local_to_global.reserve(nt);
+
+    let mut slice_min = Vec3::INFINITY;
+    let mut slice_max = Vec3::NEG_INFINITY;
+    for &(_, tid) in tri_ids {
+        let t = triangles[tid as usize];
+        let mut lt = [0u32; 3];
+        for k in 0..3 {
+            let gv = t[k];
+            let mut h = (gv.wrapping_mul(0x9E37_79B9) as usize) & mask;
+            loop {
+                let k_cur = scratch.ht_key[h];
+                if k_cur == gv {
+                    let lv = scratch.ht_val[h];
+                    lt[k] = lv;
+                    scratch.vert_deg[lv as usize] += 1;
+                    break;
+                }
+                if k_cur == u32::MAX {
+                    let lv = scratch.local_to_global.len() as u32;
+                    scratch.ht_key[h] = gv;
+                    scratch.ht_val[h] = lv;
+                    scratch.local_to_global.push(gv);
+                    scratch.vert_deg.push(1u32);
+                    let p = Vec3::from(vertices[gv as usize].position);
+                    slice_min = slice_min.min(p);
+                    slice_max = slice_max.max(p);
+                    lt[k] = lv;
+                    break;
+                }
+                h = (h + 1) & mask;
+            }
+        }
+        scratch.local_tris.push(lt);
+    }
+
+    let inv_scale_sq = 1.0 / (slice_max - slice_min).length_squared().max(1e-12);
+    let nv = scratch.local_to_global.len();
+    scratch.csr_off.clear();
+    scratch.csr_off.resize(nv + 1, 0);
+    for v in 0..nv {
+        scratch.csr_off[v + 1] = scratch.csr_off[v] + scratch.vert_deg[v];
+    }
+    scratch.csr_cur.clear();
+    scratch.csr_cur.extend_from_slice(&scratch.csr_off[..nv]);
+    scratch.csr_adj.clear();
+    scratch.csr_adj.resize(nt * 3, 0);
+    for (ti, &[a, b, c]) in scratch.local_tris.iter().enumerate() {
+        for v in [a as usize, b as usize, c as usize] {
+            let p = scratch.csr_cur[v] as usize;
+            scratch.csr_cur[v] = (p + 1) as u32;
+            scratch.csr_adj[p] = ti as u32;
+        }
+    }
+
+    scratch.used.clear();
+    scratch.used.resize(nt, false);
+    scratch.v_stamp.clear();
+    scratch.v_stamp.resize(nv, 0);
+    scratch.f_stamp.clear();
+    scratch.f_stamp.resize(nt, 0);
+    let mut stamp = 0u32;
+    scratch.frontier.clear();
+    if scratch.frontier.capacity() < max_tris * 3 {
+        scratch.frontier.reserve(max_tris * 3);
+    }
+    let mut out = Vec::with_capacity(nt.div_ceil(max_tris) + 2);
+    let mut seed_cursor = 0usize;
+
+    while seed_cursor < nt {
+        while seed_cursor < nt && scratch.used[seed_cursor] {
+            seed_cursor += 1;
+        }
+        if seed_cursor >= nt {
+            break;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            scratch.v_stamp.fill(0);
+            scratch.f_stamp.fill(0);
+            stamp = 1;
+        }
+        let cur_stamp = stamp;
+        scratch.frontier.clear();
+        let mut m_tris = Vec::with_capacity(max_tris);
+        let mut m_src_tris = Vec::with_capacity(max_tris);
+        let mut m_vcount = 0usize;
+        let mut min_p = Vec3::INFINITY;
+        let mut max_p = Vec3::NEG_INFINITY;
+        let mut centroid_sum = Vec3::ZERO;
+        scratch.scratch_pts.clear();
+        scratch.scratch_tpos.clear();
+        scratch.scratch_tnrm.clear();
+
+        let mut cur = seed_cursor;
+        loop {
+            scratch.used[cur] = true;
+            let lt = scratch.local_tris[cur];
+            let gt = [
+                scratch.local_to_global[lt[0] as usize],
+                scratch.local_to_global[lt[1] as usize],
+                scratch.local_to_global[lt[2] as usize],
+            ];
+            m_tris.push(gt);
+            m_src_tris.push(tri_ids[cur].1);
+            let mut tc = Vec3::ZERO;
+            let mut tp = [[0.0_f32; 3]; 3];
+            let mut tn = [[0.0_f32; 3]; 3];
+            for k in 0..3 {
+                let lv = lt[k] as usize;
+                let gv = vertices[gt[k] as usize];
+                let p = Vec3::from(gv.position);
+                tp[k] = gv.position;
+                tn[k] = gv.normal;
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+                tc += p;
+                if scratch.v_stamp[lv] != cur_stamp {
+                    scratch.v_stamp[lv] = cur_stamp;
+                    m_vcount += 1;
+                    scratch.scratch_pts.push(gv.position);
+                    let s = scratch.csr_off[lv] as usize;
+                    let e = scratch.csr_off[lv + 1] as usize;
+                    if e - s <= 24 {
+                        for &nb in &scratch.csr_adj[s..e] {
+                            let nbu = nb as usize;
+                            if !scratch.used[nbu] && scratch.f_stamp[nbu] != cur_stamp {
+                                scratch.f_stamp[nbu] = cur_stamp;
+                                scratch.frontier.push(nbu);
+                            }
+                        }
+                    }
+                }
+            }
+            scratch.scratch_tpos.push(tp);
+            scratch.scratch_tnrm.push(tn);
+            centroid_sum += tc * (1.0 / 3.0);
+            if m_tris.len() >= max_tris {
+                break;
+            }
+            let cur_center = centroid_sum / (m_tris.len() as f32);
+            let mut best_pos = None;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut i = 0usize;
+            while i < scratch.frontier.len() {
+                let cand = scratch.frontier[i];
+                if scratch.used[cand] {
+                    scratch.frontier.swap_remove(i);
+                    continue;
+                }
+                let clt = scratch.local_tris[cand];
+                let mut shared = 0usize;
+                for &lv in &clt {
+                    if scratch.v_stamp[lv as usize] == cur_stamp {
+                        shared += 1;
+                    }
+                }
+                let added = 3 - shared;
+                if m_vcount + added > max_verts {
+                    i += 1;
+                    continue;
+                }
+                let p0 = Vec3::from(
+                    vertices[scratch.local_to_global[clt[0] as usize] as usize].position,
+                );
+                // Scale-invariant normalized distance term so meshlets are invariant to mesh scale.
+                let dist_sq_norm = p0.distance_squared(cur_center) * inv_scale_sq;
+                let score = (shared as f32) * 4.0 + if shared == 3 { 8.0 } else { 0.0 }
+                    - dist_sq_norm * 16.0;
+                if score > best_score {
+                    best_score = score;
+                    best_pos = Some(i);
+                }
+                i += 1;
+            }
+            if let Some(pos) = best_pos {
+                cur = scratch.frontier.swap_remove(pos);
+            } else {
+                let mut next_cand = None;
+                let end_scan = (seed_cursor + 128).min(nt);
+                for (scan, &u) in scratch
+                    .used
+                    .iter()
+                    .enumerate()
+                    .take(end_scan)
+                    .skip(seed_cursor)
+                {
+                    if u {
+                        continue;
+                    }
+                    let clt = scratch.local_tris[scan];
+                    let mut shared = 0usize;
+                    for &lv in &clt {
+                        if scratch.v_stamp[lv as usize] == cur_stamp {
+                            shared += 1;
+                        }
+                    }
+                    if m_vcount + (3 - shared) <= max_verts {
+                        next_cand = Some(scan);
+                        break;
+                    }
+                }
+                if let Some(nc) = next_cand
+                    && m_tris.len() * 4 < max_tris * 3
+                {
+                    cur = nc;
+                } else {
+                    break;
+                }
+            }
+        }
+        let center = (min_p + max_p) * 0.5;
+        let mut box_r2 = 0.0_f32;
+        for &p in &scratch.scratch_pts {
+            box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());
+        }
+        let box_radius = box_r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+        let sphere = compute_sphere_epos14(&scratch.scratch_pts);
+        let cone =
+            compute_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm)).pack_snorm8x4();
+        out.push(MeshletRaw {
+            tris: m_tris,
+            source_tris: m_src_tris,
+            center,
+            sphere,
+            box_radius,
+            cone,
+            aabb_min: min_p,
+            aabb_max: max_p,
+            generating_group: INVALID_GROUP,
+        });
+    }
+    out
+}
+
+/// Partition a slice of Morton-ordered triangles into connected, bounded meshlets
+/// (`<= max_tris`, `<= max_verts`) using local CSR adjacency and frontier scoring.
+pub fn build_meshlets_slice(
+    vertices: &[Vertex],
+    triangles: &[[u32; 3]],
+    tri_ids: &[(u32, u32)],
+    max_tris: usize,
+    max_verts: usize,
+) -> Vec<MeshletRaw> {
+    let mut scratch = MeshletScratch::default();
+    build_meshlets_slice_with_scratch(
+        &mut scratch,
+        vertices,
+        triangles,
+        tri_ids,
+        max_tris,
+        max_verts,
+    )
+}
+
+/// Build LOD-0 meshlets in parallel across persistent workers using fixed core-count-independent
+/// Morton slices, plus compatible flat [`Clusters`] streams for CPU picking and bounds queries.
+pub fn build_lod0_meshlets(
+    vertices: &[Vertex],
+    indices: &[u32],
+    bounds: Bounds,
+    cfg: DagBuildConfig,
+) -> (Vec<MeshletRaw>, Vec<u32>, Clusters) {
+    let triangles = indices.as_chunks::<3>().0;
+    let nt = triangles.len();
+    let min_b = bounds.center - bounds.half_size;
+    let extent = (bounds.half_size * 2.0).max(Vec3::splat(1e-12));
+    let inv_extent = Vec3::ONE / extent;
+
+    let mut morton = vec![(0u32, 0u32); nt];
+    let workers = if nt >= 16_384 {
+        crate::workers::cpu_count()
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (i, t) in triangles.iter().enumerate() {
+            let c = (Vec3::from(vertices[t[0] as usize].position)
+                + Vec3::from(vertices[t[1] as usize].position)
+                + Vec3::from(vertices[t[2] as usize].position))
+                * (1.0 / 3.0);
+            morton[i] = (morton3d_10bit(c, min_b, inv_extent), i as u32);
+        }
+    } else {
+        let chunk = nt.div_ceil(workers);
+        let active = nt.div_ceil(chunk).min(workers);
+        let mptr = MortonPtr {
+            ptr: morton.as_mut_ptr(),
+            len: nt,
+        };
+        crate::workers::parallel_workers(active, |wid| {
+            let start = wid * chunk;
+            let end = (start + chunk).min(nt);
+            if start < end {
+                // SAFETY: `[start..end)` ranges are pairwise disjoint across `wid in 0..active`.
+                unsafe {
+                    mptr.fill_range(vertices, triangles, min_b, inv_extent, start, end);
+                }
+            }
+        });
+    }
+    radix_sort_morton(&mut morton);
+
+    let max_tris = (cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
+    let max_verts = (cfg.max_vertices as usize).clamp(3, MAX_CLUSTER_VERTICES);
+    // Fixed L2-cache-resident spatial slices (`slice_target = 8192` tris): guarantees bit-identical
+    // LOD-0 meshlets and downstream DAG regardless of CPU core count!
+    let slice_target = (max_tris * 64).max(4096);
+    let num_slices = nt.div_ceil(slice_target);
+    let mut meshlets = if workers <= 1 || num_slices <= 1 {
+        let mut scratch = MeshletScratch::default();
+        let mut all = Vec::with_capacity(nt.div_ceil(max_tris) + 8);
+        for sub in morton.chunks(slice_target) {
+            all.extend(build_meshlets_slice_with_scratch(
+                &mut scratch,
+                vertices,
+                triangles,
+                sub,
+                max_tris,
+                max_verts,
+            ));
+        }
+        all
+    } else {
+        let mut slice_outs: Vec<Vec<MeshletRaw>> = (0..num_slices).map(|_| Vec::new()).collect();
+        let out_ptr = SliceOutPtr {
+            ptr: slice_outs.as_mut_ptr(),
+            len: num_slices,
+        };
+        let cursor = AtomicUsize::new(0);
+        let active = workers.min(num_slices);
+        crate::workers::parallel_workers(active, |_wid| {
+            let mut scratch = MeshletScratch::default();
+            loop {
+                let si = cursor.fetch_add(1, Ordering::Relaxed);
+                if si >= num_slices {
+                    break;
+                }
+                let start = si * slice_target;
+                let end = (start + slice_target).min(nt);
+                let built = build_meshlets_slice_with_scratch(
+                    &mut scratch,
+                    vertices,
+                    triangles,
+                    &morton[start..end],
+                    max_tris,
+                    max_verts,
+                );
+                // SAFETY: Each `si` is claimed once by `cursor.fetch_add`.
+                unsafe {
+                    out_ptr.write_slot(si, built);
+                }
+            }
+        });
+        let total: usize = slice_outs.iter().map(Vec::len).sum();
+        let mut all = Vec::with_capacity(total);
+        for mut part in slice_outs {
+            all.append(&mut part);
+        }
+        all
+    };
+
+    // Pack LOD-0 reordered indices + flat `Clusters` reusing parallel-computed spheres & cones.
+    let mut reordered = Vec::with_capacity(indices.len());
+    let mut source_tris = Vec::with_capacity(nt);
+    let mut clusters = Clusters::with_capacities(meshlets.len(), nt);
+    let mut vert_stamp = vec![0u32; vertices.len()];
+    let mut vert_local = vec![0u16; vertices.len()];
+    let mut stamp = 0u32;
+
+    for m in &mut meshlets {
+        source_tris.extend_from_slice(&m.source_tris);
+        let first = reordered.len() as u32;
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            vert_stamp.fill(0);
+            stamp = 1;
+        }
+        let cur_stamp = stamp;
+        let vert_offset = clusters.local_verts.len() as u32;
+        let tri_offset = clusters.local_tris.len() as u32;
+        let mut local_count = 0u32;
+
+        for &tri in &m.tris {
+            let mut lv = [0u32; 3];
+            for k in 0..3 {
+                let gi = tri[k] as usize;
+                reordered.push(tri[k]);
+                if vert_stamp[gi] != cur_stamp {
+                    vert_stamp[gi] = cur_stamp;
+                    vert_local[gi] = local_count as u16;
+                    clusters.local_verts.push(tri[k]);
+                    local_count += 1;
+                }
+                lv[k] = u32::from(vert_local[gi]);
+            }
+            clusters
+                .local_tris
+                .push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
+        }
+        let center = (m.aabb_min + m.aabb_max) * 0.5;
+        let half = (m.aabb_max - m.aabb_min) * 0.5;
+
+        clusters
+            .ranges
+            .push([first, reordered.len() as u32 - first]);
+        clusters.cx.push(center.x);
+        clusters.cy.push(center.y);
+        clusters.cz.push(center.z);
+        clusters.hx.push(half.x);
+        clusters.hy.push(half.y);
+        clusters.hz.push(half.z);
+        clusters.spheres.push(m.sphere);
+        clusters.cones.push(m.cone);
+        clusters.gpu_clusters.push(GpuClusterDesc {
+            center: center.to_array(),
+            radius: m.box_radius,
+            half: half.to_array(),
+            cone: m.cone,
+            vert_offset,
+            vert_count: local_count,
+            tri_offset,
+            tri_count: m.tris.len() as u32,
+        });
+    }
+    clusters.source_triangles = Some(Arc::from(source_tris));
+
+    (meshlets, reordered, clusters)
+}

@@ -32,9 +32,9 @@ use vela::{
     gpu::wgpu as w,
     hud::Hud,
     lighting::{
-        LightingPipeline, LightingSettings, STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS,
-        STAGE_CSM, STAGE_GTAO, STAGE_HDR, STAGE_SHADOW_CACHE, SceneLightingExtractor,
-        gpu::Occlusion,
+        FogSettings, GodRayConfig, LightingPipeline, LightingSettings, PhaseModel,
+        STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GOD_RAYS, STAGE_GTAO,
+        STAGE_HDR, STAGE_HEIGHT_FOG, STAGE_SHADOW_CACHE, SceneLightingExtractor, gpu::Occlusion,
     },
     prelude::*,
 };
@@ -42,7 +42,7 @@ use world::{GardenWorld, PRESETS, build_world_with, step_world, sun_from_angles}
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
-pub const CLEAR: Vec3 = Vec3::new(0.11, 0.20, 0.36);
+pub const ATMOSPHERE: u32 = STAGE_GOD_RAYS | STAGE_HEIGHT_FOG;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -74,6 +74,7 @@ pub struct Options {
     pub frozen: bool,
     pub sun_move: bool,
     pub camera_move: bool,
+    pub altitude: f32,
     pub frames: Option<u32>,
     pub output: Option<String>,
     pub json: Option<String>,
@@ -88,7 +89,7 @@ impl Default for Options {
             scale: 2,
             lights: 1024,
             cascades: 4,
-            shadow_size: 4096,
+            shadow_size: 2048,
             warmup: 30,
             clustered: true,
             show_clusters: false,
@@ -112,6 +113,7 @@ impl Default for Options {
             frozen: false,
             sun_move: false,
             camera_move: false,
+            altitude: 0.,
             frames: None,
             output: None,
             json: None,
@@ -217,6 +219,13 @@ pub fn parse_args() -> Result<Options> {
             "--frozen" => o.frozen = true,
             "--sun-move" => o.sun_move = true,
             "--camera-move" => o.camera_move = true,
+            "--altitude" => {
+                o.altitude = it.next().context("--altitude requires metres")?.parse()?;
+                anyhow::ensure!(
+                    (0.0..=36.0).contains(&o.altitude),
+                    "--altitude requires 0..36"
+                );
+            }
             "--shader-mode" => {
                 let raw = it
                     .next()
@@ -244,6 +253,8 @@ pub struct GardenDemo {
     pub yaw: f32,
     pub pitch: f32,
     pub paused: bool,
+    pub detailed_hud: bool,
+    pub hud_summary: String,
     pub keys: [bool; 10],
     pub altitude: f32,
     pub destination: Option<Vec3>,
@@ -265,8 +276,27 @@ impl GardenDemo {
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings {
-            fog_density: 0.0027,
-            surface_grain: 1.,
+            surface_grain: 0.72,
+            fog: FogSettings {
+                inscatter_color: Vec3::new(0.16, 0.178, 0.195),
+                sky_max_distance: world::HORIZON,
+                sky_fade_start: world::HORIZON * 0.6,
+                sun_angular_radius: 0.021,
+                sky_dissolve: 0.,
+                sun_inscatter_intensity: 0.065,
+                sun_inscatter_start: 15.,
+                phase: PhaseModel::HenyeyGreenstein { g: 0.51 },
+                ..FogSettings::dual_layer_valley(0.012, 1.4, 0.097, 12.)
+            },
+            god_rays: GodRayConfig {
+                intensity: world::SHAFT_INTENSITY,
+                max_distance: 38.,
+                steps: 32,
+                extinction: 0.02,
+                // The distant fireflies light surfaces, not the entire air column.
+                local_light_steps: 0,
+                depth_sigma: 0.012,
+            },
             ..Default::default()
         };
         if opts.show_clusters {
@@ -274,9 +304,11 @@ impl GardenDemo {
         }
         // At four layers keep the near trail sharp, then cover the grove
         // and outer trees with increasingly coarse, overlapping cuts.
-        settings.csm.max_distance = 132.;
-        settings.csm.distribution_ratio = 2.5;
-        settings.csm.transition_fraction = 0.18;
+        settings.set_stage(ATMOSPHERE, true);
+        settings.csm.max_distance = 108.;
+        settings.csm.caster_back_distance = 112.;
+        settings.csm.distribution_ratio = 2.25;
+        settings.csm.transition_fraction = 0.26;
         // A screen-relative ray becomes several metres long in the canopy.
         // Leave those shadows to the cascades instead of darkening distant leaves.
         settings.contact.world_space_length = true;
@@ -305,6 +337,7 @@ impl GardenDemo {
         )?;
         let dt_bridge = devtools::GardenDevtools::start(opts.port, opts.headless);
         let paused = opts.frozen;
+        let altitude = opts.altitude;
         let mut view = RenderList::new();
         view.lod_fade = opts.lod_fade;
         view.table.force_rebuild = !opts.retained_table;
@@ -320,12 +353,14 @@ impl GardenDemo {
             view,
             settings,
             frames: FrameTimes::default(),
-            cam_pos: world::START,
+            cam_pos: world::START + Vec3::Y * altitude,
             yaw: 0.,
-            pitch: -0.04,
+            pitch: world::START_PITCH - altitude * 0.009,
             paused,
+            detailed_hud: false,
+            hud_summary: String::with_capacity(128),
             keys: [false; 10],
-            altitude: 0.,
+            altitude,
             destination: None,
             last: None,
             time: Time::default(),
@@ -473,9 +508,10 @@ impl GardenDemo {
             let t = (self.time.frame - 1) as f32 / 60.;
             self.cam_pos.x = 2. * (1. - (t * 1.25).cos());
             self.cam_pos.z = -12. * t;
-            self.cam_pos.y = world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y;
+            self.cam_pos.y =
+                world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y + self.altitude;
             self.yaw = 0.9 * (1.7 * t).sin();
-            self.pitch = -0.04 + 0.15 * (t * 1.1).sin();
+            self.pitch = world::START_PITCH - self.altitude * 0.009 + 0.15 * (t * 1.1).sin();
         } else if !self.opts.headless {
             let speed = seconds * (5. + k[9] * 12.);
             self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
@@ -509,6 +545,10 @@ impl GardenDemo {
             step_world(&mut self.world, dt, self.opts.sun_move);
         }
         self.update_camera()?;
+        // The shaft pass integrates homogeneous mist. Above the canopy the
+        // analytical atmosphere takes over as the observer leaves that layer.
+        self.settings.god_rays.intensity =
+            world::SHAFT_INTENSITY * (-0.125 * (self.cam_pos.y - 2.).max(0.)).exp();
 
         let cpu_start = Instant::now();
         self.world.scene.update_world();
@@ -621,7 +661,7 @@ impl GardenDemo {
         self.status.clear();
         let _ = write!(
             self.status,
-            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B cpu tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/lit/ton {}/{}/{}/{}/{}/{}/{}",
+            "Garden [{}] {:5.1} FPS | wall {:4.2}ms | cpu {:4.2}ms | gpu {} | vis {}/{} cull {} sync {} upload {}B cpu tris {} | lights {}/{} | cache {}/{} | shd/pre/grd/ao/cnt/rays/lit/ton {}/{}/{}/{}/{}/{}/{}/{}",
             PRESETS[self.world.preset_index].name,
             sum.fps,
             sum.mean_ms,
@@ -642,6 +682,7 @@ impl GardenDemo {
             fmt_ms(tm.light_grid_ms),
             fmt_ms(tm.gtao_ms),
             fmt_ms(tm.contact_ms),
+            fmt_ms(tm.god_rays_ms),
             fmt_ms(tm.lighting_ms),
             fmt_ms(tm.tonemap_ms),
         );
@@ -706,6 +747,25 @@ impl GardenDemo {
         let st = self.view.stats();
         let t = self.extractor.telemetry;
         let tm = t.timings;
+        if !self.detailed_hud {
+            self.hud_summary.clear();
+            let _ = write!(
+                self.hud_summary,
+                "GARDEN  /  {}    {:.0} FPS    GPU {}    {} crown LODs    {} visible    I stats   H hide",
+                PRESETS[self.world.preset_index].name,
+                sum.fps,
+                fmt_ms(tm.total_ms()),
+                self.world.crown_levels(&self.view),
+                st.considered - st.culled,
+            );
+            let text_width = self.hud_summary.len() as f32 * 8.;
+            let scale = (width.saturating_sub(52) as f32 / text_width).min(1.25);
+            self.hud
+                .rect([14., 14., text_width * scale + 24., 30.], [15, 19, 17, 174]);
+            self.hud
+                .text([26., 24.], scale, [255, 239, 205, 255], &self.hud_summary);
+            return;
+        }
         let on = |flag: u32, tag: &str| -> String {
             if self.settings.stage_enabled(flag) {
                 format!("[{tag}:ON]")
@@ -738,24 +798,25 @@ impl GardenDemo {
             self.world.stats.local_lights,
         );
         let line3 = format!(
-            "PASS MS  Shd:{}  Geo:{}  Pre:{}  Grid:{}  GTAO:{}  Cnt:{}  Lit:{}  Tone:{}",
+            "PASS MS  Shd:{}  Geo:{}  Grid:{}  GTAO:{}  Cnt:{}  Rays:{}  Lit:{}  Tone:{}",
             fmt_ms(tm.shadows_ms),
             fmt_ms(bench::geometry_ms(&tm)),
-            fmt_ms(tm.prepass_ms),
             fmt_ms(tm.light_grid_ms),
             fmt_ms(tm.gtao_ms),
             fmt_ms(tm.contact_ms),
+            fmt_ms(tm.god_rays_ms),
             fmt_ms(tm.lighting_ms),
             fmt_ms(tm.tonemap_ms),
         );
         let line4 = format!(
-            "{} {} {} {} {} {}  VIEW: {}",
+            "{} {} {} {} {} {} {}  VIEW: {}",
             on(STAGE_CSM, "1:CSM"),
             on(STAGE_SHADOW_CACHE, "2:CACHE"),
             on(STAGE_HDR, "3:HDR"),
             on(STAGE_GTAO, "4:GTAO"),
             on(STAGE_CONTACT_SHADOWS, "5:CNT"),
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
+            on(STAGE_GOD_RAYS, "7:RAYS"),
             self.settings.debug_view.label(),
         );
         let line5 = "C geometry | G clusters | O Hi-Z | M shader | Tab view | T sun orbit | Q/E sun | WASD move | H HUD";
@@ -846,7 +907,6 @@ pub fn run_headless(opts: Options) -> Result<()> {
 pub fn run_software(opts: Options) -> Result<()> {
     let mut world = build_world_with(0, opts.lights.min(256), None)?;
     let mut canvas = Canvas::new(640, 360)?;
-    world.scene.background = CLEAR;
     canvas.render(&mut world.scene, world.camera)?;
     let path = opts.output.as_deref().unwrap_or("garden_cpu.ppm");
     canvas.write_ppm(std::fs::File::create(path)?)?;

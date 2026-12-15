@@ -65,6 +65,7 @@ pub struct PassP50 {
     pub light_grid_ms: Option<f64>,
     pub gtao_ms: Option<f64>,
     pub contact_ms: Option<f64>,
+    pub god_rays_ms: Option<f64>,
     pub lighting_ms: Option<f64>,
     pub tonemap_ms: Option<f64>,
     pub total_ms: Option<f64>,
@@ -190,9 +191,9 @@ pub fn apply_mesh_edits(scene: &mut Scene, targets: &[Object], tick: u32) {
 
 pub fn reset_pose(demo: &mut GardenDemo) {
     demo.time.frame = 0;
-    demo.cam_pos = super::world::START;
+    demo.cam_pos = super::world::START + Vec3::Y * demo.altitude;
     demo.yaw = 0.;
-    demo.pitch = -0.04;
+    demo.pitch = super::world::START_PITCH - demo.altitude * 0.009;
     demo.world.time = 0.0;
     demo.paused = true;
     demo.last = None;
@@ -236,7 +237,7 @@ pub fn measure_row(
     let cap = frames as usize;
     let mut cpu_samples = Vec::with_capacity(cap);
     let mut frame_samples = Vec::with_capacity(cap);
-    let mut slot_samples: [Vec<f64>; 12] = std::array::from_fn(|_| Vec::with_capacity(cap));
+    let mut slot_samples: [Vec<f64>; 13] = std::array::from_fn(|_| Vec::with_capacity(cap));
     let mut cand_samples = Vec::with_capacity(cap);
     let mut early_samples = Vec::with_capacity(cap);
     let mut late_samples = Vec::with_capacity(cap);
@@ -297,6 +298,7 @@ pub fn measure_row(
             tm.light_grid_ms,
             tm.gtao_ms,
             tm.contact_ms,
+            tm.god_rays_ms,
             tm.lighting_ms,
             tm.tonemap_ms,
             tm.total_ms(),
@@ -327,9 +329,10 @@ pub fn measure_row(
         light_grid_ms: median_opt(&mut slot_samples[6]),
         gtao_ms: median_opt(&mut slot_samples[7]),
         contact_ms: median_opt(&mut slot_samples[8]),
-        lighting_ms: median_opt(&mut slot_samples[9]),
-        tonemap_ms: median_opt(&mut slot_samples[10]),
-        total_ms: median_opt(&mut slot_samples[11]),
+        god_rays_ms: median_opt(&mut slot_samples[9]),
+        lighting_ms: median_opt(&mut slot_samples[10]),
+        tonemap_ms: median_opt(&mut slot_samples[11]),
+        total_ms: median_opt(&mut slot_samples[12]),
     };
 
     Ok(RowResult {
@@ -513,7 +516,7 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
 pub fn print_table(title: &str, rows: &[RowResult]) {
     println!("\n{title}");
     println!(
-        "{:<28} {:>7} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8}",
+        "{:<28} {:>7} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8}",
         "Config",
         "CPU p50",
         "Frm p50",
@@ -523,6 +526,7 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
         "Grd",
         "AO",
         "Cnt",
+        "Rays",
         "Lit",
         "Ton",
         "GPU p50",
@@ -530,7 +534,7 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
     );
     for r in rows {
         println!(
-            "{:<28} {:>7.3} {:>7.3} {:>7.3} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8.1}",
+            "{:<28} {:>7.3} {:>7.3} {:>7.3} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8.1}",
             r.label,
             r.cpu.p50,
             r.frame.p50,
@@ -540,6 +544,7 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
             fmt_opt(r.gpu.light_grid_ms),
             fmt_opt(r.gpu.gtao_ms),
             fmt_opt(r.gpu.contact_ms),
+            fmt_opt(r.gpu.god_rays_ms),
             fmt_opt(r.gpu.lighting_ms),
             fmt_opt(r.gpu.tonemap_ms),
             fmt_opt(r.gpu.total_ms),
@@ -662,6 +667,7 @@ pub fn row_to_json(r: &RowResult) -> Value {
             "light_grid": opt_round3(r.gpu.light_grid_ms),
             "gtao": opt_round3(r.gpu.gtao_ms),
             "contact": opt_round3(r.gpu.contact_ms),
+            "god_rays": opt_round3(r.gpu.god_rays_ms),
             "lighting": opt_round3(r.gpu.lighting_ms),
             "tonemap": opt_round3(r.gpu.tonemap_ms),
             "total": opt_round3(r.gpu.total_ms),
@@ -768,7 +774,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
         simd::level().name(),
     );
 
-    let mut stage_rows = Vec::with_capacity(6);
+    let mut stage_rows = Vec::with_capacity(7);
     let mut ab_rows = Vec::with_capacity(5);
     let mut micro_res = None;
     let mut shader_res = None;
@@ -787,9 +793,10 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
             ab_rows.push(measure_row(demo, view, &spec, warmup, frames)?);
             print_table("Single Configuration (median p50 / p95)", &ab_rows);
         } else {
-            let stage_configs: [(&str, u32); 6] = [
+            let sunset = STAGE_ALL | crate::ATMOSPHERE;
+            let stage_configs = [
                 ("0: LDR No Shadows", 0),
-                ("1: CSM Uncached (4x2K)", STAGE_CSM),
+                ("1: CSM Uncached", STAGE_CSM),
                 ("1+2: CSM + Shadow Cache", STAGE_CSM | STAGE_SHADOW_CACHE),
                 (
                     "1-3: + HDR + Prepass Split",
@@ -804,7 +811,8 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                         | STAGE_BENT_NORMAL
                         | STAGE_CONTACT_SHADOWS,
                 ),
-                ("1-6: FULL + F+ Lights", STAGE_ALL),
+                ("1-6: + F+ Lights", STAGE_ALL),
+                ("Sunset: + Haze + Shafts", sunset),
             ];
             for (label, mask) in stage_configs {
                 let spec = ConfigSpec {
@@ -823,7 +831,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
             let ab_specs = [
                 ConfigSpec {
                     label: "ab: retained table",
-                    stages: STAGE_ALL,
+                    stages: sunset,
                     retained_table: true,
                     clustered: false,
                     clustered_shadows: demo.opts.clustered_shadows,
@@ -832,7 +840,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                 },
                 ConfigSpec {
                     label: "ab: no retained table",
-                    stages: STAGE_ALL,
+                    stages: sunset,
                     retained_table: false,
                     clustered: false,
                     clustered_shadows: demo.opts.clustered_shadows,
@@ -841,7 +849,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                 },
                 ConfigSpec {
                     label: "ab: 512 mesh edits/frame",
-                    stages: STAGE_ALL,
+                    stages: sunset,
                     retained_table: true,
                     clustered: false,
                     clustered_shadows: demo.opts.clustered_shadows,
@@ -850,7 +858,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                 },
                 ConfigSpec {
                     label: "ab: clusters",
-                    stages: STAGE_ALL,
+                    stages: sunset,
                     retained_table: true,
                     clustered: true,
                     clustered_shadows: demo.opts.clustered_shadows,
@@ -859,7 +867,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                 },
                 ConfigSpec {
                     label: "ab: clusters + occlusion",
-                    stages: STAGE_ALL,
+                    stages: sunset,
                     retained_table: true,
                     clustered: true,
                     clustered_shadows: demo.opts.clustered_shadows,
@@ -870,10 +878,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
             for spec in &ab_specs {
                 ab_rows.push(measure_row(demo, view, spec, warmup, frames)?);
             }
-            print_table(
-                "A/B Feature Matrix (Stages 1-6, median p50 / p95)",
-                &ab_rows,
-            );
+            print_table("A/B Feature Matrix (Sunset, median p50 / p95)", &ab_rows);
             let m = run_micro(demo.opts.scale, demo.opts.lights)?;
             print_micro(&m);
             micro_res = Some(m);

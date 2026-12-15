@@ -279,6 +279,11 @@ pub struct FogSettings {
     pub sky_dissolve: f32,
     /// Effective optical integration distance for `vis.x == 0` sky rays.
     pub sky_max_distance: f32,
+    /// Fade distant geometry into the same atmosphere as sky rays by `sky_max_distance`.
+    /// Zero disables the fade. Distances are measured along the camera ray.
+    pub sky_fade_start: f32,
+    /// Apparent solar radius in radians in the HDR sky. Zero disables the disk and aureole.
+    pub sun_angular_radius: f32,
     /// Directional sun in-scattering multiplier using `phase`.
     pub sun_inscatter_intensity: f32,
     /// Start distance for directional sun in-scattering cone.
@@ -297,6 +302,8 @@ impl Default for FogSettings {
             max_opacity: 1.0,
             sky_dissolve: 0.0,
             sky_max_distance: 600.0,
+            sky_fade_start: 0.0,
+            sun_angular_radius: 0.0,
             sun_inscatter_intensity: 0.85,
             sun_inscatter_start: 4.0,
             phase: PhaseModel::default(),
@@ -350,6 +357,7 @@ impl FogSettings {
             sun_inscatter_intensity: 0.6,
             sun_inscatter_start: near.max(0.0),
             phase: PhaseModel::Schlick { g: 0.55 },
+            ..Self::default()
         }
     }
 

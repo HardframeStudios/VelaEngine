@@ -135,7 +135,7 @@ pub struct LitRenderer {
     pub last_lights_count: u32,
     pub active_stages: u32,
     pub frame_index: u32,
-    /// Rotate GTAO and contact samples only when the caller accumulates frames.
+    /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
     /// Without temporal filtering this makes stationary foliage shimmer.
     pub temporal_jitter: bool,
     pub volumetric: VolumetricGpuState,

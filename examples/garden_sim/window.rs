@@ -204,6 +204,13 @@ impl Session {
                 "6" => {
                     d.settings.toggle_stage(STAGE_CLUSTERED_LIGHTS);
                 }
+                "7" => {
+                    d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
+                }
+                "i" => {
+                    d.detailed_hud = !d.detailed_hud;
+                    d.opts.hud = true;
+                }
                 "c" => {
                     if let Err(err) = d.toggle_geometry() {
                         eprintln!("Geometry switch failed: {err}");

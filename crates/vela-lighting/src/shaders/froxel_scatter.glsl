@@ -36,7 +36,7 @@ layout(std140, set = 0, binding = 0) uniform FroxelUniform {
     uvec4 froxel_dims;      // nx, ny, nz, tile_shift
     uvec4 light_grid_dims;  // tiles_x, tiles_y, z_slices, pixel_shift
     uvec4 lfv_dims;         // tiles_x, tiles_y, lfv_tile_shift, lfv_count
-    uvec4 flags;            // vol_mask, cascade_count, cache_hit_mask, packed(ms_octaves, hist_valid, frame)
+    uvec4 flags;            // vol_mask, cascade_count, shadow layers, packed(ms_octaves, hist_valid, frame)
     vec4 camera_depth;      // near, far, is_ortho, 0
 } fx;
 
@@ -78,6 +78,8 @@ float froxel_slice_from_depth_gl(float depth) {
     return log2(max(depth * fx.froxel_z_params.x + fx.froxel_z_params.y, 1.0)) * fx.froxel_z_params.z;
 }
 
+#include "volume_shadow.glsl"
+
 float sample_csm_froxel(vec3 world_p, float view_depth) {
     uint count = min(fx.flags.y, 4u);
     if (count == 0u) {
@@ -92,14 +94,7 @@ float sample_csm_froxel(vec3 world_p, float view_depth) {
     uint c = min(uint(gt.x + gt.y + gt.z + gt.w), count - 1u);
     vec4 sc = fx.cascade_vp[c] * vec4(world_p, 1.0);
     vec2 uv = vec2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || sc.z < 0.0 || sc.z > 1.0) {
-        return 1.0;
-    }
-    float fl = float(c);
-    if ((fx.flags.z & (1u << c)) != 0u) {
-        return texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(uv, fl, sc.z));
-    }
-    return texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(uv, fl, sc.z));
+    return volume_shadow(c, vec3(uv, sc.z), fx.flags.z);
 }
 
 #ifdef ENTRY_froxel_scatter_cs

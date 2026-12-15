@@ -50,7 +50,7 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     vec4 z_params;      // b, o, s, 0
     uvec4 grid_dims;    // tiles_x, tiles_y, z_slices, pixel_shift
     uvec4 flags;        // stage_mask, cascade_count, debug_view, cache_hit_mask
-    vec4 environment;   // fog density, surface grain, reserved, reserved
+    vec4 environment;   // fog density, surface grain, sky fade start, solar radius
 } frame;
 
 struct GpuLocalLight {
@@ -221,13 +221,15 @@ layout(set = 0, binding = 14) uniform texture2D god_rays_tex;
 layout(set = 0, binding = 15) uniform texture2D half_depth_tex;
 
 // Sample half-res god-rays via scale-invariant 2x2 Joint Bilateral Upsampling (Toth / Killzone).
-vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth) {
+vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth, float ray_dist) {
     vec2 half_size = max(fog_u.god_ray_params.zw, vec2(1.0));
     vec2 p = screen_uv * half_size - vec2(0.5);
     ivec2 b = ivec2(floor(p));
     vec2 f = clamp(p - vec2(b), vec2(0.0), vec2(1.0));
     ivec2 max_c = ivec2(half_size) - ivec2(1);
     float inv_ref = 1.0 / max(view_depth, 1e-3);
+    // Convert the radial march limit to the same axial depth as the mip.
+    float limit_z = fog_u.sun_phase_b.w * view_depth / max(ray_dist, 1e-3);
     float eps = max(fog_u.god_ray_params.y, 1e-4);
     bool is_ortho = fog_u.camera_depth.z > 0.5;
 
@@ -246,6 +248,10 @@ vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth) {
                 ? view_depth_from_ndc(z_lo_ndc, fog_u.camera_depth.x, fog_u.camera_depth.y, is_ortho)
                 : fog_u.camera_depth.y;
             vec4 v_lo = texelFetch(god_rays_tex, tc, 0);
+            // The depth mip retains the farthest of four samples. Thin leaves
+            // can have *no* matching sample: don't integrate light behind them.
+            float march_end = min(z_lo, limit_z);
+            v_lo.rgb *= min(view_depth / max(march_end, 1e-3), 1.0);
             float rel_diff = abs(view_depth - z_lo) * inv_ref;
             if (rel_diff < best_diff) {
                 best_diff = rel_diff;
@@ -368,7 +374,7 @@ vec4 evaluate_volumetric_stack(
 
     // 3. Half-resolution pre-split CSM & local light god-rays via 2x2 JBU.
     if ((vmask & STAGE_GOD_RAYS) != 0u) {
-        vec4 gr_val = sample_god_rays_jbu(screen_uv, view_depth);
+        vec4 gr_val = sample_god_rays_jbu(screen_uv, view_depth, ray_dist);
         acc_inscatter = acc_inscatter + gr_val.rgb;
     }
 
@@ -608,6 +614,25 @@ struct Surface {
     vec2 pixel;
 };
 
+// Angular separation via chord length retains precision at the solar limb.
+// Geometry occludes the disk before the atmosphere attenuates its radiance.
+vec3 sky_radiance(vec3 ray_dir) {
+    vec3 sky = fog_u.clear_and_observer.rgb;
+    float radius = frame.environment.w;
+    if (radius > 0.0) {
+        float r = length(ray_dir - frame.sun.xyz) / radius;
+        float disk = 1.0 - smoothstep(0.9, 1.1, r);
+        float halo = 1.0 / (1.0 + r * r);
+        // At grazing solar elevations, long paths through the atmosphere
+        // tint the horizon while preserving the original color overhead.
+        float dusk = 1.0 - smoothstep(0.0, 0.4, abs(frame.sun.y));
+        float haze = exp(-4.5 * abs(ray_dir.y)) * dusk;
+        sky = mix(sky, frame.radiance.rgb * 0.14, haze);
+        sky += frame.radiance.rgb * (12.0 * disk + 1.8 * halo);
+    }
+    return sky;
+}
+
 // All lighting of one surface point: sun with cascaded and contact shadows,
 // clustered local lights, ambient with occlusion, and the debug views.
 vec4 shade(Surface i) {
@@ -646,7 +671,9 @@ vec4 shade(Surface i) {
 
     vec2 screen_uv = i.pixel * frame.viewport.zw;
     if ((frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
-        float contact = textureLod(sampler2D(contact_tex, linear_sampler), screen_uv, 0.0).r;
+        // Full-resolution contact visibility maps one-to-one to framebuffer
+        // pixels. Do not filter across neighboring silhouettes.
+        float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
         sun_vis = min(sun_vis, contact);
     }
 
@@ -729,7 +756,14 @@ vec4 shade(Surface i) {
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
     if (fog_u.vol_flags.x != 0u) {
         vec3 ray_dir = (cam_dist > 1e-5) ? ((i.p - frame.eye.xyz) / cam_dist) : -v;
-        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, cam_dist, view_depth, tile_lfv_count);
+        float start = frame.environment.z;
+        float end = fog_u.distance_params.z;
+        float fog_dist = cam_dist;
+        if (start > 0.0 && end > start && cam_dist > start) {
+            hdr = mix(hdr, sky_radiance(ray_dir), smoothstep(start, end, cam_dist));
+            fog_dist = min(cam_dist, end);
+        }
+        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, fog_dist, view_depth, tile_lfv_count);
         hdr = hdr * vol_result.a + vol_result.rgb;
     } else if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
@@ -829,7 +863,7 @@ void main() {
         float sky_view_z = max(dot(frame.view_z_row.xyz, ray_dir) * sky_dist, 1.0);
         uint sky_lfv_count = 0u;
         vec4 vol = evaluate_volumetric_stack(gl_FragCoord.xy, screen_uv, ray_dir, sky_dist, sky_view_z, sky_lfv_count);
-        vec3 sky_hdr = fog_u.clear_and_observer.rgb * vol.a + vol.rgb;
+        vec3 sky_hdr = sky_radiance(ray_dir) * vol.a + vol.rgb;
         if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
             sky_hdr = vec3(vol.a);
         } else if (debug_mode == DEBUG_VOLUMETRIC_INSCATTER) {

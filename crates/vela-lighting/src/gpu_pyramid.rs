@@ -202,7 +202,27 @@ impl DepthPyramid {
         clip: Mat4,
         timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
     ) {
-        if source.contains(&0) {
+        self.build_levels_timed(
+            device,
+            encoder,
+            (depth, source, source_gen),
+            clip,
+            usize::MAX,
+            timestamp_writes,
+        );
+    }
+    /// Reduce just the requested prefix for consumers such as half-res shafts.
+    /// A partial chain must not be used for hierarchical occlusion.
+    pub fn build_levels_timed(
+        &mut self,
+        device: &w::Device,
+        encoder: &mut w::CommandEncoder,
+        (depth, source, source_gen): (&w::TextureView, [u32; 2], u64),
+        clip: Mat4,
+        level_count: usize,
+        timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
+        if source.contains(&0) || level_count == 0 {
             return;
         }
         if self.source != source || self.texture.is_none() {
@@ -236,13 +256,17 @@ impl DepthPyramid {
             timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
-        for (level, group) in std::iter::once(first).chain(&self.groups).enumerate() {
+        for (level, group) in std::iter::once(first)
+            .chain(&self.groups)
+            .take(level_count)
+            .enumerate()
+        {
             let [width, height] = self.level_size(level);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
         drop(pass);
         self.clip = clip;
-        self.valid = true;
+        self.valid = level_count >= self.levels.len();
     }
 }

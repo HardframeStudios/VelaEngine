@@ -1,10 +1,6 @@
 //! Low-detail woodland surrounding the detailed plots of the near field.
-use super::{
-    flora::radial,
-    world::{Plant, Rng, SIZE, ground_grid},
-};
+use super::world::{Plant, Rng, SIZE, ground_grid};
 use anyhow::Result;
-use std::f32::consts::TAU;
 use vela::prelude::*;
 
 // Each plot owns the eight equivalent cells in a 3x3 tiling. Only the slots
@@ -77,7 +73,7 @@ pub fn soils(material: Material) -> Result<Vec<Mesh>> {
         .collect()
 }
 
-// Smooth lattice noise in the horizontal plane keeps the panoramic seam continuous.
+/// Smooth lattice noise for rock fractures and woodland clearings.
 pub fn noise(x: f32, z: f32) -> f32 {
     let sample = |i: i32, j: i32| {
         let mut h = (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x85ebca6b);
@@ -90,42 +86,4 @@ pub fn noise(x: f32, z: f32) -> f32 {
     let (a, b) = (x.floor() as i32, z.floor() as i32);
     let row = |k| sample(a, k) * (1. - u) + sample(a + 1, k) * u;
     row(b) * (1. - v) + row(b + 1) * v
-}
-pub fn ridge_height(a: f32, t: f32) -> f32 {
-    let p = radial(a) * (152. + t * 81.);
-    let mut relief = 0.;
-    let mut f = 0.024;
-    for amp in [19., 10., 5., 2.8, 1.6, 0.9] {
-        relief += amp * (noise(p.x * f, p.z * f) - 0.5);
-        f *= 2.13;
-    }
-    let peak = 34. + 9. * (a * 3.).sin() + 6. * (a * 9.).cos();
-    -1.35 + peak * t * t * (3. - 2. * t) + relief * t
-}
-pub fn ridge(cluster: Option<u32>) -> Result<Mesh> {
-    let geom = Geometry::surface(1536, 96, |u, t| {
-        let angle = u * TAU;
-        let r = 152. + t * 81.;
-        let h = ridge_height(angle, t);
-        let slope = (ridge_height(angle, t + 0.001) - h) / 0.081;
-        let along = (ridge_height(angle + 0.001, t) - h) / (r * 0.001);
-        let n = (Vec3::Y - radial(angle) * slope - radial(angle + TAU * 0.25) * along).normalize();
-        Vertex::new(radial(angle) * r + Vec3::Y * h, n)
-    })?;
-    let mut mesh = Mesh::new(
-        geom,
-        Material {
-            color: Vec3::new(0.073, 0.112, 0.093),
-            emissive: Vec3::new(0.059, 0.098, 0.148),
-            roughness: 1.,
-            metalness: 0.,
-        },
-    )
-    .with_shadows(false);
-    if let Some(size) = cluster
-        && mesh.geometry.indices().len() / 3 > size as usize
-    {
-        mesh = mesh.with_virtual_geometry(size)?;
-    }
-    Ok(mesh)
 }

@@ -4,7 +4,7 @@
 #[cfg(feature = "volumetric-fog")]
 use crate::gpu_timers::{SLOT_FROXEL_FOG, SLOT_GOD_RAYS};
 use crate::{
-    STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_VOLUMETRICS,
+    STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_SHADOW_CACHE, STAGE_VOLUMETRICS,
     gpu::LitRenderer,
     gpu_layouts::{FrameInputs, LitFrameUniform, uniform_buffer},
     gpu_pyramid::{DepthPyramid, halved},
@@ -661,10 +661,22 @@ impl LitRenderer {
         queue.write_buffer(&self.volumetric.fog_ubo, 0, bytemuck::bytes_of(&fog_u));
 
         let phase = PrecomputedPhase::from_model(s.fog.phase);
+        // Cached and newly rebuilt static layers are equally valid. The active
+        // array holds only movers while caching, all casters otherwise.
+        let shadow_layers = if self.active_stages & STAGE_SHADOW_CACHE != 0 {
+            0xf | (u32::from(inputs.movable_cascade_mask & 0xf) << 4)
+        } else {
+            0xf0
+        };
         if (vol_mask & STAGE_GOD_RAYS) != 0 {
             let h = halved([inputs.width.max(1), inputs.height.max(1)]);
             let hw = h[0] as f32;
             let hh = h[1] as f32;
+            let phase_index = if self.temporal_jitter {
+                self.frame_index & 63
+            } else {
+                0
+            };
             let gr_u = GpuGodRayUniform {
                 inv_clip_rel: lit.inv_clip_rel,
                 cascade_vp: lit.cascade_vp,
@@ -690,7 +702,7 @@ impl LitRenderer {
                     s.god_rays.steps.clamp(4, 64),
                     s.god_rays.local_light_steps.min(16),
                     lit.flags[1],
-                    (u32::from(inputs.cache_hit_mask) & 15) | ((self.frame_index & 63) << 8),
+                    shadow_layers | (phase_index << 8),
                 ],
                 phase_a: fog_u.sun_phase_a,
                 phase_b: fog_u.sun_phase_b,
@@ -761,7 +773,7 @@ impl LitRenderer {
                 flags: [
                     vol_mask,
                     lit.flags[1],
-                    u32::from(inputs.cache_hit_mask) & 15,
+                    shadow_layers,
                     s.froxel_fog.multi_scatter_octaves.clamp(1, 4)
                         | (hist_flag << 8)
                         | ((self.frame_index & 255) << 16),
@@ -787,14 +799,25 @@ impl LitRenderer {
             return;
         }
 
-        // Build exact post-prepass Hi-Z pyramid (mip 0 = half-res depth for JBU, full chain for froxel early-exit).
+        // Late visibility draws can change depth after occlusion. Reduce the
+        // final depth only as far as the active volume passes sample it.
         let extent = [self.screen.width.max(1), self.screen.height.max(1)];
-        self.volumetric.vol_pyramid.build_cached_timed(
+        let (levels, slot) = if vol_mask & STAGE_FROXEL_FOG != 0 {
+            (
+                self.volumetric.froxel_active_dims[3] as usize,
+                SLOT_FROXEL_FOG,
+            )
+        } else {
+            (1, SLOT_GOD_RAYS)
+        };
+        let ts = self.timers.as_mut().and_then(|t| t.compute_writes(slot));
+        self.volumetric.vol_pyramid.build_levels_timed(
             &self.device,
             encoder,
             (&self.screen.depth_view, extent, self.screen.generation),
             self.frame_cam.clip,
-            None,
+            levels,
+            ts,
         );
 
         if (vol_mask & STAGE_GOD_RAYS) != 0

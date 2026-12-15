@@ -272,17 +272,17 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
         let _ = writeln!(out, "\n## Garden Lighting Stage Sweep\n");
         let _ = writeln!(
             out,
-            "| Stage Config | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre | Grd | AO | Cnt | Lit | Ton | GPU p50 (ms) | Wall FPS |"
+            "| Stage Config | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre | Grd | AO | Cnt | Rays | Lit | Ton | GPU p50 (ms) | Wall FPS |"
         );
         let _ = writeln!(
             out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         for r in stages {
             let gpu = r.get("gpu_ms_p50").unwrap_or(&Value::Null);
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 r.get("label").and_then(Value::as_str).unwrap_or("--"),
                 opt_f(r.get("cpu_ms_p50"), 3),
                 opt_f(r.get("frame_ms_p50"), 3),
@@ -292,6 +292,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
                 opt_f(gpu.get("light_grid"), 2),
                 opt_f(gpu.get("gtao"), 2),
                 opt_f(gpu.get("contact"), 2),
+                opt_f(gpu.get("god_rays"), 2),
                 opt_f(gpu.get("lighting"), 2),
                 opt_f(gpu.get("tonemap"), 2),
                 opt_f(gpu.get("total"), 2),
@@ -305,11 +306,11 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
         let _ = writeln!(out, "\n### Garden A/B Feature Matrix\n");
         let _ = writeln!(
             out,
-            "| Config | Upload (B) | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre+Lt | Pyr+Oc | Lit | GPU p50 (ms) | Wall FPS | Skipped |"
+            "| Config | Upload (B) | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre+Lt | Pyr+Oc | Rays | Lit | GPU p50 (ms) | Wall FPS | Skipped |"
         );
         let _ = writeln!(
             out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         for r in ab {
             let gpu = r.get("gpu_ms_p50").unwrap_or(&Value::Null);
@@ -325,7 +326,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             };
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 r.get("label").and_then(Value::as_str).unwrap_or("--"),
                 r.get("uploaded_bytes").and_then(Value::as_u64).unwrap_or(0),
                 opt_f(r.get("cpu_ms_p50"), 3),
@@ -334,6 +335,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
                 opt_f(gpu.get("shadows"), 2),
                 pre.map_or_else(|| "--".into(), |v| format!("{v:.2}")),
                 oc.map_or_else(|| "--".into(), |v| format!("{v:.2}")),
+                opt_f(gpu.get("god_rays"), 2),
                 opt_f(gpu.get("lighting"), 2),
                 opt_f(gpu.get("total"), 2),
                 opt_f(r.get("wall_fps"), 1),

@@ -168,6 +168,7 @@ impl GardenDevtools {
                         .metric("Shadow static instances", t.static_shadow_instances)
                         .metric("Shadow movable instances", t.movable_shadow_instances)
                         .metric("GPU Shadows ms", t.timings.shadows_ms)
+                        .metric("GPU Sun Shafts ms", t.timings.god_rays_ms)
                         .metric("GPU Occl Early ms", t.timings.occlusion_early_ms)
                         .metric("GPU Prepass ms", t.timings.prepass_ms)
                         .metric("GPU Pyramid ms", t.timings.pyramid_ms)

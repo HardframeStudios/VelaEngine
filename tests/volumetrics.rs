@@ -397,10 +397,13 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
         .add("sun")
         .at(20.0, 18.0, 15.0)
         .with(DirectionalLight::new(Vec3::ONE, 4.0));
-    scene.add("floor").at(0.0, -0.5, -10.0).with(Mesh::new(
-        Geometry::box_geometry(60.0, 1.0, 60.0)?,
-        Vec3::new(0.3, 0.35, 0.28),
-    ));
+    scene.add("floor").at(0.0, -0.5, -10.0).with(
+        Mesh::new(
+            Geometry::box_geometry(60.0, 1.0, 60.0)?,
+            Vec3::new(0.3, 0.35, 0.28),
+        )
+        .as_static(),
+    );
     scene.add("pillar").at(0.0, 3.0, -6.0).with(Mesh::new(
         Geometry::box_geometry(2.0, 6.0, 2.0)?,
         Vec3::new(0.6, 0.55, 0.5),
@@ -445,7 +448,7 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
     // GPU wgpu volumetric smoke test (gracefully skips if no adapter is available).
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     {
-        use vela::lighting::{STAGE_FROXEL_FOG, STAGE_HEIGHT_FOG, STAGE_LOCAL_FOG};
+        use vela::lighting::{STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_HEIGHT_FOG, STAGE_LOCAL_FOG};
         let instance = vela::gpu::wgpu::Instance::default();
         if let Ok(adapter) = pollster::block_on(instance.request_adapter(
             &vela::gpu::wgpu::RequestAdapterOptions {
@@ -458,8 +461,10 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
             let tex = device.create_texture(&vela::gpu::wgpu::TextureDescriptor {
                 label: Some("volumetrics test target"),
                 size: vela::gpu::wgpu::Extent3d {
-                    width: 160,
-                    height: 90,
+                    // Resize across a workgroup boundary; the shaft pass must
+                    // use the rounded-down depth mip, not the ceil-sized AO grid.
+                    width: 163,
+                    height: 93,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -474,17 +479,29 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
                 vela::lighting::LightingPipeline::new(&device, &queue, format, 160, 90, 512);
             for stages in [
                 STAGE_HEIGHT_FOG,
+                STAGE_HEIGHT_FOG | STAGE_GOD_RAYS,
                 STAGE_HEIGHT_FOG | STAGE_LOCAL_FOG,
                 STAGE_HEIGHT_FOG | STAGE_LOCAL_FOG | STAGE_FROXEL_FOG,
                 STAGE_ALL_WITH_VOLUMETRICS,
             ] {
                 pipe.settings = settings;
                 pipe.settings.stages = vela::lighting::STAGE_ALL | stages;
+                pipe.settings.fog.sky_fade_start = 100.;
+                pipe.settings.fog.sun_angular_radius = 0.02;
                 pipe.render(&queue, &mut scene, cam, &view)?;
+                if stages & STAGE_GOD_RAYS != 0 {
+                    assert_eq!(pipe.renderer.volumetric.god_rays_size, [81, 46]);
+                }
             }
             device.poll(vela::gpu::wgpu::PollType::wait_indefinitely())?;
             assert!(pipe.extractor.telemetry.visible_fog_volumes >= 1);
             assert!(pipe.extractor.telemetry.active_froxels > 0);
+            pipe.settings.set_stage(vela::lighting::STAGE_HDR, false);
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            assert_eq!(
+                pipe.renderer.active_stages & vela::lighting::STAGE_VOLUMETRICS,
+                0
+            );
         }
     }
     Ok(())

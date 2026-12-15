@@ -1,8 +1,7 @@
 #version 450
 // Stage 5 — Early-out screen-space Reverse-Z depth-window contact shadows.
-// Reads the Rg32Uint Visibility Buffer directly (zero Rgba8/Rgb10a2 normal pass)
-// and exits entire 8x8 workgroup tiles immediately when all pixels are sky or
-// facing away from the sun (nl <= 0.005).
+// Read the visibility buffer directly. Each invocation writes its own pixel,
+// including partially covered workgroups at the viewport boundary.
 
 #include "common.glsl"
 
@@ -23,46 +22,23 @@ layout(set = 0, binding = 1) uniform texture2D depth_tex;
 layout(set = 0, binding = 2) uniform utexture2D vis_tex;
 layout(rgba8, set = 0, binding = 3) uniform writeonly image2D contact_out;
 
-shared uint wg_active;
-
 void main() {
-    uvec3 gid = gl_GlobalInvocationID;
-    uint lid = gl_LocalInvocationIndex;
-
-    if (lid == 0u) {
-        wg_active = 0u;
-    }
-    barrier();
-
-    uvec2 size = uvec2(uint(u.viewport.x), uint(u.viewport.y));
-    bool in_bounds = gid.x < size.x && gid.y < size.y;
-    ivec2 px = ivec2(gid.xy);
-    vec3 sun = u.sun_dir.xyz;
-
-    bool is_active = false;
-    float start_depth = 0.0;
-    if (in_bounds) {
-        uvec4 vis = texelFetch(vis_tex, px, 0);
-        if (vis.x != 0u) {
-            vec3 n_world = unpack_oct_normal(vis.y);
-            if (dot(n_world, sun) > 0.005) {
-                start_depth = texelFetch(depth_tex, px, 0).r;
-                if (start_depth > 0.0) {
-                    is_active = true;
-                    atomicOr(wg_active, 1u);
-                }
-            }
-        }
-        if (!is_active) {
-            imageStore(contact_out, px, vec4(1.0));
-        }
-    }
-    barrier();
-
-    if (wg_active == 0u || !is_active) {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(contact_out);
+    if (any(greaterThanEqual(px, size))) {
         return;
     }
-
+    vec3 sun = u.sun_dir.xyz;
+    uvec4 vis = texelFetch(vis_tex, px, 0);
+    if (vis.x == 0u || dot(unpack_oct_normal(vis.y), sun) <= 0.005) {
+        imageStore(contact_out, px, vec4(1.0));
+        return;
+    }
+    float start_depth = texelFetch(depth_tex, px, 0).r;
+    if (start_depth <= 0.0) {
+        imageStore(contact_out, px, vec4(1.0));
+        return;
+    }
     bool is_ortho = u.sun_dir.w > 0.5;
     vec2 uv = (vec2(px) + vec2(0.5)) * u.viewport.zw;
     float view_depth = view_depth_from_ndc(start_depth, u.proj_params.z, u.proj_params.w, is_ortho);
@@ -112,7 +88,7 @@ void main() {
     float cur_z = ray_start.z + ray_delta.z * first_t + tolerance;
     vec2 step_uv = delta_uv * step_t;
     float step_z = ray_delta.z * step_t;
-    ivec2 max_coord = ivec2(size) - ivec2(1);
+    ivec2 max_coord = size - ivec2(1);
 
     float visibility = 1.0;
     for (uint i = 0u; i < steps; i = i + 1u) {

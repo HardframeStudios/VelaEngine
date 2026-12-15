@@ -19,7 +19,7 @@ layout(std140, set = 0, binding = 0) uniform GodRayUniform {
     vec4 half_viewport;    // half_w, half_h, inv_half_w, inv_half_h
     vec4 light_z_params;   // b, o, s, 0
     uvec4 light_grid_dims; // tiles_x, tiles_y, z_slices, pixel_shift
-    uvec4 counts_and_flags;// steps, local_steps, cascade_count, cache_hit_mask | (frame << 8)
+    uvec4 counts_and_flags;// steps, local_steps, cascade_count, shadow layers | (frame << 8)
     vec4 phase_a;
     vec4 phase_b;
     vec4 camera_depth;     // near, far, is_ortho, intensity
@@ -47,16 +47,7 @@ layout(std430, set = 0, binding = 7) readonly buffer CellIndicesBuf {
 };
 layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D god_rays_out;
 
-float sample_csm_single(uint c, vec3 uvw, uint cache_mask) {
-    if (uvw.x < 0.0 || uvw.x > 1.0 || uvw.y < 0.0 || uvw.y > 1.0 || uvw.z < 0.0 || uvw.z > 1.0) {
-        return 1.0;
-    }
-    float fl = float(c);
-    if ((cache_mask & (1u << c)) != 0u) {
-        return texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), vec4(uvw.xy, fl, uvw.z));
-    }
-    return texture(sampler2DArrayShadow(shadow_array, shadow_sampler), vec4(uvw.xy, fl, uvw.z));
-}
+#include "volume_shadow.glsl"
 
 // Compute orthographic shadow-space UVZ coordinate for world point `p`.
 vec3 world_to_csm_uvz(uint c, vec3 p) {
@@ -94,7 +85,7 @@ void main() {
 
     uint total_steps = clamp(gr.counts_and_flags.x, 4u, 64u);
     uint cascade_count = min(gr.counts_and_flags.z, 4u);
-    uint cache_mask = gr.counts_and_flags.w & 15u;
+    uint layers = gr.counts_and_flags.w & 255u;
     float frame_phase = float((gr.counts_and_flags.w >> 8u) & 63u);
     float jitter = spatial_noise(vec2(gid), frame_phase);
 
@@ -136,7 +127,7 @@ void main() {
             vec3 duvw = world_to_csm_uvz(c, p1) - uvw;
 
             for (uint s = 0u; s < steps_c; s = s + 1u) {
-                float vis = sample_csm_single(c, uvw, cache_mask);
+                float vis = volume_shadow(c, uvw, layers);
                 accum_lit = accum_lit + accum_t * vis * step_int;
                 accum_t = accum_t * step_trans;
                 uvw = uvw + duvw;

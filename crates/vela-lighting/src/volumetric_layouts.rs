@@ -182,8 +182,8 @@ impl GpuFogUniform {
         let view_y = inp.froxel_dims[1].max(1) as f32;
         let uv_max_x = ((view_x - 0.5) / alloc_x).clamp(0.0, 1.0);
         let uv_max_y = ((view_y - 0.5) / alloc_y).clamp(0.0, 1.0);
-        let half_w = inp.viewport[0].div_ceil(2).max(1) as f32;
-        let half_h = inp.viewport[1].div_ceil(2).max(1) as f32;
+        // Match the actual depth mip and shaft texture, including odd window sizes.
+        let [half_w, half_h] = crate::gpu_pyramid::halved(inp.viewport).map(|n| n as f32);
 
         Self {
             layer0: [

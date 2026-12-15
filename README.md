@@ -26,33 +26,37 @@
 ## Garden · Wildwood
 
 Explore a procedurally seeded forest with a moving 14×14 grid of 12 m plots.
-A surrounding belt of simplified trees extends the view to the mountain skyline without fog.
+Eight surrounding grids replay the same seeded trees at lower detail out to a 228 m
+horizon. Low sunlight scatters through the moving canopy and fades into height fog.
 WASD moves, left Shift accelerates, and holding Space climbs up to 36 m above eye level.
 Release Space to land. Click once to capture the mouse for free look. Click again to walk toward the ground
 at the centre of the view. WASD or Space cancels the walk. Esc releases the mouse,
 then Esc exits. Dragging and arrow keys also work without capture.
-Q/E rotates the sun, P pauses animation and H hides the HUD.
+Q/E rotates the sun, P pauses animation, 7 toggles sun shafts, I expands the live
+statistics and H hides the HUD.
 
 The default preset runs GPU virtual geometry on the terrain, granite and trunks.
 Leaves, twigs and grass stay instanced to preserve thin silhouettes. It uses
-four 4096² shadow cascades, two-pass Hi-Z occlusion and uncapped presentation.
+four 2048² shadow cascades, half-resolution shadow-marched shafts, two-pass Hi-Z
+occlusion and uncapped presentation. `--shadow-size 4096` selects higher resolution shadows.
 
 - Press `P` to freeze the wind. Press `G` to see the actual visible geometry clusters
   in colour against grey whole meshes. Move toward a trunk to inspect refinement.
 - Press `C` to compare against whole meshes and `O` to toggle Hi-Z. The HUD shows
   asset LOD depth, submitted DAG tiles and occlusion counters. The CPU triangle
   count excludes GPU cut selection.
-- Press `G` again for lighting, `T` to orbit the sun and `M` to cycle cascades,
+- Press `G` again for lighting, `T` to orbit the sun and `Tab` to cycle cascades,
   shadow cache, direct/indirect light, ambient occlusion and other debug views.
 - For a reproducible cluster view run `cargo run --release --example garden -- --headless --frozen --show-clusters --output /tmp/clusters.ppm`.
   Use `--whole` for the whole-mesh baseline and `--no-occlusion` to disable Hi-Z.
 
 
-Use `--scale 0 --shadow-size 2048` for lighter ground cover and smaller shadows.
+Use `--scale 0 --shadow-size 1024` for lighter ground cover and smaller shadows.
 Earlier sanctuary benchmark results use different geometry and camera settings.
 
 ```sh
-cargo run --release --example garden                                             # ~53k meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden                                             # ~95k meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden -- --headless --altitude 26 --frozen --no-hud --output /tmp/canopy.ppm
 cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline

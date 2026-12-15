@@ -68,7 +68,7 @@ impl Bedrock {
             let stone = outcrop(13.7 * i as f32)?;
             surfaces.push((
                 make(soil, Vec3::new(0.151, 0.088, 0.039))?,
-                make(stone, Vec3::new(0.235, 0.232, 0.20))?,
+                make(stone, Vec3::new(0.21, 0.19, 0.139))?,
             ));
         }
         Ok(Self {

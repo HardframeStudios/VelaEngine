@@ -109,7 +109,13 @@ impl LitRenderer {
         let hdr_on = cfg!(feature = "hdr") && hdr_cfg_on && s.stage_enabled(STAGE_HDR);
         let mut mask = s.stages & LightingSettings::compiled_stage_mask();
         if !hdr_on {
-            mask &= !(STAGE_HDR | STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS);
+            // The forward fallback doesn't encode depth-based volume passes
+            // or resolve the sky. Never composite textures from the last HDR frame.
+            mask &= !(STAGE_HDR
+                | STAGE_GTAO
+                | STAGE_BENT_NORMAL
+                | STAGE_CONTACT_SHADOWS
+                | crate::STAGE_VOLUMETRICS);
         }
         #[cfg(feature = "csm")]
         if inputs.cascades.is_none() {
@@ -161,7 +167,12 @@ impl LitRenderer {
         };
 
         let mut lit = LitFrameUniform {
-            environment: [s.fog_density, s.surface_grain, 0., 0.],
+            environment: [
+                s.fog_density,
+                s.surface_grain,
+                s.fog.sky_fade_start,
+                s.fog.sun_angular_radius,
+            ],
             clip: clip.to_cols_array_2d(),
             inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],

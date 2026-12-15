@@ -9,14 +9,15 @@ use vela::prelude::*;
 pub enum Cards {
     Leaf,
     Blade,
+    Grass,
     Fern,
 }
 
 /// Screen and shadow error thresholds in object metres. Interleave the
 /// two crown layers so a tree never changes all its foliage at once.
-pub const SHADE_ERRORS: [f32; 7] = [0.018, 0.034, 0.056, 0.085, 0.13, 0.20, 0.30];
-pub const SUN_ERRORS: [f32; 7] = [0.025, 0.044, 0.069, 0.105, 0.16, 0.245, 0.37];
-pub const GROUND_ERRORS: [f32; 4] = [0.016, 0.033, 0.058, 0.095];
+pub const SHADE_ERRORS: [f32; 7] = [0.013, 0.024, 0.041, 0.063, 0.093, 0.14, 0.22];
+pub const SUN_ERRORS: [f32; 7] = [0.017, 0.031, 0.049, 0.078, 0.115, 0.17, 0.265];
+pub const GROUND_ERRORS: [f32; 5] = [0.009, 0.018, 0.032, 0.054, 0.082];
 
 #[derive(Clone, Copy)]
 pub enum Layer {
@@ -61,11 +62,15 @@ impl Shape {
         let side = dir.cross(Vec3::Y).normalize_or(Vec3::X) * w;
         let mid = a + dir * 0.46 + Vec3::Y * w * 0.54;
         let i = self.vertices.len() as u32;
-        for p in [a, mid - side, mid + side, a + dir] {
-            self.vertices.push(Vertex::new(
-                p,
-                (Vec3::Y * 0.65 + dir.normalize_or(Vec3::Y)).normalize_or(Vec3::Y),
-            ));
+        let up = side.cross(dir).normalize_or(Vec3::Y);
+        let edge = side.normalize_or_zero() * 0.55;
+        for (p, n) in [
+            (a, up),
+            (mid - side, up - edge),
+            (mid + side, up + edge),
+            (a + dir, up + dir.normalize_or_zero() * 0.42),
+        ] {
+            self.vertices.push(Vertex::new(p, n.normalize_or(up)));
         }
         self.indices.extend([i, i + 1, i + 2, i + 1, i + 3, i + 2]);
     }
@@ -95,26 +100,53 @@ impl Shape {
         }
     }
 
+    /// Tapered ribbon. The root grows upright, then the blade bends out of
+    /// the tuft. Rotate the cross section toward the tip to catch grazing light.
+    pub fn grass_blade(&mut self, root: Vec3, lean: Vec3, height: f32, width: f32) {
+        let out = lean.normalize_or(Vec3::X);
+        let side = out.cross(Vec3::Y);
+        let i = self.vertices.len() as u32;
+        for t in [0_f32, 0.52, 0.82] {
+            let p = root + lean * t * t + Vec3::Y * height * t * (1.45 - 0.45 * t);
+            let tangent = lean * (2. * t) + Vec3::Y * height * (1.45 - 0.9 * t);
+            let rib = (side + out * t * 0.55).normalize();
+            let normal = rib.cross(tangent).normalize_or(Vec3::Y);
+            for sign in [-1., 1.] {
+                self.vertices.push(Vertex::new(
+                    p + rib * (sign * width * (1. - t * t)),
+                    (normal + rib * (sign * 0.38)).normalize(),
+                ));
+            }
+        }
+        self.vertices.push(Vertex::new(
+            root + lean + Vec3::Y * height,
+            (Vec3::Y - out * 0.2).normalize(),
+        ));
+        self.indices
+            .extend([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6].map(|j| i + j));
+    }
     /// Oval leaf with a bent midrib and different normals on its two halves.
     pub fn blade(&mut self, root: Vec3, dir: Vec3, width: f32) {
         let side = dir.cross(Vec3::Y).normalize_or(Vec3::X);
         let n = side.cross(dir).normalize_or(Vec3::Y);
         let i = self.vertices.len() as u32;
-        let mid = root + dir * 0.43 + n * width * 0.38;
+        let mid = root + dir * 0.43 + n * width * 0.29;
+        let shoulder = root + dir * 0.76 + n * width * 0.15;
+        let along = dir.normalize_or_zero();
         for (p, tilt) in [
-            (root, 0.),
-            (mid - side * width, -0.36),
-            (mid + side * width, 0.36),
-            (root + dir * 0.75 - side * width * 0.68, -0.29),
-            (root + dir * 0.75 + side * width * 0.68, 0.29),
-            (root + dir, 0.),
+            (root, -along * 0.42),
+            (mid - side * width, -side * 0.67),
+            (mid + side * width, side * 0.67),
+            (shoulder - side * width * 0.68, along * 0.2 - side * 0.49),
+            (shoulder + side * width * 0.68, along * 0.2 + side * 0.49),
+            (root + dir, along * 0.58),
+            (mid + n * width * 0.35, Vec3::ZERO),
         ] {
             self.vertices
-                .push(Vertex::new(p, (n + side * tilt).normalize_or(n)));
+                .push(Vertex::new(p, (n + tilt).normalize_or(n)));
         }
-        for [a, b, c] in [[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4]] {
-            self.indices.extend([i + a, i + b, i + c]);
-        }
+        self.indices
+            .extend([0, 1, 6, 0, 6, 2, 1, 3, 6, 6, 3, 4, 6, 4, 2, 3, 5, 4].map(|j| i + j));
     }
     /// Thin whole botanical units, never individual triangles. Each dyadic
     /// sample is a subset of the previous one, with a different phase per
@@ -127,8 +159,9 @@ impl Shape {
         };
         let (vertices, indices, tip_vertex) = match cards {
             Cards::Leaf => (4, 6, 3),
-            Cards::Blade => (6, 12, 5),
-            Cards::Fern => (10, 18, 5),
+            Cards::Blade => (7, 18, 5),
+            Cards::Grass => (7, 15, 6),
+            Cards::Fern => (11, 24, 5),
         };
         anyhow::ensure!(
             self.vertices.len().is_multiple_of(vertices)
@@ -141,11 +174,14 @@ impl Shape {
             let stride = 2usize << level;
             let source = mesh.geometry();
             let count = (source.vertices().len() / vertices).div_ceil(stride);
-            let mut verts = Vec::with_capacity(count * vertices);
-            let mut tris = Vec::with_capacity(count * indices);
+            // Beyond the first tier the ridge is sub-pixel. Keep the two
+            // shoulders and the tip rather than drawing six tiny triangles.
+            let simple = level > 0 && matches!(cards, Cards::Grass | Cards::Blade);
+            let mut verts = Vec::with_capacity(count * if simple { 4 } else { vertices });
+            let mut tris = Vec::with_capacity(count * if simple { 6 } else { indices });
             // Recover much of the lost projected area without inflating the
             // crown by sqrt(stride) in every direction. Ground stays rooted.
-            let spread = (stride as f32).powf(0.43);
+            let spread = (stride as f32).powf(0.46);
             let length = if matches!(layer, Layer::Ground) {
                 1.
             } else {
@@ -156,18 +192,38 @@ impl Shape {
                 let phase = (first / 128).wrapping_mul(73) ^ 0x55;
                 let offset = (phase & (stride - 1)).min(chunk.len() / vertices - 1);
                 let unit = &chunk[offset * vertices..(offset + 1) * vertices];
-                let root = Vec3::from(unit[0].position);
+                let mut root = Vec3::from(unit[0].position);
+                if matches!(cards, Cards::Grass) {
+                    root = root.lerp(Vec3::from(unit[1].position), 0.5);
+                }
                 let tip = Vec3::from(unit[tip_vertex].position);
                 let axis = (tip - root).normalize_or_zero();
                 let base = verts.len() as u32;
-                for v in unit {
+                let expand = |j: usize| {
+                    let v = &unit[j];
                     let p = Vec3::from(v.position);
+                    if matches!(cards, Cards::Grass) {
+                        // Widen each pair about its own rib, not the straight
+                        // root-to-tip chord: thinning must not amplify the bow.
+                        let peer =
+                            Vec3::from(unit[if j == tip_vertex { j } else { j ^ 1 }].position);
+                        let position = p + (p - peer) * (0.5 * (spread - 1.));
+                        return Vertex::new(position, Vec3::from(v.normal));
+                    }
                     // Keep the attachment point and cap spray length.
                     let along = axis * axis.dot(p - root);
                     let across = p - root - along;
                     let position = root + along * length + across * spread;
-                    verts.push(Vertex::new(position, Vec3::from(v.normal)));
+                    Vertex::new(position, Vec3::from(v.normal))
+                };
+                if simple {
+                    let edge = if matches!(cards, Cards::Grass) { 2 } else { 1 };
+                    verts.push(Vertex::new(root, Vec3::from(unit[0].normal)));
+                    verts.extend([edge, edge + 1, tip_vertex].map(expand));
+                    tris.extend([0, 1, 2, 1, 3, 2].map(|j| base + j));
+                    continue;
                 }
+                verts.extend((0..unit.len()).map(expand));
                 let src = first + offset;
                 let start = src * indices;
                 let vertex = (src * vertices) as u32;
@@ -198,13 +254,13 @@ impl Shape {
 pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh>> {
     let fir = kind.is_multiple_of(3);
     let birch = kind % 3 == 1;
-    let mut wood = Shape::new(8400);
+    let mut wood = Shape::new(8900);
     let mut limbs = Shape::new(600);
     let mut twigs = Shape::new(3300);
     let mut distant_trunk = Shape::new(72);
     let mut trunk = Shape::new(3840);
-    let mut markings = Shape::new(if birch { 4200 } else { 0 });
-    let mut leaves = [Shape::new(30000), Shape::new(30000)];
+    let mut markings = Shape::new(if birch { 4240 } else { 0 });
+    let mut leaves = [Shape::new(24000), Shape::new(24000)];
     let h = if fir { 15. } else { 11. };
     let r = if birch { 0.16 } else { 0.28 };
     let lean = radial(rng.f32() * TAU) * if fir { 0.23 } else { 0.95 };
@@ -273,11 +329,32 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
             7,
         );
     }
+    // Broken lower whorls on mature spruce. Keep the snags on the wood
+    // mesh so the small forks disappear with the fine branch tier.
+    if fir {
+        let mut seed = Rng(0xa507 + kind as u64);
+        for j in 0..15 {
+            let t = seed.range(0.06, 0.26);
+            let dir = radial(j as f32 * 2.4 + seed.range(-0.2, 0.2));
+            let base = stem(t);
+            let elbow = base + dir * seed.range(0.25, 0.59) - Vec3::Y * 0.12;
+            let tip = elbow + dir * seed.range(0.1, 0.61) + Vec3::Y * seed.range(-0.14, 0.18);
+            wood.tube(base, elbow, 0.043, 0.022, 5);
+            wood.tube(elbow, tip, 0.022, 0.007, 4);
+            wood.tube(
+                elbow,
+                elbow + (dir.cross(Vec3::Y) + dir) * 0.16,
+                0.013,
+                0.002,
+                3,
+            );
+        }
+    }
     let count = if fir { 96 } else { 38 };
     for j in 0..count {
         let t = j as f32 / count as f32;
         let v = if fir {
-            0.17 + 0.82 * t
+            0.25 + 0.74 * t
         } else {
             0.31 + 0.66 * t
         };
@@ -319,17 +396,17 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
                     let spray = (d * 0.32 + twig * 0.32 - Vec3::Y * rng.range(0.06, 0.48))
                         * (1.15 - t * 0.65);
                     let side = spray.cross(Vec3::Y).normalize_or(Vec3::X);
-                    leaves[layer].leaf(p, spray, 0.052);
+                    leaves[layer].leaf(p, spray, 0.039);
                     for sign in [-1., 1.] {
                         leaves[layer].leaf(
-                            p + spray * 0.18,
-                            spray * 0.58 + side * sign * 0.125,
-                            0.038,
+                            p + spray * 0.23,
+                            spray * 0.63 + side * sign * 0.15 + Vec3::Y * (0.055 * sign),
+                            0.031,
                         );
                     }
                 } else {
                     let q = p + d * rng.range(0.15, 0.5) + Vec3::Y * rng.range(-0.29, 0.34);
-                    leaves[layer].blade(p, (q - p) * 0.84, if birch { 0.076 } else { 0.103 });
+                    leaves[layer].blade(p, (q - p) * 0.8, if birch { 0.083 } else { 0.118 });
                 }
             }
         }
@@ -375,7 +452,7 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
 }
 
 pub fn grass(rng: &mut Rng, fern: bool) -> Shape {
-    let mut shape = Shape::new(1700);
+    let mut shape = Shape::new(if fern { 1584 } else { 1080 });
     for i in 0..if fern { 11 } else { 36 } {
         let angle = i as f32 * 2.4;
         let d = radial(angle);
@@ -389,14 +466,15 @@ pub fn grass(rng: &mut Rng, fern: bool) -> Shape {
                 shape.leaf(p, tip / 16. + Vec3::Y * (1. - 2. * t) * 0.034, 0.009);
             }
         } else {
-            let root = d * rng.range(0., 0.67) - Vec3::Y * 0.083;
-            let h = rng.range(0.15, 0.46);
+            let root = d * rng.range(0., 0.72) - Vec3::Y * 0.065;
+            let h = rng.range(0.21, 0.59);
             for _ in 0..6 {
-                shape.leaf(
-                    root,
-                    radial(rng.f32() * TAU) * rng.range(0.02, 0.21)
-                        + Vec3::Y * h * rng.range(0.6, 1.1),
-                    rng.range(0.009, 0.026),
+                let lean = radial(rng.f32() * TAU) * rng.range(0.045, 0.34);
+                shape.grass_blade(
+                    root + lean * 0.11,
+                    lean,
+                    h * rng.range(0.62, 1.16),
+                    rng.range(0.008, 0.021),
                 );
             }
         }
@@ -408,9 +486,13 @@ pub fn debris(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<(&'static str, 
     let mut log = Shape::new(700);
     let mut stump = Shape::new(700);
     let mut nest = Shape::new(2400);
-    let mut stems = Shape::new(3000);
-    let mut caps = Shape::new(2000);
-    let mut moss = Shape::new(3600);
+    let mut stems = Shape::new(2760);
+    let mut caps = Shape::new(1920);
+    let mut moss = Shape::new(3024);
+    let mut far_stems = Shape::new(60);
+    let mut far_caps = Shape::new(240);
+    let mut far_moss = Shape::new(140);
+    let mut far_stones = Shape::new(280);
     let mut sticks = Shape::new(400);
     let y = Vec3::Y;
     log.tube(
@@ -449,7 +531,10 @@ pub fn debris(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<(&'static str, 
         let p = base + y * h;
         stems.tube(base - y * 0.064, p, h * 0.17, h * 0.11, 8);
         let cap = p + y * h * 0.09;
-        caps.dome(cap, Vec3::new(0.63, 0.28, 0.63) * h, 16, 7);
+        let radii = Vec3::new(0.63, 0.28, 0.63) * h;
+        caps.dome(cap, radii, 16, 7);
+        far_caps.dome(cap, radii, 6, 3);
+        far_stems.tube(base - y * 0.064, p, h * 0.18, h * 0.12, 3);
         // Pale scales follow the cap surface.
         for j in 0..13 {
             let u = (j as f32 + 0.5) / 13.;
@@ -469,7 +554,11 @@ pub fn debris(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<(&'static str, 
     for i in 0..42 {
         let p = radial(i as f32 * 2.4) * rng.range(0., 0.59);
         let h = rng.range(0.06, 0.18);
-        moss.dome(p, Vec3::new(1.38, 1.18, 1.42) * h, 9, 5);
+        let radii = Vec3::new(1.38, 0.89, 1.42) * h;
+        moss.dome(p, radii, 9, 5);
+        if i % 3 == 0 {
+            far_moss.dome(p, radii * Vec3::new(1.48, 1., 1.48), 5, 2);
+        }
     }
     let mut flowers = Shape::new(900);
     let mut stalks = Shape::new(500);
@@ -485,22 +574,28 @@ pub fn debris(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<(&'static str, 
             flowers.blade(p, radial(k as f32 * TAU / 8.) * 0.046 + y * 0.019, 0.014);
         }
         let r = local.range(0.036, 0.17);
-        stones.dome(root, Vec3::new(1.34, 0.73, 1.) * r, 10, 5);
+        let radii = Vec3::new(1.34, 0.73, 1.) * r;
+        stones.dome(root, radii, 10, 5);
+        far_stones.dome(root, radii, 5, 3);
     }
     let mut items = Vec::with_capacity(10);
-    for (name, shape, col) in [
-        ("snag", log, [0.113, 0.056, 0.023]),
-        ("stump", stump, [0.19, 0.105, 0.041]),
-        ("anthill", nest, [0.125, 0.055, 0.017]),
-        ("stems", stems, [0.78, 0.63, 0.43]),
-        ("caps", caps, [0.79, 0.092, 0.012]),
-        ("moss", moss, [0.13, 0.224, 0.014]),
-        ("sticks", sticks, [0.19, 0.104, 0.039]),
-        ("wildflowers", flowers, [0.95, 0.80, 0.36]),
-        ("stalks", stalks, [0.11, 0.28, 0.024]),
-        ("stones", stones, [0.19, 0.177, 0.147]),
+    for (name, shape, col, distant) in [
+        ("snag", log, [0.113, 0.056, 0.023], None),
+        ("stump", stump, [0.19, 0.105, 0.041], None),
+        ("anthill", nest, [0.125, 0.055, 0.017], None),
+        ("stems", stems, [0.78, 0.63, 0.43], Some(far_stems)),
+        ("caps", caps, [0.61, 0.081, 0.018], Some(far_caps)),
+        ("moss", moss, [0.105, 0.17, 0.021], Some(far_moss)),
+        ("sticks", sticks, [0.19, 0.104, 0.039], None),
+        ("wildflowers", flowers, [0.95, 0.80, 0.36], None),
+        ("stalks", stalks, [0.11, 0.28, 0.024], None),
+        ("stones", stones, [0.19, 0.177, 0.147], Some(far_stones)),
     ] {
-        items.push((name, shape.mesh(col, cluster)?.as_static()));
+        let mut mesh = shape.mesh(col, cluster)?.as_static();
+        if let Some(far) = distant {
+            mesh.add_level(Geometry::new(far.vertices, far.indices)?, 0.017)?;
+        }
+        items.push((name, mesh));
     }
     Ok(items)
 }

@@ -48,7 +48,6 @@ pub struct GardenWorld {
     pub preset_index: usize,
     pub stats: WorldStats,
     pub plots: Vec<Plot>,
-    pub ridge: Object,
     pub center: [i32; 2],
 }
 
@@ -119,16 +118,22 @@ pub fn sun_from_angles(azimuth: f32, elevation: f32) -> SunLight {
     let (sa, ca) = azimuth.sin_cos();
     SunLight {
         direction: Vec3::new(ce * ca, se, ce * sa).normalize(),
-        radiance: Vec3::new(4.5, 3.85, 3.15),
-        sky: Vec3::new(0.39, 0.55, 0.81),
-        ground: Vec3::new(0.21, 0.17, 0.11),
-        source_radius: 1.0,
+        radiance: Vec3::new(10.2, 5.25, 1.87),
+        sky: Vec3::new(0.204, 0.267, 0.338),
+        ground: Vec3::new(0.097, 0.072, 0.048),
+        source_radius: 1.25,
     }
 }
 
 pub const SIZE: f32 = 12.;
 pub const SIDE: i32 = 14;
-pub const START: Vec3 = Vec3::new(0., 1.68, 0.);
+pub const START: Vec3 = Vec3::new(0., 1.54, 0.);
+pub const START_PITCH: f32 = 0.015;
+pub const SUN_AZIMUTH: f32 = -1.284;
+pub const SUN_ELEVATION: f32 = 0.169;
+pub const SHAFT_INTENSITY: f32 = 0.39;
+/// Finish dissolving silhouettes before the closest edge of the moving 3x3 grid.
+pub const HORIZON: f32 = (3 * SIDE / 2 - 2) as f32 * SIZE;
 pub fn height(x: f32, z: f32) -> f32 {
     let a = PI / SIZE;
     0.61 * (a * x).sin() * (a * z).cos()
@@ -139,13 +144,26 @@ pub fn ground(x: f32, z: f32) -> Result<Geometry> {
     ground_grid(x, z, 56)
 }
 pub fn ground_grid(x: f32, z: f32, subdivisions: u32) -> Result<Geometry> {
-    Ok(Geometry::surface(subdivisions, subdivisions, |u, v| {
-        let dx = u * SIZE;
-        let dz = (1. - v) * SIZE;
+    // A coarse edge can fall between samples on the adjacent finer grid.
+    // Turn the extra perimeter row down into a skirt so no sky leaks through.
+    let skirt = (1..56).contains(&subdivisions);
+    let steps = subdivisions + if skirt { 2 } else { 0 };
+    Ok(Geometry::surface(steps, steps, |u, v| {
+        let coord = |t: f32| {
+            let f = if skirt {
+                (t * steps as f32 - 1.) / subdivisions as f32
+            } else {
+                t
+            };
+            f.clamp(0., 1.) * SIZE
+        };
+        let dx = coord(u);
+        let dz = coord(1. - v);
         let (a, b) = (x + dx, z + dz);
         let y = height(a, b);
         let n = Vec3::new(y - height(a + 0.03, b), 0.03, y - height(a, b + 0.03)).normalize();
-        Vertex::new(Vec3::new(dx, y, dz), n)
+        let border = skirt && (u == 0. || v == 0. || u == 1. || v == 1.);
+        Vertex::new(Vec3::new(dx, if border { y - 0.18 } else { y }, dz), n)
     })?)
 }
 pub struct Plant {
@@ -161,14 +179,28 @@ impl Plant {
         let mut p = origin + Vec3::new(rng.f32() * SIZE, 0., rng.f32() * SIZE);
         // Keep a winding deer trail through the undergrowth.
         let offset = p.x - 1.6 * (p.z * 0.32).sin();
-        let width = if self.sway > 0. { 1.65 } else { 0.57 };
+        let width = match self.name {
+            "herbs" => 1.04 + 0.18 * (p.z * 1.5).sin(),
+            _ if self.sway > 0. => 1.65,
+            _ => 0.57,
+        };
         if offset.abs() < width {
             p.x += offset.signum() * width;
         }
         p.y = height(p.x, p.z);
         let phase = p.x * 0.37 + p.z * 0.21 + rng.f32();
         let yaw = Quat::from_rotation_y(rng.f32() * TAU);
-        let scale = Vec3::new(1., rng.range(0.82, 1.19), 1.) * rng.range(0.52, 1.36) * self.size;
+        let mut scale =
+            Vec3::new(1., rng.range(0.82, 1.19), 1.) * rng.range(0.52, 1.36) * self.size;
+        if self.sway > 0. {
+            // A strip of younger growth lets low light reach the path. World
+            // coordinates keep its irregular margins fixed across plot swaps.
+            let across = p.x + 0.31 * p.z;
+            let bank = horizon::noise(p.x * 0.22, p.z * 0.13);
+            let edge = (across.abs() + 2.4 * bank - 3.2).clamp(0., 3.) / 3.;
+            let reach = ((p.z + 78.) / 19.).clamp(0., 1.) * ((-p.z - 1.) / 6.).clamp(0., 1.);
+            scale *= 1. - (1. - edge) * reach * (0.72 + 0.18 * bank);
+        }
         (p, phase, yaw, scale)
     }
 }
@@ -179,6 +211,7 @@ pub struct Plot {
     pub litter: Object,
     pub cell: [i32; 2],
     pub plants: Vec<Plant>,
+    pub wind_active: bool,
 }
 impl Plot {
     pub fn add(
@@ -204,6 +237,7 @@ impl Plot {
     }
     pub fn place(&mut self, scene: &mut Scene, cell: [i32; 2]) -> Result<()> {
         self.cell = cell;
+        self.wind_active = false;
         let [x, z] = cell;
         for (grove, [dx, dz]) in self.distant.iter().zip(horizon::NEIGHBOURS) {
             grove.place(scene, [x + dx * SIDE, z + dz * SIDE], &self.plants)?;
@@ -214,10 +248,12 @@ impl Plot {
         let mut rng = Rng::cell(cell);
         let mut rock_seed = Rng(rng.0 ^ 0x92be);
         let mut rock = origin + Vec3::new(rock_seed.range(2., 10.), 0., rock_seed.range(2., 10.));
-        let scale = rock_seed.range(0.42, 1.32);
+        let scale = rock_seed.range(0.39, 1.18);
         let trail = 1.6 * (rock.z * 0.32).sin();
-        if (rock.x - trail).abs() < 3.2 {
-            rock.x = trail + (rock.x - trail).signum() * 3.2;
+        // Displace outcrops out of the trail without lining them up in rows.
+        let margin = 2.5 + 2.2 * horizon::noise(rock.x * 0.7, rock.z * 0.31);
+        if (rock.x - trail).abs() < margin {
+            rock.x = trail + (rock.x - trail).signum() * margin;
         }
         rock.y = height(rock.x, rock.z);
         let tr = scene.transform_mut(self.rock)?;
@@ -264,21 +300,11 @@ impl Plot {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
-pub struct FarSoil;
 pub fn stream(world: &mut GardenWorld, eye: Vec3) -> Result<bool> {
-    let ridge = Vec3::new(eye.x, 0., eye.z);
-    if world.scene.transform(world.ridge)?.position != ridge {
-        world.scene.transform_mut(world.ridge)?.position = ridge;
-    }
     let center = [(eye.x / SIZE).floor() as i32, (eye.z / SIZE).floor() as i32];
     if center == world.center {
         return Ok(false);
     }
-    world.scene.animate::<FarSoil>(|_, tr, _| {
-        tr.position.x = center[0] as f32 * SIZE;
-        tr.position.z = center[1] as f32 * SIZE;
-    });
     for plot in &mut world.plots {
         let mut cell = plot.cell;
         for i in 0..2 {
@@ -323,7 +349,6 @@ pub fn build_world_with(
     const OUTER_MESHES: usize = horizon::NEIGHBOURS.len() * (1 + TREES * 3);
     scene.reserve(count * (patches + 88 + OUTER_MESHES) + light_count + 6);
     let mut rng = Rng(0xbad5eed);
-    let virtual_cluster = cluster;
     let bedrock = super::bedrock::Bedrock::shared(cluster)?;
     let trees = tree_library(&mut rng, cluster)?;
     let mut crown_tiers = vela::store::KeyMap::with_capacity_and_hasher(
@@ -349,17 +374,17 @@ pub fn build_world_with(
     let cluster = None;
     let mut grass_types = Vec::with_capacity(6);
     for (i, col) in [
-        [0.08, 0.17, 0.017],
-        [0.22, 0.32, 0.043],
-        [0.36, 0.28, 0.083],
-        [0.11, 0.25, 0.036],
-        [0.066, 0.21, 0.039],
-        [0.17, 0.32, 0.027],
+        [0.062, 0.13, 0.021],
+        [0.18, 0.26, 0.051],
+        [0.32, 0.25, 0.078],
+        [0.089, 0.19, 0.032],
+        [0.051, 0.149, 0.033],
+        [0.14, 0.23, 0.024],
     ]
     .into_iter()
     .enumerate()
     {
-        let cards = if i >= 4 { Cards::Fern } else { Cards::Leaf };
+        let cards = if i >= 4 { Cards::Fern } else { Cards::Grass };
         grass_types.push(
             grass(&mut rng, i >= 4)
                 .card_mesh(col, cards, Layer::Ground)?
@@ -389,6 +414,7 @@ pub fn build_world_with(
         litter.push(
             shape
                 .card_mesh([0.31, 0.132, 0.026], Cards::Leaf, Layer::Ground)?
+                .with_shadows(false)
                 .as_static(),
         );
     }
@@ -422,6 +448,7 @@ pub fn build_world_with(
                 litter: leaves,
                 cell: [x, z],
                 plants: Vec::with_capacity(patches + 46),
+                wind_active: false,
             };
             // Keep wind-animated rows adjacent. Interleaving static proxies
             // would make the instance uploader coalesce them into dirty runs.
@@ -503,38 +530,15 @@ pub fn build_world_with(
             .with(LocalLight::point(Vec3::new(0.24, 0.32, 0.036), 1.25))
             .with(Firefly(p));
     }
-    let ridge_mesh = horizon::ridge(virtual_cluster)?;
-    if let Some(dag) = ridge_mesh.geometry.dag() {
-        dag_groups += dag.groups.len();
-        dag_levels = dag_levels.max(dag.max_lod + 1);
-    }
-    let ridge = scene.add("mountains").with(ridge_mesh).id();
-    stats.movable_meshes += 1;
-    let floor = Mesh::new(
-        Geometry::box_geometry(500., 0.2, 500.)?,
-        Material {
-            color: Vec3::new(0.049, 0.082, 0.02),
-            roughness: 1.,
-            metalness: 0.,
-            emissive: Vec3::ZERO,
-        },
-    )
-    .with_shadows(false);
-    scene
-        .add("far soil")
-        .at(0., -1.3, 0.)
-        .with(floor)
-        .with(FarSoil);
-    stats.movable_meshes += 1;
     let camera = scene
         .add("camera")
         .at(0., START.y, 0.)
-        .with(Camera::perspective(68., 0.055, 265.))
+        .with(Camera::perspective(66., 0.055, HORIZON))
         .id();
-    let sun_azimuth = -0.92;
-    let sun_elevation = 0.82;
+    let sun_azimuth = SUN_AZIMUTH;
+    let sun_elevation = SUN_ELEVATION;
     let sun = sun_from_angles(sun_azimuth, sun_elevation);
-    scene.background = sun.sky;
+    scene.background = Vec3::new(0.31, 0.44, 0.70);
     let sun_object = scene
         .add("sun")
         .with(DirectionalLight::new(sun.radiance, 1.).with_source_radius(sun.source_radius))
@@ -559,7 +563,6 @@ pub fn build_world_with(
         preset_index,
         stats,
         plots,
-        ridge,
         center: [0, 0],
     })
 }
@@ -568,16 +571,31 @@ pub struct Firefly(pub Vec3);
 pub fn step_world(world: &mut GardenWorld, dt: f32, move_sun: bool) {
     world.time += dt;
     let t = world.time;
-    for plot in &world.plots {
+    let eye = world
+        .scene
+        .transform(world.camera)
+        .map_or(START, |tr| tr.position);
+    for plot in &mut world.plots {
+        // Fade wind before handing off to the stationary horizon proxies.
+        // Settle each tree once, then leave its retained instance rows clean.
+        let [x, z] = plot.cell;
+        let dx = (x as f32 + 0.5) * SIZE - eye.x;
+        let dz = (z as f32 + 0.5) * SIZE - eye.z;
+        let weight = ((55. - dx.hypot(dz)) / 28.).clamp(0., 1.);
+        if weight == 0. && !plot.wind_active {
+            continue;
+        }
+        plot.wind_active = weight > 0.;
         for tree in plot.plants.iter().take_while(|p| p.sway > 0.) {
             let a = t * 1.72 + tree.phase;
-            let bend = tree.sway
+            let sway = tree.sway * weight;
+            let bend = sway
                 * (a.sin() + 0.43 * (a * 2.35).sin() + 0.57 * (t * 0.72 + tree.phase * 0.35).cos());
             for (i, &id) in tree.parts.iter().enumerate() {
                 if let Ok(tr) = world.scene.transform_mut(id) {
                     tr.rotation = Quat::from_rotation_z(
                         bend * (1. + if i < 3 { i as f32 * 0.13 } else { 0. }),
-                    ) * Quat::from_rotation_x(0.45 * tree.sway * (a * 1.43).cos())
+                    ) * Quat::from_rotation_x(0.45 * sway * (a * 1.43).cos())
                         * tree.yaw;
                 }
             }

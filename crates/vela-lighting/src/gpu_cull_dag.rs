@@ -8,7 +8,7 @@ use crate::{
         buffers::{
             CLUSTER_STATS_BYTES, ClusterSlotBuffers, CompactParams, CullCamera, CullLayouts,
             DAG_STATS_OFFSET, DagCullParams, GpuClusterPoolRef, GpuDagJobsRef, INST_CTRL_BYTES,
-            buf_entry, compute_uniform, frustum_planes, make_compute, ro_storage, rw_storage,
+            buf_entry, compute_uniform, make_compute, ro_storage, rw_storage,
         },
     },
     gpu_layouts::shader_module,
@@ -248,7 +248,7 @@ pub fn prepare_dag_slot(
         slot.dag_jobs_uploaded_words = word_len;
     }
 
-    let planes = frustum_planes(cam.clip);
+    let planes = cam.planes();
     let test_hiz = pyramid.is_some();
     let prev_valid = pyramid.is_some_and(|p| p.valid);
     let pyr_levels = pyramid.map_or(1.0, |p| p.levels.len().max(1) as f32);

@@ -40,6 +40,7 @@ pub struct CsmFrameState {
 
 /// Bundled context for preparing all CSM shadow cluster & DAG slots in one frame.
 pub struct ShadowSlotPrepCtx<'a> {
+    pub receiver_rects: [Option<[u32; 4]>; csm::MAX_CASCADES],
     pub device: &'a w::Device,
     pub queue: &'a w::Queue,
     pub pool_ref: gpu::GpuClusterPoolRef<'a>,
@@ -258,6 +259,7 @@ impl LightingPipeline {
         for i in 0..ctx.state.count {
             let bit = 1u8 << i;
             let shd_cam = gpu::CullCamera {
+                scissor: ctx.receiver_rects[i],
                 clip: ctx.cascades.slices[i].view_projection,
                 view: glam::Mat4::IDENTITY,
                 proj: glam::Mat4::IDENTITY,
@@ -277,7 +279,10 @@ impl LightingPipeline {
                         &self.renderer.culler.stats_buf,
                         &self.renderer.culler.fallback_pyramid,
                         &ctx,
-                        shd_cam,
+                        gpu::CullCamera {
+                            scissor: None,
+                            ..shd_cam
+                        },
                     );
                 } else {
                     self.renderer.culler.shadow_static_clusters[i].shrink_to_idle(ctx.device);

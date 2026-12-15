@@ -201,6 +201,48 @@ fn batched_cascade_culling_matches_scalar_reference_bit_for_bit() -> Result<()> 
 }
 
 #[test]
+fn receiver_footprints_keep_offscreen_casters_across_fades() -> Result<()> {
+    use vela::lighting::receivers::ReceiverFootprint;
+    let cfg = CascadeConfig {
+        max_distance: 132.,
+        transition_fraction: 0.18,
+        ..Default::default()
+    };
+    for (camera, ortho) in [
+        (Camera::perspective(68., 0.1, 200.), false),
+        (
+            Camera::orthographic_off_center(-4., 3., 3., -2., 0.1, 200.),
+            true,
+        ),
+    ] {
+        let cam = CameraSliceInput::from_matrices(
+            Affine3A::IDENTITY,
+            camera.projection_matrix(1.8)?,
+            Vec3::ZERO,
+            0.1,
+            200.,
+            ortho,
+        );
+        for sun in [Vec3::Y, Vec3::Z, Vec3::new(1., 2., -1.).normalize()] {
+            for slice in build_cascades(&cam, sun, &cfg).slices {
+                let Some(v) = ReceiverFootprint::new(&cam, &slice, &cfg) else {
+                    anyhow::bail!("missing receiver bounds")
+                };
+                assert!(v.covers(&v));
+                let [x, y, r, b] = v.scissor;
+                assert!(x < r && y < b && r <= cfg.shadow_size && b <= cfg.shadow_size);
+                for corner in v.corners {
+                    // The sunward end of every corner ray can cast into this layer.
+                    assert!(v.accepts(corner + sun * 100., Vec3::splat(0.01)));
+                }
+                assert!(!v.accepts(Vec3::new(-1000., 0., 0.), Vec3::ONE));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shadow_cuts_follow_the_cascade_grid_and_instance_scale() -> Result<()> {
     use vela::{lighting::shadow_geometry, view::Instance};
     let projection = Camera::perspective(68., 0.055, 265.).projection_matrix(16. / 9.)?;

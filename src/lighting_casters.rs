@@ -7,7 +7,8 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub struct ShadowLod {
+pub struct ShadowLod<'a> {
+    pub receivers: Option<&'a vela_lighting::receivers::ReceiverFootprint>,
     pub error: f32,
     pub width: f32,
     pub clustered: bool,
@@ -83,7 +84,19 @@ impl CasterList {
     }
 
     #[inline]
-    pub fn push_caster(&mut self, mesh: &Mesh, table: &InstanceTable, row: usize, lod: ShadowLod) {
+    pub fn push_caster(
+        &mut self,
+        mesh: &Mesh,
+        table: &InstanceTable,
+        row: usize,
+        lod: ShadowLod<'_>,
+    ) {
+        if let Some(volume) = lod.receivers {
+            let b = table.bounds(row);
+            if !volume.accepts(b.center, b.half_size) {
+                return;
+            }
+        }
         let clustered = lod.clustered && mesh.use_clusters;
         if !mesh.has_lod() || lod.width == 0. {
             self.push(

@@ -129,10 +129,37 @@ pub struct CullCamera {
     pub view: Mat4,
     pub proj: Mat4,
     pub eye: glam::Vec3,
+    pub scissor: Option<[u32; 4]>,
     pub lod_scale: f32,
     pub near: f32,
     pub is_ortho: bool,
     pub size: [u32; 2],
+}
+
+impl CullCamera {
+    /// Restrict flat and DAG cluster rejection, not the projection used by
+    /// triangle compaction: subpixel tests must use the original texel grid.
+    pub fn planes(&self) -> [[f32; 4]; 6] {
+        let Some([l, t, r, b]) = self.scissor else {
+            return frustum_planes(self.clip);
+        };
+        let sx = 2. / self.size[0].max(1) as f32;
+        let sy = 2. / self.size[1].max(1) as f32;
+        let [x, y, z, w] = self
+            .clip
+            .transpose()
+            .to_cols_array_2d()
+            .map(glam::Vec4::from);
+        [
+            x + w * (1. - l as f32 * sx),
+            w * (r as f32 * sx - 1.) - x,
+            y + w * (b as f32 * sy - 1.),
+            w * (1. - t as f32 * sy) - y,
+            z,
+            w - z,
+        ]
+        .map(|p| p.to_array())
+    }
 }
 
 /// Extract the six inward frustum planes from a Reverse-Z `clip` matrix (`0 <= z <= w`).

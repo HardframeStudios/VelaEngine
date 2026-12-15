@@ -536,6 +536,7 @@ impl LitRenderer {
             culler,
             supports_gpu_cull,
             frame_cam: CullCamera {
+                scissor: None,
                 clip: glam::Mat4::IDENTITY,
                 view: glam::Mat4::IDENTITY,
                 proj: glam::Mat4::IDENTITY,

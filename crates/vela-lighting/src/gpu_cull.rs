@@ -411,7 +411,7 @@ impl GpuClusterCuller {
         );
         queue.write_buffer(&slot.jobs_buf, 0, bytemuck::cast_slice(jobs.jobs));
 
-        let planes = frustum_planes(cam.clip);
+        let planes = cam.planes();
         let test_hiz = pyramid.is_some();
         let prev_valid = pyramid.is_some_and(|p| p.valid);
         let pyr_levels = pyramid.map_or(1.0, |p| p.levels.len().max(1) as f32);

@@ -445,6 +445,7 @@ impl LightingPipeline {
         let occ_active =
             hdr_on && self.renderer.supports_gpu_cull && self.renderer.occlusion.is_some();
         let frame_cam = gpu::CullCamera {
+            scissor: None,
             clip: self.frame_clip,
             view: glam::Mat4::from(view.view_matrix()),
             proj,
@@ -531,6 +532,7 @@ impl LightingPipeline {
             #[cfg(feature = "csm")]
             if let Some(cascades) = &extracted.cascades {
                 self.prepare_csm_gpu_slots(ShadowSlotPrepCtx {
+                    receiver_rects: extracted.receiver_rects(),
                     device: &device,
                     queue,
                     pool_ref,
@@ -704,9 +706,7 @@ impl LightingPipeline {
                     composite_clean_mask,
                     hit_mask,
                     movable_update_mask: self.movable_update_mask,
-                    receiver_rects: std::array::from_fn(|i| {
-                        extracted.receivers[i].as_ref().map(|v| v.scissor)
-                    }),
+                    receiver_rects: extracted.receiver_rects(),
                     static_streams: std::array::from_fn(|i| {
                         stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
                     }),

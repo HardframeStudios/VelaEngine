@@ -197,6 +197,13 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
         1,
         "a material edit is one row"
     );
+    // A camera-only sync must preserve a pending instance delta and its version.
+    scene.transform_mut(ids[3])?.position.x = 2.;
+    list.capture(&mut scene, camera, 64, 64)?;
+    let version = list.table.version;
+    scene.transform_mut(camera)?.position.y += 0.1;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    assert_eq!(list.table.version, version);
     // A reader that missed a table version starts over. So does one that sees a rebuild.
     scene.transform_mut(ids[1])?.position.y = 3.;
     list.capture(&mut scene, camera, 64, 64)?;
@@ -1153,8 +1160,9 @@ fn shadow_only_lod_blends_on_the_receiver_and_survives_cache_hits() -> Result<()
                     factor * budget;
             }
             pipe.render(&queue, &mut scene, cam, &view)?;
-            if fixed && i == 2 {
+            if cached && i == 2 {
                 assert_eq!(pipe.extractor.cache_plan.hit_mask, 1);
+                assert_eq!(pipe.movable_update_mask, 0, "reuse the settled depth layer");
             }
             let frame = read_pixels(&device, &queue, &tex)?;
             let pixels = frame.as_chunks::<4>().0;
@@ -1167,6 +1175,26 @@ fn shadow_only_lod_blends_on_the_receiver_and_survives_cache_hits() -> Result<()
         assert!(dark < middle && middle < light, "{values:?}");
         assert_eq!(middle, held);
     }
+    // Even with a long far-layer cadence, turning the camera within the
+    // pinned page must refresh the newly exposed part of the movable map.
+    scene.get_mut::<Mesh>(id).context("caster")?.static_caster = false;
+    pipe.settings.cache.far_movable_start_cascade = 0;
+    pipe.settings.cache.far_movable_cadence = 64;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    scene.transform_mut(cam)?.rotation = Quat::from_rotation_z(1.0);
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.cache_plan.hit_mask, 1);
+    assert_eq!(pipe.movable_update_mask, 1);
+    let cropped = read_pixels(&device, &queue, &tex)?;
+    pipe.settings.csm.receiver_culling = false;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.movable_update_mask, 1);
+    assert!(cropped == read_pixels(&device, &queue, &tex)?);
+    pipe.settings.cache.far_movable_cadence = 1;
+    scene.transform_mut(id)?.position.x = 50.;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.movable_cascade_mask, 0);
+    assert!(cropped != read_pixels(&device, &queue, &tex)?);
     Ok(())
 }
 

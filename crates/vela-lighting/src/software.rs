@@ -60,7 +60,7 @@ pub fn env_brdf_approx(nv: f32, rough: f32) -> Vec2 {
     (Vec2::new(-1.04, 1.04) * a004 + Vec2::new(r.z, r.w)).clamp(Vec2::ZERO, Vec2::ONE)
 }
 
-/// Evaluate orthogonal direct/indirect split on CPU (matching `forward_lit.wesl`).
+/// Evaluate orthogonal direct/indirect split on CPU (matching `forward_lit.glsl`).
 #[cfg(feature = "hdr")]
 pub fn shade_surface_split(
     surface: &SurfacePoint,

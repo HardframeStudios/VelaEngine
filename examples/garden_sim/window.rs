@@ -223,7 +223,7 @@ impl Session {
                         DebugView::GeometryClusters
                     };
                 }
-                "m" => d.settings.debug_view = d.settings.debug_view.next(),
+                "m" => d.opts.shader_mode = d.opts.shader_mode.next(),
                 "h" => d.opts.hud = !d.opts.hud,
                 "b" => println!("{}", d.status),
                 "v" => {
@@ -325,6 +325,10 @@ impl ApplicationHandler for Host {
                     return;
                 }
                 if !event.state.is_pressed() {
+                    return;
+                }
+                if matches!(event.physical_key, PhysicalKey::Code(KeyM)) && !event.repeat {
+                    s.demo.opts.shader_mode = s.demo.opts.shader_mode.next();
                     return;
                 }
                 s.key(events, event.logical_key, event.repeat)

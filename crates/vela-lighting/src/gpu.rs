@@ -177,7 +177,14 @@ impl LitRenderer {
         );
         let lit_bgl = create_lit_bgl(device);
         let instances_bgl = create_instances_bgl(device);
-        let lit_mod = shader_module(device, "vela-lighting forward_lit", FORWARD_LIT_SHADER);
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::forward_lit_contract().
+        let lit_mod = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting forward_lit"),
+                FORWARD_LIT_SHADER,
+            )
+        };
         let lit_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting lit layout"),
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
@@ -236,7 +243,14 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
                 immediate_size: 0,
             });
-            let sm = shader_module(device, "vela-lighting shadow_depth", SHADOW_DEPTH_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::shadow_depth_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting shadow_depth"),
+                    SHADOW_DEPTH_SHADER,
+                )
+            };
             let pipe = create_shadow_pipeline(device, &pl, &sm);
             let masked = shadow_depth_pipeline(device, &pl, &sm, true);
             (buf, stride, bgl, bg, pipe, masked)
@@ -249,7 +263,14 @@ impl LitRenderer {
                 "vela-lighting prepass uniform",
                 size_of::<PrepassUniform>() as u64,
             );
-            let sm = shader_module(device, "vela-lighting prepass", PREPASS_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::prepass_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting prepass"),
+                    PREPASS_SHADER,
+                )
+            };
             let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
                 label: Some("vela-lighting prepass bgl"),
                 entries: &[w::BindGroupLayoutEntry {
@@ -309,7 +330,14 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
-            let sm = shader_module(device, "vela-lighting tonemap", TONEMAP_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::tonemap_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting tonemap"),
+                    TONEMAP_SHADER,
+                )
+            };
             let pipe = create_resolve_pipeline(device, &pl, &sm, surface_format);
             (buf, bgl, pipe)
         };
@@ -333,7 +361,14 @@ impl LitRenderer {
             );
             let bgl = create_gtao_bgl(device, false);
             let fbgl = create_gtao_bgl(device, true);
-            let sm = shader_module(device, "vela-lighting gtao", GTAO_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::gtao_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting gtao"),
+                    GTAO_SHADER,
+                )
+            };
             let p1 = create_compute_pipeline(device, "vela-lighting gtao_cs", &bgl, &sm, "gtao_cs");
             let p2 = create_compute_pipeline(
                 device,
@@ -353,7 +388,14 @@ impl LitRenderer {
                 size_of::<ContactUniform>() as u64,
             );
             let bgl = create_gtao_bgl(device, false);
-            let sm = shader_module(device, "vela-lighting contact", CONTACT_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::contact_shadows_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting contact"),
+                    CONTACT_SHADER,
+                )
+            };
             let pipe = create_compute_pipeline(
                 device,
                 "vela-lighting contact_shadows_cs",
@@ -395,7 +437,14 @@ impl LitRenderer {
             let ib = storage_buffer(device, "vela-lighting cell indices", (icap as u64) * 4);
             let ab = storage_buffer(device, "vela-lighting grid allocator", 16);
             let bgl = create_grid_bgl(device);
-            let sm = shader_module(device, "vela-lighting light_grid", LIGHT_GRID_SHADER);
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::light_grid_contract().
+            let sm = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting light_grid"),
+                    LIGHT_GRID_SHADER,
+                )
+            };
             let reset = create_compute_pipeline(
                 device,
                 "vela-lighting light_grid_reset",

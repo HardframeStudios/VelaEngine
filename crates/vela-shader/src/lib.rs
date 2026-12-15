@@ -1,0 +1,43 @@
+//! Vela shader compiler & common contract crate:
+//!
+//! ```text
+//! GLSL (#version 450) ─┐
+//!                      ├─→ ShaderContract (bindings, layout, entry points) → WGSL → wgpu
+//! TSL  (Rust arena)   ─┘
+//! ```
+//!
+//! Zero external dependencies under `--no-default-features` (Contract + TSL + `NodeMaterial` + WGSL).
+//! Enable `glsl` for `#version 450` GLSL preprocessing, atomic upgrading, multi-entry IR linking,
+//! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
+
+pub mod contract;
+pub mod error;
+#[cfg(feature = "glsl")]
+pub mod glsl;
+#[cfg(feature = "glsl")]
+pub mod ir_atomic;
+#[cfg(feature = "glsl")]
+pub mod ir_link;
+#[cfg(feature = "glsl")]
+pub mod ir_remap;
+pub mod material;
+pub mod tsl;
+pub mod tsl_ctrl;
+pub mod tsl_ops;
+pub mod tsl_wgsl;
+#[cfg(feature = "wgpu")]
+pub mod wgpu_ext;
+
+pub use contract::{
+    AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,
+    SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StorageFormat, StorageTextureAccess,
+    TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
+};
+pub use error::ShaderError;
+#[cfg(feature = "glsl")]
+pub use glsl::{compile_glsl_file, compile_glsl_str, preprocess_file, preprocess_str};
+pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+#[cfg(feature = "wgpu")]
+pub use wgpu_ext::{
+    FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
+};

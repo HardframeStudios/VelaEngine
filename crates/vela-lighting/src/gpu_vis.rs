@@ -8,14 +8,14 @@ use crate::{
 use glam::Vec3;
 use wgpu as w;
 
-/// Exact CPU match of `common.wesl::tonemap` for zero-cost `LoadOp::Clear` sky background.
+/// Exact CPU match of `common.glsl::tonemap` for zero-cost `LoadOp::Clear` sky background.
 #[inline]
 pub fn tonemap_aces_cpu(radiance: Vec3) -> Vec3 {
     let c = radiance.max(Vec3::ZERO);
     (c * (c * 2.51 + Vec3::splat(0.03))) / (c * (c * 2.43 + Vec3::splat(0.59)) + Vec3::splat(0.14))
 }
 
-/// Bind group layout (`@group(2)`) for `vis_resolve_fs` in `forward_lit.wesl`.
+/// Bind group layout (`@group(2)`) for `vis_resolve_fs` in `forward_lit.glsl`.
 pub fn create_vis_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
     device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela-lighting vis resolve bgl"),
@@ -87,7 +87,7 @@ pub fn create_vis_resolve_pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("vis_resolve_vs"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         primitive: Default::default(),
@@ -96,7 +96,7 @@ pub fn create_vis_resolve_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("vis_resolve_fs"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             targets: &[Some(surface_format.into())],
         }),
         multiview_mask: None,

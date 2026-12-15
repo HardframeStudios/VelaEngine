@@ -97,7 +97,7 @@ pub fn f32_to_f16(x: f32) -> u16 {
     sign | (h as u16)
 }
 
-/// Deterministic PCG32 per-particle hash in `[0, 1)` matching `cloud_common.wesl`.
+/// Deterministic PCG32 per-particle hash in `[0, 1)` matching `cloud_common.glsl`.
 #[inline]
 pub fn subpixel_hash(inst_idx: u32, sphere_idx: u32) -> f32 {
     let mut state = inst_idx
@@ -558,7 +558,7 @@ impl SphereCloud {
     }
 }
 
-/// Stochastic prefix LOD selection matching `cloud_compute.wesl`.
+/// Stochastic prefix LOD selection matching `cloud_compute.glsl`.
 /// Returns `(pinned_drawn, shell_drawn, shell_radius_boost)`.
 #[inline]
 pub fn lod_counts(

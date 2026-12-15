@@ -1,0 +1,276 @@
+//! Headless compiler latency micro-benchmark, GPU render pass p50/p95 benchmark
+//! (Built-in Trusted `scene.glsl` vs Runtime GLSL `#version 450` vs Runtime TSL `NodeMaterial`),
+//! and pixel-accurate GLSL-vs-TSL PSNR parity verification.
+
+use crate::{
+    HEIGHT, Options, ShaderLab, WIDTH,
+    materials::{compile_custom_glsl, compile_custom_tsl},
+    readback,
+};
+use anyhow::Result;
+use std::time::Instant;
+use vela::{
+    gpu::{self, PassTimer, Renderer, wgpu as w},
+    prelude::Vec3,
+    shader::{CompiledShader, ShaderError},
+};
+
+pub const COMPILE_WARMUP: usize = 10;
+pub const COMPILE_ITERS: usize = 100;
+pub const GPU_WARMUP_FRAMES: u32 = 8;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompileStats {
+    pub median_us: f64,
+    pub p95_us: f64,
+    pub wgsl_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GpuBenchStats {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub used_timestamps: bool,
+}
+
+pub struct GpuBenchCtx<'a> {
+    pub device: &'a w::Device,
+    pub queue: &'a w::Queue,
+    pub target_view: &'a w::TextureView,
+    pub depth_view: &'a w::TextureView,
+    pub clear: Vec3,
+    pub timer: &'a mut Option<PassTimer>,
+}
+
+/// Nearest-rank percentile from a non-empty sorted slice (`p` in `[0.0, 1.0]`).
+pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
+    sorted.get(idx).copied().unwrap_or(0.0)
+}
+
+pub fn bench_compile(
+    warmup: usize,
+    iters: usize,
+    mut compile_fn: impl FnMut() -> Result<CompiledShader, ShaderError>,
+) -> Result<CompileStats> {
+    let mut wgsl_bytes = 0usize;
+    for _ in 0..warmup {
+        let compiled = compile_fn()?;
+        wgsl_bytes = compiled.wgsl.len();
+    }
+    let mut samples_us = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let compiled = compile_fn()?;
+        samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        wgsl_bytes = compiled.wgsl.len();
+    }
+    samples_us.sort_by(f64::total_cmp);
+    Ok(CompileStats {
+        median_us: percentile_sorted(&samples_us, 0.50),
+        p95_us: percentile_sorted(&samples_us, 0.95),
+        wgsl_bytes,
+    })
+}
+
+pub fn bench_gpu_pass(
+    ctx: &mut GpuBenchCtx<'_>,
+    renderer: &Renderer,
+    frames: u32,
+) -> Result<GpuBenchStats> {
+    for _ in 0..GPU_WARMUP_FRAMES {
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        renderer.draw_shadows(&mut encoder);
+        {
+            let mut pass = gpu::begin_pass_fast(
+                &mut encoder,
+                ctx.target_view,
+                ctx.depth_view,
+                ctx.clear,
+                None,
+            );
+            renderer.draw(&mut pass);
+        }
+        ctx.queue.submit([encoder.finish()]);
+    }
+    ctx.device.poll(w::PollType::wait_indefinitely())?;
+    if let Some(t) = ctx.timer.as_mut() {
+        let _ = t.take_ms();
+    }
+
+    let mut samples_ms = Vec::with_capacity(frames as usize);
+    let mut used_timestamps = false;
+    for _ in 0..frames {
+        let t0 = Instant::now();
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        renderer.draw_shadows(&mut encoder);
+        {
+            let ts = ctx.timer.as_ref().and_then(PassTimer::writes);
+            let mut pass =
+                gpu::begin_pass_fast(&mut encoder, ctx.target_view, ctx.depth_view, ctx.clear, ts);
+            renderer.draw(&mut pass);
+        }
+        if let Some(t) = ctx.timer.as_mut() {
+            t.resolve(&mut encoder);
+        }
+        ctx.queue.submit([encoder.finish()]);
+        ctx.device.poll(w::PollType::wait_indefinitely())?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if let Some(gpu_ms) = ctx.timer.as_mut().and_then(PassTimer::take_ms) {
+            used_timestamps = true;
+            samples_ms.push(gpu_ms);
+        } else {
+            samples_ms.push(wall_ms);
+        }
+    }
+    samples_ms.sort_by(f64::total_cmp);
+    Ok(GpuBenchStats {
+        p50_ms: percentile_sorted(&samples_ms, 0.50),
+        p95_ms: percentile_sorted(&samples_ms, 0.95),
+        used_timestamps,
+    })
+}
+
+pub fn run_benchmark(opts: Options) -> Result<()> {
+    let frames = opts.frames.unwrap_or(60).max(1);
+    let output = opts.output.clone();
+
+    let tsl_compile = bench_compile(COMPILE_WARMUP, COMPILE_ITERS, compile_custom_tsl)?;
+    let glsl_compile = bench_compile(COMPILE_WARMUP, COMPILE_ITERS, compile_custom_glsl)?;
+    let speedup = glsl_compile.median_us / tsl_compile.median_us.max(0.001);
+
+    let instance = w::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        power_preference: w::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))?;
+    let info = adapter.get_info();
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    let mut headless_opts = opts;
+    headless_opts.headless = true;
+    let mut lab = ShaderLab::new(headless_opts, &adapter, format, WIDTH, HEIGHT)?;
+
+    let target_tex = lab.device.create_texture(&w::TextureDescriptor {
+        label: Some("shader lab bench target"),
+        size: w::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target_tex.create_view(&Default::default());
+
+    let use_shadow = lab.prepare_scene(WIDTH, HEIGHT)?;
+    let shadow_ref = use_shadow.then_some(&lab.shadow_list);
+
+    lab.renderer_builtin.time_seconds = lab.anim_time;
+    lab.renderer_builtin
+        .prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
+    lab.renderer_glsl.time_seconds = lab.anim_time;
+    lab.renderer_glsl
+        .prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
+    lab.renderer_tsl.time_seconds = lab.anim_time;
+    lab.renderer_tsl
+        .prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
+
+    let clear = lab.gallery.scene.background;
+    let (builtin_gpu, glsl_gpu, tsl_gpu) = {
+        let mut ctx = GpuBenchCtx {
+            device: &lab.device,
+            queue: &lab.queue,
+            target_view: &target_view,
+            depth_view: &lab.depth,
+            clear,
+            timer: &mut lab.timer,
+        };
+        let b = bench_gpu_pass(&mut ctx, &lab.renderer_builtin, frames)?;
+        let g = bench_gpu_pass(&mut ctx, &lab.renderer_glsl, frames)?;
+        let t = bench_gpu_pass(&mut ctx, &lab.renderer_tsl, frames)?;
+        (b, g, t)
+    };
+
+    let parity = lab.measure_parity()?;
+
+    let timing_src = if glsl_gpu.used_timestamps {
+        "GPU timestamp"
+    } else {
+        "sync wall-clock"
+    };
+
+    println!("=============================================================================");
+    println!(
+        " VELA SHADER LAB BENCHMARK  |  {} ({:?})",
+        info.name, info.backend
+    );
+    println!(
+        " Viewport: {WIDTH}x{HEIGHT}  |  Compile iters: {COMPILE_ITERS}  |  GPU frames: {frames} ({timing_src})"
+    );
+    println!("=============================================================================");
+    println!(" [1] Shader Compile Time (Common scene_contract -> Validated WGSL)");
+    println!(
+        "   {:<30} {:>11} {:>11} {:>11} {:>10}",
+        "Frontend", "Median (us)", "p95 (us)", "WGSL (B)", "Speedup"
+    );
+    println!(
+        "   {:<30} {:>11.1} {:>11.1} {:>11} {:>9.2}x",
+        "TSL NodeMaterial (Rust Arena)",
+        tsl_compile.median_us,
+        tsl_compile.p95_us,
+        tsl_compile.wgsl_bytes,
+        speedup
+    );
+    println!(
+        "   {:<30} {:>11.1} {:>11.1} {:>11} {:>10}",
+        "GLSL #version 450 (Naga)",
+        glsl_compile.median_us,
+        glsl_compile.p95_us,
+        glsl_compile.wgsl_bytes,
+        "1.00x"
+    );
+    println!("-----------------------------------------------------------------------------");
+    println!(" [2] GPU Render Pass (SharedGpuScene + 2048px Directional Shadow Map)");
+    println!(
+        "   {:<34} {:>12} {:>12}",
+        "Pipeline", "p50 (ms)", "p95 (ms)"
+    );
+    println!(
+        "   {:<34} {:>12.4} {:>12.4}",
+        "Built-in Trusted scene.glsl", builtin_gpu.p50_ms, builtin_gpu.p95_ms
+    );
+    println!(
+        "   {:<34} {:>12.4} {:>12.4}",
+        "Runtime GLSL #version 450", glsl_gpu.p50_ms, glsl_gpu.p95_ms
+    );
+    println!(
+        "   {:<34} {:>12.4} {:>12.4}",
+        "Runtime TSL NodeMaterial", tsl_gpu.p50_ms, tsl_gpu.p95_ms
+    );
+    println!("-----------------------------------------------------------------------------");
+    println!(" [3] Visual Parity (Full-Frame Offscreen GLSL vs TSL Readback)");
+    println!(
+        "   PSNR: {}  |  Mean |delta|: {:.4}/255  |  Max ch delta: {}  |  Non-black: {:.1}% ({} px)",
+        parity.format_psnr(),
+        parity.mean_abs_diff,
+        parity.max_channel_diff,
+        parity.non_black_pct,
+        parity.pixels
+    );
+    println!("=============================================================================");
+
+    if let Some(path) = output {
+        lab.paused = true;
+        lab.draw(&target_view, WIDTH, HEIGHT, true)?;
+        readback::save_texture_ppm(&lab.device, &lab.queue, &target_tex, &path)?;
+    }
+    Ok(())
+}

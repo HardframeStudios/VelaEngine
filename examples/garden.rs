@@ -15,6 +15,8 @@ pub mod horizon;
 pub mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
+#[path = "garden_sim/shader_bench.rs"]
+pub mod shader_bench;
 #[path = "garden_sim/window.rs"]
 pub mod window;
 #[path = "garden_sim/world.rs"]
@@ -77,6 +79,7 @@ pub struct Options {
     pub json: Option<String>,
     pub compare: Option<String>,
     pub port: Option<u16>,
+    pub shader_mode: shader_bench::ShaderMode,
 }
 
 impl Default for Options {
@@ -114,6 +117,7 @@ impl Default for Options {
             json: None,
             compare: None,
             port: None,
+            shader_mode: shader_bench::ShaderMode::Lighting,
         }
     }
 }
@@ -213,6 +217,12 @@ pub fn parse_args() -> Result<Options> {
             "--frozen" => o.frozen = true,
             "--sun-move" => o.sun_move = true,
             "--camera-move" => o.camera_move = true,
+            "--shader-mode" => {
+                let raw = it
+                    .next()
+                    .context("--shader-mode requires lighting|glsl|tsl")?;
+                o.shader_mode = shader_bench::ShaderMode::parse(&raw)?;
+            }
             other => anyhow::bail!("unknown option: {other}"),
         }
     }
@@ -242,6 +252,7 @@ pub struct GardenDemo {
     pub present_label: String,
     pub status: String,
     pub dt_bridge: devtools::GardenDevtools,
+    pub shader_lab: Option<shader_bench::GardenShaderLab>,
 }
 
 impl GardenDemo {
@@ -321,6 +332,7 @@ impl GardenDemo {
             present_label: "Headless".into(),
             status: String::with_capacity(512),
             dt_bridge,
+            shader_lab: None,
         })
     }
 
@@ -504,6 +516,23 @@ impl GardenDemo {
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
         self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
+        if self.opts.shader_mode != shader_bench::ShaderMode::Lighting {
+            let extract_ms =
+                shader_bench::draw_shader_mode(self, target, width, height, cpu_start)?;
+            self.dt_bridge.publish(
+                self.paused,
+                &devtools::GardenSnapshot {
+                    world: &self.world,
+                    time: self.time,
+                    view: &self.view,
+                    settings: &self.settings,
+                    telemetry: &self.extractor.telemetry,
+                    wall_ms: wall.as_secs_f64() * 1000.0,
+                    extract_ms,
+                },
+            );
+            return Ok(extract_ms);
+        }
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.skip_cpu_instances = true;
         self.view.cluster_group =
@@ -729,7 +758,7 @@ impl GardenDemo {
             on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
             self.settings.debug_view.label(),
         );
-        let line5 = "C geometry | G clusters | O Hi-Z | M lighting | T sun orbit | Q/E sun | WASD move | Space fly | H HUD";
+        let line5 = "C geometry | G clusters | O Hi-Z | M shader | Tab view | T sun orbit | Q/E sun | WASD move | H HUD";
         let mut geometry = String::with_capacity(128);
         self.geometry_status(&mut geometry);
         let max_px = [

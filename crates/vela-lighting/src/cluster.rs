@@ -102,7 +102,7 @@ impl LocalLight {
 }
 
 /// 64-byte GPU local light record (1 cache line per storage element) shared by
-/// `light_grid.wesl` and `forward_lit.wesl`.
+/// `light_grid.glsl` and `forward_lit.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]

@@ -385,6 +385,63 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             opt_f(m.get("scene_get_mut_ns"), 2),
         );
     }
+    if let Some(sh) = garden.get("shaders").filter(|v| v.is_object()) {
+        let _ = writeln!(
+            out,
+            "\n### Garden Shader Pipeline Benchmark (GLSL #version 450 vs TSL Arena -> Common Contract -> WGSL -> wgpu)\n"
+        );
+        if let Some(c) = sh.get("compiler").filter(|v| v.is_object()) {
+            let _ = write!(
+                out,
+                "| Compiler Stage | Median (us) | Notes |\n| --- | ---: | --- |\n\
+                 | TSL `NodeMaterial::compile` (Woodland) | {} | {}x vs GLSL #450 |\n\
+                 | GLSL #450 `compile_glsl_str` (Woodland) | {} | includes `lighting.glsl` |\n\
+                 | GLSL #450 `compile_glsl_str` (`scene.glsl`) | {} | built-in forward+shadow |\n\
+                 | Validate all 18 contracts (5 root + 13 lighting) | {} | Naga IR + binding/layout check |\n",
+                opt_f(c.get("tsl_compile_us"), 1),
+                opt_f(c.get("tsl_vs_glsl_speedup"), 2),
+                opt_f(c.get("glsl_woodland_compile_us"), 1),
+                opt_f(c.get("glsl_scene_compile_us"), 1),
+                opt_f(c.get("all_contracts_validate_us"), 1),
+            );
+        }
+        if let Some(rows) = sh.get("gpu_ab").and_then(Value::as_array)
+            && !rows.is_empty()
+        {
+            let meshes = sh.get("mesh_count").and_then(Value::as_u64).unwrap_or(0);
+            let vis = sh
+                .get("visible_meshes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "\n| Pipeline ({meshes} meshes, {vis} visible) | Compile (us) | WGSL (B) | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | GPU p50 (ms) | Wall FPS |\n\
+                 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            );
+            for r in rows {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                    r.get("label").and_then(Value::as_str).unwrap_or("--"),
+                    opt_f(r.get("compile_us"), 1),
+                    r.get("wgsl_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    opt_f(r.get("cpu_ms_p50"), 3),
+                    opt_f(r.get("frame_ms_p50"), 3),
+                    opt_f(r.get("frame_ms_p95"), 3),
+                    opt_f(r.get("gpu_ms_p50"), 2),
+                    opt_f(r.get("wall_fps"), 1),
+                );
+            }
+        }
+        if let Some(p) = sh.get("parity").filter(|v| v.is_object()) {
+            let _ = writeln!(
+                out,
+                "\nVisual parity (GLSL #450 vs TSL `NodeMaterial`): **PSNR {} dB**, mean channel diff **{} / 255**.",
+                opt_f(p.get("glsl_tsl_psnr_db"), 2),
+                opt_f(p.get("glsl_tsl_mean_diff"), 4),
+            );
+        }
+    }
 }
 
 pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {

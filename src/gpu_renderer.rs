@@ -8,6 +8,10 @@ use crate::{
     geometry::Vertex,
     lights::DirectionalLight,
     scene::{Object, Scene},
+    shader::{
+        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError, compile_glsl_str,
+        create_checked_shader_module, create_trusted_shader_module, scene_contract,
+    },
     view::{Camera, Light, RenderList},
 };
 use glam::{Affine3A, Mat4, Vec3};
@@ -16,7 +20,7 @@ pub struct Renderer {
     pub device: w::Device,
     /// Surface/target color format this renderer's pipelines target.
     pub surface_format: w::TextureFormat,
-    /// The `Frame` uniform of `scene.wesl`: 14 `vec4f`.
+    /// The `Frame` uniform of `scene.glsl`: 14 `vec4f`.
     pub uniform: w::Buffer,
     pub main: w::RenderPipeline,
     pub group: w::BindGroup,
@@ -55,7 +59,7 @@ impl Renderer {
     /// Use an sRGB render target. `shadow_size` is the dimension of the square
     /// light depth texture; set to 1 for a minimal placeholder without shadows.
     pub fn new(device: &w::Device, format: w::TextureFormat, shadow_size: u32) -> Self {
-        Self::with_shader_and_scene(
+        Self::with_trusted_shader_and_scene(
             device,
             format,
             shadow_size,
@@ -70,9 +74,9 @@ impl Renderer {
         shadow_size: u32,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        Self::with_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
+        Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
     }
-    /// Supply a compiled shader with the scene bindings, layouts and entry points.
+    /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
     pub fn with_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -87,7 +91,43 @@ impl Renderer {
             GpuScene::shared(device),
         )
     }
-    /// Supply both a custom shader and a shared [`SharedGpuScene`].
+    /// Construct a renderer from a [`CompiledShader`] validated against [`scene_contract`].
+    pub fn with_compiled_shader(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        compiled: &CompiledShader,
+    ) -> Result<Self, ShaderError> {
+        scene_contract().validate_wgsl(&compiled.wgsl)?;
+        Ok(Self::with_shader(
+            device,
+            format,
+            shadow_size,
+            &compiled.wgsl,
+        ))
+    }
+    /// Compile GLSL `#version 450` source against [`scene_contract`] and construct a renderer.
+    pub fn with_glsl(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        glsl_source: &str,
+        includes: &[(&str, &str)],
+    ) -> Result<Self, ShaderError> {
+        let compiled = compile_glsl_str(glsl_source, includes, scene_contract())?;
+        Self::with_compiled_shader(device, format, shadow_size, &compiled)
+    }
+    /// Compile a Three.js-style TSL [`NodeMaterial`] against [`scene_contract`] and construct a renderer.
+    pub fn with_node_material(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        material: &NodeMaterial,
+    ) -> Result<Self, ShaderError> {
+        let compiled = material.compile()?;
+        Self::with_compiled_shader(device, format, shadow_size, &compiled)
+    }
+    /// Supply both a custom WGSL shader and a shared [`SharedGpuScene`] (checked module).
     pub fn with_shader_and_scene(
         device: &w::Device,
         format: w::TextureFormat,
@@ -95,13 +135,32 @@ impl Renderer {
         source: &str,
         scene_gpu: SharedGpuScene,
     ) -> Self {
+        let shader = create_checked_shader_module(device, Some("vela scene"), source);
+        Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
+    }
+    /// Build a renderer from the build-time validated default `scene.glsl` shader (unchecked fast path).
+    pub fn with_trusted_shader_and_scene(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        source: &str,
+        scene_gpu: SharedGpuScene,
+    ) -> Self {
+        // SAFETY: Build-time Naga-validated `scene.glsl` shader matching `scene_contract()`.
+        let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), source) };
+        Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
+    }
+    /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.
+    pub fn from_shader_module(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        shader: &w::ShaderModule,
+        scene_gpu: SharedGpuScene,
+    ) -> Self {
         let shadow_size = shadow_size.max(1);
-        let shader = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("vela scene"),
-            source: w::ShaderSource::Wgsl(source.into()),
-        });
-        let main = pipeline(device, &shader, Some(format));
-        let shadow = pipeline(device, &shader, None);
+        let main = pipeline(device, shader, Some(format));
+        let shadow = pipeline(device, shader, None);
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela view"),
             size: 14 * 16,
@@ -583,7 +642,7 @@ pub fn pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some(if format.is_some() { "vertex" } else { "depth" }),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &[
                 Some(w::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
@@ -609,7 +668,7 @@ pub fn pipeline(
         fragment: format.map(|_| w::FragmentState {
             module: shader,
             entry_point: Some("fragment"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &targets,
         }),
         multiview_mask: None,

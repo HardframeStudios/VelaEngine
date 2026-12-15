@@ -1,0 +1,526 @@
+//! Naga IR normalization, multi-entry-point linking, compaction, validation, and contract verification.
+
+use crate::{
+    contract::{
+        BindingKind, CompiledShader, EntryPointSpec, SampleKind, SamplerKind, ShaderContract,
+        Stage, StorageFormat, TextureDim,
+    },
+    error::ShaderError,
+    ir_remap::merge_module_declarations,
+};
+use naga::{
+    AddressSpace, Barrier, Binding, Block, BuiltIn, Expression, Function, GlobalVariable, Handle,
+    ImageClass, ImageDimension, Module, SampleLevel, Scalar, Statement, StorageAccess,
+    StorageFormat as NagaStorageFormat, Type, TypeInner,
+};
+use std::{borrow::Cow, collections::HashMap};
+
+/// Normalize GLSL barrier lowering for WebGPU/WGSL conformance and peak compute speed.
+///
+/// `naga::front::glsl` translates plain GLSL `barrier();` to `Statement::ControlBarrier(Barrier::all())`,
+/// which emits `storageBarrier(); workgroupBarrier(); subgroupBarrier(); textureBarrier();`.
+/// Here we collapse plain `barrier()` to `Barrier::WORK_GROUP` (`workgroupBarrier()`), while
+/// preserving `Barrier::STORAGE` whenever `memoryBarrierBuffer()` precedes `barrier()`.
+pub fn normalize_barriers_in_block(block: &mut Block) {
+    let items: Vec<(Statement, naga::Span)> = std::mem::take(block).span_into_iter().collect();
+    let mut out = Block::with_capacity(items.len());
+    let mut i = 0usize;
+
+    while i < items.len() {
+        let (stmt, span) = items[i].clone();
+        match stmt {
+            Statement::MemoryBarrier(mem_flags) => {
+                if let Some((Statement::ControlBarrier(_), ctrl_span)) = items.get(i + 1) {
+                    let merged = Barrier::WORK_GROUP | (mem_flags & Barrier::STORAGE);
+                    out.push(Statement::ControlBarrier(merged), *ctrl_span);
+                    i += 2;
+                } else {
+                    let keep = mem_flags & (Barrier::WORK_GROUP | Barrier::STORAGE);
+                    if !keep.is_empty() {
+                        out.push(Statement::ControlBarrier(keep), span);
+                    }
+                    i += 1;
+                }
+            }
+            Statement::ControlBarrier(_) => {
+                out.push(Statement::ControlBarrier(Barrier::WORK_GROUP), span);
+                i += 1;
+            }
+            Statement::Block(mut inner) => {
+                normalize_barriers_in_block(&mut inner);
+                out.push(Statement::Block(inner), span);
+                i += 1;
+            }
+            Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => {
+                normalize_barriers_in_block(&mut accept);
+                normalize_barriers_in_block(&mut reject);
+                out.push(
+                    Statement::If {
+                        condition,
+                        accept,
+                        reject,
+                    },
+                    span,
+                );
+                i += 1;
+            }
+            Statement::Switch {
+                selector,
+                mut cases,
+            } => {
+                for c in &mut cases {
+                    normalize_barriers_in_block(&mut c.body);
+                }
+                out.push(Statement::Switch { selector, cases }, span);
+                i += 1;
+            }
+            Statement::Loop {
+                mut body,
+                mut continuing,
+                break_if,
+            } => {
+                normalize_barriers_in_block(&mut body);
+                normalize_barriers_in_block(&mut continuing);
+                out.push(
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    },
+                    span,
+                );
+                i += 1;
+            }
+            other => {
+                out.push(other, span);
+                i += 1;
+            }
+        }
+    }
+
+    *block = out;
+}
+
+/// Normalize GLSL-parsed Naga IR for WebGPU/WGSL conformance:
+/// 1. Align depth texture and comparison sampler types with `ShaderContract`.
+/// 2. Rewrite depth-comparison `ImageSample` with `SampleLevel::Auto` or `Exact(0.0)` to
+///    `SampleLevel::Zero` (`textureSampleCompareLevel`, valid in non-uniform control flow).
+/// 3. Normalize `barrier()` to `Barrier::WORK_GROUP` (`workgroupBarrier()`).
+/// 4. Enforce `BuiltIn::Position { invariant: true }` when `ep_spec.invariant_position` is true.
+/// 5. Compact unused globals/functions out of this single-entry module before linking.
+pub fn normalize_glsl_ir(
+    module: &mut Module,
+    ep_spec: &EntryPointSpec,
+    contract: &ShaderContract,
+) -> Result<(), ShaderError> {
+    // 1. Align Depth textures and Comparison samplers with contract.
+    let gv_handles: Vec<Handle<GlobalVariable>> =
+        module.global_variables.iter().map(|(h, _)| h).collect();
+    for gv_h in gv_handles {
+        let Some(rb) = module.global_variables[gv_h].binding else {
+            continue;
+        };
+        let Some(spec) = contract.find_binding(rb.group, rb.binding) else {
+            continue;
+        };
+        let ty_h = module.global_variables[gv_h].ty;
+        let span = module.types.get_span(ty_h);
+        match &spec.kind {
+            BindingKind::Texture {
+                sample: SampleKind::Depth,
+                ..
+            } => {
+                if let TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class: ImageClass::Sampled { multi, .. },
+                } = module.types[ty_h].inner
+                {
+                    let new_ty = module.types.insert(
+                        Type {
+                            name: None,
+                            inner: TypeInner::Image {
+                                dim,
+                                arrayed,
+                                class: ImageClass::Depth { multi },
+                            },
+                        },
+                        span,
+                    );
+                    module.global_variables[gv_h].ty = new_ty;
+                }
+            }
+            BindingKind::Sampler(SamplerKind::Comparison) => {
+                if matches!(
+                    module.types[ty_h].inner,
+                    TypeInner::Sampler { comparison: false }
+                ) {
+                    let new_ty = module.types.insert(
+                        Type {
+                            name: None,
+                            inner: TypeInner::Sampler { comparison: true },
+                        },
+                        span,
+                    );
+                    module.global_variables[gv_h].ty = new_ty;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Rewrite shadow depth comparisons to SampleLevel::Zero (textureSampleCompareLevel)
+    //    and normalize GLSL barriers to WGSL workgroupBarrier().
+    for (_, func) in module.functions.iter_mut() {
+        normalize_shadow_samples(func);
+        normalize_barriers_in_block(&mut func.body);
+    }
+    for ep in &mut module.entry_points {
+        normalize_shadow_samples(&mut ep.function);
+        normalize_barriers_in_block(&mut ep.function.body);
+    }
+
+    // 3. Enforce @invariant @builtin(position) on vertex output when required by contract.
+    if ep_spec.invariant_position {
+        for ep in &mut module.entry_points {
+            if ep.stage == naga::ShaderStage::Vertex
+                && let Some(res) = &mut ep.function.result
+            {
+                if let Some(Binding::BuiltIn(BuiltIn::Position { invariant })) = &mut res.binding {
+                    *invariant = true;
+                } else {
+                    let res_ty = res.ty;
+                    if let TypeInner::Struct { members, span } = &module.types[res_ty].inner {
+                        let mut new_members = members.clone();
+                        let mut changed = false;
+                        for m in &mut new_members {
+                            if let Some(Binding::BuiltIn(BuiltIn::Position { invariant })) =
+                                &mut m.binding
+                                && !*invariant
+                            {
+                                *invariant = true;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let ty_span = module.types.get_span(res_ty);
+                            let name = module.types[res_ty].name.clone();
+                            let new_ty = module.types.insert(
+                                Type {
+                                    name,
+                                    inner: TypeInner::Struct {
+                                        members: new_members,
+                                        span: *span,
+                                    },
+                                },
+                                ty_span,
+                            );
+                            res.ty = new_ty;
+                            for (_, expr) in ep.function.expressions.iter_mut() {
+                                if let Expression::Compose { ty, .. } = expr
+                                    && *ty == res_ty
+                                {
+                                    *ty = new_ty;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Compact unused globals and dead helpers from this entry point before multi-entry link.
+    naga::compact::compact(module, naga::compact::KeepUnused::No);
+    Ok(())
+}
+
+/// Convert `Expression::ImageSample { depth_ref: Some(_), level: SampleLevel::Auto | Exact(0), .. }`
+/// into `SampleLevel::Zero` so Naga writes WGSL `textureSampleCompareLevel`.
+pub fn normalize_shadow_samples(func: &mut Function) {
+    let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
+    for h in handles {
+        let should_zero = matches!(
+            &func.expressions[h],
+            Expression::ImageSample {
+                depth_ref: Some(_),
+                level: SampleLevel::Auto | SampleLevel::Exact(_),
+                ..
+            }
+        );
+        if should_zero && let Expression::ImageSample { level, .. } = &mut func.expressions[h] {
+            *level = SampleLevel::Zero;
+        }
+    }
+}
+
+/// Link 1..N single-entry `naga::Module`s into one validated multi-entry WGSL [`CompiledShader`].
+pub fn link_entry_modules(
+    entries: Vec<(&EntryPointSpec, Module)>,
+    contract: &ShaderContract,
+) -> Result<CompiledShader, ShaderError> {
+    let mut merged = Module::default();
+    let mut binding_map: HashMap<(u32, u32), Handle<GlobalVariable>> =
+        HashMap::with_capacity(contract.bindings.len().max(8));
+    let mut workgroup_map: HashMap<(String, Handle<Type>), Handle<GlobalVariable>> =
+        HashMap::with_capacity(8);
+
+    for (ep_spec, ep_mod) in &entries {
+        merge_module_declarations(
+            &ep_spec.name,
+            ep_mod,
+            &mut merged,
+            &mut binding_map,
+            &mut workgroup_map,
+        )?;
+    }
+
+    naga::compact::compact(&mut merged, naga::compact::KeepUnused::No);
+
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    let info = validator
+        .validate(&merged)
+        .map_err(|err| ShaderError::Validation(err.emit_to_string("")))?;
+
+    validate_module_contract(&merged, contract)?;
+
+    let wgsl =
+        naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
+            .map_err(|err| ShaderError::WgslWrite(err.to_string()))?;
+
+    Ok(CompiledShader {
+        contract: contract.clone(),
+        wgsl: Cow::Owned(wgsl),
+        included_files: Vec::new(),
+    })
+}
+
+/// Verify that a validated `naga::Module` satisfies all entry-point and binding constraints in `contract`.
+pub fn validate_module_contract(
+    module: &Module,
+    contract: &ShaderContract,
+) -> Result<(), ShaderError> {
+    // 1. Verify every declared entry point exists with matching stage and workgroup size.
+    for ep_spec in &contract.entry_points {
+        let Some(ep) = module.entry_points.iter().find(|e| e.name == ep_spec.name) else {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` missing entry point `{}`",
+                contract.name, ep_spec.name
+            )));
+        };
+        let expected_stage = match ep_spec.stage {
+            Stage::Vertex => naga::ShaderStage::Vertex,
+            Stage::Fragment => naga::ShaderStage::Fragment,
+            Stage::Compute(_) => naga::ShaderStage::Compute,
+        };
+        if ep.stage != expected_stage {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` entry `{}` stage mismatch: expected {:?}, got {:?}",
+                contract.name, ep_spec.name, expected_stage, ep.stage
+            )));
+        }
+        if let Stage::Compute(expected_wg) = ep_spec.stage
+            && ep.workgroup_size != expected_wg
+        {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` entry `{}` workgroup_size mismatch: expected {:?}, got {:?}",
+                contract.name, ep_spec.name, expected_wg, ep.workgroup_size
+            )));
+        }
+    }
+
+    // 2. Verify every bound global variable in the module matches the contract slot.
+    for (_, gv) in module.global_variables.iter() {
+        let Some(rb) = gv.binding else {
+            continue;
+        };
+        let Some(spec) = contract.find_binding(rb.group, rb.binding) else {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` has undeclared @group({}) @binding({})",
+                contract.name, rb.group, rb.binding
+            )));
+        };
+        validate_global_binding(module, gv, spec, &contract.name)?;
+    }
+
+    Ok(())
+}
+
+pub fn validate_global_binding(
+    module: &Module,
+    gv: &GlobalVariable,
+    spec: &crate::contract::BindingSpec,
+    contract_name: &str,
+) -> Result<(), ShaderError> {
+    let ty = &module.types[gv.ty];
+    match (&spec.kind, gv.space, &ty.inner) {
+        (BindingKind::Uniform { size_bytes, .. }, AddressSpace::Uniform, _) => {
+            if let Some(expected_bytes) = size_bytes {
+                let actual = u64::from(ty.inner.size(module.to_ctx()));
+                if actual != *expected_bytes {
+                    return Err(ShaderError::ContractMismatch(format!(
+                        "contract `{contract_name}` uniform @group({}) @binding({}) `{}` size mismatch: expected {expected_bytes} B, got {actual} B",
+                        spec.group, spec.binding, spec.name
+                    )));
+                }
+            }
+            Ok(())
+        }
+        (
+            BindingKind::Storage {
+                read_only,
+                stride_bytes,
+                ..
+            },
+            AddressSpace::Storage { access },
+            _,
+        ) => {
+            let is_ro = !access.contains(StorageAccess::STORE);
+            if *read_only && !is_ro {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` storage @group({}) @binding({}) `{}` expected read-only, got read_write",
+                    spec.group, spec.binding, spec.name
+                )));
+            }
+            if let Some(expected_stride) = stride_bytes
+                && let Some(actual_stride) = storage_element_stride(module, gv.ty)
+                && actual_stride != *expected_stride
+            {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` storage @group({}) @binding({}) `{}` element stride mismatch: expected {expected_stride} B, got {actual_stride} B",
+                    spec.group, spec.binding, spec.name
+                )));
+            }
+            Ok(())
+        }
+        (
+            BindingKind::Texture {
+                dim,
+                sample,
+                multisampled,
+            },
+            AddressSpace::Handle,
+            TypeInner::Image {
+                dim: actual_dim,
+                arrayed,
+                class,
+            },
+        ) => {
+            let (exp_dim, exp_arr) = naga_dim(*dim);
+            if *actual_dim != exp_dim || *arrayed != exp_arr {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` texture @group({}) @binding({}) `{}` dimension mismatch",
+                    spec.group, spec.binding, spec.name
+                )));
+            }
+            let class_ok = match (sample, class) {
+                (SampleKind::Float { .. }, ImageClass::Sampled { kind, multi }) => {
+                    *kind == naga::ScalarKind::Float && *multi == *multisampled
+                }
+                (SampleKind::Uint, ImageClass::Sampled { kind, multi }) => {
+                    *kind == naga::ScalarKind::Uint && *multi == *multisampled
+                }
+                (SampleKind::Sint, ImageClass::Sampled { kind, multi }) => {
+                    *kind == naga::ScalarKind::Sint && *multi == *multisampled
+                }
+                (SampleKind::Depth, ImageClass::Depth { multi }) => *multi == *multisampled,
+                _ => false,
+            };
+            if !class_ok {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` texture @group({}) @binding({}) `{}` sample class mismatch: expected {:?}, got {:?}",
+                    spec.group, spec.binding, spec.name, sample, class
+                )));
+            }
+            Ok(())
+        }
+        (
+            BindingKind::StorageTexture {
+                dim,
+                format,
+                access: _,
+            },
+            AddressSpace::Handle,
+            TypeInner::Image {
+                dim: actual_dim,
+                arrayed,
+                class:
+                    ImageClass::Storage {
+                        format: actual_fmt, ..
+                    },
+            },
+        ) => {
+            let (exp_dim, exp_arr) = naga_dim(*dim);
+            if *actual_dim != exp_dim || *arrayed != exp_arr || *actual_fmt != naga_format(*format)
+            {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` storage texture @group({}) @binding({}) `{}` format/dim mismatch",
+                    spec.group, spec.binding, spec.name
+                )));
+            }
+            Ok(())
+        }
+        (BindingKind::Sampler(kind), AddressSpace::Handle, TypeInner::Sampler { comparison }) => {
+            let exp_cmp = matches!(kind, SamplerKind::Comparison);
+            if *comparison != exp_cmp {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{contract_name}` sampler @group({}) @binding({}) `{}` comparison mismatch",
+                    spec.group, spec.binding, spec.name
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(ShaderError::ContractMismatch(format!(
+            "contract `{contract_name}` @group({}) @binding({}) `{}` kind mismatch: expected {:?}, got space={:?} ty={:?}",
+            spec.group, spec.binding, spec.name, spec.kind, gv.space, ty.inner
+        ))),
+    }
+}
+
+pub fn storage_element_stride(module: &Module, ty: Handle<Type>) -> Option<u64> {
+    match &module.types[ty].inner {
+        TypeInner::Array { stride, .. } => Some(u64::from(*stride)),
+        TypeInner::Struct { members, .. } if members.len() == 1 => {
+            if let TypeInner::Array { stride, .. } = &module.types[members[0].ty].inner {
+                Some(u64::from(*stride))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub const fn naga_dim(dim: TextureDim) -> (ImageDimension, bool) {
+    match dim {
+        TextureDim::D1 => (ImageDimension::D1, false),
+        TextureDim::D2 => (ImageDimension::D2, false),
+        TextureDim::D2Array => (ImageDimension::D2, true),
+        TextureDim::Cube => (ImageDimension::Cube, false),
+        TextureDim::D3 => (ImageDimension::D3, false),
+    }
+}
+
+pub const fn naga_format(fmt: StorageFormat) -> NagaStorageFormat {
+    match fmt {
+        StorageFormat::R32Float => NagaStorageFormat::R32Float,
+        StorageFormat::R32Uint => NagaStorageFormat::R32Uint,
+        StorageFormat::Rg32Uint => NagaStorageFormat::Rg32Uint,
+        StorageFormat::Rgba8Unorm => NagaStorageFormat::Rgba8Unorm,
+        StorageFormat::Rgba16Float => NagaStorageFormat::Rgba16Float,
+        StorageFormat::Rgba32Float => NagaStorageFormat::Rgba32Float,
+    }
+}
+
+/// Silence unused import lint on `Scalar` while keeping public signature helpers cleanly typed.
+#[inline]
+pub const fn is_atomic_scalar(s: Scalar) -> bool {
+    matches!(s.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint) && s.width == 4
+}

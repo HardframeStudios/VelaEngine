@@ -146,7 +146,7 @@ impl ShadowMap {
         self.depth.draw(light_view, |_, _, _, _| {});
     }
     /// Fraction of a 3×3 neighbourhood that is lit at a world position using
-    /// tangential normal offset matched to `scene.wesl`.
+    /// tangential normal offset matched to `scene.glsl`.
     pub fn visibility_oriented(&self, position: Vec3, normal: Vec3, light_dir: Vec3) -> f32 {
         let l = light_dir.normalize_or_zero();
         let nl = normal.dot(l).clamp(0., 1.);
@@ -205,7 +205,7 @@ impl ShadowMap {
     }
 }
 
-/// Karis analytical GGX split-sum directional albedo fit matching `lighting.wesl`.
+/// Karis analytical GGX split-sum directional albedo fit matching `lighting.glsl`.
 #[inline]
 pub fn env_brdf_approx(nv: f32, rough: f32) -> Vec2 {
     let c0 = Vec4::new(-1.0, -0.0275, -0.572, 0.022);
@@ -226,7 +226,7 @@ pub fn srgb(c: Vec3) -> [u8; 3] {
     })
 }
 // GGX distribution, Schlick Fresnel, height-correlated Smith visibility.
-// Keep in sync with scene.wesl. A hemisphere stands in for a diffuse probe.
+// Keep in sync with scene.glsl. A hemisphere stands in for a diffuse probe.
 pub fn shade(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) -> Vec3 {
     let [r, g, b, metal] = i.color_metallic;
     let base = Vec3::new(r, g, b);
@@ -379,7 +379,7 @@ impl Depth {
 }
 
 /// Transform all vertices of `geom` into world & clip space using signed cofactors for normals
-/// (zero matrix inversion, matching `scene.wesl` / `lighting.wesl`).
+/// (zero matrix inversion, matching `scene.glsl` / `lighting.glsl`).
 pub fn transform_vertices(
     out: &mut Vec<Varying>,
     geom: &crate::geometry::Geometry,

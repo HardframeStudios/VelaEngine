@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-devtools", "crates/vela-lighting"]
+members = ["crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -22,7 +22,8 @@ software = ["vela-lighting?/software"]
 obj = ["dep:tobj"]
 diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
-gpu = ["dep:wgpu", "dep:bytemuck", "dep:wesl", "vela-lighting?/gpu"]
+glsl = ["vela-shader/glsl"]
+gpu = ["dep:wgpu", "dep:bytemuck", "glsl", "vela-lighting?/gpu"]
 hud = ["gpu", "dep:font8x8"]
 desktop = ["gpu", "dep:winit"]
 atom = ["desktop", "hud", "diagnostics", "devtools"]
@@ -35,11 +36,12 @@ clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights"]
 
 [build-dependencies]
-wesl = { version = "0.6.0", optional = true }
+vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
 vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
 vela-lighting = { path = "crates/vela-lighting", optional = true }
+vela-shader = { path = "crates/vela-shader", default-features = false }
 font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 wgpu = { version = "30.0.2", optional = true }
@@ -73,8 +75,15 @@ required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 name = "terrain"
 required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 
+[[example]]
+name = "shaders"
+required-features = ["desktop", "hud", "diagnostics", "devtools"]
+
 [lints]
 workspace = true
 
 [profile.dev]
 debug = 1
+
+[profile.dev.build-override]
+debug = 0

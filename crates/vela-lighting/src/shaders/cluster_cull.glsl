@@ -1,0 +1,365 @@
+#version 450
+// Stage 2 GPU-driven cluster frustum & two-phase Hi-Z occlusion culling with
+// zero-inverse local-space frustum planes, 1-RCP algebraic Mara-McGuire sphere Hi-Z,
+// O(1) findMSB mip selection, and compact Pass-1 reject queues.
+
+#include "common.glsl"
+
+layout(std140, set = 0, binding = 0) uniform ClusterCullParams {
+    mat4 clip;
+    mat4 hiz_clip;
+    mat4 hiz_view;
+    vec4 planes[6];
+    // (p00, p11, p22, p32) of the Hi-Z camera projection matrix.
+    vec4 hiz_proj_info;
+    // (z_near, is_ortho, 0, 0) of the Hi-Z camera.
+    vec4 hiz_near_ortho;
+    // (width, height, mip_levels, 0) of the Hi-Z source depth.
+    vec4 hiz_size;
+    // (total_clusters, job_count, flags, max_vis_clusters)
+    // flags: bit 0 = is_late, bit 1 = test_hiz, bit 2 = record_stats, bit 3 = prev_valid
+    uvec4 state;
+} params;
+
+struct Instance {
+    vec4 a;
+    vec4 b;
+    vec4 c;
+    vec4 base;
+    vec4 glow;
+};
+
+struct GpuClusterMeta {
+    vec4 center_radius;
+    uint half_xy_f16;
+    uint half_z_tris_flags;
+    uint vert_offset;
+    uint tri_offset;
+    uint cone;
+    float self_error;
+    float parent_error;
+    uint group_id;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
+    Instance instances[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer ClusterMetaBuf {
+    GpuClusterMeta cluster_meta[];
+};
+// Each job: (packed_row, cluster_offset | (two_sided << 31), cluster_count, prefix_end).
+layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
+    uvec4 jobs[];
+};
+// Visible clusters: (packed row, vertex offset, triangle offset | sidedness, packed counts).
+layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
+    uvec4 vis_clusters[];
+};
+// Compact queue of Pass-0 HZB-occluded global cluster IDs for Pass 1.
+layout(std430, set = 0, binding = 5) buffer RejectClustersBuf {
+    uint reject_clusters[];
+};
+// 28 u32 unified Early+Late control block (112 bytes, backed by 48 u32 buffer):
+//   [0..2]   early compact_dispatch (offset 0)
+//   [4..6]   reject cull_late_dispatch (offset 16)
+//   [8..12]  early DrawIndexedIndirectArgs (offset 32)
+//   [14]     early_vis_count
+//   [15]     reject_count
+//   [16..18] late compact_dispatch (offset 64)
+//   [20..24] late DrawIndexedIndirectArgs (offset 80)
+//   [26]     late_vis_count
+layout(std430, set = 0, binding = 6) buffer CtrlBuf {
+    uint ctrl[];
+};
+// Shared occlusion stats: [early_drawn, late_drawn, candidates, 0].
+layout(std430, set = 0, binding = 7) buffer StatsCountsBuf {
+    uint stats_counts[];
+};
+layout(set = 0, binding = 8) uniform texture2D pyramid;
+
+uint find_job(uint global_idx, uint job_count) {
+    if (job_count <= 1u) {
+        return 0u;
+    }
+    uint lo = 0u;
+    uint hi = job_count - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (global_idx < jobs[mid].w) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return lo;
+}
+
+// Exact zero-inverse local-space frustum test: n_L = M^T n_W, d_L = t . n_W + d_W.
+bool cluster_in_frustum_local(Instance inst, vec3 center, vec3 half_ext) {
+    vec3 col_x = vec3(inst.a.x, inst.b.x, inst.c.x);
+    vec3 col_y = vec3(inst.a.y, inst.b.y, inst.c.y);
+    vec3 col_z = vec3(inst.a.z, inst.b.z, inst.c.z);
+    vec3 t = vec3(inst.a.w, inst.b.w, inst.c.w);
+    for (uint k = 0u; k < 6u; k = k + 1u) {
+        vec4 p = params.planes[k];
+        vec3 n = p.xyz;
+        vec3 nl = vec3(dot(col_x, n), dot(col_y, n), dot(col_z, n));
+        float dl = dot(t, n) + p.w;
+        float dist = dot(nl, center) + dl + dot(abs(nl), half_ext);
+        if (dist < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Conservative 1-RCP Mara-McGuire sphere Hi-Z test with O(1) findMSB mip selection.
+bool hidden_sphere_hiz(vec3 world_center, float r_world) {
+    vec3 c_view = (params.hiz_view * vec4(world_center, 1.0)).xyz;
+    float cz = -c_view.z;
+    float z_near = params.hiz_near_ortho.x;
+    bool is_ortho = params.hiz_near_ortho.y > 0.5;
+    float p00 = params.hiz_proj_info.x;
+    float p11 = params.hiz_proj_info.y;
+    float p22 = params.hiz_proj_info.z;
+    float p32 = params.hiz_proj_info.w;
+
+    vec2 lo;
+    vec2 hi;
+    float nearest;
+    if (is_ortho) {
+        lo = (c_view.xy - vec2(r_world)) * vec2(p00, p11);
+        hi = (c_view.xy + vec2(r_world)) * vec2(p00, p11);
+        nearest = min(1.0, (-(cz - r_world)) * p22 + p32 + 2e-5);
+    } else {
+        if (cz <= r_world + z_near + 1e-3) {
+            return false;
+        }
+        float czr2 = fma(cz, cz, -r_world * r_world);
+        if (czr2 <= 1e-6) {
+            return false;
+        }
+        float inv_d = 1.0 / czr2;
+        float vx = sqrt(max(fma(c_view.x, c_view.x, czr2), 0.0));
+        float vy = sqrt(max(fma(c_view.y, c_view.y, czr2), 0.0));
+        vec2 mid = c_view.xy * (cz * inv_d);
+        vec2 half_m = vec2(vx, vy) * (r_world * inv_d);
+        float eps = 2e-5;
+        vec2 half_safe = fma(half_m, vec2(1.0 + eps), abs(mid) * eps);
+        lo = (mid - half_safe) * vec2(p00, p11);
+        hi = (mid + half_safe) * vec2(p00, p11);
+        nearest = min(1.0, (p32 * (cz + r_world) * inv_d) * (1.0 + eps) - p22 + 2e-5);
+    }
+
+    vec2 size = params.hiz_size.xy;
+    vec2 first = (vec2(lo.x, -hi.y) * 0.5 + 0.5) * size;
+    vec2 last = (vec2(hi.x, -lo.y) * 0.5 + 0.5) * size;
+    if (any(lessThan(last, vec2(0.0))) || any(greaterThanEqual(first, size))) {
+        return false;
+    }
+    uvec2 p0 = uvec2(clamp(floor(first), vec2(0.0), size - 1.0));
+    uvec2 p1 = uvec2(clamp(floor(last), vec2(0.0), size - 1.0));
+    uint levels = max(uint(params.hiz_size.z), 1u);
+    uint span = max(p1.x - p0.x, p1.y - p0.y);
+    uint level = (span > 1u) ? min(uint(findMSB(span)), levels - 1u) : 0u;
+    if (level > 0u && all(lessThanEqual((p1 >> uvec2(level)) - (p0 >> uvec2(level)), uvec2(1u)))) {
+        level = level - 1u;
+    }
+    if (
+        level + 1u < levels
+        && any(greaterThan((p1 >> uvec2(level + 1u)) - (p0 >> uvec2(level + 1u)), uvec2(1u)))
+    ) {
+        level = level + 1u;
+    }
+    int ilevel = int(level);
+    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
+    ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
+    float farthest = min(
+        min(
+            texelFetch(pyramid, t0, ilevel).r,
+            texelFetch(pyramid, ivec2(t1.x, t0.y), ilevel).r
+        ),
+        min(
+            texelFetch(pyramid, ivec2(t0.x, t1.y), ilevel).r,
+            texelFetch(pyramid, t1, ilevel).r
+        )
+    );
+    return nearest < farthest;
+}
+
+vec4 world_sphere_of_cluster(Instance inst, GpuClusterMeta cmeta) {
+    vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
+    vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
+    vec3 col_x = vec3(inst.a.x, inst.b.x, inst.c.x);
+    vec3 col_y = vec3(inst.a.y, inst.b.y, inst.c.y);
+    vec3 col_z = vec3(inst.a.z, inst.b.z, inst.c.z);
+    float xx = dot(col_x, col_x);
+    float yy = dot(col_y, col_y);
+    float zz = dot(col_z, col_z);
+    float xy = abs(dot(col_x, col_y));
+    float xz = abs(dot(col_x, col_z));
+    float yz = abs(dot(col_y, col_z));
+    float stretch = sqrt(min(max(max(xx + xy + xz, xy + yy + yz), xz + yz + zz), xx + yy + zz));
+    return vec4(wc, cmeta.center_radius.w * stretch);
+}
+
+#ifdef ENTRY_reset_cull
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    for (uint i = 0u; i < 48u; i = i + 1u) {
+        ctrl[i] = 0u;
+    }
+    ctrl[1] = 1u;
+    ctrl[2] = 1u;
+    ctrl[5] = 1u;
+    ctrl[6] = 1u;
+    ctrl[9] = 1u;
+    ctrl[17] = 1u;
+    ctrl[18] = 1u;
+    ctrl[21] = 1u;
+    ctrl[29] = 1u;
+    ctrl[30] = 1u;
+    ctrl[33] = 1u;
+    ctrl[34] = 1u;
+    ctrl[41] = 1u;
+    ctrl[42] = 1u;
+    ctrl[45] = 1u;
+    ctrl[46] = 1u;
+}
+#endif
+
+#ifdef ENTRY_cull_clusters_early
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= params.state.x) {
+        return;
+    }
+    uint j = find_job(idx, params.state.y);
+    uvec4 job = jobs[j];
+    uint inst_row = job.x;
+    bool double_sided = (job.y & 0x80000000u) != 0u;
+    uint prev_prefix = job.w - job.z;
+    uint local_c = idx - prev_prefix;
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x7FFFFFFFu) + local_c];
+    Instance inst = instances[instance_row(inst_row)];
+
+    vec2 hxy = unpackHalf2x16(cmeta.half_xy_f16);
+    float hz = unpackHalf2x16(cmeta.half_z_tris_flags & 0xFFFFu).x;
+    vec3 half_ext = vec3(hxy.x, hxy.y, hz);
+    if (!cluster_in_frustum_local(inst, cmeta.center_radius.xyz, half_ext)) {
+        return;
+    }
+
+    uint flags = params.state.z;
+    bool test_hiz = (flags & 2u) != 0u;
+    bool record_stats = (flags & 4u) != 0u;
+    bool prev_valid = (flags & 8u) != 0u;
+
+    if (record_stats) {
+        atomicAdd(stats_counts[2], 1u);
+    }
+
+    if (test_hiz && prev_valid) {
+        vec4 ws = world_sphere_of_cluster(inst, cmeta);
+        if (hidden_sphere_hiz(ws.xyz, ws.w)) {
+            uint rslot = atomicAdd(ctrl[15], 1u);
+            if (rslot < params.state.w) {
+                reject_clusters[rslot] = idx;
+            }
+            return;
+        }
+    }
+
+    uint vslot = atomicAdd(ctrl[14], 1u);
+    if (vslot < params.state.w) {
+        uint counts = cmeta.half_z_tris_flags >> 16u;
+        vis_clusters[vslot] = uvec4(
+            inst_row,
+            cmeta.vert_offset,
+            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u),
+            counts
+        );
+    }
+    if (record_stats) {
+        atomicAdd(stats_counts[0], 1u);
+    }
+}
+#endif
+
+#ifdef ENTRY_cull_clusters_late
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    uint rcount = min(ctrl[15], params.state.w);
+    if (r >= rcount) {
+        return;
+    }
+    uint idx = reject_clusters[r];
+    uint j = find_job(idx, params.state.y);
+    uvec4 job = jobs[j];
+    uint inst_row = job.x;
+    bool double_sided = (job.y & 0x80000000u) != 0u;
+    uint prev_prefix = job.w - job.z;
+    uint local_c = idx - prev_prefix;
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x7FFFFFFFu) + local_c];
+    Instance inst = instances[instance_row(inst_row)];
+
+    vec4 ws = world_sphere_of_cluster(inst, cmeta);
+    if (hidden_sphere_hiz(ws.xyz, ws.w)) {
+        return;
+    }
+
+    uint vslot = atomicAdd(ctrl[26], 1u);
+    if (vslot < params.state.w) {
+        uint counts = cmeta.half_z_tris_flags >> 16u;
+        vis_clusters[vslot] = uvec4(
+            inst_row,
+            cmeta.vert_offset,
+            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u),
+            counts
+        );
+    }
+    if ((params.state.z & 4u) != 0u) {
+        atomicAdd(stats_counts[1], 1u);
+    }
+}
+#endif
+
+#ifdef ENTRY_prepare_early_compact
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint vis_count = min(ctrl[14], params.state.w);
+    ctrl[14] = vis_count;
+    uint dx = min(vis_count, 65535u);
+    uint dy = (vis_count > 0u) ? ((vis_count + 65534u) / 65535u) : 1u;
+    ctrl[0] = dx;
+    ctrl[1] = dy;
+    ctrl[2] = 1u;
+
+    uint rcount = min(ctrl[15], params.state.w);
+    ctrl[15] = rcount;
+    ctrl[4] = (rcount + 63u) / 64u;
+    ctrl[5] = 1u;
+    ctrl[6] = 1u;
+}
+#endif
+
+#ifdef ENTRY_prepare_late_compact
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint vis_count = min(ctrl[26], params.state.w);
+    ctrl[26] = vis_count;
+    uint dx = min(vis_count, 65535u);
+    uint dy = (vis_count > 0u) ? ((vis_count + 65534u) / 65535u) : 1u;
+    ctrl[16] = dx;
+    ctrl[17] = dy;
+    ctrl[18] = 1u;
+}
+#endif

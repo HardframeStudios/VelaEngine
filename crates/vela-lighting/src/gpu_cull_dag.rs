@@ -11,14 +11,13 @@ use crate::{
             buf_entry, compute_uniform, make_compute, ro_storage, rw_storage,
         },
     },
-    gpu_layouts::shader_module,
     gpu_pyramid::DepthPyramid,
 };
 use wgpu as w;
 
 pub const DAG_CULL_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/dag_cull.wgsl"));
 
-/// Bundled compute pipelines compiled from `dag_cull.wesl`.
+/// Bundled compute pipelines compiled from `dag_cull.glsl`.
 pub struct DagCullPipelines {
     pub reset_dag: w::ComputePipeline,
     pub cull_tiles: w::ComputePipeline,
@@ -74,7 +73,14 @@ pub fn create_dag_bgl(device: &w::Device) -> w::BindGroupLayout {
 
 impl DagCullPipelines {
     pub fn new(device: &w::Device, dag_bgl: &w::BindGroupLayout) -> Self {
-        let module = shader_module(device, "vela-lighting dag_cull", DAG_CULL_SHADER);
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::dag_cull_contract().
+        let module = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting dag_cull"),
+                DAG_CULL_SHADER,
+            )
+        };
         let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting dag cull pl"),
             bind_group_layouts: &[Some(dag_bgl)],

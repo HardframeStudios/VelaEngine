@@ -3,6 +3,7 @@
 use crate::{
     cloud::{CloudInstance, Sphere},
     gpu::{DEPTH_FORMAT, wgpu as w},
+    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
 };
 
 pub struct CloudPipelines {
@@ -24,14 +25,11 @@ pub fn create_cloud_pipelines(
     comp_src: &str,
     rend_src: &str,
 ) -> CloudPipelines {
-    let comp_mod = device.create_shader_module(w::ShaderModuleDescriptor {
-        label: Some("vela cloud compute"),
-        source: w::ShaderSource::Wgsl(comp_src.into()),
-    });
-    let rend_mod = device.create_shader_module(w::ShaderModuleDescriptor {
-        label: Some("vela cloud render"),
-        source: w::ShaderSource::Wgsl(rend_src.into()),
-    });
+    // SAFETY: Build-time Naga-validated `cloud_compute.glsl` and `cloud_render.glsl` matching their contracts.
+    let comp_mod =
+        unsafe { create_trusted_shader_module(device, Some("vela cloud compute"), comp_src) };
+    let rend_mod =
+        unsafe { create_trusted_shader_module(device, Some("vela cloud render"), rend_src) };
 
     let comp_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela cloud comp bgl"),
@@ -90,7 +88,7 @@ pub fn create_cloud_pipelines(
             layout: Some(&comp_pl),
             module: &comp_mod,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             cache: None,
         })
     };
@@ -137,13 +135,13 @@ pub fn create_cloud_pipelines(
         vertex: w::VertexState {
             module: &rend_mod,
             entry_point: Some("macro_vs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         fragment: Some(w::FragmentState {
             module: &rend_mod,
             entry_point: Some("macro_fs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
         }),
         primitive: w::PrimitiveState {
@@ -168,13 +166,13 @@ pub fn create_cloud_pipelines(
         vertex: w::VertexState {
             module: &rend_mod,
             entry_point: Some("micro_vs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         fragment: Some(w::FragmentState {
             module: &rend_mod,
             entry_point: Some("micro_fs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
         }),
         primitive: Default::default(),
@@ -196,13 +194,13 @@ pub fn create_cloud_pipelines(
         vertex: w::VertexState {
             module: &rend_mod,
             entry_point: Some("orbital_vs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         fragment: Some(w::FragmentState {
             module: &rend_mod,
             entry_point: Some("orbital_fs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(w::ColorTargetState {
                 format,
                 blend: Some(w::BlendState {

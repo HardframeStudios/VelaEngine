@@ -1,0 +1,99 @@
+//! Build-time and runtime [`ShaderContract`] definitions for Vela's root GPU shaders
+//! (`scene`, `instance_scatter`, `cloud_compute`, `cloud_render`, `hud`).
+//!
+//! Kept free of `wgpu` dependencies so both `build.rs` (via `#[path = "src/shader_contracts.rs"]`)
+//! and the library crate (`pub mod shader_contracts;`) share a single source of truth.
+
+use vela_shader::{AttrFormat, ShaderContract, StageMask, VertexAttrSpec, VertexStep};
+
+/// Canonical contract for `src/shaders/scene.glsl` (`depth`, `vertex`, `fragment`).
+pub fn scene_contract() -> ShaderContract {
+    vela_shader::scene_contract()
+}
+
+/// Contract for `src/shaders/instance_scatter.glsl` (`scatter` compute pass).
+pub fn instance_scatter_contract() -> ShaderContract {
+    ShaderContract::new("instance_scatter")
+        .storage_ro(0, 0, "src", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 1, "dst", StageMask::COMPUTE, Some(16))
+        .compute_entry("scatter", [64, 1, 1])
+}
+
+/// Contract for `src/shaders/cloud_compute.glsl` (QAVR v3 5-entry compute pipeline).
+pub fn cloud_compute_contract() -> ShaderContract {
+    ShaderContract::new("cloud_compute")
+        .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 304)
+        .storage_ro(0, 1, "template_spheres", StageMask::COMPUTE, Some(32))
+        .storage_ro(0, 2, "instances", StageMask::COMPUTE, Some(32))
+        .storage_atomic(0, 3, "state", StageMask::COMPUTE)
+        .storage_rw(0, 4, "work_tiles", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 5, "macro_spheres", StageMask::COMPUTE, Some(32))
+        .storage_atomic(0, 6, "micro_vis", StageMask::COMPUTE)
+        .storage_rw(0, 7, "orbital_spheres", StageMask::COMPUTE, Some(32))
+        .compute_entry("reset_frame", [64, 1, 1])
+        .compute_entry("reset_batch_tiles", [64, 1, 1])
+        .compute_entry("classify_instances", [64, 1, 1])
+        .compute_entry("prepare_work_dispatch", [64, 1, 1])
+        .compute_entry("expand_cull_and_splat", [128, 1, 1])
+}
+
+/// Contract for `src/shaders/cloud_render.glsl` (QAVR v3 macro, micro, and orbital passes).
+pub fn cloud_render_contract() -> ShaderContract {
+    ShaderContract::new("cloud_render")
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(304))
+        .storage_ro(0, 1, "macro_spheres", StageMask::VERTEX_FRAGMENT, Some(32))
+        .storage_ro(0, 2, "micro_vis", StageMask::FRAGMENT, Some(4))
+        .storage_ro(
+            0,
+            3,
+            "orbital_spheres",
+            StageMask::VERTEX_FRAGMENT,
+            Some(32),
+        )
+        .vertex_entry("macro_vs")
+        .fragment_entry("macro_fs")
+        .vertex_entry("micro_vs")
+        .fragment_entry("micro_fs")
+        .vertex_entry("orbital_vs")
+        .fragment_entry("orbital_fs")
+}
+
+/// Contract for `src/shaders/hud.glsl` (instanced 8x8 bitmap glyph overlay, zero resource bindings).
+pub fn hud_contract() -> ShaderContract {
+    ShaderContract::new("hud")
+        .vertex_stream(
+            0,
+            28,
+            VertexStep::Instance,
+            &[
+                VertexAttrSpec {
+                    location: 0,
+                    offset: 0,
+                    format: AttrFormat::Float32x4,
+                },
+                VertexAttrSpec {
+                    location: 1,
+                    offset: 16,
+                    format: AttrFormat::Unorm8x4,
+                },
+                VertexAttrSpec {
+                    location: 2,
+                    offset: 20,
+                    format: AttrFormat::Uint32x2,
+                },
+            ],
+        )
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+}
+
+/// All root crate shader contracts in build compilation order.
+pub fn all_root_contracts() -> Vec<ShaderContract> {
+    vec![
+        scene_contract(),
+        instance_scatter_contract(),
+        cloud_compute_contract(),
+        cloud_render_contract(),
+        hud_contract(),
+    ]
+}

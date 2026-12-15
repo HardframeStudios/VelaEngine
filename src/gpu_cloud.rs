@@ -32,7 +32,7 @@ pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
 
-/// Uniform block shared by `cloud_compute.wesl` and `cloud_render.wesl` (304 bytes).
+/// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (304 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CloudFrame {

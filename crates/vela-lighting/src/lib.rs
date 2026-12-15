@@ -6,6 +6,9 @@
 //! with Reverse-Z depth (`1.0` near, `0.0` far).
 
 pub use glam;
+pub use vela_shader;
+
+pub mod contracts;
 
 #[cfg(feature = "csm")]
 pub mod csm;

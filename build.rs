@@ -1,23 +1,37 @@
+#[cfg(feature = "gpu")]
+#[path = "src/shader_contracts.rs"]
+pub mod shader_contracts;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
+    #[cfg(not(feature = "gpu"))]
+    let _ = vela_shader::StageMask::NONE;
     #[cfg(feature = "gpu")]
     {
-        compile("scene")?;
-        compile("instance_scatter")?;
-        compile("cloud_compute")?;
-        compile("cloud_render")?;
-        #[cfg(feature = "hud")]
-        compile("hud")?;
+        println!("cargo::rerun-if-changed=src/shader_contracts.rs");
+        for contract in shader_contracts::all_root_contracts() {
+            #[cfg(not(feature = "hud"))]
+            if contract.name == "hud" {
+                continue;
+            }
+            let name = contract.name.clone();
+            compile(&name, contract)?;
+        }
     }
     Ok(())
 }
 
 #[cfg(feature = "gpu")]
-fn compile(name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let shader = wesl::Compiler::default()
-        .compile(format!("src/shaders/{name}.wesl"))
-        .map_err(|error| format!("WESL ({name}): {error}"))?;
-    shader.emit_rerun_if_changed();
-    shader.write_artifact(name);
+pub fn compile(
+    name: &str,
+    contract: vela_shader::ShaderContract,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = format!("src/shaders/{name}.glsl");
+    let compiled = vela_shader::compile_glsl_file(&path, contract)
+        .map_err(|error| format!("GLSL ({name}): {error}"))?;
+    compiled.emit_rerun_if_changed();
+    compiled
+        .write_to_out_dir(name)
+        .map_err(|error| format!("WGSL artifact ({name}): {error}"))?;
     Ok(())
 }

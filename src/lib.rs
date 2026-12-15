@@ -3,6 +3,7 @@
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
 pub use glam;
+pub use vela_shader;
 #[cfg(all(
     feature = "desktop",
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
@@ -28,6 +29,8 @@ pub mod lights;
 pub mod obj;
 pub mod runtime;
 pub mod scene;
+pub mod shader;
+pub mod shader_contracts;
 pub mod simd;
 #[cfg(feature = "software")]
 pub mod software;
@@ -49,6 +52,7 @@ pub mod prelude {
         lights::{DirectionalLight, HemisphereLight, PointLight, SpotLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
+        shader::{CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl},
         simd::BoundingSphere,
         three::{Clock, Group, InstancedMesh, Lod, Raycaster},
         view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},

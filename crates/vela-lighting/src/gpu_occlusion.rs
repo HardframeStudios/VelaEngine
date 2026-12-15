@@ -17,7 +17,7 @@ pub struct Candidates<'a> {
     pub boxes: &'a w::Buffer,
     pub count: u32,
 }
-/// `Params` of `occlusion.wesl`.
+/// `Params` of `occlusion.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct OcclusionParams {
@@ -67,10 +67,14 @@ pub struct Occlusion {
 }
 impl Occlusion {
     pub fn new(device: &w::Device) -> Self {
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("vela-lighting occlusion"),
-            source: w::ShaderSource::Wgsl(OCCLUSION_SHADER.into()),
-        });
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::occlusion_contract().
+        let module = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting occlusion"),
+                OCCLUSION_SHADER,
+            )
+        };
         let storage = |binding, read_only| w::BindGroupLayoutEntry {
             binding,
             visibility: w::ShaderStages::COMPUTE,
@@ -121,7 +125,7 @@ impl Occlusion {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("cull"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             cache: None,
         });
         let params = [0, 1].map(|_| {

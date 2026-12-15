@@ -39,10 +39,14 @@ pub struct DepthPyramid {
 }
 impl DepthPyramid {
     pub fn new(device: &w::Device) -> Self {
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("vela-lighting depth pyramid"),
-            source: w::ShaderSource::Wgsl(DEPTH_PYRAMID_SHADER.into()),
-        });
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::depth_pyramid_contract().
+        let module = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting depth pyramid"),
+                DEPTH_PYRAMID_SHADER,
+            )
+        };
         let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela-lighting depth pyramid"),
             entries: &[
@@ -78,7 +82,7 @@ impl DepthPyramid {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some("reduce"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             cache: None,
         });
         Self {

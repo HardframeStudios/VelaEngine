@@ -3,10 +3,13 @@
 //! [`GpuScene`] resource owner, and device creation helpers.
 
 use super::{BufferTooLarge, GeometryPool, w};
-use crate::view::{Instance, InstanceTable};
+use crate::{
+    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
+    view::{Instance, InstanceTable},
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Compiled WESL compute shader scattering sparse `Instance` updates on the GPU.
+/// Compiled GLSL compute shader scattering sparse `Instance` updates on the GPU.
 pub const INSTANCE_SCATTER_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/instance_scatter.wgsl"));
 
@@ -57,10 +60,14 @@ impl InstanceScatterState {
     }
 
     pub fn new(device: &w::Device) -> Self {
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("vela instance scatter"),
-            source: w::ShaderSource::Wgsl(INSTANCE_SCATTER_SHADER.into()),
-        });
+        // SAFETY: Build-time Naga-validated `instance_scatter.glsl` matching `instance_scatter_contract()`.
+        let module = unsafe {
+            create_trusted_shader_module(
+                device,
+                Some("vela instance scatter"),
+                INSTANCE_SCATTER_SHADER,
+            )
+        };
         let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela instance scatter bgl"),
             entries: &[
@@ -96,7 +103,7 @@ impl InstanceScatterState {
             layout: Some(&layout),
             module: &module,
             entry_point: Some("scatter"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             cache: None,
         });
         let initial_cap = 256u32;

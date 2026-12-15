@@ -104,7 +104,7 @@ pub struct DagCameraHint<'a> {
 }
 
 /// Conservative upper bound on the maximum singular value of an [`Instance`]'s 3×3 transform,
-/// matching `dag_cull.wesl::instance_stretch`.
+/// matching `dag_cull.glsl::instance_stretch`.
 #[inline]
 pub fn instance_stretch(inst: &Instance) -> f32 {
     let [a, b, c] = inst.rows;
@@ -361,7 +361,7 @@ impl Stream {
                             let stretch = instance_stretch(inst).max(1e-6);
                             let inv_sl = 1.0 / (stretch * hint.lod_scale);
                             let (min, max) = if hint.is_ortho {
-                                // Match group_refines in dag_cull.wesl with the same
+                                // Match group_refines in dag_cull.glsl with the same
                                 // conservative guard as the scratch-space estimate.
                                 if !hint.immediate {
                                     let threshold = (0.98 * inv_sl).min(1e29);

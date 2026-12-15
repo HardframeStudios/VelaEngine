@@ -2,7 +2,7 @@
 //! and baseline `--compare` reporting for `examples/garden.rs`.
 
 use crate::{
-    GardenDemo, HEIGHT, WIDTH, report,
+    GardenDemo, HEIGHT, WIDTH, report, shader_bench,
     world::{build_world_with, step_world},
 };
 use anyhow::{Context, Result};
@@ -673,6 +673,7 @@ pub fn garden_payload(
     stages: &[RowResult],
     ab: &[RowResult],
     micro: Option<&MicroResults>,
+    shaders: Option<&shader_bench::ShaderBenchResults>,
 ) -> Value {
     let stage_vals: Vec<Value> = stages.iter().map(row_to_json).collect();
     let ab_vals: Vec<Value> = ab.iter().map(row_to_json).collect();
@@ -693,10 +694,12 @@ pub fn garden_payload(
             "extract_edited_512_ms": round3(m.extract_edited_512_ms),
         })
     });
+    let shaders_val = shaders.map_or(Value::Null, shader_bench::shader_bench_json);
     json!({
         "stages": stage_vals,
         "ab_features": ab_vals,
         "micro": micro_val,
+        "shaders": shaders_val,
     })
 }
 
@@ -768,6 +771,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
     let mut stage_rows = Vec::with_capacity(6);
     let mut ab_rows = Vec::with_capacity(5);
     let mut micro_res = None;
+    let mut shader_res = None;
 
     if demo.opts.benchmark {
         if demo.opts.single {
@@ -873,6 +877,9 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
             let m = run_micro(demo.opts.scale, demo.opts.lights)?;
             print_micro(&m);
             micro_res = Some(m);
+            let s = shader_bench::run_shader_bench(demo, view, warmup.min(16), frames.min(48))?;
+            shader_bench::print_shader_bench(&s);
+            shader_res = Some(s);
         }
     } else if demo.opts.micro {
         let m = run_micro(demo.opts.scale, demo.opts.lights)?;
@@ -889,7 +896,12 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
         }
     }
     if demo.opts.save || demo.opts.json.is_some() {
-        let payload = garden_payload(&stage_rows, &ab_rows, micro_res.as_ref());
+        let payload = garden_payload(
+            &stage_rows,
+            &ab_rows,
+            micro_res.as_ref(),
+            shader_res.as_ref(),
+        );
         report::save_section(report::SaveRequest {
             info,
             resolution: [WIDTH, HEIGHT],

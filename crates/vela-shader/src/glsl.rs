@@ -1,0 +1,321 @@
+//! GLSL (`#version 450`) preprocessor (`#include` with cycle detection and
+//! `rerun-if-changed` tracking) and multi-entry-point compiler backed by `naga::front::glsl`.
+
+use crate::{
+    contract::{CompiledShader, ShaderContract, Stage},
+    error::ShaderError,
+    ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_link::{link_entry_modules, normalize_glsl_ir},
+};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+/// GLSL `#version 450` atomic builtin declarations injected before `naga::front::glsl` parsing.
+///
+/// `naga 30.0.2`'s GLSL frontend does not natively parse GLSL atomic builtins (`atomicAdd`,
+/// `atomicMin`, `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`, `atomicExchange`).
+/// Declaring them with `out` first parameters lets `naga::front::glsl` parse standard GLSL 450
+/// atomic calls without emitting pre-call loads, and [`lower_glsl_atomic_stubs`] immediately
+/// replaces every stub call + copy-out store with a direct `naga::Statement::Atomic`.
+pub const GLSL_ATOMIC_STUBS: &str = "\
+uint atomicAdd(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicAdd(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicMin(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicMin(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicMax(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicMax(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicAnd(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicAnd(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicOr(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicOr(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicXor(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicXor(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+uint atomicExchange(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+int atomicExchange(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
+";
+
+/// Inject [`GLSL_ATOMIC_STUBS`] right after leading `#version` / `#extension` directives when
+/// `source` mentions any `atomic` identifier. Non-atomic shaders borrow `source` with zero copy.
+pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
+    if !source.contains("atomic") {
+        return Cow::Borrowed(source);
+    }
+    let mut insert_at = 0usize;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("#version ")
+            || trimmed.starts_with("#extension ")
+        {
+            offset += line.len();
+            insert_at = offset;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(source.len() + GLSL_ATOMIC_STUBS.len() + 2);
+    out.push_str(&source[..insert_at]);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(GLSL_ATOMIC_STUBS);
+    out.push_str(&source[insert_at..]);
+    Cow::Owned(out)
+}
+
+/// Result of preprocessing a GLSL source with `#include "..."` expansion.
+#[derive(Clone, Debug)]
+pub struct PreprocessedGlsl {
+    pub source: String,
+    pub included_files: Vec<PathBuf>,
+}
+
+/// Source provider for `#include "..."` directives.
+pub enum IncludeSource<'a> {
+    /// Resolve `#include` paths relative to the including file on disk.
+    FileSystem,
+    /// Resolve `#include` names from an in-memory slice of `(name, source)` pairs.
+    Memory(&'a [(&'a str, &'a str)]),
+}
+
+/// Stateful `#include` expander avoiding reallocations and duplicate `#pragma once` headers.
+pub struct Preprocessor<'a> {
+    pub source: IncludeSource<'a>,
+    pub once_guards: HashSet<String>,
+    pub active_stack: Vec<String>,
+    pub included_files: Vec<PathBuf>,
+    pub output: String,
+    pub version_emitted: bool,
+}
+
+impl<'a> Preprocessor<'a> {
+    pub fn new(source: IncludeSource<'a>, initial_cap: usize) -> Self {
+        Self {
+            source,
+            once_guards: HashSet::with_capacity(8),
+            active_stack: Vec::with_capacity(8),
+            included_files: Vec::with_capacity(8),
+            output: String::with_capacity(initial_cap),
+            version_emitted: false,
+        }
+    }
+
+    pub fn process_str(
+        &mut self,
+        key: &str,
+        base_dir: Option<&Path>,
+        src: &str,
+    ) -> Result<(), ShaderError> {
+        if self.active_stack.iter().any(|k| k == key) {
+            return Err(ShaderError::IncludeCycle(key.to_string()));
+        }
+        if self.once_guards.contains(key) {
+            return Ok(());
+        }
+        self.active_stack.push(key.to_string());
+
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#pragma once" {
+                self.once_guards.insert(key.to_string());
+                continue;
+            }
+            if trimmed.starts_with("#version ") {
+                if !self.version_emitted {
+                    self.output.push_str(trimmed);
+                    self.output.push('\n');
+                    self.version_emitted = true;
+                }
+                continue;
+            }
+            if let Some(inc) = parse_include_directive(trimmed) {
+                self.expand_include(inc, base_dir)?;
+                continue;
+            }
+            self.output.push_str(line);
+            self.output.push('\n');
+        }
+
+        self.active_stack.pop();
+        Ok(())
+    }
+
+    pub fn expand_include(
+        &mut self,
+        target: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(), ShaderError> {
+        match self.source {
+            IncludeSource::FileSystem => {
+                let dir = base_dir.unwrap_or_else(|| Path::new("."));
+                let path = dir.join(target);
+                let canonical_key = path.to_string_lossy().into_owned();
+                if self.once_guards.contains(&canonical_key) {
+                    return Ok(());
+                }
+                let text = std::fs::read_to_string(&path).map_err(|err| ShaderError::Io {
+                    path: canonical_key.clone(),
+                    message: err.to_string(),
+                })?;
+                if !self.included_files.iter().any(|p| p == &path) {
+                    self.included_files.push(path.clone());
+                }
+                self.process_str(&canonical_key, path.parent(), &text)
+            }
+            IncludeSource::Memory(table) => {
+                let Some((_, content)) = table.iter().find(|(name, _)| *name == target) else {
+                    return Err(ShaderError::MissingInclude(target.to_string()));
+                };
+                self.process_str(target, None, content)
+            }
+        }
+    }
+}
+
+/// Extract `file.glsl` from `#include "file.glsl"`.
+pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("#include")?.trim();
+    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Preprocess a GLSL file on disk, expanding `#include "..."` directives recursively.
+pub fn preprocess_file(path: impl AsRef<Path>) -> Result<PreprocessedGlsl, ShaderError> {
+    let path = path.as_ref();
+    let key = path.to_string_lossy().into_owned();
+    let raw = std::fs::read_to_string(path).map_err(|err| ShaderError::Io {
+        path: key.clone(),
+        message: err.to_string(),
+    })?;
+    let mut pp = Preprocessor::new(IncludeSource::FileSystem, raw.len() + 2048);
+    pp.included_files.push(path.to_path_buf());
+    pp.process_str(&key, path.parent(), &raw)?;
+    if !pp.version_emitted {
+        let mut with_ver = String::with_capacity(pp.output.len() + 16);
+        with_ver.push_str("#version 450\n");
+        with_ver.push_str(&pp.output);
+        pp.output = with_ver;
+    }
+    Ok(PreprocessedGlsl {
+        source: pp.output,
+        included_files: pp.included_files,
+    })
+}
+
+/// Preprocess an in-memory GLSL source string against an optional slice of `(name, source)` headers.
+pub fn preprocess_str(
+    source: &str,
+    includes: &[(&str, &str)],
+) -> Result<PreprocessedGlsl, ShaderError> {
+    let mut pp = Preprocessor::new(IncludeSource::Memory(includes), source.len() + 1024);
+    pp.process_str("<memory>", None, source)?;
+    if !pp.version_emitted {
+        let mut with_ver = String::with_capacity(pp.output.len() + 16);
+        with_ver.push_str("#version 450\n");
+        with_ver.push_str(&pp.output);
+        pp.output = with_ver;
+    }
+    Ok(PreprocessedGlsl {
+        source: pp.output,
+        included_files: Vec::new(),
+    })
+}
+
+/// Convert [`Stage`] into `naga::ShaderStage`.
+#[inline]
+pub const fn naga_stage(stage: Stage) -> naga::ShaderStage {
+    match stage {
+        Stage::Vertex => naga::ShaderStage::Vertex,
+        Stage::Fragment => naga::ShaderStage::Fragment,
+        Stage::Compute(_) => naga::ShaderStage::Compute,
+    }
+}
+
+/// Compile a GLSL `#version 450` file against `contract` into a validated, compacted WGSL [`CompiledShader`].
+pub fn compile_glsl_file(
+    path: impl AsRef<Path>,
+    contract: ShaderContract,
+) -> Result<CompiledShader, ShaderError> {
+    let pp = preprocess_file(path)?;
+    compile_preprocessed(pp, contract)
+}
+
+/// Compile an in-memory GLSL `#version 450` string against `contract` into a validated WGSL [`CompiledShader`].
+pub fn compile_glsl_str(
+    source: &str,
+    includes: &[(&str, &str)],
+    contract: ShaderContract,
+) -> Result<CompiledShader, ShaderError> {
+    let pp = preprocess_str(source, includes)?;
+    compile_preprocessed(pp, contract)
+}
+
+/// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
+/// upgrade GLSL atomics, normalize depth comparison & invariant position, link into one
+/// unified Naga IR module, validate against `contract`, and emit WGSL.
+pub fn compile_preprocessed(
+    pp: PreprocessedGlsl,
+    contract: ShaderContract,
+) -> Result<CompiledShader, ShaderError> {
+    if contract.entry_points.is_empty() {
+        return Err(ShaderError::ContractMismatch(format!(
+            "contract `{}` declares zero entry points",
+            contract.name
+        )));
+    }
+
+    let source = inject_glsl_atomic_stubs(&pp.source);
+    let mut frontend = naga::front::glsl::Frontend::default();
+    let mut parsed = Vec::with_capacity(contract.entry_points.len());
+
+    for ep_spec in &contract.entry_points {
+        let mut defines: HashMap<String, String> = HashMap::with_capacity(4);
+        defines.insert(format!("ENTRY_{}", ep_spec.name), "1".to_string());
+        defines.insert(ep_spec.stage.macro_name().to_string(), "1".to_string());
+
+        let mut opts = naga::front::glsl::Options::from(naga_stage(ep_spec.stage));
+        for (k, v) in defines {
+            opts.defines.insert(k, v);
+        }
+
+        let mut module =
+            frontend
+                .parse(&opts, &source)
+                .map_err(|errors| ShaderError::GlslParse {
+                    entry: ep_spec.name.to_string(),
+                    errors: errors.emit_to_string(&source),
+                })?;
+
+        if module.entry_points.is_empty() {
+            return Err(ShaderError::ContractMismatch(format!(
+                "GLSL source for contract `{}` produced no entry point for `{}`",
+                contract.name, ep_spec.name
+            )));
+        }
+
+        module.entry_points[0].name = ep_spec.name.to_string();
+        if let Stage::Compute(wg) = ep_spec.stage {
+            let parsed_wg = module.entry_points[0].workgroup_size;
+            if parsed_wg != wg {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "contract `{}` entry `{}` expects workgroup_size {:?}, GLSL declared {:?}",
+                    contract.name, ep_spec.name, wg, parsed_wg
+                )));
+            }
+        }
+
+        lower_glsl_atomic_stubs(&mut module)?;
+        upgrade_glsl_atomics(&mut module, &contract)?;
+        normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        parsed.push((ep_spec, module));
+    }
+
+    let mut compiled = link_entry_modules(parsed, &contract)?;
+    compiled.included_files = pp.included_files;
+    Ok(compiled)
+}

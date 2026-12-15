@@ -1,0 +1,274 @@
+//! Build-time and runtime [`ShaderContract`] definitions for all 13 compiled GPU shaders
+//! in `vela-lighting`.
+//!
+//! This module has zero `wgpu` dependency and is shared directly between `build.rs`
+//! (compile-time GLSL → Naga IR → WGSL validation) and `lib.rs` (runtime introspection).
+
+use vela_shader::{
+    AttrFormat, ShaderContract, StageMask, StorageFormat, StorageTextureAccess, VertexAttrSpec,
+    VertexStep,
+};
+
+/// Shared vertex buffer attributes for indexed mesh draws (`location 0 = pos`, `location 1 = normal`).
+pub const MESH_VERTEX_ATTRS: [VertexAttrSpec; 2] = [
+    VertexAttrSpec {
+        location: 0,
+        offset: 0,
+        format: AttrFormat::Float32x3,
+    },
+    VertexAttrSpec {
+        location: 1,
+        offset: 12,
+        format: AttrFormat::Float32x3,
+    },
+];
+
+/// Per-instance vertex buffer attribute carrying the instance row index (`location 2 = row`).
+pub const MESH_ROW_ATTRS: [VertexAttrSpec; 1] = [VertexAttrSpec {
+    location: 2,
+    offset: 0,
+    format: AttrFormat::Uint32,
+}];
+
+/// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
+pub fn forward_lit_contract() -> ShaderContract {
+    ShaderContract::new("forward_lit")
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(672))
+        .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
+        .comparison_sampler(0, 2, "shadow_sampler", StageMask::FRAGMENT)
+        .texture_2d(0, 3, "gtao_tex", StageMask::FRAGMENT, true)
+        .texture_2d(0, 4, "contact_tex", StageMask::FRAGMENT, true)
+        .sampler(0, 5, "linear_sampler", StageMask::FRAGMENT)
+        .storage_ro(0, 6, "lights", StageMask::FRAGMENT, Some(64))
+        .storage_ro(0, 7, "cell_headers", StageMask::FRAGMENT, Some(8))
+        .storage_ro(0, 8, "cell_indices", StageMask::FRAGMENT, Some(4))
+        .depth_texture_2d_array(0, 9, "static_shadow_array", StageMask::FRAGMENT)
+        .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
+        .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
+        .utexture_2d(2, 10, "vis_tex", StageMask::FRAGMENT)
+        .texture_2d(2, 11, "vis_depth_tex", StageMask::FRAGMENT, false)
+        .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
+        .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
+        .vertex_entry_invariant("vertex")
+        .vertex_entry_invariant("vertex_virtual")
+        .fragment_entry("fragment")
+        .vertex_entry("vis_resolve_vs")
+        .fragment_entry("vis_resolve_fs")
+}
+
+/// Contract for `src/shaders/depth_pyramid.glsl` (Reverse-Z Hi-Z min-depth reduction).
+pub fn depth_pyramid_contract() -> ShaderContract {
+    ShaderContract::new("depth_pyramid")
+        .texture_2d(0, 0, "src", StageMask::COMPUTE, false)
+        .storage_texture_2d(
+            0,
+            1,
+            "dst",
+            StageMask::COMPUTE,
+            StorageFormat::R32Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("reduce", [8, 8, 1])
+}
+
+/// Contract for `src/shaders/occlusion.glsl` (legacy two-phase draw-candidate Hi-Z culling).
+pub fn occlusion_contract() -> ShaderContract {
+    ShaderContract::new("occlusion")
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(96))
+        .storage_ro(0, 1, "boxes", StageMask::COMPUTE, Some(32))
+        .storage_ro(0, 2, "source", StageMask::COMPUTE, Some(20))
+        .storage_ro(0, 3, "earlier", StageMask::COMPUTE, Some(20))
+        .storage_rw(0, 4, "result", StageMask::COMPUTE, Some(20))
+        .texture_2d(0, 5, "pyramid", StageMask::COMPUTE, false)
+        .storage_atomic(0, 6, "counts", StageMask::COMPUTE)
+        .compute_entry("cull", [64, 1, 1])
+}
+
+/// Contract for `src/shaders/cluster_cull.glsl` (Stage 2 GPU cluster frustum & Hi-Z culler).
+pub fn cluster_cull_contract() -> ShaderContract {
+    ShaderContract::new("cluster_cull")
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(352))
+        .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
+        .storage_ro(0, 2, "cluster_meta", StageMask::COMPUTE, Some(48))
+        .storage_ro(0, 3, "jobs", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 4, "vis_clusters", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 5, "reject_clusters", StageMask::COMPUTE, Some(4))
+        .storage_atomic(0, 6, "ctrl", StageMask::COMPUTE)
+        .storage_atomic(0, 7, "stats_counts", StageMask::COMPUTE)
+        .texture_2d(0, 8, "pyramid", StageMask::COMPUTE, false)
+        .compute_entry("reset_cull", [1, 1, 1])
+        .compute_entry("cull_clusters_early", [64, 1, 1])
+        .compute_entry("cull_clusters_late", [64, 1, 1])
+        .compute_entry("prepare_early_compact", [1, 1, 1])
+        .compute_entry("prepare_late_compact", [1, 1, 1])
+}
+
+/// Contract for `src/shaders/dag_cull.glsl` (Stages 3–4 watertight cluster DAG traversal; 8 SSBOs).
+pub fn dag_cull_contract() -> ShaderContract {
+    ShaderContract::new("dag_cull")
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(400))
+        .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
+        .storage_ro(0, 2, "dag_hierarchy", StageMask::COMPUTE, Some(16))
+        .storage_ro(0, 3, "cluster_meta", StageMask::COMPUTE, Some(48))
+        .storage_ro(0, 4, "jobs", StageMask::COMPUTE, Some(16))
+        .storage_atomic(0, 5, "group_residency", StageMask::COMPUTE)
+        .storage_rw(0, 6, "vis_clusters", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 7, "work_queues", StageMask::COMPUTE, Some(8))
+        .storage_atomic(0, 8, "ctrl", StageMask::COMPUTE)
+        .texture_2d(0, 9, "pyramid", StageMask::COMPUTE, false)
+        .compute_entry("reset_dag_cull", [1, 1, 1])
+        .compute_entry("cull_dag_tiles", [64, 1, 1])
+        .compute_entry("prepare_dag_groups", [1, 1, 1])
+        .compute_entry("cut_and_cull_dag_groups", [64, 1, 1])
+        .compute_entry("prepare_dag_early_compact", [1, 1, 1])
+        .compute_entry("cull_dag_tiles_late", [64, 1, 1])
+        .compute_entry("prepare_dag_late_groups", [1, 1, 1])
+        .compute_entry("cut_and_cull_dag_groups_late", [64, 1, 1])
+        .compute_entry("cull_dag_late", [64, 1, 1])
+        .compute_entry("prepare_dag_late_compact", [1, 1, 1])
+}
+
+/// Contract for `src/shaders/cluster_compact.glsl` (GPU triangle cull & virtual-index compaction).
+pub fn cluster_compact_contract() -> ShaderContract {
+    ShaderContract::new("cluster_compact")
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(96))
+        .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
+        .storage_ro(0, 2, "pool_verts", StageMask::COMPUTE, Some(4))
+        .storage_ro(0, 3, "cluster_verts", StageMask::COMPUTE, Some(4))
+        .storage_ro(0, 4, "cluster_tris", StageMask::COMPUTE, Some(4))
+        .storage_ro(0, 5, "vis_clusters", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 6, "compacted_indices", StageMask::COMPUTE, Some(4))
+        .storage_atomic(0, 7, "ctrl", StageMask::COMPUTE)
+        .compute_entry("compact_cluster_tris", [128, 1, 1])
+        .compute_entry("clamp_compact_args", [1, 1, 1])
+}
+
+/// Contract for `src/shaders/instance_cull.glsl` (whole-instance batched GPU Hi-Z occlusion).
+pub fn instance_cull_contract() -> ShaderContract {
+    ShaderContract::new("instance_cull")
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(96))
+        .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
+        .storage_ro(0, 2, "batches", StageMask::COMPUTE, Some(64))
+        .storage_ro(0, 3, "src_rows", StageMask::COMPUTE, Some(4))
+        .storage_atomic_fields(0, 4, "out_draws", StageMask::COMPUTE, 20, &[1])
+        .storage_rw(0, 5, "out_rows", StageMask::COMPUTE, Some(4))
+        .storage_rw(0, 6, "reject_insts", StageMask::COMPUTE, Some(8))
+        .storage_atomic(0, 7, "ctrl", StageMask::COMPUTE)
+        .texture_2d(0, 8, "pyramid", StageMask::COMPUTE, false)
+        .compute_entry("reset_inst_draws", [64, 1, 1])
+        .compute_entry("cull_instances_early", [64, 1, 1])
+        .compute_entry("prepare_inst_late", [1, 1, 1])
+        .compute_entry("cull_instances_late", [64, 1, 1])
+}
+
+/// Contract for `src/shaders/shadow_depth.glsl` (CSM depth & LOD-dithered coverage passes).
+pub fn shadow_depth_contract() -> ShaderContract {
+    ShaderContract::new("shadow_depth")
+        .uniform_dynamic(0, 0, "shadow_view", StageMask::VERTEX_FRAGMENT, 80)
+        .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
+        .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
+        .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
+        .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
+        .vertex_entry("depth")
+        .vertex_entry("depth_masked")
+        .fragment_entry("coverage_fs")
+        .vertex_entry("depth_virtual")
+}
+
+/// Contract for `src/shaders/prepass.glsl` (Stage 3 Reverse-Z depth + `Rg32Uint` visibility prepass).
+pub fn prepass_contract() -> ShaderContract {
+    ShaderContract::new("prepass")
+        .uniform(0, 0, "prepass", StageMask::VERTEX_FRAGMENT, Some(96))
+        .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
+        .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
+        .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
+        .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
+        .vertex_entry_invariant("prepass_vs")
+        .vertex_entry_invariant("prepass_vs_virtual")
+        .fragment_entry("prepass_fs")
+}
+
+/// Contract for `src/shaders/tonemap.glsl` (Stage 3 HDR ACES tonemap & diagnostic visualizers).
+pub fn tonemap_contract() -> ShaderContract {
+    ShaderContract::new("tonemap")
+        .uniform(0, 0, "r", StageMask::FRAGMENT, Some(16))
+        .texture_2d(0, 1, "hdr_tex", StageMask::FRAGMENT, true)
+        .texture_2d(0, 2, "gtao_tex", StageMask::FRAGMENT, true)
+        .texture_2d(0, 3, "contact_tex", StageMask::FRAGMENT, true)
+        .sampler(0, 4, "linear_sampler", StageMask::FRAGMENT)
+        .vertex_entry("resolve_vs")
+        .fragment_entry("resolve_fs")
+}
+
+/// Contract for `src/shaders/gtao.glsl` (Stage 4 cosine-domain GTAO + cross-bilateral filter).
+pub fn gtao_contract() -> ShaderContract {
+    ShaderContract::new("gtao")
+        .uniform(0, 0, "u", StageMask::COMPUTE, Some(160))
+        .texture_2d(0, 1, "depth_tex", StageMask::COMPUTE, false)
+        .utexture_2d(0, 2, "vis_tex", StageMask::COMPUTE)
+        .storage_texture_2d(
+            0,
+            3,
+            "out_tex",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba8Unorm,
+            StorageTextureAccess::WriteOnly,
+        )
+        .texture_2d(0, 4, "raw_gtao", StageMask::COMPUTE, false)
+        .compute_entry("gtao_cs", [8, 8, 1])
+        .compute_entry("gtao_filter_cs", [8, 8, 1])
+}
+
+/// Contract for `src/shaders/contact_shadows.glsl` (Stage 5 early-out screen-space contact shadows).
+pub fn contact_shadows_contract() -> ShaderContract {
+    ShaderContract::new("contact_shadows")
+        .uniform(0, 0, "u", StageMask::COMPUTE, Some(272))
+        .texture_2d(0, 1, "depth_tex", StageMask::COMPUTE, false)
+        .utexture_2d(0, 2, "vis_tex", StageMask::COMPUTE)
+        .storage_texture_2d(
+            0,
+            3,
+            "contact_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba8Unorm,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("contact_shadows_cs", [8, 8, 1])
+}
+
+/// Contract for `src/shaders/light_grid.glsl` (Stage 6 cooperative Forward+ froxel light grid).
+pub fn light_grid_contract() -> ShaderContract {
+    ShaderContract::new("light_grid")
+        .uniform(0, 0, "g", StageMask::COMPUTE, Some(128))
+        .storage_ro(0, 1, "lights", StageMask::COMPUTE, Some(64))
+        .storage_rw(0, 2, "cell_headers", StageMask::COMPUTE, Some(8))
+        .storage_rw(0, 3, "cell_indices", StageMask::COMPUTE, Some(4))
+        .storage_atomic(0, 4, "allocator", StageMask::COMPUTE)
+        .compute_entry("light_grid_reset_cs", [1, 1, 1])
+        .compute_entry("light_grid_injection_cs", [64, 1, 1])
+}
+
+/// Return all 13 compiled `vela-lighting` shader contracts.
+pub fn all_lighting_contracts() -> Vec<ShaderContract> {
+    vec![
+        forward_lit_contract(),
+        depth_pyramid_contract(),
+        occlusion_contract(),
+        cluster_cull_contract(),
+        dag_cull_contract(),
+        cluster_compact_contract(),
+        instance_cull_contract(),
+        shadow_depth_contract(),
+        prepass_contract(),
+        tonemap_contract(),
+        gtao_contract(),
+        contact_shadows_contract(),
+        light_grid_contract(),
+    ]
+}

@@ -1,6 +1,9 @@
 //! A single instanced draw for native-pass overlays. Coordinates in physical
 //! pixels from the top left, colors in linear RGBA8. No texture or font uploads.
-use crate::gpu::{DEPTH_FORMAT, wgpu as w};
+use crate::{
+    gpu::{DEPTH_FORMAT, wgpu as w},
+    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
+};
 use font8x8::legacy::BASIC_LEGACY;
 
 #[repr(C)]
@@ -35,10 +38,8 @@ impl Hud {
         depth_format: Option<w::TextureFormat>,
     ) -> Self {
         let source = include_str!(concat!(env!("OUT_DIR"), "/hud.wgsl"));
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("vela hud"),
-            source: w::ShaderSource::Wgsl(source.into()),
-        });
+        // SAFETY: Build-time Naga-validated `hud.glsl` matching `hud_contract()`.
+        let module = unsafe { create_trusted_shader_module(device, Some("vela hud"), source) };
         let make = |depth: Option<w::TextureFormat>| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("vela hud"),
@@ -46,7 +47,7 @@ impl Hud {
                 vertex: w::VertexState {
                     module: &module,
                     entry_point: Some("vertex"),
-                    compilation_options: Default::default(),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
                     buffers: &[Some(w::VertexBufferLayout {
                         array_stride: size_of::<Glyph>() as u64,
                         step_mode: w::VertexStepMode::Instance,
@@ -56,7 +57,7 @@ impl Hud {
                 fragment: Some(w::FragmentState {
                     module: &module,
                     entry_point: Some("fragment"),
-                    compilation_options: Default::default(),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
                     targets: &[Some(w::ColorTargetState {
                         format,
                         blend: Some(w::BlendState::ALPHA_BLENDING),

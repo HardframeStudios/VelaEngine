@@ -1,0 +1,18 @@
+[package]
+name = "vela-shader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Vela GLSL and TSL shader compiler, common binding/layout contract, and WGSL emitter"
+
+[features]
+default = []
+glsl = ["dep:naga"]
+wgpu = ["dep:wgpu"]
+
+[dependencies]
+naga = { version = "30.0.2", optional = true, default-features = false, features = ["glsl-in", "wgsl-out", "wgsl-in"] }
+wgpu = { version = "30.0.2", optional = true }
+
+[lints]
+workspace = true

@@ -13,7 +13,7 @@ pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
 pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
 
-/// Uniform payload matching `DagCullParams` in `dag_cull.wesl`.
+/// Uniform payload matching `DagCullParams` in `dag_cull.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DagCullParams {
@@ -30,7 +30,7 @@ pub struct DagCullParams {
     pub tile_reject_info: [u32; 4],
 }
 
-/// Uniform payload matching `ClusterCullParams` in `cluster_cull.wesl`.
+/// Uniform payload matching `ClusterCullParams` in `cluster_cull.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ClusterCullParams {
@@ -44,7 +44,7 @@ pub struct ClusterCullParams {
     pub state: [u32; 4],
 }
 
-/// Uniform payload matching `CompactParams` in `cluster_compact.wesl`.
+/// Uniform payload matching `CompactParams` in `cluster_compact.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CompactParams {
@@ -53,7 +53,7 @@ pub struct CompactParams {
     pub limits: [u32; 4],
 }
 
-/// Uniform payload matching `InstCullParams` in `instance_cull.wesl`.
+/// Uniform payload matching `InstCullParams` in `instance_cull.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct InstCullParams {
@@ -62,7 +62,7 @@ pub struct InstCullParams {
     pub state: [u32; 4],
 }
 
-/// Whole-mesh batch descriptor matching `GpuWholeBatch` in `instance_cull.wesl` (`64 B`).
+/// Whole-mesh batch descriptor matching `GpuWholeBatch` in `instance_cull.glsl` (`64 B`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuWholeBatch {
@@ -832,7 +832,7 @@ pub fn make_compute(
         layout: Some(layout),
         module,
         entry_point: Some(entry),
-        compilation_options: Default::default(),
+        compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
         cache: None,
     })
 }
@@ -851,7 +851,7 @@ pub fn create_lit_pipeline_virtual(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("vertex_virtual"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         primitive: Default::default(),
@@ -866,7 +866,7 @@ pub fn create_lit_pipeline_virtual(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("fragment"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
@@ -886,7 +886,7 @@ pub fn create_prepass_pipeline_virtual(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("prepass_vs_virtual"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         primitive: Default::default(),
@@ -901,7 +901,7 @@ pub fn create_prepass_pipeline_virtual(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("prepass_fs"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             targets: &[Some(VIS_FORMAT.into())],
         }),
         multiview_mask: None,
@@ -921,7 +921,7 @@ pub fn create_shadow_pipeline_virtual(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("depth_virtual"),
-            compilation_options: Default::default(),
+            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         primitive: Default::default(),

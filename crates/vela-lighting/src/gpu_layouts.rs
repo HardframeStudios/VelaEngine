@@ -310,11 +310,40 @@ pub fn storage_buffer(device: &w::Device, label: &str, size: u64) -> w::Buffer {
     })
 }
 
+/// High-performance pipeline compilation options disabling redundant workgroup zero-initialization.
+pub const FAST_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[],
+        zero_initialize_workgroup_memory: false,
+    };
+
 pub fn shader_module(device: &w::Device, label: &str, source: &str) -> w::ShaderModule {
     device.create_shader_module(w::ShaderModuleDescriptor {
         label: Some(label),
         source: w::ShaderSource::Wgsl(source.into()),
     })
+}
+
+/// Create an unchecked `wgpu::ShaderModule` for build-time Naga-validated lighting shaders.
+///
+/// # Safety
+/// The caller must guarantee `source` was validated at build time against its contract, all
+/// storage/texture indices are explicitly bounds-checked, and all loops terminate.
+pub unsafe fn create_trusted_shader_module(
+    device: &w::Device,
+    label: Option<&str>,
+    source: &str,
+) -> w::ShaderModule {
+    // SAFETY: Caller upholds all `wgpu::ShaderRuntimeChecks::unchecked()` invariants above.
+    unsafe {
+        device.create_shader_module_trusted(
+            w::ShaderModuleDescriptor {
+                label,
+                source: w::ShaderSource::Wgsl(source.into()),
+            },
+            w::ShaderRuntimeChecks::unchecked(),
+        )
+    }
 }
 
 pub fn mesh_vertex_buffers() -> [Option<w::VertexBufferLayout<'static>>; 2] {
@@ -447,7 +476,7 @@ pub fn create_lit_pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("vertex"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &buffers,
         },
         primitive: Default::default(),
@@ -462,7 +491,7 @@ pub fn create_lit_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("fragment"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
@@ -484,7 +513,7 @@ pub fn shadow_coverage(shader: &w::ShaderModule) -> w::FragmentState<'_> {
     w::FragmentState {
         module: shader,
         entry_point: Some("coverage_fs"),
-        compilation_options: Default::default(),
+        compilation_options: FAST_PIPELINE_OPTIONS,
         targets: &[],
     }
 }
@@ -503,7 +532,7 @@ pub fn shadow_depth_pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some(if masked { "depth_masked" } else { "depth" }),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &buffers,
         },
         primitive: Default::default(),
@@ -534,7 +563,7 @@ pub fn create_prepass_pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("prepass_vs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &buffers,
         },
         primitive: Default::default(),
@@ -549,7 +578,7 @@ pub fn create_prepass_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("prepass_fs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(VIS_FORMAT.into())],
         }),
         multiview_mask: None,
@@ -646,7 +675,7 @@ pub fn create_resolve_pipeline(
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("resolve_vs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             buffers: &[],
         },
         primitive: Default::default(),
@@ -655,7 +684,7 @@ pub fn create_resolve_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("resolve_fs"),
-            compilation_options: Default::default(),
+            compilation_options: FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
@@ -859,7 +888,7 @@ pub fn create_compute_pipeline(
         layout: Some(&layout),
         module: shader,
         entry_point: Some(entry),
-        compilation_options: Default::default(),
+        compilation_options: FAST_PIPELINE_OPTIONS,
         cache: None,
     })
 }

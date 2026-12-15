@@ -4,7 +4,7 @@
 
 - **Coordinates & depth:** right-handed, `+Y` up, `-Z` camera forward, radians, linear RGB, Reverse-Z `[1..0]`.
 - **API & safety:** all engine modules, types, fields, and functions are `pub`; workspace denies `unwrap_used`, `expect_used`, `allow_attributes`, and `too_many_arguments` (`clippy.toml`).
-- **Shaders:** WESL only (`src/shaders/*.wesl`), compiled at build time in `build.rs` into `OUT_DIR` WGSL.
+- **Shaders:** unified **GLSL (`#version 450`) + TSL (`NodeMaterial` Rust arena) → `ShaderContract` → WGSL → `wgpu`** pipeline via `vela-shader`. Built-in engine shaders (`src/shaders/*.glsl`, `crates/vela-lighting/src/shaders/*.glsl`) compile and validate at build time in `build.rs` into `OUT_DIR` WGSL; custom materials compile at build time or runtime through `vela::shader`, `NodeMaterial`, `Renderer::with_glsl`, and `Renderer::with_node_material`.
 
 ## Modules
 
@@ -16,8 +16,9 @@
 | `clusters` | `Geometry::clustered` / `Mesh::with_clusters`: triangles reordered by median splits into compact runs with their own boxes. A clustered instance that crosses the frustum is culled cluster by cluster with the `simd` kernel and drawn as merged index ranges of the geometry pool, in one indirect multi-draw when the device allows it. Same shaders and depth as whole meshes. |
 | `simd` | Box-vs-frustum and box-vs-cascade culling kernels, 8 boxes per step with AVX2 (detected at run time), 4 with SSE2 or NEON, scalar elsewhere. All paths return identical bits. |
 | `cloud`, `gpu::cloud` | `32 B` `Sphere`, `Arc<CloudData>` instanced `SphereCloud` (`32 B` `CloudInstance`), stochastic prefix LOD, `aarch64` NEON 4-sphere culling, **QAVR v3** GPU pipeline (`dispatch_workgroups_indirect` `256`-particle `WorkTile`s, Mara–McGuire bounds, RGB565 + 16-bit IEEE Reverse-Z compute micro-splats `≤ 7 px`, exact ray-sphere macro quads with analytical `frag_depth`). |
+| `shader` (`vela-shader`) | Unified `GLSL (#version 450)` + Three.js-style `TSL` (`NodeMaterial`, flat hash-consed CSE arena) pipeline targeting a common `ShaderContract` → WGSL → `wgpu`; build-time engine shader compilation plus runtime `compile_glsl_str`, `NodeMaterial::compile`, `Renderer::with_glsl`, and `Renderer::with_node_material`. |
 | `gpu`, `hud`, `diagnostics` | `gpu::request_device` (adapter-sized buffer limits, optional features), shared `GeometryPool` (one vertex and one index buffer for all geometry, also bindable as `STORAGE`), persistent `InstanceBuffer` (one record per mesh row, only changed rows uploaded; draws carry `u32` rows), `wgpu 30` forward + comparison shadow `Renderer`, TBDR `StoreOp::Discard` passes (`begin_pass_fast`), single-draw bit-packed `Hud`, async `PassTimer`, ring-buffered `FrameTimes<N>`. |
-| `lighting` (`vela-lighting`) | `LightingPipeline::render(&queue, &mut scene, camera, &target)`; `forward_lit.wesl` shades through one `shade(Surface)`; optional `gpu::Occlusion` (`renderer.occlusion = Some(Occlusion::new(&device))`): two-phase GPU occlusion culling of cluster ranges against a `gpu::DepthPyramid` (`R32Float` farthest-depth mip chain of the reverse-Z depth). A compute pass writes the indirect draws: first what the previous frame's depth does not hide, then, after a pyramid of that depth, whatever else is in sight, so no visible range is ever skipped. Additive multi-stage UE-class lighting pipeline: Stage 1 closed-form CSM + dyadic circumsphere + texel snapping + NEON 4-wide light-box culling + tangential normal offset + 4-tap bilinear tent PCF (`csm`); Stage 2 dual-state static/movable shadow caching (`shadow-cache`); Stage 3 `Rgba16Float` HDR target + zero-overdraw prepass + orthogonal direct/indirect split (`hdr`); Stage 4 cosine-domain GTAO + analytical world Bent Normals + cross-bilateral filter (`gtao`); Stage 5 early-out Reverse-Z screen-space contact shadows (`contact-shadows`); Stage 6 64-lane zero-contention Forward+ froxel light grid (`clustered-lights`). |
+| `lighting` (`vela-lighting`) | `LightingPipeline::render(&queue, &mut scene, camera, &target)`; `forward_lit.glsl` shades through one `shade(Surface)`; optional `gpu::Occlusion` (`renderer.occlusion = Some(Occlusion::new(&device))`): two-phase GPU occlusion culling of cluster ranges against a `gpu::DepthPyramid` (`R32Float` farthest-depth mip chain of the reverse-Z depth). A compute pass writes the indirect draws: first what the previous frame's depth does not hide, then, after a pyramid of that depth, whatever else is in sight, so no visible range is ever skipped. Additive multi-stage UE-class lighting pipeline: Stage 1 closed-form CSM + dyadic circumsphere + texel snapping + NEON 4-wide light-box culling + tangential normal offset + 4-tap bilinear tent PCF (`csm`); Stage 2 dual-state static/movable shadow caching (`shadow-cache`); Stage 3 `Rgba16Float` HDR target + zero-overdraw prepass + orthogonal direct/indirect split (`hdr`); Stage 4 cosine-domain GTAO + analytical world Bent Normals + cross-bilateral filter (`gtao`); Stage 5 early-out Reverse-Z screen-space contact shadows (`contact-shadows`); Stage 6 64-lane zero-contention Forward+ froxel light grid (`clustered-lights`). |
 | `software` | Reverse-Z triangle + analytical sphere and orbital rasterizer. Scoped standard-library threads project cloud spans in parallel, then shade disjoint `16×16` tile rows. |
 | `devtools` | Optional `vela-devtools` loopback inspector (`127.0.0.1:53353`) + stateless JSON-RPC 2.0 MCP (`/mcp`). |
 
@@ -56,5 +57,19 @@ cargo run --release --example garden -- --headless --benchmark --frames 90      
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline
 cargo run --release --example garden -- --scale 2 --lights 4096                  # Dense ground cover, 4,096 Forward+ lights
+```
+
+## Shader Lab · GLSL `#version 450` ↔ TSL `NodeMaterial`
+
+Interactive visual parity showcase and compiler/GPU benchmark comparing a custom animated PBR material authored in **GLSL `#version 450`** against the mathematically equivalent Three.js-style **TSL `NodeMaterial`** compiled through `vela::shader`'s common `scene_contract()` → WGSL → `wgpu` (`Renderer::with_glsl`, `Renderer::with_node_material`, and `Renderer::with_compiled_shader`), sharing one `SharedGpuScene`.
+
+- Press `1` for zero-copy split-screen (`GLSL` left | `TSL` right), `2` for full-screen GLSL, `3` for full-screen TSL, and `D` to inspect the 16× amplified `|GLSL - TSL|` diff view with live PSNR parity readout.
+- Press `P` / `Space` to pause animation, `H` to toggle HUD telemetry, `V` to toggle VSync, arrow keys to orbit/zoom, and `Esc` to quit.
+
+```sh
+cargo run --release --example shaders                                            # Split-screen GLSL vs TSL showcase + DevTools/MCP
+cargo run --release --example shaders -- --benchmark                             # Compile-time (µs), GPU pass (ms), and PSNR parity report
+cargo run --release --example shaders -- --headless --mode split --output /tmp/shaders.ppm
+cargo run --release --example shaders -- --headless --mode diff --output /tmp/shaders_diff.ppm
 ```
 

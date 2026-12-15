@@ -11,11 +11,7 @@ pub use dag::*;
 
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::HDR_FORMAT;
-use crate::{
-    OcclusionStats,
-    gpu_layouts::{FORWARD_LIT_SHADER, shader_module},
-    gpu_pyramid::DepthPyramid,
-};
+use crate::{OcclusionStats, gpu_layouts::FORWARD_LIT_SHADER, gpu_pyramid::DepthPyramid};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
@@ -145,30 +141,54 @@ impl GpuClusterCuller {
         let dag_bgl = create_dag_bgl(device);
         let dag = DagCullPipelines::new(device, &dag_bgl);
 
-        let cull_mod = shader_module(device, "vela-lighting cluster_cull", CLUSTER_CULL_SHADER);
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::cluster_cull_contract().
+        let cull_mod = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting cluster_cull"),
+                CLUSTER_CULL_SHADER,
+            )
+        };
         let cull_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting cluster cull pl"),
             bind_group_layouts: &[Some(&cull_bgl)],
             immediate_size: 0,
         });
-        let compact_mod = shader_module(
-            device,
-            "vela-lighting cluster_compact",
-            CLUSTER_COMPACT_SHADER,
-        );
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::cluster_compact_contract().
+        let compact_mod = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting cluster_compact"),
+                CLUSTER_COMPACT_SHADER,
+            )
+        };
         let compact_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting cluster compact pl"),
             bind_group_layouts: &[Some(&compact_bgl)],
             immediate_size: 0,
         });
-        let inst_mod = shader_module(device, "vela-lighting instance_cull", INSTANCE_CULL_SHADER);
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::instance_cull_contract().
+        let inst_mod = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting instance_cull"),
+                INSTANCE_CULL_SHADER,
+            )
+        };
         let inst_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting instance cull pl"),
             bind_group_layouts: &[Some(&inst_bgl)],
             immediate_size: 0,
         });
 
-        let lit_mod = shader_module(device, "vela-lighting forward_lit", FORWARD_LIT_SHADER);
+        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::forward_lit_contract().
+        let lit_mod = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting forward_lit"),
+                FORWARD_LIT_SHADER,
+            )
+        };
         let lit_v_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting lit virtual pl"),
             bind_group_layouts: &[Some(pl.lit_bgl), Some(pl.instances_bgl), Some(&virtual_bgl)],
@@ -193,11 +213,14 @@ impl GpuClusterCuller {
         );
         #[cfg(feature = "hdr")]
         let prepass_virtual = {
-            let pre_mod = shader_module(
-                device,
-                "vela-lighting prepass",
-                crate::gpu_layouts::PREPASS_SHADER,
-            );
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::prepass_contract().
+            let pre_mod = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting prepass"),
+                    crate::gpu_layouts::PREPASS_SHADER,
+                )
+            };
             let pre_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting prepass virtual pl"),
                 bind_group_layouts: &[
@@ -211,11 +234,14 @@ impl GpuClusterCuller {
         };
         #[cfg(feature = "csm")]
         let shadow_virtual = {
-            let shd_mod = shader_module(
-                device,
-                "vela-lighting shadow_depth",
-                crate::gpu_layouts::SHADOW_DEPTH_SHADER,
-            );
+            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::shadow_depth_contract().
+            let shd_mod = unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting shadow_depth"),
+                    crate::gpu_layouts::SHADOW_DEPTH_SHADER,
+                )
+            };
             let shd_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting shadow virtual pl"),
                 bind_group_layouts: &[

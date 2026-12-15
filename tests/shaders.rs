@@ -1,0 +1,557 @@
+//! Integration tests for Vela's unified GLSL (`#version 450`) + TSL -> `ShaderContract` -> WGSL pipeline.
+#![cfg(all(feature = "gpu", feature = "glsl", not(target_arch = "wasm32")))]
+
+use std::borrow::Cow;
+use vela::{
+    gpu::{self, wgpu as w},
+    prelude::*,
+    shader::{
+        self, StageMask, compile_glsl_str,
+        tsl_ops::{Uint, float, if_, loop_range, uint, vec3, workgroup_barrier},
+    },
+};
+
+pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+pub const PARITY_HEADER_GLSL: &str =
+    "#pragma once\nuint fold_term(uint v, uint s, uint k, uint i) { return v * s + k + i; }\n";
+
+pub const PARITY_COMPUTE_GLSL: &str = r#"#version 450
+#include "math_util.glsl"
+#include "math_util.glsl"
+layout(std140, set = 0, binding = 0) uniform Cfg { uint count; uint scale; uint bias; uint iters; } cfg;
+layout(std430, set = 0, binding = 1) readonly buffer InBuf { uint input_vals[]; };
+layout(std430, set = 0, binding = 2) buffer OutBuf { uint output_vals[]; };
+layout(std430, set = 0, binding = 3) buffer StatsBuf { uint stats[]; };
+#ifdef ENTRY_reset
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+void main() { stats[0u] = 0u; stats[1u] = 0u; stats[2u] = 0u; }
+#endif
+#ifdef ENTRY_reduce
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared uint wg_sum;
+void main() {
+    uint lid = gl_LocalInvocationIndex; uint idx = gl_GlobalInvocationID.x;
+    if (lid == 0u) { wg_sum = 0u; }
+    barrier();
+    if (idx < cfg.count) {
+        uint k = cfg.scale * cfg.bias + 3u; uint v = input_vals[idx]; uint acc = 0u;
+        for (uint i = 0u; i < cfg.iters; i = i + 1u) { acc = acc + fold_term(v, cfg.scale, k, i); }
+        if ((idx & 1u) == 0u) { acc = acc + k; }
+        output_vals[idx] = acc; atomicAdd(wg_sum, acc); atomicMax(stats[1u], acc);
+    }
+    barrier();
+    if (lid == 0u) { uint t = wg_sum; atomicAdd(stats[0u], t); uint s = stats[0u]; stats[2u] = s + 1u; }
+}
+#endif
+"#;
+
+pub const ANIMATED_SCENE_GLSL: &str = r#"#version 450
+#include "lighting.glsl"
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 clip; mat4 shadow; vec4 eye; vec4 parallel;
+    vec4 sun; vec4 radiance; vec4 sky; vec4 ground;
+} frame;
+layout(set = 0, binding = 1) uniform texture2D shadow_map;
+layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
+struct Instance { vec4 a; vec4 b; vec4 c; vec4 base; vec4 glow; };
+layout(std430, set = 0, binding = 3) readonly buffer InstancesBuf { Instance instances[]; };
+vec3 anim_world(vec3 p, Instance inst, float t) {
+    vec4 p4 = vec4(p.x, p.y + sin(p.x * 2.0 + t) * 0.12, p.z, 1.0);
+    return vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
+}
+#ifdef ENTRY_depth
+layout(location = 0) in vec3 i_p; layout(location = 2) in uint i_row;
+void main() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    gl_Position = frame.shadow * vec4(anim_world(i_p, inst, frame.eye.w), 1.0);
+}
+#endif
+#ifdef ENTRY_vertex
+layout(location = 0) in vec3 i_p; layout(location = 1) in vec3 i_n; layout(location = 2) in uint i_row;
+layout(location = 0) out vec3 v_p; layout(location = 1) out vec3 v_n; layout(location = 2) flat out vec4 v_base;
+void main() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    vec3 p = anim_world(i_p, inst, frame.eye.w);
+    vec3 x = cross(inst.b.xyz, inst.c.xyz); vec3 y = cross(inst.c.xyz, inst.a.xyz); vec3 z = cross(inst.a.xyz, inst.b.xyz);
+    gl_Position = frame.clip * vec4(p, 1.0); v_p = p; v_base = inst.base;
+    v_n = normalize(vec3(dot(x, i_n), dot(y, i_n), dot(z, i_n))) * sign(dot(x, inst.a.xyz));
+}
+#endif
+#ifdef ENTRY_fragment
+layout(location = 0) in vec3 v_p; layout(location = 1) in vec3 v_n; layout(location = 2) flat in vec4 v_base;
+layout(location = 0) out vec4 o_color;
+void main() {
+    vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
+    vec3 front = normalize(v_n); vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p));
+    vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
+    vec3 n = ((dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0)) ? -front : front;
+    float vis = 1.0;
+    if (frame.radiance.w != 0.0) { vis = texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(0.5, 0.5, 0.5)); }
+    float ndv = clamp(dot(n, v), 0.0, 1.0);
+    o_color = vec4(tonemap(v_base.rgb * (sin(frame.eye.w) * 0.25 + 0.75) * (ndv * 0.6 + 0.4) * vis), 1.0);
+}
+#endif
+"#;
+
+pub fn assert_clean_wgsl(name: &str, wgsl: &str) {
+    for bad in [
+        "_vela_mem",
+        "subgroupBarrier()",
+        "textureBarrier()",
+        "storageBarrier()",
+    ] {
+        assert!(!wgsl.contains(bad), "WGSL `{name}` leaked `{bad}`");
+    }
+}
+
+pub fn request_gpu() -> Option<(w::Device, w::Queue)> {
+    let adapter =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default())).ok()?;
+    pollster::block_on(gpu::request_device(&adapter)).ok()
+}
+
+pub fn read_mapped(
+    device: &w::Device,
+    queue: &w::Queue,
+    enc: w::CommandEncoder,
+    buf: &w::Buffer,
+) -> TestResult<Vec<u8>> {
+    queue.submit([enc.finish()]);
+    buf.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(buf.slice(..).get_mapped_range()?.to_vec())
+}
+
+pub fn run_parity_compute(
+    device: &w::Device,
+    queue: &w::Queue,
+    bgl: &w::BindGroupLayout,
+    compiled: &CompiledShader,
+    inputs: &[u32],
+    cfg: [u32; 4],
+) -> TestResult<(Vec<u32>, Vec<u32>)> {
+    let out_bytes = (inputs.len() * 4) as u64;
+    let buf = |size, usage| {
+        device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let cfg_buf = buf(16, w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST);
+    let in_buf = buf(
+        out_bytes,
+        w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+    );
+    let out_buf = buf(
+        out_bytes,
+        w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+    );
+    let stats_buf = buf(16, w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC);
+    let staging = buf(
+        out_bytes + 12,
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+    );
+    queue.write_buffer(&cfg_buf, 0, bytemuck::cast_slice(&cfg));
+    queue.write_buffer(&in_buf, 0, bytemuck::cast_slice(inputs));
+    let module = shader::create_shader_module(device, compiled, Some("parity compute"));
+    let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    let pipe = |ep| {
+        device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some(ep),
+            compilation_options: shader::FAST_PIPELINE_OPTIONS,
+            cache: None,
+        })
+    };
+    let (reset_p, reduce_p) = (pipe("reset"), pipe("reduce"));
+    let bg = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: bgl,
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: cfg_buf.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: in_buf.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: out_buf.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: stats_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_bind_group(0, &bg, &[]);
+        pass.set_pipeline(&reset_p);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&reduce_p);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_bytes);
+    enc.copy_buffer_to_buffer(&stats_buf, 0, &staging, out_bytes, 12);
+    let bytes = read_mapped(device, queue, enc, &staging)?;
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let (out, stats) = words.split_at(inputs.len());
+    Ok((out.to_vec(), stats.to_vec()))
+}
+
+pub fn render_scene_64(
+    device: &w::Device,
+    queue: &w::Queue,
+    renderer: &mut gpu::Renderer,
+    scene: &mut Scene,
+    camera: Object,
+) -> TestResult<Vec<u8>> {
+    let tex = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8UnormSrgb,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    renderer.render(queue, scene, camera, &tex.create_view(&Default::default()))?;
+    let buf = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 64 * 64 * 4,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+        },
+        tex.size(),
+    );
+    read_mapped(device, queue, enc, &buf)
+}
+
+#[test]
+fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
+    let root = shader::all_root_contracts();
+    assert_eq!(root.len(), 5);
+    let mut checked = 0usize;
+    for contract in root {
+        let wgsl: Cow<'static, str> = match contract.name.as_ref() {
+            "scene" => Cow::Borrowed(gpu::SHADER),
+            "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
+            "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
+            "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
+            "hud" => {
+                #[cfg(not(feature = "hud"))]
+                continue;
+                #[cfg(feature = "hud")]
+                {
+                    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("src/shaders/hud.glsl");
+                    shader::compile_glsl_file(p, contract.clone())?.wgsl
+                }
+            }
+            other => return Err(format!("unexpected root contract `{other}`").into()),
+        };
+        contract.validate_wgsl(&wgsl)?;
+        assert_clean_wgsl(&contract.name, &wgsl);
+        checked += 1;
+    }
+    assert_eq!(checked, if cfg!(feature = "hud") { 5 } else { 4 });
+
+    #[cfg(feature = "lighting")]
+    {
+        use vela::lighting::{contracts::all_lighting_contracts, gpu as lg};
+        let table: [(&str, &str); 13] = [
+            ("forward_lit", lg::FORWARD_LIT_SHADER),
+            ("depth_pyramid", lg::DEPTH_PYRAMID_SHADER),
+            ("occlusion", lg::OCCLUSION_SHADER),
+            ("cluster_cull", lg::CLUSTER_CULL_SHADER),
+            ("dag_cull", lg::DAG_CULL_SHADER),
+            ("cluster_compact", lg::CLUSTER_COMPACT_SHADER),
+            ("instance_cull", lg::INSTANCE_CULL_SHADER),
+            ("shadow_depth", lg::SHADOW_DEPTH_SHADER),
+            ("prepass", lg::PREPASS_SHADER),
+            ("tonemap", lg::TONEMAP_SHADER),
+            ("gtao", lg::GTAO_SHADER),
+            ("contact_shadows", lg::CONTACT_SHADER),
+            ("light_grid", lg::LIGHT_GRID_SHADER),
+        ];
+        let lighting = all_lighting_contracts();
+        assert_eq!(lighting.len(), 13);
+        for contract in lighting {
+            let wgsl = table
+                .iter()
+                .find(|(n, _)| *n == contract.name)
+                .ok_or("missing lighting WGSL")?
+                .1;
+            contract.validate_wgsl(wgsl)?;
+            assert_clean_wgsl(&contract.name, wgsl);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glsl_and_tsl_common_contract_gpu_parity() -> TestResult {
+    let contract = ShaderContract::new("parity_compute")
+        .uniform(0, 0, "cfg", StageMask::COMPUTE, Some(16))
+        .storage_ro(0, 1, "input_vals", StageMask::COMPUTE, Some(4))
+        .storage_rw(0, 2, "output_vals", StageMask::COMPUTE, Some(4))
+        .storage_atomic(0, 3, "stats", StageMask::COMPUTE)
+        .compute_entry("reset", [1, 1, 1])
+        .compute_entry("reduce", [64, 1, 1]);
+
+    let glsl_c = compile_glsl_str(
+        PARITY_COMPUTE_GLSL,
+        &[("math_util.glsl", PARITY_HEADER_GLSL)],
+        contract.clone(),
+    )?;
+    assert!(glsl_c.wgsl.contains("workgroupBarrier()"));
+    assert!(glsl_c.wgsl.contains("atomicAdd") && glsl_c.wgsl.contains("atomicMax"));
+    assert!(glsl_c.wgsl.contains("atomicLoad") && glsl_c.wgsl.contains("atomicStore"));
+    assert_clean_wgsl("parity_compute_glsl", &glsl_c.wgsl);
+
+    let (mut cse_same, mut cse_hits) = (false, 0u32);
+    let tsl_c = tsl::compile(contract.clone(), |prog| {
+        prog.wgsl_decl("struct Cfg { count: u32, scale: u32, bias: u32, iters: u32 }");
+        let cfg = prog.uniform_struct(0, 0, "cfg", "Cfg");
+        let input_vals = prog.storage_ro(0, 1, "input_vals", "u32");
+        let output_vals = prog.storage_rw(0, 2, "output_vals", "u32");
+        let stats = prog.storage_rw(0, 3, "stats", "atomic<u32>");
+        let wg_sum = tsl::StorageRef {
+            id: prog.workgroup_var("wg_sum", "array<atomic<u32>, 1>"),
+            name: Cow::Borrowed("wg_sum"),
+        };
+        prog.compute("reset", [1, 1, 1], |_| {
+            for s in 0..3u32 {
+                stats.atomic_store(uint(s), uint(0));
+            }
+        });
+        prog.compute("reduce", [64, 1, 1], |b| {
+            let (idx, lid) = (b.global_invocation_id().x(), b.local_invocation_index());
+            if_(lid.eq(uint(0)), || wg_sum.atomic_store(uint(0), uint(0)));
+            workgroup_barrier();
+            let (count, scale, bias, iters): (Uint, Uint, Uint, Uint) = (
+                cfg.field("count"),
+                cfg.field("scale"),
+                cfg.field("bias"),
+                cfg.field("iters"),
+            );
+            let _dead = uint(0xDEAD_BEEF) + uint(42);
+            let (k1, k2) = (scale * bias + uint(3), scale * bias + uint(3));
+            cse_same = k1.0 == k2.0;
+            cse_hits = tsl::with_arena(|a| a.cse_hits);
+            if_(idx.lt(count), || {
+                let v: Uint = input_vals.load(idx);
+                let acc = uint(0).to_var_named("acc");
+                loop_range(uint(0), iters, |i| acc.add_assign(v * scale + k1 + i));
+                if_((idx & uint(1)).eq(uint(0)), || acc.add_assign(k2));
+                let val = acc.get();
+                output_vals.store(idx, val);
+                let _ = wg_sum.atomic_add(uint(0), val).to_var_named("wg_p");
+                let _ = stats.atomic_max(uint(1), val).to_var_named("mx_p");
+            });
+            workgroup_barrier();
+            if_(lid.eq(uint(0)), || {
+                let total = wg_sum.atomic_load(uint(0)).to_var_named("tot");
+                let _ = stats.atomic_add(uint(0), total.get()).to_var_named("sm_p");
+                let snap = stats.atomic_load(uint(0)).to_var_named("snap");
+                stats.atomic_store(uint(2), snap.get() + uint(1));
+            });
+        });
+    })?;
+    assert!(
+        cse_same
+            && cse_hits > 0
+            && tsl_c.wgsl.contains("let _t")
+            && !tsl_c.wgsl.contains("3735928559")
+    );
+    assert!(tsl_c.wgsl.contains("for (var ") && tsl_c.wgsl.contains("if ("));
+    assert_clean_wgsl("parity_compute_tsl", &tsl_c.wgsl);
+
+    let lighting_inc = [(
+        "lighting.glsl",
+        include_str!("../src/shaders/lighting.glsl"),
+    )];
+    let glsl_s = compile_glsl_str(ANIMATED_SCENE_GLSL, &lighting_inc, shader::scene_contract())?;
+    let node_mat = NodeMaterial::standard()
+        .position_node(|v| {
+            let wave = (v.position_local.x() * 2.0 + v.time).sin() * 0.12;
+            vec3(
+                v.position_local.x(),
+                v.position_local.y() + wave,
+                v.position_local.z(),
+            )
+        })
+        .emissive_node(|m| {
+            let ndv = m.normal_world.dot(m.view_dir).clamp(float(0.0), float(1.0));
+            m.base_color * (m.time.sin() * 0.25 + 0.75) * (ndv * 0.6 + 0.4)
+        });
+    let tsl_s = node_mat.compile()?;
+    assert_clean_wgsl("animated_scene_glsl", &glsl_s.wgsl);
+    assert_clean_wgsl("animated_scene_tsl", &tsl_s.wgsl);
+
+    let Some((device, queue)) = request_gpu() else {
+        return Ok(());
+    };
+    let bgl = shader::bind_group_layout_from_contract(&device, &contract, 0, None);
+    let inputs: Vec<u32> = (0..64u32).map(|i| i * 3 + 5).collect();
+    let cfg = [64u32, 2, 7, 4];
+    let expected_out: Vec<u32> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| {
+            let k = cfg[1] * cfg[2] + 3;
+            let acc: u32 = (0..cfg[3]).map(|i| v * cfg[1] + k + i).sum();
+            if (idx & 1) == 0 { acc + k } else { acc }
+        })
+        .collect();
+    let sum: u32 = expected_out.iter().copied().sum();
+    let expected_stats = vec![
+        sum,
+        expected_out.iter().copied().max().unwrap_or(0),
+        sum + 1,
+    ];
+
+    let (g_out, g_stats) = run_parity_compute(&device, &queue, &bgl, &glsl_c, &inputs, cfg)?;
+    let (t_out, t_stats) = run_parity_compute(&device, &queue, &bgl, &tsl_c, &inputs, cfg)?;
+    assert_eq!((&g_out, &g_stats), (&expected_out, &expected_stats));
+    assert_eq!((&t_out, &t_stats), (&expected_out, &expected_stats));
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x102030);
+    scene
+        .add("box")
+        .with(Mesh::new(Geometry::box_geometry(2., 2., 2.)?, 0xe09040));
+    let camera = scene
+        .add("cam")
+        .at(0., 0., 5.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+
+    let fmt = w::TextureFormat::Rgba8UnormSrgb;
+    let mut r_glsl = gpu::Renderer::with_glsl(&device, fmt, 1, ANIMATED_SCENE_GLSL, &lighting_inc)?;
+    let mut r_tsl = gpu::Renderer::with_node_material(&device, fmt, 1, &node_mat)?;
+    r_glsl.time_seconds = 0.75;
+    r_tsl.time_seconds = 0.75;
+    let px_glsl = render_scene_64(&device, &queue, &mut r_glsl, &mut scene, camera)?;
+    let px_tsl = render_scene_64(&device, &queue, &mut r_tsl, &mut scene, camera)?;
+    let c = (32 * 64 + 32) * 4;
+    assert!(
+        px_glsl[c] > 80 && px_tsl[c] > 80,
+        "center={:?} vs {:?}",
+        &px_glsl[c..c + 4],
+        &px_tsl[c..c + 4]
+    );
+    for (i, (&a, &b)) in px_glsl.iter().zip(&px_tsl).enumerate() {
+        assert!(
+            (i32::from(a) - i32::from(b)).abs() <= 2,
+            "pixel byte {i}: GLSL={a} vs TSL={b}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shader_contract_rejects_invalid_glsl_and_mismatches() -> TestResult {
+    let basic = || ShaderContract::new("err_check").compute_entry("main", [1, 1, 1]);
+    let cycle = compile_glsl_str(
+        "#version 450\n#include \"a.glsl\"\n",
+        &[
+            ("a.glsl", "#include \"b.glsl\"\n"),
+            ("b.glsl", "#include \"a.glsl\"\n"),
+        ],
+        basic(),
+    );
+    assert!(
+        matches!(cycle, Err(ShaderError::IncludeCycle(_))),
+        "{cycle:?}"
+    );
+    let missing = compile_glsl_str("#version 450\n#include \"nope.glsl\"\n", &[], basic());
+    assert!(
+        matches!(missing, Err(ShaderError::MissingInclude(_))),
+        "{missing:?}"
+    );
+    let parse = compile_glsl_str(
+        "#version 450\nlayout(local_size_x = 1) in;\nvoid main() { uint x = ; }\n",
+        &[],
+        basic(),
+    );
+    assert!(
+        matches!(parse, Err(ShaderError::GlslParse { .. })),
+        "{parse:?}"
+    );
+    let wrong_ubo = compile_glsl_str(
+        "#version 450\nlayout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std140, set = 0, binding = 0) uniform U { vec4 a; } u;\n\
+         layout(std430, set = 0, binding = 1) buffer O { float o[]; };\nvoid main() { o[0] = u.a.x; }\n",
+        &[],
+        ShaderContract::new("ubo_size")
+            .uniform(0, 0, "u", StageMask::COMPUTE, Some(32))
+            .storage_rw(0, 1, "o", StageMask::COMPUTE, Some(4))
+            .compute_entry("main", [1, 1, 1]),
+    );
+    assert!(
+        matches!(wrong_ubo, Err(ShaderError::ContractMismatch(_))),
+        "{wrong_ubo:?}"
+    );
+    let missing_ep = ShaderContract::new("missing_ep")
+        .compute_entry("expected_entry", [1, 1, 1])
+        .validate_wgsl("@compute @workgroup_size(1, 1, 1) fn other_entry() {}");
+    assert!(
+        matches!(missing_ep, Err(ShaderError::ContractMismatch(_))),
+        "{missing_ep:?}"
+    );
+    let wrong_wg = compile_glsl_str(
+        "#version 450\nlayout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\nvoid main() {}\n",
+        &[],
+        ShaderContract::new("bad_wg").compute_entry("main", [64, 1, 1]),
+    );
+    assert!(
+        matches!(wrong_wg, Err(ShaderError::ContractMismatch(_))),
+        "{wrong_wg:?}"
+    );
+    let undeclared = compile_glsl_str(
+        "#version 450\nlayout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, set = 0, binding = 5) buffer Rogue { uint r[]; };\nvoid main() { r[0] = 1u; }\n",
+        &[],
+        basic(),
+    );
+    assert!(
+        matches!(undeclared, Err(ShaderError::ContractMismatch(_))),
+        "{undeclared:?}"
+    );
+    Ok(())
+}

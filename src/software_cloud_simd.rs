@@ -3,7 +3,7 @@
 use crate::{cloud::Sphere, software::env_brdf_approx, view::Light};
 use glam::Vec3;
 
-/// Cloud PBR shading matching `src/shaders/cloud_common.wesl::shade_pbr` (GGX + Hammon Smith +
+/// Cloud PBR shading matching `src/shaders/cloud_common.glsl::shade_pbr` (GGX + Hammon Smith +
 /// Karis split-sum env BRDF + ambient occlusion + rim glow + ACES filmic tonemapping),
 /// multiplied by optional software shadow visibility on the direct term.
 #[inline]

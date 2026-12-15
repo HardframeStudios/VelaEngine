@@ -1,6 +1,7 @@
 //! Three.js-style high-level scene building blocks: [`Group`], [`Lod`],
 //! [`InstancedMesh`], [`Raycaster`], and [`Clock`].
 
+pub use crate::shader::{CompiledShader, NodeMaterial, ShaderContract, tsl};
 use crate::{
     cloud::{self, SphereCloud},
     geometry::{Geometry, GeometryError, Material, Mesh},

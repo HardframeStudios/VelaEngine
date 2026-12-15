@@ -65,12 +65,12 @@ Use `--scale 0 --shadow-size 1024` for lighter ground cover and smaller shadows.
 Earlier sanctuary benchmark results use different geometry and camera settings.
 
 ```sh
-cargo run --release --example garden                                             # ~95k meshes, 1,024 local lights + DevTools/MCP
+cargo run --release --example garden                                             # ~95k meshes + DevTools/MCP (no fireflies)
 cargo run --release --example garden -- --headless --altitude 26 --frozen --no-hud --output /tmp/canopy.ppm
 cargo run --release --example garden -- --headless --benchmark --frames 90       # Stage sweep + A/B feature matrix + CPU/SIMD micro-benchmarks
 cargo run --release --example garden -- --benchmark --save                       # Save benchmarks/<date>_<commit>_<hardware>.{json,md}
 cargo run --release --example garden -- --benchmark --compare benchmarks         # Print before/after delta table vs latest saved baseline
-cargo run --release --example garden -- --scale 2 --lights 4096                  # Dense ground cover, 4,096 Forward+ lights
+cargo run --release --example garden -- --scale 2 --lights 4096                  # Dense ground cover, 4,096 opt-in Forward+ fireflies
 ```
 
 ## Shader Lab · GLSL `#version 450` ↔ TSL `NodeMaterial`
@@ -86,4 +86,3 @@ cargo run --release --example shaders -- --benchmark                            
 cargo run --release --example shaders -- --headless --mode split --output /tmp/shaders.ppm
 cargo run --release --example shaders -- --headless --mode diff --output /tmp/shaders_diff.ppm
 ```
-

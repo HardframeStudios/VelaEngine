@@ -90,7 +90,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             scale: 2,
-            lights: 1024,
+            lights: 0,
             cascades: 4,
             shadow_size: 2048,
             warmup: 30,
@@ -145,7 +145,7 @@ pub fn parse_args() -> Result<Options> {
                     .next()
                     .context("--lights requires count")?
                     .parse::<usize>()?
-                    .clamp(1, 4096)
+                    .clamp(0, 4096)
             }
             "--cascades" => {
                 o.cascades = it
@@ -379,7 +379,7 @@ impl GardenDemo {
 
     pub fn rebuild_world(&mut self, scale: usize, lights: usize) -> Result<()> {
         self.opts.scale = scale.min(PRESETS.len() - 1);
-        self.opts.lights = lights.clamp(1, 4096);
+        self.opts.lights = lights.clamp(0, 4096);
         self.world = build_world_with(
             self.opts.scale,
             self.opts.lights,

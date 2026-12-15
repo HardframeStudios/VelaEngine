@@ -241,11 +241,19 @@ impl Session {
                     self.surface.configure(&d.device, &self.config);
                 }
                 "[" => {
-                    let next = (d.opts.lights / 2).max(64);
+                    let next = if d.opts.lights > 64 {
+                        (d.opts.lights / 2).max(64)
+                    } else {
+                        0
+                    };
                     let _ = d.rebuild_world(d.opts.scale, next);
                 }
                 "]" => {
-                    let next = (d.opts.lights * 2).min(4096);
+                    let next = if d.opts.lights == 0 {
+                        0
+                    } else {
+                        (d.opts.lights * 2).min(4096)
+                    };
                     let _ = d.rebuild_world(d.opts.scale, next);
                 }
                 "-" => {

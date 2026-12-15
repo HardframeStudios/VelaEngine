@@ -442,12 +442,13 @@ impl SceneLightingExtractor {
         let (caching_active, rebuild_static_mask) = {
             let mut cache_cfg = settings.cache;
             cache_cfg.enabled &= settings.stage_enabled(STAGE_SHADOW_CACHE);
-            let plan = self.shadow_cache.evaluate(
+            let plan = self.shadow_cache.evaluate_view(
                 &cache_cfg,
                 &settings.csm,
                 sun.direction,
                 static_rev,
                 &mut set,
+                Some(cam),
             );
             self.cache_plan = plan;
             self.telemetry.cache_hits_frame = plan.frame_hits;
@@ -509,8 +510,10 @@ impl SceneLightingExtractor {
         });
         let min_far_texels = settings.csm.min_far_caster_texels;
 
+        // A single recentered near cascade must not walk every static row
+        // of the other (often much larger) layers.
         let use_movable_fast_path = caching_active
-            && rebuild_static_mask == 0
+            && rebuild_static_mask != cascade_bounds.active_mask
             && self.initialized
             && self.last_scene_id == Some(scene.id)
             && instanced.is_none()
@@ -548,12 +551,13 @@ impl SceneLightingExtractor {
                     hy: &self.mov_hy,
                     hz: &self.mov_hz,
                 };
-                simd::cull_boxes_slabs(
-                    &cascade_slabs(&cascade_bounds),
-                    mov_boxes,
-                    &mut self.cascade_rows,
-                );
+                let mut slabs = cascade_slabs(&cascade_bounds);
+                slabs.active &= !rebuild_static_mask;
+                simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
                 for c in 0..count {
+                    if rebuild_static_mask & (1 << c) != 0 {
+                        continue;
+                    }
                     let min_half = if c >= 2 && min_far_texels > 0.0 {
                         0.5 * min_far_texels * texels[c]
                     } else {
@@ -583,7 +587,8 @@ impl SceneLightingExtractor {
                         continue;
                     }
                     let bounds = table.bounds(row);
-                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
+                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size)
+                        & !rebuild_static_mask;
                     if mask == 0 {
                         continue;
                     }
@@ -601,15 +606,19 @@ impl SceneLightingExtractor {
                     }
                 }
             }
-        } else {
-            simd::cull_boxes_slabs(
-                &cascade_slabs(&cascade_bounds),
-                table.boxes(),
-                &mut self.cascade_rows,
-            );
+        }
+        if !use_movable_fast_path || rebuild_static_mask != 0 {
+            let mut slabs = cascade_slabs(&cascade_bounds);
+            if use_movable_fast_path {
+                slabs.active &= rebuild_static_mask;
+            }
+            simd::cull_boxes_slabs(&slabs, table.boxes(), &mut self.cascade_rows);
             let base_rows = table.base_mesh_rows;
             for c in 0..count {
                 let rebuild_static = rebuild_static_mask & (1u8 << c) != 0;
+                if use_movable_fast_path && !rebuild_static {
+                    continue;
+                }
                 let min_half = if c >= 2 && min_far_texels > 0.0 {
                     0.5 * min_far_texels * texels[c]
                 } else {

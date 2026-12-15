@@ -150,6 +150,27 @@ impl ShadowCache {
         static_revision: u64,
         cascades: &mut CascadeSet,
     ) -> ShadowCachePlan {
+        self.evaluate_view(
+            cache_cfg,
+            csm_cfg,
+            sun_direction,
+            static_revision,
+            cascades,
+            None,
+        )
+    }
+
+    /// With a camera, also accept a page containing the actual swept view
+    /// slice, even if an unused corner of its bounding sphere went outside.
+    pub fn evaluate_view(
+        &mut self,
+        cache_cfg: &CascadeCacheConfig,
+        csm_cfg: &CascadeConfig,
+        sun_direction: Vec3,
+        static_revision: u64,
+        cascades: &mut CascadeSet,
+        camera: Option<&crate::CameraSliceInput>,
+    ) -> ShadowCachePlan {
         let sun = sun_direction.try_normalize().unwrap_or(Vec3::Y);
         let count = cascades.count.min(MAX_CASCADES);
         let mut plan = ShadowCachePlan {
@@ -195,12 +216,14 @@ impl ShadowCache {
                 && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
                 && entry.cached_slice.radius <= max_cached_radius
                 && entry.sun_direction.dot(use_sun) >= cache_cfg.sun_cos_epsilon
-                && slice_contained_in_cache(
+                && (slice_contained_in_cache(
                     &entry.cached_slice,
                     live_center_ls,
                     live.radius,
                     live_back,
-                );
+                ) || camera.is_some_and(|cam| {
+                    receiver_slice_contained(cam, csm_cfg, &entry.cached_slice, &live, live_back)
+                }));
 
             if hit {
                 let mut reused = entry.cached_slice;
@@ -288,6 +311,35 @@ impl ShadowCache {
             entry.composite_clean = entry.static_valid && !has_movable;
         }
     }
+}
+
+/// The eight corners bound the convex receiver slice in every light-space
+/// direction. Include the whole filter footprint and the sunward caster tail;
+/// never use the scissor, which is already clamped to the page.
+pub fn receiver_slice_contained(
+    cam: &crate::CameraSliceInput,
+    cfg: &CascadeConfig,
+    cached: &CascadeSlice,
+    live: &CascadeSlice,
+    back: f32,
+) -> bool {
+    let candidate = CascadeSlice {
+        split_near: live.split_near,
+        split_far: live.split_far,
+        ..*cached
+    };
+    let Some(receivers) = crate::receivers::ReceiverFootprint::new(cam, &candidate, cfg) else {
+        return false;
+    };
+    let limit = cached.radius - receivers.filter;
+    let to_light = cached.basis.transpose();
+    receivers.corners.iter().all(|&p| {
+        let q = to_light * p;
+        (q.x - cached.center_ls.x).abs() <= limit
+            && (q.y - cached.center_ls.y).abs() <= limit
+            && q.z - receivers.filter >= cached.min_z_ls
+            && q.z + receivers.filter + back <= cached.max_z_ls
+    })
 }
 
 /// True iff the unpadded live sphere `(live_center_ls, live_radius)` and its sun-side

@@ -66,6 +66,8 @@ pub struct LightingPipeline {
     pub movable_update_mask: u8,
     #[cfg(feature = "csm")]
     pub shadow_frame_parity: u64,
+    #[cfg(feature = "csm")]
+    pub static_idle_frames: [u8; csm::MAX_CASCADES],
     /// Draws of the main, static, movable and combined streams, resolved against the pool.
     pub draws: [Vec<gpu::IndexedDraw>; 13],
     /// Reusable scratch batches for whole-instance batched GPU Hi-Z occlusion.
@@ -150,6 +152,8 @@ impl LightingPipeline {
             movable_update_mask: 0x0F,
             #[cfg(feature = "csm")]
             shadow_frame_parity: 0,
+            #[cfg(feature = "csm")]
+            static_idle_frames: [0; csm::MAX_CASCADES],
             draws: Default::default(),
             whole_batches: Vec::with_capacity(64),
             list: RenderList {

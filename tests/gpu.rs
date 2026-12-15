@@ -204,11 +204,21 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
     scene.transform_mut(camera)?.position.y += 0.1;
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
     assert_eq!(list.table.version, version);
+    scene
+        .get_mut::<Mesh>(ids[4])
+        .context("backdrop")?
+        .cast_shadows = false;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    let shadow_version = list.table.caster_version;
+    scene.transform_mut(ids[4])?.position.x += 1.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    assert_eq!(list.table.caster_version, shadow_version);
     // A reader that missed a table version starts over. So does one that sees a rebuild.
     scene.transform_mut(ids[1])?.position.y = 3.;
     list.capture(&mut scene, camera, 64, 64)?;
     scene.transform_mut(ids[2])?.position.y = 3.;
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
+    assert_ne!(list.table.caster_version, shadow_version);
     scene.add("late").with(Mesh::new(cube.clone(), Vec3::ONE));
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 201);
     // Growing past the capacity replaces the buffer: holders must rebind.
@@ -1521,6 +1531,48 @@ fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Re
         assert!(g.pool.vertex_capacity > capacity);
         assert_eq!(g.pool.streamer.resident_bytes, bytes);
         assert!(g.pool.streamer.verify_top_down_invariant());
+
+        // Simulate overlapping updates to one cut without depending on the
+        // asynchronous GPU readback schedule. A finer admission must neither
+        // hide nor extend an earlier visible fade.
+        use vela::lighting::{ShadowPageState as State, shadow_page_state};
+        use vela::streaming::ADMISSION_FRAMES;
+        let asset = g
+            .pool
+            .streamer
+            .assets
+            .first_mut()
+            .context("resident terrain")?;
+        let stream = gpu::Stream {
+            dag_min_errors: vec![(asset.key, 3.), (asset.key, 1.)],
+            ..Default::default()
+        };
+        let start = 2 * ADMISSION_FRAMES;
+        asset.changes.fill(Default::default());
+        asset.changes[0].record(start, 2., true);
+        asset.changes[0].record(start, 0.1, true);
+        asset.changes[1].record(start + 1, 0.2, true);
+        asset.admitted_frame = Some(start + 1);
+        asset.changed_frame = start + 1;
+        g.pool.streamer.frame_counter = start + 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.), State::Stable);
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Fading);
+        g.pool.streamer.frame_counter = start + ADMISSION_FRAMES - 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Changed);
+        g.pool.streamer.frame_counter += 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Stable);
+        let now = g.pool.streamer.frame_counter;
+        let asset = g
+            .pool
+            .streamer
+            .assets
+            .first_mut()
+            .context("resident terrain")?;
+        asset.changes[0].record(now, 1.5, false);
+        asset.changed_frame = now;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.), State::Changed);
+        g.pool.streamer.frame_counter += 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Stable);
     }
     Ok(())
 }

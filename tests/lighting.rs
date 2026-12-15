@@ -307,6 +307,63 @@ fn shadow_cuts_follow_the_cascade_grid_and_instance_scale() -> Result<()> {
 }
 
 #[test]
+fn camera_motion_reuses_only_pages_covering_the_filtered_slice() -> Result<()> {
+    let cfg = CascadeConfig {
+        cascade_count: 1,
+        max_distance: 30.,
+        ..Default::default()
+    };
+    let cache_cfg = CascadeCacheConfig::default();
+    let proj = Camera::perspective(60., 0.1, 100.).projection_matrix(1.6)?;
+    let pose = |y: f32| {
+        let eye = Vec3::Y * y;
+        CameraSliceInput::from_matrices(
+            Affine3A::from_translation(-eye),
+            proj,
+            eye,
+            0.1,
+            100.,
+            false,
+        )
+    };
+    let mut cache = ShadowCache::new();
+    let mut original = build_cascades(&pose(0.), Vec3::Z, &cfg);
+    cache.evaluate(&cache_cfg, &cfg, Vec3::Z, 1, &mut original);
+    cache.confirm_rendered(1, 1);
+    // The top of the bounding sphere moved outside, but the actual top
+    // corners of this wide view are still safely inside the page.
+    let moved = pose(10.);
+    let mut live = build_cascades(&moved, Vec3::Z, &cfg);
+    let mut sphere_only = cache;
+    assert_eq!(
+        sphere_only
+            .evaluate(&cache_cfg, &cfg, Vec3::Z, 1, &mut live.clone())
+            .frame_hits,
+        0
+    );
+    assert_eq!(
+        cache
+            .evaluate_view(&cache_cfg, &cfg, Vec3::Z, 1, &mut live, Some(&moved))
+            .frame_hits,
+        1
+    );
+    assert_eq!(
+        original.slices[0].view_projection,
+        live.slices[0].view_projection
+    );
+    // A receiver near the top edge needs space for normal bias and PCF.
+    let edge = pose(original.slices[0].radius - cfg.max_distance / proj.y_axis.y - 0.01);
+    let mut live = build_cascades(&edge, Vec3::Z, &cfg);
+    assert_eq!(
+        cache
+            .evaluate_view(&cache_cfg, &cfg, Vec3::Z, 1, &mut live, Some(&edge))
+            .frame_hits,
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     let cam_def = Camera::perspective(55., 0.1, 400.0);
     let proj = cam_def.projection_matrix(16.0 / 9.0)?;

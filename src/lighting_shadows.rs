@@ -272,6 +272,7 @@ impl LightingPipeline {
             if ctx.state.caching {
                 self.renderer.culler.shadow_combined_clusters[i].shrink_to_idle(ctx.device);
                 if (ctx.state.rebuild_mask & bit) != 0 {
+                    self.static_idle_frames[i] = 0;
                     prepare_one_shadow_slot(
                         &mut self.renderer.culler.shadow_static_clusters[i],
                         &self.static_streams[i],
@@ -285,7 +286,17 @@ impl LightingPipeline {
                         },
                     );
                 } else {
-                    self.renderer.culler.shadow_static_clusters[i].shrink_to_idle(ctx.device);
+                    // Travel typically revisits a slot every 8–30 frames.
+                    // Keep modest scratch warm, but release large outliers immediately.
+                    let idle = &mut self.static_idle_frames[i];
+                    *idle = idle.saturating_add(1);
+                    let slot = &mut self.renderer.culler.shadow_static_clusters[i];
+                    let scratch = slot.indices_early.size()
+                        + slot.vis_early.size()
+                        + slot.dag_queues_buf.size();
+                    if *idle == 60 || (*idle == 1 && scratch > 8 * 1024 * 1024) {
+                        slot.shrink_to_idle(ctx.device);
+                    }
                 }
                 if (ctx.state.movable_update_mask & bit) != 0 {
                     prepare_one_shadow_slot(
@@ -407,6 +418,11 @@ pub fn shadow_page_state(pool: &GeometryPool, stream: &Stream, width: f32) -> Sh
         else {
             continue;
         };
+        // Re-registering an asset (e.g. pool repack) resets its residency
+        // to the root without emitting individual group eviction records.
+        if asset.changed_frame == now && asset.admitted_frame.is_none() {
+            state = ShadowPageState::Changed;
+        }
         for change in &asset.changes {
             let age = now.wrapping_sub(change.frame);
             if age < horizon && change.admitted >= threshold {

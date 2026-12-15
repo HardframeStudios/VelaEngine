@@ -1,0 +1,96 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 25987,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 4.022,
+        "cpu_ms_p95": 7.851,
+        "fading_meshes": 3473,
+        "features": {
+          "camera_move": true,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 12.585,
+        "frame_ms_p95": 18.642,
+        "frames": 120,
+        "gpu_ms_p50": {
+          "contact": 0.057,
+          "gtao": 0.211,
+          "light_grid": 0.147,
+          "lighting": 0.226,
+          "occlusion_early": 0.092,
+          "occlusion_late": 0.04,
+          "prepass": 1.531,
+          "prepass_late": 0.092,
+          "pyramid": 0.027,
+          "shadows": 3.146,
+          "tonemap": null,
+          "total": 5.673
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5197,
+        "movable_updates": [
+          120,
+          120,
+          60,
+          63
+        ],
+        "occlusion_stats": {
+          "candidates": 37291,
+          "early_drawn": 19191,
+          "late_drawn": 2368,
+          "skipped": 15350
+        },
+        "shadow_ms_mean": 3.484,
+        "shadow_ms_p95": 6.43,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          8,
+          3,
+          5,
+          5
+        ],
+        "total_meshes": 95291,
+        "triangles": 8266280,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641872,
+        "visible_meshes": 25433,
+        "wall_fps": 71.9,
+        "warmup": 30
+      }
+    ],
+    "micro": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "303fbe3115986d102dd8dc1a6c98a63bd191480012bffab6ffc92e2f2425fdb1",
+    "commit_short": "303fbe3",
+    "date": "2026-12-15",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

@@ -278,11 +278,18 @@ pub fn build_cluster_dag(
     let mut bu_groups: Vec<BottomUpGroup> = Vec::with_capacity(cur_clusters.len() / 4 + 4);
     let mut lod_level = 0u16;
     let max_t = (cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
-    let target_g = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
+    let group_limit = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
     let workers = crate::workers::cpu_count();
     let err_floor = (lattice.quantum * 0.5).max(1e-9);
 
     while cur_clusters.len() > 1 {
+        // Keep fine streaming pages and the first levels cache-local. On
+        // coarse levels, larger groups unlock more of the inherited seams.
+        let target_g = if lod_level < 2 {
+            group_limit.min(8)
+        } else {
+            group_limit
+        };
         let (pos_remap, canon_count) = if cfg.quantize_vertices {
             weld_positions(&level_verts, &lattice)
         } else {
@@ -299,7 +306,7 @@ pub fn build_cluster_dag(
         let mut locked_canon =
             lock_group_boundaries(&groups_idx, &cur_clusters, &pos_remap, canon_count as usize);
 
-        // Strict `<= target_g` ensures every `DagGroup` has `cluster_count <= DAG_GROUP_SIZE` (8).
+        // Strict `<= target_g` ensures every `DagGroup` has `cluster_count <= DAG_GROUP_SIZE`.
         let is_final_merge = groups_idx.len() == 1 && cur_clusters.len() <= target_g;
         let inp = LevelSimplifyInputs {
             cur_clusters: &cur_clusters,
@@ -462,8 +469,8 @@ pub fn build_cluster_dag(
 
     // Pin the entire last valid cut. In particular never truncate an oversized
     // root to a u16 cluster count, even when the depth cap stops construction.
-    let terminal_pages = cur_clusters.len().div_ceil(target_g);
-    for page in cur_clusters.chunks(target_g) {
+    let terminal_pages = cur_clusters.len().div_ceil(group_limit);
+    for page in cur_clusters.chunks(group_limit) {
         let mut vw = Vec::with_capacity(page.len() * 256);
         let mut lt = Vec::with_capacity(page.len() * max_t);
         let mut packed = Vec::with_capacity(page.len());

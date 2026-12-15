@@ -288,7 +288,7 @@ float fog_sun(vec3 p, float depth) {
 
 // Composite disjoint intervals in linear HDR, returning (in-scatter, transmission).
 vec4 evaluate_volumetric_stack(
-    vec2 pixel, vec2 screen_uv, vec3 direction, float distance_in, float view_depth, out uint tile_lfv_count
+    vec2 pixel, vec2 screen_uv, vec3 direction, float distance_in, out uint tile_lfv_count
 ) {
     uint vmask = fog_u.vol_flags.x;
     tile_lfv_count = 0u;
@@ -301,7 +301,6 @@ vec4 evaluate_volumetric_stack(
         vec3 offset;
         ray_dir = volume_ray(far_point.xyz / far_point.w, frame.view_z_row.xyz, true, offset);
         eye += offset;
-        if (ray_dist != fog_u.distance_params.z) { ray_dist = view_depth; }
     }
     float rate = axial_rate(frame.view_z_row.xyz, ray_dir);
     float axial_depth = ray_dist * rate;
@@ -462,24 +461,22 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
         return shadow_compare(plane, vec2(0.0));
     }
     vec2 blockers = shadow_blocker(plane, vec2(0.0));
-    vec2 inner = vec2(0.707107, 0.707107) * min(2.0, limit);
+    // One close pair and one wide pair, orthogonal in light space. Each
+    // reaches across both axis-aligned edges. Keep the centre for contact.
+    vec2 inner = vec2(0.707107, 0.707107) * min(2.0, limit * 0.5);
+    vec2 outer = vec2(-0.65, 0.65) * limit;
     blockers += shadow_blocker(plane, inner) + shadow_blocker(plane, -inner)
-              + shadow_blocker(plane, vec2(-inner.x, inner.y))
-              + shadow_blocker(plane, vec2(inner.x, -inner.y));
-    vec2 outer = vec2(0.90, 0.12) * limit;
-    blockers += shadow_blocker(plane, outer) + shadow_blocker(plane, -outer)
-              + shadow_blocker(plane, vec2(-outer.y, outer.x))
-              + shadow_blocker(plane, vec2(outer.y, -outer.x));
+              + shadow_blocker(plane, outer) + shadow_blocker(plane, -outer);
     // Radius in world space = blocker separation along the ray * tan(a).
     // Shrinking to contact converges to a single bilinear comparison.
     float radius = min(limit, (blockers.x / max(blockers.y, 1.0) - receiver_z) * scale);
     if (radius <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    return (shadow_ring(plane, vec2(0.327, 0.135) * radius)
-          + shadow_ring(plane, vec2(0.234, 0.566) * radius)
-          + shadow_ring(plane, vec2(0.775, 0.154) * radius)
-          + shadow_ring(plane, vec2(0.594, 0.723) * radius)) * 0.0625;
+    // Bilinear comparison already filters a texel-wide footprint. Two
+    // equal-area annuli give eight stratified taps for larger penumbrae.
+    return (shadow_ring(plane, vec2(0.483, 0.129) * radius)
+          + shadow_ring(plane, vec2(0.433, 0.750) * radius)) * 0.125;
 }
 
 float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thin) {
@@ -668,7 +665,10 @@ vec4 shade(Surface i) {
     vec3 albedo = clamp(surface_color(i, n, rough, cam_dist, base * (1.0 - metal)), vec3(0.0), vec3(1.0));
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
 
-    vec2 csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
+    vec2 csm = vec2(1.0, 0.0);
+    if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
+        csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
+    }
     float sun_vis = csm.x;
     uint cascade_idx = uint(csm.y);
 
@@ -756,15 +756,15 @@ vec4 shade(Surface i) {
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
     if (fog_u.vol_flags.x != 0u) {
-        vec3 ray_dir = (cam_dist > 1e-5) ? ((i.p - frame.eye.xyz) / cam_dist) : -v;
+        vec3 ray_dir = -v;
         float start = frame.environment.z;
         float end = fog_u.distance_params.z;
-        float fog_dist = cam_dist;
-        if (start > 0.0 && end > start && cam_dist > start) {
-            hdr = mix(hdr, sky_radiance(ray_dir), smoothstep(start, end, cam_dist));
-            fog_dist = min(cam_dist, end);
+        float fog_dist = frame.parallel.w > 0.0 ? view_depth : cam_dist;
+        if (start > 0.0 && end > start && fog_dist > start) {
+            hdr = mix(hdr, sky_radiance(ray_dir), smoothstep(start, end, fog_dist));
+            fog_dist = min(fog_dist, end);
         }
-        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, fog_dist, view_depth, tile_lfv_count);
+        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, fog_dist, tile_lfv_count);
         hdr = hdr * vol_result.a + vol_result.rgb;
     } else if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
@@ -859,11 +859,10 @@ void main() {
         vec2 sky_ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
         vec4 sh = frame.inv_clip_rel * vec4(sky_ndc.x, sky_ndc.y, 0.0, 1.0);
         float sw = (abs(sh.w) < 1e-18) ? ((sh.w < 0.0) ? -1e-18 : 1e-18) : sh.w;
-        vec3 ray_dir = normalize(sh.xyz / sw);
+        vec3 ray_dir = frame.parallel.w > 0.0 ? -frame.parallel.xyz : normalize(sh.xyz / sw);
         float sky_dist = fog_u.distance_params.z;
-        float sky_view_z = max(dot(frame.view_z_row.xyz, ray_dir) * sky_dist, 1.0);
         uint sky_lfv_count = 0u;
-        vec4 vol = evaluate_volumetric_stack(gl_FragCoord.xy, screen_uv, ray_dir, sky_dist, sky_view_z, sky_lfv_count);
+        vec4 vol = evaluate_volumetric_stack(gl_FragCoord.xy, screen_uv, ray_dir, sky_dist, sky_lfv_count);
         vec3 sky_hdr = sky_radiance(ray_dir) * vol.a + vol.rgb;
         if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
             sky_hdr = vec3(vol.a);

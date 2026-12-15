@@ -31,6 +31,7 @@ pub struct MeshletRaw {
 /// Reusable per-worker scratch buffers for [`build_meshlets_slice_with_scratch`] (zero per-call heap churn).
 #[derive(Default)]
 pub struct MeshletScratch {
+    pub spatial_faces: Vec<SpatialFace>,
     pub ht_key: Vec<u32>,
     pub ht_val: Vec<u32>,
     pub local_tris: Vec<[u32; 3]>,
@@ -440,7 +441,9 @@ pub fn spatial_meshlets(
 ) -> Vec<MeshletRaw> {
     let max_tris = max_tris.clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let max_verts = max_verts.clamp(3, MAX_CLUSTER_VERTICES);
-    let mut faces = Vec::with_capacity(ids.len());
+    let mut faces = std::mem::take(&mut scratch.spatial_faces);
+    faces.clear();
+    faces.reserve(ids.len());
     for &(_, source) in ids {
         let [a, b, c] =
             triangles[source as usize].map(|i| Vec3::from(vertices[i as usize].position));
@@ -519,6 +522,7 @@ pub fn spatial_meshlets(
             generating_group: INVALID_GROUP,
         });
     }
+    scratch.spatial_faces = faces;
     out
 }
 

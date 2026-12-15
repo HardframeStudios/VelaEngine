@@ -295,9 +295,16 @@ impl LitRenderer {
                     self.uploaded_lights.extend_from_slice(lights);
                 }
             }
+            // An off-centre parallel lens translates the grid's origin.
+            let mut view_x = view_mat.row(0);
+            let mut view_y = view_mat.row(1);
+            if cam.orthographic {
+                view_x.w += cam.projection.w_axis.x * inv_fx;
+                view_y.w += cam.projection.w_axis.y * inv_fy;
+            }
             let gu = GridUniform {
-                view_rot_x: view_mat.row(0).to_array(),
-                view_rot_y: view_mat.row(1).to_array(),
+                view_rot_x: view_x.to_array(),
+                view_rot_y: view_y.to_array(),
                 view_rot_z: view_mat.row(2).to_array(),
                 proj_params: [inv_fx, inv_fy, cam.near, cam.far],
                 viewport: [w, h, 1.0 / w, 1.0 / h],

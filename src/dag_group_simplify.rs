@@ -5,13 +5,9 @@ use super::super::{
     Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_wedge_ring, find_rep,
     queue_collapse, refit_normals_fem,
 };
-use super::weld::merge_small_meshlets;
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
-    dag::{
-        DagBuildConfig, DyadicLattice, MAX_CLUSTER_VERTICES, MeshletRaw,
-        build_meshlets_slice_with_scratch, morton3d_10bit, radix_sort_morton,
-    },
+    dag::{DagBuildConfig, DyadicLattice, MAX_CLUSTER_VERTICES, MeshletRaw, spatial_meshlets},
     geometry::Vertex,
 };
 use glam::Vec3;
@@ -470,7 +466,7 @@ pub fn execute_collapse(
     }
 }
 
-/// Simplify one group of clusters (`<= 8` clusters, `<= 1024` tris) using coupled seam-wedge
+/// Simplify one group of clusters (`<= 16` clusters, `<= 2048` tris) using coupled seam-wedge
 /// Probabilistic QEM, disconnected component pruning, and Hammer-Stroud FEM $L^2$ normal refitting.
 pub fn simplify_one_group(
     ws: &mut SimplifyWorkspace,
@@ -890,8 +886,6 @@ pub fn simplify_one_group(
     ws.compact_map.resize(nv, u32::MAX);
     ws.out_verts.clear();
     ws.out_tris.clear();
-    let mut min_b = Vec3::INFINITY;
-    let mut max_b = Vec3::NEG_INFINITY;
     for (ti, &alive) in ws.tri_alive.iter().enumerate() {
         if !alive {
             continue;
@@ -906,8 +900,6 @@ pub fn simplify_one_group(
                 let id = ws.out_verts.len() as u32;
                 ws.compact_map[lv] = id;
                 let p = ws.local_pos[lv];
-                min_b = min_b.min(p);
-                max_b = max_b.max(p);
                 ws.out_verts
                     .push(Vertex::new(p, ws.local_nrm[lv].normalize_or(Vec3::Y)));
                 id
@@ -917,27 +909,20 @@ pub fn simplify_one_group(
         ws.out_tris.push(nt);
     }
 
-    let inv_ext = Vec3::ONE / (max_b - min_b).max(Vec3::splat(1e-12));
+    // A group is already one spatial slice. Balance its leaves to avoid a
+    // tiny, long border strip that would lock most vertices in the next cut.
+    let count = ws.out_tris.len();
+    let budget = count.div_ceil(count.div_ceil(max_t).max(1));
     ws.morton.clear();
-    ws.morton.reserve(ws.out_tris.len());
-    for (i, t) in ws.out_tris.iter().enumerate() {
-        let c = (Vec3::from(ws.out_verts[t[0] as usize].position)
-            + Vec3::from(ws.out_verts[t[1] as usize].position)
-            + Vec3::from(ws.out_verts[t[2] as usize].position))
-            * (1.0 / 3.0);
-        ws.morton
-            .push((morton3d_10bit(c, min_b, inv_ext), i as u32));
-    }
-    radix_sort_morton(&mut ws.morton);
-    let mut out_clusters = build_meshlets_slice_with_scratch(
+    ws.morton.extend((0..count as u32).map(|i| (0, i)));
+    let mut out_clusters = spatial_meshlets(
         &mut ws.meshlet_scratch,
         &ws.out_verts,
         &ws.out_tris,
         &ws.morton,
-        max_t,
+        budget,
         max_v,
     );
-    merge_small_meshlets(&ws.out_verts, &mut out_clusters, max_t, max_v);
 
     if out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
         // Tight vertex budgets can make a new packing worse than the input.

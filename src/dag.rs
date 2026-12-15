@@ -1,6 +1,6 @@
 //! Stage 3 offline watertight cluster DAG builder: parallel 30-bit Morton radix sort,
 //! adjacency-aware meshlet construction (`<= 128` tris, `<= 256` verts), 21-bit dyadic
-//! crack-free cluster quantization (`12 B/vert`), coarse-to-fine `G = 8` hierarchy with
+//! crack-free cluster quantization (`12 B/vert`), coarse-to-fine `G <= 16` hierarchy with
 //! bounded terminal pages, and spatial 32-group Morton macro-BVH tiles.
 
 use crate::{
@@ -23,8 +23,8 @@ pub use simplify::*;
 pub mod tiles;
 pub use tiles::*;
 
-/// Target number of sibling clusters merged into one simplification group (`G = 8`).
-pub const DAG_GROUP_SIZE: usize = 8;
+/// The fixed parent list bounds the number of clusters a group may emit.
+pub const DAG_GROUP_SIZE: usize = 16;
 /// Maximum unique vertices per meshlet (`<= 256 < 512 = 2^9`).
 pub const MAX_CLUSTER_VERTICES: usize = 256;
 /// Sentinel indicating no generating/parent group (leaf or root boundary).
@@ -42,6 +42,8 @@ pub const RESIDENT_GROUP_FLAG: u32 = 0x8000_0000;
 pub struct DagBuildConfig {
     pub max_triangles: u32,
     pub max_vertices: u32,
+    /// Upper bound. Keep LOD-0 pages small, then increase when more vertices
+    /// would otherwise be locked to seams than available for simplification.
     pub group_size: u32,
     pub fem_normals: bool,
     /// Use dyadic positions and oct normals instead of full 24-byte vertices.
@@ -185,7 +187,7 @@ pub struct DagCluster {
     pub tri_offset: u32,
 }
 
-/// One atomic simplification and streaming group (`1..=10` clusters) in a [`ClusterDag`].
+/// One atomic simplification and streaming group (`1..=16` clusters) in a [`ClusterDag`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DagGroup {
     pub sphere: BoundingSphere,

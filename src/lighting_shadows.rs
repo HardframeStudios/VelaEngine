@@ -163,6 +163,9 @@ impl LightingPipeline {
             let bit = 1u8 << i;
             let shd_hint = crate::gpu::DagCameraHint {
                 eye: shd_dir,
+                // Blend shadow samples across cascades, not camera-dependent
+                // caster masks inside a cached depth map.
+                lod_fade: 0.,
                 lod_scale: ctx.cascades.slices[i].lod_error(i).recip(),
                 is_ortho: true,
                 immediate,
@@ -311,6 +314,7 @@ pub fn prepare_one_shadow_slot(
                 pool: ctx.pool_ref,
                 jobs: gpu::GpuDagJobsRef {
                     jobs: &stream.dag_jobs,
+                    lod_fade: 0.,
                     total_tiles: stream.total_dag_tiles,
                     total_groups: stream.total_dag_groups,
                     max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),

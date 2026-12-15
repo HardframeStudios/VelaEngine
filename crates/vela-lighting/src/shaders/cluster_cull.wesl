@@ -2,6 +2,8 @@
 // zero-inverse local-space frustum planes, 1-RCP algebraic Mara-McGuire sphere Hi-Z,
 // O(1) firstLeadingBit mip selection, and compact Pass-1 reject queues.
 
+import package::common::instance_row;
+
 struct ClusterCullParams {
     clip: mat4x4f,
     hiz_clip: mat4x4f,
@@ -41,7 +43,7 @@ struct GpuClusterMeta {
 @group(0) @binding(0) var<uniform> params: ClusterCullParams;
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
 @group(0) @binding(2) var<storage, read> cluster_meta: array<GpuClusterMeta>;
-// Each job: (instance_row, cluster_offset, cluster_count, prefix_end).
+// Each job: (packed_row, cluster_offset | (two_sided << 31), cluster_count, prefix_end).
 @group(0) @binding(3) var<storage, read> jobs: array<vec4u>;
 // Visible clusters emitted for this phase: (instance_row, vert_offset, tri_offset, tri_count).
 @group(0) @binding(4) var<storage, read_write> vis_clusters: array<vec4u>;
@@ -209,12 +211,12 @@ fn cull_clusters_early(@builtin(global_invocation_id) id: vec3u) {
     }
     let j = find_job(idx, params.state.y);
     let job = jobs[j];
-    let inst_row = job.x & 0x7FFFFFFFu;
-    let double_sided = (job.x & 0x80000000u) != 0u;
+    let inst_row = job.x;
+    let double_sided = (job.y & 0x80000000u) != 0u;
     let prev_prefix = job.w - job.z;
     let local_c = idx - prev_prefix;
-    let cmeta = cluster_meta[job.y + local_c];
-    let inst = instances[inst_row];
+    let cmeta = cluster_meta[(job.y & 0x7fffffffu) + local_c];
+    let inst = instances[instance_row(inst_row)];
 
     let hxy = unpack2x16float(cmeta.half_xy_f16);
     let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
@@ -268,12 +270,12 @@ fn cull_clusters_late(@builtin(global_invocation_id) id: vec3u) {
     let idx = reject_clusters[r];
     let j = find_job(idx, params.state.y);
     let job = jobs[j];
-    let inst_row = job.x & 0x7FFFFFFFu;
-    let double_sided = (job.x & 0x80000000u) != 0u;
+    let inst_row = job.x;
+    let double_sided = (job.y & 0x80000000u) != 0u;
     let prev_prefix = job.w - job.z;
     let local_c = idx - prev_prefix;
-    let cmeta = cluster_meta[job.y + local_c];
-    let inst = instances[inst_row];
+    let cmeta = cluster_meta[(job.y & 0x7fffffffu) + local_c];
+    let inst = instances[instance_row(inst_row)];
 
     let ws = world_sphere_of_cluster(inst, cmeta);
     if hidden_sphere_hiz(ws.xyz, ws.w) {

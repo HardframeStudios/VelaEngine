@@ -59,6 +59,8 @@ pub struct StreamedAsset {
     pub owner: Weak<Data>,
     pub dag: Arc<ClusterDag>,
     pub residency_offset: u32,
+    /// Address of group zero in the GPU hierarchy, in vec4 words.
+    pub group_offset: u32,
     pub groups: Vec<ResidentGroupAlloc>,
     /// Last change to a cut that may have been baked into a static shadow layer.
     pub changed_frame: u64,

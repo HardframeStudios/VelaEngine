@@ -236,7 +236,8 @@ impl InstanceBuffer {
             || self.rebuilds != table.rebuilds
             || table.version.wrapping_sub(self.version) > 1;
         if rows > self.capacity {
-            let limit = GeometryPool::storage_limit(device);
+            let limit = GeometryPool::storage_limit(device)
+                .min((1u64 << crate::view::lod::ROW_BITS) * Self::BYTES);
             if rows * Self::BYTES > limit {
                 return Err(BufferTooLarge {
                     required: rows * Self::BYTES,

@@ -80,7 +80,11 @@ pub struct StreamInput<'a> {
 impl<'a> From<&'a RenderList> for StreamInput<'a> {
     fn from(list: &'a RenderList) -> Self {
         Self {
-            rows: list.rows(),
+            rows: if list.lod_rows.is_empty() {
+                list.rows()
+            } else {
+                &list.lod_rows
+            },
             batches: list.batches(),
             clusters: &list.clusters,
             boxes: &list.cluster_boxes,
@@ -93,6 +97,7 @@ impl<'a> From<&'a RenderList> for StreamInput<'a> {
 pub struct DagCameraHint<'a> {
     pub eye: Vec3,
     pub lod_scale: f32,
+    pub lod_fade: f32,
     pub is_ortho: bool,
     pub immediate: bool,
     pub instances: &'a [Instance],
@@ -143,7 +148,7 @@ pub struct Stream {
     pub draw_bounds: Vec<([f32; 3], [f32; 3])>,
     /// Clustered `(geometry_key, instance_row)` pairs dispatched to GPU cluster culling.
     pub clustered_instances: Vec<(usize, u32)>,
-    /// Resolved flat GPU cluster jobs: `[instance_row, cluster_offset, cluster_count, prefix_end]`.
+    /// Resolved flat jobs: `[packed_row, cluster_offset | (two_sided << 31), count, prefix_end]`.
     pub cluster_jobs: Vec<[u32; 4]>,
     pub total_gpu_clusters: u32,
     pub total_gpu_tris: u32,
@@ -320,7 +325,8 @@ impl Stream {
             self.dag_jobs.reserve(self.clustered_instances.len() * 2);
             let mut cached_key = usize::MAX;
             let mut cached_data: Option<std::sync::Arc<crate::geometry::Data>> = None;
-            for &(key, row) in &self.clustered_instances {
+            for &(key, encoded) in &self.clustered_instances {
+                let row = encoded & crate::view::lod::ROW_MASK;
                 let Some(slot) = pool.slot(key) else {
                     continue;
                 };
@@ -346,19 +352,23 @@ impl Stream {
                         {
                             let stretch = instance_stretch(inst).max(1e-6);
                             let inv_sl = 1.0 / (stretch * hint.lod_scale);
-                            if hint.is_ortho {
-                                dag.upper_bound_cut(0.98 * inv_sl, 1.02 * inv_sl, hint.immediate)
+                            let (min, max) = if hint.is_ortho {
+                                (1., 1.)
                             } else {
                                 let wc = transform_instance_point(inst, root.sphere.center_vec());
                                 let wr = root.sphere.radius * stretch * 1.02;
                                 let d = wc.distance(hint.eye);
-                                let d_min = (d - wr).max(0.0);
-                                let d_max = d + 2.0 * wr;
-                                dag.upper_bound_cut(
-                                    d_min * 0.98 * inv_sl,
-                                    d_max * 1.02 * inv_sl,
+                                ((d - wr).max(0.), d + 2. * wr)
+                            };
+                            let (lo, hi) = (min * 0.98 * inv_sl, max * 1.02 * inv_sl);
+                            if hint.lod_fade > 0. {
+                                dag.upper_bound_band(
+                                    lo,
+                                    hi * (1. + 2. * hint.lod_fade),
                                     hint.immediate,
                                 )
+                            } else {
+                                dag.upper_bound_cut(lo, hi, hint.immediate)
                             }
                         } else {
                             (slot.dag_leaf_clusters.max(1), slot.dag_leaf_tris.max(1))
@@ -369,7 +379,7 @@ impl Stream {
                     self.max_dag_cut_clusters = self.max_dag_cut_clusters.saturating_add(ub_c);
                     self.max_dag_cut_tris = self.max_dag_cut_tris.saturating_add(ub_t);
                     self.dag_jobs.push([
-                        row,
+                        encoded,
                         slot.dag_tile_offset,
                         slot.dag_tile_count,
                         self.total_dag_tiles,
@@ -388,8 +398,8 @@ impl Stream {
                     self.total_gpu_tris =
                         self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
                     self.cluster_jobs.push([
-                        row | (ds_bit << 31),
-                        slot.cluster_offset,
+                        encoded,
+                        slot.cluster_offset | (ds_bit << 31),
                         slot.cluster_count,
                         self.total_gpu_clusters,
                     ]);

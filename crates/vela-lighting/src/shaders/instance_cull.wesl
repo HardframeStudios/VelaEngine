@@ -2,6 +2,8 @@
 // Compacts visible instance rows per geometry batch so Metal/Vulkan render passes
 // issue only `num_batches` indirect draws (e.g. ~12 in Garden) with compact Pass-1 reject queues.
 
+import package::common::instance_row;
+
 struct InstCullParams {
     hiz_clip: mat4x4f,
     hiz_size: vec4f,
@@ -147,7 +149,7 @@ fn cull_instances_early(@builtin(global_invocation_id) id: vec3u) {
     let row = src_rows[batch.draw_base.w + local_idx];
 
     if (params.state.z & 2u) != 0u {
-        let inst = instances[row];
+        let inst = instances[instance_row(row)];
         let c4 = vec4f(batch.local_center.xyz, 1.0);
         let wc = vec3f(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
         let h = batch.local_half.xyz;
@@ -190,7 +192,7 @@ fn cull_instances_late(@builtin(global_invocation_id) id: vec3u) {
     let b = item.x;
     let row = item.y;
     let batch = batches[b];
-    let inst = instances[row];
+    let inst = instances[instance_row(row)];
     let c4 = vec4f(batch.local_center.xyz, 1.0);
     let wc = vec3f(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
     let h = batch.local_half.xyz;

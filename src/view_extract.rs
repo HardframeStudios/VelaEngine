@@ -1,7 +1,7 @@
 //! Secondary extraction helpers for [`RenderList`]: [`InstancedMesh`] rows and [`SphereCloud`]s.
 use super::{
     Batch, CloudBatch, Instance, InstanceTable, MeshExtractCtx, RenderList, ViewError, ViewStats,
-    in_frustum, select_mesh_lod,
+    in_frustum, lod,
 };
 use crate::{
     cloud::{self, CloudInstance, SphereCloud},
@@ -48,44 +48,7 @@ impl RenderList {
             if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
                 return;
             }
-            let g = match world {
-                Some(model) if mesh.has_lod() && ctx.budget > 0. => {
-                    select_mesh_lod(ctx, mesh, model, self.table.bounds(row))
-                }
-                _ => mesh.geometry(),
-            };
-            let key = g.key();
-            if key != mesh.geometry().key() {
-                self.stats.simplified += 1;
-            }
-            let (batch, clustered) = if last.0 == key {
-                (last.1, last.2)
-            } else {
-                let batches = &mut self.batches;
-                let b = *self.groups.entry(key).or_insert_with(|| {
-                    batches.push(Batch {
-                        geometry: g.clone(),
-                        instances: 0..0,
-                        clustered: 0,
-                    });
-                    batches.len() - 1
-                });
-                last = (key, b, g.clusters().is_some());
-                (b, last.2)
-            };
-            if clustered && mesh.use_clusters {
-                if self.gpu_clusters {
-                    if let Some(clusters) = g.clusters() {
-                        self.stats.clusters += clusters.len();
-                    }
-                    self.partial.push(self.visible.len() as u32);
-                    self.batches[batch].clustered += 1;
-                } else if let (Some(clusters), Some(world)) = (g.clusters(), world) {
-                    self.classify_clusters(ctx, (clusters, &world), row, batch);
-                }
-            }
-            self.batches[batch].instances.end += 1;
-            self.visible.push((batch, row));
+            self.classify_mesh(ctx, mesh, world, row, &mut last);
         });
         self.mask = mask;
     }
@@ -149,6 +112,9 @@ impl RenderList {
                     .get(i - base)
                     .map_or(fallback, |&(id, _)| id)
             };
+            if !self.lod_rows.is_empty() {
+                self.lod_rows[dst] = i as u32 | (u32::from(self.lod_tags[v]) << lod::ROW_BITS);
+            }
             self.rows[dst] = i as u32;
             if !self.skip_cpu_instances {
                 self.instances[dst] = self.table.instances[i];
@@ -340,6 +306,8 @@ impl RenderList {
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();
+        self.lod_tags.clear();
+        self.lod_rows.clear();
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();

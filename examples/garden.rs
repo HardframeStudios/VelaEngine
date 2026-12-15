@@ -54,6 +54,7 @@ pub struct Options {
     pub cluster_triangles: u32,
     /// Per-frame DAG refinement budget. Zero selects eager upload for A/B runs.
     pub stream_budget_kb: u64,
+    pub lod_fade: f32,
     pub stream_cap_mb: u64,
     pub clustered_shadows: bool,
     pub shadows: bool,
@@ -88,6 +89,7 @@ impl Default for Options {
             show_clusters: false,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
             stream_budget_kb: 4096,
+            lod_fade: vela::view::lod::DEFAULT_FADE,
             stream_cap_mb: 96,
             clustered_shadows: true,
             shadows: true,
@@ -144,6 +146,13 @@ pub fn parse_args() -> Result<Options> {
                     .context("--shadow-size requires texels")?
                     .parse::<u32>()?
                     .clamp(256, 4096)
+            }
+            "--lod-fade" => {
+                o.lod_fade = it.next().context("--lod-fade requires 0..0.5")?.parse()?;
+                anyhow::ensure!(
+                    (0.0..=0.5).contains(&o.lod_fade),
+                    "--lod-fade requires 0..0.5"
+                );
             }
             "--stream-budget-kb" => {
                 o.stream_budget_kb = it
@@ -279,6 +288,7 @@ impl GardenDemo {
         let dt_bridge = devtools::GardenDevtools::start(opts.port, opts.headless);
         let paused = opts.frozen;
         let mut view = RenderList::new();
+        view.lod_fade = opts.lod_fade;
         view.table.force_rebuild = !opts.retained_table;
 
         Ok(Self {
@@ -573,7 +583,7 @@ impl GardenDemo {
             sum.mean_ms,
             extract_ms,
             fmt_ms(tm.total_ms()),
-            self.view.rows().len().max(self.view.instances().len()),
+            st.considered - st.culled,
             st.considered,
             vela::simd::level().name(),
             st.refreshed,
@@ -615,13 +625,13 @@ impl GardenDemo {
             .latest_stats;
         let _ = write!(
             out,
-            "{} | {} crown LODs | {}/{} groups +{}KiB | {} simplified | Hi-Z {} {}/{}",
+            "{} | {} crown LODs | {}/{} groups +{}KiB | {} fading | Hi-Z {} {}/{}",
             mode,
             self.world.crown_levels(&self.view),
             pages.resident_groups,
             pages.total_groups,
             pages.uploaded_bytes_frame / 1024,
-            self.view.stats().simplified,
+            self.view.stats().fading,
             if hiz { "ON" } else { "OFF" },
             t.skipped,
             t.candidates
@@ -658,7 +668,7 @@ impl GardenDemo {
         );
         let line2 = format!(
             "MESHES {}/{}  CULL {} sync {} up {}K  CPU TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
-            self.view.rows().len().max(self.view.instances().len()),
+            st.considered - st.culled,
             st.considered,
             vela::simd::level().name(),
             st.refreshed,

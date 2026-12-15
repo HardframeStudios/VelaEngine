@@ -7,6 +7,9 @@
 // - Stage 6: Forward+ 3D logarithmic froxel clustered point & spot lights
 
 import package::common::{
+    instance_row,
+    lod_code,
+    lod_visible,
     ao_multibounce,
     env_brdf_approx,
     eval_pbr_split,
@@ -105,6 +108,7 @@ struct LitVsOut {
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
     @location(4) object_p: vec3f,
+    @location(5) @interpolate(flat) lod: u32,
 }
 
 struct LitFsIn {
@@ -114,6 +118,7 @@ struct LitFsIn {
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
     @location(4) object_p: vec3f,
+    @location(5) @interpolate(flat) lod: u32,
 }
 
 // Pool offsets are stable across culling passes, unlike compacted draw slots.
@@ -126,7 +131,7 @@ fn cluster_debug(key: u32, n: vec3f) -> vec4f {
 }
 
 @vertex fn vertex(i: Input) -> LitVsOut {
-    let inst = instances[i.row];
+    let inst = instances[instance_row(i.row)];
     let p4 = vec4f(i.p, 1.0);
     let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     let x = cross(inst.b.xyz, inst.c.xyz);
@@ -134,7 +139,7 @@ fn cluster_debug(key: u32, n: vec3f) -> vec4f {
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
     let base = select(inst.base, vec4f(1.0, 0.0, 0.0, 0.0), frame.flags.z == DEBUG_GEOMETRY_CLUSTERS);
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz, lod_code(i.row, 0u));
 }
 
 @vertex fn vertex_virtual(@builtin(vertex_index) vid: u32) -> LitVsOut {
@@ -169,7 +174,7 @@ fn cluster_debug(key: u32, n: vec3f) -> vec4f {
         vp = vec3f(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
         vn = vec3f(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
-    let inst = instances[vis.x];
+    let inst = instances[instance_row(vis.x)];
     let p4 = vec4f(vp, 1.0);
     let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     let x = cross(inst.b.xyz, inst.c.xyz);
@@ -177,7 +182,7 @@ fn cluster_debug(key: u32, n: vec3f) -> vec4f {
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
     let base = select(inst.base, vec4f(f32((vis.y & 0x3FFFFFFFu) + 2u), 0.0, 0.0, 0.0), frame.flags.z == DEBUG_GEOMETRY_CLUSTERS);
-    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz);
+    return LitVsOut(frame.clip * vec4f(world, 1.0), world, n, base, inst.glow, p4.xyz, lod_code(vis.x, vis.w));
 }
 
 fn select_cascade(view_depth: f32, count: u32) -> u32 {
@@ -393,10 +398,12 @@ struct Surface {
 }
 
 @fragment fn fragment(i: LitFsIn) -> @location(0) vec4f {
+    let ng = cross(dpdx(i.p), dpdy(i.p));
+    if !lod_visible(i.clip.xy, i.lod) { discard; }
     if frame.flags.z == DEBUG_GEOMETRY_CLUSTERS {
         return cluster_debug(u32(i.base.x), normalize(i.n));
     }
-    return shade(Surface(i.object_p, i.p, i.n, cross(dpdx(i.p), dpdy(i.p)), i.base, i.glow, i.clip.xy));
+    return shade(Surface(i.object_p, i.p, i.n, ng, i.base, i.glow, i.clip.xy));
 }
 
 // All lighting of one surface point: sun with cascaded and contact shadows,

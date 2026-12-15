@@ -383,6 +383,7 @@ impl GeometryPool {
             owner: Arc::downgrade(&geometry.0),
             dag: Arc::clone(dag),
             residency_offset: res_off as u32,
+            group_offset: slot.dag_group_offset,
             groups: group_allocs,
             changed_frame: self.streamer.frame_counter,
         });
@@ -628,6 +629,15 @@ impl GeometryPool {
                                 .resident_bytes
                                 .saturating_add(alloc.payload_bytes);
                             uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
+                            // Non-root group word 7 is the admission frame. Eager pages
+                            // start at full coverage (0); the root uses it for max error.
+                            let base = u64::from(self.streamer.assets[ai].group_offset);
+                            let word = base + gid as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
+                            queue.write_buffer(
+                                &self.dag_hierarchy,
+                                word * 16 + 28,
+                                bytemuck::bytes_of(&(self.streamer.frame_counter as u32)),
+                            );
                             self.streamer.assets[ai].groups[gid] = alloc;
                             self.streamer.assets[ai].changed_frame = self.streamer.frame_counter;
                             let g = &dag.groups[gid];

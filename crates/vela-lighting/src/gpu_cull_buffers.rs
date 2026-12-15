@@ -89,6 +89,8 @@ pub struct GpuClusterPoolRef<'a> {
     pub instances: &'a w::Buffer,
     pub instances_generation: u64,
     pub frame_stamp: u32,
+    /// Full rolling frame clock, independent of the 15-bit request stamp.
+    pub frame_counter: u32,
 }
 
 /// Per-view Stage 3/4 DAG jobs uploaded to [`crate::gpu_cull_dag::prepare_dag_slot`].
@@ -100,6 +102,7 @@ pub struct GpuDagJobsRef<'a> {
     pub total_groups: u32,
     pub max_cut_clusters: u32,
     pub max_cut_tris: u32,
+    pub lod_fade: f32,
 }
 
 /// Per-view clustered instance jobs uploaded to the GPU culler.

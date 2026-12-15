@@ -284,8 +284,8 @@ pub fn prepare_dag_slot(
     let tile_reject_info = [
         slot.dag_cand_cap + slot.dag_reject_cap,
         slot.dag_tile_reject_cap,
-        0,
-        0,
+        jobs.lod_fade.to_bits(),
+        pool.frame_counter,
     ];
 
     let early_params = DagCullParams {

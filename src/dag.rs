@@ -277,6 +277,17 @@ impl ClusterDag {
     /// per-group error threshold across the instance lies within `[min_error, max_error]`.
     #[inline]
     pub fn upper_bound_cut(&self, min_error: f32, max_error: f32, immediate: bool) -> (u32, u32) {
+        let (clusters, triangles) = self.upper_bound_band(min_error, max_error, immediate);
+        (
+            clusters.min(self.leaf_clusters.max(1)),
+            triangles.min(self.leaf_triangles.max(1)),
+        )
+    }
+
+    /// Union of all candidate cuts, without the single-cut leaf cap. During
+    /// a crossfade both sides (and newly admitted ancestors) may be submitted.
+    #[inline]
+    pub fn upper_bound_band(&self, min_error: f32, max_error: f32, immediate: bool) -> (u32, u32) {
         if self.groups.is_empty() {
             return (1, 1);
         }
@@ -301,11 +312,10 @@ impl ClusterDag {
                 }
             }
         }
-        let max_c = self.leaf_clusters.max(1);
-        let max_t = self.leaf_triangles.max(1);
-        let c = self.cut_band_clusters[lo][hi].min(max_c).max(1);
-        let t = self.cut_band_tris[lo][hi].min(max_t).max(1);
-        (c, t)
+        (
+            self.cut_band_clusters[lo][hi].max(1),
+            self.cut_band_tris[lo][hi].max(1),
+        )
     }
 
     /// Byte size of one streaming group's GPU payload (`clusters + vert_words + local_tris`).

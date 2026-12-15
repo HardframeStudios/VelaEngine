@@ -35,23 +35,24 @@ struct Fragment {
     @location(1) n: vec3f,
     @location(2) @interpolate(flat) base: vec4f,
     @location(3) @interpolate(flat) glow: vec4f,
+    @location(4) @interpolate(flat) draw: u32,
 }
 fn world(i: Input, inst: Instance) -> vec3f {
     let p = vec4f(i.p, 1.0);
     return vec3f(dot(inst.a,p), dot(inst.b,p), dot(inst.c,p));
 }
 @vertex fn depth(i: Input) -> @builtin(position) vec4f {
-    return frame.shadow * vec4f(world(i, instances[i.row]), 1.0);
+    return frame.shadow * vec4f(world(i, instances[i.row & 0x03ffffffu]), 1.0);
 }
 @vertex fn vertex(i: Input) -> Fragment {
-    let inst = instances[i.row];
+    let inst = instances[i.row & 0x03ffffffu];
     let p = world(i, inst);
     // Rows of the cofactor matrix; the sign also handles reflected transforms.
     let x = cross(inst.b.xyz, inst.c.xyz);
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x,i.n),dot(y,i.n),dot(z,i.n))) * sign(dot(x,inst.a.xyz));
-    return Fragment(frame.clip * vec4f(p,1.0), p, n, inst.base, inst.glow);
+    return Fragment(frame.clip * vec4f(p,1.0), p, n, inst.base, inst.glow, i.row);
 }
 fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     // radiance.w enables shadows; sky.w stores world shadow texel scale per light clip w.
@@ -76,6 +77,13 @@ fn visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     let v = normalize(select(frame.eye.xyz - i.p, frame.parallel.xyz, frame.parallel.w > 0.0));
     let front = normalize(i.n);
     let raw_ng = cross(dpdx(i.p), dpdy(i.p));
+    // Same complementary ranks as the lighting visibility prepass.
+    let split = (i.draw >> 26u) & 31u;
+    if split != 0u {
+        let p = i.clip.xy + vec2f(5.588238 * f32(i.draw & 255u));
+        let rank = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+        if (rank * 32.0 < f32(split)) != ((i.draw >> 31u) != 0u) { discard; }
+    }
     let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
     let flip = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
     let n = select(front, -front, flip);

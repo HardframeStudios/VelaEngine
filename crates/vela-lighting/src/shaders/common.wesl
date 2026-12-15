@@ -11,6 +11,34 @@ public fn spatial_noise(pixel: vec2f, frame_phase: f32) -> f32 {
     return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 }
 
+// Low 26 bits address the retained instance, independent of the LOD draw.
+public fn instance_row(draw: u32) -> u32 {
+    return draw & 0x03ffffffu;
+}
+
+// Mesh split in bits 0..5, DAG exclusions in bits 8..23. Use the same
+// stationary rank on every triangle of an instance, never the draw slot.
+public fn lod_code(draw: u32, cluster_flags: u32) -> u32 {
+    let mask = (draw >> 26u) | ((cluster_flags >> 9u) << 8u);
+    return select(0u, mask | (draw << 24u), mask != 0u);
+}
+
+public fn lod_visible(pixel: vec2f, code: u32) -> bool {
+    if code == 0u { return true; }
+    let seed = f32(code >> 24u);
+    let split = code & 31u;
+    if split != 0u {
+        let low = spatial_noise(pixel, seed) * 32.0 < f32(split);
+        if low != ((code & 32u) != 0u) { return false; }
+    }
+    // A second rank lets an authored transition contain a virtual one.
+    if (code & 0x00ffff00u) != 0u {
+        let rank = u32(spatial_noise(pixel.yx, seed) * 255.0);
+        return rank >= ((code >> 8u) & 255u) && rank < 255u - ((code >> 16u) & 255u);
+    }
+    return true;
+}
+
 // Fast polynomial arccos over [-1, 1] (~9.0e-3 rad peak error).
 public fn acos_fast(in_x: f32) -> f32 {
     let x = clamp(in_x, -1.0, 1.0);

@@ -1106,6 +1106,68 @@ fn clustered_csm_shadows_match_unclustered_shadows() -> Result<()> {
 
 #[cfg(feature = "lighting")]
 #[test]
+fn lod_masks_partition_depth_and_reverse_without_history() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_HDR, gpu::Occlusion};
+    let Some(adapter) = adapter() else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (tex, view) = offscreen_target(&device, format, 128, 64);
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 64, 256);
+    pipe.renderer.occlusion = Some(Occlusion::new(&device));
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x102838);
+    let cam = scene
+        .add("camera")
+        .at(0., 0., 4.)
+        .with(Camera::orthographic(4., 0.1, 10.))
+        .id();
+    // Two perpendicular bars: the middle must never reveal the background;
+    // each arm should be half-covered at the error threshold.
+    let fine = Geometry::box_geometry(3., 1., 0.2)?.virtualized(64)?;
+    let coarse = Geometry::box_geometry(1., 3., 0.2)?.clustered(64)?;
+    let mut im = InstancedMesh::new(fine, Vec3::ONE, 1);
+    im.mesh.add_level(coarse, 4. / 64.)?;
+    scene.add("cross").with(im);
+    for hdr in [true, false] {
+        pipe.settings.set_stage(STAGE_HDR, hdr);
+        let mut midpoint = None;
+        for error in [0.8, 1., 1.2, 1.] {
+            scene
+                .get_mut::<Camera>(cam)
+                .context("missing camera")?
+                .lod_pixels = error;
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            let frame = read_pixels(&device, &queue, &tex)?;
+            let pixels = frame.as_chunks::<4>().0;
+            let occupied = |x: usize, y: usize| pixels[y * 128 + x] != pixels[0];
+            let count = |x, y| {
+                (y..y + 12)
+                    .map(|j| (x..x + 12).filter(|&i| occupied(i, j)).count())
+                    .sum::<usize>()
+            };
+            assert_eq!(count(58, 26), 144);
+            let arms = [count(74, 26), count(58, 42)];
+            if error == 1. {
+                assert!(arms.iter().all(|n| (55..90).contains(n)), "{arms:?}");
+                assert_eq!(pipe.list.stats().fading, 1);
+                assert_eq!(pipe.list.rows(), &[0, 0]);
+                if let Some(previous) = &midpoint {
+                    assert!(previous == &frame);
+                }
+                midpoint = Some(frame);
+            } else {
+                assert_eq!(arms, if error < 1. { [144, 0] } else { [0, 144] });
+                assert!(pipe.list.lod_rows.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
 fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<()> {
     use vela::lighting::{LightingPipeline, gpu::Occlusion};
     let Some(adapter) = adapter() else {
@@ -1157,8 +1219,12 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
         (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
         (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
         (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
+        // At 2400 m the first refinement projects to 1.11 px: root and
+        // both children contribute. At 3400 m (0.77 px) only the root does.
         (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
         (Vec3::new(0.0, 500.0, 2400.0), -0.20_f32),
+        (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
+        (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
     ];
 
     let mut close_cands = 0u32;
@@ -1193,13 +1259,16 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
                 close_cands = stats.candidates;
             }
             if idx == 5 {
+                assert_eq!(stats.candidates, 3, "the two cuts must overlap");
+            }
+            if idx == 7 {
                 far_cands = stats.candidates;
             }
         }
     }
     if culled.supports_gpu_cull() {
         assert!(
-            far_cands <= 2 && far_cands < close_cands,
+            far_cands == 1 && far_cands < close_cands,
             "distant DAG view must collapse to root shortcut (close={close_cands}, far={far_cands})"
         );
     }

@@ -4,6 +4,9 @@
 // full geometry rasterization pass while preserving exact indexed vertex cache hits.
 
 import package::common::{
+    instance_row,
+    lod_code,
+    lod_visible,
     pack_oct_normal,
     unpack_oct_normal,
 };
@@ -40,6 +43,7 @@ struct PrepassVsOut {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
     @location(2) @interpolate(flat) vis_meta: u32,
+    @location(3) @interpolate(flat) lod: u32,
 }
 
 struct PrepassFsIn {
@@ -47,10 +51,11 @@ struct PrepassFsIn {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
     @location(2) @interpolate(flat) vis_meta: u32,
+    @location(3) @interpolate(flat) lod: u32,
 }
 
 @vertex fn prepass_vs(i: Input) -> PrepassVsOut {
-    let inst = instances[i.row];
+    let inst = instances[instance_row(i.row)];
     let p4 = vec4f(i.p, 1.0);
     let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     let x = cross(inst.b.xyz, inst.c.xyz);
@@ -59,8 +64,8 @@ struct PrepassFsIn {
     let n = normalize(vec3f(dot(x, i.n), dot(y, i.n), dot(z, i.n))) * sign(dot(x, inst.a.xyz));
     // Geometry debug replaces the row payload with 1 for whole meshes or
     // vertex pool offset + 2 for clusters. The contact flag stays intact.
-    let vis_meta = select(i.row + 1u, 1u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
-    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
+    let vis_meta = select(instance_row(i.row) + 1u, 1u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta, lod_code(i.row, 0u));
 }
 
 @vertex fn prepass_vs_virtual(@builtin(vertex_index) vid: u32) -> PrepassVsOut {
@@ -88,15 +93,15 @@ struct PrepassFsIn {
         vp = vec3f(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
         vn = vec3f(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
-    let inst = instances[vis.x];
+    let inst = instances[instance_row(vis.x)];
     let p4 = vec4f(vp, 1.0);
     let world = vec3f(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
     let x = cross(inst.b.xyz, inst.c.xyz);
     let y = cross(inst.c.xyz, inst.a.xyz);
     let z = cross(inst.a.xyz, inst.b.xyz);
     let n = normalize(vec3f(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    let vis_meta = select(vis.x + 1u, (vis.y & 0x3FFFFFFFu) + 2u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
-    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta);
+    let vis_meta = select(instance_row(vis.x) + 1u, (vis.y & 0x3FFFFFFFu) + 2u, prepass.eye.w == 9.0) | select(0u, 0x80000000u, inst.glow.w >= 0.0);
+    return PrepassVsOut(prepass.clip * vec4f(world, 1.0), world, n, vis_meta, lod_code(vis.x, vis.w));
 }
 
 @fragment fn prepass_fs(i: PrepassFsIn) -> @location(0) vec2u {
@@ -106,5 +111,6 @@ struct PrepassFsIn {
     let ng = select(raw_ng, -raw_ng, dot(raw_ng, v) < 0.0);
     let flip_n = select(dot(front, v) < 0.0, dot(front, ng) < 0.0, dot(ng, ng) > 1e-20);
     let n = select(front, -front, flip_n);
+    if !lod_visible(i.clip.xy, i.lod) { discard; }
     return vec2u(i.vis_meta, pack_oct_normal(n));
 }

@@ -3,6 +3,8 @@
 // error cuts, 32-bit `atomicMax` streaming residency with crack-free coarse fallback,
 // single-sided normal-cone backface culling, and two-phase 1-RCP Mara-McGuire Hi-Z.
 
+import package::common::instance_row;
+
 struct DagCullParams {
     clip: mat4x4f,
     hiz_clip: mat4x4f,
@@ -21,7 +23,7 @@ struct DagCullParams {
     state: vec4u,
     // (frame_stamp, max_cand_groups, max_reject_clusters, reject_offset)
     stream_info: vec4u,
-    // (reject_tile_offset, max_reject_tiles, 0, 0)
+    // (reject_tile_offset, max_reject_tiles, fade_width_bits, frame_counter)
     tile_reject_info: vec4u,
 }
 
@@ -159,6 +161,36 @@ fn group_refines(inst: Instance, stretch: f32, local_sphere: vec4f, obj_error: f
     let d2 = dot(diff, diff);
     let limit = scaled_err + wr;
     return d2 < limit * limit;
+}
+
+// A group takes the lowest N of 255 pixel ranks from its parent. A
+// cluster owns [generating_group_rank, storage_group_rank), so adjacent
+// cuts partition the image even when several levels overlap. The same
+// function is evaluated on both sides of each group boundary.
+fn group_rank(inst: Instance, stretch: f32, sphere: vec4f, error: f32, admitted: u32) -> u32 {
+    let width = bitcast<f32>(params.tile_reject_info.z);
+    // Fade on the fine side of the demand threshold. Beyond it the root
+    // shortcut and tile rejection remain valid and request no extra pages.
+    if !group_refines(inst, stretch, sphere, error) { return 0u; }
+    if width == 0.0 { return 255u; }
+    var rank = 255u;
+    let full = 1.0 + 2.0 * width;
+    if !group_refines(inst, stretch, sphere, error / full) {
+        var d = 1.0;
+        if params.hiz_near_ortho.w < 0.5 {
+            let center = transform_point(inst, sphere.xyz);
+            d = max(params.hiz_near_ortho.z, distance(center, params.eye_lod.xyz) - sphere.w * stretch);
+        }
+        let scaled = error * stretch * params.eye_lod.w;
+        rank = u32(round(255.0 * smoothstep(1.0, full, scaled / d)));
+    }
+    // Only budgeted non-root pages have timestamps. Admission is top-down,
+    // so no child can take coverage before its parents have gained it.
+    let age = params.tile_reject_info.w - admitted;
+    if admitted != 0u && age < 8u {
+        rank = min(rank, u32(round(255.0 * smoothstep(0.0, 8.0, f32(age + 1u)))));
+    }
+    return rank;
 }
 
 // Exact local-space conservative single-sided normal-cone backface test (0 divisions, 0 sqrt).
@@ -328,7 +360,7 @@ fn cull_dag_tiles(@builtin(global_invocation_id) id: vec3u) {
     let job1 = jobs[j * 2u + 1u];
     let prev_prefix = job0.w - job0.z;
     let local_tile = tid - prev_prefix;
-    let inst = instances[job0.x];
+    let inst = instances[instance_row(job0.x)];
     let stretch = instance_stretch(inst);
 
     // O(1) 1-cluster low-detail root shortcut: if no group below root refines, enqueue ONLY group 0!
@@ -403,9 +435,13 @@ fn prepare_dag_groups() {
 
 @compute @workgroup_size(64)
 fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
-    let g_slot = id.x >> 3u;
-    let lane = id.x & 7u;
-    let total_groups = min(atomicLoad(&ctrl[27]), params.stream_info.y);
+    cut_group(id.x, false);
+}
+
+fn cut_group(invocation: u32, late: bool) {
+    let g_slot = invocation >> 3u;
+    let lane = invocation & 7u;
+    let total_groups = min(atomicLoad(&ctrl[select(27u, 43u, late)]), params.stream_info.y);
     if g_slot >= total_groups {
         return;
     }
@@ -414,7 +450,7 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
     let local_gid = item.y;
     let job0 = jobs[j * 2u];
     let job1 = jobs[j * 2u + 1u];
-    let inst = instances[job0.x];
+    let inst = instances[instance_row(job0.x)];
     let stretch = instance_stretch(inst);
 
     let g_base = job1.x + local_gid * 2u;
@@ -424,9 +460,10 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
     let g_err = bitcast<f32>(gw1.x);
     let g_clusters = gw1.y;
 
-    let refines = (local_gid == 0u) || group_refines(inst, stretch, g_sphere, g_err);
-    if !refines {
-        return;
+    var high = 255u;
+    if local_gid != 0u {
+        high = group_rank(inst, stretch, g_sphere, g_err, gw1.w);
+        if high == 0u { return; }
     }
 
     let res_idx = job1.y + local_gid;
@@ -451,6 +488,7 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
     for (var c_lane = lane; c_lane < g_clusters; c_lane = c_lane + 8u) {
         let c_idx = c_pool_base + c_lane;
         let cmeta = cluster_meta[c_idx];
+        var low = 0u;
         let child_gid = cmeta.group_id;
         if child_gid != 0xFFFFFFFFu {
             let cg_base = job1.x + child_gid * 2u;
@@ -458,22 +496,23 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
             let cgw1 = dag_hierarchy[cg_base + 1u];
             let cg_sphere = bitcast<vec4f>(cgw0);
             let cg_err = bitcast<f32>(cgw1.x);
-            if group_refines(inst, stretch, cg_sphere, cg_err) {
+            let child_rank = group_rank(inst, stretch, cg_sphere, cg_err, cgw1.w);
+            if child_rank > 0u {
                 let child_res_idx = job1.y + child_gid;
                 let child_res = atomicLoad(&group_residency[child_res_idx]);
                 if (child_res & 0x80000000u) != 0u {
                     if (child_res & 1u) == 0u {
                         atomicOr(&group_residency[child_res_idx], 1u);
                     }
-                    // Finer generating group is resident and refines -> skip coarser cluster.
-                    continue;
+                    low = child_rank;
+                    if low >= high { continue; }
+                } else {
+                    // Without a resident child the parent keeps its entire interval.
+                    request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
                 }
-                // Finer group needed but not yet resident: request it and draw `cmeta` crack-free!
-                request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
             }
         }
-
-        // Exact watertight cut cluster! Run local frustum, backface cone, and Early Hi-Z tests.
+        let coverage = (low << 9u) | ((255u - high) << 17u);
         let hxy = unpack2x16float(cmeta.half_xy_f16);
         let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
         if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {
@@ -486,29 +525,32 @@ fn cut_and_cull_dag_groups(@builtin(global_invocation_id) id: vec3u) {
         if record_stats {
             atomicAdd(&ctrl[38], 1u);
         }
-        if test_hiz && prev_valid {
-            let wr = cmeta.center_radius.w * stretch;
-            if hidden_sphere_hiz(wc, wr) {
-                let rslot = atomicAdd(&ctrl[31], 1u);
-                if rslot < params.stream_info.z {
-                    let row_ds = job0.x | select(0u, 0x80000000u, double_sided);
-                    work_queues[params.stream_info.w + rslot] = vec2u(c_idx, row_ds);
+        // A partial interval cannot fit in a compact reject pair. Rasterize
+        // it now instead of risking a full-coverage redraw in the late pass.
+        if late || (test_hiz && prev_valid && coverage == 0u) {
+            if hidden_sphere_hiz(wc, cmeta.center_radius.w * stretch) {
+                if !late {
+                    let rslot = atomicAdd(&ctrl[31], 1u);
+                    if rslot < params.stream_info.z {
+                        let cluster_ds = c_idx | select(0u, 0x80000000u, double_sided);
+                        work_queues[params.stream_info.w + rslot] = vec2u(cluster_ds, job0.x);
+                    }
                 }
                 continue;
             }
         }
-        let vslot = atomicAdd(&ctrl[14], 1u);
+        let vslot = atomicAdd(&ctrl[select(14u, 26u, late)], 1u);
         if vslot < params.state.w {
             let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
             vis_clusters[vslot] = vec4u(
                 job0.x,
                 cmeta.vert_offset,
                 cmeta.tri_offset,
-                tris | select(0u, 256u, double_sided),
+                tris | select(0u, 256u, double_sided) | coverage,
             );
         }
         if record_stats {
-            atomicAdd(&ctrl[36], 1u);
+            atomicAdd(&ctrl[select(36u, 37u, late)], 1u);
         }
     }
 }
@@ -553,7 +595,7 @@ fn cull_dag_tiles_late(@builtin(global_invocation_id) id: vec3u) {
     let j = item.x;
     let local_tile = item.y;
     let job0 = jobs[j * 2u];
-    let inst = instances[job0.x];
+    let inst = instances[instance_row(job0.x)];
     let stretch = instance_stretch(inst);
     let base = job0.y + local_tile * 4u;
     let tile_sphere = bitcast<vec4f>(dag_hierarchy[base]);
@@ -589,101 +631,7 @@ fn prepare_dag_late_groups() {
 
 @compute @workgroup_size(64)
 fn cut_and_cull_dag_groups_late(@builtin(global_invocation_id) id: vec3u) {
-    let g_slot = id.x >> 3u;
-    let lane = id.x & 7u;
-    let total_groups = min(atomicLoad(&ctrl[43]), params.stream_info.y);
-    if g_slot >= total_groups {
-        return;
-    }
-    let item = work_queues[g_slot];
-    let j = item.x;
-    let local_gid = item.y;
-    let job0 = jobs[j * 2u];
-    let job1 = jobs[j * 2u + 1u];
-    let inst = instances[job0.x];
-    let stretch = instance_stretch(inst);
-
-    let g_base = job1.x + local_gid * 2u;
-    let gw0 = dag_hierarchy[g_base];
-    let gw1 = dag_hierarchy[g_base + 1u];
-    let g_sphere = bitcast<vec4f>(gw0);
-    let g_err = bitcast<f32>(gw1.x);
-    let g_clusters = gw1.y;
-
-    let refines = (local_gid == 0u) || group_refines(inst, stretch, g_sphere, g_err);
-    if !refines {
-        return;
-    }
-
-    let res_idx = job1.y + local_gid;
-    let res = atomicLoad(&group_residency[res_idx]);
-    if (res & 0x80000000u) == 0u {
-        if lane == 0u {
-            request_group_stream(res_idx, inst, stretch, g_sphere, g_err);
-        }
-        return;
-    }
-    if lane == 0u && (res & 1u) == 0u {
-        atomicOr(&group_residency[res_idx], 1u);
-    }
-
-    let c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
-    let double_sided = (job1.w & 1u) != 0u;
-    let record_stats = (params.state.z & 4u) != 0u;
-
-    for (var c_lane = lane; c_lane < g_clusters; c_lane = c_lane + 8u) {
-        let c_idx = c_pool_base + c_lane;
-        let cmeta = cluster_meta[c_idx];
-        let child_gid = cmeta.group_id;
-        if child_gid != 0xFFFFFFFFu {
-            let cg_base = job1.x + child_gid * 2u;
-            let cgw0 = dag_hierarchy[cg_base];
-            let cgw1 = dag_hierarchy[cg_base + 1u];
-            let cg_sphere = bitcast<vec4f>(cgw0);
-            let cg_err = bitcast<f32>(cgw1.x);
-            if group_refines(inst, stretch, cg_sphere, cg_err) {
-                let child_res_idx = job1.y + child_gid;
-                let child_res = atomicLoad(&group_residency[child_res_idx]);
-                if (child_res & 0x80000000u) != 0u {
-                    if (child_res & 1u) == 0u {
-                        atomicOr(&group_residency[child_res_idx], 1u);
-                    }
-                    continue;
-                }
-                request_group_stream(child_res_idx, inst, stretch, cg_sphere, cg_err);
-            }
-        }
-
-        let hxy = unpack2x16float(cmeta.half_xy_f16);
-        let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
-        if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {
-            continue;
-        }
-        let wc = transform_point(inst, cmeta.center_radius.xyz);
-        if !double_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone) {
-            continue;
-        }
-        if record_stats {
-            atomicAdd(&ctrl[38], 1u);
-        }
-        let wr = cmeta.center_radius.w * stretch;
-        if hidden_sphere_hiz(wc, wr) {
-            continue;
-        }
-        let vslot = atomicAdd(&ctrl[26], 1u);
-        if vslot < params.state.w {
-            let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
-            vis_clusters[vslot] = vec4u(
-                job0.x,
-                cmeta.vert_offset,
-                cmeta.tri_offset,
-                tris | select(0u, 256u, double_sided),
-            );
-        }
-        if record_stats {
-            atomicAdd(&ctrl[37], 1u);
-        }
-    }
+    cut_group(id.x, true);
 }
 
 @compute @workgroup_size(64)
@@ -694,10 +642,10 @@ fn cull_dag_late(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let item = work_queues[params.stream_info.w + r];
-    let cmeta = cluster_meta[item.x];
-    let inst_row = item.y & 0x7FFFFFFFu;
-    let double_sided = (item.y & 0x80000000u) != 0u;
-    let inst = instances[inst_row];
+    let cmeta = cluster_meta[item.x & 0x7fffffffu];
+    let inst_row = item.y;
+    let double_sided = (item.x & 0x80000000u) != 0u;
+    let inst = instances[instance_row(inst_row)];
     let stretch = instance_stretch(inst);
     let wc = transform_point(inst, cmeta.center_radius.xyz);
     let wr = cmeta.center_radius.w * stretch;

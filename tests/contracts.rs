@@ -145,6 +145,53 @@ fn snapshot_culling_lod_and_exact_picking() -> anyhow::Result<()> {
 }
 
 #[test]
+fn lod_bands_keep_one_object_and_at_most_two_adjacent_draws() -> anyhow::Result<()> {
+    use vela::view::lod::{DEFAULT_FADE, FADE_STEPS, ROW_BITS, blend_lod};
+    let fine = Geometry::box_geometry(1., 1., 1.)?;
+    let mid = Geometry::box_geometry(0.9, 0.9, 0.9)?;
+    let coarse = Geometry::box_geometry(0.8, 0.8, 0.8)?;
+    let mesh = Mesh::new(fine.clone(), Vec3::ONE)
+        .with_lod(mid.clone(), 0.125)?
+        .with_lod(coarse.clone(), 0.13)?;
+    let gap = blend_lod(&mesh, 0.1275, 0.5);
+    assert_eq!(gap.first.key(), mid.key());
+    assert!(gap.second.is_none());
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(90., 0.1, 200.))
+        .id();
+    let distance = 2. * (mesh.radius() + 0.125 * 256.);
+    let target = scene
+        .add("target")
+        .at(0., 0., -distance)
+        .scale(Vec3::splat(2.))
+        .with(mesh)
+        .id();
+    let mut list = RenderList {
+        lod_fade: DEFAULT_FADE,
+        ..RenderList::new()
+    };
+    list.capture(&mut scene, camera, 512, 512)?;
+    assert_eq!(list.objects, [target, target]);
+    assert_eq!(list.stats().culled, 0);
+    assert_eq!(list.stats().fading, 1);
+    assert_eq!(list.lod_rows[0] >> ROW_BITS, u32::from(FADE_STEPS / 2));
+    assert_eq!(list.lod_rows[0] ^ list.lod_rows[1], 1 << 31);
+    list.extract_casters(&scene, camera, 512, 512)?;
+    assert_eq!(list.objects, [target]);
+    assert!(list.lod_rows.is_empty());
+    scene
+        .get_mut::<Camera>(camera)
+        .context("camera")?
+        .lod_pixels = 0.;
+    list.capture(&mut scene, camera, 512, 512)?;
+    assert_eq!(list.batches()[0].geometry.key(), fine.key());
+    assert_eq!(list.stats().fading, 0);
+    Ok(())
+}
+
+#[test]
 fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
     let mat = Material {
         color: Vec3::new(0.2, 0.6, 1.0),

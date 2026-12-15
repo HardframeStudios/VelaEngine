@@ -148,7 +148,10 @@ impl LightingPipeline {
             shadow_frame_parity: 0,
             draws: Default::default(),
             whole_batches: Vec::with_capacity(64),
-            list: RenderList::new(),
+            list: RenderList {
+                lod_fade: crate::view::lod::DEFAULT_FADE,
+                ..RenderList::new()
+            },
             extractor: SceneLightingExtractor::new(),
             settings: LightingSettings::default(),
             sun_radius: SunLight::default().source_radius,
@@ -385,6 +388,11 @@ impl LightingPipeline {
         let main_hint = crate::gpu::DagCameraHint {
             eye: main_eye,
             lod_scale: main_lod_scale,
+            lod_fade: if view.lod_pixels > 0. {
+                view.fade_width()
+            } else {
+                0.
+            },
             is_ortho: view.parallel().is_some(),
             immediate,
             instances: &view.table.instances,
@@ -462,6 +470,7 @@ impl LightingPipeline {
                 instances: &gpu.instances.buffer,
                 instances_generation: gpu.instances.generation,
                 frame_stamp: gpu.pool.streamer.frame_stamp,
+                frame_counter: gpu.pool.streamer.frame_counter as u32,
             };
             let pyr_ref = if occ_active {
                 self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
@@ -497,6 +506,7 @@ impl LightingPipeline {
                     pool: pool_ref,
                     jobs: gpu::GpuDagJobsRef {
                         jobs: &self.color.dag_jobs,
+                        lod_fade: main_hint.lod_fade,
                         total_tiles: self.color.total_dag_tiles,
                         total_groups: self.color.total_dag_groups,
                         max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),

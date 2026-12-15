@@ -5,6 +5,8 @@
 // Emits `(vis_slot << 9u) | local_v` indices so one `draw_indexed_indirect` call
 // hits the GPU hardware post-transform vertex cache (~0.65 VS invocations/tri).
 
+import package::common::instance_row;
+
 struct CompactParams {
     clip: mat4x4f,
     // xy = target width/height in pixels (or shadow map texels), zw = unused
@@ -104,7 +106,7 @@ fn compact_cluster_tris(
     workgroupBarrier();
 
     if in_range {
-        let inst = instances[vis.x];
+        let inst = instances[instance_row(vis.x)];
         let is_quant = (vis.y & 0x80000000u) != 0u;
         let qoff = vis.y & 0x7FFFFFFFu;
         var origin = vec3f(0.0);

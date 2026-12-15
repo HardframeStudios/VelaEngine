@@ -12,6 +12,8 @@ use crate::{
 use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::{collections::HashMap, fmt, ops::Range};
 
+#[path = "view_lod.rs"]
+pub mod lod;
 #[path = "view_table.rs"]
 pub mod table;
 pub use table::InstanceTable;
@@ -257,6 +259,8 @@ pub struct ViewStats {
     pub considered: usize,
     pub culled: usize,
     pub simplified: usize,
+    /// Visible objects drawing two levels in the current transition band.
+    pub fading: usize,
     pub triangles: u64,
     pub spheres_considered: usize,
     pub spheres_visible: usize,
@@ -290,6 +294,13 @@ pub struct RenderList {
     pub instances: Vec<Instance>,
     /// Mesh column row (and record of the GPU instance buffer) of every instance.
     pub rows: Vec<u32>,
+    /// GPU crossfade half-width relative to each LOD threshold (0 = hard cuts).
+    /// Leave zero for software rendering or exact single-level extraction.
+    pub lod_fade: f32,
+    /// Packed GPU draw rows, empty when no mesh is transitioning.
+    pub lod_rows: Vec<u32>,
+    /// Coverage and polarity in classification order, before batch placement.
+    pub lod_tags: Vec<u8>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
     pub cloud_batches: Vec<CloudBatch>,
@@ -559,6 +570,8 @@ impl RenderList {
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();
+        self.lod_rows.clear();
+        self.lod_tags.clear();
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
@@ -577,7 +590,14 @@ impl RenderList {
             self.stats.considered = considered;
             self.stats.refreshed = self.table.sync(scene);
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
-            self.visible.reserve(found);
+            let fading = self.table.any_lod && self.fade_width() > 0. && !casters_only;
+            if fading && found > u32::MAX as usize / 2 {
+                return Err(ViewError::TooManyInstances);
+            }
+            self.visible.reserve(if fading { found * 2 } else { found });
+            if fading {
+                self.lod_tags.reserve(found * 2);
+            }
             let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             let ctx = MeshExtractCtx {
                 worlds: &scene.graph.worlds,
@@ -600,6 +620,7 @@ impl RenderList {
                 self.classify_with_instanced(&ctx, meshes_col, instanced_col);
             }
             let mut offset = 0;
+            self.tails.clear();
             if self.partial.is_empty() {
                 for b in &mut self.batches {
                     let count = b.instances.end;
@@ -608,7 +629,7 @@ impl RenderList {
                     offset += count;
                 }
             } else {
-                self.tails.clear();
+                self.tails.reserve(self.batches.len());
                 for b in &mut self.batches {
                     let count = b.instances.end;
                     let whole = count - b.clustered;
@@ -618,7 +639,7 @@ impl RenderList {
                     offset += count;
                 }
             }
-            self.stats.culled = self.stats.considered - self.visible.len();
+            self.stats.culled = self.stats.considered - (self.visible.len() - self.stats.fading);
             if self.skip_cpu_instances {
                 self.instances.clear();
             } else {
@@ -627,7 +648,11 @@ impl RenderList {
             }
             self.objects.resize(self.visible.len(), camera);
             self.rows.resize(self.visible.len(), 0);
-            if self.partial.is_empty() {
+            if self.stats.fading > 0 {
+                self.lod_rows.resize(self.visible.len(), 0);
+                self.lod_tags.resize(self.visible.len(), 0);
+                self.place_with_clusters_instanced(meshes_col, camera);
+            } else if self.partial.is_empty() {
                 if self.table.instanced_meta.is_empty() {
                     if let Some(meshes) = meshes_col {
                         if self.skip_cpu_instances {
@@ -851,48 +876,13 @@ impl RenderList {
             if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
                 return;
             }
-            let g = match ctx.worlds.get(id.index()) {
-                Some(&model) if mesh.has_lod() && ctx.budget > 0. => {
-                    select_mesh_lod(ctx, mesh, model, self.table.bounds(row))
-                }
-                _ => mesh.geometry(),
-            };
-            let key = g.key();
-            if key != mesh.geometry().key() {
-                self.stats.simplified += 1;
-            }
-            // The memo also remembers whether the geometry has clusters, so a run
-            // of one geometry never touches its shared data.
-            let (batch, clustered) = if last.0 == key {
-                (last.1, last.2)
-            } else {
-                let batches = &mut self.batches;
-                let b = *self.groups.entry(key).or_insert_with(|| {
-                    batches.push(Batch {
-                        geometry: g.clone(),
-                        instances: 0..0,
-                        clustered: 0,
-                    });
-                    batches.len() - 1
-                });
-                last = (key, b, g.clusters().is_some());
-                (b, last.2)
-            };
-            if clustered && mesh.use_clusters {
-                if self.gpu_clusters {
-                    if let Some(clusters) = g.clusters() {
-                        self.stats.clusters += clusters.len();
-                    }
-                    self.partial.push(self.visible.len() as u32);
-                    self.batches[batch].clustered += 1;
-                } else if let Some(clusters) = g.clusters()
-                    && let Some(world) = ctx.worlds.get(id.index())
-                {
-                    self.classify_clusters(ctx, (clusters, world), row, batch);
-                }
-            }
-            self.batches[batch].instances.end += 1;
-            self.visible.push((batch, row));
+            self.classify_mesh(
+                ctx,
+                mesh,
+                ctx.worlds.get(id.index()).copied(),
+                row,
+                &mut last,
+            );
         });
         self.mask = mask;
     }

@@ -423,16 +423,12 @@ pub fn build_world_with(
                 cell: [x, z],
                 plants: Vec::with_capacity(patches + 46),
             };
-            for i in 0..TREES {
+            // Keep wind-animated rows adjacent. Interleaving static proxies
+            // would make the instance uploader coalesce them into dirty runs.
+            let mut kinds = [0; TREES];
+            for (i, slot) in kinds.iter_mut().enumerate() {
                 let kind = rng.next_u64() as usize % trees.len();
-                for grove in &mut plot.distant {
-                    grove.trees.push(std::array::from_fn(|part| {
-                        scene
-                            .add("distant tree")
-                            .with(proxies[kind][part].clone())
-                            .id()
-                    }));
-                }
+                *slot = kind;
                 let size = if i < 2 { 0.31 } else { 1. };
                 plot.add(
                     &mut scene,
@@ -442,6 +438,16 @@ pub fn build_world_with(
                     rng.range(0.006, 0.017),
                 );
                 stats.movable_meshes += trees[kind].len();
+            }
+            for grove in &mut plot.distant {
+                for kind in kinds {
+                    grove.trees.push(std::array::from_fn(|part| {
+                        scene
+                            .add("distant tree")
+                            .with(proxies[kind][part].clone())
+                            .id()
+                    }));
+                }
             }
             for i in 0..patches {
                 let grass = &grass_types[rng.next_u64() as usize % if i % 7 == 0 { 6 } else { 4 }];

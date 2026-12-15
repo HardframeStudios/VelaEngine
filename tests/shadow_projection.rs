@@ -128,14 +128,16 @@ fn static_padding_does_not_enlarge_the_movable_caster_list() -> Result<()> {
     scene.add("mover").at(1.06 * radius, 0., -3.).with(cube);
     view.capture(&mut scene, cam, 128, 64)?;
     extractor.extract(&scene, &view, sun, &settings, 128, 64);
-    assert_eq!(extractor.static_lists[0].caster_count(), 1);
+    // The mover is outside the live slice but inside the padded page, so the
+    // rebuild bakes it. A later in-page camera move must not pull it back.
+    assert_eq!(extractor.static_lists[0].caster_count(), 2);
     assert_eq!(extractor.movable_lists[0].caster_count(), 0);
     extractor.confirm_shadows_rendered(1);
     scene.transform_mut(cam)?.position.x = 0.1 * radius;
     view.capture(&mut scene, cam, 128, 64)?;
     extractor.extract(&scene, &view, sun, &settings, 128, 64);
     assert_eq!(extractor.cache_plan.hit_mask, 1);
-    assert_eq!(extractor.movable_lists[0].caster_count(), 1);
+    assert_eq!(extractor.movable_lists[0].caster_count(), 0);
     Ok(())
 }
 

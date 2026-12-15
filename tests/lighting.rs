@@ -488,9 +488,20 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert_eq!(extractor.telemetry.visible_local_lights, 1);
     extractor.confirm_shadows_rendered(1);
 
-    // Animate ONLY movable object -> static shadow count drops to 0 (4/4 cache hit).
+    // The bake lands in the page during that miss. The next still frame
+    // must not redraw the stationary caster.
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_hits_frame, 4);
+    assert_eq!(extractor.telemetry.static_shadow_instances, 0);
+    assert_eq!(extractor.telemetry.movable_shadow_instances, 0);
+
+    // Animating the baked caster invalidates the page and redraws it as movable.
     scene.transform_mut(movable_obj)?.position.x = 2.5;
     view.capture(&mut scene, cam, 640, 360)?;
+    extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
+    assert_eq!(extractor.telemetry.cache_misses_frame, 4);
+    assert!(extractor.telemetry.movable_shadow_instances > 0);
+    extractor.confirm_shadows_rendered(1);
     extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
     assert_eq!(extractor.telemetry.cache_hits_frame, 4);
     assert_eq!(extractor.telemetry.static_shadow_instances, 0);

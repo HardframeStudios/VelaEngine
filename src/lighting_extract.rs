@@ -132,6 +132,11 @@ pub struct SceneLightingExtractor {
     pub last_static_count: usize,
     pub initialized: bool,
     pub movable_rows: Vec<u32>,
+    /// Per-cascade bitsets of non-static casters drawn into that static page.
+    /// A set bit is omitted from the cascade's movable redraw until its pose changes.
+    pub settled_pages: [Vec<u64>; 4],
+    /// Scratch bitset of `InstanceTable::dirty` rows for [`Self::sync_settled_shadows`].
+    pub dirty_caster_bits: Vec<u64>,
     /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
     pub row_caster_meta: Vec<RowCasterMeta>,
     /// Used only when the view passed to `extract` does not mirror the scene.
@@ -194,6 +199,8 @@ pub struct SceneLightingExtractor {
     pub telemetry: LightingTelemetry,
 }
 
+include!("lighting_shadow_settle.rs");
+
 impl SceneLightingExtractor {
     pub fn new() -> Self {
         Self::default()
@@ -205,6 +212,8 @@ impl SceneLightingExtractor {
         #[cfg(feature = "shadow-cache")]
         self.shadow_cache.invalidate();
     }
+
+    lighting_shadow_settle_methods!();
 
     /// Confirm that static shadow rebuild passes were encoded into `target_generation`.
     pub fn confirm_shadows_rendered(&mut self, target_generation: u64) {
@@ -319,6 +328,7 @@ impl SceneLightingExtractor {
                     }
                 }
                 if rebuild_movables {
+                    self.drop_settled_shadows();
                     self.movable_rows.clear();
                     self.last_static_count = 0;
                     for (row, meta) in self.row_caster_meta.iter().enumerate() {
@@ -342,6 +352,7 @@ impl SceneLightingExtractor {
         let mut static_count = 0usize;
         let mut mutated = self.initialized
             && (scene_changed || removals_changed || origin_changed || mesh_changed);
+        self.drop_settled_shadows();
         self.movable_rows.clear();
         self.row_caster_meta.clear();
         if let Some(meshes) = meshes {
@@ -433,6 +444,7 @@ impl SceneLightingExtractor {
         table: &InstanceTable,
     ) {
         if !settings.stage_enabled(STAGE_CSM) {
+            self.drop_settled_shadows();
             self.cascades = None;
             self.movable_cascade_mask = 0;
             self.telemetry.active_cascades = 0;
@@ -440,6 +452,16 @@ impl SceneLightingExtractor {
             self.telemetry.movable_shadow_instances = 0;
             return;
         }
+        // A settle miss rebuilds the page so a caster that started moving cannot
+        // leave its old pose behind. Dirty rows stay on the movable pass;
+        // stationary rows are captured by whatever rebuild is already running.
+        let settle_miss = self.sync_settled_shadows(table);
+        let static_rev = if settle_miss {
+            self.static_revision = self.static_revision.wrapping_add(1);
+            self.static_revision
+        } else {
+            static_rev
+        };
 
         #[cfg(feature = "shadow-cache")]
         let mut set = csm::build_cascades(cam, sun.direction, &settings.csm);
@@ -569,6 +591,7 @@ impl SceneLightingExtractor {
                 };
                 let slabs = cascade_slabs(&cascade_bounds);
                 simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
+                let pages = &self.settled_pages;
                 let classify = |c: usize, movables: &mut CasterList| {
                     if slabs.active & (1 << c) == 0 {
                         return;
@@ -585,6 +608,13 @@ impl SceneLightingExtractor {
                             return;
                         }
                         let row = valid[idx] as usize;
+                        if pages
+                            .get(c)
+                            .and_then(|page| page.get(row >> 6))
+                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0)
+                        {
+                            return;
+                        }
                         let Some(mesh) = meshes.values.get(row) else {
                             return;
                         };
@@ -629,9 +659,10 @@ impl SceneLightingExtractor {
                     while mask != 0 {
                         let c = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        if c >= 2
+                        if (c >= 2
                             && min_far_texels > 0.0
-                            && max_h < 0.5 * min_far_texels * texels[c]
+                            && max_h < 0.5 * min_far_texels * texels[c])
+                            || self.page_settled(c, row)
                         {
                             continue;
                         }
@@ -642,6 +673,7 @@ impl SceneLightingExtractor {
         }
         // A rebuild uses a different, padded grid. Only miss lanes are
         // current-basis static pages; hits need neither culling nor drawing.
+        let dirty_bits = self.dirty_caster_bits.as_slice();
         for static_pass in [false, true] {
             let slabs = if static_pass {
                 if !caching_active || rebuild_static_mask == 0 {
@@ -712,12 +744,23 @@ impl SceneLightingExtractor {
                         };
                         &im.mesh
                     };
-                    if !mesh.cast_shadows || (caching_active && mesh.static_caster != static_pass) {
+                    let moving = dirty_bits
+                        .get(row >> 6)
+                        .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                    let baked = mesh.static_caster || (static_pass && row < base_rows && !moving);
+                    let already = caching_active
+                        && !static_pass
+                        && self
+                            .settled_pages
+                            .get(c)
+                            .and_then(|page| page.get(row >> 6))
+                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                    if already || !mesh.cast_shadows || (caching_active && baked != static_pass) {
                         return;
                     }
                     if !caching_active {
                         combined.push_caster(mesh, table, row, lod);
-                    } else if mesh.static_caster {
+                    } else if baked {
                         statics.push_caster(mesh, table, row, lod);
                     } else {
                         movables.push_caster(mesh, table, row, lod);
@@ -725,7 +768,6 @@ impl SceneLightingExtractor {
                 });
             }
         }
-
         let mut static_total = 0u32;
         let mut movable_total = 0u32;
         let mut movable_mask = 0u8;
@@ -733,6 +775,7 @@ impl SceneLightingExtractor {
             if caching_active {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
                     self.static_lists[i].finalize();
+                    self.remember_baked_page(i);
                     static_total += self.static_lists[i].caster_count();
                 }
                 self.movable_lists[i].finalize();

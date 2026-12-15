@@ -322,6 +322,7 @@ pub fn upload_dag_group(
     pool.scratch_meta.clear();
     let cs = g.first_cluster as usize;
     let ce = cs + g.cluster_count as usize;
+    pool.scratch_meta.reserve(ce - cs);
     for dc in &dag.clusters[cs..ce] {
         let [hx, hy, hz, _] =
             crate::simd::f32_to_f16_ceil_x4([dc.half[0], dc.half[1], dc.half[2], 0.0]);
@@ -338,7 +339,11 @@ pub fn upload_dag_group(
         pool.scratch_meta.push(GpuClusterMeta {
             center_radius: [dc.center[0], dc.center[1], dc.center[2], dc.radius],
             half_xy_f16: u32::from(hx) | (u32::from(hy) << 16),
-            half_z_tris_flags: u32::from(hz) | ((u32::from(dc.tri_count)).min(255) << 16),
+            half_z_tris_flags: GpuClusterMeta::pack_counts(
+                hz,
+                dc.tri_count.into(),
+                dc.vert_count.into(),
+            ),
             vert_offset: vert_off_u,
             tri_offset: tri_off_u,
             cone: dc.cone,

@@ -132,15 +132,16 @@ impl GeometryPool {
             return Ok(off);
         }
         let need = self.cluster_tri_len + count;
+        // Visibility records reserve the high bit of the triangle offset for sidedness.
+        let limit = (Self::storage_limit(device) / 4).min(1 << 31);
+        if need > limit {
+            self.ensure_overflow_slab(device);
+            return Err(BufferTooLarge {
+                required: need * 4,
+                limit: limit * 4,
+            });
+        }
         if need > self.cluster_tri_capacity {
-            let limit = Self::storage_limit(device) / 4;
-            if need > limit {
-                self.ensure_overflow_slab(device);
-                return Err(BufferTooLarge {
-                    required: need * 4,
-                    limit: limit * 4,
-                });
-            }
             let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
             let old = std::mem::replace(
                 &mut self.cluster_tris,

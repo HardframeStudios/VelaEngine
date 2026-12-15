@@ -28,7 +28,8 @@ pub struct GpuClusterMeta {
     pub center_radius: [f32; 4],
     /// Conservative ceil-rounded `f16` half-extents `(hx, hy)` packed via `pack2x16float`.
     pub half_xy_f16: u32,
-    /// `[0..15]`: ceil-rounded `f16` `hz`; `[16..23]`: `tri_count` (`1..=128`); `[24..31]`: flags.
+    /// Low half: ceil-rounded `f16` half depth. High half: dense meshlet counts
+    /// (`triangles - 1` in 7 bits, vertex count in 9 bits).
     pub half_z_tris_flags: u32,
     /// Offset into [`GeometryPool::cluster_verts`] (stores global pool vertex indices).
     pub vert_offset: u32,
@@ -45,6 +46,16 @@ pub struct GpuClusterMeta {
 }
 
 const _: () = assert!(size_of::<GpuClusterMeta>() == 48);
+
+impl GpuClusterMeta {
+    /// Both packers allocate local vertices on first use, so every index in
+    /// `0..vertices` is referenced. The GPU can transform that range directly.
+    pub fn pack_counts(hz: u16, triangles: u32, vertices: u32) -> u32 {
+        debug_assert!((1..=128).contains(&triangles));
+        debug_assert!((1..=384).contains(&vertices));
+        u32::from(hz) | ((triangles - 1) << 16) | (vertices << 23)
+    }
+}
 
 /// Sorted, coalescing range free-list `[start, len]` for sub-allocating pool slots without repacks.
 #[derive(Default, Clone, Debug)]
@@ -588,11 +599,14 @@ impl GeometryPool {
             for desc in &clusters.gpu_clusters {
                 let [hx, hy, hz, _] =
                     simd::f32_to_f16_ceil_x4([desc.half[0], desc.half[1], desc.half[2], 0.0]);
-                let tris = desc.tri_count.min(128);
                 self.scratch_meta.push(GpuClusterMeta {
                     center_radius: [desc.center[0], desc.center[1], desc.center[2], desc.radius],
                     half_xy_f16: u32::from(hx) | (u32::from(hy) << 16),
-                    half_z_tris_flags: u32::from(hz) | (tris << 16),
+                    half_z_tris_flags: GpuClusterMeta::pack_counts(
+                        hz,
+                        desc.tri_count,
+                        desc.vert_count,
+                    ),
                     vert_offset: cvo as u32 + desc.vert_offset,
                     tri_offset: cto as u32 + desc.tri_offset,
                     cone: desc.cone,

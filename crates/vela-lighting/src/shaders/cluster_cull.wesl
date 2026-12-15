@@ -45,7 +45,7 @@ struct GpuClusterMeta {
 @group(0) @binding(2) var<storage, read> cluster_meta: array<GpuClusterMeta>;
 // Each job: (packed_row, cluster_offset | (two_sided << 31), cluster_count, prefix_end).
 @group(0) @binding(3) var<storage, read> jobs: array<vec4u>;
-// Visible clusters emitted for this phase: (instance_row, vert_offset, tri_offset, tri_count).
+// Visible clusters: (packed row, vertex offset, triangle offset | sidedness, packed counts).
 @group(0) @binding(4) var<storage, read_write> vis_clusters: array<vec4u>;
 // Compact queue of Pass-0 HZB-occluded global cluster IDs for Pass 1.
 @group(0) @binding(5) var<storage, read_write> reject_clusters: array<u32>;
@@ -247,12 +247,12 @@ fn cull_clusters_early(@builtin(global_invocation_id) id: vec3u) {
 
     let vslot = atomicAdd(&ctrl[14], 1u);
     if vslot < params.state.w {
-        let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
+        let counts = cmeta.half_z_tris_flags >> 16u;
         vis_clusters[vslot] = vec4u(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset,
-            tris | select(0u, 256u, double_sided),
+            cmeta.tri_offset | select(0u, 0x80000000u, double_sided),
+            counts,
         );
     }
     if record_stats {
@@ -284,12 +284,12 @@ fn cull_clusters_late(@builtin(global_invocation_id) id: vec3u) {
 
     let vslot = atomicAdd(&ctrl[26], 1u);
     if vslot < params.state.w {
-        let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
+        let counts = cmeta.half_z_tris_flags >> 16u;
         vis_clusters[vslot] = vec4u(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset,
-            tris | select(0u, 256u, double_sided),
+            cmeta.tri_offset | select(0u, 0x80000000u, double_sided),
+            counts,
         );
     }
     if (params.state.z & 4u) != 0u {

@@ -513,7 +513,7 @@ fn cut_group(invocation: u32, late: bool) {
                 }
             }
         }
-        let coverage = (low << 9u) | ((255u - high) << 17u);
+        let coverage = (low << 16u) | ((255u - high) << 24u);
         let hxy = unpack2x16float(cmeta.half_xy_f16);
         let hz = unpack2x16float(cmeta.half_z_tris_flags & 0xFFFFu).x;
         if !box_in_frustum_local(inst, cmeta.center_radius.xyz, vec3f(hxy.x, hxy.y, hz)) {
@@ -542,12 +542,11 @@ fn cut_group(invocation: u32, late: bool) {
         }
         let vslot = atomicAdd(&ctrl[select(14u, 26u, late)], 1u);
         if vslot < params.state.w {
-            let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
             vis_clusters[vslot] = vec4u(
                 job0.x,
                 cmeta.vert_offset,
-                cmeta.tri_offset,
-                tris | select(0u, 256u, double_sided) | coverage,
+                cmeta.tri_offset | select(0u, 0x80000000u, double_sided),
+                (cmeta.half_z_tris_flags >> 16u) | coverage,
             );
         }
         if record_stats {
@@ -655,12 +654,11 @@ fn cull_dag_late(@builtin(global_invocation_id) id: vec3u) {
     }
     let vslot = atomicAdd(&ctrl[26], 1u);
     if vslot < params.state.w {
-        let tris = (cmeta.half_z_tris_flags >> 16u) & 255u;
         vis_clusters[vslot] = vec4u(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset,
-            tris | select(0u, 256u, double_sided),
+            cmeta.tri_offset | select(0u, 0x80000000u, double_sided),
+            cmeta.half_z_tris_flags >> 16u,
         );
     }
     if (params.state.z & 4u) != 0u {

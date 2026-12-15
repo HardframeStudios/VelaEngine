@@ -19,7 +19,7 @@ public fn instance_row(draw: u32) -> u32 {
 // Mesh split in bits 0..5, DAG exclusions in bits 8..23. Use the same
 // stationary rank on every triangle of an instance, never the draw slot.
 public fn lod_code(draw: u32, cluster_flags: u32) -> u32 {
-    let mask = (draw >> 26u) | ((cluster_flags >> 9u) << 8u);
+    let mask = (draw >> 26u) | ((cluster_flags >> 16u) << 8u);
     return select(0u, mask | (draw << 24u), mask != 0u);
 }
 

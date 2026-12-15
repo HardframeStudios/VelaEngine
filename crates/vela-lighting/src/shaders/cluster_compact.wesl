@@ -33,7 +33,6 @@ struct Instance {
 @group(0) @binding(7) var<storage, read_write> ctrl: array<atomic<u32>>;
 
 var<workgroup> wg_clip: array<vec4f, 384>;
-var<workgroup> wg_used: array<atomic<u32>, 12>;
 var<workgroup> wg_bits: array<atomic<u32>, 4>;
 var<workgroup> wg_base: u32;
 
@@ -67,13 +66,9 @@ fn compact_cluster_tris(
     let draw_idx_slot = select(8u, 20u, params.limits.y != 0u);
     let vis_slot = wg_id.y * 65535u + wg_id.x;
     let in_range = vis_slot < atomicLoad(&ctrl[vis_count_slot]);
-    if tid < 12u {
-        atomicStore(&wg_used[tid], 0u);
-    }
     if tid < 4u {
         atomicStore(&wg_bits[tid], 0u);
     }
-    workgroupBarrier();
 
     var vis = vec4u(0u);
     var tri_count = 0u;
@@ -84,28 +79,15 @@ fn compact_cluster_tris(
     var active_tri = false;
     if in_range {
         vis = vis_clusters[vis_slot];
-        tri_count = vis.w & 255u;
-        double_sided = (vis.w & 256u) != 0u;
+        tri_count = (vis.w & 127u) + 1u;
+        double_sided = (vis.z & 0x80000000u) != 0u;
         if tid < tri_count {
             active_tri = true;
-            let pt = cluster_tris[vis.z + tid];
+            let pt = cluster_tris[(vis.z & 0x7fffffffu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
-            if v0 < 384u {
-                atomicOr(&wg_used[v0 >> 5u], 1u << (v0 & 31u));
-            }
-            if v1 < 384u {
-                atomicOr(&wg_used[v1 >> 5u], 1u << (v1 & 31u));
-            }
-            if v2 < 384u {
-                atomicOr(&wg_used[v2 >> 5u], 1u << (v2 & 31u));
-            }
         }
-    }
-    workgroupBarrier();
-
-    if in_range {
         let inst = instances[instance_row(vis.x)];
         let is_quant = (vis.y & 0x80000000u) != 0u;
         let qoff = vis.y & 0x7FFFFFFFu;
@@ -119,14 +101,14 @@ fn compact_cluster_tris(
             );
             q = bitcast<f32>(cluster_verts[qoff + 3u]);
         }
-        let max_v = select(384u, 256u, is_quant);
-        for (var k = tid; k < max_v; k = k + 128u) {
-            if (atomicLoad(&wg_used[k >> 5u]) & (1u << (k & 31u))) != 0u {
-                if is_quant {
-                    wg_clip[k] = load_clip_pos_q(inst, qoff, origin, q, k);
-                } else {
-                    wg_clip[k] = load_clip_pos_raw(inst, vis.y, k);
-                }
+        // Both DAG and flat meshlets are densely packed in first-use order.
+        // Transform each vertex once, without rebuilding a bitset from triangles.
+        let vertex_count = (vis.w >> 7u) & 511u;
+        for (var k = tid; k < vertex_count; k = k + 128u) {
+            if is_quant {
+                wg_clip[k] = load_clip_pos_q(inst, qoff, origin, q, k);
+            } else {
+                wg_clip[k] = load_clip_pos_raw(inst, vis.y, k);
             }
         }
     }

@@ -25,7 +25,7 @@ pub fn layer(keys: &mut Vec<Sources>, sources: Sources) -> u32 {
     keys.len() as u32
 }
 
-pub fn import(doc: &Document, buffers: &[Vec<u8>], root: Option<&Path>) -> Result<Bake> {
+pub fn import(doc: &Document, buffers: &[Cow<'_, [u8]>], root: Option<&Path>) -> Result<Bake> {
     let mut bake = Bake {
         materials: Vec::with_capacity(doc.materials().len() + 1),
         geometries: Vec::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum()),

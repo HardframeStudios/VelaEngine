@@ -77,7 +77,13 @@ impl<'a> Reader<'a> {
             return Err(BadMesh);
         }
         let mut c = Clusters::with_capacity(descriptors.len());
-        let mut indices = Vec::with_capacity(tris.len().checked_mul(3).ok_or(Size)?);
+        // The CPU fallback shares the final allocation with every mesh instance.
+        let mut indices = Arc::<[u32]>::new_uninit_slice(tris.len().checked_mul(3).ok_or(Size)?);
+        let mut corners = Arc::get_mut(&mut indices)
+            .ok_or(Size)?
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut();
         let (mut v, mut t) = (0u32, 0u32);
         for d in &descriptors {
             if d.vert_offset != v
@@ -96,9 +102,10 @@ impl<'a> Reader<'a> {
                 .get(d.vert_offset as usize..v as usize)
                 .ok_or(BadMesh)?;
             for &tri in tris.get(d.tri_offset as usize..t as usize).ok_or(BadMesh)? {
-                for i in [tri & 511, (tri >> 9) & 511, tri >> 18] {
-                    indices.push(*local.get(i as usize).ok_or(BadMesh)?);
-                }
+                let [a, b, c] = corners.next().ok_or(BadMesh)?;
+                a.write(*local.get((tri & 511) as usize).ok_or(BadMesh)?);
+                b.write(*local.get(((tri >> 9) & 511) as usize).ok_or(BadMesh)?);
+                c.write(*local.get((tri >> 18) as usize).ok_or(BadMesh)?);
             }
             c.ranges.push([d.tri_offset * 3, d.tri_count * 3]);
             c.cx.push(d.center[0]);
@@ -113,16 +120,19 @@ impl<'a> Reader<'a> {
             });
             c.cones.push(d.cone);
         }
-        if v != h.local_vertices || t != h.triangles {
+        if v != h.local_vertices || t != h.triangles || !corners.as_slice().is_empty() {
             return Err(BadMesh);
         }
+        // SAFETY: length is a checked multiple of three. The iterator exhausted
+        // every triple, and any missing corner returned before reaching here.
+        let indices = unsafe { indices.assume_init() };
         c.gpu_clusters = descriptors;
         c.local_verts = verts;
         c.local_tris = tris;
         c.source_triangles = Some(source);
         Ok(Geometry(Arc::new(Data {
             vertices,
-            indices: indices.into(),
+            indices,
             attributes,
             clusters: Some(c),
             bounds: Bounds {

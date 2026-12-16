@@ -4,11 +4,11 @@ use crate::Bake;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gltf::{
-    Gltf, Primitive,
+    Document, Primitive,
     accessor::{DataType as D, Dimensions as Dim},
     mesh::{Mode, Semantic},
 };
-use std::{path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 use vela::{
     asset::{Node, Surface},
     geometry::{Geometry, Vertex, VertexAttributes},
@@ -43,17 +43,20 @@ pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
 }
 
 pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<Bake> {
-    if bytes.starts_with(b"glTF") {
+    // Preserve the borrowed BIN chunk. Gltf::from_slice otherwise duplicates
+    // the entire binary payload just to attach it to the owned document.
+    let (json, mut blob) = if bytes.starts_with(b"glTF") {
         let len = bytes.get(8..12).context("truncated GLB header")?;
         ensure!(
             u32::from_le_bytes(len.try_into()?) as usize == bytes.len(),
             "invalid GLB length"
         );
-    }
-    let Gltf {
-        document: doc,
-        mut blob,
-    } = Gltf::from_slice(bytes)?;
+        let glb = gltf::binary::Glb::from_slice(bytes)?;
+        (glb.json, glb.bin)
+    } else {
+        (Cow::Borrowed(bytes), None)
+    };
+    let doc = Document::from_json(gltf::json::deserialize::from_slice(&json)?)?;
     ensure!(doc.as_json().asset.version == "2.0", "expected glTF 2.0");
     for image in &doc.as_json().images {
         ensure!(
@@ -74,7 +77,7 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<Bake> {
     for b in doc.buffers() {
         let data = match b.source() {
             gltf::buffer::Source::Bin => blob.take().context("missing GLB BIN chunk")?,
-            gltf::buffer::Source::Uri(uri) => resource(uri, root)?,
+            gltf::buffer::Source::Uri(uri) => Cow::Owned(resource(uri, root)?),
         };
         ensure!(data.len() >= b.length(), "truncated buffer");
         buffers.push(data);
@@ -215,7 +218,7 @@ pub fn check_span(
     Ok(())
 }
 
-pub fn primitive(p: &Primitive<'_>, buffers: &[Vec<u8>]) -> Result<Geometry> {
+pub fn primitive(p: &Primitive<'_>, buffers: &[Cow<'_, [u8]>]) -> Result<Geometry> {
     ensure!(
         p.morph_targets().next().is_none(),
         "morph targets require a static export"
@@ -241,7 +244,7 @@ pub fn primitive(p: &Primitive<'_>, buffers: &[Vec<u8>]) -> Result<Geometry> {
             "invalid indices"
         );
     }
-    let reader = p.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+    let reader = p.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
     let positions: Vec<_> = reader
         .read_positions()
         .context("invalid positions")?

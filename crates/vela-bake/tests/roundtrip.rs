@@ -30,10 +30,12 @@ fn meshlets_recover_each_original_triangle() -> Result<()> {
             original.map(|i| source.vertices()[i as usize].position)
         );
     }
-    let mut bad = bytes.clone();
     let offset = bytes.len() - 8 * sources.len();
-    bad[offset..offset + 4].fill(255);
-    assert!(Asset::read(&bad).is_err());
+    for shift in [0, 9, 18, 23] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].copy_from_slice(&(511u32 << shift).to_le_bytes());
+        assert!(Asset::read(&bad).is_err());
+    }
     for i in [0, 4, 8, 12, 16, 20, 24] {
         let mut bad = bytes.clone();
         bad[i..i + 4].fill(255);
@@ -67,6 +69,45 @@ fn obj_groups() -> Result<()> {
     asset.instantiate(&mut scene)?;
     assert_eq!(scene.iter::<Mesh>().count(), 2);
     assert!(scene.get_object_by_name("B").is_some());
+    Ok(())
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn array_layers_interleave_by_mip_and_borrow_the_file() -> Result<()> {
+    use image::{Rgba, RgbaImage};
+    use vela::asset::{Slot, Surface};
+    use vela_bake::maps::compress;
+    let src =
+        [[250, 33, 80, 255], [50, 100, 220, 127]].map(|c| RgbaImage::from_pixel(7, 11, Rgba(c)));
+    let mut bake = Bake {
+        materials: vec![Surface {
+            maps: [2, 0, 0, 0],
+            ..Surface::default()
+        }],
+        ..Bake::default()
+    };
+    bake.textures[0] = Some(compress(Slot::Base, &src)?);
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    let image = asset.images[0].as_ref().context("base")?;
+    assert_eq!(
+        (image.header.width, image.header.height, image.header.layers),
+        (8, 12, 2)
+    );
+    for (layer, src) in src.iter().enumerate() {
+        let single = compress(Slot::Base, std::slice::from_ref(src))?;
+        let mut data = single.bytes.as_slice();
+        for mip in &image.levels {
+            assert!(bytes.as_ptr_range().contains(&mip.as_ptr()));
+            let n = mip.len() / 2;
+            assert_eq!(&mip[layer * n..][..n], &data[..n]);
+            data = &data[n..];
+        }
+        assert!(data.is_empty());
+    }
+    bake.materials[0].maps[0] = 3;
+    assert!(bake.encode().is_err());
     Ok(())
 }
 

@@ -163,6 +163,12 @@ impl Quadric {
     }
 }
 
+/// The least height over its longest edge of a face that a collapse may
+/// leave between three locked vertices: under it the corner it leans on is
+/// within some fourteen degrees of straight. See
+/// [`can_collapse_topological_scaled`].
+pub const LOCKED_FACE_HEIGHT: f32 = 1.0 / 16.0;
+
 /// Running totals over the faces of a group that decide whether it is a
 /// sheet: a surface whose faces, a few slivers aside, all clearly face one
 /// axis, each either way, so that it projects along it without folding.
@@ -534,8 +540,9 @@ pub fn can_collapse_topological_scaled(
 
     // Whether moving both ends of the edge to `p_opt` keeps the face `ti`
     // of canonical corners `cs`, which is not on the edge, the right way up
-    // and off zero area. Scale-invariant and `sqrt`-free.
-    let keeps_face = |ti: usize, t: [u32; 3], cs: [u32; 3]| {
+    // and off zero area. Scale-invariant and `sqrt`-free. `moved` marks a
+    // face of `u`, which the collapse hands to `v`.
+    let keeps_face = |ti: usize, t: [u32; 3], cs: [u32; 3], moved: bool| {
         let [p0, p1, p2] = [0, 1, 2].map(|k| {
             if cs[k] == lc_u || cs[k] == lc_v {
                 p_opt
@@ -547,6 +554,25 @@ pub fn can_collapse_topological_scaled(
         let len2 = cross.length_squared();
         if len2 <= min_len2 {
             return false;
+        }
+        // A face handed to a locked `v` with its two other corners locked
+        // can no longer change at this level. Along a straight border those
+        // three are nearly in line: an ear between two border edges, or a
+        // sliver over one. None of them is left thin.
+        if moved
+            && ws.local_locked[v]
+            && (0..3).all(|k| cs[k] == lc_u || ws.local_locked[t[k] as usize])
+        {
+            let longest2 = (p1 - p0)
+                .length_squared()
+                .max((p2 - p1).length_squared())
+                .max((p0 - p2).length_squared());
+            // The square of twice the area is that of the longest edge
+            // times that of the height over it.
+            let thin = LOCKED_FACE_HEIGHT * LOCKED_FACE_HEIGHT;
+            if len2 < thin * longest2 * longest2 {
+                return false;
+            }
         }
         let d = cross.dot(ws.tri_fn[ti]);
         if d <= 0.0 || d * d < 0.09 * len2 {
@@ -627,7 +653,7 @@ pub fn can_collapse_topological_scaled(
                 }
                 winding[slot] |= side;
             } else {
-                if !keeps_face(ti, t, cs) {
+                if !keeps_face(ti, t, cs, true) {
                     return false;
                 }
                 if let Some(sides) = u_sides.get_mut(u_faces) {
@@ -737,7 +763,7 @@ pub fn can_collapse_topological_scaled(
             }
             if !cs.contains(&lc_u) {
                 v_link_edge |= spans_link(&cs);
-                if !keeps_face(ti, t, cs) {
+                if !keeps_face(ti, t, cs, false) {
                     return false;
                 }
             }

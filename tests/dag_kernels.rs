@@ -1,8 +1,9 @@
 //! Kernels of the DAG simplifier against their plain references.
 use anyhow::{Result, ensure};
 use vela::dag::simplify::{
-    BATCH, EdgeHeap, FaceRun, NearFaces, SheetTally, SurfaceGrid, TriangleBatch,
-    closest_distances2, closest_point_on_triangle,
+    BATCH, EdgeHeap, FaceRun, LOCKED_FACE_HEIGHT, NearFaces, SheetTally, SimplifyWorkspace,
+    SurfaceGrid, TriangleBatch, can_collapse_topological, closest_distances2,
+    closest_point_on_triangle,
 };
 use vela::prelude::*;
 
@@ -223,5 +224,76 @@ fn a_sheet_keeps_its_axis_whatever_a_few_slivers_face() -> Result<()> {
         (one.area, one.steep, one.footprint) == (all.area, all.steep, all.footprint),
         "{one:?} against {all:?}"
     );
+    Ok(())
+}
+
+/// A fan of six faces around the free vertex 3, over the border `0 1 2` that
+/// dips by `dip` at its middle vertex. `locked` are the vertices held.
+pub fn fan_over_a_border(dip: f32, locked: &[usize]) -> SimplifyWorkspace {
+    let corners = [
+        [0.0, 0.0],
+        [1.0, -dip],
+        [2.0, 0.0],
+        [1.0, 1.0],
+        [2.0, 1.0],
+        [1.0, 2.0],
+        [0.0, 1.0],
+    ];
+    let tris = vec![
+        [0, 1, 3],
+        [1, 2, 3],
+        [3, 2, 4],
+        [3, 4, 5],
+        [3, 5, 6],
+        [0, 3, 6],
+    ];
+    let vertices = corners.len();
+    // One wedge per position.
+    let own: Vec<u32> = (0..vertices as u32).collect();
+    SimplifyWorkspace {
+        local_pos: corners.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        local_nrm: vec![Vec3::Z; vertices],
+        local_locked: (0..vertices).map(|v| locked.contains(&v)).collect(),
+        local_open: vec![false; vertices],
+        local_vtris: own
+            .iter()
+            .map(|v| {
+                (0u32..)
+                    .zip(&tris)
+                    .filter(|(_, t)| t.contains(v))
+                    .map(|(ti, _)| ti)
+                    .collect()
+            })
+            .collect(),
+        local_canon: own.clone(),
+        canon_head: own.clone(),
+        wedge_next: own,
+        tri_alive: vec![true; tris.len()],
+        tri_fn: vec![Vec3::Z; tris.len()],
+        tri_orig_fn: vec![Vec3::Z; tris.len()],
+        tris,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_collapse_leaves_no_thin_face_between_three_locked_vertices() -> Result<()> {
+    // Moving vertex 3 onto 2 turns the face `0 1 3` into the ear `0 1 2`.
+    let onto = |ws: &SimplifyWorkspace| can_collapse_topological(ws, 3, 2, ws.local_pos[2]);
+    let border = [0, 1, 2];
+    // Its height over the border of length two is the dip of the middle vertex.
+    let thin = LOCKED_FACE_HEIGHT * 2.0;
+    ensure!(
+        !onto(&fan_over_a_border(0.01, &border)),
+        "an ear along a straight border"
+    );
+    ensure!(!onto(&fan_over_a_border(thin * 0.9, &border)));
+    ensure!(
+        onto(&fan_over_a_border(thin * 1.1, &border)),
+        "an ear in a corner of the border"
+    );
+    ensure!(onto(&fan_over_a_border(0.5, &border)));
+    // With a corner still free the face can be mended later.
+    ensure!(onto(&fan_over_a_border(0.01, &[1, 2])));
     Ok(())
 }

@@ -21,6 +21,33 @@ fn changing_worker_counts_run_each_partition_once() {
 }
 
 #[test]
+fn pool_maps_and_concatenates_in_order() {
+    use vela::workers::{CONCAT_SERIAL, parallel_concat, parallel_map};
+    let squares = parallel_map(1000, 8, |i| i * i);
+    assert!(
+        squares
+            .iter()
+            .enumerate()
+            .all(|(i, &square)| square == i * i)
+    );
+
+    // Uneven parts, some empty, large enough to be copied by several workers.
+    let parts: Vec<Vec<u32>> = (0..400u32)
+        .map(|part| {
+            (0..part % 7 * (CONCAT_SERIAL as u32 / 600))
+                .map(|i| part * 31 + i)
+                .collect()
+        })
+        .collect();
+    let slices: Vec<&[u32]> = parts.iter().map(Vec::as_slice).collect();
+    let serial = parts.concat();
+    assert!(serial.len() > CONCAT_SERIAL);
+    assert_eq!(parallel_concat(&slices, 8), serial);
+    assert_eq!(parallel_concat(&slices, 1), serial);
+    assert!(parallel_concat::<u32>(&[], 8).is_empty());
+}
+
+#[test]
 fn scene_lifetime_hierarchy_and_sparse_columns() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let root = scene.add("root").at(1., 0., 0.).id();

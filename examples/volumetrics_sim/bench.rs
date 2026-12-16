@@ -138,6 +138,7 @@ impl VolumetricBenchCtx<'_> {
 
 #[derive(Clone, Debug)]
 pub struct PostBenchRow {
+    pub final_extent: [u32; 2],
     pub label: String,
     pub submitted_cpu_ms_p50: f64,
     pub frame_wall_ms_p50: f64,
@@ -153,9 +154,7 @@ impl VolumetricBenchCtx<'_> {
         self.pipeline.settings = settings;
         self.pipeline.extractor.invalidate_static_shadows();
         self.pipeline.post = None;
-        if let Some(post) = mode.settings() {
-            self.pipeline.enable_post(post);
-        }
+        mode.apply(self.pipeline);
 
         let run_frame =
             |ctx: &mut Self, sample: bool, cpu: &mut Vec<f64>, wall: &mut Vec<f64>| -> Result<()> {
@@ -188,6 +187,10 @@ impl VolumetricBenchCtx<'_> {
             run_frame(self, true, &mut cpu_samples, &mut wall_samples)?;
         }
         Ok(PostBenchRow {
+            final_extent: [
+                self.pipeline.renderer.screen.width,
+                self.pipeline.renderer.screen.height,
+            ],
             label: mode.label().to_string(),
             submitted_cpu_ms_p50: median(&mut cpu_samples).unwrap_or(0.0),
             frame_wall_ms_p50: median(&mut wall_samples).unwrap_or(0.0),
@@ -252,6 +255,7 @@ fn build_post_payload(rows: &[PostBenchRow], ctx: &VolumetricBenchCtx<'_>) -> Va
         .map(|r| {
             json!({
                 "label": r.label,
+                "final_scene_extent": r.final_extent,
                 "submitted_cpu_ms_p50": round3(r.submitted_cpu_ms_p50),
                 "frame_wall_ms_p50": round3(r.frame_wall_ms_p50),
                 "cpu_delta_ms_p50": round3(r.cpu_delta_ms_p50),

@@ -52,6 +52,7 @@ fn compile(
         .ok_or_else(|| format!("missing ShaderContract for `{name}`"))?;
     let mut source = vela_shader::preprocess_file(format!("src/shaders/{name}.glsl"))?;
     let defines = [
+        (cfg!(feature = "ssr"), "VELA_SSR"),
         (cfg!(feature = "ibl"), "VELA_IBL"),
         (cfg!(feature = "materials"), "VELA_MATERIALS"),
         (cfg!(feature = "buckets"), "VELA_BUCKETS"),

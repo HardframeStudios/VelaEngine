@@ -284,6 +284,9 @@ pub fn image_with_usage(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topology {
+    /// Jittered scene inputs; `extent` is the unjittered history/display grid.
+    #[cfg(feature = "temporal-upscaling")]
+    pub render_extent: [u32; 2],
     pub extent: [u32; 2],
     pub taa: bool,
     pub export_motion: bool,
@@ -293,6 +296,17 @@ pub struct Topology {
     pub custom: bool,
 }
 impl Topology {
+    pub fn scene_extent(self) -> [u32; 2] {
+        #[cfg(feature = "temporal-upscaling")]
+        {
+            self.render_extent
+        }
+        #[cfg(not(feature = "temporal-upscaling"))]
+        {
+            self.extent
+        }
+    }
+
     pub fn tracks_motion(self) -> bool {
         self.taa || self.blur || self.export_motion
     }
@@ -308,6 +322,8 @@ impl Topology {
         let max_levels = u32::BITS - extent[0].max(extent[1]).saturating_sub(1).leading_zeros();
         Self {
             extent,
+            #[cfg(feature = "temporal-upscaling")]
+            render_extent: extent,
             taa: s.temporal.taa_enabled(),
             export_motion: s.temporal.export_motion(),
             blur: s.temporal.blur_enabled(),
@@ -349,7 +365,9 @@ impl Targets {
             history: topology
                 .taa
                 .then(|| std::array::from_fn(|_| full("temporal history"))),
-            custom: topology.custom.then(|| full("custom tone map")),
+            custom: topology
+                .custom
+                .then(|| image(device, "custom tone map", topology.scene_extent(), false)),
             blurred: topology.blur.then(|| full("shutter")),
             bloom,
             plans: [[None, None], [None, None]],
@@ -369,6 +387,15 @@ impl Targets {
             self.velocity = topology
                 .export_motion
                 .then(|| velocity_image(device, topology.extent));
+        }
+        #[cfg(feature = "temporal-upscaling")]
+        if topology.custom && topology.render_extent != self.topology.render_extent {
+            self.custom = Some(image(
+                device,
+                "custom tone map",
+                topology.render_extent,
+                false,
+            ));
         }
         if topology.blur != self.topology.blur {
             self.blurred = topology
@@ -521,7 +548,13 @@ impl Plan {
             && self.depth == *inputs.depth
             && self.velocity.as_ref() == inputs.velocity
     }
-    pub fn encode(&self, p: &Pipelines, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+    pub fn encode(
+        &self,
+        p: &Pipelines,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        #[cfg(feature = "dynamic-resolution")] query: Option<(w::QuerySet, u32)>,
+    ) {
         for step in &self.steps {
             match step {
                 Step::Meter { group, output } => {
@@ -563,6 +596,14 @@ impl Plan {
                     ];
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("post fullscreen"),
+                        #[cfg(feature = "dynamic-resolution")]
+                        timestamp_writes: query.as_ref().filter(|_| view.is_none()).map(
+                            |(set, base)| w::RenderPassTimestampWrites {
+                                query_set: set,
+                                beginning_of_pass_write_index: Some(*base),
+                                end_of_pass_write_index: Some(*base + 1),
+                            },
+                        ),
                         color_attachments: &attachments
                             [..1 + usize::from(attachments.get(1).is_some_and(Option::is_some))],
                         ..Default::default()

@@ -13,18 +13,19 @@ layout(location=1) out vec4 o_velocity;
 void main() { o_color = shutter_blur(v_uv); }
 #else
 void main() {
-    float z = texelFetch(depth_tex,ivec2(gl_FragCoord.xy),0).r;
+    Raster r = raster_at(v_uv);
+    float z = texelFetch(depth_tex,r.pixel,0).r;
 #ifdef ENTRY_taa_fs
-    o_color = temporal_resolve(v_uv,z,reproject(v_uv,z));
+    o_color = temporal_resolve(v_uv,z,reproject(v_uv,z,r),r);
 #else
-    vec4 prev = project_surface(v_uv,z);
+    vec4 prev = project_surface(v_uv,z,r);
     vec4 velocity = vec4(0.0);
     if (f.clock.w > 0.0 && prev.w > 0.0 && prev.z >= 0.0 && prev.z <= 1.001) {
         velocity = vec4(clamp(v_uv-prev.xy,vec2(-65504.0),vec2(65504.0)),prev.z,1.0);
     }
 #ifdef ENTRY_taa_velocity_fs
     o_velocity = velocity;
-    o_color = temporal_resolve(v_uv,z,prev);
+    o_color = temporal_resolve(v_uv,z,prev,r);
 #else
     o_color = velocity;
 #endif

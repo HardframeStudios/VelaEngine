@@ -172,6 +172,19 @@ impl LitRenderer {
         };
 
         let mut lit = LitFrameUniform {
+            #[cfg(feature = "ssr")]
+            ssr: [
+                s.ssr.distance,
+                s.ssr.thickness,
+                s.ssr.max_roughness.min(1.),
+                if hdr_on && mask & crate::STAGE_SSR != 0 && s.debug_view == crate::DebugView::Lit {
+                    s.ssr.strength.clamp(0., 1.)
+                } else {
+                    0.
+                },
+            ],
+            #[cfg(feature = "ssr")]
+            ssr_range: [cam.near, cam.far, s.ssr.steps.clamp(1, 64) as f32, 0.],
             environment: [
                 s.fog_density,
                 s.surface_grain,

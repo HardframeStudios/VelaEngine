@@ -87,7 +87,13 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
 pub fn forward_lit_contract() -> ShaderContract {
     let contract = ShaderContract::new("forward_lit")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(960))
+        .uniform(
+            0,
+            0,
+            "frame",
+            StageMask::VERTEX_FRAGMENT,
+            Some(if cfg!(feature = "ssr") { 992 } else { 960 }),
+        )
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
         .comparison_sampler(0, 2, "shadow_sampler", StageMask::FRAGMENT)
         .texture_2d(0, 3, "gtao_tex", StageMask::FRAGMENT, true)

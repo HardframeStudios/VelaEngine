@@ -6,7 +6,9 @@ use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const STAGE_SLOTS: usize = 13;
+pub const STAGE_SLOTS: usize = 13 + cfg!(feature = "frame-timing") as usize;
+#[cfg(feature = "frame-timing")]
+pub const SLOT_COMPOSITE: usize = 13;
 pub const MAX_TIMER_SPANS: usize = 32;
 pub const QUERY_COUNT: u32 = (MAX_TIMER_SPANS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
@@ -27,6 +29,13 @@ pub const SLOT_GOD_RAYS: usize = 11;
 pub const SLOT_FROXEL_FOG: usize = 12;
 
 pub struct StageTimers {
+    #[cfg(feature = "frame-timing")]
+    pub defer_finish: bool,
+    #[cfg(feature = "frame-timing")]
+    pub resolve_next_frame: bool,
+    /// One-shot GPU interval, first valid scene pass through display composite.
+    #[cfg(feature = "frame-timing")]
+    pub frame_ms: Option<f32>,
     pub queries: w::QuerySet,
     pub resolve: w::Buffer,
     pub staging: w::Buffer,
@@ -65,6 +74,12 @@ impl StageTimers {
         };
         let (tx, rx) = mpsc::sync_channel(1);
         Some(Self {
+            #[cfg(feature = "frame-timing")]
+            defer_finish: false,
+            #[cfg(feature = "frame-timing")]
+            resolve_next_frame: false,
+            #[cfg(feature = "frame-timing")]
+            frame_ms: None,
             queries,
             resolve: make_buf(
                 "vela-lighting ts resolve",
@@ -96,6 +111,10 @@ impl StageTimers {
         if self.pending || slot >= STAGE_SLOTS || self.span_count >= MAX_TIMER_SPANS {
             return None;
         }
+        #[cfg(feature = "frame-timing")]
+        if self.defer_finish && slot != SLOT_COMPOSITE && self.span_count == MAX_TIMER_SPANS - 1 {
+            return None;
+        }
         let idx = self.span_count;
         self.span_slots[idx] = slot as u8;
         self.span_count += 1;
@@ -109,6 +128,8 @@ impl StageTimers {
             if mapped {
                 if let Ok(bytes) = self.staging.get_mapped_range(..) {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
+                    #[cfg(feature = "frame-timing")]
+                    let mut first = u64::MAX;
                     let mut sums = [0.0f64; STAGE_SLOTS];
                     let mut valid = [false; STAGE_SLOTS];
                     for (span_idx, &slot_u8) in self.inflight_slots[..self.inflight_count]
@@ -121,12 +142,20 @@ impl StageTimers {
                         }
                         let start = ticks[span_idx * 2];
                         let end = ticks[span_idx * 2 + 1];
-                        if start == 0 || end == 0 {
+                        if start == 0 || end == 0 || end == u64::MAX {
                             continue;
                         }
                         if let Some(delta) = end.checked_sub(start) {
                             sums[slot] += delta as f64 * self.ms_per_tick;
                             valid[slot] = true;
+                            #[cfg(feature = "frame-timing")]
+                            if slot == SLOT_COMPOSITE {
+                                self.frame_ms = end
+                                    .checked_sub(first)
+                                    .map(|dt| (dt as f64 * self.ms_per_tick) as f32);
+                            } else {
+                                first = first.min(start);
+                            }
                         }
                     }
                     let slot_ms =
@@ -240,19 +269,35 @@ impl StageTimers {
 
     /// Resolve all recorded timestamp pairs and schedule non-blocking readback on submission.
     pub fn finish(&mut self, encoder: &mut w::CommandEncoder) {
+        #[cfg(feature = "frame-timing")]
+        if self.defer_finish {
+            return;
+        }
         if self.pending || self.frame_mask == 0 || self.span_count == 0 {
             return;
         }
-        let queries_used = (self.span_count * 2) as u32;
+        self.inflight_mask = self.frame_mask;
+        self.inflight_slots = self.span_slots;
+        self.inflight_count = self.span_count;
+        self.pending = true;
+        #[cfg(feature = "frame-timing")]
+        if self.frame_mask & (1 << SLOT_COMPOSITE) != 0 {
+            // The last fragment timestamp may still be stale when Metal
+            // resolves counters in the same submission. Keep queries reserved
+            // and copy them in the next submission without waiting on the CPU.
+            self.resolve_next_frame = true;
+            return;
+        }
+        self.resolve_inflight(encoder);
+    }
+
+    pub fn resolve_inflight(&mut self, encoder: &mut w::CommandEncoder) {
+        let queries_used = (self.inflight_count * 2) as u32;
         encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
         let tx = self.tx.clone();
         encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
             let _ = tx.try_send(r.is_ok());
         });
-        self.inflight_mask = self.frame_mask;
-        self.inflight_slots = self.span_slots;
-        self.inflight_count = self.span_count;
-        self.pending = true;
     }
 }

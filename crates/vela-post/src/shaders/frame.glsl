@@ -36,7 +36,8 @@ vec3 source(vec2 uv) {
     return textureLod(sampler2D(source_tex, bilinear), uv, 0.0).rgb;
 }
 float depth_at(vec2 uv) {
-    ivec2 pixel = clamp(ivec2(uv * f.size.xy), ivec2(0), ivec2(f.size.xy) - 1);
+    ivec2 size = textureSize(depth_tex,0);
+    ivec2 pixel = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
     return texelFetch(depth_tex, pixel, 0).x;
 }
 float luma(vec3 rgb) {

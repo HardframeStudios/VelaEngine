@@ -1,0 +1,30 @@
+Surface visible_surface(ivec2 px, uvec4 vis) {
+    vec2 pixel = vec2(px)+0.5;
+    vec2 screen_uv = pixel*frame.viewport.zw;
+    uint row = (vis.x & 0x7FFFFFFFu) - 1u;
+    Instance inst = instances[row];
+    vec3 n = unpack_oct_normal(vis.y);
+    float z_ndc = texelFetch(vis_depth_tex, px, 0).r;
+    vec2 ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
+    vec4 h = frame.inv_clip_rel * vec4(ndc.x, ndc.y, z_ndc, 1.0);
+    vec3 world_p = frame.eye.xyz + h.xyz * (1.0 / h.w);
+
+    // The prepass oriented n against the rasterized face. Preserve it even
+    // where a smooth silhouette normal points slightly away from the eye.
+    vec3 rel = world_p - vec3(inst.a.w, inst.b.w, inst.c.w);
+    vec3 x = cross(inst.b.xyz, inst.c.xyz);
+    vec3 y = cross(inst.c.xyz, inst.a.xyz);
+    vec3 z = cross(inst.a.xyz, inst.b.xyz);
+    vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
+    float ao = 1.0;
+#ifdef VELA_MATERIALS
+    uvec4 packed = texelFetch(surface_tex, px, 0);
+    vec3 orm = unpackUnorm4x8(packed.x).rgb;
+    vec2 be = unpackHalf2x16(packed.z);
+    inst.base.rgb *= vec3(unpackHalf2x16(packed.y), be.x);
+    if (inst.base.w >= 0.0) { inst.base.w *= orm.b; }
+    inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
+    ao = orm.r;
+#endif
+    return Surface(object_p,world_p,n,vec3(0.0),true,inst.base,inst.glow,pixel,ao,false);
+}

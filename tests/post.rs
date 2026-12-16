@@ -10,13 +10,14 @@ use vela::{
 };
 
 fn read_pixel(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Result<[u8; 4]> {
-    read_bytes(device, queue, texture)
+    read_bytes(device, queue, texture, [0, 0])
 }
 
 fn read_bytes<const N: usize>(
     device: &w::Device,
     queue: &w::Queue,
     texture: &w::Texture,
+    [x, y]: [u32; 2],
 ) -> Result<[u8; N]> {
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: Some("post sample"),
@@ -25,8 +26,10 @@ fn read_bytes<const N: usize>(
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
+    let mut source = texture.as_image_copy();
+    source.origin = w::Origin3d { x, y, z: 0 };
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        source,
         w::TexelCopyBufferInfo {
             buffer: &buffer,
             layout: Default::default(),
@@ -125,7 +128,66 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
         .reset_history();
     pipe.render(&queue, &mut scene, camera, &view)?;
     assert!(read_pixel(&device, &queue, &out)?[0].abs_diff(46) <= 2);
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        let post = pipe.post.as_mut().context("post")?;
+        post.set_pre_tonemap(Some("return radiance;"))?;
+        #[cfg(feature = "motion-vectors")]
+        {
+            post.settings.temporal.motion_vectors = true;
+        }
+        let mut history = None;
+        for scale in [0.5, 0.75, 1.] {
+            pipe.post.as_mut().context("post")?.settings.render_scale = scale;
+            pipe.render(&queue, &mut scene, camera, &view)?;
+            let post = pipe.post.as_ref().context("post")?;
+            let targets = post.targets.as_ref().context("targets")?;
+            let raster = scaled_extent([17, 11], scale);
+            assert_eq!(
+                [pipe.renderer.screen.width, pipe.renderer.screen.height],
+                raster
+            );
+            assert_eq!(
+                targets.custom.as_ref().context("custom")?.texture().width(),
+                raster[0]
+            );
+            let buffer = &targets.history.as_ref().context("history")?[0];
+            assert_eq!(buffer.texture().size(), out.size());
+            assert_eq!(history.get_or_insert_with(|| buffer.clone()), buffer);
+            #[cfg(feature = "motion-vectors")]
+            assert_eq!(
+                post.motion_vectors().context("vectors")?.texture().size(),
+                out.size()
+            );
+            assert!(read_pixel(&device, &queue, &out)?[0].abs_diff(46) <= 2);
+        }
+        let post = pipe.post.as_mut().context("post")?;
+        post.set_pre_tonemap(None)?;
+        post.settings.render_scale = 0.5;
+        post.settings.temporal.feedback = 0.;
+        assert_eq!(post.render_extent([17, 11]), [17, 11]);
+        #[cfg(feature = "dynamic-resolution")]
+        {
+            post.settings.temporal.feedback = 0.9;
+            post.settings.dynamic_resolution = Some(DynamicResolution {
+                target_ms: 0.0001,
+                ..Default::default()
+            });
+            for _ in 0..10 {
+                pipe.render(&queue, &mut scene, camera, &view)?;
+                device.poll(w::PollType::wait_indefinitely())?;
+            }
+            assert!(
+                pipe.renderer.screen.width < 17,
+                "timing feedback must shrink raster"
+            );
+        }
+    }
     pipe.enable_post(PostSettings::rain());
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        pipe.post.as_mut().context("post")?.settings.render_scale = 0.5;
+    }
     if adapter
         .features()
         .contains(w::Features::RG11B10UFLOAT_RENDERABLE)
@@ -192,7 +254,7 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     grade.color.peak_white = 4.;
     pipe.enable_post(grade);
     pipe.render(&queue, &mut scene, camera, &float_view)?;
-    let bytes = read_bytes::<8>(&device, &queue, &float_out)?;
+    let bytes = read_bytes::<8>(&device, &queue, &float_out, [0, 0])?;
     let [r, g, b, a] =
         std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
     assert!(
@@ -214,12 +276,12 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     assert_eq!(graph::bloom_format(&device), w::TextureFormat::Rgba16Float);
     let format = w::TextureFormat::Rgba8Unorm;
-    let texture = |format| {
+    let texture = |format, size| {
         device.create_texture(&w::TextureDescriptor {
             label: Some("post impulse"),
             size: w::Extent3d {
-                width: 9,
-                height: 9,
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -233,10 +295,10 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
             view_formats: &[],
         })
     };
-    let color = texture(format);
-    let depth = texture(format);
-    let motion = texture(format);
-    let out = texture(format);
+    let color = texture(format, 9);
+    let depth = texture(format, 9);
+    let motion = texture(format, 9);
+    let out = texture(format, 9);
     let inputs = PostInputs {
         color: &color.create_view(&Default::default()),
         depth: &depth.create_view(&Default::default()),
@@ -288,7 +350,7 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     post.reset_history();
     assert_eq!(render(&mut post)?, 0);
 
-    let visibility = texture(w::TextureFormat::R32Uint);
+    let visibility = texture(w::TextureFormat::R32Uint, 9);
     let view = visibility.create_view(&Default::default());
     let sparse = |post: &mut PostProcessor, transforms: &[MotionTransform]| -> Result<u8> {
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -334,7 +396,7 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
         post.settings.temporal.motion_vectors = true;
         let sample = |post: &PostProcessor| -> Result<[u16; 4]> {
             let texture = post.motion_vectors().context("motion target")?.texture();
-            let bytes = read_bytes::<8>(&device, &queue, texture)?;
+            let bytes = read_bytes::<8>(&device, &queue, texture, [0, 0])?;
             Ok(std::array::from_fn(|i| {
                 u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
             }))
@@ -453,6 +515,33 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
         sparse(&mut post, &[])?;
         assert!(post.targets.as_ref().is_some_and(|t| t.history.is_none()));
     }
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        // The bottom right display pixel lies outside the 9x9 input grid.
+        // Exercise external motion, reconstruction, and depth rejection there.
+        let display = texture(format, 17);
+        let scaled = PostInputs {
+            target: &display.create_view(&Default::default()),
+            ..inputs
+        };
+        let sample = |post: &mut PostProcessor| -> Result<u8> {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            post.encode(&queue, &mut encoder, scaled, frame);
+            queue.submit([encoder.finish()]);
+            Ok(read_bytes::<4>(&device, &queue, &display, [16, 16])?[0])
+        };
+        post.settings = PostSettings::linear();
+        post.settings.temporal.feedback = 0.9;
+        write(&motion, &[[0; 4]; 81]);
+        write(&color, &[[255; 4]; 81]);
+        assert_eq!(sample(&mut post)?, 255);
+        pixels.fill([255; 4]);
+        pixels[80] = [0; 4];
+        write(&color, &pixels);
+        assert!(sample(&mut post)? > 120, "scaled history contributes");
+        write(&depth, &[[128; 4]; 81]);
+        assert_eq!(sample(&mut post)?, 0, "scaled disocclusion");
+    }
     // Meter a bright neutral field with a black bar. Excluding the bottom
     // quarter of the histogram should recover the neutral target precisely.
     pixels.fill([128; 4]);
@@ -561,4 +650,45 @@ fn daylight_and_channel_mixing() {
     assert_eq!(r, g);
     assert_eq!(r, b);
     assert_eq!(r, [0.2126, 0.7152, 0.0722, 0.]);
+}
+
+#[cfg(feature = "dynamic-resolution")]
+#[test]
+fn resolution_budget_feedback() {
+    let mut timings = [10.; 16];
+    timings[3] = 100.;
+    timings[10] = 1.;
+    assert_eq!(trimmed_ms(&timings), trimmed_scalar(&timings));
+    assert_eq!(trimmed_ms(&timings), 10.);
+    let budget = DynamicResolution {
+        target_ms: 10.,
+        min_scale: 0.6,
+        max_scale: 0.9,
+    };
+    let mut controller = ResolutionController::default();
+    let display = [1919, 1079];
+    assert_eq!(controller.update(display, budget, None), 0.9);
+    for sample in [f32::NAN, -2., f32::INFINITY, 0.] {
+        controller.update(display, budget, Some(sample));
+    }
+    assert_eq!(controller.count, 0);
+    for ms in timings {
+        controller.update(display, budget, Some(ms));
+    }
+    assert_eq!(controller.scale, 0.9);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(25.));
+    }
+    assert_eq!(controller.scale, 0.6);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(10.1));
+    }
+    assert_eq!(controller.scale, 0.6);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(6.));
+    }
+    assert!(controller.scale > 0.6 && controller.scale < 0.7);
+    assert_eq!(controller.update([1, 1], budget, None), 0.9);
+    assert_eq!(scaled_extent([1, 1], 0.5), [1, 1]);
+    assert_eq!(scaled_extent(display, f32::NAN), display);
 }

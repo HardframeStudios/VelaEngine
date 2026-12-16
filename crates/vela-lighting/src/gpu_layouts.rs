@@ -171,6 +171,10 @@ pub struct LitFrameUniform {
     pub grid_dims: [u32; 4],
     pub flags: [u32; 4],
     pub environment: [f32; 4],
+    #[cfg(feature = "ssr")]
+    pub ssr: [f32; 4],
+    #[cfg(feature = "ssr")]
+    pub ssr_range: [f32; 4],
 }
 
 #[repr(C)]

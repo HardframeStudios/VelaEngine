@@ -20,6 +20,11 @@ pub struct PostInputs<'a> {
 }
 
 pub struct PostProcessor {
+    #[cfg(feature = "dynamic-resolution")]
+    pub resolution: crate::ResolutionController,
+    /// Optional one-shot timestamp pair for the final display pass.
+    #[cfg(feature = "dynamic-resolution")]
+    pub composite_query: Option<(w::QuerySet, u32)>,
     pub settings: PostSettings,
     pub pipelines: Pipelines,
     pub targets: Option<Targets>,
@@ -32,6 +37,10 @@ impl PostProcessor {
     pub fn new(device: &w::Device, format: w::TextureFormat, settings: PostSettings) -> Self {
         Self {
             settings,
+            #[cfg(feature = "dynamic-resolution")]
+            resolution: Default::default(),
+            #[cfg(feature = "dynamic-resolution")]
+            composite_query: None,
             pipelines: Pipelines::new(device, format),
             targets: None,
             previous: None,
@@ -43,6 +52,24 @@ impl PostProcessor {
     /// Invalidate both temporal filters at a cut. Preserves GPU allocations and glass motion.
     pub fn reset_history(&mut self) {
         self.previous = None;
+        #[cfg(feature = "dynamic-resolution")]
+        self.resolution.reset();
+    }
+
+    /// Size of scene color, depth, visibility and external motion. Use this
+    /// extent for raster jitter, but keep the camera's display aspect ratio.
+    #[cfg(feature = "temporal-upscaling")]
+    pub fn render_extent(&self, display: [u32; 2]) -> [u32; 2] {
+        if !self.settings.temporal.taa_enabled() {
+            return display;
+        }
+        let scale = self.settings.render_scale;
+        #[cfg(feature = "dynamic-resolution")]
+        let scale = self
+            .settings
+            .dynamic_resolution
+            .map_or(scale, |config| config.clamp(self.resolution.scale));
+        crate::scaled_extent(display, scale)
     }
 
     /// Install a pre-chain GLSL function body (e.g. `return radiance / (1.0 + radiance);`).
@@ -76,8 +103,9 @@ impl PostProcessor {
             / Vec2::new(width.max(1) as f32, height.max(1) as f32)
     }
 
-    /// Record once per submitted frame. All inputs and output must be the same
-    /// full extent and single-sampled. A changing swapchain view is not cached.
+    /// Record once per submitted frame. All inputs must be single-sampled
+    /// and match scene color. With temporal upscaling the target can be larger;
+    /// history and exported motion always use its full resolution.
     pub fn encode(
         &mut self,
         queue: &w::Queue,
@@ -99,11 +127,23 @@ impl PostProcessor {
         objects: Option<crate::ObjectMotion<'_>>,
     ) {
         let size = inputs.color.texture().size();
+        #[cfg(feature = "temporal-upscaling")]
+        let render_size = size;
+        #[cfg(feature = "temporal-upscaling")]
+        let size = if self.settings.temporal.taa_enabled() {
+            inputs.target.texture().size()
+        } else {
+            size
+        };
         let mut topology = Topology::new(
             &self.settings,
             [size.width, size.height],
             self.pipelines.custom.is_some(),
         );
+        #[cfg(feature = "temporal-upscaling")]
+        {
+            topology.render_extent = [render_size.width, render_size.height];
+        }
         topology.export_motion &= inputs.velocity.is_none();
         let device = &self.pipelines.device;
         let targets = self.targets.get_or_insert_with(|| {
@@ -113,6 +153,8 @@ impl PostProcessor {
         // Spatial-only frames retain exposure and camera data, but not poses.
         // Do not synthesize valid camera-only velocities for moving objects.
         let tracked = targets.topology.tracks_motion();
+        #[cfg(feature = "temporal-upscaling")]
+        let prior_upscaled = targets.topology.render_extent != targets.topology.extent;
         if targets.topology != topology && !targets.reconfigure(device, topology) {
             self.previous = None;
         }
@@ -164,13 +206,30 @@ impl PostProcessor {
             self.frame_index,
         );
         uniform.motion_ids = range;
+        #[cfg(feature = "temporal-upscaling")]
+        if prior_upscaled {
+            // Upscaled history stores depth aligned to display centers.
+            uniform.prior[..2].fill(0.);
+        }
+        #[cfg(feature = "temporal-upscaling")]
+        if topology.render_extent != topology.extent {
+            // Reuse the contrast-limited unsharp filter in the display composite.
+            let ratio = render_size.width as f32 / size.width as f32;
+            uniform.lens[2] = (uniform.lens[2] + (1. - ratio).max(0.) * 1.2).min(2.);
+        }
         if !tracked && topology.export_motion {
             // w=0 invalidates the first export without resetting adaptation.
             uniform.previous_from_current = Mat4::ZERO.to_cols_array_2d();
         }
         queue.write_buffer(&self.pipelines.uniform, 0, bytemuck::bytes_of(&uniform));
         if let Some(plan) = &targets.plans[index][slot] {
-            plan.encode(&self.pipelines, encoder, inputs.target);
+            plan.encode(
+                &self.pipelines,
+                encoder,
+                inputs.target,
+                #[cfg(feature = "dynamic-resolution")]
+                self.composite_query.take(),
+            );
         }
         self.previous = Some(frame);
         self.frame_index = self.frame_index.wrapping_add(1);

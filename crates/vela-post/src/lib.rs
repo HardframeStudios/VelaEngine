@@ -6,6 +6,21 @@ use glam::{Mat3, Mat4, Vec2, Vec3};
 
 pub mod color;
 
+#[cfg(feature = "dynamic-resolution")]
+pub mod resolution;
+#[cfg(feature = "dynamic-resolution")]
+pub use resolution::*;
+
+#[cfg(feature = "temporal-upscaling")]
+pub fn scaled_extent(display: [u32; 2], scale: f32) -> [u32; 2] {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 1.)
+    } else {
+        1.
+    };
+    display.map(|axis| ((axis as f32 * scale).round() as u32).max(1))
+}
+
 #[cfg(feature = "gpu")]
 pub mod contracts;
 #[cfg(feature = "gpu")]
@@ -133,6 +148,12 @@ pub struct Underwater {
 
 #[derive(Clone, Copy, Debug)]
 pub struct PostSettings {
+    /// Linear scene resolution relative to display, 0.5..=1. Ignored without TAA.
+    #[cfg(feature = "temporal-upscaling")]
+    pub render_scale: f32,
+    /// When set, use GPU frame-time feedback instead of a fixed scale.
+    #[cfg(feature = "dynamic-resolution")]
+    pub dynamic_resolution: Option<DynamicResolution>,
     pub temporal: Temporal,
     pub exposure: Exposure,
     pub bloom: Bloom,
@@ -145,6 +166,10 @@ pub struct PostSettings {
 impl Default for PostSettings {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "temporal-upscaling")]
+            render_scale: 1.,
+            #[cfg(feature = "dynamic-resolution")]
+            dynamic_resolution: None,
             temporal: Temporal {
                 #[cfg(feature = "motion-vectors")]
                 motion_vectors: false,

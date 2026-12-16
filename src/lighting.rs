@@ -326,6 +326,8 @@ impl LightingPipeline {
         };
         #[cfg(feature = "post")]
         let mut post_frame = None;
+        #[cfg(feature = "temporal-upscaling")]
+        let [width, height] = self.scene_extent([width, height], post_active);
         self.sync_shadow_cache(&mut extractor);
         #[cfg(feature = "post")]
         let mut list = list;
@@ -376,40 +378,21 @@ impl LightingPipeline {
                 .encode_clouds(queue, &mut encoder, &list, light, [width, height])
                 .map_err(RenderError::from);
             if cloud_res.is_ok() {
+                #[cfg(feature = "dynamic-resolution")]
+                if let Some(timers) = &mut self.renderer.timers {
+                    timers.defer_finish = post_active
+                        && self
+                            .post
+                            .as_ref()
+                            .is_some_and(|p| p.resolution.view.is_some());
+                }
                 self.encode_opaque(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds(&mut encoder, target);
                 #[cfg(feature = "hdr-transparency")]
                 self.draw_transparent(&mut encoder, target);
                 #[cfg(feature = "post")]
-                if let (Some(post), Some(frame)) = (&mut self.post, post_frame) {
-                    let temporal = post.settings.temporal;
-                    let motion = if temporal.taa_enabled()
-                        || temporal.blur_enabled()
-                        || temporal.export_motion()
-                    {
-                        self.motion
-                            .capture(scene, &list.table, frame, post.previous);
-                        Some(crate::post::ObjectMotion {
-                            visibility: &self.renderer.screen.vis_view,
-                            transforms: &self.motion.transforms,
-                        })
-                    } else {
-                        self.motion.transforms.clear();
-                        self.motion.table_id = 0;
-                        None
-                    };
-                    post.encode_with_objects(
-                        queue,
-                        &mut encoder,
-                        crate::post::PostInputs {
-                            color: &self.renderer.screen.hdr_view,
-                            depth: self.renderer.depth_view(),
-                            velocity: None,
-                            target,
-                        },
-                        frame,
-                        motion,
-                    );
+                if let Some(frame) = post_frame {
+                    self.encode_post(queue, &mut encoder, scene, &list, target, frame);
                 }
                 overlay(&mut encoder);
                 queue.submit([encoder.finish()]);

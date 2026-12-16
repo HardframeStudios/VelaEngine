@@ -74,6 +74,12 @@ pub enum PostMode {
     Taa,
     #[cfg(feature = "motion-vectors")]
     Vectors,
+    #[cfg(feature = "temporal-upscaling")]
+    Upscale,
+    #[cfg(feature = "dynamic-resolution")]
+    Dynamic,
+    #[cfg(feature = "ssr")]
+    Ssr,
 }
 
 pub const POST_PRESETS: &[PostMode] = &[
@@ -85,6 +91,12 @@ pub const POST_PRESETS: &[PostMode] = &[
     PostMode::Taa,
     #[cfg(feature = "motion-vectors")]
     PostMode::Vectors,
+    #[cfg(feature = "temporal-upscaling")]
+    PostMode::Upscale,
+    #[cfg(feature = "dynamic-resolution")]
+    PostMode::Dynamic,
+    #[cfg(feature = "ssr")]
+    PostMode::Ssr,
 ];
 
 impl PostMode {
@@ -94,6 +106,12 @@ impl PostMode {
             "taa" => Some(Self::Taa),
             #[cfg(feature = "motion-vectors")]
             "vectors" => Some(Self::Vectors),
+            #[cfg(feature = "temporal-upscaling")]
+            "upscale" => Some(Self::Upscale),
+            #[cfg(feature = "dynamic-resolution")]
+            "dynamic" => Some(Self::Dynamic),
+            #[cfg(feature = "ssr")]
+            "ssr" => Some(Self::Ssr),
             "off" => Some(Self::Off),
             "clean" => Some(Self::Clean),
             "bodycam" => Some(Self::Bodycam),
@@ -109,6 +127,12 @@ impl PostMode {
             Self::Taa => "TAA",
             #[cfg(feature = "motion-vectors")]
             Self::Vectors => "TAA + vectors",
+            #[cfg(feature = "temporal-upscaling")]
+            Self::Upscale => "TAAU 67%",
+            #[cfg(feature = "dynamic-resolution")]
+            Self::Dynamic => "Dynamic 3ms",
+            #[cfg(feature = "ssr")]
+            Self::Ssr => "TAA + SSR",
             Self::Off => "Off",
             Self::Clean => "Clean",
             Self::Bodycam => "Bodycam",
@@ -131,6 +155,23 @@ impl PostMode {
                 s.temporal.motion_vectors = true;
                 Some(s)
             }
+            #[cfg(feature = "temporal-upscaling")]
+            Self::Upscale => {
+                let mut s = Self::Taa.settings()?;
+                s.render_scale = 2. / 3.;
+                Some(s)
+            }
+            #[cfg(feature = "dynamic-resolution")]
+            Self::Dynamic => {
+                let mut s = Self::Taa.settings()?;
+                s.dynamic_resolution = Some(vela::post::DynamicResolution {
+                    target_ms: 3.,
+                    ..Default::default()
+                });
+                Some(s)
+            }
+            #[cfg(feature = "ssr")]
+            Self::Ssr => Self::Taa.settings(),
             Self::Off => None,
             Self::Clean => Some(PostSettings::default()),
             Self::Bodycam => Some(PostSettings::bodycam()),
@@ -139,21 +180,24 @@ impl PostMode {
         }
     }
 
-    pub fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Clean,
-            Self::Clean => Self::Bodycam,
-            Self::Bodycam => Self::Rain,
-            Self::Rain => Self::Underwater,
-            Self::Underwater => Self::Spatial,
-            Self::Spatial => Self::Taa,
-            #[cfg(feature = "motion-vectors")]
-            Self::Taa => Self::Vectors,
-            #[cfg(feature = "motion-vectors")]
-            Self::Vectors => Self::Off,
-            #[cfg(not(feature = "motion-vectors"))]
-            Self::Taa => Self::Off,
+    pub fn apply(self, pipeline: &mut LightingPipeline) {
+        #[cfg(feature = "ssr")]
+        pipeline
+            .settings
+            .set_stage(vela::lighting::STAGE_SSR, self == Self::Ssr);
+        if let Some(settings) = self.settings() {
+            pipeline.enable_post(settings);
+        } else {
+            pipeline.post = None;
         }
+    }
+
+    pub fn next(self) -> Self {
+        let next = POST_PRESETS
+            .iter()
+            .position(|&mode| mode == self)
+            .map_or(0, |i| i + 1);
+        POST_PRESETS.get(next).copied().unwrap_or(Self::Off)
     }
 }
 
@@ -232,14 +276,25 @@ pub fn parse_args() -> Result<Options> {
             }
             "--post" => {
                 let v = it.next().context(
-                    "--post requires off|clean|bodycam|rain|underwater|spatial|taa|vectors",
+                    "--post requires off|clean|bodycam|rain|underwater|spatial|taa|vectors|upscale|dynamic|ssr",
                 )?;
-                anyhow::ensure!(
-                    v != "vectors" || cfg!(feature = "motion-vectors"),
-                    "--post vectors requires --features motion-vectors"
-                );
+                match v.as_str() {
+                    "vectors" if !cfg!(feature = "motion-vectors") => {
+                        anyhow::bail!("--post vectors requires --features motion-vectors")
+                    }
+                    "upscale" if !cfg!(feature = "temporal-upscaling") => {
+                        anyhow::bail!("--post upscale requires --features temporal-upscaling")
+                    }
+                    "dynamic" if !cfg!(feature = "dynamic-resolution") => {
+                        anyhow::bail!("--post dynamic requires --features dynamic-resolution")
+                    }
+                    "ssr" if !cfg!(feature = "ssr") => {
+                        anyhow::bail!("--post ssr requires --features ssr")
+                    }
+                    _ => {}
+                }
                 opts.post = PostMode::parse(&v).with_context(|| {
-                    format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater|spatial|taa|vectors)")
+                    format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater|spatial|taa|vectors|upscale|dynamic|ssr)")
                 })?;
             }
             other => anyhow::bail!("unknown option `{other}`"),
@@ -389,9 +444,7 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     }
 
     apply_preset(&mut pipeline.settings, opts.preset, opts.droplet_um);
-    if let Some(post) = opts.post.settings() {
-        pipeline.enable_post(post);
-    }
+    opts.post.apply(&mut pipeline);
     let frames = opts.frames.max(1);
     for _ in 0..frames {
         step_world(&mut world, 1.0 / 60.0);
@@ -413,6 +466,10 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         tm.froxel_fog_ms.unwrap_or(0.0),
         tm.lighting_ms.unwrap_or(0.0),
         tm.total_ms().unwrap_or(0.0),
+    );
+    println!(
+        "Scene {}x{} -> {}x{}",
+        pipeline.renderer.screen.width, pipeline.renderer.screen.height, WIDTH, HEIGHT
     );
     if let Some(path) = &opts.output {
         readback::save(&device, &queue, &target, path)?;
@@ -504,9 +561,7 @@ impl ApplicationHandler for InteractiveApp {
         }
         pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
         apply_preset(&mut pipeline.settings, self.preset_idx, self.droplet_um);
-        if let Some(post) = self.post.settings() {
-            pipeline.enable_post(post);
-        }
+        self.post.apply(&mut pipeline);
         let hud = Hud::new(&device, format);
         self.window = Some(window);
         self.surface = Some(surface);
@@ -578,12 +633,7 @@ impl ApplicationHandler for InteractiveApp {
                     KeyCode::KeyO => {
                         self.post = self.post.next();
                         if let Some(p) = &mut self.pipeline {
-                            match self.post.settings() {
-                                Some(post) => {
-                                    p.enable_post(post);
-                                }
-                                None => p.post = None,
-                            }
+                            self.post.apply(p);
                         }
                     }
                     KeyCode::KeyP => self.paused = !self.paused,
@@ -597,6 +647,7 @@ impl ApplicationHandler for InteractiveApp {
                     let dv = p.settings.debug_view;
                     apply_preset(&mut p.settings, self.preset_idx, self.droplet_um);
                     p.settings.debug_view = dv;
+                    self.post.apply(p);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -660,9 +711,11 @@ impl ApplicationHandler for InteractiveApp {
                 self.hud_text.clear();
                 let _ = writeln!(
                     self.hud_text,
-                    "{} | Post {} | {:.0} FPS | CPU {:.2}ms | SIMD {} | Motion {} rows",
+                    "{} | Post {} | {}x{} | {:.0} FPS | CPU {:.2}ms | SIMD {} | Motion {} rows",
                     PRESETS[self.preset_idx].short_name,
                     self.post.label(),
+                    pipeline.renderer.screen.width,
+                    pipeline.renderer.screen.height,
                     fps,
                     cpu_ms,
                     VolumetricSimdIsa::active().label(),

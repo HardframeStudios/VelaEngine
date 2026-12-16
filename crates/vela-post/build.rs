@@ -7,8 +7,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         println!("cargo::rerun-if-changed=src/contracts.rs");
-        let compiled =
-            vela_shader::compile_glsl_file("src/shaders/post.glsl", contracts::post_contract())?;
+        let mut source = vela_shader::preprocess_file("src/shaders/post.glsl")?;
+        if cfg!(feature = "temporal-upscaling") {
+            source
+                .source
+                .insert_str("#version 450".len(), "\n#define VELA_UPSCALE 1");
+        }
+        let compiled = vela_shader::glsl::compile_preprocessed(source, contracts::post_contract())?;
         compiled.emit_rerun_if_changed();
         compiled.write_to_out_dir("post")?;
     }

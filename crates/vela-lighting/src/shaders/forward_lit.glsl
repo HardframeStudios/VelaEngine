@@ -54,6 +54,10 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     uvec4 grid_dims;    // tiles_x, tiles_y, z_slices, pixel_shift
     uvec4 flags;        // stage_mask, cascade_count, debug_view, cache_hit_mask
     vec4 environment;   // fog density, surface grain, sky fade start, solar radius
+#ifdef VELA_SSR
+    vec4 ssr;       // distance, thickness, roughness cutoff, strength
+    vec4 ssr_range; // near, far, steps, unused
+#endif
 } frame;
 
 struct GpuLocalLight {
@@ -668,7 +672,14 @@ vec3 sky_radiance(vec3 ray_dir) {
 
 // All lighting of one surface point: sun with cascaded and contact shadows,
 // clustered local lights, ambient with occlusion, and the debug views.
-vec4 shade(Surface i) {
+struct Lighting {
+    vec3 direct;
+    vec3 indirect;
+    vec2 csm;
+    uint light_count;
+};
+
+Lighting shade(Surface i, vec4 reflection) {
     float metal = clamp(i.base.w, 0.0, 1.0);
     float rough = clamp(abs(i.glow.w), 0.08, 1.0);
     vec3 to_eye = frame.eye.xyz - i.p;
@@ -695,7 +706,6 @@ vec4 shade(Surface i) {
         csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
     }
     float sun_vis = csm.x;
-    uint cascade_idx = uint(csm.y);
 
     vec2 screen_uv = i.pixel * frame.viewport.zw;
     if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
@@ -780,16 +790,31 @@ vec4 shade(Surface i) {
                               rough * probe.params.w).rgb * probe.params.z;
     }
 #endif
+#if defined(VELA_SSR) && defined(ENTRY_vis_resolve_fs)
+    env_spec = mix(env_spec,reflection.rgb,reflection.a);
+#endif
     gtao_vis *= i.ao;
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
     vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
 
-    vec3 direct_total = direct_diff + direct_spec;
-    vec3 indirect_total = indirect_diff + indirect_spec;
-    vec3 hdr = i.glow.rgb + indirect_total + direct_total;
+    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);
+}
 
+// Apply view-dependent fog and debug modes once, never on the secondary ray.
+vec4 finish_surface(Surface i, Lighting lit) {
+    vec3 direct_total = lit.direct;
+    vec3 indirect_total = lit.indirect;
+    uint cell_light_count = lit.light_count;
+    float sun_vis = lit.csm.x;
+    uint cascade_idx = uint(lit.csm.y);
+    vec3 hdr = i.glow.rgb + indirect_total + direct_total;
+    vec2 screen_uv = i.pixel * frame.viewport.zw;
+    vec3 to_eye = frame.eye.xyz - i.p;
+    float cam_dist = length(to_eye);
+    vec3 v = (frame.parallel.w > 0.0) ? frame.parallel.xyz : (to_eye / max(cam_dist, 1e-5));
+    float view_depth = max(dot(frame.view_z_row, vec4(i.p, 1.0)), 0.001);
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
     if (fog_u.vol_flags.x != 0u) {
@@ -874,7 +899,7 @@ void main() {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
-    o_color = vec4(min(shade(surface).rgb, vec3(65504.0)), alpha);
+    o_color = vec4(min(finish_surface(surface,shade(surface,vec4(0.0))).rgb, vec3(65504.0)), alpha);
 }
 #endif
 
@@ -886,6 +911,11 @@ layout(set = 2, binding = 10) uniform utexture2D vis_tex;
 layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
 layout(location = 0) out vec4 o_color;
+
+#include "visibility_surface.glsl"
+#ifdef VELA_SSR
+#include "reflections.glsl"
+#endif
 
 // Bit 16 in flags.w requests raw radiance before exposure and display mapping.
 vec3 resolve_color(vec3 radiance) {
@@ -942,32 +972,12 @@ void main() {
         o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
         return;
     }
-    uint row = (vis.x & 0x7FFFFFFFu) - 1u;
-    Instance inst = instances[row];
-    vec3 n = unpack_oct_normal(vis.y);
-    float z_ndc = texelFetch(vis_depth_tex, px, 0).r;
-    vec2 ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
-    vec4 h = frame.inv_clip_rel * vec4(ndc.x, ndc.y, z_ndc, 1.0);
-    vec3 world_p = frame.eye.xyz + h.xyz * (1.0 / h.w);
-
-    // The prepass oriented n against the rasterized face. Preserve it even
-    // where a smooth silhouette normal points slightly away from the eye.
-    vec3 rel = world_p - vec3(inst.a.w, inst.b.w, inst.c.w);
-    vec3 x = cross(inst.b.xyz, inst.c.xyz);
-    vec3 y = cross(inst.c.xyz, inst.a.xyz);
-    vec3 z = cross(inst.a.xyz, inst.b.xyz);
-    vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
-    float ao = 1.0;
-#ifdef VELA_MATERIALS
-    uvec4 packed = texelFetch(surface_tex, px, 0);
-    vec3 orm = unpackUnorm4x8(packed.x).rgb;
-    vec2 be = unpackHalf2x16(packed.z);
-    inst.base.rgb *= vec3(unpackHalf2x16(packed.y), be.x);
-    if (inst.base.w >= 0.0) { inst.base.w *= orm.b; }
-    inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
-    ao = orm.r;
+    Surface receiver = visible_surface(px,vis);
+#ifdef VELA_SSR
+    Lighting lit = shade_reflection(receiver);
+#else
+    Lighting lit = shade(receiver,vec4(0.0));
 #endif
-    vec4 hdr = shade(Surface(object_p, world_p, n, vec3(0.0), true, inst.base, inst.glow, gl_FragCoord.xy, ao, false));
-    o_color = vec4(resolve_color(hdr.rgb), 1.0);
+    o_color = vec4(resolve_color(finish_surface(receiver,lit).rgb), 1.0);
 }
 #endif

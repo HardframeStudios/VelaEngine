@@ -217,3 +217,96 @@ impl MotionHistory {
         self.displaced.clear();
     }
 }
+
+use crate::gpu::wgpu as w;
+
+impl super::LightingPipeline {
+    #[cfg(feature = "temporal-upscaling")]
+    pub fn scene_extent(&mut self, display: [u32; 2], active: bool) -> [u32; 2] {
+        let Some(post) = self.post.as_mut().filter(|_| active) else {
+            return display;
+        };
+        #[cfg(feature = "dynamic-resolution")]
+        if let Some(config) = post
+            .settings
+            .dynamic_resolution
+            .filter(|_| post.settings.temporal.taa_enabled())
+        {
+            let sample = match self.renderer.timers.as_mut() {
+                Some(timers) => {
+                    timers.poll();
+                    timers.frame_ms.take()
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                None => {
+                    let now = std::time::Instant::now();
+                    post.resolution
+                        .last_frame
+                        .replace(now)
+                        .map(|last| (now - last).as_secs_f32() * 1000.)
+                }
+                // Browser hosts supply elapsed frame time via requestAnimationFrame.
+                #[cfg(target_arch = "wasm32")]
+                None => Some(self.post_delta_seconds * 1000.),
+            };
+            post.resolution.update(display, config, sample);
+        } else if post.resolution.view.is_some() {
+            post.resolution.reset();
+        }
+        post.render_extent(display)
+    }
+
+    pub fn encode_post(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        scene: &Scene,
+        list: &crate::view::RenderList,
+        target: &w::TextureView,
+        frame: PostFrame,
+    ) {
+        let Some(post) = &mut self.post else {
+            return;
+        };
+        #[cfg(feature = "dynamic-resolution")]
+        if let Some(timers) = self.renderer.timers.as_mut().filter(|t| t.defer_finish) {
+            let slot = super::gpu_timers::SLOT_COMPOSITE;
+            if let Some(base) = timers.alloc_span(slot) {
+                timers.frame_mask |= 1 << slot;
+                post.composite_query = Some((timers.queries.clone(), base));
+            }
+        }
+        let temporal = post.settings.temporal;
+        let motion =
+            if temporal.taa_enabled() || temporal.blur_enabled() || temporal.export_motion() {
+                self.motion
+                    .capture(scene, &list.table, frame, post.previous);
+                Some(crate::post::ObjectMotion {
+                    visibility: &self.renderer.screen.vis_view,
+                    transforms: &self.motion.transforms,
+                })
+            } else {
+                self.motion.transforms.clear();
+                self.motion.table_id = 0;
+                None
+            };
+        post.encode_with_objects(
+            queue,
+            encoder,
+            crate::post::PostInputs {
+                color: &self.renderer.screen.hdr_view,
+                depth: self.renderer.depth_view(),
+                velocity: None,
+                target,
+            },
+            frame,
+            motion,
+        );
+
+        #[cfg(feature = "dynamic-resolution")]
+        if let Some(timers) = self.renderer.timers.as_mut().filter(|t| t.defer_finish) {
+            timers.defer_finish = false;
+            timers.finish(encoder);
+        }
+    }
+}

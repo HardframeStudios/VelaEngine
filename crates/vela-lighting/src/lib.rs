@@ -99,6 +99,7 @@ pub const STAGE_HEIGHT_FOG: u32 = 1 << 7;
 pub const STAGE_LOCAL_FOG: u32 = 1 << 8;
 pub const STAGE_GOD_RAYS: u32 = 1 << 9;
 pub const STAGE_FROXEL_FOG: u32 = 1 << 10;
+pub const STAGE_SSR: u32 = 1 << 11;
 pub const STAGE_VOLUMETRICS: u32 =
     STAGE_HEIGHT_FOG | STAGE_LOCAL_FOG | STAGE_GOD_RAYS | STAGE_FROXEL_FOG;
 pub const STAGE_ALL: u32 = STAGE_CSM
@@ -377,9 +378,37 @@ pub struct LightingTelemetry {
     pub active_froxels: u32,
 }
 
+/// One-bounce, current-frame screen-space reflections. Enable with `STAGE_SSR`.
+#[cfg(feature = "ssr")]
+#[derive(Clone, Copy, Debug)]
+pub struct SsrConfig {
+    /// Maximum world-space ray travel and depth slab thickness.
+    pub distance: f32,
+    pub thickness: f32,
+    pub max_roughness: f32,
+    pub strength: f32,
+    /// Maximum projected samples per ray, clamped to 1..=64.
+    pub steps: u32,
+}
+
+#[cfg(feature = "ssr")]
+impl Default for SsrConfig {
+    fn default() -> Self {
+        Self {
+            distance: 32.,
+            thickness: 0.25,
+            max_roughness: 0.5,
+            strength: 1.,
+            steps: 24,
+        }
+    }
+}
+
 /// Composable runtime settings for all enabled lighting stages.
 #[derive(Clone, Copy, Debug)]
 pub struct LightingSettings {
+    #[cfg(feature = "ssr")]
+    pub ssr: SsrConfig,
     /// Gaussian distance fog in inverse world units, tinted by the sky. Zero disables it.
     pub fog_density: f32,
     /// Strength of fine object-space mottling on rough surfaces (0..1).
@@ -409,6 +438,8 @@ pub struct LightingSettings {
 impl Default for LightingSettings {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "ssr")]
+            ssr: SsrConfig::default(),
             fog_density: 0.0,
             surface_grain: 0.,
             stages: Self::compiled_stage_mask() & STAGE_ALL,
@@ -444,6 +475,7 @@ impl LightingSettings {
                 0
             })
             | (if cfg!(feature = "hdr") { STAGE_HDR } else { 0 })
+            | (if cfg!(feature = "ssr") { STAGE_SSR } else { 0 })
             | (if cfg!(feature = "gtao") {
                 STAGE_GTAO | STAGE_BENT_NORMAL
             } else {

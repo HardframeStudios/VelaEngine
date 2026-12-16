@@ -350,74 +350,21 @@ impl LitRenderer {
                     }
                 }
             };
-            let copy_all = |encoder: &mut w::CommandEncoder| {
-                for i in 0..count {
-                    if inputs.caching_active {
-                        #[cfg(feature = "shadow-cache")]
-                        {
-                            if (inputs.rebuild_static_mask & (1u8 << i)) != 0 {
-                                GpuClusterCuller::copy_cluster_dispatch(
-                                    encoder,
-                                    &self.culler.shadow_static_clusters[i],
-                                );
-                            }
-                            if (inputs.movable_update_mask & (1u8 << i)) != 0 {
-                                GpuClusterCuller::copy_cluster_dispatch(
-                                    encoder,
-                                    &self.culler.shadow_movable_clusters[i],
-                                );
-                            }
-                        }
-                        #[cfg(not(feature = "shadow-cache"))]
-                        GpuClusterCuller::copy_cluster_dispatch(
-                            encoder,
-                            &self.culler.shadow_combined_clusters[i],
-                        );
-                    } else {
-                        GpuClusterCuller::copy_cluster_dispatch(
-                            encoder,
-                            &self.culler.shadow_combined_clusters[i],
-                        );
-                    }
-                }
-            };
-            {
-                let ts = self
-                    .timers
-                    .as_mut()
-                    .and_then(|t| t.compute_writes(SLOT_SHADOWS));
-                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting shadow cluster cull"),
-                    timestamp_writes: ts,
-                });
-                run_stage(&mut cpass, 0);
-            }
-            copy_all(encoder);
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(SLOT_SHADOWS));
+            // One pass for every slot: the stages chain through the indirect
+            // arguments their `prepare_*` entries write, with no copies between.
+            let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                label: Some("vela-lighting shadow cluster cull"),
+                timestamp_writes: ts,
+            });
+            run_stage(&mut cpass, 0);
             if any_shadow_dag {
-                {
-                    let ts = self
-                        .timers
-                        .as_mut()
-                        .and_then(|t| t.compute_writes(SLOT_SHADOWS));
-                    let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                        label: Some("vela-lighting shadow dag groups"),
-                        timestamp_writes: ts,
-                    });
-                    run_stage(&mut cpass, 1);
-                }
-                copy_all(encoder);
+                run_stage(&mut cpass, 1);
             }
-            {
-                let ts = self
-                    .timers
-                    .as_mut()
-                    .and_then(|t| t.compute_writes(SLOT_SHADOWS));
-                let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting shadow cluster compact"),
-                    timestamp_writes: ts,
-                });
-                run_stage(&mut cpass, 2);
-            }
+            run_stage(&mut cpass, 2);
         }
 
         let mut pass_idx = 0usize;

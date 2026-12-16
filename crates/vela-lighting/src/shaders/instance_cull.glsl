@@ -68,6 +68,13 @@ layout(std430, set = 0, binding = 7) buffer CtrlBuf {
     uint ctrl[];
 };
 layout(set = 0, binding = 8) uniform texture2D pyramid;
+// Indirect arguments of the dispatches that follow, in the layout of `ctrl`.
+// Only the single-thread `prepare_*` entries write them, through a bind group
+// of their own: the next stage then reads this buffer as its indirect source
+// in the same pass, where the block it updates itself cannot serve.
+layout(std430, set = 0, binding = 9) buffer DispatchBuf {
+    uint dispatch_args[];
+};
 
 uint find_batch(uint idx, uint count) {
     if (count <= 1u) {
@@ -225,6 +232,9 @@ void main() {
     ctrl[0] = (rcount + 63u) / 64u;
     ctrl[1] = 1u;
     ctrl[2] = 1u;
+    dispatch_args[0] = ctrl[0];
+    dispatch_args[1] = 1u;
+    dispatch_args[2] = 1u;
 }
 #endif
 

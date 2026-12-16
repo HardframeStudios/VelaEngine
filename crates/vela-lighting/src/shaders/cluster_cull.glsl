@@ -76,6 +76,13 @@ layout(std430, set = 0, binding = 7) buffer StatsCountsBuf {
     uint stats_counts[];
 };
 layout(set = 0, binding = 8) uniform texture2D pyramid;
+// Indirect arguments of the dispatches that follow, in the layout of `ctrl`.
+// Only the single-thread `prepare_*` entries write them, through a bind group
+// of their own: the next stage then reads this buffer as its indirect source
+// in the same pass, where the block it updates itself cannot serve.
+layout(std430, set = 0, binding = 9) buffer DispatchBuf {
+    uint dispatch_args[];
+};
 
 uint find_job(uint global_idx, uint job_count) {
     if (job_count <= 1u) {
@@ -347,6 +354,12 @@ void main() {
     ctrl[4] = (rcount + 63u) / 64u;
     ctrl[5] = 1u;
     ctrl[6] = 1u;
+    dispatch_args[0] = dx;
+    dispatch_args[1] = dy;
+    dispatch_args[2] = 1u;
+    dispatch_args[4] = ctrl[4];
+    dispatch_args[5] = 1u;
+    dispatch_args[6] = 1u;
 }
 #endif
 
@@ -361,5 +374,8 @@ void main() {
     ctrl[16] = dx;
     ctrl[17] = dy;
     ctrl[18] = 1u;
+    dispatch_args[16] = dx;
+    dispatch_args[17] = dy;
+    dispatch_args[18] = 1u;
 }
 #endif

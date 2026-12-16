@@ -7,6 +7,11 @@ use crate::{gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
 use glam::Mat4;
 use wgpu as w;
 
+use super::prepare::{
+    CLUSTER_PREPARE, DAG_PREPARE, INST_PREPARE, PrepareBuffers, PrepareGroups, PrepareLayouts,
+    dispatch_buffer, prepare_group,
+};
+
 pub const CTRL_BYTES: u64 = 48 * 4;
 pub const INST_CTRL_BYTES: u64 = 8 * 4;
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
@@ -187,6 +192,7 @@ pub fn frustum_planes(clip: Mat4) -> [[f32; 4]; 6] {
 
 /// Bind group layouts shared across [`crate::gpu_cull::GpuClusterCuller`] pipelines.
 pub struct CullLayouts {
+    pub prepare: PrepareLayouts,
     pub cull_bgl: w::BindGroupLayout,
     pub dag_bgl: w::BindGroupLayout,
     pub compact_bgl: w::BindGroupLayout,
@@ -230,9 +236,11 @@ pub struct ClusterSlotBuffers {
     pub indices_late: w::Buffer,
     pub indices_cap: u32,
     pub ctrl_buf: w::Buffer,
-    /// Separate `INDIRECT | COPY_DST` mirror of `ctrl_buf` for `dispatch_workgroups_indirect`
+    /// Indirect arguments in the layout of `ctrl_buf` for `dispatch_workgroups_indirect`,
+    /// written by the `prepare_*` entries through `prepare`
     /// (WebGPU forbids binding one buffer as `STORAGE_READ_WRITE` and `INDIRECT` in the same dispatch).
     pub dispatch_buf: w::Buffer,
+    pub prepare: PrepareGroups,
     pub cull_params_early: w::Buffer,
     pub cull_params_late: w::Buffer,
     pub compact_params_early: w::Buffer,
@@ -267,7 +275,7 @@ pub struct ClusterSlotBuffers {
 }
 
 impl ClusterSlotBuffers {
-    pub fn new(device: &w::Device, with_late: bool) -> Self {
+    pub fn new(device: &w::Device, with_late: bool, layouts: &PrepareLayouts) -> Self {
         let storage = |label, bytes: u64, extra: w::BufferUsages| {
             device.create_buffer(&w::BufferDescriptor {
                 label: Some(label),
@@ -286,6 +294,35 @@ impl ClusterSlotBuffers {
         };
         let init_vis = 64u32;
         let init_idx = 4096u32;
+        let ctrl_buf = storage(
+            "vela cull ctrl",
+            CTRL_BYTES,
+            w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+        );
+        let dispatch_buf = dispatch_buffer(device, "vela cull dispatch", CTRL_BYTES);
+        let cull_params_early =
+            uniform("vela cull params e", size_of::<ClusterCullParams>() as u64);
+        let cull_params_late = uniform("vela cull params l", size_of::<ClusterCullParams>() as u64);
+        let dag_params_early = uniform("vela dag params e", size_of::<DagCullParams>() as u64);
+        let dag_params_late = uniform("vela dag params l", size_of::<DagCullParams>() as u64);
+        let group = |layout, at, params| {
+            prepare_group(
+                device,
+                layout,
+                at,
+                PrepareBuffers {
+                    params,
+                    ctrl: &ctrl_buf,
+                    dispatch: &dispatch_buf,
+                },
+            )
+        };
+        let prepare = PrepareGroups {
+            flat: [&cull_params_early, &cull_params_late]
+                .map(|params| group(&layouts.cluster, CLUSTER_PREPARE, params)),
+            dag: [&dag_params_early, &dag_params_late]
+                .map(|params| group(&layouts.dag, DAG_PREPARE, params)),
+        };
         Self {
             jobs_buf: storage("vela cull jobs", 16 * 16, w::BufferUsages::COPY_DST),
             jobs_cap: 16,
@@ -329,19 +366,11 @@ impl ClusterSlotBuffers {
                 w::BufferUsages::INDEX,
             ),
             indices_cap: init_idx,
-            ctrl_buf: storage(
-                "vela cull ctrl",
-                CTRL_BYTES,
-                w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
-            ),
-            dispatch_buf: device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela cull dispatch"),
-                size: CTRL_BYTES,
-                usage: w::BufferUsages::INDIRECT | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            cull_params_early: uniform("vela cull params e", size_of::<ClusterCullParams>() as u64),
-            cull_params_late: uniform("vela cull params l", size_of::<ClusterCullParams>() as u64),
+            ctrl_buf,
+            dispatch_buf,
+            prepare,
+            cull_params_early,
+            cull_params_late,
             compact_params_early: uniform(
                 "vela compact params e",
                 size_of::<CompactParams>() as u64,
@@ -356,8 +385,8 @@ impl ClusterSlotBuffers {
             dag_cand_cap: 128,
             dag_reject_cap: 128,
             dag_tile_reject_cap: 64,
-            dag_params_early: uniform("vela dag params e", size_of::<DagCullParams>() as u64),
-            dag_params_late: uniform("vela dag params l", size_of::<DagCullParams>() as u64),
+            dag_params_early,
+            dag_params_late,
             self_gen: 1,
             cached_cull_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
             cached_dag_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
@@ -637,8 +666,10 @@ pub struct WholeInstSlotBuffers {
     pub reject_insts: w::Buffer,
     pub rows_cap: u32,
     pub ctrl_buf: w::Buffer,
-    /// Separate `INDIRECT | COPY_DST` mirror of `ctrl_buf[0..16]` for `dispatch_workgroups_indirect`.
+    /// Indirect arguments of the late cull for `dispatch_workgroups_indirect`,
+    /// written by `prepare_inst_late` through `prepare_bg`.
     pub dispatch_buf: w::Buffer,
+    pub prepare_bg: w::BindGroup,
     pub params_early: w::Buffer,
     pub params_late: w::Buffer,
     pub self_gen: u64,
@@ -650,7 +681,7 @@ pub struct WholeInstSlotBuffers {
 }
 
 impl WholeInstSlotBuffers {
-    pub fn new(device: &w::Device) -> Self {
+    pub fn new(device: &w::Device, layouts: &PrepareLayouts) -> Self {
         let storage = |label, size: u64, extra: w::BufferUsages| {
             device.create_buffer(&w::BufferDescriptor {
                 label: Some(label),
@@ -669,6 +700,23 @@ impl WholeInstSlotBuffers {
         };
         let init_b = 32u32;
         let init_r = 256u32;
+        let ctrl_buf = storage(
+            "vela whole inst ctrl",
+            INST_CTRL_BYTES,
+            w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+        );
+        let dispatch_buf = dispatch_buffer(device, "vela whole inst dispatch", 16);
+        let params_early = uniform("vela inst params e");
+        let prepare_bg = prepare_group(
+            device,
+            &layouts.inst,
+            INST_PREPARE,
+            PrepareBuffers {
+                params: &params_early,
+                ctrl: &ctrl_buf,
+                dispatch: &dispatch_buf,
+            },
+        );
         Self {
             batches_buf: storage(
                 "vela whole batches",
@@ -702,18 +750,10 @@ impl WholeInstSlotBuffers {
                 w::BufferUsages::empty(),
             ),
             rows_cap: init_r,
-            ctrl_buf: storage(
-                "vela whole inst ctrl",
-                INST_CTRL_BYTES,
-                w::BufferUsages::INDIRECT | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
-            ),
-            dispatch_buf: device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole inst dispatch"),
-                size: 16,
-                usage: w::BufferUsages::INDIRECT | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            params_early: uniform("vela inst params e"),
+            ctrl_buf,
+            dispatch_buf,
+            prepare_bg,
+            params_early,
             params_late: uniform("vela inst params l"),
             self_gen: 1,
             cached_key: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),

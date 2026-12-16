@@ -7,6 +7,8 @@ pub mod buffers;
 pub use buffers::*;
 #[path = "gpu_cull_dag.rs"]
 pub mod dag;
+#[path = "gpu_cull_prepare.rs"]
+pub mod prepare;
 pub use dag::*;
 
 #[cfg(feature = "hdr")]
@@ -139,7 +141,8 @@ impl GpuClusterCuller {
             entries: &[ro_storage(0, vs), ro_storage(1, vs), ro_storage(2, vs)],
         });
         let dag_bgl = create_dag_bgl(device);
-        let dag = DagCullPipelines::new(device, &dag_bgl);
+        let prepare = prepare::PrepareLayouts::new(device);
+        let dag = DagCullPipelines::new(device, &dag_bgl, &prepare.dag);
 
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::cluster_cull_contract().
         let cull_mod = unsafe {
@@ -152,6 +155,11 @@ impl GpuClusterCuller {
         let cull_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting cluster cull pl"),
             bind_group_layouts: &[Some(&cull_bgl)],
+            immediate_size: 0,
+        });
+        let cull_prepare_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela-lighting cluster prepare pl"),
+            bind_group_layouts: &[Some(&prepare.cluster)],
             immediate_size: 0,
         });
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::cluster_compact_contract().
@@ -178,6 +186,11 @@ impl GpuClusterCuller {
         let inst_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting instance cull pl"),
             bind_group_layouts: &[Some(&inst_bgl)],
+            immediate_size: 0,
+        });
+        let inst_prepare_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela-lighting instance prepare pl"),
+            bind_group_layouts: &[Some(&prepare.inst)],
             immediate_size: 0,
         });
 
@@ -285,13 +298,6 @@ impl GpuClusterCuller {
         let (stats_tx, stats_rx) = mpsc::sync_channel(1);
 
         Self {
-            layouts: CullLayouts {
-                cull_bgl,
-                dag_bgl,
-                compact_bgl,
-                inst_bgl,
-                virtual_bgl,
-            },
             reset_cull_pipeline: make_compute(
                 device,
                 "reset_cull",
@@ -316,14 +322,14 @@ impl GpuClusterCuller {
             prepare_early_pipeline: make_compute(
                 device,
                 "prepare_early_compact",
-                &cull_pl,
+                &cull_prepare_pl,
                 &cull_mod,
                 "prepare_early_compact",
             ),
             prepare_late_pipeline: make_compute(
                 device,
                 "prepare_late_compact",
-                &cull_pl,
+                &cull_prepare_pl,
                 &cull_mod,
                 "prepare_late_compact",
             ),
@@ -358,7 +364,7 @@ impl GpuClusterCuller {
             prepare_inst_late_pipeline: make_compute(
                 device,
                 "prepare_inst_late",
-                &inst_pl,
+                &inst_prepare_pl,
                 &inst_mod,
                 "prepare_inst_late",
             ),
@@ -378,18 +384,28 @@ impl GpuClusterCuller {
             #[cfg(feature = "csm")]
             shadow_virtual,
             fallback_pyramid,
-            main_clusters: ClusterSlotBuffers::new(device, true),
+            main_clusters: ClusterSlotBuffers::new(device, true, &prepare),
             #[cfg(feature = "csm")]
-            shadow_static_clusters: std::array::from_fn(|_| ClusterSlotBuffers::new(device, false)),
+            shadow_static_clusters: std::array::from_fn(|_| {
+                ClusterSlotBuffers::new(device, false, &prepare)
+            }),
             #[cfg(feature = "csm")]
             shadow_movable_clusters: std::array::from_fn(|_| {
-                ClusterSlotBuffers::new(device, false)
+                ClusterSlotBuffers::new(device, false, &prepare)
             }),
             #[cfg(feature = "csm")]
             shadow_combined_clusters: std::array::from_fn(|_| {
-                ClusterSlotBuffers::new(device, false)
+                ClusterSlotBuffers::new(device, false, &prepare)
             }),
-            whole_insts: WholeInstSlotBuffers::new(device),
+            whole_insts: WholeInstSlotBuffers::new(device, &prepare),
+            layouts: CullLayouts {
+                prepare,
+                cull_bgl,
+                dag_bgl,
+                compact_bgl,
+                inst_bgl,
+                virtual_bgl,
+            },
             stats_buf,
             stats_staging,
             stats_tx,
@@ -796,15 +812,9 @@ impl GpuClusterCuller {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.cull_early_pipeline);
         pass.dispatch_workgroups(slot.active_clusters.div_ceil(64), 1, 1);
+        pass.set_bind_group(0, &slot.prepare.flat[0], &[]);
         pass.set_pipeline(&self.prepare_early_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
-    }
-
-    pub fn copy_cluster_dispatch(encoder: &mut w::CommandEncoder, slot: &ClusterSlotBuffers) {
-        if !slot.has_any() {
-            return;
-        }
-        encoder.copy_buffer_to_buffer(&slot.ctrl_buf, 0, &slot.dispatch_buf, 0, CTRL_BYTES);
     }
 
     pub fn encode_cluster_early_compact(
@@ -839,6 +849,7 @@ impl GpuClusterCuller {
         pass.set_bind_group(0, cull_bg, &[]);
         pass.set_pipeline(&self.cull_late_pipeline);
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 16);
+        pass.set_bind_group(0, &slot.prepare.flat[1], &[]);
         pass.set_pipeline(&self.prepare_late_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -873,21 +884,9 @@ impl GpuClusterCuller {
         pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
         pass.set_pipeline(&self.cull_inst_early_pipeline);
         pass.dispatch_workgroups(self.whole_insts.active_instances.div_ceil(64), 1, 1);
+        pass.set_bind_group(0, &self.whole_insts.prepare_bg, &[]);
         pass.set_pipeline(&self.prepare_inst_late_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
-    }
-
-    pub fn copy_whole_dispatch(&self, encoder: &mut w::CommandEncoder) {
-        if self.whole_insts.active_batches == 0 || self.whole_insts.active_instances == 0 {
-            return;
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.whole_insts.ctrl_buf,
-            0,
-            &self.whole_insts.dispatch_buf,
-            0,
-            16,
-        );
     }
 
     pub fn encode_whole_late_into(&self, pass: &mut w::ComputePass<'_>) {

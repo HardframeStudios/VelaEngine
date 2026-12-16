@@ -72,7 +72,11 @@ pub fn create_dag_bgl(device: &w::Device) -> w::BindGroupLayout {
 }
 
 impl DagCullPipelines {
-    pub fn new(device: &w::Device, dag_bgl: &w::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &w::Device,
+        dag_bgl: &w::BindGroupLayout,
+        prepare_bgl: &w::BindGroupLayout,
+    ) -> Self {
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::dag_cull_contract().
         let module = unsafe {
             crate::gpu_layouts::create_trusted_shader_module(
@@ -86,13 +90,18 @@ impl DagCullPipelines {
             bind_group_layouts: &[Some(dag_bgl)],
             immediate_size: 0,
         });
+        let prepare_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela-lighting dag prepare pl"),
+            bind_group_layouts: &[Some(prepare_bgl)],
+            immediate_size: 0,
+        });
         Self {
             reset_dag: make_compute(device, "reset_dag_cull", &pl, &module, "reset_dag_cull"),
             cull_tiles: make_compute(device, "cull_dag_tiles", &pl, &module, "cull_dag_tiles"),
             prepare_groups: make_compute(
                 device,
                 "prepare_dag_groups",
-                &pl,
+                &prepare_pl,
                 &module,
                 "prepare_dag_groups",
             ),
@@ -106,7 +115,7 @@ impl DagCullPipelines {
             prepare_early: make_compute(
                 device,
                 "prepare_dag_early_compact",
-                &pl,
+                &prepare_pl,
                 &module,
                 "prepare_dag_early_compact",
             ),
@@ -121,7 +130,7 @@ impl DagCullPipelines {
             prepare_late_groups: make_compute(
                 device,
                 "prepare_dag_late_groups",
-                &pl,
+                &prepare_pl,
                 &module,
                 "prepare_dag_late_groups",
             ),
@@ -135,7 +144,7 @@ impl DagCullPipelines {
             prepare_late: make_compute(
                 device,
                 "prepare_dag_late_compact",
-                &pl,
+                &prepare_pl,
                 &module,
                 "prepare_dag_late_compact",
             ),
@@ -161,6 +170,7 @@ impl DagCullPipelines {
         }
         pass.set_pipeline(&self.cull_tiles);
         pass.dispatch_workgroups(slot.active_dag_tiles.div_ceil(64), 1, 1);
+        pass.set_bind_group(0, &slot.prepare.dag[0], &[]);
         pass.set_pipeline(&self.prepare_groups);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -175,6 +185,7 @@ impl DagCullPipelines {
         pass.set_bind_group(0, bg, &[]);
         pass.set_pipeline(&self.cut_groups);
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 112);
+        pass.set_bind_group(0, &slot.prepare.dag[0], &[]);
         pass.set_pipeline(&self.prepare_early);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -191,6 +202,7 @@ impl DagCullPipelines {
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 128);
         pass.set_pipeline(&self.cull_tiles_late);
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 160);
+        pass.set_bind_group(0, &slot.prepare.dag[1], &[]);
         pass.set_pipeline(&self.prepare_late_groups);
         pass.dispatch_workgroups(1, 1, 1);
     }
@@ -205,6 +217,7 @@ impl DagCullPipelines {
         pass.set_bind_group(0, bg, &[]);
         pass.set_pipeline(&self.cut_groups_late);
         pass.dispatch_workgroups_indirect(&slot.dispatch_buf, 176);
+        pass.set_bind_group(0, &slot.prepare.dag[1], &[]);
         pass.set_pipeline(&self.prepare_late);
         pass.dispatch_workgroups(1, 1, 1);
     }

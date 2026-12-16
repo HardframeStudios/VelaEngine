@@ -102,6 +102,13 @@ layout(std430, set = 0, binding = 8) buffer CtrlBuf {
     uint ctrl[];
 };
 layout(set = 0, binding = 9) uniform texture2D pyramid;
+// Indirect arguments of the dispatches that follow, in the layout of `ctrl`.
+// Only the single-thread `prepare_*` entries write them, through a bind group
+// of their own: the next stage then reads this buffer as its indirect source
+// in the same pass, where the block it updates itself cannot serve.
+layout(std430, set = 0, binding = 10) buffer DispatchBuf {
+    uint dispatch_args[];
+};
 
 uint find_dag_job(uint global_tile, uint job_count) {
     if (job_count <= 1u) {
@@ -585,6 +592,9 @@ void main() {
     ctrl[28] = (gcount + 7u) / 8u;
     ctrl[29] = 1u;
     ctrl[30] = 1u;
+    dispatch_args[28] = ctrl[28];
+    dispatch_args[29] = 1u;
+    dispatch_args[30] = 1u;
 }
 #endif
 
@@ -625,6 +635,18 @@ void main() {
     ctrl[40] = (tile_rc + 63u) / 64u;
     ctrl[41] = 1u;
     ctrl[42] = 1u;
+    dispatch_args[0] = dx;
+    dispatch_args[1] = dy;
+    dispatch_args[2] = 1u;
+    dispatch_args[4] = ctrl[4];
+    dispatch_args[5] = 1u;
+    dispatch_args[6] = 1u;
+    dispatch_args[32] = ctrl[32];
+    dispatch_args[33] = 1u;
+    dispatch_args[34] = 1u;
+    dispatch_args[40] = ctrl[40];
+    dispatch_args[41] = 1u;
+    dispatch_args[42] = 1u;
 }
 #endif
 
@@ -676,6 +698,9 @@ void main() {
     ctrl[44] = (gcount + 7u) / 8u;
     ctrl[45] = 1u;
     ctrl[46] = 1u;
+    dispatch_args[44] = ctrl[44];
+    dispatch_args[45] = 1u;
+    dispatch_args[46] = 1u;
 }
 #endif
 
@@ -733,5 +758,8 @@ void main() {
     ctrl[16] = dx;
     ctrl[17] = dy;
     ctrl[18] = 1u;
+    dispatch_args[16] = dx;
+    dispatch_args[17] = dy;
+    dispatch_args[18] = 1u;
 }
 #endif

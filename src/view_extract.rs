@@ -1,7 +1,6 @@
 //! Secondary extraction helpers for [`RenderList`]: [`InstancedMesh`] rows and [`SphereCloud`]s.
 use super::{
-    Batch, CloudBatch, Instance, InstanceTable, MeshExtractCtx, RenderList, ViewError, ViewStats,
-    in_frustum, lod,
+    Batch, CloudBatch, Instance, InstanceTable, RenderList, ViewError, ViewStats, in_frustum, lod,
 };
 use crate::{
     cloud::{self, CloudInstance, SphereCloud},
@@ -9,50 +8,10 @@ use crate::{
     scene::{Object, Scene},
     simd,
     store::Column,
-    three::InstancedMesh,
 };
 use glam::{Affine3A, Mat4, Vec3, Vec4};
 
 impl RenderList {
-    /// Classify visible rows when the scene contains [`InstancedMesh`] components.
-    pub fn classify_with_instanced(
-        &mut self,
-        ctx: &MeshExtractCtx<'_>,
-        meshes: Option<&Column<Mesh>>,
-        instanced: Option<&Column<InstancedMesh>>,
-    ) {
-        let mask = std::mem::take(&mut self.mask);
-        let base = self.table.base_mesh_rows;
-        let mut last = (usize::MAX, 0usize, false);
-        simd::for_each_bit(&mask, |row| {
-            let (mesh, world) = if row < base {
-                let Some(meshes) = meshes else {
-                    return;
-                };
-                let (Some(m), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
-                    return;
-                };
-                (m, ctx.worlds.get(id.index()).copied())
-            } else {
-                let Some(instanced) = instanced else {
-                    return;
-                };
-                let Some(&(_, im_row)) = self.table.instanced_meta.get(row - base) else {
-                    return;
-                };
-                let Some(im) = instanced.values.get(im_row) else {
-                    return;
-                };
-                (&im.mesh, Some(self.table.instances[row].world()))
-            };
-            if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
-                return;
-            }
-            self.classify_mesh(ctx, mesh, world, row, &mut last);
-        });
-        self.mask = mask;
-    }
-
     /// Place visible whole instances when [`InstancedMesh`] rows are present.
     pub fn place_whole_with_instanced(&mut self, meshes: Option<&Column<Mesh>>, fallback: Object) {
         let base = self.table.base_mesh_rows;
@@ -324,10 +283,6 @@ impl RenderList {
             return Ok(());
         }
         let meshes = scene.components.get::<Mesh>();
-        let instanced = scene
-            .components
-            .get::<InstancedMesh>()
-            .filter(|c| !c.ids.is_empty());
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let planes = [w + x, w - x, w + y, w - y, z, w - z];
         self.stats.considered = table.len();
@@ -337,24 +292,12 @@ impl RenderList {
         let mask = std::mem::take(&mut self.mask);
         let mut last = (usize::MAX, 0usize);
         simd::for_each_bit(&mask, |row| {
-            let mesh = if row < base {
-                let Some(m) = meshes.and_then(|c| c.values.get(row)) else {
-                    return;
-                };
-                m
-            } else {
-                let Some(&(_, im_row)) = table.instanced_meta.get(row - base) else {
-                    return;
-                };
-                let Some(im) = instanced.and_then(|c| c.values.get(im_row)) else {
-                    return;
-                };
-                &im.mesh
-            };
-            if !mesh.cast_shadows {
+            // The blank kind of an unwritten row casts nothing.
+            let kind = &table.kinds.kinds[table.kind[row] as usize];
+            let Some(level) = kind.levels.first().filter(|_| kind.cast_shadows) else {
                 return;
-            }
-            let g = mesh.geometry();
+            };
+            let g = &level.geometry;
             let key = g.key();
             let batch = if last.0 == key {
                 last.1

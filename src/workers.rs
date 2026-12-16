@@ -10,7 +10,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -32,23 +32,68 @@ pub fn cpu_count() -> usize {
     *CPU_COUNT.get_or_init(|| thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+/// Calls of [`admit`] still to refuse, and the length of the current refusal run.
+pub static ADMIT_SKIP: AtomicU32 = AtomicU32::new(0);
+pub static ADMIT_BACKOFF: AtomicU32 = AtomicU32::new(0);
+/// Longest run of refused calls before the pool is tried again.
+pub const MAX_BACKOFF: u32 = 256;
+
+/// Whether a job of well under a millisecond should try the pool now.
+///
+/// On a saturated machine the helpers wake after the caller has done all the
+/// work, and their wake-ups only cost time. After such a job this refuses the
+/// next call, then twice as many after each further miss up to
+/// [`MAX_BACKOFF`], so the pool is probed again without paying for it often.
+/// Callers run their serial path on `false`. Long jobs need not ask.
+#[inline]
+pub fn admit() -> bool {
+    let skip = ADMIT_SKIP.load(Ordering::Relaxed);
+    if skip == 0 {
+        return true;
+    }
+    ADMIT_SKIP.store(skip - 1, Ordering::Relaxed);
+    false
+}
+
+/// Record whether any helper took part in the job that just ended.
+#[inline]
+pub fn note_helpers(helped: bool) {
+    let backoff = if helped {
+        0
+    } else {
+        (ADMIT_BACKOFF.load(Ordering::Relaxed) * 2).clamp(1, MAX_BACKOFF)
+    };
+    ADMIT_BACKOFF.store(backoff, Ordering::Relaxed);
+    ADMIT_SKIP.store(backoff, Ordering::Relaxed);
+}
+
 /// Type-erased scoped job descriptor executed by persistent pool threads.
+///
+/// Worker IDs are claimed one at a time under the state mutex, by the caller
+/// as well as by the helpers. A helper that wakes late finds nothing left to
+/// claim, so the caller never waits for a thread that has not started work.
 pub struct PoolJob {
     pub invoke: unsafe fn(*const (), usize),
     pub data: *const (),
-    pub active_helpers: usize,
-    pub generation: u64,
+    /// Worker IDs of the job: `0..workers`. Zero while the pool is idle.
+    pub workers: usize,
+    /// Lowest worker ID that nobody has claimed yet.
+    pub next: usize,
+    /// Helpers inside `invoke` right now.
+    pub running: usize,
+    /// Worker IDs that helpers claimed.
+    pub helped: usize,
 }
 
-// SAFETY: `PoolJob::data` points to a `Sync` closure on the caller's stack that
-// remains alive until every helper thread increments `done_helpers` and signals
-// completion before `parallel_workers` returns or unwinds.
+// SAFETY: `PoolJob::data` points to a `Sync` closure on the caller's stack. A
+// helper reads it only while claiming a worker ID under the state mutex, and
+// `parallel_workers` returns or unwinds only after it has, under that mutex,
+// seen every ID claimed and `running == 0`.
 unsafe impl Send for PoolJob {}
 
 /// Mutable synchronization state shared between the caller and helper threads.
 pub struct PoolState {
     pub job: PoolJob,
-    pub done_helpers: usize,
     pub panic_payload: Option<Box<dyn Any + Send + 'static>>,
 }
 
@@ -96,42 +141,46 @@ pub unsafe fn invoke_job<F: Fn(usize) + Sync>(data: *const (), wid: usize) {
     f(wid);
 }
 
+/// Lock the pool state. A poisoned lock still holds consistent counters:
+/// they are only written with the lock held and no user code runs under it.
+#[inline]
+pub fn lock_state(shared: &PoolShared) -> std::sync::MutexGuard<'_, PoolState> {
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Main loop executed by persistent helper thread `wid` (`1..=helper_count`).
 pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
     IS_POOL_WORKER.with(|flag| flag.set(true));
-    let mut seen_gen = 0u64;
+    let mut st = lock_state(&shared);
     loop {
-        let (invoke, data) = {
-            let mut st = match shared.state.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            while st.job.generation == seen_gen || wid > st.job.active_helpers {
-                st = match shared.cvar_start[wid - 1].wait(st) {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-            }
-            seen_gen = st.job.generation;
-            (st.job.invoke, st.job.data)
-        };
+        while st.job.next >= st.job.workers {
+            st = shared.cvar_start[wid - 1]
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let claimed = st.job.next;
+        st.job.next += 1;
+        st.job.running += 1;
+        st.job.helped += 1;
+        let (invoke, data) = (st.job.invoke, st.job.data);
+        drop(st);
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: `data` points to the caller's live `F: Sync` until we signal completion.
-            unsafe { invoke(data, wid) };
+            // SAFETY: the caller keeps `data` alive while `running > 0`.
+            unsafe { invoke(data, claimed) };
         }));
 
-        let mut st = match shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        st = lock_state(&shared);
         if let Err(payload) = res
             && st.panic_payload.is_none()
         {
             st.panic_payload = Some(payload);
         }
-        st.done_helpers += 1;
-        if st.done_helpers == st.job.active_helpers {
+        st.job.running -= 1;
+        if st.job.running == 0 && st.job.next >= st.job.workers {
             shared.cvar_done.notify_one();
         }
     }
@@ -145,10 +194,11 @@ impl WorkerPool {
                 job: PoolJob {
                     invoke: noop_job,
                     data: core::ptr::null(),
-                    active_helpers: 0,
-                    generation: 0,
+                    workers: 0,
+                    next: 0,
+                    running: 0,
+                    helped: 0,
                 },
-                done_helpers: 0,
                 panic_payload: None,
             }),
             cvar_start: (0..helper_count).map(|_| Condvar::new()).collect(),
@@ -181,8 +231,9 @@ pub fn global_pool() -> &'static WorkerPool {
     GLOBAL_POOL.get_or_init(|| WorkerPool::new(cpu_count().saturating_sub(1)))
 }
 
-/// Execute `body(wid)` across `wid in 0..workers`, running `wid = 0` on the caller
-/// thread and `1..workers` on persistent helper threads.
+/// Execute `body(wid)` once for every `wid in 0..workers`. The caller runs
+/// `wid = 0` and then whatever the persistent helpers have not claimed, so a
+/// busy machine that is slow to wake them costs no more than the serial loop.
 ///
 /// Re-entrant or concurrent nested invocations fall back to running inline on the
 /// caller thread without deadlocking.
@@ -192,73 +243,72 @@ pub fn parallel_workers<F: Fn(usize) + Sync>(workers: usize, body: F) {
         body(0);
         return;
     }
+    let inline = || (0..workers).for_each(&body);
     if IS_POOL_WORKER.with(Cell::get) {
-        for wid in 0..workers {
-            body(wid);
-        }
-        return;
+        return inline();
     }
     let pool = global_pool();
-    let active_helpers = (workers - 1).min(pool.helper_count);
-    if active_helpers == 0 {
-        for wid in 0..workers {
-            body(wid);
-        }
-        return;
-    }
-    if pool
-        .busy
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
+    let helpers = (workers - 1).min(pool.helper_count);
+    if helpers == 0
+        || pool
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
     {
-        for wid in 0..workers {
-            body(wid);
-        }
-        return;
+        return inline();
     }
     let guard = BusyGuard { pool };
-    let data = (&raw const body).cast::<()>();
+    let shared = &*pool.shared;
     {
-        let mut st = match pool.shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let mut st = lock_state(shared);
+        st.job = PoolJob {
+            invoke: invoke_job::<F>,
+            data: (&raw const body).cast::<()>(),
+            workers,
+            next: 1,
+            running: 0,
+            helped: 0,
         };
-        st.job.invoke = invoke_job::<F>;
-        st.job.data = data;
-        st.job.active_helpers = active_helpers;
-        st.job.generation = st.job.generation.wrapping_add(1);
-        st.done_helpers = 0;
         st.panic_payload = None;
     }
-    // Each waiter checks the generation under the state mutex, so even a
-    // newly spawned helper that hasn't reached wait() cannot miss its job.
-    for start in &pool.shared.cvar_start[..active_helpers] {
+    // A helper claims under the state mutex, so one that has not reached
+    // wait() yet still sees the job; one that wakes after it is done sees none.
+    for start in &shared.cvar_start[..helpers] {
         start.notify_one();
     }
 
     let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        body(0);
-        // Thread creation may have stopped early under an OS resource cap.
-        // The work was already partitioned for all requested worker IDs.
-        for wid in active_helpers + 1..workers {
+        let mut wid = 0;
+        loop {
             body(wid);
+            let mut st = lock_state(shared);
+            if st.job.next >= st.job.workers {
+                break;
+            }
+            wid = st.job.next;
+            st.job.next += 1;
         }
     }));
 
     let worker_panic = {
-        let mut st = match pool.shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        while st.done_helpers < active_helpers {
-            st = match pool.shared.cvar_done.wait(st) {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+        let mut st = lock_state(shared);
+        // After a caller panic nobody may claim what is left.
+        st.job.next = st.job.workers;
+        while st.job.running > 0 {
+            st = shared
+                .cvar_done
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        st.job.invoke = noop_job;
-        st.job.data = core::ptr::null();
-        st.job.active_helpers = 0;
+        note_helpers(st.job.helped > 0);
+        st.job = PoolJob {
+            invoke: noop_job,
+            data: core::ptr::null(),
+            workers: 0,
+            next: 0,
+            running: 0,
+            helped: 0,
+        };
         st.panic_payload.take()
     };
     drop(guard);

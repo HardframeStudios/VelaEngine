@@ -15,7 +15,7 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
         .with_lod(hills(8)?.clustered(64)?, 0.125)?
         .with_lod(hills(3)?, 0.25)?;
 
-    let rows = vela::view::lod::PARALLEL_VISIBLE + 127;
+    let rows = vela::view::kinds::PARALLEL_VISIBLE + 127;
     let mut scene = Scene::new();
     scene.reserve(rows + 2);
     let camera = scene
@@ -44,7 +44,7 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
             .map(|b| (b.geometry.key(), b.instances.clone(), b.clustered))
             .collect::<Vec<_>>()
     };
-    // An off-screen instanced row forces the serial mixed-column path.
+    // An off-screen instanced row also exercises the mixed-column table and placement.
     scene
         .add("offscreen")
         .at(1000., 0., 0.)
@@ -53,6 +53,7 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
         gpu_clusters: true,
         skip_cpu_instances: true,
         lod_fade: 0.1,
+        classify_workers: std::num::NonZeroUsize::new(1),
         ..Default::default()
     };
     serial.capture(&mut scene, camera, 512, 512)?;

@@ -2,7 +2,7 @@
 //! scene. Multiple cameras (or a renderer thread) can keep independent lists.
 use crate::{
     cloud::{CloudInstance, SphereCloud},
-    clusters::{ClusterCull, Clusters},
+    clusters::ClusterCull,
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
     simd,
@@ -12,6 +12,8 @@ use crate::{
 use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::{collections::HashMap, fmt, ops::Range};
 
+#[path = "view_kinds.rs"]
+pub mod kinds;
 #[path = "view_lod.rs"]
 pub mod lod;
 #[path = "view_table.rs"]
@@ -303,8 +305,12 @@ pub struct RenderList {
     pub lod_rows: Vec<u32>,
     /// Coverage and polarity in classification order, before batch placement.
     pub lod_tags: Vec<u8>,
-    /// Per-worker scratch for large GPU views. No retained geometry references between frames.
-    pub lod_chunks: Vec<std::sync::Mutex<lod::LodChunk>>,
+    /// Batch (plus one) of every geometry slot of `table.kinds` drawn so far this extraction.
+    pub slot_batches: Vec<Option<std::num::NonZeroU32>>,
+    /// Most threads a large GPU-culled view classifies on. `None` uses up to eight.
+    pub classify_workers: Option<std::num::NonZeroUsize>,
+    /// Per-worker scratch of [`RenderList::classify_parallel`]; holds no geometry between frames.
+    pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
     pub cloud_batches: Vec<CloudBatch>,
@@ -603,10 +609,16 @@ impl RenderList {
                 self.lod_tags.reserve(found * 2);
             }
             let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
+            let view3 = view_affine.matrix3;
+            let (x, y, z) = (view3.x_axis, view3.y_axis, view3.z_axis);
+            let rigid = [x.dot(x) - 1., y.dot(y) - 1., z.dot(z) - 1.]
+                .into_iter()
+                .chain([x.dot(y), x.dot(z), y.dot(z)])
+                .all(|skew| skew.abs() <= 1e-5);
             let ctx = MeshExtractCtx {
-                worlds: &scene.graph.worlds,
                 view_affine,
-                view3: view_affine.matrix3,
+                view3,
+                rigid,
                 planes,
                 clip_w: w,
                 cam_layers: cam.layers,
@@ -616,21 +628,7 @@ impl RenderList {
                 perspective,
                 casters_only,
             };
-            if self.table.instanced_meta.is_empty() {
-                if let Some(meshes) = meshes_col {
-                    if self.gpu_clusters
-                        && self.table.any_lod
-                        && found >= lod::PARALLEL_VISIBLE
-                        && crate::workers::cpu_count() > 1
-                    {
-                        self.classify_gpu_parallel(&ctx, meshes, found);
-                    } else {
-                        self.classify(&ctx, meshes);
-                    }
-                }
-            } else {
-                self.classify_with_instanced(&ctx, meshes_col, instanced_col);
-            }
+            self.classify(&ctx, found);
             let mut offset = 0;
             self.tails.clear();
             if self.partial.is_empty() {
@@ -722,11 +720,11 @@ pub mod pick;
 pub use pick::{Hit, intersects};
 
 /// Camera state shared by mesh classification and LOD selection.
-pub struct MeshExtractCtx<'a> {
-    /// Slot-indexed world matrices of the scene graph.
-    pub worlds: &'a [Affine3A],
+pub struct MeshExtractCtx {
     pub view_affine: Affine3A,
     pub view3: Mat3A,
+    /// The view neither scales nor shears: world and view lengths agree.
+    pub rigid: bool,
     pub planes: [Vec4; 6],
     pub clip_w: Vec4,
     pub cam_layers: u32,
@@ -774,13 +772,12 @@ impl RenderList {
     /// the frustum, and record the runs in view. Kept out of line: the per-mesh
     /// loop of [`RenderList::classify`] stays small for scenes without clusters.
     #[inline(never)]
-    pub fn classify_clusters(
-        &mut self,
-        ctx: &MeshExtractCtx<'_>,
-        (clusters, world): (&Clusters, &Affine3A),
-        row: usize,
-        batch: usize,
-    ) {
+    pub fn classify_clusters(&mut self, ctx: &MeshExtractCtx, row: usize, batch: usize) {
+        let geometry = self.batches[batch].geometry.clone();
+        let Some(clusters) = geometry.clusters() else {
+            return;
+        };
+        let world = &self.table.instances[row].world();
         let bounds = self.table.bounds(row);
         let (center, half) = (bounds.center.to_array(), bounds.half_size.to_array());
         if self.cluster_group == 0 && simd::box_inside_planes(&ctx.planes, center, half) {
@@ -788,7 +785,7 @@ impl RenderList {
         }
         let instance = self.visible.len() as u32;
         self.stats.clusters += clusters.len();
-        let mesh_bounds = self.batches[batch].geometry.bounds();
+        let mesh_bounds = geometry.bounds();
         self.stats.clusters_visible +=
             self.cluster_cull
                 .run_bounded(&ctx.planes, world, mesh_bounds, clusters);
@@ -849,98 +846,8 @@ impl RenderList {
         self.partial.push(instance);
         self.batches[batch].clustered += 1;
     }
-    /// Filter the rows set in `mask` by layer and caster flag, select their level
-    /// of detail and count them into `batches` in order of first appearance.
-    /// `visible` receives `(batch, row)` in ascending row order. A clustered mesh
-    /// whose box crosses the frustum is culled cluster by cluster into `clusters`,
-    /// which name the instance by its index in `visible` until instances are placed.
-    pub fn classify(&mut self, ctx: &MeshExtractCtx<'_>, meshes: &Column<Mesh>) {
-        let mask = std::mem::take(&mut self.mask);
-        if !self.table.any_clustered && (!self.table.any_lod || ctx.budget <= 0.) {
-            let mut last = (usize::MAX, 0usize);
-            simd::for_each_bit(&mask, |row| {
-                let Some(mesh) = meshes.values.get(row) else {
-                    return;
-                };
-                if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
-                    return;
-                }
-                let g = mesh.geometry();
-                let key = g.key();
-                let batch = if last.0 == key {
-                    last.1
-                } else {
-                    let batches = &mut self.batches;
-                    let b = *self.groups.entry(key).or_insert_with(|| {
-                        batches.push(Batch {
-                            geometry: g.clone(),
-                            instances: 0..0,
-                            clustered: 0,
-                        });
-                        batches.len() - 1
-                    });
-                    last = (key, b);
-                    b
-                };
-                self.batches[batch].instances.end += 1;
-                self.visible.push((batch, row));
-            });
-            self.mask = mask;
-            return;
-        }
-        let mut last = (usize::MAX, 0usize, false);
-        simd::for_each_bit(&mask, |row| {
-            let (Some(mesh), Some(id)) = (meshes.values.get(row), meshes.ids.get(row)) else {
-                return;
-            };
-            if mesh.layers & ctx.cam_layers == 0 || (ctx.casters_only && !mesh.cast_shadows) {
-                return;
-            }
-            self.classify_mesh(
-                ctx,
-                mesh,
-                ctx.worlds.get(id.index()).copied(),
-                row,
-                &mut last,
-            );
-        });
-        self.mask = mask;
-    }
 }
 
-#[inline]
-pub fn select_mesh_lod<'a>(
-    ctx: &MeshExtractCtx<'_>,
-    mesh: &'a Mesh,
-    model: Affine3A,
-    bounds: Bounds,
-) -> &'a Geometry {
-    let Some(levels) = &mesh.levels else {
-        return mesh.geometry();
-    };
-    if ctx.budget <= 0. {
-        return mesh.geometry();
-    }
-    let scale = stretch(ctx.view3 * model.matrix3);
-    if ctx.perspective {
-        let view_center = Vec3::from(ctx.view_affine.transform_point3a(bounds.center.into()));
-        let view_sphere = simd::BoundingSphere::new(view_center, scale * mesh.radius());
-        let err_scale = scale * ctx.inv_budget;
-        for level in levels.iter().rev() {
-            if !simd::lod_splits_perspective(
-                view_sphere,
-                Vec3::ZERO,
-                level.error * err_scale,
-                ctx.cam_near,
-            ) {
-                return &level.geometry;
-            }
-        }
-        mesh.geometry()
-    } else {
-        mesh.select(ctx.budget / scale)
-    }
-}
 /// Conservative box test against six inward-facing clip planes. Same result
 /// as the batched [`simd::cull_boxes`] on every CPU.
 pub fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {

@@ -1,9 +1,9 @@
 //! Shadow-space LOD selection and caster batching. Opaque and masked draws
 //! use separate batches so only transitions pay for fragment coverage.
 use crate::{
-    geometry::{Geometry, Mesh},
+    geometry::Geometry,
     store::KeyMap,
-    view::{Batch, InstanceTable, lod, stretch},
+    view::{Batch, InstanceTable, kinds::MeshKind, lod},
 };
 
 #[derive(Clone, Copy)]
@@ -83,27 +83,47 @@ impl CasterList {
         }
     }
 
+    /// Add one caster row of `table`, whose kind is `kind`, at the level (or the
+    /// two levels of a transition) that the world error of the cascade allows.
     #[inline]
     pub fn push_caster(
         &mut self,
-        mesh: &Mesh,
+        kind: &MeshKind,
         table: &InstanceTable,
         row: usize,
         lod: ShadowLod<'_>,
     ) {
+        let Some(base) = kind.levels.first() else {
+            return;
+        };
         if let Some(volume) = lod.receivers {
             let b = table.bounds(row);
             if !volume.accepts(b.center, b.half_size) {
                 return;
             }
         }
-        let clustered = lod.clustered && mesh.use_clusters;
+        let clustered = lod.clustered && kind.use_clusters;
         let instance = &table.instances[row];
-        let draws = if !mesh.has_lod() || lod.width == 0. {
-            lod::LodDraws::single(super::shadow_geometry(mesh, instance, lod.error))
+        let lods = &kind.levels[1..];
+        let cut = if lods.is_empty() {
+            lod::LodCut::single(0)
         } else {
-            let scale = stretch(instance.world().matrix3).max(1e-6);
-            lod::blend_lod(mesh, lod.error / scale, lod.width)
+            let budget = lod.error / table.lod_scale[row].max(1e-6);
+            if lod.width == 0. {
+                let rank = lods.iter().rposition(|l| l.error <= budget);
+                lod::LodCut::single(rank.map_or(0, |i| i as u32 + 1))
+            } else {
+                lod::blend_cut(lods, budget, lod.width)
+            }
+        };
+        let draws = lod::LodDraws {
+            first: kind
+                .levels
+                .get(cut.first as usize)
+                .map_or(&base.geometry, |l| &l.geometry),
+            second: cut.second.and_then(|(rank, split)| {
+                kind.levels.get(rank as usize).map(|l| (&l.geometry, split))
+            }),
         };
         // Dense whole draws amortize a second, tighter test. Keep both
         // polarities whenever either cut can touch the scissor. Never crop

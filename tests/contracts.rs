@@ -554,6 +554,68 @@ fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
 }
 
 #[test]
+fn mesh_kinds_follow_geometry_and_level_edits() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 30.)
+        .with(Camera::perspective(60., 0.1, 500.))
+        .id();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let coarse = Geometry::box_geometry(0.9, 0.9, 0.9)?;
+    let other = Geometry::box_geometry(2., 1., 1.)?;
+    let mesh = Mesh::new(cube.clone(), Vec3::ONE).with_lod(coarse.clone(), 1e-4)?;
+    let ids: Vec<Object> = (0..3)
+        .map(|i| {
+            scene
+                .add("cube")
+                .at(i as f32 * 2., 0., 0.)
+                .with(mesh.clone())
+                .id()
+        })
+        .collect();
+    let mut list = RenderList::new();
+    let keys = |list: &RenderList| -> Vec<usize> {
+        list.batches().iter().map(|b| b.geometry.key()).collect()
+    };
+    // Far away every row draws the coarse level of the one shared kind.
+    list.capture(&mut scene, camera, 320, 200)?;
+    assert_eq!(keys(&list), [coarse.key()]);
+    assert_eq!(list.table.kinds.map.len(), 1);
+    // A replaced geometry gets its own kind at once.
+    scene.get_mut::<Mesh>(ids[1]).context("mesh")?.geometry = other.clone();
+    list.capture(&mut scene, camera, 320, 200)?;
+    assert_eq!(list.table.kinds.map.len(), 2);
+    assert_eq!(list.stats().refreshed, 1);
+    // Its last row leaving releases the geometry without a rebuild.
+    let held = Arc::strong_count(&other.0);
+    scene.get_mut::<Mesh>(ids[1]).context("mesh")?.geometry = cube.clone();
+    list.capture(&mut scene, camera, 320, 200)?;
+    assert_eq!((list.table.kinds.map.len(), list.table.rebuilds), (1, 1));
+    assert!(Arc::strong_count(&other.0) < held);
+    // Levels edited through the scene are seen: without them the base mesh draws.
+    scene.get_mut::<Mesh>(ids[2]).context("mesh")?.levels = None;
+    list.capture(&mut scene, camera, 320, 200)?;
+    let mut drawn = keys(&list);
+    drawn.sort_unstable();
+    let mut expected = [coarse.key(), cube.key()];
+    expected.sort_unstable();
+    assert_eq!(drawn, expected);
+    assert_eq!(list.stats().simplified, 2);
+    // Rows a caller sized but never wrote stay out of every view.
+    let mut blank = vela::view::InstanceTable::default();
+    blank.resize(4);
+    assert!(
+        blank
+            .kind
+            .iter()
+            .all(|&k| blank.kinds.kinds[k as usize].layers == 0)
+    );
+    Ok(())
+}
+
+#[test]
 fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
     // Above PARALLEL_ROWS the rebuild runs on scoped threads; the rows must not depend on it.
     let rows = vela::view::table::PARALLEL_ROWS + 1_234;
@@ -591,6 +653,14 @@ fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
             (y.rows, y.color_metallic, y.emission_roughness)
         );
     }
+    // Worker-local kinds merge into the same single kind, counted once per row.
+    assert_eq!(list.table.kinds.map.len(), 1);
+    assert_eq!(list.table.kind, serial.kind);
+    assert_eq!(
+        list.table.kinds.kinds[list.table.kind[0] as usize].rows as usize,
+        rows
+    );
+    assert!(same(&list.table.lod_scale, &serial.lod_scale));
     let expected = reference_view(&scene, &list).context("clean scene")?;
     assert_eq!(list.instances().len(), expected.len());
     assert!(expected.len() > 100 && expected.len() < rows);

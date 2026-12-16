@@ -6,7 +6,7 @@
 //! column logged as edited (see [`Column::changed_since`]); added, removed or
 //! reordered rows rebuild the table. Views and shadow passes then cull the same
 //! streams and copy instances without touching the scene again.
-use super::Instance;
+use super::{Instance, kinds::MeshKinds, stretch};
 use crate::{
     geometry::{Bounds, Mesh},
     scene::{Graph, Object, Scene},
@@ -15,13 +15,18 @@ use crate::{
     three::InstancedMesh,
 };
 use glam::{Affine3A, Vec3};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 /// Disjoint slice pointers for parallel [`InstanceTable::rebuild`] across persistent workers.
 pub struct RebuildPtrs {
     pub boxes: [*mut f32; 6],
     pub instances: *mut Instance,
     pub double_sided: *mut u8,
+    pub kind: *mut u32,
+    pub lod_scale: *mut f32,
     pub len: usize,
 }
 
@@ -50,6 +55,8 @@ impl RebuildPtrs {
                 ],
                 instances: core::slice::from_raw_parts_mut(self.instances.add(r0), count),
                 double_sided: core::slice::from_raw_parts_mut(self.double_sided.add(r0), count),
+                kind: core::slice::from_raw_parts_mut(self.kind.add(r0), count),
+                lod_scale: core::slice::from_raw_parts_mut(self.lod_scale.add(r0), count),
             }
         }
     }
@@ -98,6 +105,13 @@ pub struct InstanceTable {
     pub instances: Vec<Instance>,
     /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
     pub double_sided: Vec<u8>,
+    /// Index into `kinds` of every row: its geometry, levels, layers and flags.
+    pub kind: Vec<u32>,
+    /// [`stretch`] of every row's world matrix, the scale of its LOD errors.
+    pub lod_scale: Vec<f32>,
+    pub kinds: MeshKinds,
+    /// Scratch of a parallel rebuild: a worker's kind indices in `kinds`.
+    pub kind_remap: Vec<u32>,
     /// Rows written by the last sync that changed anything, unless it was a rebuild.
     pub dirty: Vec<u32>,
     /// Bitset scratch deduplicating moved/edited rows during incremental [`InstanceTable::sync`].
@@ -140,6 +154,10 @@ impl InstanceTable {
             hz: Vec::with_capacity(rows),
             instances: Vec::with_capacity(rows),
             double_sided: Vec::with_capacity(rows),
+            kind: Vec::with_capacity(rows),
+            lod_scale: Vec::with_capacity(rows),
+            kinds: MeshKinds::default(),
+            kind_remap: Vec::new(),
             dirty: Vec::with_capacity(rows.min(4096)),
             seen_words: Vec::with_capacity(rows.div_ceil(64)),
             any_clustered: false,
@@ -157,21 +175,27 @@ pub struct Rows<'a> {
     pub boxes: [&'a mut [f32]; 6],
     pub instances: &'a mut [Instance],
     pub double_sided: &'a mut [u8],
+    pub kind: &'a mut [u32],
+    pub lod_scale: &'a mut [f32],
 }
 impl Rows<'_> {
     /// `worlds` and `inherited` are the slot-indexed streams of the scene graph.
-    /// Returns `(any_clustered, any_lod)` across this slice.
+    /// Every row receives its index in `kinds`, uncounted. Returns
+    /// `(any_clustered, any_lod)` across this slice.
     pub fn fill(
         self,
         meshes: &Column<Mesh>,
         worlds: &[Affine3A],
         inherited: &[u8],
+        kinds: &mut MeshKinds,
     ) -> (bool, bool) {
         let Rows {
             first,
             boxes: [cx, cy, cz, hx, hy, hz],
             instances,
             double_sided,
+            kind,
+            lod_scale,
         } = self;
         let (mut any_clustered, mut any_lod) = (false, false);
         for (i, instance) in instances.iter_mut().enumerate() {
@@ -185,6 +209,8 @@ impl Rows<'_> {
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
             double_sided[i] = u8::from(mesh.double_sided);
+            kind[i] = kinds.intern(mesh);
+            lod_scale[i] = stretch(world.matrix3);
             any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
             any_lod |= mesh.has_lod();
         }
@@ -377,6 +403,7 @@ impl InstanceTable {
         }
         let graph = &scene.graph;
         self.resize(total);
+        self.kinds.clear();
         self.dirty.clear();
         self.instanced_meta.clear();
         self.instanced_meta.reserve(extra_rows);
@@ -397,8 +424,11 @@ impl InstanceTable {
                 ],
                 instances: &mut self.instances[..base_rows],
                 double_sided: &mut self.double_sided[..base_rows],
+                kind: &mut self.kind[..base_rows],
+                lod_scale: &mut self.lod_scale[..base_rows],
             };
-            (any_clustered, any_lod) = part.fill(meshes, &graph.worlds, &graph.inherited);
+            (any_clustered, any_lod) =
+                part.fill(meshes, &graph.worlds, &graph.inherited, &mut self.kinds);
         }
         let mut cursor = base_rows;
         if let Some(col) = instanced {
@@ -411,6 +441,7 @@ impl InstanceTable {
                     .copied()
                     .unwrap_or(Affine3A::IDENTITY);
                 let ds = u8::from(im.mesh.double_sided);
+                let kind = self.kinds.intern(&im.mesh);
                 any_clustered |= im.mesh.use_clusters && im.mesh.geometry.clusters().is_some();
                 any_lod |= im.mesh.has_lod();
                 for (inst_idx, &local) in im.transforms.iter().enumerate() {
@@ -428,11 +459,14 @@ impl InstanceTable {
                         bounds.half_size.to_array();
                     self.instances[cursor] = packed;
                     self.double_sided[cursor] = ds;
+                    self.kind[cursor] = kind;
+                    self.lod_scale[cursor] = stretch(world.matrix3);
                     self.instanced_meta.push((id, im_row));
                     cursor += 1;
                 }
             }
         }
+        self.count_kinds();
         self.base_mesh_rows = base_rows;
         self.instanced_epoch = inst_epoch;
         self.any_clustered = any_clustered;
@@ -461,10 +495,35 @@ impl InstanceTable {
         }
         self.instances.resize(rows, Instance::default());
         self.double_sided.resize(rows, 1);
+        self.kind.resize(rows, 0);
+        self.lod_scale.resize(rows, 1.);
+        if rows == 0 {
+            self.kinds.clear();
+        }
         self.seen_words.resize(rows.div_ceil(64), 0);
     }
     /// Rewrite one row from the scene streams. False when the row or its node does not exist.
     pub fn write_row(
+        &mut self,
+        row: usize,
+        meshes: &Column<Mesh>,
+        worlds: &[Affine3A],
+        inherited: &[u8],
+    ) -> bool {
+        if !self.move_row(row, meshes, worlds, inherited) {
+            return false;
+        }
+        let kind = self.kinds.intern(&meshes.values[row]);
+        let old = std::mem::replace(&mut self.kind[row], kind);
+        if old != kind {
+            self.kinds.retain(kind);
+            self.kinds.release(old);
+        }
+        true
+    }
+    /// [`Self::write_row`] for a row whose node moved but whose mesh was not
+    /// edited: its kind stays.
+    pub fn move_row(
         &mut self,
         row: usize,
         meshes: &Column<Mesh>,
@@ -487,6 +546,7 @@ impl InstanceTable {
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
         self.double_sided[row] = u8::from(mesh.double_sided);
+        self.lod_scale[row] = stretch(world.matrix3);
         self.any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
         self.any_lod |= mesh.has_lod();
         self.dirty.push(row as u32);
@@ -533,7 +593,7 @@ impl InstanceTable {
                 continue;
             }
             self.seen_words[w] |= bit;
-            written += usize::from(self.write_row(row, meshes, &graph.worlds, &graph.inherited));
+            written += usize::from(self.move_row(row, meshes, &graph.worlds, &graph.inherited));
         }
         for &row in &self.dirty {
             let w = (row as usize) >> 6;
@@ -581,6 +641,7 @@ impl InstanceTable {
     ) -> usize {
         let rows = meshes.ids.len();
         self.resize(rows);
+        self.kinds.clear();
         self.dirty.clear();
         self.rebuilds += 1;
         let workers = if rows >= PARALLEL_ROWS {
@@ -601,8 +662,12 @@ impl InstanceTable {
                 ],
                 instances: &mut self.instances,
                 double_sided: &mut self.double_sided,
+                kind: &mut self.kind,
+                lod_scale: &mut self.lod_scale,
             };
-            (self.any_clustered, self.any_lod) = part.fill(meshes, worlds, inherited);
+            (self.any_clustered, self.any_lod) =
+                part.fill(meshes, worlds, inherited, &mut self.kinds);
+            self.count_kinds();
             return rows;
         }
         let chunk = rows.div_ceil(workers).max(1);
@@ -618,8 +683,12 @@ impl InstanceTable {
             ],
             instances: self.instances.as_mut_ptr(),
             double_sided: self.double_sided.as_mut_ptr(),
+            kind: self.kind.as_mut_ptr(),
+            lod_scale: self.lod_scale.as_mut_ptr(),
             len: rows,
         };
+        // Workers intern into their own sets; their indices are remapped below.
+        let found: Vec<Mutex<MeshKinds>> = (0..active).map(|_| Mutex::default()).collect();
         let any_clustered = AtomicBool::new(false);
         let any_lod = AtomicBool::new(false);
         crate::workers::parallel_workers(active, |wid| {
@@ -631,7 +700,8 @@ impl InstanceTable {
             // SAFETY: `[r0..r1)` ranges are pairwise disjoint across `wid in 0..active`
             // and lie within `0..ptrs.len`.
             let part = unsafe { ptrs.rows_mut(r0, r1) };
-            let (c, l) = part.fill(meshes, worlds, inherited);
+            let mut kinds = found[wid].lock().unwrap_or_else(PoisonError::into_inner);
+            let (c, l) = part.fill(meshes, worlds, inherited, &mut kinds);
             if c {
                 any_clustered.store(true, Ordering::Relaxed);
             }
@@ -641,6 +711,16 @@ impl InstanceTable {
         });
         self.any_clustered = any_clustered.load(Ordering::Relaxed);
         self.any_lod = any_lod.load(Ordering::Relaxed);
+        let mut remap = std::mem::take(&mut self.kind_remap);
+        for (worker, part) in found.into_iter().zip(self.kind.chunks_mut(chunk)) {
+            let mut worker = worker.into_inner().unwrap_or_else(PoisonError::into_inner);
+            self.kinds.absorb(&mut worker, &mut remap);
+            for kind in part {
+                *kind = remap[*kind as usize];
+            }
+        }
+        self.kind_remap = remap;
+        self.count_kinds();
         rows
     }
 }

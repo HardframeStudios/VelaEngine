@@ -615,15 +615,13 @@ impl SceneLightingExtractor {
                         {
                             return;
                         }
-                        let Some(mesh) = meshes.values.get(row) else {
-                            return;
-                        };
-                        movables.push_caster(mesh, table, row, caster_lods[c]);
+                        movables.push_caster(table.kind_of(row), table, row, caster_lods[c]);
                     });
                 };
                 if capacity >= 2048
                     && slabs.active.count_ones() > 1
                     && crate::workers::cpu_count() > 1
+                    && crate::workers::admit()
                 {
                     // Independent output lists keep row order deterministic.
                     // Give the caller the far slice first (usually the most
@@ -644,10 +642,7 @@ impl SceneLightingExtractor {
             } else {
                 for &row_u32 in &self.movable_rows {
                     let row = row_u32 as usize;
-                    let Some(mesh) = meshes.values.get(row) else {
-                        continue;
-                    };
-                    if row >= table.len() {
+                    if row >= table.len() || row >= meshes.values.len() {
                         continue;
                     }
                     let bounds = table.bounds(row);
@@ -666,7 +661,12 @@ impl SceneLightingExtractor {
                         {
                             continue;
                         }
-                        self.movable_lists[c].push_caster(mesh, table, row, caster_lods[c]);
+                        self.movable_lists[c].push_caster(
+                            table.kind_of(row),
+                            table,
+                            row,
+                            caster_lods[c],
+                        );
                     }
                 }
             }
@@ -727,27 +727,11 @@ impl SceneLightingExtractor {
                     {
                         return;
                     }
-                    let mesh = if row < base_rows {
-                        let Some(m) = meshes.and_then(|m| m.values.get(row)) else {
-                            return;
-                        };
-                        m
-                    } else {
-                        let Some(inst) = instanced else {
-                            return;
-                        };
-                        let Some(&(_, im_row)) = table.instanced_meta.get(row - base_rows) else {
-                            return;
-                        };
-                        let Some(im) = inst.values.get(im_row) else {
-                            return;
-                        };
-                        &im.mesh
-                    };
+                    let kind = table.kind_of(row);
                     let moving = dirty_bits
                         .get(row >> 6)
                         .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    let baked = mesh.static_caster || (static_pass && row < base_rows && !moving);
+                    let baked = kind.static_caster || (static_pass && row < base_rows && !moving);
                     let already = caching_active
                         && !static_pass
                         && self
@@ -755,15 +739,15 @@ impl SceneLightingExtractor {
                             .get(c)
                             .and_then(|page| page.get(row >> 6))
                             .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    if already || !mesh.cast_shadows || (caching_active && baked != static_pass) {
+                    if already || !kind.cast_shadows || (caching_active && baked != static_pass) {
                         return;
                     }
                     if !caching_active {
-                        combined.push_caster(mesh, table, row, lod);
+                        combined.push_caster(kind, table, row, lod);
                     } else if baked {
-                        statics.push_caster(mesh, table, row, lod);
+                        statics.push_caster(kind, table, row, lod);
                     } else {
-                        movables.push_caster(mesh, table, row, lod);
+                        movables.push_caster(kind, table, row, lod);
                     }
                 });
             }

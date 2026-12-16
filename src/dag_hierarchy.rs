@@ -8,7 +8,7 @@ pub use group_simplify::*;
 pub mod weld;
 pub use weld::*;
 
-use super::{SimplifyWorkspace, group_level_clusters, lock_group_boundaries};
+use super::{ClusterCanon, SimplifyWorkspace, group_level_clusters, lock_group_boundaries};
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     dag::{
@@ -296,15 +296,15 @@ pub fn build_cluster_dag(
             weld_positions_exact(&level_verts)
         };
         let open_canon = detect_open_border_verts(&cur_clusters, &pos_remap, canon_count as usize);
+        let canon = ClusterCanon::build(&cur_clusters, &pos_remap);
         let mut groups_idx = group_level_clusters(
             &cur_clusters,
-            &pos_remap,
+            &canon,
             canon_count as usize,
             bounds,
             target_g,
         );
-        let mut locked_canon =
-            lock_group_boundaries(&groups_idx, &cur_clusters, &pos_remap, canon_count as usize);
+        let mut locked_canon = lock_group_boundaries(&groups_idx, &canon, canon_count as usize);
 
         // Strict `<= target_g` ensures every `DagGroup` has `cluster_count <= DAG_GROUP_SIZE`.
         let is_final_merge = groups_idx.len() == 1 && cur_clusters.len() <= target_g;
@@ -342,8 +342,7 @@ pub fn build_cluster_dag(
             // Shift the partition, not the constraints. Only vertices internal
             // to the new partition can become unlocked.
             groups_idx = repartition_shifted_groups(&groups_idx, target_g);
-            locked_canon =
-                lock_group_boundaries(&groups_idx, &cur_clusters, &pos_remap, canon_count as usize);
+            locked_canon = lock_group_boundaries(&groups_idx, &canon, canon_count as usize);
             let inp_shifted = LevelSimplifyInputs {
                 cur_clusters: &cur_clusters,
                 level_verts: &level_verts,

@@ -10,6 +10,103 @@ use crate::{
     geometry::Bounds,
 };
 use glam::Vec3;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// The canonical vertices of every cluster, each once and ascending, as one
+/// flat stream. A cluster names a vertex about five times across its
+/// triangles; the level-wide passes that only ask which clusters meet at a
+/// vertex read this instead of every triangle corner.
+pub struct ClusterCanon {
+    /// `clusters + 1` offsets into `verts`.
+    pub off: Vec<u32>,
+    pub verts: Vec<u32>,
+}
+
+impl ClusterCanon {
+    /// Clusters per unit of parallel work.
+    pub const CHUNK: usize = 256;
+
+    /// Sort and deduplicate each cluster's corners, in parallel over fixed
+    /// chunks so the stream does not depend on the worker count.
+    pub fn build(clusters: &[MeshletRaw], pos_remap: &[u32]) -> Self {
+        let chunks: Vec<&[MeshletRaw]> = clusters.chunks(Self::CHUNK).collect();
+        let parts: Vec<OnceLock<(Vec<u32>, Vec<u32>)>> =
+            chunks.iter().map(|_| OnceLock::new()).collect();
+        let cursor = AtomicUsize::new(0);
+        let work = |_wid: usize| {
+            let mut corners = Vec::with_capacity(3 * 128);
+            loop {
+                let at = cursor.fetch_add(1, Ordering::Relaxed);
+                let (Some(part), Some(chunk)) = (parts.get(at), chunks.get(at)) else {
+                    break;
+                };
+                let corner_count: usize = chunk.iter().map(|c| c.tris.len() * 3).sum();
+                let mut counts = Vec::with_capacity(chunk.len());
+                let mut verts = Vec::with_capacity(corner_count / 3);
+                for c in chunk.iter() {
+                    corners.clear();
+                    corners.extend(c.tris.iter().flatten().map(|&v| pos_remap[v as usize]));
+                    corners.sort_unstable();
+                    corners.dedup();
+                    counts.push(corners.len() as u32);
+                    verts.extend_from_slice(&corners);
+                }
+                // The cursor hands out every chunk once: the slot is empty.
+                let _ = part.set((counts, verts));
+            }
+        };
+        let workers = crate::workers::cpu_count().min(parts.len());
+        if workers <= 1 || parts.len() < 4 {
+            work(0);
+        } else {
+            crate::workers::parallel_workers(workers, work);
+        }
+
+        let total: usize = parts
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|(_, verts)| verts.len())
+            .sum();
+        let mut off = Vec::with_capacity(clusters.len() + 1);
+        let mut verts = Vec::with_capacity(total);
+        off.push(0);
+        let mut end = 0u32;
+        for (counts, part) in parts.iter().filter_map(OnceLock::get) {
+            off.extend(counts.iter().map(|&count| {
+                end += count;
+                end
+            }));
+            verts.extend_from_slice(part);
+        }
+        Self { off, verts }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.off.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The canonical vertices of one cluster.
+    #[inline]
+    pub fn of(&self, cluster: usize) -> &[u32] {
+        &self.verts[self.off[cluster] as usize..self.off[cluster + 1] as usize]
+    }
+
+    /// Every cluster's vertices in cluster order.
+    pub fn iter(&self) -> impl Iterator<Item = &[u32]> {
+        self.off
+            .windows(2)
+            .map(|range| &self.verts[range[0] as usize..range[1] as usize])
+    }
+}
 
 /// Flat CSR cluster adjacency graph weighted by shared canonical boundary vertices.
 pub struct ClusterGraphCsr {
@@ -19,25 +116,11 @@ pub struct ClusterGraphCsr {
 }
 
 /// Build flat CSR cluster adjacency graph with zero per-cluster heap allocations.
-pub fn build_cluster_graph_csr(
-    clusters: &[MeshletRaw],
-    pos_remap: &[u32],
-    canon_count: usize,
-) -> ClusterGraphCsr {
-    let nc = clusters.len();
-    let mut v_stamp = vec![u32::MAX; canon_count];
+pub fn build_cluster_graph_csr(canon: &ClusterCanon, canon_count: usize) -> ClusterGraphCsr {
+    let nc = canon.len();
     let mut deg = vec![0u32; canon_count];
-    for (ci, c) in clusters.iter().enumerate() {
-        let ci_u = ci as u32;
-        for &t in &c.tris {
-            for &vi in &t {
-                let cv = pos_remap[vi as usize] as usize;
-                if v_stamp[cv] != ci_u {
-                    v_stamp[cv] = ci_u;
-                    deg[cv] = deg[cv].saturating_add(1);
-                }
-            }
-        }
+    for &cv in &canon.verts {
+        deg[cv as usize] = deg[cv as usize].saturating_add(1);
     }
     let mut csr_off = vec![0u32; canon_count + 1];
     for v in 0..canon_count {
@@ -51,18 +134,13 @@ pub fn build_cluster_graph_csr(
     let total_v_adj = csr_off[canon_count] as usize;
     let mut csr_cur = csr_off[..canon_count].to_vec();
     let mut csr_adj = vec![0u32; total_v_adj];
-    v_stamp.fill(u32::MAX);
-    for (ci, c) in clusters.iter().enumerate() {
-        let ci_u = ci as u32;
-        for &t in &c.tris {
-            for &vi in &t {
-                let cv = pos_remap[vi as usize] as usize;
-                if (2..=16).contains(&deg[cv]) && v_stamp[cv] != ci_u {
-                    v_stamp[cv] = ci_u;
-                    let p = csr_cur[cv] as usize;
-                    csr_cur[cv] = (p + 1) as u32;
-                    csr_adj[p] = ci_u;
-                }
+    for (ci, verts) in (0u32..).zip(canon.iter()) {
+        for &cv in verts {
+            let cv = cv as usize;
+            if (2..=16).contains(&deg[cv]) {
+                let p = csr_cur[cv] as usize;
+                csr_cur[cv] = (p + 1) as u32;
+                csr_adj[p] = ci;
             }
         }
     }
@@ -203,7 +281,7 @@ impl ClusterGraphCsr {
 /// Group active level clusters into shared-border-minimizing groups of size `target_g` (`<= DAG_GROUP_SIZE`).
 pub fn group_level_clusters(
     clusters: &[MeshletRaw],
-    pos_remap: &[u32],
+    canon: &ClusterCanon,
     canon_count: usize,
     bounds: Bounds,
     target_g: usize,
@@ -231,7 +309,7 @@ pub fn group_level_clusters(
         morton_rank[ci as usize] = rank as u32;
     }
 
-    let graph = build_cluster_graph_csr(clusters, pos_remap, canon_count);
+    let graph = build_cluster_graph_csr(canon, canon_count);
     let total_weights: Vec<i64> = graph
         .off
         .windows(2)
@@ -454,8 +532,7 @@ pub fn group_level_clusters(
 /// by `>= 2` distinct groups at the current DAG level.
 pub fn lock_group_boundaries(
     groups: &[Vec<usize>],
-    clusters: &[MeshletRaw],
-    pos_remap: &[u32],
+    canon: &ClusterCanon,
     canon_count: usize,
 ) -> Vec<bool> {
     let mut owner = vec![u32::MAX; canon_count];
@@ -463,15 +540,13 @@ pub fn lock_group_boundaries(
     for (gi, g) in groups.iter().enumerate() {
         let g_u = gi as u32;
         for &ci in g {
-            for &t in &clusters[ci].tris {
-                for &vi in &t {
-                    let cv = pos_remap[vi as usize] as usize;
-                    let o = owner[cv];
-                    if o == u32::MAX {
-                        owner[cv] = g_u;
-                    } else if o != g_u {
-                        locked[cv] = true;
-                    }
+            for &cv in canon.of(ci) {
+                let cv = cv as usize;
+                let o = owner[cv];
+                if o == u32::MAX {
+                    owner[cv] = g_u;
+                } else if o != g_u {
+                    locked[cv] = true;
                 }
             }
         }

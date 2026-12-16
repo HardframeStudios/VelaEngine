@@ -1,6 +1,15 @@
-//! cargo run --release --example large_world --features streaming-demo -- --frames 600
-//! Two moving cameras alternate over 4,096 individually addressable BC7 tiles.
-//! Default runs until interrupted. Open the printed DevTools URL for live frames.
+//! Saturn ring survey. Run `cargo run --release --example large_world --features streaming-demo`.
+//! 1/2: cameras, A: automatic tour, arrows: orbit/zoom, +/-: time scale,
+//! K: velocity map, Space: pause, H: instruments, Esc: exit. `--frames N` keeps the headless
+//! stress test; add `--output view.ppm` for a capture or `--window` for a window.
+#[path = "rings/observatory.rs"]
+pub mod observatory;
+#[path = "rings/orbits.rs"]
+pub mod orbits;
+#[path = "rings/window.rs"]
+pub mod window;
+use observatory::Observatory;
+use orbits::{Flight, RATE, world};
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
 use anyhow::{Context, Result, ensure};
@@ -26,10 +35,9 @@ use vela::{
     texture::{Texture, TextureLayout},
 };
 
-pub const SIDE: usize = 64;
-pub const COUNT: usize = SIDE * SIDE;
-pub const WIDTH: u32 = 960;
-pub const HEIGHT: u32 = 540;
+pub const COUNT: usize = 4096;
+pub const WIDTH: u32 = 1600;
+pub const HEIGHT: u32 = 900;
 pub const LAYERS: u32 = 256;
 
 pub struct Pack(pub PathBuf);
@@ -67,18 +75,15 @@ impl Pack {
         for id in 0..COUNT {
             // BC7 mode 6, equal endpoints, shared odd p-bits and zero indices.
             let seed = (id as u32).wrapping_mul(0x9e3779b9);
-            let rgb = [
-                40 + (seed & 63),
-                50 + ((seed >> 8) & 63),
-                64 + ((seed >> 16) & 63),
-            ];
+            let frost = 99 + (seed & 15);
+            let rgb = [frost, frost + 5, frost + 10];
             for (mip, level) in levels.iter().enumerate() {
-                let mut blocks = [[0; 16]; 2];
+                let mut blocks = [[0; 16]; 4];
                 for (shade, out) in blocks.iter_mut().enumerate() {
                     let mut bits = 0x40u128 | (3 << 63);
                     for (c, v) in rgb
                         .into_iter()
-                        .map(|v| v >> (shade as u32))
+                        .map(|v| v - (shade as u32) * 12)
                         .chain([127])
                         .enumerate()
                     {
@@ -87,7 +92,18 @@ impl Pack {
                     *out = bits.to_le_bytes();
                 }
                 for block in 0..level.len() / 16 {
-                    file.write_all(&blocks[(block ^ (block / (32 >> mip).max(1))) & 1])?;
+                    // Fracture veins in the fine levels; converge to pale ice at distance.
+                    let side = (32 >> mip).max(1);
+                    let vein = (block % side + (block / side) * 3 + id) % 11;
+                    let grain = (block as u32).wrapping_mul(0x9165db15) ^ seed;
+                    let shade = if side == 1 {
+                        0
+                    } else if vein == 0 {
+                        3
+                    } else {
+                        (grain >> 31) as usize
+                    };
+                    file.write_all(&blocks[shade])?;
                 }
             }
             images.push(Arc::new(SharedImage {
@@ -203,143 +219,263 @@ impl DisplayArrays {
     }
 }
 
-pub fn world() -> Result<(Scene, [Object; 2])> {
-    let mut scene = Scene::new();
-    let mesh = Mesh::new(Geometry::sphere_geometry(1., 16, 10)?, Vec3::ONE)
-        .with_lod(Geometry::sphere_geometry(1., 6, 4)?, 0.08)?
-        .with_shadows(false);
-    for id in 0..COUNT {
-        let x = ((id % SIDE) as f32 - 32.) * 4.;
-        let z = ((id / SIDE) as f32 - 32.) * 4.;
-        let h = 1. + (id * 17 % 13) as f32 * 0.25;
-        scene
-            .add(format!("tile-{id}"))
-            .at(x, h, z)
-            .scale(Vec3::new(1.5, h, 1.5))
-            .with(mesh.clone().with_material_id(id as u32));
-    }
-    scene
-        .add("sun")
-        .at(10., 20., 8.)
-        .with(DirectionalLight::new(Vec3::ONE, 3.));
-    let cameras = ["survey", "flyover"].map(|name| {
-        scene
-            .add(name)
-            .with(Camera::perspective(60., 0.1, 74.))
-            .id()
-    });
-    Ok((scene, cameras))
+pub struct Options {
+    pub frames: u64,
+    pub window: bool,
+    pub output: Option<String>,
+    pub port: Option<u16>,
+    pub cpu: usize,
+    pub budget: ResourceBudget,
+    pub flight: Flight,
 }
 
-pub fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let mut frames = u64::MAX;
-    let mut port = None;
-    let mut cpu = 256 << 10;
-    let mut budget = ResourceBudget {
-        geometry_bytes: 256 << 10,
-        texture_bytes: 512 << 10,
-        upload_bytes_per_frame: 64 << 10,
-    };
-    while let Some(flag) = args.next() {
-        let value = args.next().context("missing argument")?;
-        match flag.as_str() {
-            "--frames" => frames = value.parse()?,
-            "--port" => port = Some(value.parse()?),
-            "--cpu" => cpu = value.parse()?,
-            "--gpu" => budget.texture_bytes = value.parse()?,
-            "--upload" => budget.upload_bytes_per_frame = value.parse()?,
-            _ => anyhow::bail!("unknown option {flag}"),
+impl Options {
+    pub fn parse() -> Result<Self> {
+        let mut window = None;
+        let mut output = None;
+        let mut flight = Flight {
+            seconds: 0.,
+            elapsed: 0.,
+            rate: RATE,
+            azimuth: 0.,
+            zoom: 1.,
+            manual: None,
+            camera: 0,
+            paused: false,
+            hud: true,
+            velocity: false,
+        };
+        let mut args = std::env::args().skip(1);
+        let mut frames = u64::MAX;
+        let mut port = None;
+        let mut cpu = 256 << 10;
+        let mut budget = ResourceBudget {
+            geometry_bytes: 256 << 10,
+            texture_bytes: 512 << 10,
+            upload_bytes_per_frame: 64 << 10,
+        };
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--window" => {
+                    window = Some(true);
+                    continue;
+                }
+                "--headless" => {
+                    window = Some(false);
+                    continue;
+                }
+                "--velocity" => {
+                    flight.velocity = true;
+                    continue;
+                }
+                "--no-hud" => {
+                    flight.hud = false;
+                    continue;
+                }
+                _ => {}
+            }
+            let value = args.next().context("missing argument")?;
+            match flag.as_str() {
+                "--output" => output = Some(value),
+                "--camera" => {
+                    flight.manual = Some(match value.as_str() {
+                        "1" => 0,
+                        "2" => 1,
+                        _ => anyhow::bail!("camera must be 1 or 2"),
+                    })
+                }
+                "--frames" => frames = value.parse()?,
+                "--port" => port = Some(value.parse()?),
+                "--cpu" => cpu = value.parse()?,
+                "--gpu" => budget.texture_bytes = value.parse()?,
+                "--upload" => budget.upload_bytes_per_frame = value.parse()?,
+                _ => anyhow::bail!("unknown option {flag}"),
+            }
         }
+        ensure!(
+            cpu >= 16 && budget.upload_bytes_per_frame >= 16,
+            "need at least one block"
+        );
+        if output.is_some() && frames == u64::MAX {
+            frames = 1;
+        }
+        ensure!(frames > 0, "--frames must be positive");
+        Ok(Self {
+            frames,
+            window: window.unwrap_or(frames == u64::MAX),
+            output,
+            port,
+            cpu,
+            budget,
+            flight,
+        })
     }
-    ensure!(
-        cpu >= 16 && budget.upload_bytes_per_frame >= 16,
-        "need at least one block"
-    );
-    let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
-    ensure!(
-        device
-            .features()
-            .contains(w::Features::TEXTURE_COMPRESSION_BC),
-        "the generated pack needs BC7"
-    );
-    let format = w::TextureFormat::Rgba8UnormSrgb;
-    let target = device.create_texture(&w::TextureDescriptor {
-        label: Some("world"),
-        size: w::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: w::TextureDimension::D2,
-        format,
-        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let library = gpu::PipelineLibrary::new(&device);
-    let mut pipe = library.scope(|| {
-        let mut pipe = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 512);
-        pipe.renderer.occlusion = Some(Occlusion::new(&device));
-        pipe.prewarm(false);
-        pipe
-    });
-    let mut manager = ResidencyManager::new(&device, &queue, budget);
-    manager.entries.reserve(COUNT);
-    manager.order.reserve(COUNT);
-    manager.pages.budget = cpu;
-    let mut display = DisplayArrays::new(&device, &mut pipe)?;
-    let (_pack, images) = Pack::create()?;
-    let (mut scene, cameras) = world()?;
-    let mut next = RenderList::new();
-    let mut inspector = Inspector::new(8);
-    let server = web::listen_with_fallback(inspector.hub(), port)?;
-    eprintln!("Live DevTools http://{}/ · {COUNT} tiles", server.addr);
-    let mut rgba = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
-    let mut time = Time::default();
-    let mut paused = false;
-    let mut step = 0u64;
-    let mut evicted = 0;
-    let mut last = Instant::now();
-    for frame in 1..=frames {
-        let mut advance = !paused;
+}
+
+pub struct Survey {
+    pub opts: Options,
+    pub target: w::TextureView,
+    pub view: w::TextureView,
+    pub observatory: Observatory,
+    pub pipe: LightingPipeline,
+    pub manager: ResidencyManager,
+    pub display: DisplayArrays,
+    pub images: Vec<Arc<SharedImage>>,
+    pub pack: Pack,
+    pub scene: Scene,
+    pub cameras: [Object; 2],
+    pub next: RenderList,
+    pub inspector: Inspector,
+    pub server: web::Server,
+    pub rgba: Vec<u8>,
+    pub time: Time,
+    pub evicted: usize,
+    pub last: Instant,
+}
+impl Survey {
+    pub fn new(opts: Options, adapter: &w::Adapter, format: w::TextureFormat) -> Result<Self> {
+        let Options {
+            budget, cpu, port, ..
+        } = opts;
+        let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        ensure!(
+            device
+                .features()
+                .contains(w::Features::TEXTURE_COMPRESSION_BC),
+            "the generated pack needs BC7"
+        );
+        let descriptor = w::TextureDescriptor {
+            label: Some("world"),
+            size: w::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        };
+        let target = device
+            .create_texture(&descriptor)
+            .create_view(&Default::default());
+        let view = device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("streamed ice"),
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+                ..descriptor
+            })
+            .create_view(&Default::default());
+        let library = gpu::PipelineLibrary::new(&device);
+        let mut pipe = library.scope(|| {
+            let mut pipe = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 512);
+            pipe.renderer.occlusion = Some(Occlusion::new(&device));
+            // No terrain or atmosphere in the mesh pass. Meter-scale contact
+            // shadows self-occlude at the survey's megameter coordinate scale.
+            pipe.settings.stages = vela::lighting::STAGE_HDR;
+            pipe.settings.hdr.edge_aa = true;
+            pipe.prewarm(false);
+            pipe
+        });
+        let mut manager = ResidencyManager::new(&device, &queue, budget);
+        manager.entries.reserve(COUNT);
+        manager.order.reserve(COUNT);
+        manager.pages.budget = cpu;
+        let display = DisplayArrays::new(&device, &mut pipe)?;
+        let observatory = library
+            .scope(|| Observatory::new(&device, format, pipe.renderer.depth_view(), &view))?;
+        let (pack, images) = Pack::create()?;
+        let (scene, cameras) = world()?;
+        let inspector = Inspector::new(8);
+        let server = web::listen_with_fallback(inspector.hub(), port)?;
+        eprintln!(
+            "Live DevTools http://{}/ · {COUNT} ice fragments",
+            server.addr
+        );
+        Ok(Self {
+            opts,
+            target,
+            view,
+            pipe,
+            manager,
+            display,
+            observatory,
+            pack,
+            images,
+            scene,
+            cameras,
+            next: RenderList::new(),
+            inspector,
+            server,
+            rgba: Vec::with_capacity((WIDTH * HEIGHT * 4) as usize),
+            time: Time::default(),
+            evicted: 0,
+            last: Instant::now(),
+        })
+    }
+
+    pub fn draw(&mut self, window: Option<&w::TextureView>) -> Result<()> {
+        let Self {
+            opts,
+            target,
+            view,
+            pipe,
+            manager,
+            display,
+            observatory,
+            images,
+            scene,
+            cameras,
+            next,
+            inspector,
+            rgba,
+            time,
+            evicted,
+            last,
+            ..
+        } = self;
+        let Options {
+            frames,
+            budget,
+            cpu,
+            ..
+        } = *opts;
+        let flight = &mut opts.flight;
+        let frame = time.frame + 1;
+        let mut advance = !flight.paused;
         if let Some(request) = inspector.recorder.pending() {
             let result = match request.command {
                 Command::Control(action) => {
-                    paused = !matches!(action, Action::Resume);
+                    flight.paused = !matches!(action, Action::Resume);
                     advance = !matches!(action, Action::Pause);
-                    Ok(json!({"paused":paused}))
+                    Ok(json!({"paused":flight.paused}))
                 }
-                Command::Edit(patch) => devtools::edit(&mut scene, &patch)
+                Command::Edit(patch) => devtools::edit(scene, &patch)
                     .map(|_| json!({"edited":true}))
                     .map_err(devtools::Error::msg),
             };
             let _ = request.reply.send(result);
         }
         let start = Instant::now();
-        time.delta = start - last;
+        time.delta = start - *last;
         time.elapsed += time.delta;
         time.frame = frame;
-        last = start;
-        step += u64::from(advance);
-        for (i, &id) in cameras.iter().enumerate() {
-            let angle = step as f32 * 0.012 + i as f32 * 3.;
-            let (s, c) = angle.sin_cos();
-            let transform = scene.transform_mut(id)?;
-            transform.position = Vec3::new(c * 84., 12. + i as f32 * 23., s * 84.);
-            transform.look_at(Vec3::new(c * 75. - s * 20., 0., s * 75. + c * 20.), Vec3::Y);
-        }
-        let active = (step / 90 % 2) as usize;
+        *last = start;
+        // Accelerated cuts in deterministic stress runs, longer takes in the window.
+        let (dt, cut) = if opts.window {
+            (time.delta.as_secs_f64().min(0.1), 14.)
+        } else {
+            (1. / 30., 3.)
+        };
+        let prefetch = flight.update(scene, *cameras, if advance { dt } else { 0. }, cut)?;
+        let active = flight.camera;
         let camera = cameras[active];
-        let prefetch = step % 90 >= 75;
         if prefetch {
-            next.capture(&mut scene, cameras[1 - active], WIDTH, HEIGHT)?;
+            next.capture(scene, cameras[1 - active], WIDTH, HEIGHT)?;
         }
-        pipe.capture_view(&mut scene, camera, &view)?;
+        pipe.capture_view(scene, camera, view)?;
         let stats = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
             manager.begin_frame(&mut gpu.pool);
@@ -362,13 +498,17 @@ pub fn main() -> Result<()> {
             }
             let stats = manager.update(&mut gpu.pool)?;
             if !ready {
-                queue.submit([]);
-                continue;
+                manager.queue.submit([]);
+                ensure!(
+                    frame < frames,
+                    "need more frames to upload the selected mesh LODs"
+                );
+                return Ok(());
             }
             stats
         };
         let pages = manager.pages.stats;
-        evicted += stats.evicted;
+        *evicted += stats.evicted;
         ensure!(
             pages.bytes <= cpu
                 && stats.texture_bytes <= budget.texture_bytes
@@ -377,15 +517,22 @@ pub fn main() -> Result<()> {
                     <= budget.upload_bytes_per_frame,
             "budget exceeded"
         );
-        display.bind(&mut pipe, &manager, &images)?;
+        display.bind(pipe, manager, images)?;
+        observatory.prepare(&pipe.list, flight, manager)?;
+        let publish = frame == 1 || frame.is_multiple_of(30) || frame == frames;
+        let capture = (publish || window.is_none()).then_some(&*target);
         let extract = start.elapsed();
-        pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
+        pipe.render_captured(&manager.queue, scene, camera, view, |encoder| {
+            for output in window.into_iter().chain(capture) {
+                observatory.draw(encoder, output, manager);
+            }
+        })?;
         let occ = pipe.renderer.poll_occlusion_stats();
-        if frame == 1 || frame % 30 == 0 || frame == frames {
+        if publish {
             let live = pipe.renderer.culler.live_draws;
             let mut snap = inspector
                 .probe
-                .capture_scene(&scene, time, camera, &pipe.list)?;
+                .capture_scene(scene, *time, camera, &pipe.list)?;
             snap.sample.wall_ms = devtools::ms(time.delta);
             snap.sample.extract_ms = devtools::ms(extract);
             snap.sample.render_ms = devtools::ms(start.elapsed() - extract);
@@ -394,7 +541,11 @@ pub fn main() -> Result<()> {
                 .metric("LOD simplified", pipe.list.stats.simplified)
                 .metric("Resident", stats.resident)
                 .metric("Pending", stats.pending)
-                .metric("GPU evictions", evicted)
+                .metric("Camera", active + 1)
+                .metric("Simulated seconds", flight.seconds)
+                .metric("Time scale", if flight.paused { 0. } else { flight.rate })
+                .metric("Velocity map", flight.velocity)
+                .metric("GPU evictions", *evicted)
                 .metric("CPU bytes", pages.bytes)
                 .metric("CPU cap", cpu)
                 .metric("File bytes read", pages.read)
@@ -411,7 +562,12 @@ pub fn main() -> Result<()> {
                 .metric("Compacted early", live[0])
                 .metric("Compacted late", live[1])
                 .metric("Indirect candidates", pipe.whole_batches.len());
-            readback::read_texture_rgba(&device, &queue, &target, &mut rgba)?;
+            readback::read_texture_rgba(&manager.device, &manager.queue, target.texture(), rgba)?;
+            if frame == frames
+                && let Some(path) = &opts.output
+            {
+                readback::save_ppm(path, WIDTH, HEIGHT, rgba)?;
+            }
             let rgb = rgba
                 .as_chunks::<4>()
                 .0
@@ -419,15 +575,30 @@ pub fn main() -> Result<()> {
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect();
             snap.pixels(devtools::Image::new(WIDTH, HEIGHT, rgb)?);
-            inspector.recorder.publish(snap, paused);
+            inspector.recorder.publish(snap, flight.paused);
             println!(
-                "frame {frame}: visible {} LOD {} bound {:?} indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
+                "frame {frame}: camera {} visible {} LOD {} bound {:?} indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
+                active + 1,
                 pipe.list.visible.len(),
                 pipe.list.stats.simplified,
                 display.layers,
                 pipe.whole_batches.len()
             );
         }
+        Ok(())
+    }
+}
+
+pub fn main() -> Result<()> {
+    let opts = Options::parse()?;
+    if opts.window {
+        return window::run(opts);
+    }
+    let instance = w::Instance::new(gpu::instance_descriptor());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let mut survey = Survey::new(opts, &adapter, w::TextureFormat::Rgba8UnormSrgb)?;
+    while survey.time.frame < survey.opts.frames {
+        survey.draw(None)?;
     }
     Ok(())
 }

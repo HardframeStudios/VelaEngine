@@ -14,11 +14,17 @@ pub const WELD_SHARDS: usize = 64;
 
 /// Sharded quantized vertex buckets produced by one parallel worker (`(vert_idx, q_pos)`).
 pub type WeldShardBuckets = Vec<Vec<(u32, [u32; 3])>>;
-/// Deduplicated shard result `(shard_idx, unique_count, (vert_idx, local_canon_id) pairs)`.
-pub type WeldShardOut = (usize, u32, Vec<(u32, u32)>);
+/// The duplicates of a run of shards: `(vert_idx, first vert_idx at its position)`.
+pub type WeldDuplicates = Vec<(u32, u32)>;
 
 /// Open-addressed position weld over snapped `[u32; 3]` dyadic coordinates (`O(V)` linear time),
 /// sharded across 64 L2-resident buckets in parallel for large vertex counts (`>= 32,768`).
+///
+/// Returns the canonical id of every vertex and a bound above all ids. An id
+/// is only a label, equal for equal positions and ascending with the first
+/// vertex at a position: the sharded path uses the index of that vertex, so
+/// the vertices of a cluster have ids as close to each other as their
+/// indices, and the per-id tables of a level are read nearly in order.
 pub fn weld_positions(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>, u32) {
     let nv = vertices.len();
     if nv == 0 {
@@ -53,31 +59,28 @@ pub fn weld_positions(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>
     });
 
     // Phase B: deduplicate each shard in parallel inside a reusable L2-resident open-addressed table.
-    let mut shard_counts = [0u32; WELD_SHARDS];
-    let mut shard_pairs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); WELD_SHARDS];
+    // Buckets hold ascending vertex indices and are read in worker order, so
+    // the first vertex stored for a position is its lowest.
     let shards_per_worker = WELD_SHARDS.div_ceil(workers);
     let wb_ref = &worker_buckets;
 
-    let worker_out: Vec<Vec<WeldShardOut>> = parallel_map(workers, workers, |w_idx| {
+    let duplicates: Vec<WeldDuplicates> = parallel_map(workers, workers, |w_idx| {
         let s_start = w_idx * shards_per_worker;
         let s_end = (s_start + shards_per_worker).min(WELD_SHARDS);
         let mut keys: Vec<[u32; 3]> = Vec::new();
-        let mut vals: Vec<u32> = Vec::new();
-        let mut out = Vec::with_capacity(s_end.saturating_sub(s_start));
+        let mut firsts: Vec<u32> = Vec::new();
+        let mut out = Vec::new();
         for sh in s_start..s_end {
             let total: usize = wb_ref.iter().map(|wb| wb[sh].len()).sum();
             if total == 0 {
-                out.push((sh, 0u32, Vec::new()));
                 continue;
             }
             let cap = (total * 2).next_power_of_two().max(64);
             let mask = cap - 1;
             keys.clear();
             keys.resize(cap, [u32::MAX; 3]);
-            vals.clear();
-            vals.resize(cap, 0);
-            let mut pairs = Vec::with_capacity(total);
-            let mut unique = 0u32;
+            firsts.clear();
+            firsts.resize(cap, 0);
             for wb in wb_ref {
                 for &(vi, q) in &wb[sh] {
                     let mut h = (q[0]
@@ -88,46 +91,27 @@ pub fn weld_positions(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>
                         & mask;
                     loop {
                         if keys[h] == q {
-                            pairs.push((vi, vals[h]));
+                            out.push((vi, firsts[h]));
                             break;
                         }
                         if keys[h][0] == u32::MAX {
                             keys[h] = q;
-                            vals[h] = unique;
-                            pairs.push((vi, unique));
-                            unique += 1;
+                            firsts[h] = vi;
                             break;
                         }
                         h = (h + 1) & mask;
                     }
                 }
             }
-            out.push((sh, unique, pairs));
         }
         out
     });
 
-    for batch in worker_out {
-        for (sh, cnt, pairs) in batch {
-            shard_counts[sh] = cnt;
-            shard_pairs[sh] = pairs;
-        }
+    let mut remap: Vec<u32> = (0..nv as u32).collect();
+    for &(vi, first) in duplicates.iter().flatten() {
+        remap[vi as usize] = first;
     }
-
-    let mut shard_base = [0u32; WELD_SHARDS];
-    let mut total_unique = 0u32;
-    for sh in 0..WELD_SHARDS {
-        shard_base[sh] = total_unique;
-        total_unique = total_unique.saturating_add(shard_counts[sh]);
-    }
-    let mut remap = vec![0u32; nv];
-    for (sh, pairs) in shard_pairs.iter().enumerate() {
-        let base = shard_base[sh];
-        for &(vi, local) in pairs {
-            remap[vi as usize] = base + local;
-        }
-    }
-    (remap, total_unique)
+    (remap, nv as u32)
 }
 
 pub fn weld_positions_small(vertices: &[Vertex], lattice: &DyadicLattice) -> (Vec<u32>, u32) {
@@ -182,11 +166,18 @@ pub fn weld_position_keys(
 
 /// Detect edges with one distinct opposite vertex, including reversed copies of a border face,
 /// sharded across 64 L2-resident buckets in parallel for large triangle counts (`>= 16,384`).
+///
+/// `degrees` counts the clusters at every canonical vertex
+/// ([`ClusterCanon::degrees`]). An edge with an end that only one cluster
+/// uses exists in that cluster alone, which settles it without the shards:
+/// only the edges between two shared vertices, about the outline of each
+/// cluster, are compared across clusters.
 pub fn detect_open_border_verts(
     clusters: &[MeshletRaw],
     pos_remap: &[u32],
-    canon_count: usize,
+    degrees: &[u32],
 ) -> Vec<bool> {
+    let canon_count = degrees.len();
     let total_tris: usize = clusters.iter().map(|c| c.tris.len()).sum();
     if total_tris == 0 || canon_count == 0 {
         return vec![false; canon_count];
@@ -199,15 +190,27 @@ pub fn detect_open_border_verts(
         return detect_open_border_small(clusters, pos_remap, canon_count, total_tris);
     }
 
-    // Phase A: extract canonical undirected edge keys into 64 hash shards per worker.
+    // Phase A: resolve the edges of each cluster in a table that stays in the
+    // first-level cache. A closed edge between shared vertices is passed on
+    // with `u32::MAX` for its opposite, which no later copy can reopen.
     let chunk = clusters.len().div_ceil(workers);
     let chunks: Vec<&[MeshletRaw]> = clusters.chunks(chunk).collect();
-    let worker_buckets = parallel_map(chunks.len(), workers, |w_idx| {
+    let worker_out = parallel_map(chunks.len(), workers, |w_idx| {
         let c_slice = chunks[w_idx];
-        let est = (c_slice.len() * 384 / WELD_SHARDS).saturating_add(32);
+        let est = (c_slice.len() * 96 / WELD_SHARDS).saturating_add(32);
         let mut buckets: Vec<Vec<[u32; 3]>> =
             (0..WELD_SHARDS).map(|_| Vec::with_capacity(est)).collect();
+        let mut open_verts = Vec::with_capacity(c_slice.len() * 2);
+        let mut keys: Vec<u64> = Vec::new();
+        let mut opposites: Vec<u32> = Vec::new();
+        let mut used: Vec<u32> = Vec::with_capacity(3 * 128);
         for c in c_slice {
+            let cap = (c.tris.len() * 6).next_power_of_two().max(64);
+            if keys.len() < cap {
+                keys.resize(cap, u64::MAX);
+                opposites.resize(cap, 0);
+            }
+            let mask = keys.len() - 1;
             for &t in &c.tris {
                 let cs = [
                     pos_remap[t[0] as usize],
@@ -221,14 +224,42 @@ pub fn detect_open_border_verts(
                         continue;
                     }
                     let k = (u64::from(a.min(b)) << 32) | u64::from(a.max(b));
+                    let mut h = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & mask;
+                    loop {
+                        let cur = keys[h];
+                        if cur == k {
+                            if opposites[h] != opposite {
+                                opposites[h] = u32::MAX;
+                            }
+                            break;
+                        }
+                        if cur == u64::MAX {
+                            keys[h] = k;
+                            opposites[h] = opposite;
+                            used.push(h as u32);
+                            break;
+                        }
+                        h = (h + 1) & mask;
+                    }
+                }
+            }
+            for h in used.drain(..) {
+                let (k, opposite) = (keys[h as usize], opposites[h as usize]);
+                keys[h as usize] = u64::MAX;
+                let (a, b) = ((k >> 32) as u32, k as u32);
+                if degrees[a as usize] >= 2 && degrees[b as usize] >= 2 {
                     let sh = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize)
                         & (WELD_SHARDS - 1);
-                    buckets[sh].push([a.min(b), a.max(b), opposite]);
+                    buckets[sh].push([a, b, opposite]);
+                } else if opposite != u32::MAX {
+                    open_verts.extend([a, b]);
                 }
             }
         }
-        buckets
+        (buckets, open_verts)
     });
+    let worker_buckets: Vec<&Vec<Vec<[u32; 3]>>> =
+        worker_out.iter().map(|(buckets, _)| buckets).collect();
 
     // Phase B: track distinct opposite vertices per shard in reusable L2-resident tables.
     let shards_per_worker = WELD_SHARDS.div_ceil(workers);
@@ -283,11 +314,10 @@ pub fn detect_open_border_verts(
     });
 
     let mut is_open = vec![false; canon_count];
-    for ov in open_lists {
-        for v in ov {
-            if (v as usize) < canon_count {
-                is_open[v as usize] = true;
-            }
+    let local = worker_out.iter().map(|(_, open_verts)| open_verts);
+    for &v in open_lists.iter().chain(local).flatten() {
+        if (v as usize) < canon_count {
+            is_open[v as usize] = true;
         }
     }
     is_open

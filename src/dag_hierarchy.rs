@@ -295,15 +295,11 @@ pub fn build_cluster_dag(
         } else {
             weld_positions_exact(&level_verts)
         };
-        let open_canon = detect_open_border_verts(&cur_clusters, &pos_remap, canon_count as usize);
         let canon = ClusterCanon::build(&cur_clusters, &pos_remap);
-        let mut groups_idx = group_level_clusters(
-            &cur_clusters,
-            &canon,
-            canon_count as usize,
-            bounds,
-            target_g,
-        );
+        let degrees = canon.degrees(canon_count as usize);
+        let open_canon = detect_open_border_verts(&cur_clusters, &pos_remap, &degrees);
+        let mut groups_idx =
+            group_level_clusters(&cur_clusters, &canon, &degrees, bounds, target_g);
         let mut locked_canon = lock_group_boundaries(&groups_idx, &canon, canon_count as usize);
 
         // Strict `<= target_g` ensures every `DagGroup` has `cluster_count <= DAG_GROUP_SIZE`.
@@ -441,12 +437,13 @@ pub fn build_cluster_dag(
         }
         bu_groups.append(&mut packed_level);
 
-        let mut next_verts = Vec::with_capacity(results.iter().map(|r| r.vertices.len()).sum());
+        let vert_parts: Vec<&[Vertex]> = results.iter().map(|r| r.vertices.as_slice()).collect();
+        let next_verts = crate::workers::parallel_concat(&vert_parts, workers);
         let mut next_clusters = Vec::with_capacity(next_total_clusters);
+        let mut v_base = 0u32;
         for (idx, res) in results.into_iter().enumerate() {
             let bu_gid = (prev_bu_len + idx) as u32;
-            let v_base = next_verts.len() as u32;
-            next_verts.extend_from_slice(&res.vertices);
+            let vert_count = res.vertices.len() as u32;
             for mut oc in res.clusters {
                 for t in &mut oc.tris {
                     t[0] += v_base;
@@ -456,6 +453,7 @@ pub fn build_cluster_dag(
                 oc.generating_group = bu_gid;
                 next_clusters.push(oc);
             }
+            v_base += vert_count;
         }
 
         level_verts = next_verts;
@@ -531,35 +529,28 @@ pub fn build_cluster_dag(
     };
 
     let total_clusters: usize = bu_groups.iter().map(|g| g.clusters.len()).sum();
-    let total_vw: usize = bu_groups.iter().map(|g| g.vert_words.len()).sum();
-    let total_lt: usize = bu_groups.iter().map(|g| g.local_tris.len()).sum();
+    let ordered: Vec<&BottomUpGroup> = order.iter().map(|&old| &bu_groups[old]).collect();
+    let vert_parts: Vec<&[u32]> = ordered.iter().map(|g| g.vert_words.as_slice()).collect();
+    let tri_parts: Vec<&[u32]> = ordered.iter().map(|g| g.local_tris.as_slice()).collect();
+    let final_vw = crate::workers::parallel_concat(&vert_parts, workers);
+    let final_lt = crate::workers::parallel_concat(&tri_parts, workers);
     let mut final_groups = Vec::with_capacity(ng);
     let mut final_clusters = Vec::with_capacity(total_clusters);
-    let mut final_vw = Vec::with_capacity(total_vw);
-    let mut final_lt = Vec::with_capacity(total_lt);
     // The shader treats >= 1e29 as always refining. Disable its group-zero
     // shortcut when there are additional terminal pages, while keeping the
     // cut-table logarithmic range finite.
     let mut max_child_error = if terminal_pages > 1 { 1e29_f32 } else { 0.0 };
-    let mut bu_slots: Vec<Option<BottomUpGroup>> = bu_groups.into_iter().map(Some).collect();
+    let (mut vw_base, mut lt_base) = (0u32, 0u32);
 
-    for (new_gid, &old_idx) in order.iter().enumerate() {
-        let Some(bu) = bu_slots[old_idx].take() else {
-            continue;
-        };
+    for (new_gid, bu) in (0u32..).zip(&ordered) {
         let first_cluster = final_clusters.len() as u32;
-        let vw_base = final_vw.len() as u32;
-        let lt_base = final_lt.len() as u32;
-        final_vw.extend_from_slice(&bu.vert_words);
-        final_lt.extend_from_slice(&bu.local_tris);
-
-        for mut c in bu.clusters {
-            c.storage_group = new_gid as u32;
-            c.generating_group = remap_gid(c.generating_group);
-            c.vert_word_offset += vw_base;
-            c.tri_offset += lt_base;
-            final_clusters.push(c);
-        }
+        final_clusters.extend(bu.clusters.iter().map(|c| DagCluster {
+            storage_group: new_gid,
+            generating_group: remap_gid(c.generating_group),
+            vert_word_offset: c.vert_word_offset + vw_base,
+            tri_offset: c.tri_offset + lt_base,
+            ..*c
+        }));
         if !bu.is_root && bu.error < 1e29 {
             max_child_error = max_child_error.max(bu.error);
         }
@@ -567,7 +558,7 @@ pub fn build_cluster_dag(
             sphere: bu.sphere,
             error: bu.error,
             lod_level: bu.lod_level,
-            cluster_count: (final_clusters.len() as u32 - first_cluster) as u16,
+            cluster_count: bu.clusters.len() as u16,
             first_cluster,
             vert_word_offset: vw_base,
             vert_word_count: bu.vert_words.len() as u32,
@@ -576,6 +567,8 @@ pub fn build_cluster_dag(
             parents: [INVALID_GROUP; 16],
             parent_count: 0,
         });
+        vw_base += bu.vert_words.len() as u32;
+        lt_base += bu.local_tris.len() as u32;
     }
 
     // Populate `parents: [u32; 16]` on every child group from all coarser clusters referencing it.

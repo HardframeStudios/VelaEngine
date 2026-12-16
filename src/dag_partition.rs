@@ -11,8 +11,8 @@ use crate::{
 };
 use glam::Vec3;
 
-/// The canonical vertices of every cluster, each once and ascending, as one
-/// flat stream. A cluster names a vertex about five times across its
+/// The canonical vertices of every cluster, each once and in order of first
+/// use, as one flat stream. A cluster names a vertex about five times across its
 /// triangles; the level-wide passes that only ask which clusters meet at a
 /// vertex read this instead of every triangle corner.
 pub struct ClusterCanon {
@@ -25,24 +25,35 @@ impl ClusterCanon {
     /// Clusters per unit of parallel work.
     pub const CHUNK: usize = 256;
 
-    /// Sort and deduplicate each cluster's corners, in parallel over fixed
-    /// chunks so the stream does not depend on the worker count.
+    /// Deduplicate each cluster's corners in a table that stays in the
+    /// first-level cache, in parallel over fixed chunks so the stream does not
+    /// depend on the worker count.
     pub fn build(clusters: &[MeshletRaw], pos_remap: &[u32]) -> Self {
         let chunks: Vec<&[MeshletRaw]> = clusters.chunks(Self::CHUNK).collect();
         let workers = crate::workers::cpu_count();
         let parts = crate::workers::parallel_map(chunks.len(), workers, |at| {
             let chunk = chunks[at];
             let corner_count: usize = chunk.iter().map(|c| c.tris.len() * 3).sum();
-            let mut corners = Vec::with_capacity(3 * 128);
+            let mut seen: Vec<u32> = Vec::new();
             let mut counts = Vec::with_capacity(chunk.len());
             let mut verts = Vec::with_capacity(corner_count / 3);
             for c in chunk {
-                corners.clear();
-                corners.extend(c.tris.iter().flatten().map(|&v| pos_remap[v as usize]));
-                corners.sort_unstable();
-                corners.dedup();
-                counts.push(corners.len() as u32);
-                verts.extend_from_slice(&corners);
+                let cap = (c.tris.len() * 6).next_power_of_two().max(64);
+                seen.clear();
+                seen.resize(cap, u32::MAX);
+                let first = verts.len();
+                for &corner in c.tris.iter().flatten() {
+                    let cv = pos_remap[corner as usize];
+                    let mut slot = (cv.wrapping_mul(0x9E37_79B9) >> 16) as usize & (cap - 1);
+                    while seen[slot] != u32::MAX && seen[slot] != cv {
+                        slot = (slot + 1) & (cap - 1);
+                    }
+                    if seen[slot] == u32::MAX {
+                        seen[slot] = cv;
+                        verts.push(cv);
+                    }
+                }
+                counts.push((verts.len() - first) as u32);
             }
             (counts, verts)
         });
@@ -72,6 +83,15 @@ impl ClusterCanon {
         self.len() == 0
     }
 
+    /// Clusters at every canonical vertex below `canon_count`.
+    pub fn degrees(&self, canon_count: usize) -> Vec<u32> {
+        let mut degrees = vec![0u32; canon_count];
+        for &cv in &self.verts {
+            degrees[cv as usize] = degrees[cv as usize].saturating_add(1);
+        }
+        degrees
+    }
+
     /// The canonical vertices of one cluster.
     #[inline]
     pub fn of(&self, cluster: usize) -> &[u32] {
@@ -94,12 +114,10 @@ pub struct ClusterGraphCsr {
 }
 
 /// Build flat CSR cluster adjacency graph with zero per-cluster heap allocations.
-pub fn build_cluster_graph_csr(canon: &ClusterCanon, canon_count: usize) -> ClusterGraphCsr {
+/// `deg` is [`ClusterCanon::degrees`]; vertices of more than 16 clusters join none.
+pub fn build_cluster_graph_csr(canon: &ClusterCanon, deg: &[u32]) -> ClusterGraphCsr {
+    let canon_count = deg.len();
     let nc = canon.len();
-    let mut deg = vec![0u32; canon_count];
-    for &cv in &canon.verts {
-        deg[cv as usize] = deg[cv as usize].saturating_add(1);
-    }
     let mut csr_off = vec![0u32; canon_count + 1];
     for v in 0..canon_count {
         let d = if (2..=16).contains(&deg[v]) {
@@ -123,53 +141,43 @@ pub fn build_cluster_graph_csr(canon: &ClusterCanon, canon_count: usize) -> Clus
         }
     }
 
-    // Collect directed `(ca, cb)` incidence pairs into a flat preallocated array, sort, and run-length merge.
-    let mut raw_pairs = 0usize;
-    for v in 0..canon_count {
-        let d = (csr_off[v + 1] - csr_off[v]) as usize;
-        if d >= 2 {
-            raw_pairs += d * (d - 1);
-        }
-    }
-    let mut pairs: Vec<u64> = Vec::with_capacity(raw_pairs);
-    for v in 0..canon_count {
-        let s = csr_off[v] as usize;
-        let e = csr_off[v + 1] as usize;
-        if e - s < 2 {
-            continue;
-        }
-        let slice = &csr_adj[s..e];
-        for &ca in slice {
-            let hi = u64::from(ca) << 32;
-            for &cb in slice {
-                if ca != cb {
-                    pairs.push(hi | u64::from(cb));
+    // One row per cluster, in cluster order: count the vertices it shares
+    // with every cluster that meets it, then emit those by ascending index.
+    // The counters of a row are cleared as it is emitted.
+    let raw_pairs: usize = csr_off
+        .windows(2)
+        .map(|range| {
+            let d = (range[1] - range[0]) as usize;
+            d * d.saturating_sub(1)
+        })
+        .sum();
+    let mut off = Vec::with_capacity(nc + 1);
+    let mut nbr = Vec::with_capacity(raw_pairs.min(nc * 16).max(nc));
+    let mut weight = Vec::with_capacity(nbr.capacity());
+    let mut shared = vec![0u32; nc];
+    let mut row: Vec<u32> = Vec::with_capacity(64);
+    off.push(0);
+    for (ca, verts) in (0u32..).zip(canon.iter()) {
+        row.clear();
+        for &cv in verts {
+            let cv = cv as usize;
+            for &cb in &csr_adj[csr_off[cv] as usize..csr_off[cv + 1] as usize] {
+                if cb != ca {
+                    let count = &mut shared[cb as usize];
+                    if *count == 0 {
+                        row.push(cb);
+                    }
+                    *count += 1;
                 }
             }
         }
-    }
-    pairs.sort_unstable();
-
-    let mut off = vec![0u32; nc + 1];
-    let mut nbr = Vec::with_capacity(pairs.len().min(nc * 16).max(nc));
-    let mut weight = Vec::with_capacity(nbr.capacity());
-    let mut i = 0usize;
-    while i < pairs.len() {
-        let key = pairs[i];
-        let mut cnt = 1u32;
-        i += 1;
-        while i < pairs.len() && pairs[i] == key {
-            cnt = cnt.saturating_add(1);
-            i += 1;
+        row.sort_unstable();
+        for &cb in &row {
+            let count = std::mem::take(&mut shared[cb as usize]);
+            nbr.push(cb);
+            weight.push(count.min(u32::from(u16::MAX)) as u16);
         }
-        let ca = (key >> 32) as usize;
-        let cb = (key & 0xFFFF_FFFF) as u32;
-        off[ca + 1] += 1;
-        nbr.push(cb);
-        weight.push(cnt.min(u32::from(u16::MAX)) as u16);
-    }
-    for c in 0..nc {
-        off[c + 1] += off[c];
+        off.push(nbr.len() as u32);
     }
     ClusterGraphCsr { off, nbr, weight }
 }
@@ -260,7 +268,7 @@ impl ClusterGraphCsr {
 pub fn group_level_clusters(
     clusters: &[MeshletRaw],
     canon: &ClusterCanon,
-    canon_count: usize,
+    degrees: &[u32],
     bounds: Bounds,
     target_g: usize,
 ) -> Vec<Vec<usize>> {
@@ -287,7 +295,7 @@ pub fn group_level_clusters(
         morton_rank[ci as usize] = rank as u32;
     }
 
-    let graph = build_cluster_graph_csr(canon, canon_count);
+    let graph = build_cluster_graph_csr(canon, degrees);
     let total_weights: Vec<i64> = graph
         .off
         .windows(2)

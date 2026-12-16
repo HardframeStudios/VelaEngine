@@ -561,10 +561,8 @@ pub fn sort_morton(items: &mut Vec<(u32, u32)>, workers: usize) {
         radix_sort_morton(&mut pairs);
         pairs
     });
-    items.clear();
-    for pairs in &sorted {
-        items.extend_from_slice(pairs);
-    }
+    let slices: Vec<&[(u32, u32)]> = sorted.iter().map(Vec::as_slice).collect();
+    *items = crate::workers::parallel_concat(&slices, workers);
 }
 
 /// The flat streams of one run of LOD-0 meshlets: packed on any worker, then
@@ -742,18 +740,19 @@ pub fn build_lod0_meshlets(
         crate::workers::parallel_map(meshlets.len().div_ceil(Lod0Part::CHUNK), workers, |at| {
             Lod0Part::pack(&meshlets[at * Lod0Part::CHUNK..])
         });
-    let mut reordered = Vec::with_capacity(indices.len());
-    let mut source_tris = Vec::with_capacity(nt);
-    let mut clusters = Clusters::with_capacities(meshlets.len(), nt);
+    let concat = |stream: fn(&Lod0Part) -> &[u32]| {
+        let slices: Vec<&[u32]> = parts.iter().map(stream).collect();
+        crate::workers::parallel_concat(&slices, workers)
+    };
+    let reordered = concat(|part| &part.reordered);
+    let sources: Vec<&[u32]> = meshlets.iter().map(|m| m.source_tris.as_slice()).collect();
+    let source_tris = crate::workers::parallel_concat(&sources, workers);
+    let mut clusters = Clusters::with_capacities(meshlets.len(), 0);
+    clusters.local_verts = concat(|part| &part.local_verts);
+    clusters.local_tris = concat(|part| &part.local_tris);
+    let (mut first, mut vert_offset, mut tri_offset) = (0u32, 0u32, 0u32);
     for (part, chunk) in parts.iter().zip(meshlets.chunks(Lod0Part::CHUNK)) {
-        let mut first = reordered.len() as u32;
-        let mut vert_offset = clusters.local_verts.len() as u32;
-        let mut tri_offset = clusters.local_tris.len() as u32;
-        reordered.extend_from_slice(&part.reordered);
-        clusters.local_verts.extend_from_slice(&part.local_verts);
-        clusters.local_tris.extend_from_slice(&part.local_tris);
         for (m, &vert_count) in chunk.iter().zip(&part.vert_counts) {
-            source_tris.extend_from_slice(&m.source_tris);
             let tri_count = m.tris.len() as u32;
             let center = (m.aabb_min + m.aabb_max) * 0.5;
             let half = (m.aabb_max - m.aabb_min) * 0.5;

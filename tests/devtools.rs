@@ -195,6 +195,8 @@ fn devtools_serves_panel_and_mcp_on_one_listener() -> Result<()> {
     };
     let mut recorder = Recorder::new(1);
     recorder.publish(Frame::default(), true);
+    // Nobody has asked for anything yet: a host may skip its periodic captures.
+    assert!(!recorder.hub.watch.watched());
     let server = web::listen(recorder.hub.clone(), 0)?;
     let addr = server.addr;
     let request = |path: &str, headers: &str, body: &str| -> Result<(u16, String)> {
@@ -220,6 +222,20 @@ fn devtools_serves_panel_and_mcp_on_one_listener() -> Result<()> {
     let (status, html) = request("/", "", "")?;
     assert_eq!(status, 200);
     assert!(html.contains("Frame budget") && !html.contains("<img"));
+    // The request marks the host as watched. A paused host is not waited for;
+    // a running one whose capture went stale is, but only briefly.
+    assert!(recorder.hub.watch.watched());
+    let asked = std::time::Instant::now();
+    recorder
+        .hub
+        .await_fresh(Duration::ZERO, Duration::from_secs(5));
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    recorder.publish(Frame::default(), false);
+    recorder
+        .hub
+        .await_fresh(Duration::ZERO, Duration::from_millis(30));
+    assert!(asked.elapsed() >= Duration::from_millis(30));
+    recorder.publish(Frame::default(), true);
     let (status, body) = request("/api/timeline", "", "{}")?;
     assert_eq!(status, 200);
     assert_eq!(serde_json::from_str::<Value>(&body)?["mcp"], true);

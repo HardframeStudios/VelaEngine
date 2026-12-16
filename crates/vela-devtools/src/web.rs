@@ -132,6 +132,11 @@ pub fn worker_loop(
     }
 }
 
+/// Oldest capture a request is answered from while the host runs, and how long
+/// a request waits for a newer one.
+pub const FRESH: Duration = Duration::from_millis(300);
+pub const PATIENCE: Duration = Duration::from_millis(120);
+
 /// Read one request from a connection and write one response.
 pub fn serve(hub: &crate::Hub, mut stream: TcpStream, addr: SocketAddr) {
     let _ = stream.set_nonblocking(false);
@@ -147,6 +152,9 @@ pub fn serve(hub: &crate::Hub, mut stream: TcpStream, addr: SocketAddr) {
         match read_request(&mut reader, addr) {
             Ok(request) => {
                 allow_post = request.target == "/mcp" && cfg!(feature = "devtools");
+                // An unwatched host stops capturing: wake it and answer from its next frame.
+                hub.watch.touch();
+                hub.await_fresh(FRESH, PATIENCE);
                 route(hub, &request)
             }
             Err(Fail::Close) => return,

@@ -100,8 +100,9 @@ impl GardenDevtools {
         }
     }
 
-    /// Capture the real `Scene` & `RenderList` (throttled to 250 ms while running, immediate
-    /// on first frame, Pause, Step, or Edit) and acknowledge any pending command.
+    /// Capture the real `Scene` & `RenderList` (every 250 ms while running and a client is
+    /// asking, immediate on first frame, Pause, Step, or Edit) and acknowledge any pending
+    /// command. With ~95k nodes one capture costs several frames: nobody watching, none taken.
     pub fn publish(&mut self, paused: bool, snap: &GardenSnapshot<'_>) {
         let reply = self.pending_reply.take();
         if self.server.is_none() && reply.is_none() {
@@ -111,7 +112,9 @@ impl GardenDevtools {
         let due = self.force_publish
             || reply.is_some()
             || self.inspector.recorder.sequence == 0
-            || (!paused && self.last_publish.elapsed() >= Duration::from_millis(250));
+            || (self.inspector.recorder.hub.watch.watched()
+                && !paused
+                && self.last_publish.elapsed() >= Duration::from_millis(250));
         self.force_publish = false;
         if due {
             self.last_publish = Instant::now();

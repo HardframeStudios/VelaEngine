@@ -112,7 +112,9 @@ impl ShaderDevtools {
         let due = self.force_publish
             || reply.is_some()
             || self.inspector.recorder.sequence == 0
-            || (!paused && self.last_publish.elapsed() >= Duration::from_millis(100));
+            || (self.inspector.recorder.hub.watch.watched()
+                && !paused
+                && self.last_publish.elapsed() >= Duration::from_millis(100));
         self.force_publish = false;
         if due {
             self.last_publish = Instant::now();

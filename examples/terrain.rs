@@ -225,7 +225,9 @@ impl Devtools {
         let due = self.force_publish
             || reply.is_some()
             || self.inspector.recorder.sequence == 0
-            || (!demo.paused && self.last_publish.elapsed() >= Duration::from_millis(250));
+            || (self.inspector.recorder.hub.watch.watched()
+                && !demo.paused
+                && self.last_publish.elapsed() >= Duration::from_millis(250));
         self.force_publish = false;
         if due {
             self.last_publish = Instant::now();

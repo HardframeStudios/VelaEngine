@@ -16,7 +16,11 @@ pub use serde_json::{Value, json};
 use anyhow::{Context, anyhow};
 use std::{
     collections::VecDeque,
-    sync::{Arc, RwLock, mpsc},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -29,12 +33,53 @@ pub struct History {
     /// Native selection for the displayed capture, cleared on the next publication.
     pub selection: Option<Value>,
     pub frames: VecDeque<Arc<Frame>>,
+    /// When the newest frame arrived.
+    pub published: Option<Instant>,
 }
 
 #[derive(Clone)]
 pub struct Hub {
     pub history: Arc<RwLock<History>>,
     pub commands: mpsc::SyncSender<Request>,
+    pub watch: Arc<Audience>,
+}
+
+/// When a remote client last asked for anything. A host nobody watches can
+/// skip its periodic captures: walking a large scene several times a second
+/// costs whole frames. The first request after a quiet spell makes it capture
+/// on its next frame, and [`Hub::await_fresh`] holds the reply for that frame.
+pub struct Audience {
+    pub epoch: Instant,
+    /// Milliseconds after `epoch` of the latest request, plus one. Zero before the first.
+    pub last_request: AtomicU64,
+}
+impl Default for Audience {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_request: AtomicU64::new(0),
+        }
+    }
+}
+impl Audience {
+    /// How long a host keeps capturing after the latest request.
+    pub const WINDOW: Duration = Duration::from_secs(2);
+    pub fn touch(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        self.last_request.store(now, Ordering::Relaxed);
+    }
+    /// Whether a client asked for something within [`Self::WINDOW`].
+    pub fn watched(&self) -> bool {
+        self.last_request
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .is_some_and(|at| {
+                self.epoch
+                    .elapsed()
+                    .saturating_sub(Duration::from_millis(at))
+                    <= Self::WINDOW
+            })
+    }
 }
 
 pub struct Request {
@@ -58,8 +103,10 @@ impl Recorder {
                     paused: false,
                     selection: None,
                     frames: VecDeque::new(),
+                    published: None,
                 })),
                 commands: tx,
+                watch: Arc::default(),
             },
             commands: rx,
             sequence: 0,
@@ -79,6 +126,7 @@ impl Recorder {
             None
         };
         history.frames.push_back(frame);
+        history.published = Some(Instant::now());
         drop(history);
         drop(retired);
         self.sequence
@@ -98,6 +146,22 @@ impl Recorder {
     }
 }
 impl Hub {
+    /// Give a running host up to `patience` to publish a capture younger than
+    /// `max_age`. Called for a remote request after [`Audience::touch`]; a paused
+    /// host, or one that has not published at all, is not waited for.
+    pub fn await_fresh(&self, max_age: Duration, patience: Duration) {
+        let deadline = Instant::now() + patience;
+        loop {
+            let stale = {
+                let history = self.history.read().unwrap_or_else(|e| e.into_inner());
+                !history.paused && history.published.is_some_and(|at| at.elapsed() > max_age)
+            };
+            if !stale || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     pub fn frame(&self, capture: Option<u64>) -> anyhow::Result<Arc<Frame>> {
         let history = self.history.read().unwrap_or_else(|e| e.into_inner());
         match capture {

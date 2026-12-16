@@ -107,7 +107,8 @@ impl VolumetricsDevtools {
         let due = self.force_publish
             || reply.is_some()
             || self.inspector.recorder.sequence == 0
-            || self.last_publish.elapsed() >= Duration::from_millis(120);
+            || (self.inspector.recorder.hub.watch.watched()
+                && self.last_publish.elapsed() >= Duration::from_millis(120));
         self.force_publish = false;
         if due {
             self.last_publish = Instant::now();

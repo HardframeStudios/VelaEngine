@@ -20,15 +20,19 @@ vec4 trace_reflection(Surface receiver) {
     if (dir.z > dir.w) { travel = min(travel,(start.w-start.z)/(dir.z-dir.w)); }
     if (dir.z < 0.0) { travel = min(travel,-start.z/dir.z); }
     vec2 side = sign(dir.xy*start.w-start.xy*dir.w);
-    vec2 rate = dir.xy*side-dir.w;
-    vec2 room = start.ww-start.xy*side;
+    // Clip to the outermost texel centers, not the exclusive width/height.
+    // Shorten travel itself so the final depth and refinement stay on the ray.
+    vec2 bound = 1.0-frame.viewport.zw;
+    vec2 rate = dir.xy*side-dir.w*bound;
+    vec2 room = start.w*bound-start.xy*side;
     if (rate.x > 0.0) { travel = min(travel,room.x/rate.x); }
     if (rate.y > 0.0) { travel = min(travel,room.y/rate.y); }
     vec4 finish = start+dir*travel;
     if (travel <= 0.0 || finish.w <= 0.0 || start.w <= 0.0) { return vec4(0.0); }
     vec3 origin = vec3(receiver.pixel,start.z/start.w);
     vec3 end_ndc = finish.xyz/finish.w;
-    vec3 delta = vec3((end_ndc.xy*vec2(0.5,-0.5)+0.5)*frame.viewport.xy,end_ndc.z)-origin;
+    vec2 end_pixel = (end_ndc.xy*vec2(0.5,-0.5)+0.5)*frame.viewport.xy;
+    vec3 delta = vec3(clamp(end_pixel,vec2(0.5),frame.viewport.xy-0.5),end_ndc.z)-origin;
     float span = max(abs(delta.x),abs(delta.y));
     if (span < 2.0) { return vec4(0.0); }
     int steps = int(min(ceil(span),frame.ssr_range.z));
@@ -36,7 +40,6 @@ vec4 trace_reflection(Surface receiver) {
     for (int k=1; k<=steps; ++k) {
         float t = float(k)/float(steps);
         vec3 point = origin+delta*t;
-        if (any(lessThan(point.xy,vec2(0.0))) || any(greaterThanEqual(point.xy,frame.viewport.xy))) { break; }
         float depth = texelFetch(vis_depth_tex,ivec2(point.xy),0).r;
         if (depth <= 0.0 || point.z >= depth || t*span < 1.5) {
             previous = t;

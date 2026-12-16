@@ -49,7 +49,7 @@ fn glossy_floor_reflects_emitter_but_not_sky_or_rough_surfaces() -> Result<()> {
             Material::glow(Vec3::X * 5.),
         ))
         .id();
-    let sample = |pipe: &mut LightingPipeline, scene: &mut Scene| -> Result<[u8; 4]> {
+    let sample = |pipe: &mut LightingPipeline, scene: &mut Scene, camera| -> Result<[u8; 4]> {
         pipe.render(&queue, scene, camera, &view)?;
         let buffer = device.create_buffer(&w::BufferDescriptor {
             label: None,
@@ -78,17 +78,42 @@ fn glossy_floor_reflects_emitter_but_not_sky_or_rough_surfaces() -> Result<()> {
         let bytes = buffer.slice(..).get_mapped_range()?;
         Ok(bytes[..].try_into()?)
     };
-    let env = sample(&mut pipe, &mut scene)?;
+    let env = sample(&mut pipe, &mut scene, camera)?;
     pipe.settings.set_stage(STAGE_SSR, true);
-    let hit = sample(&mut pipe, &mut scene)?;
+    let hit = sample(&mut pipe, &mut scene, camera)?;
     assert!(
         hit[0] > hit[1].saturating_add(80) && hit != env,
         "hit={hit:?} env={env:?}"
     );
     pipe.settings.ssr.max_roughness = 0.09;
-    assert_eq!(sample(&mut pipe, &mut scene)?, env);
+    assert_eq!(sample(&mut pipe, &mut scene, camera)?, env);
     pipe.settings.ssr.max_roughness = 0.5;
     scene.transform_mut(emitter)?.position.x = 30.;
-    assert_eq!(sample(&mut pipe, &mut scene)?, env);
+    assert_eq!(sample(&mut pipe, &mut scene, camera)?, env);
+    // A single stride reaches the bottom viewport edge. Only the final
+    // interval crosses the panel, well before the edge fade begins.
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("orthographic")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+    scene
+        .add("tilted mirror")
+        .at(0., -1., -5.)
+        .rotate(Quat::from_rotation_x(0.8_f32.asin()))
+        .with(Mesh::new(
+            Geometry::plane_geometry(3., 1.)?,
+            Material::metal(Vec3::ONE, 0.1),
+        ));
+    scene.add("edge panel").at(0., -1.9, -5.18).with(Mesh::new(
+        Geometry::plane_geometry(3., 0.8)?,
+        Material::glow(Vec3::X * 5.),
+    ));
+    pipe.settings.ssr.steps = 1;
+    let edge = sample(&mut pipe, &mut scene, camera)?;
+    assert!(
+        edge[0] > edge[1].saturating_add(80),
+        "last interval: {edge:?}"
+    );
     Ok(())
 }

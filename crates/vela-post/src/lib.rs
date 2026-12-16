@@ -152,6 +152,7 @@ pub struct PostSettings {
     #[cfg(feature = "temporal-upscaling")]
     pub render_scale: f32,
     /// When set, use GPU frame-time feedback instead of a fixed scale.
+    /// Without GPU timestamps, the lighting pipeline stays at the upper bound.
     #[cfg(feature = "dynamic-resolution")]
     pub dynamic_resolution: Option<DynamicResolution>,
     pub temporal: Temporal,

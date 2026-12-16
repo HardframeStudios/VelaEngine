@@ -39,8 +39,36 @@ impl ResidencyManager {
     /// Return false to retry next frame, keeping any complete old tail live.
     pub fn admit(&mut self, key: usize, tail: Tail, remaining: u64) -> Result<bool, TextureError> {
         let e = &self.entries[&key];
-        let layout = e.source.header.layout(tail.first)?;
         let old = e.active.as_ref().map_or(0, |a| a.tail.bytes);
+        let free = self
+            .budget
+            .texture_bytes
+            .saturating_sub(self.stats.texture_bytes);
+        let quota = self.eviction_limit.saturating_sub(self.stats.evicted);
+        // Prefer a usable preview to spending the entire turnover quota
+        // before the first write. Keep the detail target for refinement.
+        let mut tail = tail;
+        if old == 0
+            && tail.bytes > free
+            && quota < self.victims.len()
+            && let Some(preview) =
+                e.source
+                    .tail(1, tail.bytes, self.device.limits().max_texture_dimension_2d)
+            && preview.bytes < tail.bytes
+        {
+            let reclaimed: u64 = self
+                .victims
+                .iter()
+                .rev()
+                .take(quota)
+                .filter_map(|v| self.entries[v].active.as_ref())
+                .map(|r| r.tail.bytes)
+                .sum();
+            if tail.bytes > free + reclaimed && preview.bytes <= free + reclaimed {
+                tail = preview;
+            }
+        }
+        let layout = e.source.header.layout(tail.first)?;
         let demote = old > tail.bytes;
         let replace = demote || e.atomic_swap;
         let end_mip = tail.first + layout.mip_count;
@@ -50,7 +78,7 @@ impl ResidencyManager {
         } else {
             end_mip
         };
-        if e.atomic_swap {
+        if replace {
             if !e.source.can_replace(
                 tail,
                 remaining,
@@ -87,12 +115,15 @@ impl ResidencyManager {
         } else {
             tail.bytes
         };
-        if demote && self.stats.evicted >= self.eviction_limit {
+        if demote && quota == 0 {
             return Ok(false);
         }
-        // Reclaim incrementally even for an allocation larger than one frame's
-        // victim quota. A short burst of requests cannot flush the entire cache.
-        while additional > self.budget.texture_bytes - self.stats.texture_bytes {
+        while additional
+            > self
+                .budget
+                .texture_bytes
+                .saturating_sub(self.stats.texture_bytes)
+        {
             if self.stats.evicted >= self.eviction_limit {
                 return Ok(false);
             }

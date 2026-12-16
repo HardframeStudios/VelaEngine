@@ -36,9 +36,6 @@ pub struct ResolutionController {
     pub count: usize,
     pub overload: u8,
     pub last_ms: Option<f32>,
-    /// Native wall-time fallback when timestamp queries are unavailable.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub last_frame: Option<std::time::Instant>,
     pub view: Option<([u32; 2], DynamicResolution)>,
 }
 
@@ -50,8 +47,6 @@ impl Default for ResolutionController {
             count: 0,
             overload: 0,
             last_ms: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            last_frame: None,
             view: None,
         }
     }
@@ -62,7 +57,7 @@ impl ResolutionController {
         *self = Self::default();
     }
 
-    /// Call once per new timing, never once per frame with a cached measurement.
+    /// Supply each fresh GPU duration once. Missing samples hold the current scale.
     /// A changed budget or display starts a fresh window at the upper bound.
     pub fn update(&mut self, display: [u32; 2], config: DynamicResolution, ms: Option<f32>) -> f32 {
         if self.view != Some((display, config)) {
@@ -100,7 +95,15 @@ impl ResolutionController {
             // Pixel cost is quadratic in scale. Rate limit growth more than
             // shrinkage; quantize to avoid reallocating on tiny fluctuations.
             let next = self.scale * (budget / cost).sqrt();
-            let step = (next * 32.).round() / 32.;
+            // Outside the deadband, always cross at least one grid boundary,
+            // including when the current scale is a non-grid budget bound.
+            let units = self.scale * 32.;
+            let rounded = (next * 32.).round();
+            let step = if cost > budget {
+                rounded.min(units.ceil() - 1.)
+            } else {
+                rounded.max(units.floor() + 1.)
+            } / 32.;
             self.scale = config.clamp(step.clamp(self.scale - 0.125, self.scale + 0.0625));
         }
         self.scale

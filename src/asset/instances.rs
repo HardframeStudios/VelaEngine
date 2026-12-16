@@ -100,12 +100,7 @@ impl ResidencyManager {
             evictions,
         } = stream;
         let size = *page_bytes;
-        let limit = self
-            .budget
-            .upload_bytes_per_frame
-            .saturating_sub(self.stats.geometry_uploaded)
-            .saturating_sub(self.stats.instance_uploaded)
-            .min(allowance);
+        let limit = self.remaining_upload().min(allowance);
         let mut remaining = limit;
         active.clear();
         order.clear();
@@ -139,13 +134,15 @@ impl ResidencyManager {
         // Consume existing windows first: a burst of cold misses must not evict
         // the reads that just completed. Then queue a bounded read-ahead batch.
         let window = self.pages.budget.min(64 << 10) & !15;
-        if window == 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let mut queued = 0;
-        let batch = (self.pages.budget / size.min(window) / 2)
-            .clamp(1, 32)
-            .min(limit.div_ceil(size as u64) as usize);
+        // A sub-block CPU budget pauses reads, not already resident draws.
+        let batch = if window == 0 {
+            0
+        } else {
+            (self.pages.budget / size.min(window) / 2)
+                .clamp(1, 32)
+                .min(limit.div_ceil(size as u64) as usize)
+        };
         for &(_, offset) in admitted.iter() {
             let written = slots.get(&offset).map_or(0, |s| s.written);
             if written == size || remaining < 4 {

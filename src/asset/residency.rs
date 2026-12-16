@@ -359,6 +359,15 @@ impl ResidencyManager {
         self.stats.geometry_bytes = self.flat_bytes + pool.streamer.resident_bytes;
     }
 
+    /// Host transfers share one frame allowance, independent of submission order.
+    pub fn remaining_upload(&self) -> u64 {
+        self.budget
+            .upload_bytes_per_frame
+            .saturating_sub(self.stats.geometry_uploaded)
+            .saturating_sub(self.stats.instance_uploaded)
+            .saturating_sub(self.stats.texture_uploaded)
+    }
+
     /// Admit native flat meshlets before instantiating their nodes. Each flat
     /// mesh is atomic. False means retry next frame; oversized meshes return
     /// the minimum required cap instead of bypassing the upload limit.
@@ -388,6 +397,9 @@ impl ResidencyManager {
                     limit,
                 });
             }
+            if backfill > self.remaining_upload() {
+                return Ok(false);
+            }
             pool.enable_uvs(&self.device, &self.queue);
             self.stats.geometry_uploaded += backfill;
         }
@@ -408,7 +420,7 @@ impl ResidencyManager {
                     limit,
                 });
             }
-            if bytes + self.stats.geometry_uploaded > limit {
+            if bytes > self.remaining_upload() {
                 return Ok(false);
             }
             self.trim_geometry(pool, self.flat_bytes + bytes);
@@ -515,7 +527,7 @@ impl ResidencyManager {
 
     /// Reserve a minimum tail for visible arrays before spending on detail.
     /// Keep cold arrays in MRU order only with genuinely spare capacity.
-    pub fn plan(&mut self) {
+    pub fn plan(&mut self) -> Result<(), TextureError> {
         self.ranking.clear();
         self.ranking.reserve(self.entries.len());
         self.ranking.extend(self.entries.iter().map(|(&key, e)| {
@@ -549,6 +561,7 @@ impl ResidencyManager {
         self.order.reserve(self.ranking.len());
         self.order.extend(self.ranking.iter().map(|r| r.key));
         let limit = self.device.limits().max_texture_dimension_2d;
+        let bandwidth = self.remaining_upload();
         let mut free = self.budget.texture_bytes.saturating_sub(self.display_bytes);
         let visible = self
             .ranking
@@ -589,23 +602,22 @@ impl ResidencyManager {
                 let desired = select(available);
                 // Publish previews before detail on multi-frame transfers. A disk
                 // miss always costs at least one frame, even for a small upload.
-                let progressive = desired.bytes > self.budget.upload_bytes_per_frame;
+                let progressive = desired.bytes > bandwidth;
                 #[cfg(feature = "range-streaming")]
                 let progressive = progressive || e.source.disk.is_some();
                 // If a single-frame swap is impossible, spend only what can
                 // coexist with the preview. Leave the rest for other textures.
-                let atomic_limit = self.budget.upload_bytes_per_frame;
-                #[cfg(feature = "range-streaming")]
-                let atomic_limit = if e.source.disk.is_some() {
-                    atomic_limit.min((self.pages.budget.min(64 << 10) & !15) as u64)
-                } else {
-                    atomic_limit
-                };
                 let affordable = if let Some(old) = &e.active
                     && desired.bytes > old.tail.bytes
-                    && desired.bytes > atomic_limit
                     && available - desired.bytes < old.tail.bytes
-                {
+                    // Don't demote lower-ranked residents for an atomic swap
+                    // that is still waiting for host bandwidth or a disk page.
+                    && !e.source.can_replace(
+                        desired,
+                        bandwidth,
+                        #[cfg(feature = "range-streaming")]
+                        &mut self.pages,
+                    )? {
                     let smaller = select(available - old.tail.bytes);
                     if smaller.bytes > old.tail.bytes {
                         smaller
@@ -705,6 +717,7 @@ impl ResidencyManager {
             }
         }
         self.trim_residents();
+        Ok(())
     }
 
     /// Call once after submitting requests and before the renderer ticks DAG
@@ -713,12 +726,8 @@ impl ResidencyManager {
         if self.display_bytes > self.budget.texture_bytes {
             return Err(TextureError::InvalidSize);
         }
-        self.plan();
-        let budget = self
-            .budget
-            .upload_bytes_per_frame
-            .saturating_sub(self.stats.geometry_uploaded)
-            .saturating_sub(self.stats.instance_uploaded);
+        self.plan()?;
+        let budget = self.remaining_upload();
         let mut remaining = budget;
         #[cfg(feature = "mip-reuse")]
         let mut copies = None;
@@ -737,7 +746,7 @@ impl ResidencyManager {
             self.stats.resident += usize::from(e.active.is_some());
             e.active.is_some() || e.pending.is_some()
         });
-        self.stats.texture_uploaded = budget - remaining;
+        self.stats.texture_uploaded += budget - remaining;
         pool.policy = StreamingPolicy::Budgeted {
             upload_bytes_per_frame: remaining,
             // Zero means unlimited for the legacy policy. A byte cannot fit a page.

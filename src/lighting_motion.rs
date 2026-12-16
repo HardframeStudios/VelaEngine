@@ -232,23 +232,12 @@ impl super::LightingPipeline {
             .dynamic_resolution
             .filter(|_| post.settings.temporal.taa_enabled())
         {
-            let sample = match self.renderer.timers.as_mut() {
-                Some(timers) => {
-                    timers.poll();
-                    timers.frame_ms.take()
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                None => {
-                    let now = std::time::Instant::now();
-                    post.resolution
-                        .last_frame
-                        .replace(now)
-                        .map(|last| (now - last).as_secs_f32() * 1000.)
-                }
-                // Browser hosts supply elapsed frame time via requestAnimationFrame.
-                #[cfg(target_arch = "wasm32")]
-                None => Some(self.post_delta_seconds * 1000.),
-            };
+            // CPU stalls, frame caps and vsync are not GPU pressure. Without
+            // timestamp queries hold the last scale (initially the upper bound).
+            let sample = self.renderer.timers.as_mut().and_then(|timers| {
+                timers.poll();
+                timers.frame_ms.take()
+            });
             post.resolution.update(display, config, sample);
         } else if post.resolution.view.is_some() {
             post.resolution.reset();

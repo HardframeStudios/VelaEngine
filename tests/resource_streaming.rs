@@ -182,6 +182,34 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     let stable = m.update(&mut pool)?;
     assert_eq!((stable.texture_uploaded, stable.texture_bytes), (0, 112));
     assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+    // Funding a second visible tail must not unbind the first one halfway
+    // through a demotion. Retry only when the whole replacement fits.
+    m.begin_frame(&mut pool);
+    m.request(image, 4, 100);
+    m.request(challenger, 4, 1);
+    let blocked = m.update(&mut pool)?;
+    assert_eq!(
+        (blocked.evicted, blocked.texture_uploaded, blocked.resident),
+        (0, 0, 1)
+    );
+    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+    m.budget.texture_bytes = 160;
+    m.budget.upload_bytes_per_frame = 112;
+    m.begin_frame(&mut pool);
+    m.request(image, 8, 100);
+    m.request(challenger, 4, 1);
+    assert_eq!(m.update(&mut pool)?.texture_bytes, 160);
+    // An unaffordable atomic promotion must not displace funded detail.
+    for (geometry, instances) in [(16, 0), (0, 16)] {
+        m.begin_frame(&mut pool);
+        m.stats.geometry_uploaded = geometry;
+        m.stats.instance_uploaded = instances;
+        m.request(challenger, 8, 100);
+        m.request(image, 8, 1);
+        let stable = m.update(&mut pool)?;
+        assert_eq!((stable.texture_uploaded, stable.texture_bytes), (0, 160));
+        assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+    }
     m.budget.texture_bytes = 48;
     m.budget.upload_bytes_per_frame = 48;
     m.begin_frame(&mut pool);
@@ -247,6 +275,42 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
             (hit.evicted, hit.resident, hit.texture_uploaded),
             (1, 2, 48)
         );
+        // An atomic upgrade misses on disk. Keep the other visible image
+        // at full detail until the page actually arrives.
+        m.budget.texture_bytes = 160;
+        m.budget.upload_bytes_per_frame = 112;
+        m.begin_frame(&mut pool);
+        m.request_asset(&disk, 4, 200);
+        m.request(image, 8, 100);
+        assert_eq!(m.update(&mut pool)?.texture_bytes, 160);
+        m.begin_frame(&mut pool);
+        m.request_asset(&disk, 8, 200);
+        m.request(image, 8, 100);
+        assert_eq!(m.update(&mut pool)?.texture_uploaded, 0);
+        assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+        let done = m.pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        m.pages.tx.send(done)?;
+        for uploaded in [48, 112] {
+            m.begin_frame(&mut pool);
+            m.request_asset(&disk, 8, 200);
+            m.request(image, 8, 100);
+            assert_eq!(m.update(&mut pool)?.texture_uploaded, uploaded);
+        }
+        // A 16-byte page cannot supply the complete 48-byte demotion.
+        m.pages.budget = 16;
+        m.begin_frame(&mut pool);
+        m.request_asset(&disk, 4, 100);
+        m.request(image, 8, 200);
+        let blocked = m.update(&mut pool)?;
+        assert_eq!(
+            (
+                blocked.evicted,
+                blocked.texture_uploaded,
+                blocked.texture_bytes
+            ),
+            (0, 0, 160)
+        );
+        assert_eq!(m.pages.stats.pending, 0);
         std::fs::remove_file(path)?;
     }
     // External budget cuts must be honored even above the turnover limit.
@@ -254,6 +318,26 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     m.begin_frame(&mut pool);
     let empty = m.update(&mut pool)?;
     assert_eq!((empty.evicted, empty.texture_bytes), (2, 0));
+    // A single eviction buys a preview immediately, even if detail needs
+    // more turnover than the quota allows. Refinement must still converge.
+    m.budget.texture_bytes = 144;
+    m.budget.upload_bytes_per_frame = 144;
+    m.begin_frame(&mut pool);
+    for old in [&asset, &other, &incoming[0]] {
+        m.request_asset(old, 4, 1);
+    }
+    assert_eq!(m.update(&mut pool)?.resident, 3);
+    let next = incoming[1].images[0].as_ref().ok_or(AssetError::Texture)?;
+    for (width, uploaded) in [(4, 48), (4, 0), (8, 112)] {
+        m.begin_frame(&mut pool);
+        m.request(next, 8, 100);
+        let stats = m.update(&mut pool)?;
+        assert_eq!((stats.evicted, stats.texture_uploaded), (1, uploaded));
+        assert_eq!(m.texture(next).map(|t| t.texture.width()), Some(width));
+    }
+    m.budget.texture_bytes = 0;
+    m.begin_frame(&mut pool);
+    m.update(&mut pool)?;
     m.budget.upload_bytes_per_frame = 48;
     // Exactly one full tail fits alongside the display cache, not an extra
     // preview. Neither a partial transfer nor an exhausted frame may unbind it.
@@ -315,6 +399,10 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     assert!(m.prepare_geometry(&mut pool, &mesh).is_err());
     assert!(pool.slots.is_empty());
     m.budget.geometry_bytes = bytes;
+    m.begin_frame(&mut pool);
+    m.stats.instance_uploaded = 32;
+    assert!(!m.prepare_geometry(&mut pool, &mesh)?);
+    assert_eq!(m.stats.geometry_uploaded, 0);
     m.begin_frame(&mut pool);
     assert!(m.prepare_geometry(&mut pool, &mesh)?);
     m.request_asset(&mesh, 8, 1);
@@ -561,6 +649,16 @@ fn instance_pages_are_atomic_and_reuse_slots() -> anyhow::Result<()> {
         manager.stream_instances(&mut stream, 32)?;
         assert_eq!(stream.active, [0]);
         assert_eq!(stream.order[0].1, 32);
+        assert_eq!(manager.update(&mut pool)?.instance_uploaded, 0);
+    }
+    for cap in [0, 15] {
+        manager.pages.budget = cap;
+        manager.begin_frame(&mut pool);
+        stream.request(32, 1)?;
+        stream.request(0, 100)?;
+        manager.stream_instances(&mut stream, 32)?;
+        assert_eq!(stream.active, [0]);
+        assert_eq!(manager.pages.stats.bytes, 0);
         assert_eq!(manager.update(&mut pool)?.instance_uploaded, 0);
     }
     assert_eq!(stream.evictions, 1);

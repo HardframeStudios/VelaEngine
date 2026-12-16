@@ -177,10 +177,27 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
                 pipe.render(&queue, &mut scene, camera, &view)?;
                 device.poll(w::PollType::wait_indefinitely())?;
             }
-            assert!(
-                pipe.renderer.screen.width < 17,
-                "timing feedback must shrink raster"
-            );
+            if pipe.renderer.timers.is_some() {
+                assert!(
+                    pipe.renderer.screen.width < 17,
+                    "GPU feedback must shrink raster"
+                );
+            }
+            let timers = pipe.renderer.timers.take();
+            let post = pipe.post.as_mut().context("post")?;
+            post.settings.dynamic_resolution = Some(DynamicResolution {
+                target_ms: 0.0001,
+                max_scale: 0.875,
+                ..Default::default()
+            });
+            let extent = scaled_extent([17, 11], 0.875);
+            pipe.post_delta_seconds = 0.5;
+            for _ in 0..32 {
+                assert_eq!(pipe.scene_extent([17, 11], true), extent);
+                assert_eq!(pipe.post.as_ref().context("post")?.resolution.count, 0);
+            }
+            pipe.post_delta_seconds = 1. / 60.;
+            pipe.renderer.timers = timers;
         }
     }
     pipe.enable_post(PostSettings::rain());
@@ -689,6 +706,22 @@ fn resolution_budget_feedback() {
     }
     assert!(controller.scale > 0.6 && controller.scale < 0.7);
     assert_eq!(controller.update([1, 1], budget, None), 0.9);
+    // A 4.1% overrun at 5/8 scale used to round straight back to 5/8.
+    controller.scale = 0.625;
+    for _ in 0..16 {
+        controller.update([1, 1], budget, Some(10.41));
+    }
+    assert_eq!(controller.scale, budget.min_scale);
+    let narrow = DynamicResolution {
+        min_scale: 0.5,
+        max_scale: 0.64,
+        ..budget
+    };
+    controller.update(display, narrow, None);
+    for _ in 0..32 {
+        controller.update(display, narrow, Some(10.41));
+    }
+    assert_eq!(controller.scale, 0.59375);
     assert_eq!(scaled_extent([1, 1], 0.5), [1, 1]);
     assert_eq!(scaled_extent(display, f32::NAN), display);
 }

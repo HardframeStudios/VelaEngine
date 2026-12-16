@@ -122,3 +122,50 @@ fn pruning_charges_the_gap_to_surviving_geometry() -> Result<()> {
     assert!(dag.max_child_error >= 9.25 - dag.lattice.quantum);
     Ok(())
 }
+
+/// Hills steep enough that a group on a slope faces a horizontal axis more
+/// widely than the vertical one.
+fn hills(size: u32) -> Result<Geometry> {
+    let ground = |x: f32, z: f32| {
+        70.0 * (x * 0.011).sin() * (z * 0.009).cos()
+            + 22.0 * (x * 0.031 + z * 0.027).sin()
+            + 5.0 * (x * 0.09).cos() * (z * 0.11).sin()
+    };
+    Ok(Geometry::surface(size, size, |u, v| {
+        let (x, z) = ((u - 0.5) * 1600.0, (v - 0.5) * 1600.0);
+        let slope = Vec3::new(
+            ground(x - 0.5, z) - ground(x + 0.5, z),
+            1.0,
+            ground(x, z - 0.5) - ground(x, z + 0.5),
+        );
+        Vertex::new(Vec3::new(x, ground(x, z), z), slope.normalize())
+    })?)
+}
+
+#[test]
+fn a_heightfield_keeps_every_face_of_every_level_facing_its_axis() -> Result<()> {
+    let geo = hills(160)?.virtualized(128)?;
+    let dag = geo.dag().context("missing terrain DAG")?;
+    assert!(dag.max_lod >= 6);
+    let mut faces = vec![0u32; usize::from(dag.max_lod) + 1];
+    for (ci, c) in dag.clusters.iter().enumerate() {
+        let vertices = dag.decode_cluster_vertices(ci, &[]);
+        let first = c.tri_offset as usize;
+        for &packed in &dag.local_tris[first..first + c.tri_count as usize] {
+            let [a, b, c3] = [0, 9, 18]
+                .map(|shift| Vec3::from(vertices[((packed >> shift) & 511) as usize].position));
+            let normal = (b - a).cross(c3 - a).normalize_or_zero();
+            // The surface winds so that its faces look down the axis. None
+            // may stand upright, as an ear between three vertices of a
+            // straight group border does, nor fold back over the others.
+            assert!(
+                normal.y < -0.149,
+                "level {} has a face with normal {normal}",
+                c.lod_level
+            );
+            faces[usize::from(c.lod_level)] += 1;
+        }
+    }
+    assert!(faces.windows(2).all(|pair| pair[1] < pair[0]), "{faces:?}");
+    Ok(())
+}

@@ -1,8 +1,8 @@
 //! Kernels of the DAG simplifier against their plain references.
 use anyhow::{Result, ensure};
 use vela::dag::simplify::{
-    BATCH, EdgeHeap, FaceRun, NearFaces, SurfaceGrid, TriangleBatch, closest_distances2,
-    closest_point_on_triangle,
+    BATCH, EdgeHeap, FaceRun, NearFaces, SheetTally, SurfaceGrid, TriangleBatch,
+    closest_distances2, closest_point_on_triangle,
 };
 use vela::prelude::*;
 
@@ -156,5 +156,72 @@ fn grid_search_finds_the_nearest_face_of_a_folded_surface() -> Result<()> {
         // A seed nearer than every face stands.
         ensure!(grid.nearest2(&faces, p, brute * 0.5, 0.0, &mut witness) == brute * 0.5);
     }
+    Ok(())
+}
+
+#[test]
+fn a_sheet_keeps_its_axis_whatever_a_few_slivers_face() -> Result<()> {
+    let tally = |faces: &[[Vec3; 3]]| {
+        let mut sum = SheetTally::default();
+        for &[a, b, c] in faces {
+            let cross = (b - a).cross(c - a);
+            sum.add(cross, cross.normalize_or_zero());
+        }
+        sum
+    };
+    // A tilted floor of two hundred faces.
+    let mut floor: Vec<[Vec3; 3]> = (0..100)
+        .flat_map(|i| {
+            let at = |x: f32, z: f32| Vec3::new(x, 0.3 * x, z);
+            let (x, z) = ((i % 10) as f32, (i / 10) as f32);
+            let [p, q, r, s] = [
+                at(x, z),
+                at(x + 1.0, z),
+                at(x + 1.0, z + 1.0),
+                at(x, z + 1.0),
+            ];
+            [[p, r, q], [p, s, r]]
+        })
+        .collect();
+    ensure!(tally(&floor).axis() == Some(1));
+    // A face without area and an upright ear along a border have no say.
+    floor.push([Vec3::ZERO, Vec3::X, Vec3::X * 2.0]);
+    floor.push([Vec3::ZERO, Vec3::new(0.0, 0.02, 1.0), Vec3::Z * 2.0]);
+    ensure!(tally(&floor).axis() == Some(1));
+    let reversed: Vec<[Vec3; 3]> = floor.iter().map(|&[a, b, c]| [a, c, b]).collect();
+    ensure!(
+        tally(&reversed).axis() == Some(1),
+        "a reversed copy is the same sheet"
+    );
+    // A wall as large as a sixteenth of the floor ends it.
+    floor.push([Vec3::ZERO, Vec3::X * 3.6, Vec3::Y * 3.6]);
+    ensure!(tally(&floor).axis().is_none());
+
+    // A closed box faces every axis with two sides and stands along it with four.
+    let cube = Geometry::box_geometry(1.0, 1.0, 1.0)?;
+    ensure!(
+        SheetTally::of_mesh(cube.vertices(), cube.indices(), 1)
+            .axis()
+            .is_none()
+    );
+
+    // Summed in fixed blocks: the same bits from one worker as from all.
+    let hills = Geometry::surface(160, 160, |u, v| {
+        Vertex::new(
+            Vec3::new(u, (u * 9.0).sin() * (v * 7.0).cos() * 0.1, v),
+            Vec3::Y,
+        )
+    })?;
+    ensure!(
+        hills.indices().len() > 3 * SheetTally::BLOCK,
+        "more than one block"
+    );
+    let one = SheetTally::of_mesh(hills.vertices(), hills.indices(), 1);
+    let all = SheetTally::of_mesh(hills.vertices(), hills.indices(), 64);
+    ensure!(one.axis() == Some(1));
+    ensure!(
+        (one.area, one.steep, one.footprint) == (all.area, all.steep, all.footprint),
+        "{one:?} against {all:?}"
+    );
     Ok(())
 }

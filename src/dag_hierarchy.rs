@@ -8,7 +8,9 @@ pub use group_simplify::*;
 pub mod weld;
 pub use weld::*;
 
-use super::{ClusterCanon, SimplifyWorkspace, group_level_clusters, lock_group_boundaries};
+use super::{
+    ClusterCanon, SheetTally, SimplifyWorkspace, group_level_clusters, lock_group_boundaries,
+};
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     dag::{
@@ -78,6 +80,8 @@ pub struct LevelSimplifyInputs<'a> {
     pub cfg: DagBuildConfig,
     pub workers: usize,
     pub max_t: usize,
+    /// The axis along which the whole mesh is a sheet, if it is one.
+    pub sheet: Option<usize>,
 }
 
 /// Run [`simplify_one_group`] over every group in `groups_idx` using dynamic atomic work stealing
@@ -120,6 +124,7 @@ pub fn simplify_level_groups(
                 cfg: inp.cfg,
                 unlock_all,
                 target_tris,
+                sheet: inp.sheet,
             };
             results.push(simplify_one_group(&mut ws, &refs, &ctx));
         }
@@ -165,6 +170,7 @@ pub fn simplify_level_groups(
                 cfg: inp.cfg,
                 unlock_all,
                 target_tris,
+                sheet: inp.sheet,
             };
             let out = simplify_one_group(&mut ws, &refs, &ctx);
             // SAFETY: `gi < n` and each index is uniquely claimed via atomic `fetch_add`.
@@ -281,6 +287,7 @@ pub fn build_cluster_dag(
     let group_limit = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
     let workers = crate::workers::cpu_count();
     let err_floor = (lattice.quantum * 0.5).max(1e-9);
+    let sheet = SheetTally::of_mesh(vertices, indices, workers).axis();
 
     while cur_clusters.len() > 1 {
         // Keep fine streaming pages and the first levels cache-local. On
@@ -314,6 +321,7 @@ pub fn build_cluster_dag(
             cfg,
             workers,
             max_t,
+            sheet,
         };
         // A single group can still hold eight full meshlets. Don't collapse
         // that entire band straight into the pinned root: halve it while an
@@ -349,6 +357,7 @@ pub fn build_cluster_dag(
                 cfg,
                 workers,
                 max_t,
+                sheet,
             };
             results =
                 simplify_level_groups(&groups_idx, &inp_shifted, false, Some((max_t / 4).max(1)));

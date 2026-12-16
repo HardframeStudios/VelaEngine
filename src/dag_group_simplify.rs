@@ -2,8 +2,8 @@
 //! zero-churn compaction, and coarse meshlet emission.
 
 use super::super::{
-    Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges, collect_wedge_ring,
-    find_rep, queue_collapse, refit_normals_fem,
+    Quadric, SheetTally, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges,
+    collect_wedge_ring, find_rep, queue_collapse, refit_normals_fem,
 };
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
@@ -29,6 +29,8 @@ pub struct GroupSimplifyCtx<'a> {
     pub cfg: DagBuildConfig,
     pub unlock_all: bool,
     pub target_tris: usize,
+    /// The axis along which the whole mesh is a sheet, if it is one.
+    pub sheet: Option<usize>,
 }
 
 /// Count distinct live vertex indices referenced by surviving triangles (allocating fallback API).
@@ -499,6 +501,7 @@ pub fn simplify_one_group(
     let area_floor = (f64::from(q) * f64::from(q) * 1e-2).max(1e-24);
     let min_area2 = min_area * min_area;
 
+    let mut sheet = SheetTally::default();
     // Map unique group vertices into coupled canonical seam-wedge rings (split when normal dot <= 0.95).
     for c in group_clusters {
         for &t in &c.tris {
@@ -614,6 +617,7 @@ pub fn simplify_one_group(
             };
             ws.tri_fn.push(fnrm);
             ws.tri_orig_fn.push(orig_fnrm);
+            sheet.add(cross, orig_fnrm);
             let area = (f64::from(area2) * 0.5).max(area_floor);
             if orig_fnrm.length_squared() > 0.5 {
                 let q_plane = Quadric::from_plane(orig_fnrm, p0, area, 1e-6);
@@ -627,17 +631,8 @@ pub fn simplify_one_group(
         }
     }
 
-    // Preserve a common non-grazing projection when one exists. Use absolute
-    // values so the choice is identical for a sheet and its reversed copy.
-    let projection = ws.tri_orig_fn.iter().fold(Vec3::ONE, |m, n| m.min(n.abs()));
-    let axis = if projection.x >= projection.y.max(projection.z) {
-        0
-    } else if projection.y >= projection.z {
-        1
-    } else {
-        2
-    };
-    ws.projection_axis = (projection[axis] > 0.15).then_some(axis);
+    // Preserve a common non-grazing projection when one exists.
+    ws.projection_axis = ctx.sheet.or_else(|| sheet.axis());
 
     // Add Garland-Heckbert border penalty planes on open outer perimeter edges (canonical-aware).
     let edge_min_len = (q * 0.25).max(1e-12);

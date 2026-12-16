@@ -163,6 +163,91 @@ impl Quadric {
     }
 }
 
+/// Running totals over the faces of a group that decide whether it is a
+/// sheet: a surface whose faces, a few slivers aside, all clearly face one
+/// axis, each either way, so that it projects along it without folding.
+///
+/// The slivers are measured by area, not counted out by one face: a
+/// zero-area face, or the upright ear that an earlier level left between
+/// three vertices of a straight border, has no say over a thousand others.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SheetTally {
+    /// Twice the area of all faces.
+    pub area: f32,
+    /// Per axis, twice the area of the faces that do not clearly face it.
+    pub steep: Vec3,
+    /// Per axis, twice the area of the projection of the faces along it.
+    pub footprint: Vec3,
+}
+
+impl SheetTally {
+    /// A face clearly faces an axis with more than this of its unit normal
+    /// along it, either way: about 81 degrees off at most.
+    pub const FACING: f32 = 0.15;
+    /// The share of the area of a sheet that may not clearly face its axis.
+    pub const STEEP_AREA: f32 = 1.0 / 64.0;
+
+    /// Count a face of unit normal `normal`, zero if it has no area, and
+    /// of edge cross product `cross`.
+    #[inline]
+    pub fn add(&mut self, cross: Vec3, normal: Vec3) {
+        let area = cross.length();
+        self.area += area;
+        self.footprint += cross.abs();
+        self.steep += Vec3::select(
+            normal.abs().cmple(Vec3::splat(Self::FACING)),
+            Vec3::splat(area),
+            Vec3::ZERO,
+        );
+    }
+
+    /// Count the faces of `other` too.
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        self.area += other.area;
+        self.steep += other.steep;
+        self.footprint += other.footprint;
+    }
+
+    /// The axis of the sheet, if the faces make one: of those that nearly
+    /// all of the area clearly faces, the one with the largest footprint.
+    /// The same for a surface and for its reversed copy.
+    pub fn axis(&self) -> Option<usize> {
+        let allowed = self.area * Self::STEEP_AREA;
+        (0..3)
+            .filter(|&k| self.steep[k] <= allowed && self.footprint[k] > 0.0)
+            .max_by(|&a, &b| self.footprint[a].total_cmp(&self.footprint[b]))
+    }
+
+    /// Triangles summed at a time by [`Self::of_mesh`], whatever the number
+    /// of workers, so that the total has the same bits on every machine.
+    pub const BLOCK: usize = 1 << 15;
+
+    /// The tally of a whole mesh. A mesh that is one sheet, as a terrain is,
+    /// keeps its axis in every group of every level: a group left to choose
+    /// may take another one where the surface is steep, and what it builds
+    /// to face that one squarely can stand upright along the axis of the next
+    /// group to hold it.
+    pub fn of_mesh(vertices: &[Vertex], indices: &[u32], workers: usize) -> Self {
+        let span = Self::BLOCK * 3;
+        let blocks = indices.len().div_ceil(span);
+        let parts = crate::workers::parallel_map(blocks, workers, |block| {
+            let end = ((block + 1) * span).min(indices.len());
+            let mut sum = Self::default();
+            for corners in indices[block * span..end].as_chunks::<3>().0 {
+                let [a, b, c] = corners.map(|i| Vec3::from(vertices[i as usize].position));
+                let cross = (b - a).cross(c - a);
+                sum.add(cross, cross.normalize_or_zero());
+            }
+            sum
+        });
+        parts.iter().fold(Self::default(), |mut sum, part| {
+            sum.merge(part);
+            sum
+        })
+    }
+}
+
 /// Reusable per-worker scratch buffers so parallel group simplification performs zero heap churn.
 #[derive(Default)]
 pub struct SimplifyWorkspace {
@@ -186,6 +271,8 @@ pub struct SimplifyWorkspace {
     pub tris: Vec<[u32; 3]>,
     pub tri_alive: Vec<bool>,
     pub tri_fn: Vec<Vec3>,
+    /// The axis along which the group is a sheet, see [`SheetTally`]: that
+    /// of the whole mesh if it is one, else that of the faces of the group.
     pub projection_axis: Option<usize>,
     /// Group-start geometric face normal (or `Vec3::ZERO` for initially degenerate triangles).
     pub tri_orig_fn: Vec<Vec3>,
@@ -467,11 +554,18 @@ pub fn can_collapse_topological_scaled(
         }
         let orig = ws.tri_orig_fn[ti];
         // A steep heightfield face can flip its footprint while its
-        // 3D normal still has a positive dot with the original.
-        if let Some(axis) = ws.projection_axis
-            && cross[axis] * orig[axis] <= 0.0
-        {
-            return false;
+        // 3D normal still has a positive dot with the original. A face
+        // that clearly faces the axis of the sheet keeps doing so, and the
+        // same way: tilting on, one collapse after another, it would stand
+        // upright and leave the next level without a sheet.
+        if let Some(axis) = ws.projection_axis {
+            let (was, along) = (orig[axis], cross[axis]);
+            let clear = SheetTally::FACING * SheetTally::FACING;
+            if was.abs() > SheetTally::FACING
+                && (along * was <= 0.0 || along * along <= clear * len2)
+            {
+                return false;
+            }
         }
         !(orig.length_squared() > 0.5 && cross.dot(orig) <= 0.0)
     };

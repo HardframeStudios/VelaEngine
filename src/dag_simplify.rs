@@ -7,12 +7,18 @@
 //! - 64-cell bitmask-accelerated Hammer-Stroud degree-2 FEM $L^2$ normal refitting (`dag_fem.rs`)
 //! - Strictly monotone 4-ULP sphere & error propagation with a pinned terminal cut.
 
+#[path = "dag_edges.rs"]
+pub mod edges;
+pub use edges::*;
 #[path = "dag_fem.rs"]
 pub mod fem;
 pub use fem::*;
 #[path = "dag_hierarchy.rs"]
 pub mod hierarchy;
 pub use hierarchy::*;
+#[path = "dag_nearest.rs"]
+pub mod nearest;
+pub use nearest::*;
 #[path = "dag_partition.rs"]
 pub mod partition;
 pub use partition::*;
@@ -25,7 +31,6 @@ use crate::{
     geometry::Vertex,
 };
 use glam::Vec3;
-use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// Symmetric 4x4 error quadric stored as 10 `f64` coefficients + accumulated weight & face count.
 #[derive(Clone, Copy, Debug, Default)]
@@ -191,7 +196,11 @@ pub struct SimplifyWorkspace {
     pub edge_cost: Vec<f32>,
     pub edge_opt: Vec<Vec3>,
     pub edge_err: Vec<f32>,
-    pub heap: BinaryHeap<Reverse<(u32, u32)>>,
+    pub heap: EdgeHeap,
+    /// Start of the edges of each lower vertex in `edge_hi`, for the sort.
+    pub edge_start: Vec<u32>,
+    /// The higher vertex of each face edge, grouped by its lower vertex.
+    pub edge_hi: Vec<u32>,
     pub dirty_edges: Vec<u32>,
     pub u_wedges: Vec<u32>,
     pub v_wedges: Vec<u32>,
@@ -218,6 +227,17 @@ pub struct SimplifyWorkspace {
     pub fem_rhs: Vec<[f64; 3]>,
     pub fem_adj: Vec<Vec<(u32, f64)>>,
     pub fem_sol: Vec<[f64; 3]>,
+    /// Squared distance from the centroid of each original face to a
+    /// surviving face, where the normal refit projected it onto one. Empty or
+    /// infinite where it did not.
+    pub centroid_d2: Vec<f32>,
+    /// The surviving faces around each vertex that original faces collapsed
+    /// onto, gathered when the first of those faces asks for them.
+    pub fem_rings: NearFaces,
+    /// The run of each vertex in `fem_rings`.
+    pub fem_ring_of: Vec<FaceRun>,
+    /// The candidates of a wider search for one quadrature point.
+    pub fem_wide: NearFaces,
 }
 
 /// Collect all wedge vertex indices in `start`'s circular seam ring into `out` (`<= 32`).
@@ -353,6 +373,7 @@ pub fn queue_collapse(
     let (a, b) = ws.edges[ei];
     ws.edge_cost[ei] = f32::INFINITY;
     if a == b {
+        ws.heap.remove(ei as u32);
         return;
     }
     let reverse =
@@ -385,8 +406,9 @@ pub fn queue_collapse(
         ws.edge_err[ei] = err;
     }
     if ws.edge_cost[ei].is_finite() {
-        ws.heap
-            .push(Reverse((ws.edge_cost[ei].to_bits(), ei as u32)));
+        ws.heap.set(ei as u32, ws.edge_cost[ei].to_bits());
+    } else {
+        ws.heap.remove(ei as u32);
     }
 }
 
@@ -423,6 +445,37 @@ pub fn can_collapse_topological_scaled(
         return false;
     }
 
+    // Whether moving both ends of the edge to `p_opt` keeps the face `ti`
+    // of canonical corners `cs`, which is not on the edge, the right way up
+    // and off zero area. Scale-invariant and `sqrt`-free.
+    let keeps_face = |ti: usize, t: [u32; 3], cs: [u32; 3]| {
+        let [p0, p1, p2] = [0, 1, 2].map(|k| {
+            if cs[k] == lc_u || cs[k] == lc_v {
+                p_opt
+            } else {
+                ws.local_pos[t[k] as usize]
+            }
+        });
+        let cross = (p1 - p0).cross(p2 - p0);
+        let len2 = cross.length_squared();
+        if len2 <= min_len2 {
+            return false;
+        }
+        let d = cross.dot(ws.tri_fn[ti]);
+        if d <= 0.0 || d * d < 0.09 * len2 {
+            return false;
+        }
+        let orig = ws.tri_orig_fn[ti];
+        // A steep heightfield face can flip its footprint while its
+        // 3D normal still has a positive dot with the original.
+        if let Some(axis) = ws.projection_axis
+            && cross[axis] * orig[axis] <= 0.0
+        {
+            return false;
+        }
+        !(orig.length_squared() > 0.5 && cross.dot(orig) <= 0.0)
+    };
+
     // Count each geometric face once in the link. A second incidence with the
     // same opposite vertex must be its reversed twin, not a third sheet.
 
@@ -432,6 +485,10 @@ pub fn can_collapse_topological_scaled(
     let mut shared_tris = 0usize;
     let mut shared_w = [u32::MAX; 2];
     let mut winding = [0u8; 2];
+    // The two other corners of each face of `u` that is not on the edge,
+    // for the link edge below, as long as they fit.
+    let mut u_sides = [[0u32; 2]; 64];
+    let mut u_faces = 0usize;
 
     for &wu in &ru[..nu] {
         for &ti_u in &ws.local_vtris[wu as usize] {
@@ -446,14 +503,14 @@ pub fn can_collapse_topological_scaled(
                 ws.local_canon[t[2] as usize],
             ];
             let has_v = cs[0] == lc_v || cs[1] == lc_v || cs[2] == lc_v;
+            let k = if cs[0] == lc_u {
+                0
+            } else if cs[1] == lc_u {
+                1
+            } else {
+                2
+            };
             if has_v {
-                let k = if cs[0] == lc_u {
-                    0
-                } else if cs[1] == lc_u {
-                    1
-                } else {
-                    2
-                };
                 let (w, side) = if cs[(k + 1) % 3] == lc_v {
                     (cs[(k + 2) % 3], 1)
                 } else {
@@ -475,6 +532,14 @@ pub fn can_collapse_topological_scaled(
                     return false;
                 }
                 winding[slot] |= side;
+            } else {
+                if !keeps_face(ti, t, cs) {
+                    return false;
+                }
+                if let Some(sides) = u_sides.get_mut(u_faces) {
+                    *sides = [cs[(k + 1) % 3], cs[(k + 2) % 3]];
+                }
+                u_faces += 1;
             }
             for &nb in &cs {
                 if nb == lc_u || nb == lc_v {
@@ -545,7 +610,12 @@ pub fn can_collapse_topological_scaled(
         }
     }
 
-    // Single pass over alive triangles of all wedges of `v` for strict Link Condition `|N(u) ∩ N(v)| == shared_tris`.
+    // The full link also contains edges. A common edge between the two
+    // opposite vertices would collapse a tetrahedron to a double face.
+    let spans_link = |cs: &[u32]| cs.contains(&shared_w[0]) && cs.contains(&shared_w[1]);
+    let mut v_link_edge = false;
+    // One pass over the alive faces of all wedges of `v`: the strict Link
+    // Condition `|N(u) ∩ N(v)| == shared_tris`, and the faces off the edge.
     let mut common = 0usize;
     for &wv in &rv[..nv] {
         for &ti_v in &ws.local_vtris[wv as usize] {
@@ -571,77 +641,31 @@ pub fn can_collapse_topological_scaled(
                     }
                 }
             }
+            if !cs.contains(&lc_u) {
+                v_link_edge |= spans_link(&cs);
+                if !keeps_face(ti, t, cs) {
+                    return false;
+                }
+            }
         }
     }
     if common != shared_tris {
         return false;
     }
-
-    // The full link also contains edges. A common edge between the
-    // two opposite vertices would collapse a tetrahedron to a double face.
-    let mut has_link_edge = [false; 2];
-    // Scale-invariant, `sqrt`-free normal-flip and cumulative-foldover guard across all wedges of `u` and `v`.
-    for ring in [&ru[..nu], &rv[..nv]] {
-        for &cw in ring {
-            for &ti_u in &ws.local_vtris[cw as usize] {
-                let ti = ti_u as usize;
-                if !ws.tri_alive[ti] {
-                    continue;
-                }
-                let t = ws.tris[ti];
-                let c0 = ws.local_canon[t[0] as usize];
-                let c1 = ws.local_canon[t[1] as usize];
-                let c2 = ws.local_canon[t[2] as usize];
-                let has_u = c0 == lc_u || c1 == lc_u || c2 == lc_u;
-                let has_v = c0 == lc_v || c1 == lc_v || c2 == lc_v;
-                if has_u && has_v {
-                    continue;
-                }
-                if shared_tris == 2
-                    && [c0, c1, c2].contains(&shared_w[0])
-                    && [c0, c1, c2].contains(&shared_w[1])
-                {
-                    has_link_edge[usize::from(has_v)] = true;
-                    if has_link_edge == [true, true] {
-                        return false;
-                    }
-                }
-                let p0 = if c0 == lc_u || c0 == lc_v {
-                    p_opt
-                } else {
-                    ws.local_pos[t[0] as usize]
-                };
-                let p1 = if c1 == lc_u || c1 == lc_v {
-                    p_opt
-                } else {
-                    ws.local_pos[t[1] as usize]
-                };
-                let p2 = if c2 == lc_u || c2 == lc_v {
-                    p_opt
-                } else {
-                    ws.local_pos[t[2] as usize]
-                };
-                let cross = (p1 - p0).cross(p2 - p0);
-                let len2 = cross.length_squared();
-                if len2 <= min_len2 {
-                    return false;
-                }
-                let d = cross.dot(ws.tri_fn[ti]);
-                if d <= 0.0 || d * d < 0.09 * len2 {
-                    return false;
-                }
-                let orig = ws.tri_orig_fn[ti];
-                // A steep heightfield face can flip its footprint while its
-                // 3D normal still has a positive dot with the original.
-                if let Some(axis) = ws.projection_axis
-                    && cross[axis] * orig[axis] <= 0.0
-                {
-                    return false;
-                }
-                if orig.length_squared() > 0.5 && cross.dot(orig) <= 0.0 {
-                    return false;
-                }
-            }
+    if shared_tris == 2 && v_link_edge {
+        let u_link_edge = if u_faces <= u_sides.len() {
+            u_sides[..u_faces].iter().any(|sides| spans_link(sides))
+        } else {
+            // More faces around `u` than were kept: look at them again.
+            ru[..nu].iter().any(|&wu| {
+                ws.local_vtris[wu as usize].iter().any(|&ti| {
+                    let cs = ws.tris[ti as usize].map(|w| ws.local_canon[w as usize]);
+                    ws.tri_alive[ti as usize] && !cs.contains(&lc_v) && spans_link(&cs)
+                })
+            })
+        };
+        if u_link_edge {
+            return false;
         }
     }
     true

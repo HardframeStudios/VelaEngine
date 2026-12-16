@@ -94,7 +94,7 @@ pub fn simplify_level_groups(
     }
     // A caller asking for root quality cannot bypass a multi-group seam.
     let unlock_all = unlock_all && n == 1;
-    if inp.workers <= 1 || n < 4 {
+    if inp.workers <= 1 || n < 2 {
         let mut results: Vec<GroupSimplifyOut> = Vec::with_capacity(n);
         let mut ws = SimplifyWorkspace::default();
         let mut refs: Vec<&MeshletRaw> = Vec::with_capacity(DAG_GROUP_SIZE);

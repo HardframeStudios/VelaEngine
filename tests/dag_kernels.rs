@@ -1,0 +1,160 @@
+//! Kernels of the DAG simplifier against their plain references.
+use anyhow::{Result, ensure};
+use vela::dag::simplify::{
+    BATCH, EdgeHeap, FaceRun, NearFaces, SurfaceGrid, TriangleBatch, closest_distances2,
+    closest_point_on_triangle,
+};
+use vela::prelude::*;
+
+/// Uniform in `0..1`, the same on every run.
+pub struct Dice(pub u64);
+impl Dice {
+    pub fn roll(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+    pub fn point(&mut self, scale: f32) -> Vec3 {
+        Vec3::new(self.roll(), self.roll(), self.roll()) * scale
+    }
+}
+
+#[test]
+fn batched_triangle_distances_have_the_bits_of_the_scalar_reference() -> Result<()> {
+    let mut dice = Dice(7);
+    let mut faces = NearFaces::default();
+    for round in 0..400 {
+        // Slivers and points far outside reach every region of a triangle.
+        let stretch = if round % 3 == 0 { 0.01 } else { 1.0 };
+        let mut batch = TriangleBatch::default();
+        let mut run = faces.begin();
+        let corners: Vec<[Vec3; 3]> = (0..BATCH)
+            .map(|_| {
+                let a = dice.point(4.0);
+                [a, a + dice.point(2.0) * stretch, a + dice.point(2.0)]
+            })
+            .collect();
+        for (lane, &face) in corners.iter().enumerate() {
+            batch.set(lane, face);
+            faces.push(&mut run, lane as u32, face);
+        }
+        let p = dice.point(8.0) - Vec3::splat(2.0);
+        let near = closest_distances2(p, &batch);
+        let mut best = (f32::INFINITY, 0, [0.0; 3]);
+        for (lane, &[a, b, c]) in corners.iter().enumerate() {
+            let (q, lam) = closest_point_on_triangle(p, a, b, c);
+            let d2 = q.distance_squared(p);
+            ensure!(
+                near.d2[lane].to_bits() == d2.to_bits(),
+                "distance of lane {lane}"
+            );
+            for k in 0..3 {
+                ensure!(
+                    near.lam[k][lane].to_bits() == lam[k].to_bits(),
+                    "weight {k} of lane {lane}"
+                );
+            }
+            if d2 < best.0 {
+                best = (d2, lane as u32, lam);
+            }
+        }
+        let mut found = f32::INFINITY;
+        ensure!(faces.nearest(run, p, &mut found) == Some((best.1, best.2)));
+        ensure!(found == best.0);
+        ensure!(
+            faces.nearest(run, p, &mut found).is_none(),
+            "nothing is nearer than the nearest"
+        );
+    }
+    ensure!(FaceRun::UNSET != faces.begin());
+    Ok(())
+}
+
+#[test]
+fn edge_heap_pops_by_cost_then_edge_after_moves_and_removals() -> Result<()> {
+    let mut dice = Dice(11);
+    let edges = 500usize;
+    let mut heap = EdgeHeap::default();
+    heap.reset(edges);
+    let mut cost = vec![None; edges];
+    for step in 0..6000 {
+        let edge = (dice.roll() * edges as f32) as usize % edges;
+        if step % 5 == 4 {
+            heap.remove(edge as u32);
+            cost[edge] = None;
+        } else {
+            // Few distinct costs, so that ties fall to the edge index.
+            let bits = ((dice.roll() * 40.0) as u32 as f32).to_bits();
+            heap.set(edge as u32, bits);
+            cost[edge] = Some(bits);
+        }
+        if step % 7 == 6
+            && let Some((edge, bits)) = heap.pop()
+        {
+            let least = cost
+                .iter()
+                .zip(0u32..)
+                .filter_map(|(c, e)| c.map(|c| (c, e)))
+                .min();
+            ensure!(least == Some((bits, edge)), "pop at step {step}");
+            cost[edge as usize] = None;
+        }
+    }
+    let mut left: Vec<(u32, u32)> = cost
+        .iter()
+        .zip(0u32..)
+        .filter_map(|(c, e)| c.map(|c| (c, e)))
+        .collect();
+    left.sort_unstable();
+    for &(bits, edge) in &left {
+        ensure!(heap.pop() == Some((edge, bits)));
+    }
+    ensure!(heap.pop().is_none());
+    Ok(())
+}
+
+#[test]
+fn grid_search_finds_the_nearest_face_of_a_folded_surface() -> Result<()> {
+    let mut dice = Dice(3);
+    // Two sheets over the same plane, faces of very different sizes.
+    let faces: Vec<[Vec3; 3]> = (0..600)
+        .map(|i| {
+            let a = Vec3::new(
+                dice.roll() * 30.0,
+                (i % 2) as f32 * 3.0 + dice.roll(),
+                dice.roll() * 30.0,
+            );
+            let size = if i % 9 == 0 { 6.0 } else { 0.8 };
+            [a, a + dice.point(size), a + dice.point(size)]
+        })
+        .collect();
+    let (lo, hi) = faces
+        .iter()
+        .flatten()
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &p| {
+            (lo.min(p), hi.max(p))
+        });
+    let mut grid = SurfaceGrid::default();
+    ensure!(grid.build(&faces, lo, hi, 1) > 0);
+    for _ in 0..2000 {
+        // Also from outside the grid.
+        let p = dice.point(40.0) - Vec3::splat(5.0);
+        let brute = faces
+            .iter()
+            .map(|&[a, b, c]| closest_point_on_triangle(p, a, b, c).0.distance_squared(p))
+            .fold(f32::INFINITY, f32::min);
+        let mut witness = u32::MAX;
+        let found = grid.nearest2(&faces, p, f32::INFINITY, 0.0, &mut witness);
+        ensure!(
+            found.to_bits() == brute.to_bits(),
+            "nearest of {p}: {found} against {brute}"
+        );
+        let [a, b, c] = faces[witness as usize];
+        ensure!(closest_point_on_triangle(p, a, b, c).0.distance_squared(p) == found);
+        // A seed nearer than every face stands.
+        ensure!(grid.nearest2(&faces, p, brute * 0.5, 0.0, &mut witness) == brute * 0.5);
+    }
+    Ok(())
+}

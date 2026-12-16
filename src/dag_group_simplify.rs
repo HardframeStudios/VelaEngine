@@ -2,8 +2,8 @@
 //! zero-churn compaction, and coarse meshlet emission.
 
 use super::super::{
-    Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_wedge_ring, find_rep,
-    queue_collapse, refit_normals_fem,
+    Quadric, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges, collect_wedge_ring,
+    find_rep, queue_collapse, refit_normals_fem,
 };
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
@@ -11,7 +11,6 @@ use crate::{
     geometry::Vertex,
 };
 use glam::Vec3;
-use std::cmp::Reverse;
 
 /// One simplified group's output vertices, coarse clusters, and local simplification error.
 pub struct GroupSimplifyOut {
@@ -703,37 +702,11 @@ pub fn simplify_one_group(
     ws.orig_nrm.clear();
     ws.orig_nrm.extend_from_slice(&ws.local_nrm);
 
-    // Collect unique undirected canonical edges (keyed by `canon_head` so seam wedges collapse together).
-    ws.edges.clear();
+    collect_edges(ws);
     ws.edge_cost.clear();
     ws.edge_opt.clear();
     ws.edge_err.clear();
-    ws.heap.clear();
-    for &t in &ws.tris {
-        for e in 0..3 {
-            let ha = ws.canon_head[ws.local_canon[t[e] as usize] as usize];
-            let hb = ws.canon_head[ws.local_canon[t[(e + 1) % 3] as usize] as usize];
-            ws.edges.push((ha.min(hb), ha.max(hb)));
-        }
-    }
-    ws.edges.sort_unstable();
-    ws.edges.dedup();
-    let mut e_write = 0usize;
-    for read in 0..ws.edges.len() {
-        let (lo, hi) = ws.edges[read];
-        let (lou, hiu) = (lo as usize, hi as usize);
-        if ws.local_locked[lou] && ws.local_locked[hiu] {
-            continue;
-        }
-        let oriented = if ws.local_locked[lou] || (ws.local_open[lou] && !ws.local_open[hiu]) {
-            (hi, lo)
-        } else {
-            (lo, hi)
-        };
-        ws.edges[e_write] = oriented;
-        e_write += 1;
-    }
-    ws.edges.truncate(e_write);
+    ws.heap.reset(ws.edges.len());
     ws.edge_cost.resize(ws.edges.len(), f32::INFINITY);
     ws.edge_opt.resize(ws.edges.len(), Vec3::ZERO);
     ws.edge_err.resize(ws.edges.len(), 0.0);
@@ -753,7 +726,7 @@ pub fn simplify_one_group(
 
     let mut retried = false;
     while alive_count > ctx.target_tris {
-        let Some(Reverse((cost_bits, best_ei_u))) = ws.heap.pop() else {
+        let Some((best_ei_u, cost_bits)) = ws.heap.pop() else {
             if retried {
                 break;
             }
@@ -806,6 +779,7 @@ pub fn simplify_one_group(
             if a == b {
                 ws.edges[ei] = (a, b);
                 ws.edge_cost[ei] = f32::INFINITY;
+                ws.heap.remove(ei_u);
                 continue;
             }
             let (au, bu) = (a as usize, b as usize);
@@ -825,6 +799,7 @@ pub fn simplify_one_group(
             let pair = ws.edges[ei_u as usize];
             if pair.0 == pair.1 {
                 ws.edge_cost[ei_u as usize] = f32::INFINITY;
+                ws.heap.remove(ei_u);
                 continue;
             }
             let norm = (pair.0.min(pair.1), pair.0.max(pair.1));
@@ -839,6 +814,7 @@ pub fn simplify_one_group(
             if dup {
                 ws.edge_cost[ei_u as usize] = f32::INFINITY;
                 ws.edges[ei_u as usize] = (0, 0);
+                ws.heap.remove(ei_u);
             } else {
                 ws.local_vedges[v][write] = ei_u;
                 write += 1;
@@ -862,6 +838,7 @@ pub fn simplify_one_group(
     // Never delete arbitrary triangles to fit one root meshlet. A stalled
     // simplification remains renderable as a bounded terminal cut.
     // Zero-allocation Hammer-Stroud FEM L2 normal refitting on surviving unlocked smooth vertices.
+    ws.centroid_d2.clear();
     if ctx.cfg.fem_normals {
         refit_normals_fem(ws, max_err);
     }
@@ -874,12 +851,18 @@ pub fn simplify_one_group(
         let sheet = ws.projection_axis;
         let fine = (ws.orig_tris.as_slice(), ws.orig_pos.as_slice());
         let coarse = (ws.tris.as_slice(), ws.local_pos.as_slice());
-        let err2 = ws
-            .surface
-            .measure(fine, coarse, &ws.tri_alive, true, sheet, max_err * max_err);
+        let alive = ws.tri_alive.as_slice();
+        let known = ws.centroid_d2.as_slice();
+        let err2 = ws.surface.measure(
+            fine,
+            coarse,
+            (alive, true),
+            (sheet, known),
+            max_err * max_err,
+        );
         max_err = ws
             .surface
-            .measure(coarse, fine, &ws.tri_alive, false, sheet, err2)
+            .measure(coarse, fine, (alive, false), (sheet, &[]), err2)
             .sqrt();
     }
 

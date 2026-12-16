@@ -1,7 +1,7 @@
 //! 64-cell bitmask-accelerated Hammer-Stroud degree-2 FEM $L^2$ normal refitting
 //! extracted from [`crate::dag::simplify`].
 
-use super::SimplifyWorkspace;
+use super::{FaceRun, SimplifyWorkspace};
 use glam::Vec3;
 
 #[inline]
@@ -55,6 +55,23 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [
     let v = vb * denom;
     let w = vc * denom;
     (a + ab * v + ac * w, [1.0 - v - w, v, w])
+}
+
+/// The surviving faces around the vertex `rep`, in the order of its list,
+/// gathered into `ws.fem_rings` on the first call for it.
+#[inline]
+pub fn ring_of(ws: &mut SimplifyWorkspace, rep: usize) -> FaceRun {
+    if ws.fem_ring_of[rep] == FaceRun::UNSET {
+        let mut run = ws.fem_rings.begin();
+        for &ti in &ws.local_vtris[rep] {
+            if ws.tri_alive[ti as usize] {
+                let corners = ws.tris[ti as usize].map(|v| ws.local_pos[v as usize]);
+                ws.fem_rings.push(&mut run, ti, corners);
+            }
+        }
+        ws.fem_ring_of[rep] = run;
+    }
+    ws.fem_ring_of[rep]
 }
 
 /// 64-cell (`8 x 8` dominant-axes 2D) `u64` bitmask-accelerated 3-point Hammer-Stroud
@@ -163,6 +180,15 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
     };
     let ring_tol2 = (collapse_err * collapse_err * 2.25).max(1e-12);
     let fallback_ti = ws.fem_alive[0];
+    ws.fem_rings.clear();
+    ws.fem_ring_of.clear();
+    ws.fem_ring_of.resize(nv, FaceRun::UNSET);
+    // The single quadrature point is the centroid that the error measure
+    // samples next: keep how far it is from the face it projects onto.
+    let centroids = q_pts.len() == 1;
+    if centroids {
+        ws.centroid_d2.resize(ws.orig_tris.len(), f32::INFINITY);
+    }
 
     for ot_idx in 0..ws.orig_tris.len() {
         let ot = ws.orig_tris[ot_idx];
@@ -183,6 +209,7 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
         let qw = f64::from(area) / q_div;
         let rep0 = find_rep(&mut ws.local_rep, ot[0]) as usize;
         let rep1 = find_rep(&mut ws.local_rep, ot[1]) as usize;
+        let ring0 = ring_of(ws, rep0);
 
         for b in q_pts {
             let qp = a0 * b[0] + a1 * b[1] + a2 * b[2];
@@ -192,45 +219,16 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
             let mut best_dist2 = f32::INFINITY;
             let mut best_l = [0.0; 3];
 
-            for &ti_u in &ws.local_vtris[rep0] {
-                let ti = ti_u as usize;
-                if !ws.tri_alive[ti] {
-                    continue;
-                }
-                let ct = ws.tris[ti];
-                let (cp, lam) = closest_point_on_triangle(
-                    qp,
-                    ws.local_pos[ct[0] as usize],
-                    ws.local_pos[ct[1] as usize],
-                    ws.local_pos[ct[2] as usize],
-                );
-                let d2 = cp.distance_squared(qp);
-                if d2 < best_dist2 {
-                    best_dist2 = d2;
-                    best_ti = ti;
-                    best_l = lam;
-                }
+            if let Some((ti, lam)) = ws.fem_rings.nearest(ring0, qp, &mut best_dist2) {
+                best_ti = ti as usize;
+                best_l = lam;
             }
             let mut interior_hit = best_l[0] > 1e-3 && best_l[1] > 1e-3 && best_l[2] > 1e-3;
             if rep1 != rep0 && !interior_hit && best_dist2 > ring_tol2 {
-                for &ti_u in &ws.local_vtris[rep1] {
-                    let ti = ti_u as usize;
-                    if !ws.tri_alive[ti] {
-                        continue;
-                    }
-                    let ct = ws.tris[ti];
-                    let (cp, lam) = closest_point_on_triangle(
-                        qp,
-                        ws.local_pos[ct[0] as usize],
-                        ws.local_pos[ct[1] as usize],
-                        ws.local_pos[ct[2] as usize],
-                    );
-                    let d2 = cp.distance_squared(qp);
-                    if d2 < best_dist2 {
-                        best_dist2 = d2;
-                        best_ti = ti;
-                        best_l = lam;
-                    }
+                let ring1 = ring_of(ws, rep1);
+                if let Some((ti, lam)) = ws.fem_rings.nearest(ring1, qp, &mut best_dist2) {
+                    best_ti = ti as usize;
+                    best_l = lam;
                 }
                 interior_hit = best_l[0] > 1e-3 && best_l[1] > 1e-3 && best_l[2] > 1e-3;
             }
@@ -239,6 +237,8 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
                 let gx = (((qpa[ax0] - m0) * inv0).floor().clamp(0.0, 7.0)) as usize;
                 let gy = (((qpa[ax1] - m1) * inv1).floor().clamp(0.0, 7.0)) as usize;
                 let cell = (gy << 3) + gx;
+                ws.fem_wide.clear();
+                let mut wide = ws.fem_wide.begin();
                 for (w_idx, &bits_init) in grid[cell][..words].iter().enumerate() {
                     let mut bits = bits_init;
                     while bits != 0 {
@@ -249,20 +249,13 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
                             break;
                         }
                         let ti = ws.fem_alive[ci];
-                        let ct = ws.tris[ti];
-                        let (cp, lam) = closest_point_on_triangle(
-                            qp,
-                            ws.local_pos[ct[0] as usize],
-                            ws.local_pos[ct[1] as usize],
-                            ws.local_pos[ct[2] as usize],
-                        );
-                        let d2 = cp.distance_squared(qp);
-                        if d2 < best_dist2 {
-                            best_dist2 = d2;
-                            best_ti = ti;
-                            best_l = lam;
-                        }
+                        let corners = ws.tris[ti].map(|v| ws.local_pos[v as usize]);
+                        ws.fem_wide.push(&mut wide, ti as u32, corners);
                     }
+                }
+                if let Some((ti, lam)) = ws.fem_wide.nearest(wide, qp, &mut best_dist2) {
+                    best_ti = ti as usize;
+                    best_l = lam;
                 }
             }
 
@@ -270,6 +263,9 @@ pub fn refit_normals_fem(ws: &mut SimplifyWorkspace, collapse_err: f32) {
             // never project its normal onto an unrelated fallback face.
             if !best_dist2.is_finite() {
                 continue;
+            }
+            if centroids {
+                ws.centroid_d2[ot_idx] = best_dist2;
             }
             let ct = ws.tris[best_ti];
             let mut locked_contrib = [0.0_f64; 3];

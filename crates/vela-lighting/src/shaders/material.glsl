@@ -32,11 +32,11 @@ Factors read_maps(inout vec3 normal, vec3 world) {
     vec3 orm = vec3(1.0);
     vec3 emission = vec3(1.0);
     if (mat.layers.z != 0u) {
-        orm = textureGrad(sampler2DArray(orm_maps, base_sampler), vec3(v_uv, float(mat.layers.z - 1u)), dx, dy).rgb;
+        orm = orm_sample(mat.layers.z, dx, dy);
         orm.r = mix(1.0, orm.r, mat.factors.y);
     }
     if (mat.layers.w != 0u) {
-        emission = textureGrad(sampler2DArray(emissive_maps, base_sampler), vec3(v_uv, float(mat.layers.w - 1u)), dx, dy).rgb;
+        emission = emissive_sample(mat.layers.w, dx, dy);
     }
     return Factors(color, orm, emission, (mat.layers.x >> 30u) == 2u);
 }

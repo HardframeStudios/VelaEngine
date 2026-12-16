@@ -27,7 +27,7 @@ pub struct Bake {
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, String)>,
-    pub textures: [Option<TextureData>; 5],
+    pub textures: [Option<TextureData>; IMAGE_SLOTS],
 }
 
 impl Bake {
@@ -88,6 +88,9 @@ impl Bake {
     pub fn base_map(&mut self, path: &Path) -> Result<()> {
         let image = image::open(path)?.into_rgba8();
         self.textures[Slot::Base as usize] = Some(maps::compress(Slot::Base, &[image])?);
+        if let Some(extra) = self.textures.get_mut(5) {
+            *extra = None;
+        }
         if self.materials.is_empty() {
             self.materials = vec![Surface::default()];
         }
@@ -125,7 +128,11 @@ impl Bake {
         );
         let header = Header {
             magic: MAGIC,
-            version: VERSION,
+            version: if self.textures[5..].iter().any(Option::is_some) {
+                BUCKET_VERSION
+            } else {
+                VERSION
+            },
             materials: self.materials.len().try_into()?,
             geometries: self.geometries.len().try_into()?,
             nodes: self.nodes.len().try_into()?,

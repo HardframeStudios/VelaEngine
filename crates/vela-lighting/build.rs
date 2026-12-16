@@ -54,6 +54,7 @@ fn compile(
     let defines = [
         (cfg!(feature = "ibl"), "VELA_IBL"),
         (cfg!(feature = "materials"), "VELA_MATERIALS"),
+        (cfg!(feature = "buckets"), "VELA_BUCKETS"),
         (cfg!(feature = "textured-geometry"), "VELA_DAG_UVS"),
         (cfg!(feature = "hdr-transparency"), "VELA_BLEND"),
     ];

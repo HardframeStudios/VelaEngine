@@ -172,8 +172,12 @@ impl<'a> Asset<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self, AssetError> {
         let mut r = Reader(bytes);
         let h: Header = r.pod()?;
-        if cfg!(target_endian = "big") || h.magic != MAGIC || h.version != VERSION || h.textures > 5
-        {
+        let slots = match h.version {
+            VERSION => 5,
+            BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
+            _ => return Err(AssetError::Header),
+        };
+        if cfg!(target_endian = "big") || h.magic != MAGIC || h.textures as usize > slots {
             return Err(AssetError::Header);
         }
         let materials = r.array::<Surface>(h.materials)?;
@@ -204,14 +208,15 @@ impl<'a> Asset<'a> {
                 std::str::from_utf8(r.take(n.name_len as usize)?).map_err(|_| AssetError::Node)?;
             nodes.push((n, name));
         }
-        let mut images = [const { None }; 5];
+        let mut images = [const { None }; IMAGE_SLOTS];
         let mut diffuse = None;
         for _ in 0..h.textures {
             let header: ImageHeader = r.pod()?;
-            let slot = *Slot::ALL
-                .get(header.slot as usize)
-                .ok_or(AssetError::Texture)?;
-            if images[slot as usize].is_some()
+            let index = header.slot as usize;
+            let slot = Slot::semantic(index).ok_or(AssetError::Texture)?;
+            if index >= slots
+                || images[index].is_some()
+                || header.layers >= BUCKET
                 || header.layers == 0
                 || [header.width, header.height]
                     .iter()
@@ -236,14 +241,21 @@ impl<'a> Asset<'a> {
             for mip in 0..header.mip_count() {
                 levels.push(r.take(header.level_bytes(mip).ok_or(Size)?)?);
             }
-            images[slot as usize] = Some(Image { header, levels });
+            images[index] = Some(Image { header, levels });
         }
         for s in &materials {
-            if s.maps
-                .iter()
-                .zip(&images)
-                .any(|(&id, img)| id > img.as_ref().map_or(0, |i| i.header.layers))
-                || s.alpha > 2
+            if s.maps.iter().enumerate().any(|(slot, &id)| {
+                if id == 0 {
+                    return false;
+                }
+                let index = slot + if id & BUCKET != 0 { 5 } else { 0 };
+                let layer = id & !BUCKET;
+                layer == 0
+                    || images
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|image| layer > image.header.layers)
+            }) || s.alpha > 2
                 || s.double_sided > 1
                 || !s
                     .base

@@ -50,6 +50,8 @@ pub struct MaterialTable {
     pub normal: Option<Texture>,
     pub orm: Option<Texture>,
     pub emissive: Option<Texture>,
+    #[cfg(feature = "buckets")]
+    pub buckets: [Option<Texture>; 4],
     pub entries: Vec<PbrMaterial>,
 }
 
@@ -60,12 +62,21 @@ impl MaterialTable {
             normal: None,
             orm: None,
             emissive: None,
+            #[cfg(feature = "buckets")]
+            buckets: [const { None }; 4],
             entries: entries.into(),
         }
     }
 
     pub fn validate(&self) -> Result<(), TextureError> {
-        for (map, channels) in [(&self.normal, 2), (&self.orm, 3)] {
+        for (map, channels) in [
+            (&self.normal, 2),
+            (&self.orm, 3),
+            #[cfg(feature = "buckets")]
+            (&self.buckets[1], 2),
+            #[cfg(feature = "buckets")]
+            (&self.buckets[2], 3),
+        ] {
             let Some(map) = map else { continue };
             let format = map.texture.format();
             if format.is_srgb() || format.components() < channels {
@@ -78,26 +89,40 @@ impl MaterialTable {
     /// std430 uvec4 + vec4. One-based layers leave zero for no sample. Two
     /// high bits of the base word carry the alpha mode, one of normal the codec.
     pub fn pack(&self, entry: PbrMaterial) -> [u32; 8] {
-        let layer = |map: Option<&Texture>, id: Option<u32>| {
-            id.filter(|&i| map.is_some_and(|m| i < m.texture.depth_or_array_layers()))
-                .map_or(0, |i| i + 1)
+        let layer = |slot: usize, id: Option<u32>| {
+            let Some(i) = id else {
+                return (0, false);
+            };
+            let primary = [
+                Some(&self.base),
+                self.normal.as_ref(),
+                self.orm.as_ref(),
+                self.emissive.as_ref(),
+            ];
+            #[cfg(feature = "buckets")]
+            let (map, index) = if i & (1 << 29) != 0 {
+                (self.buckets[slot].as_ref(), i ^ (1 << 29))
+            } else {
+                (primary[slot], i)
+            };
+            #[cfg(not(feature = "buckets"))]
+            let (map, index) = (primary[slot], i);
+            map.filter(|m| index < m.texture.depth_or_array_layers())
+                .map_or((0, false), |m| {
+                    (i + 1, m.texture.format().components() == 2)
+                })
         };
         let (mode, cutoff) = match entry.alpha {
             AlphaMode::Opaque => (0, 0.),
             AlphaMode::Mask(cutoff) => (1, cutoff.clamp(0., 1.)),
             AlphaMode::Blend => (2, 0.),
         };
-        let normal = layer(self.normal.as_ref(), entry.normal_map);
-        let xy = normal != 0
-            && self
-                .normal
-                .as_ref()
-                .is_some_and(|m| m.texture.format().components() == 2);
+        let (normal, xy) = layer(1, entry.normal_map);
         [
-            layer(Some(&self.base), entry.base_map) | (mode << 30),
+            layer(0, entry.base_map).0 | (mode << 30),
             normal | (u32::from(xy) << 31),
-            layer(self.orm.as_ref(), entry.orm_map),
-            layer(self.emissive.as_ref(), entry.emissive_map),
+            layer(2, entry.orm_map).0,
+            layer(3, entry.emissive_map).0,
             entry.normal_scale.to_bits(),
             entry.occlusion_strength.clamp(0., 1.).to_bits(),
             entry.opacity.clamp(0., 1.).to_bits(),

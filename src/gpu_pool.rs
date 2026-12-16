@@ -195,6 +195,9 @@ pub struct GeometryPool {
     pub free_residency: RangeFreeList,
     /// Stage 4 LOD streaming policy, per-frame streamer, and slab byte cap.
     pub policy: StreamingPolicy,
+    /// Enforce the shared frame allowance even for the first DAG page.
+    #[cfg(feature = "texture-streaming")]
+    pub strict_budget: bool,
     pub max_slab_bytes: u64,
     pub streamer: VirtualStreamer,
     /// By [`Geometry::key`].
@@ -273,6 +276,8 @@ impl GeometryPool {
             free_dag_vec4s: RangeFreeList::default(),
             free_residency: RangeFreeList::default(),
             policy: StreamingPolicy::Immediate,
+            #[cfg(feature = "texture-streaming")]
+            strict_budget: false,
             max_slab_bytes,
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
@@ -334,6 +339,13 @@ impl GeometryPool {
             size,
             w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
         )
+    }
+
+    pub fn uses_strict_budget(&self) -> bool {
+        #[cfg(feature = "texture-streaming")]
+        return self.strict_budget;
+        #[cfg(not(feature = "texture-streaming"))]
+        false
     }
 
     /// The slot of a live pooled geometry.
@@ -564,7 +576,7 @@ impl GeometryPool {
             // Prefer that to throwing away streamed refinements and pending feedback.
             let limit = Self::storage_limit(device);
             let preserve = matches!(self.policy, StreamingPolicy::Budgeted { .. })
-                && !self.streamer.assets.is_empty()
+                && (!self.streamer.assets.is_empty() || self.uses_strict_budget())
                 && cluster_fits(
                     limit / Self::CLUSTER_BYTES,
                     (limit / 4).min(Self::MAX_CLUSTER_VERT_WORDS),

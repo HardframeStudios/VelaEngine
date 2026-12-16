@@ -846,7 +846,7 @@ fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             label: Some("vela no indirect first instance"),
             required_features: w::Features::empty(),
-            required_limits: w::Limits::default(),
+            required_limits: gpu::device_descriptor(&adapter).required_limits,
             ..Default::default()
         }))?;
         let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);

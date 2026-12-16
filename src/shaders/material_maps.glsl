@@ -16,9 +16,18 @@ layout(std430, set = 1, binding = 3) readonly buffer MaterialBuffer {
     SurfaceMaps materials[];
 };
 
+#ifdef VELA_BUCKETS
+layout(set = 1, binding = 9) uniform texture2DArray base_extra;
+#endif
+
 vec4 base_sample(uint word, vec2 dx, vec2 dy) {
     uint layer = word & 0x3fffffffu;
     if (layer == 0u) { return vec4(1.0); }
+#ifdef VELA_BUCKETS
+    if ((layer & 0x20000000u) != 0u) {
+        return textureGrad(sampler2DArray(base_extra, base_sampler), vec3(v_uv, float((layer & 0x1fffffffu) - 1u)), dx, dy);
+    }
+#endif
     return textureGrad(sampler2DArray(base_maps, base_sampler), vec3(v_uv, float(layer - 1u)), dx, dy);
 }
 
@@ -34,6 +43,38 @@ float coverage_alpha(SurfaceMaps mat, float alpha) {
 layout(set = 1, binding = 4) uniform texture2DArray normal_maps;
 layout(set = 1, binding = 5) uniform texture2DArray orm_maps;
 layout(set = 1, binding = 6) uniform texture2DArray emissive_maps;
+#ifdef VELA_BUCKETS
+layout(set = 1, binding = 10) uniform texture2DArray normal_extra;
+layout(set = 1, binding = 11) uniform texture2DArray orm_extra;
+layout(set = 1, binding = 12) uniform texture2DArray emissive_extra;
+#endif
+
+vec3 orm_sample(uint layer, vec2 dx, vec2 dy) {
+#ifdef VELA_BUCKETS
+    if ((layer & 0x20000000u) != 0u) {
+        return textureGrad(sampler2DArray(orm_extra, base_sampler), vec3(v_uv, float((layer & 0x1fffffffu) - 1u)), dx, dy).rgb;
+    }
+#endif
+    return textureGrad(sampler2DArray(orm_maps, base_sampler), vec3(v_uv, float(layer - 1u)), dx, dy).rgb;
+}
+
+vec3 emissive_sample(uint layer, vec2 dx, vec2 dy) {
+#ifdef VELA_BUCKETS
+    if ((layer & 0x20000000u) != 0u) {
+        return textureGrad(sampler2DArray(emissive_extra, base_sampler), vec3(v_uv, float((layer & 0x1fffffffu) - 1u)), dx, dy).rgb;
+    }
+#endif
+    return textureGrad(sampler2DArray(emissive_maps, base_sampler), vec3(v_uv, float(layer - 1u)), dx, dy).rgb;
+}
+
+vec3 normal_sample(uint layer, vec2 dx, vec2 dy) {
+#ifdef VELA_BUCKETS
+    if ((layer & 0x20000000u) != 0u) {
+        return textureGrad(sampler2DArray(normal_extra, base_sampler), vec3(v_uv, float((layer & 0x1fffffffu) - 1u)), dx, dy).rgb;
+    }
+#endif
+    return textureGrad(sampler2DArray(normal_maps, base_sampler), vec3(v_uv, float(layer - 1u)), dx, dy).rgb;
+}
 
 // Differentiate before any discard. Project dP/du onto the interpolated
 // tangent plane; use dP/dv to retain handedness on mirrored UV islands.
@@ -47,7 +88,7 @@ vec3 mapped_normal(SurfaceMaps mat, vec3 n, vec3 px, vec3 py, vec2 dx, vec2 dy) 
     t = normalize(t);
     vec3 b = cross(n, t);
     b *= sign(dot(b, (py * dx.x - px * dy.x) * sign(det)));
-    vec3 local = textureGrad(sampler2DArray(normal_maps, base_sampler), vec3(v_uv, float(layer - 1u)), dx, dy).rgb * 2.0 - 1.0;
+    vec3 local = normal_sample(layer, dx, dy) * 2.0 - 1.0;
     if ((mat.layers.y >> 31u) != 0u) {
         local.z = sqrt(max(0.0, 1.0 - dot(local.xy, local.xy)));
     }

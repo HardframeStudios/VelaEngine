@@ -170,13 +170,13 @@ void main() {
 #ifdef VELA_PBR
     front = mapped_normal(mat, front, px, py, dx, dy);
     if (mat.layers.z != 0u) {
-        vec3 orm = textureGrad(sampler2DArray(orm_maps, base_sampler), vec3(v_uv, float(mat.layers.z - 1u)), dx, dy).rgb;
+        vec3 orm = orm_sample(mat.layers.z, dx, dy);
         ao = mix(1.0, orm.r, mat.factors.y);
         rough = clamp(rough * orm.g, 0.08, 1.0);
         metal = clamp(metal * orm.b, 0.0, 1.0);
     }
     if (mat.layers.w != 0u) {
-        emission *= textureGrad(sampler2DArray(emissive_maps, base_sampler), vec3(v_uv, float(mat.layers.w - 1u)), dx, dy).rgb;
+        emission *= emissive_sample(mat.layers.w, dx, dy);
     }
 #endif
     vec3 n = flip ? -front : front;

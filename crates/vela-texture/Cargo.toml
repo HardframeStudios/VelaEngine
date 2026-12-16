@@ -22,6 +22,7 @@ astc = []
 astc-hdr = []
 gpu = ["dep:wgpu"]
 pbr = ["gpu"]
+buckets = []
 ktx2 = ["dep:ktx2"]
 zstd = ["ktx2", "dep:ruzstd"]
 

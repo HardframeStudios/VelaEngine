@@ -93,6 +93,10 @@ unsafe impl Send for PoolJob {}
 
 /// Mutable synchronization state shared between the caller and helper threads.
 pub struct PoolState {
+    #[cfg(feature = "async-asset")]
+    pub background: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+    #[cfg(feature = "async-asset")]
+    pub next_wakeup: usize,
     pub job: PoolJob,
     pub panic_payload: Option<Box<dyn Any + Send + 'static>>,
 }
@@ -157,6 +161,15 @@ pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
     let mut st = lock_state(&shared);
     loop {
         while st.job.next >= st.job.workers {
+            #[cfg(feature = "async-asset")]
+            if let Some(task) = st.background.pop_front() {
+                // Owned tasks never participate in the scoped job's barrier.
+                // Check for a new foreground job before taking another task.
+                drop(st);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                st = lock_state(&shared);
+                continue;
+            }
             st = shared.cvar_start[wid - 1]
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -187,10 +200,33 @@ pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
 }
 
 impl WorkerPool {
+    /// Never run background work on the submitting thread. A full queue or
+    /// unavailable pool returns false so a frame can retry rather than wait.
+    #[cfg(feature = "async-asset")]
+    pub fn try_submit(&self, task: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = lock_state(&self.shared);
+        if self.helper_count == 0 || state.background.len() >= Self::QUEUE_LIMIT {
+            return false;
+        }
+        state.background.push_back(Box::new(task));
+        // Rotate independently of queue depth: the previous reader can
+        // still be blocked on disk after removing its task from the queue.
+        let index = self.helper_count - 1 - state.next_wakeup;
+        state.next_wakeup = (state.next_wakeup + 1) % self.helper_count;
+        self.shared.cvar_start[index].notify_one();
+        true
+    }
+
+    #[cfg(feature = "async-asset")]
+    pub const QUEUE_LIMIT: usize = 64;
     /// Spawn `helper_count` persistent worker threads (`0` when single-core).
     pub fn new(helper_count: usize) -> Self {
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
+                #[cfg(feature = "async-asset")]
+                background: std::collections::VecDeque::with_capacity(Self::QUEUE_LIMIT),
+                #[cfg(feature = "async-asset")]
+                next_wakeup: 0,
                 job: PoolJob {
                     invoke: noop_job,
                     data: core::ptr::null(),
@@ -228,7 +264,13 @@ impl WorkerPool {
 /// Access the lazily initialized global [`WorkerPool`].
 #[inline]
 pub fn global_pool() -> &'static WorkerPool {
-    GLOBAL_POOL.get_or_init(|| WorkerPool::new(cpu_count().saturating_sub(1)))
+    GLOBAL_POOL.get_or_init(|| {
+        let helpers = cpu_count().saturating_sub(1);
+        WorkerPool::new(helpers.max(usize::from(cfg!(all(
+            feature = "async-asset",
+            not(target_arch = "wasm32")
+        )))))
+    })
 }
 
 /// Execute `body(wid)` once for every `wid in 0..workers`. The caller runs

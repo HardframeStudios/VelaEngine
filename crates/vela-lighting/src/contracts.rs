@@ -67,9 +67,16 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
         .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
         .storage_ro(1, 7, "uvs", StageMask::VERTEX, Some(8))
         .with_binding(map(8, "base_maps"));
+    #[cfg(feature = "buckets")]
+    let contract = contract.with_binding(map(9, "base_extra"));
     if shadow {
         contract
     } else {
+        #[cfg(feature = "buckets")]
+        let contract = contract
+            .with_binding(map(10, "normal_extra"))
+            .with_binding(map(11, "orm_extra"))
+            .with_binding(map(12, "emissive_extra"));
         contract
             .with_binding(map(4, "normal_maps"))
             .with_binding(map(5, "orm_maps"))

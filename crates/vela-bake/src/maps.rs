@@ -26,6 +26,76 @@ pub fn srgb(x: f32) -> f32 {
     }
 }
 
+/// Search cuts on both axes to separate rectangular outliers as well as
+/// small maps. Limit to two bindings per semantic, without bindless features.
+/// Prefix/suffix maxima give O(n log n) time and deterministic layer IDs.
+#[cfg(feature = "texture-buckets")]
+pub fn bucket(bake: &mut crate::Bake, slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<()> {
+    use vela::asset::BUCKET;
+    ensure!(
+        slot != Slot::Environment && !layers.is_empty(),
+        "invalid material bucket"
+    );
+    let count = layers.len();
+    let dims = |i: usize| {
+        let (w, h) = layers[i].borrow().dimensions();
+        [w.div_ceil(4), h.div_ceil(4)]
+    };
+    let extend = |[w, h]: [u32; 2], i| [w.max(dims(i)[0]), h.max(dims(i)[1])];
+    let cost = |[w, h]: [u32; 2], n| u128::from(w) * u128::from(h) * n as u128;
+    let mut order: Vec<_> = (0..count).collect();
+    let mut best = order.clone();
+    let mut minimum = cost((0..count).fold([0; 2], extend), count);
+    let mut split = count;
+    let mut suffix = vec![[0; 2]; count + 1];
+    for axis in 0..2 {
+        order.sort_unstable_by_key(|&i| (dims(i)[axis], dims(i)[1 - axis], i));
+        for (j, &i) in order.iter().enumerate().rev() {
+            suffix[j] = extend(suffix[j + 1], i);
+        }
+        let mut prefix = [0; 2];
+        let mut cut = None;
+        for (j, &i) in order.iter().enumerate().take(count - 1) {
+            prefix = extend(prefix, i);
+            let k = j + 1;
+            let bytes = cost(prefix, k) + cost(suffix[k], count - k);
+            if bytes < minimum {
+                minimum = bytes;
+                cut = Some(k);
+            }
+        }
+        if let Some(k) = cut {
+            split = k;
+            best.copy_from_slice(&order);
+        }
+    }
+    let index = slot as usize;
+    let mut remap = vec![0; count + 1];
+    for (tier, group) in [best[..split].iter(), best[split..].iter()]
+        .into_iter()
+        .enumerate()
+    {
+        if group.len() == 0 {
+            continue;
+        }
+        let mut refs = Vec::with_capacity(group.len());
+        for &i in group {
+            refs.push(layers[i].borrow());
+            remap[i + 1] = refs.len() as u32 | if tier == 1 { BUCKET } else { 0 };
+        }
+        let mut data = compress(slot, &refs)?;
+        let binding = index + tier * 5;
+        data.header.slot = binding as u32;
+        bake.textures[binding] = Some(data);
+    }
+    for material in &mut bake.materials {
+        material.maps[index] = *remap
+            .get(material.maps[index] as usize)
+            .context("invalid layer")?;
+    }
+    Ok(())
+}
+
 /// Resample layers to the same block-aligned extent. Filter RGB in linear
 /// light and normalize averaged tangent normals before dropping their Z.
 pub fn compress(slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<TextureData> {

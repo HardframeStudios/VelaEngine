@@ -234,6 +234,14 @@ impl PbrBindings {
                 map(4, table.normal.as_ref()),
                 map(5, table.orm.as_ref()),
                 map(6, table.emissive.as_ref()),
+                #[cfg(feature = "texture-buckets")]
+                map(9, table.buckets[0].as_ref()),
+                #[cfg(feature = "texture-buckets")]
+                map(10, table.buckets[1].as_ref()),
+                #[cfg(feature = "texture-buckets")]
+                map(11, table.buckets[2].as_ref()),
+                #[cfg(feature = "texture-buckets")]
+                map(12, table.buckets[3].as_ref()),
             ],
         })
     }

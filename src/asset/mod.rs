@@ -8,12 +8,27 @@ use crate::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Quat, Vec3};
 
+#[cfg(feature = "asset-cache")]
+pub mod cache;
+#[cfg(feature = "async-asset")]
+pub mod loader;
 pub mod read;
+#[cfg(feature = "texture-streaming")]
+pub mod residency;
 #[cfg(feature = "textures")]
 pub mod upload;
 
 pub const MAGIC: [u8; 4] = *b"VELA";
 pub const VERSION: u32 = 1;
+/// V2 adds a second independent resolution array per material semantic.
+/// Slots 5..9 correspond to slots 0..4. Bit 29 selects that array in a map ID.
+pub const BUCKET_VERSION: u32 = 2;
+pub const BUCKET: u32 = 1 << 29;
+pub const IMAGE_SLOTS: usize = if cfg!(feature = "texture-buckets") {
+    9
+} else {
+    5
+};
 pub const UV: u32 = 1;
 pub const COLOR: u32 = 2;
 pub const TANGENT: u32 = 4;
@@ -126,6 +141,9 @@ impl Slot {
         Self::Emissive,
         Self::Environment,
     ];
+    pub fn semantic(index: usize) -> Option<Self> {
+        (index < IMAGE_SLOTS).then(|| Self::ALL[index % 5])
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -157,20 +175,22 @@ pub struct Image<'a> {
     /// Largest first, all layers together. Cube order +X -X +Y -Y +Z -Z.
     pub levels: Vec<&'a [u8]>,
 }
-pub struct Asset<'a> {
+pub type Asset<'a> = AssetData<&'a str, Image<'a>>;
+pub struct AssetData<N, I> {
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
-    pub nodes: Vec<(Node, &'a str)>,
-    pub images: [Option<Image<'a>>; 5],
+    pub nodes: Vec<(Node, N)>,
+    pub images: [Option<I>; IMAGE_SLOTS],
     /// Preconvolved SH, present with the BC6H environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }
-impl Asset<'_> {
+impl<N: AsRef<str>, I> AssetData<N, I> {
     /// Each call shares immutable geometry, including baked culling streams.
     pub fn instantiate(&self, scene: &mut Scene) -> Result<Vec<Object>, SceneError> {
         scene.reserve(self.nodes.len());
         let mut objects = Vec::with_capacity(self.nodes.len());
-        for &(n, name) in &self.nodes {
+        for (n, name) in &self.nodes {
+            let name = name.as_ref();
             let builder = match n.parent.checked_sub(1) {
                 Some(i) => scene.child(objects[i as usize], name)?,
                 None => scene.add(name),

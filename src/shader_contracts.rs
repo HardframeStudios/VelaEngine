@@ -49,7 +49,19 @@ pub fn scene_pbr_contract() -> ShaderContract {
         .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
         .fragment_entry("coverage");
     contract.name = "scene_pbr".into();
-    for (binding, name) in [(4, "normal_maps"), (5, "orm_maps"), (6, "emissive_maps")] {
+    for (binding, name) in [
+        (4, "normal_maps"),
+        (5, "orm_maps"),
+        (6, "emissive_maps"),
+        #[cfg(feature = "texture-buckets")]
+        (9, "base_extra"),
+        #[cfg(feature = "texture-buckets")]
+        (10, "normal_extra"),
+        #[cfg(feature = "texture-buckets")]
+        (11, "orm_extra"),
+        #[cfg(feature = "texture-buckets")]
+        (12, "emissive_extra"),
+    ] {
         contract.bindings.push(BindingSpec {
             group: 1,
             binding,

@@ -94,6 +94,14 @@ impl LightingMaterials {
                     resource: uvs.as_entire_binding(),
                 },
                 map(8, None),
+                #[cfg(feature = "texture-buckets")]
+                map(9, table.and_then(|t| t.buckets[0].as_ref())),
+                #[cfg(feature = "texture-buckets")]
+                map(10, table.and_then(|t| t.buckets[1].as_ref())),
+                #[cfg(feature = "texture-buckets")]
+                map(11, table.and_then(|t| t.buckets[2].as_ref())),
+                #[cfg(feature = "texture-buckets")]
+                map(12, table.and_then(|t| t.buckets[3].as_ref())),
             ],
         })
     }

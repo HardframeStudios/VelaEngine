@@ -515,7 +515,8 @@ impl GeometryPool {
                 let mut chain = std::mem::take(&mut self.streamer.ancestor_chain);
                 let mut stack = std::mem::take(&mut self.streamer.ancestor_stack);
 
-                let budget = upload_bytes_per_frame.max(1);
+                let strict = self.uses_strict_budget();
+                let budget = upload_bytes_per_frame.max(u64::from(!strict));
                 let mut ranked = false;
                 for &(_, inverse_priority, ai, req_gid) in &reqs {
                     if uploaded_bytes >= budget {
@@ -557,7 +558,7 @@ impl GeometryPool {
                             continue;
                         }
                         let need_bytes = self.streamer.assets[ai].dag.group_payload_bytes(gid);
-                        if uploaded_bytes > 0 && uploaded_bytes + need_bytes > budget {
+                        if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
                             break;
                         }
 

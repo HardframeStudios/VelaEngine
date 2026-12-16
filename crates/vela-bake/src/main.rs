@@ -103,7 +103,7 @@ pub fn main() -> Result<()> {
         output.display(),
         bytes.len()
     );
-    let mut timings = Vec::with_capacity(2);
+    let mut timings = Vec::with_capacity(4);
     if benchmark {
         timings.push((
             "native_read_ns",
@@ -111,6 +111,26 @@ pub fn main() -> Result<()> {
                 Ok(Asset::read(std::hint::black_box(&bytes))?)
             })?,
         ));
+        #[cfg(feature = "async-asset")]
+        {
+            let loader = vela::asset::loader::AssetLoader::default();
+            let handle = loader.request(&output)?;
+            handle.wait().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            timings.push((
+                "warm_request_ns",
+                measure("Cached asset request", || {
+                    Ok(loader.request(std::hint::black_box(&output))?)
+                })?,
+            ));
+            timings.push((
+                "fingerprint_ns",
+                measure("Content fingerprint", || {
+                    Ok(vela::asset::cache::fingerprint(std::hint::black_box(
+                        &bytes,
+                    )))
+                })?,
+            ));
+        }
         #[cfg(feature = "obj")]
         if input
             .extension()

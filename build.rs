@@ -27,7 +27,13 @@ pub fn compile(
     contract: vela_shader::ShaderContract,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("src/shaders/{name}.glsl");
-    let compiled = vela_shader::compile_glsl_file(&path, contract)
+    let mut source = vela_shader::preprocess_file(&path)?;
+    if cfg!(feature = "texture-buckets") && name == "scene_pbr" {
+        source
+            .source
+            .insert_str("#version 450".len(), "\n#define VELA_BUCKETS 1");
+    }
+    let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled

@@ -1,11 +1,12 @@
 //! cargo run --release --example baked --features asset,showcase,texture-bc5,texture-bc6h,texture-bc7 -- model.vela preview.png
+//! Add `resource-streaming` and optionally pass `UPLOAD_BYTES TEXTURE_BYTES`
+//! after the output path to preview progressive uploads under pressure.
 //! Read, upload, draw, and save a DevTools capture. A standalone texture or
 //! environment is previewed on a sphere instead of requiring a second file.
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
 use anyhow::{Context, Result};
 use vela::{
-    asset::Asset,
     devtools,
     gpu::{self, wgpu as w},
     lighting::LightingPipeline,
@@ -16,8 +17,67 @@ pub fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().context("expected a .vela file")?;
     let output = args.next().unwrap_or_else(|| "preview.png".into());
+    #[cfg(feature = "resource-streaming")]
+    let handle = vela::asset::loader::AssetLoader::default().request(path)?;
+    #[cfg(not(feature = "resource-streaming"))]
     let bytes = std::fs::read(path)?;
-    let asset = Asset::read(&bytes)?;
+    #[cfg(not(feature = "resource-streaming"))]
+    let asset = vela::asset::Asset::read(&bytes)?;
+    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (960, 720);
+    let target = device.create_texture(&w::TextureDescriptor {
+        label: Some("baked preview"),
+        size: w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        format,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    // Only this one-shot capture waits after GPU setup. Interactive frames
+    // poll handle.get() and continue rendering their current scene.
+    #[cfg(feature = "resource-streaming")]
+    let asset = handle.wait().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    #[cfg(feature = "resource-streaming")]
+    let mut manager = {
+        use vela::asset::residency::{ResidencyManager, ResourceBudget};
+        let mut budget = ResourceBudget::default();
+        if let Some(upload) = args.next() {
+            budget.upload_bytes_per_frame = upload.parse()?;
+            anyhow::ensure!(
+                budget.upload_bytes_per_frame >= 16,
+                "need at least one BC block per frame"
+            );
+        }
+        if let Some(textures) = args.next() {
+            budget.texture_bytes = textures.parse()?;
+        }
+        ResidencyManager::new(&device, &queue, budget)
+    };
+    #[cfg(feature = "resource-streaming")]
+    loop {
+        let ready = {
+            let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
+            manager.begin_frame(&mut gpu.pool);
+            let ready = manager.prepare_geometry(&mut gpu.pool, asset)?;
+            manager.request_asset(asset, width, 1);
+            let stats = manager.update(&mut gpu.pool)?;
+            println!("frame {}: {stats:?}", manager.frame);
+            ready
+        };
+        if ready {
+            break;
+        }
+        queue.submit([]);
+    }
     let mut scene = Scene::new();
     asset.instantiate(&mut scene)?;
     if scene.iter::<Mesh>().next().is_none() {
@@ -45,35 +105,41 @@ pub fn main() -> Result<()> {
         .add("key")
         .at(x + r, y + 2. * r, z)
         .with(DirectionalLight::new(Vec3::ONE, 3.).with_target(bounds.center));
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
-    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
-    let format = w::TextureFormat::Rgba8UnormSrgb;
-    let (width, height) = (960, 720);
-    let target = device.create_texture(&w::TextureDescriptor {
-        label: Some("baked preview"),
-        size: w::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        format,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: w::TextureDimension::D2,
-        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
-    if !asset.materials.is_empty() {
-        pipe.set_materials(asset.upload_materials(&device, &queue)?)?;
+    #[cfg(not(feature = "resource-streaming"))]
+    {
+        if !asset.materials.is_empty() {
+            pipe.set_materials(asset.upload_materials(&device, &queue)?)?;
+        }
+        asset.upload_environment(&mut pipe.renderer, &queue)?;
     }
-    asset.upload_environment(&mut pipe.renderer, &queue)?;
-    pipe.render(
-        &queue,
-        &mut scene,
-        camera,
-        &target.create_view(&Default::default()),
-    )?;
+    let view = target.create_view(&Default::default());
+    #[cfg(feature = "resource-streaming")]
+    let mut bound = None;
+    #[cfg(feature = "resource-streaming")]
+    loop {
+        if bound != Some(manager.generation) {
+            if !asset.materials.is_empty() {
+                pipe.set_materials(manager.materials(asset)?)?;
+            }
+            if let Some(image) = &asset.images[vela::asset::Slot::Environment as usize]
+                && let Some(texture) = manager.texture(image)
+                && let Some(sh) = &asset.diffuse
+            {
+                vela::asset::upload::install_environment(&mut pipe.renderer, &queue, texture, sh);
+            }
+            bound = Some(manager.generation);
+        }
+        if manager.stats.pending == 0 {
+            break;
+        }
+        pipe.render(&queue, &mut scene, camera, &view)?;
+        let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
+        manager.begin_frame(&mut gpu.pool);
+        manager.request_asset(asset, width, 1);
+        let stats = manager.update(&mut gpu.pool)?;
+        println!("frame {}: {stats:?}", manager.frame);
+    }
+    pipe.render(&queue, &mut scene, camera, &view)?;
     let mut frame =
         devtools::Probe::default().capture_scene(&scene, Time::default(), camera, &pipe.list)?;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);

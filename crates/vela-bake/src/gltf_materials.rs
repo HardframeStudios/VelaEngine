@@ -100,7 +100,12 @@ pub fn import(doc: &Document, buffers: &[Cow<'_, [u8]>], root: Option<&Path>) ->
                 _ => anyhow::bail!("missing image"),
             });
         }
-        bake.textures[slot as usize] = Some(maps::compress(slot, &layers)?);
+        #[cfg(feature = "texture-buckets")]
+        maps::bucket(&mut bake, slot, &layers)?;
+        #[cfg(not(feature = "texture-buckets"))]
+        {
+            bake.textures[slot as usize] = Some(maps::compress(slot, &layers)?);
+        }
     }
     Ok(bake)
 }

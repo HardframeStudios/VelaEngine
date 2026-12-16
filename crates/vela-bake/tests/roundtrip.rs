@@ -5,6 +5,46 @@ use vela::{
 };
 use vela_bake::Bake;
 
+#[cfg(all(feature = "texture-buckets", feature = "png"))]
+#[test]
+fn resolution_buckets_preserve_references_and_legacy_files() -> Result<()> {
+    use image::RgbaImage;
+    use vela::asset::{BUCKET, Slot, Surface};
+    let maps = [
+        RgbaImage::new(32, 32),
+        RgbaImage::new(4, 4),
+        RgbaImage::new(8, 8),
+    ];
+    let mut bake = Bake {
+        materials: [1, 2, 3, 1, 0]
+            .map(|id| Surface {
+                maps: [id, 0, 0, 0],
+                ..Surface::default()
+            })
+            .into(),
+        ..Bake::default()
+    };
+    vela_bake::maps::bucket(&mut bake, Slot::Base, &maps)?;
+    let mut bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    assert_eq!(asset.images[0].as_ref().context("small")?.header.width, 8);
+    assert_eq!(asset.images[5].as_ref().context("large")?.header.width, 32);
+    assert_eq!(
+        asset
+            .materials
+            .iter()
+            .map(|s| s.maps[0])
+            .collect::<Vec<_>>(),
+        [BUCKET | 1, 1, 2, BUCKET | 1, 0]
+    );
+    bytes[4] = 1;
+    assert!(Asset::read(&bytes).is_err());
+    let mut single = Bake::default();
+    vela_bake::maps::bucket(&mut single, Slot::Base, &maps[..1])?;
+    assert_eq!(single.encode()?[4], 1);
+    Ok(())
+}
+
 #[test]
 fn meshlets_recover_each_original_triangle() -> Result<()> {
     let source = Geometry::sphere_geometry(1., 32, 16)?;
@@ -14,6 +54,13 @@ fn meshlets_recover_each_original_triangle() -> Result<()> {
     };
     let bytes = bake.encode()?;
     assert_eq!(bytes, bake.encode()?);
+    #[cfg(feature = "async-asset")]
+    {
+        let cache = vela::asset::cache::ResourceCache::default();
+        let a = cache.decode(bytes.clone())?;
+        let b = cache.decode(bytes.clone())?;
+        assert_eq!(a.geometries[0].key(), b.geometries[0].key());
+    }
     let unaligned = [&[1][..], &bytes].concat();
     let asset = Asset::read(&unaligned[1..])?;
     let mesh = &asset.geometries[0];

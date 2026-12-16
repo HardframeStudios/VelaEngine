@@ -96,7 +96,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "texture-rgba8")]
+            #[cfg(feature = "showcase")]
+            mode: ViewMode::Pbr,
+            #[cfg(all(feature = "texture-rgba8", not(feature = "showcase")))]
             mode: ViewMode::Textures,
             #[cfg(not(feature = "texture-rgba8"))]
             mode: ViewMode::Split,
@@ -455,6 +457,10 @@ impl ShaderLab {
                     Vec3::ZERO
                 };
                 mesh.material.metalness = if enabled { 0.8 } else { 0. };
+                if let Some(sky) = scene.get_mut::<Mesh>(self.gallery.sky) {
+                    sky.material.metalness = if enabled { 1. } else { 0. };
+                    sky.material.emissive = if enabled { Vec3::ONE } else { Vec3::ZERO };
+                }
             }
         }
         self.view

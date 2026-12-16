@@ -10,10 +10,17 @@
 //!
 //! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | O cycle Post | P pause | WASD move
 
+//! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "volumetrics_sim/bench.rs"]
 pub mod bench;
 #[path = "volumetrics_sim/devtools.rs"]
 pub mod devtools;
+#[cfg(any(
+    feature = "ibl",
+    all(feature = "textured-geometry", feature = "texture-rgba8")
+))]
+#[path = "shared/outdoors.rs"]
+pub mod outdoors;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -252,6 +259,40 @@ fn run_software(opts: &Options) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    feature = "ibl",
+    all(feature = "textured-geometry", feature = "texture-rgba8")
+))]
+pub fn sanctuary_lighting(pipe: &mut LightingPipeline, queue: &w::Queue) -> Result<()> {
+    #[cfg(feature = "ibl")]
+    outdoors::skylight(pipe, queue, scene::SUN, scene::SKY, scene::EARTH)?;
+    #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+    outdoors::relief::install(pipe, queue, 512, |u, v| {
+        use outdoors::relief::{Sample, noise};
+        // Polished basalt flags, with a brass fillet just inside the bevel.
+        let edge = 0.5 - (u - 0.5).abs().max((v - 0.5).abs());
+        let bevel = (edge * 85.).clamp(0., 1.);
+        let vein = (noise(u, v, 3) - 0.5 + noise(u, v, 23) * 0.08).abs();
+        let brass = (0.037..0.045).contains(&edge);
+        let stone =
+            Vec3::new(0.055, 0.113, 0.137) * (0.72 + noise(u, v, 9) * 0.5 + (-vein * 95.).exp());
+        Sample {
+            color: if brass {
+                Vec3::new(0.87, 0.49, 0.11)
+            } else {
+                stone * bevel
+            },
+            height: bevel * 3. + noise(u, v, 81) * 0.36,
+            roughness: if brass {
+                0.2
+            } else {
+                0.24 + noise(u, v, 5) * 0.29
+            },
+        }
+    })?;
+    Ok(())
+}
+
 fn run_headless_gpu(opts: &Options) -> Result<()> {
     let instance = w::Instance::new(vela::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
@@ -280,6 +321,11 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
 
     let mut world = build_world()?;
     let mut pipeline = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 2048);
+    #[cfg(any(
+        feature = "ibl",
+        all(feature = "textured-geometry", feature = "texture-rgba8")
+    ))]
+    sanctuary_lighting(&mut pipeline, &queue)?;
     pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
 
     if opts.benchmark {
@@ -407,6 +453,15 @@ impl ApplicationHandler for InteractiveApp {
         surface.configure(&device, &config);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, config.width, config.height, 2048);
+        #[cfg(any(
+            feature = "ibl",
+            all(feature = "textured-geometry", feature = "texture-rgba8")
+        ))]
+        if let Err(error) = sanctuary_lighting(&mut pipeline, &queue) {
+            eprintln!("Sanctuary lighting: {error:#}");
+            event_loop.exit();
+            return;
+        }
         pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
         apply_preset(&mut pipeline.settings, self.preset_idx, self.droplet_um);
         if let Some(post) = self.post.settings() {

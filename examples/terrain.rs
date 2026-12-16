@@ -5,8 +5,15 @@
 //! do, and `O` adds GPU occlusion culling: ranges of clusters hidden behind the
 //! mountains in front of them are not drawn either. `C` switches clusters off.
 
+//! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "terrain_sim/bench.rs"]
 pub mod bench;
+#[cfg(any(
+    feature = "ibl",
+    all(feature = "textured-geometry", feature = "texture-rgba8")
+))]
+#[path = "shared/outdoors.rs"]
+pub mod outdoors;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 
@@ -149,7 +156,30 @@ pub fn ground(x: f32, z: f32) -> f32 {
     70.0 * (x * 0.011).sin() * (z * 0.009).cos()
         + 22.0 * (x * 0.031 + z * 0.027).sin()
         + 5.0 * (x * 0.09).cos() * (z * 0.11).sin()
+        + 2.1 * (x * 0.17 + z * 0.13).sin().abs() * (z * 0.22 - x * 0.05).cos()
 }
+#[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+pub fn alpine(u: f32, v: f32) -> outdoors::relief::Sample {
+    use outdoors::relief::{Sample, noise};
+    let x = (u - 0.5) * EXTENT;
+    let z = (v - 0.5) * EXTENT;
+    let altitude = ground(x, z);
+    let slope = (ground(x + 1., z) - altitude).hypot(ground(x, z + 1.) - altitude);
+    let fleck = noise(u, v, 431);
+    let scree = noise(u, v, 116) * 0.55 + noise(u, v, 31) * 0.3 + fleck * 0.15;
+    let rock = ((slope + 0.6 * scree - 0.84) * 2.4).clamp(0., 1.);
+    let snow = ((altitude + 29. * scree - 16. * slope - 50.) / 9.).clamp(0., 1.);
+    let grass = Vec3::new(0.036, 0.092, 0.064).lerp(Vec3::new(0.46, 0.31, 0.092), scree * scree);
+    let shale = Vec3::new(0.23, 0.19, 0.17) * (0.38 + fleck);
+    Sample {
+        color: grass
+            .lerp(shale, rock)
+            .lerp(Vec3::new(0.78, 0.87, 0.96), snow),
+        height: (fleck + scree) * (1. + rock) * (1. - snow * 0.8),
+        roughness: 0.95 - snow * 0.34,
+    }
+}
+
 pub fn build_terrain(size: u32) -> Result<Geometry> {
     Ok(Geometry::surface(size, size, |u, v| {
         let (x, z) = ((u - 0.5) * EXTENT, (v - 0.5) * EXTENT);
@@ -378,20 +408,50 @@ impl TerrainDemo {
             );
         }
         let mut scene = Scene::new();
-        scene.background = Color::hex(0x7fa6d8);
+        scene.background = Vec3::new(0.115, 0.29, 0.54);
+        let sun = Vec3::new(0.58, 0.76, 0.4);
+        let sky = Vec3::new(0.35, 0.41, 0.57);
+        let earth = Vec3::new(0.13, 0.095, 0.07);
+        pipeline
+            .settings
+            .set_stage(vela::lighting::STAGE_HEIGHT_FOG, true);
+        pipeline.settings.fog = vela::lighting::FogSettings {
+            inscatter_color: Vec3::new(0.27, 0.32, 0.41),
+            sun_angular_radius: 0.018,
+            sun_inscatter_intensity: 0.068,
+            sky_max_distance: 780.,
+            sky_fade_start: 540.,
+            phase: vela::lighting::PhaseModel::HenyeyGreenstein { g: 0.62 },
+            ..vela::lighting::FogSettings::dual_layer_valley(0.0014, 0., 0.023, 12.)
+        };
+        #[cfg(feature = "ibl")]
+        outdoors::skylight(&mut pipeline, &queue, sun, sky, earth)?;
+        #[cfg(not(all(feature = "textured-geometry", feature = "texture-rgba8")))]
+        let mountain = {
+            pipeline.settings.surface_grain = 0.8;
+            Mesh::new(geometry.clone(), 0x847456).with_surface_detail(SurfaceDetail::WeatheredStone)
+        };
+        #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+        let mountain = {
+            outdoors::relief::install(&mut pipeline, &queue, 1024, alpine)?;
+            Mesh::new(
+                geometry.clone(),
+                Material {
+                    roughness: 1.,
+                    ..Default::default()
+                },
+            )
+            .with_material_id(0)
+        };
         scene
             .add("sun")
-            .at(0.5, 0.75, 0.35)
-            .with(DirectionalLight::new(Color::hex(0xfff2dc), 3.6));
-        scene.add("sky").with(HemisphereLight::new(
-            Color::hex(0x8fb4ff),
-            Color::hex(0x4a3c28),
-            1.0,
-        ));
+            .at(sun.x, sun.y, sun.z)
+            .with(DirectionalLight::new(Color::hex(0xffc287), 6.4));
+        scene.add("sky").with(HemisphereLight::new(sky, earth, 1.0));
         let terrain = scene
             .add("terrain")
             .with(
-                Mesh::new(geometry.clone(), 0x6f9a52)
+                mountain
                     .as_static()
                     .with_shadows(opts.shadows)
                     .with_clusters_enabled(opts.clustered),
@@ -417,9 +477,9 @@ impl TerrainDemo {
             terrain,
             geometry,
             build_ms,
-            cam_pos: Vec3::new(0.0, ground(0.0, 0.0) + 12.0, 0.0),
-            yaw: 0.4,
-            pitch: -0.08,
+            cam_pos: Vec3::new(76., ground(76., 0.) + 12., 0.),
+            yaw: 0.96,
+            pitch: -0.22,
             paused: false,
             frames: FrameTimes::default(),
             last: None,

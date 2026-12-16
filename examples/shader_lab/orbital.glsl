@@ -169,7 +169,7 @@ void main() {
         // Differential rotation: nearby latitudes advect at different rates.
         uv.x += 0.007*sin(uv.y*47.0 + time*0.42) + 0.003*cos(uv.y*97.0-time*0.55);
     } else if (row == 0u) {
-        uv *= vec2(4.0,2.0);
+        uv *= 2.0 / 3.0;
     } else if (radius > 2.4) {
         uv = vec2(radius*0.68,0.31);
     }
@@ -180,7 +180,7 @@ void main() {
         float dust = exp(-belt*belt*23.0)*pow(max(texel.g,0.0),3.0);
         vec3 tint = mix(vec3(0.042,0.23,0.39),vec3(0.38,0.115,0.16),smoothstep(0.3,0.72,texel.b));
         vec3 space = vec3(0.003,0.006,0.017) + dust*tint;
-        vec2 field = v_uv*vec2(384.0,192.0);
+        vec2 field = v_uv*64.0;
         space += vec3(0.65,0.81,1.0)*stars(field) + vec3(1.0,0.78,0.53)*stars(field*0.5)*0.45;
         // Closest approach of the sight line to the atmosphere, in world units.
         vec3 tangent = frame.eye.xyz - ray*dot(ray,frame.eye.xyz);

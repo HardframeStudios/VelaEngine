@@ -568,17 +568,30 @@ pub fn build_world_with(
             plots.push(plot);
         }
     }
-    for _ in 0..light_count {
-        let p = Vec3::new(
-            rng.range(-54., 54.),
-            rng.range(0.3, 3.),
-            rng.range(-54., 54.),
-        );
-        scene
-            .add("firefly")
-            .at(p.x, p.y, p.z)
-            .with(LocalLight::point(Vec3::new(0.24, 0.32, 0.036), 1.25))
-            .with(Firefly(p));
+    if light_count > 0 {
+        let firefly = Mesh::new(
+            Geometry::sphere_geometry(0.023, 6, 4)?,
+            Material {
+                emissive: Vec3::new(3.8, 5.2, 0.52),
+                ..Default::default()
+            },
+        )
+        .with_shadows(false)
+        .with_contact_shadows(false);
+        stats.movable_meshes += light_count;
+        for _ in 0..light_count {
+            let p = Vec3::new(
+                rng.range(-54., 54.),
+                rng.range(0.3, 3.),
+                rng.range(-54., 54.),
+            );
+            scene
+                .add("firefly")
+                .at(p.x, p.y, p.z)
+                .with(LocalLight::point(Vec3::new(0.24, 0.32, 0.036), 1.25))
+                .with(firefly.clone())
+                .with(Firefly(p));
+        }
     }
     let camera = scene
         .add("camera")

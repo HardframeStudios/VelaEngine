@@ -66,15 +66,18 @@ pub fn build_gallery() -> Result<GalleryScene> {
         Vec3::new(0.008, 0.012, 0.03),
         1.0,
     ));
+    // Tile the sky in the mesh so the mapped PBR and custom paths see the
+    // same angular texel density (longitude covers twice the latitude).
+    let dome = Geometry::sphere_geometry(90.0, 64, 32)?;
+    let sky_uvs = dome
+        .uvs()
+        .ok_or_else(|| anyhow::anyhow!("missing dome UVs"))?
+        .iter()
+        .map(|[u, v]| [u * 6., v * 3.])
+        .collect();
     let sky = scene
         .add("nebula")
-        .with(
-            Mesh::new(
-                Geometry::sphere_geometry(90.0, 64, 32)?,
-                make_material(0x010309, 1.0),
-            )
-            .with_shadows(false),
-        )
+        .with(Mesh::new(dome.with_uvs(sky_uvs)?, make_material(0x010309, 1.0)).with_shadows(false))
         .id();
     let planet = scene
         .add("gas_giant")

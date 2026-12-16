@@ -69,11 +69,13 @@ impl Bedrock {
         for i in 0..4 {
             let soil = ground((i % 2) as f32 * SIZE, (i / 2) as f32 * SIZE)?;
             let stone = outcrop(13.7 * i as f32)?;
+            let rock = make(stone, Vec3::new(0.24, 0.218, 0.182))?;
+            #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+            let rock = rock.with_material_id(0);
             surfaces.push((
                 make(soil, Vec3::new(0.191, 0.111, 0.052))?
                     .with_surface_detail(SurfaceDetail::Soil),
-                make(stone, Vec3::new(0.24, 0.218, 0.182))?
-                    .with_surface_detail(SurfaceDetail::WeatheredStone),
+                rock.with_surface_detail(SurfaceDetail::WeatheredStone),
             ));
         }
         Ok(Self {

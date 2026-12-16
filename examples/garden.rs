@@ -1,6 +1,7 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
+//! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;
 #[path = "garden_sim/bench.rs"]
@@ -11,6 +12,12 @@ pub mod devtools;
 pub mod flora;
 #[path = "garden_sim/horizon.rs"]
 pub mod horizon;
+#[cfg(any(
+    feature = "ibl",
+    all(feature = "textured-geometry", feature = "texture-rgba8")
+))]
+#[path = "shared/outdoors.rs"]
+pub mod outdoors;
 #[path = "atom_sim/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -90,7 +97,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             scale: 2,
-            lights: 0,
+            lights: if cfg!(feature = "showcase") { 512 } else { 0 },
             cascades: 4,
             shadow_size: 2048,
             warmup: 30,
@@ -341,6 +348,27 @@ impl GardenDemo {
             opts.lights,
             opts.clustered.then_some(opts.cluster_triangles),
         )?;
+        #[cfg(feature = "ibl")]
+        outdoors::skylight(
+            &mut pipeline,
+            &queue,
+            world.sun.direction,
+            world.sun.sky,
+            world.sun.ground,
+        )?;
+        #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+        outdoors::relief::install(&mut pipeline, &queue, 512, |u, v| {
+            use outdoors::relief::{Sample, noise};
+            let grain = noise(u, v, 197);
+            let moss = ((noise(u, v, 7) + 0.32 * noise(u, v, 45) + 0.21 * grain - 0.81) * 5.)
+                .clamp(0., 1.);
+            Sample {
+                color: Vec3::new(1., 0.89, 0.76).lerp(Vec3::new(0.28, 0.98, 0.39), moss)
+                    * (0.64 + grain * 0.36),
+                height: grain * 1.15 + moss * 0.57,
+                roughness: 0.61 + 0.37 * moss,
+            }
+        })?;
         let dt_bridge = devtools::GardenDevtools::start(opts.port, opts.headless);
         let paused = opts.frozen;
         let altitude = opts.altitude;
@@ -579,6 +607,12 @@ impl GardenDemo {
             );
             return Ok(extract_ms);
         }
+        #[cfg(feature = "ibl")]
+        self.pipeline.renderer.environment.set_orientation(
+            &self.queue,
+            world::SUN_AZIMUTH - self.world.sun_azimuth,
+            1.,
+        );
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.skip_cpu_instances = true;
         self.view.cluster_group =

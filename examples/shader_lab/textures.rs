@@ -114,7 +114,7 @@ pub mod generated {
     ) -> Result<vela::texture::MaterialTable> {
         use vela::texture::{AlphaMode, MaterialTable, PbrMaterial, pack_orm};
         let area = SIDE * SIDE;
-        let mut color = vec![[0u8; 4]; 3 * area];
+        let mut color = vec![[0u8; 4]; 4 * area];
         let mut data = vec![[0u8; 4]; 2 * area];
         let mut ao = Vec::with_capacity(area);
         let mut rough = Vec::with_capacity(area);
@@ -141,6 +141,17 @@ pub mod generated {
                 (lava * 255.) as u8,
                 (lava * 138.) as u8,
                 (lava * 58.) as u8,
+                255,
+            ];
+            // The dark side of the sky sphere is lit by emission, not the sun.
+            let ribbon = v - 0.51 + (u * TAU).sin() * 0.105 + height * 0.24;
+            let dust = (-ribbon.abs() * 12.).exp() * (0.48 + height).max(0.);
+            let star = noise(u * SIDE as f32, v * SIDE as f32, SIDE as i32);
+            let sparkle = ((star - 0.998) * 110000.).max(0.);
+            color[3 * area + i] = [
+                (8. + dust * 64. + sparkle) as u8,
+                (12. + dust * 43. + sparkle) as u8,
+                (28. + dust * 118. + sparkle) as u8,
                 255,
             ];
             let slope = |h: f32| (128. + (height - h) * 850.) as u8;
@@ -195,6 +206,15 @@ pub mod generated {
                     opacity: 0.75,
                     ..ring
                 },
+                PbrMaterial {
+                    emissive_map: Some(3),
+                    ..Default::default()
+                },
+                PbrMaterial {
+                    base_map: Some(0),
+                    normal_map: Some(0),
+                    ..Default::default()
+                },
             ],
         );
         table.normal = Some(linear.clone());
@@ -202,6 +222,14 @@ pub mod generated {
         table.emissive = Some(maps);
         if let Some(mesh) = gallery.scene.get_mut::<Mesh>(gallery.planet) {
             mesh.material_id = Some(0);
+        }
+        if let Some(mesh) = gallery.scene.get_mut::<Mesh>(gallery.sky) {
+            mesh.material_id = Some(3);
+        }
+        for moon in &gallery.moons {
+            if let Some(mesh) = gallery.scene.get_mut::<Mesh>(moon.id) {
+                mesh.material_id = Some(4);
+            }
         }
         for (i, &id) in gallery.rings.iter().enumerate() {
             if let Some(mesh) = gallery.scene.get_mut::<Mesh>(id) {

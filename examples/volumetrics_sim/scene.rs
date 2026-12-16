@@ -11,6 +11,9 @@ use vela::{
     prelude::*,
 };
 
+pub const SUN: Vec3 = Vec3::new(-0.72, 0.32, -0.58);
+pub const SKY: Vec3 = Vec3::new(0.16, 0.29, 0.53);
+pub const EARTH: Vec3 = Vec3::new(0.08, 0.065, 0.055);
 pub const PRESET_COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +82,7 @@ pub fn apply_preset(settings: &mut LightingSettings, preset_idx: usize, droplet_
     settings.csm.distribution_ratio = 2.6;
     settings.csm.cascade_count = 4;
     settings.exposure = 1.05;
+    settings.surface_grain = 0.72;
 
     match idx {
         0 => {
@@ -124,7 +128,7 @@ pub fn apply_preset(settings: &mut LightingSettings, preset_idx: usize, droplet_
             };
         }
         _ => {
-            settings.fog = FogSettings::dual_layer_valley(0.016, 1.6, 0.095, droplet_um);
+            settings.fog = FogSettings::dual_layer_valley(0.007, 1.1, 0.16, droplet_um);
             settings.god_rays = GodRayConfig {
                 intensity: 0.85,
                 max_distance: 135.0,
@@ -147,6 +151,9 @@ pub fn apply_preset(settings: &mut LightingSettings, preset_idx: usize, droplet_
             };
         }
     }
+    settings.fog.inscatter_color = Vec3::new(0.086, 0.18, 0.31);
+    settings.fog.sun_inscatter_intensity *= 0.36;
+    settings.fog.sun_angular_radius = 0.012;
 }
 
 /// Build the sunlit stone-arch canyon & mist valley scene.
@@ -162,31 +169,67 @@ pub fn build_world() -> Result<VolumetricWorld> {
         .id();
 
     // Low-angle golden sun streaming diagonally through the stone colonnade for vivid shafts.
-    let sun_dir = Vec3::new(-0.62, 0.34, -0.71).normalize();
+    let sun_dir = SUN.normalize();
     let sun = scene
         .add("sun")
         .at(sun_dir.x * 80.0, sun_dir.y * 80.0, sun_dir.z * 80.0)
-        .with(DirectionalLight::new(Vec3::new(1.0, 0.86, 0.68), 5.2).with_source_radius(0.005115))
+        .with(DirectionalLight::new(Vec3::new(1.0, 0.63, 0.32), 4.3).with_source_radius(0.005115))
         .id();
-    scene.add("hemi").with(HemisphereLight::new(
-        Vec3::new(0.30, 0.44, 0.68),
-        Vec3::new(0.12, 0.10, 0.08),
-        1.0,
-    ));
+    scene
+        .add("hemi")
+        .with(HemisphereLight::new(SKY, EARTH, 1.0));
 
-    // Ground basin + distant canyon ridge slabs.
+    // Ground basin and distant canyon walls.
     let floor_geo = Geometry::box_geometry(280.0, 1.0, 280.0)?;
-    let floor_mat = Material {
-        color: Vec3::new(0.24, 0.27, 0.22),
-        roughness: 0.92,
-        ..Default::default()
+    #[cfg(not(all(feature = "textured-geometry", feature = "texture-rgba8")))]
+    let floor = Mesh::new(
+        floor_geo,
+        Material {
+            color: Vec3::new(0.065, 0.126, 0.15),
+            roughness: 0.31,
+            ..Default::default()
+        },
+    );
+    #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
+    let floor = {
+        let uvs = floor_geo
+            .vertices()
+            .iter()
+            .map(|v| [v.position[0] / 3.5, -v.position[2] / 3.5])
+            .collect();
+        Mesh::new(
+            floor_geo.with_uvs(uvs)?,
+            Material {
+                roughness: 1.,
+                ..Default::default()
+            },
+        )
+        .with_material_id(0)
     };
     scene
         .add("basin_floor")
         .at(0.0, -0.5, -40.0)
-        .with(Mesh::new(floor_geo, floor_mat).as_static());
+        .with(floor.as_static());
 
-    let ridge_geo = Geometry::box_geometry(36.0, 28.0, 14.0)?;
+    // Broken sandstone skyline. A tapered radial profile keeps the foot buried
+    // even on the tallest instance and closes the summit at v = 1.
+    let cliff = |u: f32, v: f32| {
+        let a = u * std::f32::consts::TAU;
+        let (s, c) = a.sin_cos();
+        let folds = (a * 7. + v).sin() + 0.53 * (a * 17. - 2. * v).cos() + 0.21 * (a * 31.).sin();
+        let radius = (1. - v.powi(3)).max(0.).sqrt() * (1. - 0.36 * v + folds * 0.13);
+        Vec3::new(
+            27. * c * radius,
+            v * 42. - 23. + 5. * folds * radius,
+            16. * s * radius,
+        )
+    };
+    let ridge_geo = Geometry::surface(112, 20, |u, v| {
+        let point = cliff(u, v);
+        let tangent = cliff(u + 0.001, v) - cliff(u - 0.001, v);
+        let up = cliff(u, v + 0.001) - cliff(u, v - 0.001);
+        Vertex::new(point, up.cross(tangent).normalize_or(Vec3::Y))
+    })?;
     let ridge_mat = Material {
         color: Vec3::new(0.30, 0.28, 0.25),
         roughness: 0.88,
@@ -210,11 +253,19 @@ pub fn build_world() -> Result<VolumetricWorld> {
     }
 
     // Colonnade pillars + cross-lintels generating strong crepuscular shadow shafts.
-    let pillar_geo = Geometry::box_geometry(1.6, 13.5, 1.6)?;
+    let pillar_geo = Geometry::cylinder_geometry(0.73, 0.96, 13.5, 16)?;
+    let collar = Geometry::cylinder_geometry(1.04, 1.04, 0.24, 32)?;
+    let plinth = Geometry::box_geometry(2.35, 0.82, 2.35)?;
+    let bronze = Material {
+        color: Vec3::new(0.87, 0.47, 0.15),
+        metalness: 0.88,
+        roughness: 0.24,
+        ..Default::default()
+    };
     let lintel_geo = Geometry::box_geometry(2.0, 1.2, 6.2)?;
     let arch_geo = Geometry::box_geometry(16.0, 1.6, 2.2)?;
     let stone_mat = Material {
-        color: Vec3::new(0.56, 0.52, 0.46),
+        color: Vec3::new(0.26, 0.27, 0.29),
         roughness: 0.78,
         ..Default::default()
     };
@@ -225,7 +276,23 @@ pub fn build_world() -> Result<VolumetricWorld> {
             scene
                 .add(format!("pillar_{row}_{side}"))
                 .at(x, 6.75, z)
-                .with(Mesh::new(pillar_geo.clone(), stone_mat).as_static());
+                .with(
+                    Mesh::new(pillar_geo.clone(), stone_mat)
+                        .with_surface_detail(SurfaceDetail::WeatheredStone)
+                        .as_static(),
+                );
+            for y in [0.41, 13.09] {
+                scene
+                    .add("capital")
+                    .at(x, y, z)
+                    .with(Mesh::new(plinth.clone(), stone_mat).as_static());
+            }
+            for y in [0.96, 1.34, 12.19, 12.55] {
+                scene
+                    .add("gilt collar")
+                    .at(x, y, z)
+                    .with(Mesh::new(collar.clone(), bronze).as_static());
+            }
             if row < 7 {
                 scene
                     .add(format!("lintel_{row}_{side}"))
@@ -255,14 +322,38 @@ pub fn build_world() -> Result<VolumetricWorld> {
                 ..Default::default()
             },
         ));
-    let orb_geo = Geometry::sphere_geometry(1.5, 24, 16)?;
+    // Two inclined meridians frame the solar relic without blocking the aisle.
+    let meridian = Geometry::surface(128, 10, |u, v| {
+        let (s, c) = (std::f32::consts::TAU * u).sin_cos();
+        let (z, r) = (std::f32::consts::TAU * v).sin_cos();
+        let radial = Vec3::new(c, s, 0.);
+        let n = radial * r + Vec3::Z * z;
+        Vertex::new(radial * 2.38 + n * 0.078, n)
+    })?;
+    for angle in [-0.76, 0.76] {
+        scene
+            .add("solar meridian")
+            .at(0., 10.6, -24.)
+            .rotate(Quat::from_rotation_z(0.52) * Quat::from_rotation_y(angle))
+            .with(
+                Mesh::new(
+                    meridian.clone(),
+                    Material {
+                        emissive: Vec3::new(2.1, 0.65, 0.07),
+                        ..bronze
+                    },
+                )
+                .as_static(),
+            );
+    }
+    let orb_geo = Geometry::sphere_geometry(1.5, 64, 32)?;
     scene.add("hero_orb").at(0.0, 10.6, -24.0).with(Mesh::new(
         orb_geo.clone(),
         Material {
             color: Vec3::new(0.85, 0.72, 0.48),
             metalness: 0.85,
-            roughness: 0.22,
-            ..Default::default()
+            roughness: 0.16,
+            emissive: Vec3::new(0.76, 0.18, 0.018),
         },
     ));
 
@@ -314,9 +405,9 @@ pub fn build_world() -> Result<VolumetricWorld> {
     .enumerate()
     {
         let mut lfv = match shape_id {
-            0 => LocalFogVolume::sphere_quadratic(0.11, Vec3::new(0.84, 0.90, 1.0)),
-            1 => LocalFogVolume::sphere_gaussian(0.14, Vec3::new(0.95, 0.88, 0.78)),
-            _ => LocalFogVolume::box_height(0.12, 1.4, Vec3::new(0.76, 0.88, 0.98)),
+            0 => LocalFogVolume::sphere_quadratic(0.052, Vec3::new(0.84, 0.90, 1.0)),
+            1 => LocalFogVolume::sphere_gaussian(0.063, Vec3::new(0.95, 0.88, 0.78)),
+            _ => LocalFogVolume::box_height(0.041, 1.4, Vec3::new(0.76, 0.88, 0.98)),
         };
         lfv.height_density = if shape_id == 0 {
             0.04
@@ -324,7 +415,7 @@ pub fn build_world() -> Result<VolumetricWorld> {
             lfv.height_density
         };
         lfv.emissive = if idx == 2 {
-            Vec3::new(0.05, 0.08, 0.12)
+            Vec3::new(0.006, 0.012, 0.025)
         } else {
             Vec3::ZERO
         };

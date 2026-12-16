@@ -1,0 +1,316 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 13973,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.666,
+        "cpu_ms_p95": 0.833,
+        "fading_meshes": 1938,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edge_aa": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 13.527,
+        "frame_ms_p95": 14.418,
+        "frames": 24,
+        "geometry": {
+          "evicted_groups": 0,
+          "gpu_ms_p50": 7.055,
+          "gpu_ms_p95": 7.886,
+          "peak_resident_bytes": 4135612,
+          "stream_budget_kb": 4096,
+          "stream_cap_mb": 96,
+          "streamed_bytes": 0
+        },
+        "gpu_ms_p50": {
+          "contact": 0.287,
+          "god_rays": 1.139,
+          "gtao": 2.021,
+          "light_grid": null,
+          "lighting": 3.99,
+          "occlusion_early": 0.238,
+          "occlusion_late": 0.052,
+          "prepass": 6.182,
+          "prepass_late": 0.494,
+          "pyramid": 0.095,
+          "shadows": 9.136,
+          "tonemap": 3.938,
+          "total": 23.976
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 1234,
+        "movable_updates": [
+          24,
+          24,
+          13,
+          12
+        ],
+        "occlusion_stats": {
+          "candidates": 24741,
+          "early_drawn": 11274,
+          "late_drawn": 4,
+          "skipped": 13466
+        },
+        "shadow_ms_mean": 10.261,
+        "shadow_ms_p95": 9.98,
+        "stages_mask": 767,
+        "static_rebuilds": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "total_meshes": 68691,
+        "triangles": 4403438,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 102832,
+        "visible_meshes": 16957,
+        "wall_fps": 70.3,
+        "warmup": 8
+      }
+    ],
+    "micro": null,
+    "shaders": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "33472228c198f8bba6afebe93458779bee515a9abce27c628ea493a550df4486",
+    "commit_short": "3347222",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "shaders": {
+    "frames": 60,
+    "ibl_64_128_p50_ms": 16.01375,
+    "orm_512_p50_us": {
+      "iterator": 16.208000000000002,
+      "pack_orm": 16.375
+    },
+    "rows": [
+      {
+        "p50_ms": 0.818375,
+        "p95_ms": 2.216875,
+        "pipeline": "Built-in scene.glsl"
+      },
+      {
+        "p50_ms": 0.7395,
+        "p95_ms": 0.789125,
+        "pipeline": "Textured atmosphere"
+      },
+      {
+        "p50_ms": 1.0727499999999999,
+        "p95_ms": 1.168,
+        "pipeline": "Standard PBR maps"
+      },
+      {
+        "p50_ms": 0.770875,
+        "p95_ms": 1.055792,
+        "pipeline": "Runtime GLSL #version 450"
+      },
+      {
+        "p50_ms": 0.7601669999999999,
+        "p95_ms": 0.9195829999999999,
+        "pipeline": "Runtime TSL NodeMaterial"
+      },
+      {
+        "p50_ms": 5.7036679999999995,
+        "p95_ms": 7.302542,
+        "pipeline": "Lit PBR (sum of GPU stages)"
+      },
+      {
+        "p50_ms": 2.6982500000000003,
+        "p95_ms": 3.282625,
+        "pipeline": "Lit PBR frame (sync wall)"
+      }
+    ],
+    "timing": "GPU timestamp except sync wall rows"
+  },
+  "terrain_shadows": {
+    "build_ms": 52.416,
+    "cluster_micro": [],
+    "cluster_triangles": 128,
+    "clusters": 1024,
+    "dag_groups": 241,
+    "modes": [
+      {
+        "clusters_total": 1024,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.059,
+        "cpu_ms_p95": 0.075,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": true,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 3.533,
+        "frame_ms_p95": 4.79,
+        "frames": 40,
+        "gpu_ms_p50": {
+          "contact": 0.642,
+          "gtao": 0.966,
+          "lighting": 2.96,
+          "occlusion_early": 0.046,
+          "occlusion_late": 0.022,
+          "prepass": 0.229,
+          "prepass_late": 0.013,
+          "pyramid": 0.078,
+          "shadows": 0.113,
+          "tonemap": null,
+          "total": 2.052
+        },
+        "in_frustum_tris": 0,
+        "label": "custom",
+        "occlusion_stats": {
+          "candidates": 273,
+          "early_drawn": 247,
+          "late_drawn": 2,
+          "skipped": 22
+        },
+        "ranges": 0,
+        "wall_fps": 272.4,
+        "warmup": 12
+      }
+    ],
+    "shadows": true,
+    "triangles": 131072
+  },
+  "volumetrics": {
+    "gpu_presets": [
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.232,
+        "frame_ms_p50": 3.861,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "0: Baseline (No Volumetrics)",
+        "lighting_ms": 2.833,
+        "stages_mask": 127,
+        "total_ms": 3.044,
+        "visible_fog_volumes": 0,
+        "wall_fps": 260.3
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.18,
+        "frame_ms_p50": 2.951,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "1: Koschmieder + SkyDissolve",
+        "lighting_ms": null,
+        "stages_mask": 255,
+        "total_ms": 1.574,
+        "visible_fog_volumes": 0,
+        "wall_fps": 334.4
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.174,
+        "frame_ms_p50": 2.989,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "2: DualHeight + Mie23",
+        "lighting_ms": 1.714,
+        "stages_mask": 255,
+        "total_ms": 1.581,
+        "visible_fog_volumes": 0,
+        "wall_fps": 321.2
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.187,
+        "frame_ms_p50": 3.108,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "3: Analytic Local Fog",
+        "lighting_ms": 1.85,
+        "stages_mask": 511,
+        "total_ms": 1.515,
+        "visible_fog_volumes": 6,
+        "wall_fps": 310.1
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.191,
+        "frame_ms_p50": 4.803,
+        "froxel_fog_ms": null,
+        "god_rays_ms": 2.57,
+        "label": "4: CSM God-Rays + JBU",
+        "lighting_ms": 3.741,
+        "stages_mask": 767,
+        "total_ms": 5.481,
+        "visible_fog_volumes": 0,
+        "wall_fps": 203.7
+      },
+      {
+        "active_froxels": 230400,
+        "cpu_ms_p50": 0.193,
+        "frame_ms_p50": 3.156,
+        "froxel_fog_ms": 0.763,
+        "god_rays_ms": null,
+        "label": "5: 3D Froxel + Far Handoff",
+        "lighting_ms": 2.131,
+        "stages_mask": 1535,
+        "total_ms": 2.523,
+        "visible_fog_volumes": 6,
+        "wall_fps": 308.4
+      },
+      {
+        "active_froxels": 230400,
+        "cpu_ms_p50": 0.205,
+        "frame_ms_p50": 3.25,
+        "froxel_fog_ms": 0.767,
+        "god_rays_ms": 0.063,
+        "label": "6: All 5 Combined",
+        "lighting_ms": null,
+        "stages_mask": 2047,
+        "total_ms": 2.686,
+        "visible_fog_volumes": 6,
+        "wall_fps": 297.9
+      }
+    ],
+    "simd_micro": {
+      "froxel_integrate_scalar_ms": 2.04,
+      "froxel_integrate_simd_ms": 1.577,
+      "froxel_integrate_speedup": 1.29,
+      "height_fog_scalar_ms": 41.876,
+      "height_fog_simd_ms": 26.806,
+      "height_fog_speedup": 1.56,
+      "isa": "ARM64 NEON",
+      "lfv_cull_scalar_ms": 0.082,
+      "lfv_cull_simd_ms": 0.045,
+      "lfv_cull_speedup": 1.83,
+      "lfv_dedup_hits": 338,
+      "transcendentals_scalar_ms": 2.878,
+      "transcendentals_simd_ms": 1.091,
+      "transcendentals_speedup": 2.64
+    }
+  }
+}

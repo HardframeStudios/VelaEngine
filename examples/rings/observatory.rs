@@ -1,11 +1,12 @@
 use super::{
-    COUNT, HEIGHT, WIDTH,
+    HEIGHT, TEXTURES, WIDTH,
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
-use std::{f32::consts::TAU, fmt::Write};
+use std::fmt::Write;
 use vela::{
     asset::residency::ResidencyManager,
+    diagnostics::FrameTimes,
     gpu::wgpu as w,
     hud::Hud,
     prelude::*,
@@ -17,6 +18,7 @@ pub struct Observatory {
     pub group: w::BindGroup,
     pub uniform: w::Buffer,
     pub hud: Hud,
+    pub frames: FrameTimes<60>,
     pub text: String,
 }
 
@@ -87,13 +89,14 @@ impl Observatory {
             ],
         });
         let mut hud = Hud::with_depth_format(device, format, None);
-        hud.glyphs.reserve(600);
+        hud.glyphs.reserve(160);
         Ok(Self {
             pipeline,
             group,
             uniform,
             hud,
-            text: String::with_capacity(96),
+            frames: FrameTimes::default(),
+            text: String::with_capacity(192),
         })
     }
 
@@ -111,7 +114,7 @@ impl Observatory {
             list.far,
         ];
         let light = SUN.normalize().extend(flight.seconds as f32).to_array();
-        let mode = [GM, f32::from(flight.velocity), f32::from(flight.hud), 0.];
+        let mode = [GM, f32::from(flight.velocity), 0., 0.];
         manager.queue.write_buffer(
             &self.uniform,
             0,
@@ -122,110 +125,36 @@ impl Observatory {
         if !flight.hud {
             return Ok(());
         }
-        let white = [228, 240, 255, 255];
-        let cyan = [55, 209, 239, 255];
-        let gold = [255, 155, 56, 255];
-        let gray = [115, 151, 178, 255];
-        let bg = [1, 3, 6, 223];
-        // Mission insignia, a tilted orbit and its primary.
-        for i in 0..96 {
-            let (s, c) = (i as f32 * TAU / 96.).sin_cos();
-            hud.rect([72. + 32. * c, 64. + 9. * s - 11. * c, 2., 2.], gold);
-            hud.rect([72. + 19. * c, 64. + 19. * s, 2., 2.], white);
-        }
-        hud.text([122., 42.], 3., white, "SATURN");
-        hud.text([123., 77.], 1.5, cyan, "VELA / RING SURVEY");
-        let name = ["01   ORBITAL SURVEY", "02   RING SKIMMER"][flight.camera];
-        hud.text([1256., 45.], 2., white, name);
         let text = &mut self.text;
         text.clear();
-        let seconds = flight.seconds as u64;
-        write!(
-            text,
-            "T+ {:02}:{:02}:{:02}  ",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )?;
-        if flight.paused {
-            text.push_str("PAUSED");
+        let timing = self.frames.summary();
+        if timing.samples == 0 {
+            text.push_str("FPS --     FRAME -- MS");
         } else {
-            write!(text, "{:>4} X", flight.rate)?;
+            write!(
+                text,
+                "FPS {:>4.0}   FRAME {:>5.2} MS",
+                timing.fps, timing.mean_ms
+            )?;
         }
-        hud.text([1256., 75.], 2., gold, text);
-        // Circular test orbit at the probe's cylindrical radius. Not the
-        // velocity of the art-directed camera itself.
-        let r = list.eye.x.hypot(list.eye.z);
-        let speed = (GM / r).sqrt();
-        hud.rect([44., 760., 466., 98.], bg);
-        hud.rect([44., 760., 3., 98.], gold);
-        hud.text([65., 777.], 1.5, gold, "KEPLER  /  CIRCULAR REFERENCE");
-        text.clear();
-        write!(
-            text,
-            "{:>6.2} KM/S   {:>5.2} H",
-            speed * 1000.,
-            TAU * r / speed / 3600.
-        )?;
-        hud.text([64., 802.], 2., white, text);
-        text.clear();
-        write!(text, "R = {:.0} KM  /  V = SQRT(GM/R)", r * 1000.)?;
-        hud.text([65., 832.], 1.5, gray, text);
-        hud.rect([1090., 760., 466., 98.], bg);
-        hud.rect([1553., 760., 3., 98.], cyan);
-        let stats = manager.stats;
-        text.clear();
-        write!(
-            text,
-            "{COUNT} ICE / {:4} IN VIEW / {:4} GPU",
-            list.visible.len(),
-            stats.resident
-        )?;
-        hud.text([1110., 777.], 1.5, white, text);
+        let view = list.stats;
         let pages = &manager.pages;
-        for (y, key, used, max) in [
-            (804., "CPU", pages.stats.bytes as u64, pages.budget as u64),
-            (
-                830.,
-                "GPU",
-                stats.texture_bytes,
-                manager.budget.texture_bytes,
-            ),
-        ] {
-            text.clear();
-            write!(text, "{key} {:>4}/{:>4} KIB", used / 1024, max / 1024)?;
-            hud.text([1110., y], 1.5, gray, text);
-            hud.rect([1328., y + 2., 204., 7.], [9, 21, 28, 255]);
-            hud.rect(
-                [1328., y + 2., 204. * used as f32 / max.max(1) as f32, 7.],
-                cyan,
-            );
-        }
-        if flight.velocity {
-            hud.rect([570., 760., 460., 98.], bg);
-            hud.text([591., 777.], 1.5, white, "ORBITAL SPEED   /   KM/S");
-            // Same three linear RGB stops as velocityMap in saturn.glsl.
-            for i in 0..104 {
-                let t = i as f32 / 103.;
-                let rgb = Vec3::new(9., 38., 242.)
-                    .lerp(Vec3::new(4., 242., 214.), (2. * t).min(1.))
-                    .lerp(Vec3::new(255., 66., 10.), (2. * t - 1.).max(0.));
-                hud.rect(
-                    [592. + 4. * i as f32, 804., 4., 10.],
-                    [rgb.x as u8, rgb.y as u8, rgb.z as u8, 255],
-                );
-            }
-            hud.text(
-                [592., 830.],
-                1.5,
-                gray,
-                "16.5           18.5           20.5",
-            );
-        } else {
-            hud.rect([597., 796., 406., 62.], bg);
-            hud.text([616., 809.], 1.5, white, "K  VELOCITY MAP    1/2  CAMERA");
-            hud.text([616., 833.], 1.5, gray, "ICE SIZE AND THICKNESS ENLARGED");
-        }
+        let stats = manager.stats;
+        write!(
+            text,
+            "\nVISIBLE  {:>5}/{}\nLOW LOD  {:>5}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
+            view.considered - view.culled,
+            view.considered,
+            view.simplified,
+            stats.resident,
+            pages.stats.bytes / 1024,
+            pages.budget / 1024,
+            stats.texture_bytes / 1024,
+            manager.budget.texture_bytes / 1024,
+        )?;
+        let columns = text.lines().map(str::len).max().unwrap_or_default();
+        hud.rect([16., 16., 24. + columns as f32 * 12., 116.], [1, 3, 6, 215]);
+        hud.text([28., 27.], 1.5, [220, 239, 255, 255], text);
         Ok(())
     }
 

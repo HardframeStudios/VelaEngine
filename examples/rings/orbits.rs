@@ -1,7 +1,7 @@
 //! Restricted two-body motion. Distance in Mm (1,000 km), time in seconds.
 //! Fragment size and inclination are enlarged for the fly-through; collisions,
 //! self-gravity, Saturn's J2 and moon resonances are not integrated.
-use super::{COUNT, Result};
+use super::{FRAGMENTS_PER_TEXTURE, OBJECTS, Result};
 use std::f32::consts::TAU;
 use vela::prelude::*;
 
@@ -63,30 +63,61 @@ pub fn fragment(segments: u32, rings: u32) -> Result<Geometry> {
 
 pub fn world() -> Result<(Scene, [Object; 2])> {
     let mut scene = Scene::new();
+    scene.reserve(OBJECTS + 4);
     let mesh = Mesh::new(fragment(9, 6)?, Vec3::new(0.76, 0.84, 0.95))
         .with_lod(fragment(5, 3)?, 0.15)?
         .with_shadows(false);
-    for id in 0..COUNT {
+    // Nearby shards share a texture, not a transform. Streaming selects the
+    // largest projected footprint in the group as the camera passes through.
+    for id in 0..OBJECTS {
+        let material = (id / FRAGMENTS_PER_TEXTURE) as u32;
         let rand = |k: u32| random(id as u32 * 16 + k);
-        let radius = if rand(1) < 0.56 {
-            92. + 25.5 * rand(2)
+        let band = random(material * 16 + 12);
+        let longitude = random(material * 16 + 13) * TAU;
+        let (radius, inclination, size, tint) = if band < 0.10 {
+            // Narrow strand of fine debris along the F ring.
+            (
+                140.05 + 0.37 * rand(2),
+                0.009,
+                0.05 + 0.2 * rand(9),
+                Vec3::ONE,
+            )
+        } else if band < 0.26 {
+            // Darker, tumbling boulders above and below the outer ring.
+            (
+                126. + 10.7 * rand(2),
+                0.024,
+                0.17 + 0.67 * rand(9).powi(4),
+                Vec3::new(0.42, 0.34, 0.27),
+            )
         } else {
-            122.3 + 14.4 * rand(2)
+            let radius = if band < 0.70 {
+                92. + 25.5 * rand(2)
+            } else {
+                122.3 + 14.4 * rand(2)
+            };
+            (
+                radius,
+                0.024,
+                0.065 + 0.58 * rand(9).powi(4),
+                mesh.material.color,
+            )
         };
         let node = rand(3) * TAU;
         let orbit = Orbit {
             radius,
             omega: (GM / radius.powi(3)).sqrt(),
-            phase: rand(4) * TAU,
-            plane: Quat::from_rotation_y(node) * Quat::from_rotation_x(0.024 * rand(5)),
+            phase: longitude - node + (rand(4) - 0.5) * 0.18,
+            plane: Quat::from_rotation_y(node) * Quat::from_rotation_x(inclination * rand(5)),
             spin: Vec3::new(rand(6), rand(7), rand(8)) * 0.0018,
         };
-        let size = 0.065 + 0.58 * rand(9).powi(4);
+        let mut fragment = mesh.clone().with_material_id(material);
+        fragment.material.color = tint;
         scene
             .add(format!("ice-{id}"))
             .scale(Vec3::new(0.7 + rand(10), 0.55 + rand(11) * 0.5, 1.) * size)
             .with(orbit)
-            .with(mesh.clone().with_material_id(id as u32));
+            .with(fragment);
     }
     scene
         .add("Sun")
@@ -155,7 +186,8 @@ impl Flight {
                 (
                     Vec3::new(
                         -49.,
-                        4.1 + 0.55 * (0.28 * clock).sin(),
+                        // Clear the inclined ring and the largest tumbling rocks.
+                        5.9 + 0.55 * (0.28 * clock).sin(),
                         (116. + 6. * (0.24 * clock).sin()) * self.zoom,
                     ),
                     Vec3::new(55., -3., 39.),

@@ -17,7 +17,7 @@ layout(std140,set=0,binding=0) uniform Camera {
     mat4 basis;
     vec4 optics;
     vec4 sunTime;
-    vec4 survey; // GM (Mm³/s²), velocity map, instruments, reserved
+    vec4 survey; // GM (Mm³/s²), velocity map, reserved, reserved
 } cam;
 layout(set=0,binding=1) uniform texture2D scene_depth;
 layout(set=0,binding=2) uniform texture2D ice;
@@ -170,10 +170,6 @@ void main() {
     float vignette = 1.0-0.25*dot(ndc,ndc);
     c *= vignette;
     c = c/(0.78+c*0.49);
-    if(cam.survey.z>0.5) {
-        // Feather the instrument backdrop over the sky, even at grazing angles.
-        c *= 1.0-0.89*(1.0-smoothstep(0.04,0.19,uv.y))*smoothstep(0.36,0.66,abs(ndc.x));
-    }
     color = vec4(c,1.0);
 }
 #endif

@@ -1,6 +1,6 @@
 //! Saturn ring survey. Run `cargo run --release --example large_world`.
 //! 1/2: cameras, A: automatic tour, arrows: orbit/zoom, +/-: time scale,
-//! K: velocity map, Space: pause, H: instruments, Esc: exit. `--frames N` keeps the headless
+//! K: velocity map, Space: pause, H: engine stats, Esc: exit. `--frames N` keeps the headless
 //! stress test; add `--output view.ppm` for a capture or `--window` for a window.
 #[path = "rings/observatory.rs"]
 pub mod observatory;
@@ -35,7 +35,9 @@ use vela::{
     texture::{Texture, TextureLayout},
 };
 
-pub const COUNT: usize = 4096;
+pub const TEXTURES: usize = 4096;
+pub const FRAGMENTS_PER_TEXTURE: usize = 6;
+pub const OBJECTS: usize = TEXTURES * FRAGMENTS_PER_TEXTURE;
 pub const WIDTH: u32 = 1600;
 pub const HEIGHT: u32 = 900;
 pub const LAYERS: u32 = 256;
@@ -68,11 +70,11 @@ impl Pack {
         let source = Arc::new(Source {
             file: File::open(&pack.0)?,
             path: pack.0.clone(),
-            len: (stride * COUNT) as u64,
+            len: (stride * TEXTURES) as u64,
         });
         let empty = Arc::new(Vec::default());
-        let mut images = Vec::with_capacity(COUNT);
-        for id in 0..COUNT {
+        let mut images = Vec::with_capacity(TEXTURES);
+        for id in 0..TEXTURES {
             // BC7 mode 6, equal endpoints, shared odd p-bits and zero indices.
             let seed = (id as u32).wrapping_mul(0x9e3779b9);
             let frost = 99 + (seed & 15);
@@ -145,13 +147,13 @@ impl DisplayArrays {
             )
         };
         let maps = [allocate(4)?, allocate(32)?];
-        let mut table = MaterialTable::new(maps[0].clone(), vec![PbrMaterial::default(); COUNT]);
+        let mut table = MaterialTable::new(maps[0].clone(), vec![PbrMaterial::default(); TEXTURES]);
         table.buckets[0] = Some(maps[1].clone());
         pipe.set_materials(table)?;
         Ok(Self {
             maps,
             layers: [0; 2],
-            packed: vec![[0; 8]; COUNT],
+            packed: vec![[0; 8]; TEXTURES],
         })
     }
     pub fn bind(
@@ -174,12 +176,15 @@ impl DisplayArrays {
                 continue;
             };
             let entry = &mut table.entries[id as usize];
+            if entry.base_map.is_some() {
+                continue;
+            }
             let Some(src) = manager.texture(&images[id as usize]) else {
                 continue;
             };
             let bucket = usize::from(src.texture.width() >= 32);
             let layer = self.layers[bucket];
-            if layer == LAYERS || entry.base_map.is_some() {
+            if layer == LAYERS {
                 continue;
             }
             let dst = &self.maps[bucket].texture;
@@ -380,8 +385,8 @@ impl Survey {
             pipe
         });
         let mut manager = ResidencyManager::new(&device, &queue, budget);
-        manager.entries.reserve(COUNT);
-        manager.order.reserve(COUNT);
+        manager.entries.reserve(TEXTURES);
+        manager.order.reserve(TEXTURES);
         manager.pages.budget = cpu;
         let display = DisplayArrays::new(&device, &mut pipe)?;
         let observatory = library
@@ -391,7 +396,7 @@ impl Survey {
         let inspector = Inspector::new(8);
         let server = web::listen_with_fallback(inspector.hub(), port)?;
         eprintln!(
-            "Live DevTools http://{}/ · {COUNT} ice fragments",
+            "Live DevTools http://{}/ · {OBJECTS} objects · {TEXTURES} streamed textures",
             server.addr
         );
         Ok(Self {
@@ -460,6 +465,9 @@ impl Survey {
         }
         let start = Instant::now();
         time.delta = start - *last;
+        if frame > 1 {
+            observatory.frames.record(time.delta);
+        }
         time.elapsed += time.delta;
         time.frame = frame;
         *last = start;
@@ -536,7 +544,10 @@ impl Survey {
             snap.sample.wall_ms = devtools::ms(time.delta);
             snap.sample.extract_ms = devtools::ms(extract);
             snap.sample.render_ms = devtools::ms(start.elapsed() - extract);
-            snap.metric("Assets", COUNT)
+            let visible = pipe.list.stats.considered - pipe.list.stats.culled;
+            snap.metric("Assets", TEXTURES)
+                .metric("Mesh objects", OBJECTS)
+                .metric("Visible objects", visible)
                 .metric("Visible rows", pipe.list.visible.len())
                 .metric("LOD simplified", pipe.list.stats.simplified)
                 .metric("Resident", stats.resident)
@@ -577,9 +588,8 @@ impl Survey {
             snap.pixels(devtools::Image::new(WIDTH, HEIGHT, rgb)?);
             inspector.recorder.publish(snap, flight.paused);
             println!(
-                "frame {frame}: camera {} visible {} LOD {} bound {:?} indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
+                "frame {frame}: camera {} visible {visible} LOD {} bound {:?} indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
                 active + 1,
-                pipe.list.visible.len(),
                 pipe.list.stats.simplified,
                 display.layers,
                 pipe.whole_batches.len()

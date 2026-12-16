@@ -1,0 +1,59 @@
+{
+  "metadata": {
+    "commit": "bef27350bf94475ae00547c733e95f88dcc0ea62e27c7af90146f7402f4c7d21",
+    "commit_short": "bef2735",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "shaders": {
+    "frames": 60,
+    "orm_512_p50_us": {
+      "iterator": 15.5,
+      "pack_orm": 16.125
+    },
+    "rows": [
+      {
+        "p50_ms": 1.8659169999999998,
+        "p95_ms": 1.901375,
+        "pipeline": "Built-in scene.glsl"
+      },
+      {
+        "p50_ms": 1.027458,
+        "p95_ms": 1.111334,
+        "pipeline": "Textured atmosphere"
+      },
+      {
+        "p50_ms": 1.045542,
+        "p95_ms": 1.426042,
+        "pipeline": "Standard PBR maps"
+      },
+      {
+        "p50_ms": 0.709458,
+        "p95_ms": 0.749709,
+        "pipeline": "Runtime GLSL #version 450"
+      },
+      {
+        "p50_ms": 0.695125,
+        "p95_ms": 0.712125,
+        "pipeline": "Runtime TSL NodeMaterial"
+      }
+    ],
+    "timing": "sync wall-clock"
+  }
+}

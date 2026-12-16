@@ -186,6 +186,9 @@ pub struct PageCache {
     pub budget: usize,
     pub stats: CpuStats,
     pub pages: HashMap<Key, Page>,
+    /// Newly completed reads are protected from competing cold misses until
+    /// first use or the next poll. They still count against the byte cap.
+    pub arrivals: Vec<Key>,
     pub lru: BTreeSet<(u64, Key)>,
     pub tick: u64,
     pub tx: mpsc::Sender<Completion>,
@@ -198,6 +201,7 @@ impl PageCache {
             budget,
             stats: CpuStats::default(),
             pages: HashMap::with_capacity(64),
+            arrivals: Vec::with_capacity(64),
             lru: BTreeSet::new(),
             tick: 0,
             tx,
@@ -217,6 +221,13 @@ impl PageCache {
         true
     }
     pub fn poll(&mut self) {
+        for key in self.arrivals.drain(..) {
+            if let Some(page) = self.pages.get(&key)
+                && page.data.is_some()
+            {
+                self.lru.insert((page.stamp, key));
+            }
+        }
         for (key, result) in self.rx.try_iter() {
             if let Some(page) = self.pages.get_mut(&key) {
                 self.stats.pending -= 1;
@@ -224,19 +235,22 @@ impl PageCache {
                 page.data = Some(result);
                 self.tick += 1;
                 page.stamp = self.tick;
-                self.lru.insert((self.tick, key));
+                if self.stats.bytes > self.budget {
+                    self.lru.insert((self.tick, key));
+                } else {
+                    self.arrivals.push(key);
+                }
             }
         }
         self.trim(0);
     }
-    /// Return a contiguous block-aligned window or enqueue a single flight. Pages
-    /// never cross the requested suffix, even on the first low-resolution preview.
-    pub fn window(
-        &mut self,
+    /// Resolve the same key for non-blocking probes and queued reads.
+    pub fn window_key(
+        &self,
         source: &Arc<Source>,
         range: std::ops::Range<usize>,
         offset: usize,
-    ) -> io::Result<Option<&[u8]>> {
+    ) -> io::Result<Option<Key>> {
         let size = self.budget.min(64 << 10) & !15;
         if size == 0 {
             return Ok(None);
@@ -246,7 +260,19 @@ impl PageCache {
         }
         let start = range.start + offset / size * size;
         let len = (range.end - start).min(size);
-        let key = (Arc::as_ptr(source).addr(), start, len);
+        Ok(Some((Arc::as_ptr(source).addr(), start, len)))
+    }
+    /// Return a contiguous block-aligned window or enqueue a single flight. Pages
+    /// never cross the requested suffix, even on the first low-resolution preview.
+    pub fn window(
+        &mut self,
+        source: &Arc<Source>,
+        range: std::ops::Range<usize>,
+        offset: usize,
+    ) -> io::Result<Option<&[u8]>> {
+        let Some(key @ (_, start, len)) = self.window_key(source, range.clone(), offset)? else {
+            return Ok(None);
+        };
         if !self.pages.contains_key(&key) {
             if self.stats.pending >= 64 || !self.trim(len) {
                 return Ok(None);
@@ -284,10 +310,10 @@ impl PageCache {
             self.lru.remove(&(page.stamp, key));
             self.tick += 1;
             page.stamp = self.tick;
-            self.lru.insert((page.stamp, key));
         }
+        self.lru.insert((page.stamp, key));
         self.stats.hits += 1;
         let bytes = result.as_ref().map_err(|e| io::Error::from(e.kind()))?;
-        Ok(Some(&bytes[offset % size..]))
+        Ok(Some(&bytes[range.start + offset - start..]))
     }
 }

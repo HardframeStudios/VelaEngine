@@ -3,7 +3,7 @@ layout(std140,set=0,binding=0) uniform Camera {
     mat4 basis;
     vec4 optics;
     vec4 sunTime;
-    vec4 survey; // GM, velocity mode, start of fine population, viewport height
+    vec4 survey; // GM, velocity mode, instances per page, viewport height
 } cam;
 #if defined(ENTRY_vertex) || defined(ENTRY_classify)
 const float TAU = 6.28318530718;
@@ -14,48 +14,36 @@ uint scramble(uint n) {
 }
 float unit(uint n) { return float(n >> 8u) * (1.0 / 16777216.0); }
 float phase(float r) { return cam.sunTime.w * sqrt(cam.survey.x / (r*r*r)); }
-// Both stages reconstruct the same body from its ID. The ID is local for
-// fine fragments, but the seed is global and remains fixed across window shifts.
+// Compute and vertex both fetch the same physical record. No orbital
+// parameters are synthesized from draw IDs, including the microscope view.
+layout(std430,set=0,binding=4) readonly buffer Orbits { uvec2 orbits[]; };
 struct Body { vec3 local; float size; uint seed; float phi; float radius; float stripes; uint sector; };
 Body orbitBody(uint id) {
     vec3 eye = cam.basis[3].xyz;
-    uint seed = scramble(id);
-    float r, phi, size, height;
-    uint sector;
-    if (id < uint(cam.survey.z)) {
-        float u = unit(seed);
-        // Dense B ring, split A ring, tenuous C ring and a narrow F strand.
-        if (id < 311296u) { r = mix(92.0,117.58,u); size = 0.196; }
-        else if (id < 475136u) { r = mix(122.17,136.44,u); r += step(133.42,r)*0.34; size = 0.159; }
-        else if (id < 516096u) { r = mix(74.7,92.0,u); size = 0.115; }
-        else { r = mix(140.05,140.42,u); size = 0.105; }
-        float longitude = unit(scramble(seed+1u));
-        uint band = id<311296u ? 0u : (id<475136u ? 1u : (id<516096u ? 2u : 3u));
-        sector = 128u*band+uint(longitude*128.0);
-        phi = TAU * longitude + phase(r);
+    uvec2 record = orbits[id];
+    uint seed = scramble(record.x ^ scramble(record.y));
+    float r = float(record.x & 0x7fffffu) / 25600.0;
+    float longitude = float(record.y & 0xffffffu) / 16777216.0;
+    float phi = TAU * longitude + phase(r);
+    float height, size;
+    uint sector = uint(longitude*128.0);
+    if ((record.x & 0x800000u)==0u) {
+        uint band = r<92.0 ? 2u : (r<120.0 ? 0u : (r<138.0 ? 1u : 3u));
+        size = band==0u ? 0.196 : (band==1u ? 0.159 : (band==2u ? 0.115 : 0.105));
+        sector += band*128u;
         height = size * 2.58;
     } else {
-        // A moving window into a global co-orbiting polar lattice. Hash the
-        // wrapped cell, never its screen position. Rows shear at their own
-        // Kepler rate; cells enter at zero scale beyond the visible patch.
-        uint i = id - uint(cam.survey.z);
-        int row = int(length(eye.xz)*25.0) + int(i >> 9u) - 256;
-        float orbit = phase((float(row)+0.5)*0.04);
-        int column = int(floor((atan(eye.x,eye.z)-orbit)*(16384.0/TAU))) + int(i & 511u)-256;
-        sector = 512u+uint(column & 16383)/128u;
-        seed = scramble(0x80000000u | (uint(row)*16384u + uint(column & 16383)));
-        r = (float(row)+unit(seed))*0.04;
-        phi = TAU*(float(column & 16383)+unit(scramble(seed+1u)))/16384.0 + orbit;
-        float d = length(vec2(float(int(i >> 9u)-256),float(int(i & 511u)-256)));
+        sector += 512u;
+        float angle = fract((phi-atan(eye.x,eye.z))/TAU+0.5)-0.5;
+        float d = length(vec2((r-length(eye.xz))*25.0,angle*16384.0));
         size = 0.017 * (1.0-smoothstep(168.0,254.0,d)) * (1.0-smoothstep(6.0,12.0,eye.y));
         if (r<74.7 || (r>117.58 && r<122.17) || (r>133.42 && r<133.76) || (r>136.78 && (r<140.05 || r>140.42))) size = 0.0;
         height = 0.96;
     }
-    uint a = scramble(seed+2u), b = scramble(seed+3u);
-    vec3 center = vec3(sin(phi)*r, (unit(a)-0.5)*height, cos(phi)*r);
+    vec3 center = vec3(sin(phi)*r, (float(record.x >> 24u)/255.0-0.5)*height, cos(phi)*r);
     float stripes = 0.82 + 0.12*sin(2.4*r+sin(7.0*r)) + 0.08*cos(18.0*r);
     if ((r>98.0 && r<99.5) || (r>124.6 && r<128.2)) stripes *= 0.60;
-    size *= stripes * (0.57 + 0.93*unit(b));
+    size *= stripes * (0.57 + 0.93*float(record.y >> 24u)/255.0);
     vec3 local = transpose(mat3(cam.basis)) * (center-eye);
     return Body(local,size,seed,phi,r,stripes,sector);
 }
@@ -65,8 +53,11 @@ layout(local_size_x=128,local_size_y=1,local_size_z=1) in;
 layout(std430,set=0,binding=1) buffer Draws { uint commands[]; };
 layout(std430,set=0,binding=2) buffer Ids { uvec2 visible[]; };
 layout(std430,set=0,binding=3) readonly buffer Materials { uvec4 records[]; };
+layout(std430,set=0,binding=5) readonly buffer Pages { uint pages[]; };
 void main() {
-    uint id = gl_GlobalInvocationID.x;
+    uint i = gl_GlobalInvocationID.x;
+    uint width = uint(cam.survey.z);
+    uint id = pages[i/width]*width + i%width;
     Body body = orbitBody(id);
     float z = -body.local.z;
     float radius = 2.8*body.size;

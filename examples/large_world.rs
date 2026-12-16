@@ -4,6 +4,9 @@
 //! `--frames N` runs headless unless `--window` is set. Use `--paused --no-hud`
 //! for fixed-camera streaming comparisons and `--output view.ppm` to capture.
 //! `--cpu`, `--gpu` (texture cap including display), `--upload` take bytes.
+//! `--instances` caps GPU orbital storage in bytes (8 KiB per cell).
+#[path = "rings/catalog.rs"]
+pub mod catalog;
 #[path = "rings/debris.rs"]
 pub mod debris;
 #[path = "rings/display.rs"]
@@ -17,6 +20,7 @@ pub mod readback;
 #[path = "rings/window.rs"]
 pub mod window;
 use anyhow::{Context, Result, ensure};
+use catalog::{Catalog, PAGE_BYTES, SLOTS};
 use display::DisplayArrays;
 use observatory::Observatory;
 use orbits::{Flight, RATE, world};
@@ -31,6 +35,7 @@ use vela::{
     asset::{
         ImageHeader,
         cache::SharedImage,
+        instances::InstanceStream,
         ranges::Source,
         residency::{ResidencyManager, ResourceBudget},
         visibility::projected,
@@ -54,7 +59,7 @@ impl Drop for Pack {
     }
 }
 impl Pack {
-    pub fn create() -> Result<(Self, Vec<Arc<SharedImage>>)> {
+    pub fn create(device: &w::Device, slots: u32) -> Result<WorldAssets> {
         let path = std::env::temp_dir().join(format!("vela-world-{}.bin", std::process::id()));
         let mut file = BufWriter::with_capacity(256 << 10, File::create_new(&path)?);
         let pack = Self(path);
@@ -75,7 +80,7 @@ impl Pack {
         let source = Arc::new(Source {
             file: File::open(&pack.0)?,
             path: pack.0.clone(),
-            len: (stride * TEXTURES) as u64,
+            len: (stride * TEXTURES + catalog::PACK_BYTES) as u64,
         });
         let empty = Arc::new(Vec::default());
         let mut images = Vec::with_capacity(TEXTURES);
@@ -129,12 +134,31 @@ impl Pack {
                     .collect(),
             }));
         }
+        let catalog = Catalog::bake(&mut file, stride * TEXTURES)?;
         file.flush()?;
-        Ok((pack, images))
+        ensure!(
+            file.get_ref().metadata()?.len() == source.len,
+            "orbital pack size mismatch"
+        );
+        let stream = InstanceStream::new(device, source, PAGE_BYTES, slots)?;
+        Ok(WorldAssets {
+            pack,
+            images,
+            catalog,
+            stream,
+        })
     }
 }
 
+pub struct WorldAssets {
+    pub images: Vec<Arc<SharedImage>>,
+    pub catalog: Catalog,
+    pub stream: InstanceStream,
+    pub pack: Pack,
+}
+
 pub struct Options {
+    pub slots: u32,
     pub frames: u64,
     pub window: bool,
     pub output: Option<String>,
@@ -165,11 +189,12 @@ impl Options {
         let mut args = std::env::args().skip(1);
         let mut frames = u64::MAX;
         let mut port = None;
-        let mut cpu = 256 << 10;
+        let mut cpu = 1 << 20;
+        let mut slots = SLOTS;
         let mut budget = ResourceBudget {
             geometry_bytes: 256 << 10,
             texture_bytes: 512 << 10,
-            upload_bytes_per_frame: 64 << 10,
+            upload_bytes_per_frame: 512 << 10,
         };
         while let Some(flag) = args.next() {
             match flag.as_str() {
@@ -207,34 +232,39 @@ impl Options {
                 }
                 "--zoom" => flight.zoom = value.parse()?,
                 "--azimuth" => flight.azimuth = value.parse()?,
+                "--elevation" => flight.elevation = value.parse()?,
                 "--frames" => frames = value.parse()?,
                 "--port" => port = Some(value.parse()?),
                 "--cpu" => cpu = value.parse()?,
+                "--instances" => slots = (value.parse::<usize>()? / PAGE_BYTES).min(SLOTS),
                 "--gpu" => budget.texture_bytes = value.parse()?,
                 "--upload" => budget.upload_bytes_per_frame = value.parse()?,
                 _ => anyhow::bail!("unknown option {flag}"),
             }
         }
         ensure!(
-            cpu >= 16 && budget.upload_bytes_per_frame >= 16,
-            "need at least one block"
+            cpu >= catalog::MESH_BYTES && slots > 0 && budget.upload_bytes_per_frame >= 16,
+            "need at least 6144 CPU page bytes, 8192 GPU instance bytes and one upload block"
         );
         if output.is_some() && frames == u64::MAX {
             // An implicit still waits through the cold start, without moving
             // the requested camera. Explicit frame counts expose the load-in.
             flight.paused = true;
-            frames = 80;
+            frames = 120;
         }
         ensure!(frames > 0, "--frames must be positive");
         ensure!(
-            (0.025..=1.9).contains(&flight.zoom) && flight.azimuth.is_finite(),
-            "need --zoom 0.025..1.9 and finite --azimuth (radians)"
+            (0.025..=1.9).contains(&flight.zoom)
+                && flight.azimuth.is_finite()
+                && flight.elevation.is_finite(),
+            "need --zoom 0.025..1.9 and finite --azimuth/--elevation (radians)"
         );
-        if flight.zoom != 1. || flight.azimuth != 0. {
+        if flight.zoom != 1. || flight.azimuth != 0. || flight.elevation != 0. {
             flight.navigate(0., 0., 0.);
         }
         Ok(Self {
             frames,
+            slots: slots as u32,
             window: window.unwrap_or(frames == u64::MAX),
             output,
             port,
@@ -253,8 +283,7 @@ pub struct Survey {
     pub pipe: LightingPipeline,
     pub manager: ResidencyManager,
     pub display: DisplayArrays,
-    pub images: Vec<Arc<SharedImage>>,
-    pub pack: Pack,
+    pub assets: WorldAssets,
     pub scene: Scene,
     pub cameras: [Object; 2],
     pub next: RenderList,
@@ -319,10 +348,17 @@ impl Survey {
         manager.order.reserve(TEXTURES);
         manager.pages.budget = cpu;
         let display = DisplayArrays::new(&mut manager, &mut pipe)?;
+        let assets = Pack::create(&device, opts.slots)?;
         let observatory = library.scope(|| {
-            Observatory::new(&device, format, pipe.renderer.depth_view(), &view, &pipe)
+            Observatory::new(
+                &device,
+                format,
+                pipe.renderer.depth_view(),
+                &view,
+                &pipe,
+                &assets.stream,
+            )
         })?;
-        let (pack, images) = Pack::create()?;
         let (scene, cameras) = world()?;
         let inspector = Inspector::new(8);
         let server = web::listen_with_fallback(inspector.hub(), port)?;
@@ -338,8 +374,7 @@ impl Survey {
             manager,
             display,
             observatory,
-            pack,
-            images,
+            assets,
             scene,
             cameras,
             next: RenderList::new(),
@@ -361,7 +396,13 @@ impl Survey {
             manager,
             display,
             observatory,
-            images,
+            assets:
+                WorldAssets {
+                    images,
+                    stream,
+                    catalog,
+                    ..
+                },
             scene,
             cameras,
             next,
@@ -411,17 +452,23 @@ impl Survey {
         let prefetch = flight.update(scene, *cameras, if advance { dt } else { 0. }, cut)?;
         let active = flight.camera;
         let camera = cameras[active];
+        manager.begin_frame(&mut gpu::lock_scene(&pipe.scene_gpu).pool);
+        catalog.select(scene, camera, flight.seconds as f32, stream, manager)?;
         if prefetch {
             next.capture(scene, cameras[1 - active], WIDTH, HEIGHT)?;
         }
         pipe.capture_view(scene, camera, view)?;
         let stats = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-            manager.begin_frame(&mut gpu.pool);
             let ready = manager.prepare_meshes(
                 &mut gpu.pool,
                 pipe.list.batches().iter().map(|b| &b.geometry),
             )?;
+            manager.stream_instances(
+                stream,
+                budget.upload_bytes_per_frame - budget.upload_bytes_per_frame / 4,
+            )?;
+            observatory.debris.bind_pages(&manager.queue, stream);
             observatory.debris.request(manager, images)?;
             projected(&pipe.list, HEIGHT, |row, pixels| {
                 if let Some(id) = pipe.list.table.kind_of(row).key.material_id {
@@ -453,7 +500,7 @@ impl Survey {
             pages.bytes <= cpu
                 && stats.texture_bytes <= budget.texture_bytes
                 && stats.geometry_bytes <= budget.geometry_bytes
-                && stats.texture_uploaded + stats.geometry_uploaded
+                && stats.texture_uploaded + stats.geometry_uploaded + stats.instance_uploaded
                     <= budget.upload_bytes_per_frame,
             "budget exceeded"
         );
@@ -479,8 +526,19 @@ impl Survey {
             snap.sample.render_ms = devtools::ms(start.elapsed() - extract);
             let visible = pipe.list.stats.considered - pipe.list.stats.culled;
             snap.metric("Assets", TEXTURES)
-                .metric("Debris candidates", observatory.debris.count)
+                .metric("Debris candidates", observatory.debris.classified)
                 .metric("Debris drawn", observatory.debris.drawn)
+                .metric(
+                    "Catalog bodies",
+                    OBJECTS + (catalog::MAIN_PAGES + catalog::FINE_PAGES) * catalog::PER_PAGE,
+                )
+                .metric("Instance pages requested", stream.requested)
+                .metric("Instance pages admitted", stream.order.len())
+                .metric("Instance pages active", stream.active.len())
+                .metric("Instance bytes", stream.slots.len() * PAGE_BYTES)
+                .metric("Instance cap", stream.buffer.size())
+                .metric("Instance evictions", stream.evictions)
+                .metric("Instance uploads", stats.instance_uploaded)
                 .metric("Mesh objects", OBJECTS)
                 .metric("Visible objects", visible)
                 .metric("Visible rows", pipe.list.visible.len())
@@ -508,7 +566,7 @@ impl Survey {
                 .metric("Geometry bytes", stats.geometry_bytes)
                 .metric(
                     "Upload bytes",
-                    stats.geometry_uploaded + stats.texture_uploaded,
+                    stats.geometry_uploaded + stats.texture_uploaded + stats.instance_uploaded,
                 )
                 .metric("Bound tiles", display.layers.iter().sum::<u32>())
                 .metric("Denied", stats.denied)
@@ -533,10 +591,13 @@ impl Survey {
             snap.pixels(devtools::Image::new(WIDTH, HEIGHT, rgb)?);
             inspector.recorder.publish(snap, flight.paused);
             println!(
-                "frame {frame}: camera {} visible {visible} debris {}/{} LOD {} bound {:?} copies {} display {} B indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
+                "frame {frame}: camera {} visible {visible} debris {}/{} pages {}/{} replacements {} LOD {} bound {:?} copies {} display {} B indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
                 active + 1,
                 observatory.debris.drawn,
-                observatory.debris.count,
+                observatory.debris.classified,
+                stream.active.len(),
+                stream.requested,
+                stream.evictions,
                 pipe.list.stats.simplified,
                 display.layers,
                 display.copies,

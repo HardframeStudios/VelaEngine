@@ -10,6 +10,8 @@ use glam::{Quat, Vec3};
 
 #[cfg(feature = "asset-cache")]
 pub mod cache;
+#[cfg(feature = "range-streaming")]
+pub mod instances;
 #[cfg(feature = "async-asset")]
 pub mod loader;
 #[cfg(feature = "range-streaming")]

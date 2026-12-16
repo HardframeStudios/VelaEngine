@@ -1,0 +1,201 @@
+//! Fixed-size instance pages in an immutable file. CPU reads share the mip LRU;
+//! the storage buffer is a bounded cache, not a copy of the entire instance set.
+use super::{ranges::Source, residency::ResidencyManager};
+use std::{cmp::Reverse, collections::HashMap, io, sync::Arc};
+use wgpu as w;
+
+pub struct Slot {
+    pub index: u32,
+    pub written: usize,
+    pub last_seen: u64,
+}
+
+pub struct InstanceStream {
+    pub source: Arc<Source>,
+    pub page_bytes: usize,
+    pub buffer: w::Buffer,
+    pub slots: HashMap<usize, Slot>,
+    pub free: Vec<u32>,
+    pub requests: HashMap<usize, u32>,
+    /// Unique pages demanded before applying the GPU capacity limit.
+    pub requested: usize,
+    pub order: Vec<(Reverse<u32>, usize)>,
+    pub victims: Vec<(Reverse<u64>, usize)>,
+    /// Physical page indices for this view. Partial and cold pages never appear.
+    pub active: Vec<u32>,
+    pub evictions: u64,
+}
+
+impl InstanceStream {
+    pub fn new(
+        device: &w::Device,
+        source: Arc<Source>,
+        page_bytes: usize,
+        capacity: u32,
+    ) -> io::Result<Self> {
+        let size = (page_bytes as u64)
+            .checked_mul(u64::from(capacity))
+            .filter(|&n| {
+                n > 0
+                    && n <= device.limits().max_storage_buffer_binding_size
+                    && n <= device.limits().max_buffer_size
+                    && page_bytes.is_multiple_of(4)
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let buffer = device.create_buffer(&w::BufferDescriptor {
+            label: Some("streamed instances"),
+            size,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let n = capacity as usize;
+        Ok(Self {
+            source,
+            page_bytes,
+            buffer,
+            slots: HashMap::with_capacity(n),
+            free: (0..capacity).rev().collect(),
+            requests: HashMap::with_capacity(n),
+            requested: 0,
+            order: Vec::with_capacity(n),
+            victims: Vec::with_capacity(n),
+            active: Vec::with_capacity(n),
+            evictions: 0,
+        })
+    }
+
+    /// Absolute byte offset. Multiple observers share the highest priority.
+    pub fn request(&mut self, offset: usize, priority: u32) -> io::Result<()> {
+        if offset
+            .checked_add(self.page_bytes)
+            .is_none_or(|end| end as u64 > self.source.len)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let p = self.requests.entry(offset).or_default();
+        *p = (*p).max(priority);
+        Ok(())
+    }
+}
+
+impl ResidencyManager {
+    /// Call after mesh admission and before `update`. The caller can reserve a
+    /// fraction of the remaining frame for textures by lowering `allowance`.
+    pub fn stream_instances(
+        &mut self,
+        stream: &mut InstanceStream,
+        allowance: u64,
+    ) -> io::Result<()> {
+        let InstanceStream {
+            source,
+            page_bytes,
+            buffer,
+            slots,
+            free,
+            requests,
+            requested,
+            order,
+            victims,
+            active,
+            evictions,
+        } = stream;
+        let size = *page_bytes;
+        let limit = self
+            .budget
+            .upload_bytes_per_frame
+            .saturating_sub(self.stats.geometry_uploaded)
+            .saturating_sub(self.stats.instance_uploaded)
+            .min(allowance);
+        let mut remaining = limit;
+        active.clear();
+        order.clear();
+        *requested = requests.len();
+        order.reserve(*requested);
+        order.extend(
+            requests
+                .drain()
+                .map(|(offset, priority)| (Reverse(priority), offset)),
+        );
+        order.sort_unstable();
+        order.truncate(free.len() + slots.len());
+        for &(_, offset) in order.iter() {
+            if let Some(slot) = slots.get_mut(&offset) {
+                slot.last_seen = self.frame;
+            }
+        }
+        victims.clear();
+        // Consume existing windows first: a burst of cold misses must not evict
+        // the reads that just completed. Then queue a bounded read-ahead batch.
+        let window = self.pages.budget.min(64 << 10) & !15;
+        if window == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut queued = 0;
+        let batch = (self.pages.budget / size.min(window) / 2)
+            .clamp(1, 32)
+            .min(limit.div_ceil(size as u64) as usize);
+        for &(_, offset) in order.iter() {
+            let written = slots.get(&offset).map_or(0, |s| s.written);
+            if written == size || remaining < 4 {
+                continue;
+            }
+            let Some(key) = self
+                .pages
+                .window_key(source, offset..offset + size, written)?
+            else {
+                continue;
+            };
+            if !self.pages.pages.contains_key(&key) {
+                continue;
+            }
+            let Some(bytes) = self.pages.window(source, offset..offset + size, written)? else {
+                continue;
+            };
+            if !slots.contains_key(&offset) {
+                if free.is_empty() {
+                    if victims.is_empty() {
+                        victims.extend(
+                            slots
+                                .iter()
+                                .filter(|(_, s)| s.last_seen != self.frame)
+                                .map(|(&k, s)| (Reverse(s.last_seen), k)),
+                        );
+                        victims.sort_unstable();
+                    }
+                    let (_, key) = victims.pop().ok_or(io::ErrorKind::InvalidData)?;
+                    free.push(slots.remove(&key).ok_or(io::ErrorKind::InvalidData)?.index);
+                    *evictions += 1;
+                }
+                slots.insert(
+                    offset,
+                    Slot {
+                        index: free.pop().ok_or(io::ErrorKind::InvalidData)?,
+                        written: 0,
+                        last_seen: self.frame,
+                    },
+                );
+            }
+            let slot = slots.get_mut(&offset).ok_or(io::ErrorKind::InvalidData)?;
+            let len = (bytes.len() as u64).min(remaining) & !3;
+            self.queue.write_buffer(
+                buffer,
+                u64::from(slot.index) * size as u64 + written as u64,
+                &bytes[..len as usize],
+            );
+            slot.written += len as usize;
+            remaining -= len;
+        }
+        for &(_, offset) in order.iter() {
+            let written = slots.get(&offset).map_or(0, |s| s.written);
+            if written == size {
+                active.push(slots[&offset].index);
+            } else if queued < batch {
+                let pending = self.pages.stats.pending;
+                self.pages.window(source, offset..offset + size, written)?;
+                queued += self.pages.stats.pending - pending;
+            }
+        }
+        self.stats.instance_uploaded += limit - remaining;
+        Ok(())
+    }
+}

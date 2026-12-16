@@ -331,6 +331,10 @@ fn indexed_tail_and_bounded_pages() -> anyhow::Result<()> {
             let completion = pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
             pages.tx.send(completion)?;
             pages.poll();
+            // A competing instance read cannot steal the new page before
+            // its consumer gets a turn in this frame.
+            assert!(pages.window(source, 40..56, 0)?.is_none());
+            assert_eq!(pages.stats.pending, 0);
             assert_eq!(
                 pages.window(source, 104..152, offset)?,
                 Some([42u8; 16].as_slice())
@@ -394,5 +398,73 @@ fn projected_lod_and_mip_hysteresis() -> anyhow::Result<()> {
     sizes.clear();
     visibility::projected(&list, 200, |_, p| sizes.push(p));
     assert_eq!(sizes, [20; 5]);
+    Ok(())
+}
+
+#[cfg(feature = "range-streaming")]
+#[test]
+fn instance_pages_are_atomic_and_reuse_slots() -> anyhow::Result<()> {
+    use instances::InstanceStream;
+    use ranges::Source;
+    use residency::{ResidencyManager, ResourceBudget};
+    use std::{fs, time::Duration};
+    use vela::gpu::{self, wgpu as w};
+    if vela::workers::global_pool().helper_count == 0 {
+        return Ok(());
+    }
+    let Ok(adapter) =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+    else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let path = std::env::temp_dir().join(format!("vela-instances-{}.bin", std::process::id()));
+    fs::write(&path, [3u8; 64])?;
+    let source = Arc::new(Source {
+        file: fs::File::open(&path)?,
+        path: path.clone(),
+        len: 64,
+    });
+    let mut stream = InstanceStream::new(&device, source, 32, 1)?;
+    let mut manager = ResidencyManager::new(
+        &device,
+        &queue,
+        ResourceBudget {
+            upload_bytes_per_frame: 24,
+            ..Default::default()
+        },
+    );
+    manager.pages.budget = 16;
+    let mut pool = gpu::GeometryPool::new(&device);
+    assert!(stream.request(33, 1).is_err());
+    for offset in [0, 32] {
+        for frame in 0..=3 {
+            manager.begin_frame(&mut pool);
+            manager.stats.geometry_uploaded = 8;
+            stream.request(offset, 9)?;
+            stream.request(offset, 1)?;
+            stream.request(32 - offset, 2)?;
+            manager.stream_instances(&mut stream, 32)?;
+            let stats = manager.update(&mut pool)?;
+            assert_eq!(
+                stats.instance_uploaded,
+                if matches!(frame, 1 | 2) { 16 } else { 0 }
+            );
+            assert_eq!(stream.active.len(), usize::from(frame >= 2));
+            assert_eq!(stream.order.len(), 1);
+            assert!(manager.pages.stats.bytes <= 16);
+            if frame < 2 {
+                assert_eq!(manager.pages.stats.pending, 1);
+                let done = manager.pages.rx.recv_timeout(Duration::from_secs(2))?;
+                manager.pages.tx.send(done)?;
+            } else {
+                assert_eq!(stream.slots[&offset].index, 0);
+            }
+            queue.submit([]);
+        }
+    }
+    assert_eq!(stream.evictions, 1);
+    assert_eq!(manager.pages.stats.read, 64);
+    fs::remove_file(path)?;
     Ok(())
 }

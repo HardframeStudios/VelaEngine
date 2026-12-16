@@ -35,6 +35,7 @@ pub struct ResourceStats {
     /// Includes partially uploaded allocations and old versions during replacement.
     pub texture_bytes: u64,
     pub geometry_uploaded: u64,
+    pub instance_uploaded: u64,
     pub texture_uploaded: u64,
     pub evicted: usize,
     pub pending: usize,
@@ -597,7 +598,8 @@ impl ResidencyManager {
         let budget = self
             .budget
             .upload_bytes_per_frame
-            .saturating_sub(self.stats.geometry_uploaded);
+            .saturating_sub(self.stats.geometry_uploaded)
+            .saturating_sub(self.stats.instance_uploaded);
         let mut remaining = budget;
         // Let first-time disk previews claim worker slots before refinements.
         #[cfg(feature = "range-streaming")]

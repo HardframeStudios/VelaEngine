@@ -1,6 +1,7 @@
 use super::{
     HEIGHT, TEXTURES, WIDTH,
-    debris::{self, Debris},
+    catalog::PER_PAGE,
+    debris::Debris,
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
@@ -31,6 +32,7 @@ impl Observatory {
         depth: &w::TextureView,
         ice: &w::TextureView,
         pipe: &vela::lighting::LightingPipeline,
+        stream: &vela::asset::instances::InstanceStream,
     ) -> Result<Self> {
         let contract = ShaderContract::new("ring observatory")
             .uniform(0, 0, "cam", StageMask::FRAGMENT, Some(112))
@@ -96,7 +98,7 @@ impl Observatory {
         Ok(Self {
             pipeline,
             group,
-            debris: Debris::new(device, format, depth, &uniform, pipe)?,
+            debris: Debris::new(device, format, depth, &uniform, pipe, stream)?,
             uniform,
             hud,
             frames: FrameTimes::default(),
@@ -118,11 +120,10 @@ impl Observatory {
             list.far,
         ];
         let light = SUN.normalize().extend(flight.seconds as f32).to_array();
-        self.debris.count = debris::MAIN + if w[1] < 12. { debris::FINE } else { 0 };
         let mode = [
             GM,
             f32::from(flight.velocity),
-            debris::MAIN as f32,
+            PER_PAGE as f32,
             HEIGHT as f32,
         ];
         manager.queue.write_buffer(
@@ -152,11 +153,12 @@ impl Observatory {
         let stats = manager.stats;
         write!(
             text,
-            "\nMESH VIS {:>5}/{}\nLOW LOD  {:>5}\nGPU INST {:>6}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
+            "\nMESH VIS {:>5}/{}\nLOW LOD  {:>5}\nGPU INST {:>6}/{}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
             view.considered - view.culled,
             view.considered,
             view.simplified,
             self.debris.drawn,
+            self.debris.classified,
             stats.resident,
             pages.stats.bytes / 1024,
             pages.budget / 1024,

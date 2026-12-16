@@ -64,11 +64,9 @@ pub fn fragment(seed: u32, segments: u32, rings: u32) -> Result<Geometry> {
     )?)
 }
 
-pub fn world() -> Result<(Scene, [Object; 2])> {
-    let mut scene = Scene::new();
-    scene.reserve(OBJECTS + 4);
+pub fn templates() -> Result<Vec<Mesh>> {
     // One different erosion model for each rock sharing a texture. The 13
-    // indexed templates fit together in one default 64 KiB upload frame.
+    // indexed templates together need less than 64 KiB of upload bandwidth.
     let distant = fragment(73, 5, 3)?;
     let mut shapes = Vec::with_capacity(FRAGMENTS_PER_TEXTURE);
     for i in 0..FRAGMENTS_PER_TEXTURE {
@@ -80,68 +78,13 @@ pub fn world() -> Result<(Scene, [Object; 2])> {
                 .with_shadows(false),
         );
     }
-    // Nearby shards share a texture, not a transform. Streaming selects the
-    // largest projected footprint in the group as the camera passes through.
-    for id in 0..OBJECTS {
-        let material = (id / FRAGMENTS_PER_TEXTURE) as u32;
-        let mesh = &shapes[(id + material as usize) % shapes.len()];
-        let rand = |k: u32| random(id as u32 * 16 + k);
-        let band = random(material * 16 + 12);
-        let longitude = random(material * 16 + 13) * TAU;
-        let (radius, inclination, size, tint) = if band < 0.10 {
-            // Narrow strand of fine debris along the F ring.
-            (
-                140.05 + 0.37 * rand(2),
-                0.009,
-                0.05 + 0.2 * rand(9),
-                Vec3::ONE,
-            )
-        } else if band < 0.26 {
-            // Darker, tumbling boulders above and below the outer ring.
-            (
-                126. + 10.7 * rand(2),
-                0.024,
-                0.13 + 0.49 * rand(9).powi(4),
-                Vec3::new(0.84, 0.75, 0.65),
-            )
-        } else {
-            let radius = if band < 0.70 {
-                92. + 25.5 * rand(2)
-            } else {
-                122.3 + 14.4 * rand(2)
-            };
-            (
-                radius,
-                0.024,
-                0.065 + 0.44 * rand(9).powi(4),
-                mesh.material.color,
-            )
-        };
-        let node = rand(3) * TAU;
-        let orbit = Orbit {
-            radius,
-            omega: (GM / radius.powi(3)).sqrt(),
-            phase: longitude - node + (rand(4) - 0.5) * 0.18,
-            plane: Quat::from_rotation_y(node) * Quat::from_rotation_x(inclination * rand(5)),
-            spin: Vec3::new(rand(6), rand(7), rand(8)) * 0.0018,
-        };
-        let mut fragment = mesh.clone().with_material_id(material);
-        let warm = 2. * rand(1) - 1.;
-        fragment.material.color =
-            tint * (0.62 + 0.44 * rand(0)) * Vec3::new(1. + 0.10 * warm, 1., 1. - 0.13 * warm);
-        fragment.material.roughness = 0.81 + 0.18 * rand(13);
-        scene
-            .add(format!("ice-{id}"))
-            .scale(
-                Vec3::new(
-                    0.7 + rand(10),
-                    0.55 + rand(11) * 0.5,
-                    0.73 + rand(14) * 0.54,
-                ) * size,
-            )
-            .with(orbit)
-            .with(fragment);
-    }
+    Ok(shapes)
+}
+
+/// Cold scene: neither transforms nor mesh instances exist until their page arrives.
+pub fn world() -> Result<(Scene, [Object; 2])> {
+    let mut scene = Scene::new();
+    scene.reserve(OBJECTS + 4);
     scene
         .add("Sun")
         .at(SUN.x, SUN.y, SUN.z)
@@ -154,7 +97,9 @@ pub fn world() -> Result<(Scene, [Object; 2])> {
     let cameras = ["Survey", "Ring plane"].map(|name| {
         scene
             .add(name)
-            .with(Camera::perspective(47., 0.05, 340.))
+            // Leave room behind the outer arc even when fitting a high tilt.
+            // CPU culling, GPU draws and compositing share this reverse-Z range.
+            .with(Camera::perspective(47., 0.05, 640.))
             .id()
     });
     Ok((scene, cameras))
@@ -201,15 +146,6 @@ impl Flight {
     ) -> Result<bool> {
         self.elapsed += dt;
         self.seconds += dt * f64::from(self.time_scale());
-        let t = self.seconds as f32;
-        if dt > 0. || self.elapsed == 0. {
-            scene.animate::<Orbit>(|_, transform, orbit| {
-                let (s, c) = (orbit.phase + t * orbit.omega).sin_cos();
-                transform.position =
-                    orbit.plane * Vec3::new(s * orbit.radius, 0., c * orbit.radius);
-                transform.rotation = Quat::from_scaled_axis(orbit.spin * (t + 2600.));
-            });
-        }
         let clock = self.orbit_time.unwrap_or(self.elapsed as f32);
         let orbit = Quat::from_rotation_y(self.azimuth + 0.42 * (0.085 * clock).sin());
         for (i, id) in cameras.into_iter().enumerate() {
@@ -248,7 +184,31 @@ impl Flight {
             let horizontal = Vec3::new(arm.x, 0., arm.z).normalize();
             let mut eye = focus + horizontal * (radius * tilt.cos());
             eye.y = (radius * tilt.sin()).max(1.25);
-            let aim = focus.lerp(aim, self.zoom.min(1.).powi(2));
+            let wide = ((self.zoom - 1.) / 0.9).clamp(0., 1.);
+            let wide = wide * wide * (3. - 2. * wide);
+            let aim = focus.lerp(aim, self.zoom.min(1.).powi(2)) * (1. - wide);
+            if wide > 0. {
+                // Fit the entire tilted disk, not just the planet. Maximize
+                // the four side-plane equations over a 142 Mm cylinder, with
+                // 5 Mm of vertical clearance and an 8% screen margin.
+                let mut rig = Transform::from_xyz(eye.x, eye.y, eye.z);
+                rig.look_at(Vec3::ZERO, Vec3::Y);
+                let basis = rig.rotation * Quat::from_rotation_z(roll);
+                let projection = scene
+                    .get::<Camera>(id)
+                    .ok_or(vela::view::ViewError::MissingCamera)?
+                    .projection_matrix(super::WIDTH as f32 / super::HEIGHT as f32)?;
+                let x = Vec3::X * projection.x_axis.x / 0.92;
+                let y = Vec3::Y * projection.y_axis.y / 0.92;
+                let fit = [x, -x, y, -y]
+                    .into_iter()
+                    .map(|axis| {
+                        let n = basis * (Vec3::Z + axis);
+                        142. * n.x.hypot(n.z) + 5. * n.y.abs()
+                    })
+                    .fold(eye.length(), f32::max);
+                eye = eye.lerp(eye.normalize() * fit, wide);
+            }
             let transform = scene.transform_mut(id)?;
             transform.position = orbit * eye;
             transform.look_at(orbit * aim, Vec3::Y);

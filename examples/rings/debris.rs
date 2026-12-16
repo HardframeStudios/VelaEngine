@@ -1,9 +1,10 @@
 //! GPU frustum and projected-size classification. Only compacted ID/tile pairs
 //! cross the compute/render boundary. All four indexed draws stay on device.
+use super::catalog::{PER_PAGE, SLOTS};
 use anyhow::{Context, Result};
 use std::sync::{Arc, mpsc};
 use vela::{
-    asset::{cache::SharedImage, residency::ResidencyManager},
+    asset::{cache::SharedImage, instances::InstanceStream, residency::ResidencyManager},
     gpu::wgpu::{self as w, util::DeviceExt},
     lighting::LightingPipeline,
     prelude::Geometry,
@@ -15,13 +16,12 @@ use vela::{
 pub const SECTORS: usize = 5 * 128;
 pub const ARG_BYTES: u64 = LODS.len() as u64 * 32;
 pub const FEEDBACK_BYTES: u64 = ARG_BYTES + SECTORS as u64 * 4;
-pub const MAIN: u32 = 524_288;
-pub const FINE: u32 = 512 * 512;
+pub const CAPACITY: u32 = (SLOTS * PER_PAGE) as u32;
 
 // (longitude segments, latitude segments, maximum compacted instances).
 // Dense close-ups can overflow a bin; descend a level instead of dropping IDs.
 pub const LODS: [(u32, u32, u32); 4] = [
-    (4, 2, MAIN + FINE),
+    (4, 2, CAPACITY),
     (7, 4, 65536),
     (14, 9, 8192),
     (40, 26, 1024),
@@ -38,10 +38,13 @@ pub struct Debris {
     pub indices: w::Buffer,
     pub depth: w::TextureView,
     pub count: u32,
+    pub page_table: w::Buffer,
+    pub previous: Vec<u32>,
     pub drawn: u32,
     pub pixels: [u32; SECTORS],
     pub staging: w::Buffer,
-    pub pending: bool,
+    pub pending: Option<u32>,
+    pub classified: u32,
     pub tx: mpsc::SyncSender<bool>,
     pub rx: mpsc::Receiver<bool>,
 }
@@ -53,6 +56,7 @@ impl Debris {
         depth: &w::TextureView,
         uniform: &w::Buffer,
         pipe: &LightingPipeline,
+        stream: &InstanceStream,
     ) -> Result<Self> {
         let mut indices = Vec::with_capacity(
             LODS.iter()
@@ -143,12 +147,20 @@ impl Debris {
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let page_table = device.create_buffer(&w::BufferDescriptor {
+            label: Some("active orbital pages"),
+            size: SLOTS as u64 * 4,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let (tx, rx) = mpsc::sync_channel(1);
         let contract = ShaderContract::new("ring classification")
             .uniform(0, 0, "cam", StageMask::COMPUTE, Some(112))
             .storage_atomic(0, 1, "commands", StageMask::COMPUTE)
             .storage_rw(0, 2, "visible", StageMask::COMPUTE, Some(8))
             .storage_ro(0, 3, "records", StageMask::COMPUTE, Some(16))
+            .storage_ro(0, 4, "orbits", StageMask::COMPUTE, Some(8))
+            .storage_ro(0, 5, "pages", StageMask::COMPUTE, Some(4))
             .compute_entry("classify", [128, 1, 1]);
         let compiled = shader::compile_glsl_str(include_str!("debris.glsl"), &[], contract)?;
         let module = shader::create_shader_module(device, &compiled, Some("ring classification"));
@@ -186,6 +198,14 @@ impl Debris {
                     binding: 3,
                     resource: pipe.materials.records.as_entire_binding(),
                 },
+                w::BindGroupEntry {
+                    binding: 4,
+                    resource: stream.buffer.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 5,
+                    resource: page_table.as_entire_binding(),
+                },
             ],
         });
         let contract = ShaderContract::new("ring particles")
@@ -212,6 +232,7 @@ impl Debris {
             .uniform(0, 0, "cam", StageMask::VERTEX_FRAGMENT, Some(112))
             .texture_2d(0, 1, "preview", StageMask::FRAGMENT, false)
             .texture_2d(0, 2, "detail", StageMask::FRAGMENT, false)
+            .storage_ro(0, 4, "orbits", StageMask::VERTEX, Some(8))
             .vertex_entry("vertex")
             .fragment_entry("fragment");
         let compiled = shader::compile_glsl_str(include_str!("debris.glsl"), &[], contract)?;
@@ -243,6 +264,10 @@ impl Debris {
                 w::BindGroupEntry {
                     binding: 2,
                     resource: w::BindingResource::TextureView(&detail),
+                },
+                w::BindGroupEntry {
+                    binding: 4,
+                    resource: stream.buffer.as_entire_binding(),
                 },
             ],
         });
@@ -302,14 +327,29 @@ impl Debris {
             group,
             indices,
             depth: depth.clone(),
-            count: MAIN,
+            count: 0,
+            page_table,
+            previous: Vec::with_capacity(SLOTS),
             drawn: 0,
             pixels: [0; SECTORS],
             staging,
-            pending: false,
+            pending: None,
+            classified: 0,
             tx,
             rx,
         })
+    }
+
+    pub fn bind_pages(&mut self, queue: &w::Queue, stream: &mut InstanceStream) {
+        // Priority changes must not cause page-table churn in a stationary set.
+        stream.active.sort_unstable();
+        self.count = (stream.active.len() * PER_PAGE) as u32;
+        if self.previous != stream.active {
+            if self.count != 0 {
+                queue.write_buffer(&self.page_table, 0, bytemuck::cast_slice(&stream.active));
+            }
+            self.previous.clone_from(&stream.active);
+        }
     }
 
     /// Reuse the last complete feedback while the next readback is in flight.
@@ -319,18 +359,19 @@ impl Debris {
         manager: &mut ResidencyManager,
         images: &[Arc<SharedImage>],
     ) -> Result<()> {
-        if let Ok(mapped) = self.rx.try_recv() {
-            self.pending = false;
-            if mapped {
-                {
-                    let bytes = self.staging.get_mapped_range(..)?;
-                    let words: &[u32] = bytemuck::cast_slice(&bytes);
-                    let (args, demand) = words.split_at(LODS.len() * 8);
-                    self.drawn = args.as_chunks::<8>().0.iter().map(|a| a[1]).sum();
-                    self.pixels.copy_from_slice(demand);
-                }
-                self.staging.unmap();
+        if let Ok(mapped) = self.rx.try_recv()
+            && let Some(count) = self.pending.take()
+            && mapped
+        {
+            self.classified = count;
+            {
+                let bytes = self.staging.get_mapped_range(..)?;
+                let words: &[u32] = bytemuck::cast_slice(&bytes);
+                let (args, demand) = words.split_at(LODS.len() * 8);
+                self.drawn = args.as_chunks::<8>().0.iter().map(|a| a[1]).sum();
+                self.pixels.copy_from_slice(demand);
             }
+            self.staging.unmap();
         }
         for (&diameter, image) in self.pixels.iter().zip(images) {
             if diameter != 0 {
@@ -349,19 +390,19 @@ impl Debris {
             encoder.clear_buffer(&self.commands, lod * 32 + 4, Some(4));
             encoder.clear_buffer(&self.commands, lod * 32 + 28, Some(4));
         }
-        {
+        if self.count != 0 {
             let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor::default());
             pass.set_pipeline(&self.classify);
             pass.set_bind_group(0, &self.compute_group, &[]);
             pass.dispatch_workgroups(self.count.div_ceil(128), 1, 1);
         }
-        if !self.pending {
+        if self.pending.is_none() {
             encoder.copy_buffer_to_buffer(&self.commands, 0, &self.staging, 0, FEEDBACK_BYTES);
             let tx = self.tx.clone();
             encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |result| {
                 let _ = tx.try_send(result.is_ok());
             });
-            self.pending = true;
+            self.pending = Some(self.count);
         }
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("ring particles"),

@@ -34,18 +34,7 @@ vec3 world_pos(vec3 local_p, Instance inst) {
     return vec3(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p));
 }
 
-#ifdef ENTRY_depth
-layout(location = 0) in vec3 i_p;
-layout(location = 2) in uint i_row;
-
-void main() {
-    Instance inst = instances[i_row & 0x03ffffffu];
-    gl_Position = frame.shadow * vec4(world_pos(i_p, inst), 1.0);
-}
-#endif
-
-#ifdef ENTRY_vertex
-#ifdef VELA_TEXTURES
+#if (defined(ENTRY_vertex) && defined(VELA_TEXTURES)) || (defined(ENTRY_depth) && defined(VELA_PBR))
 layout(location = 3) in vec2 i_uv;
 layout(location = 5) out vec2 v_uv;
 layout(location = 6) flat out uint v_map;
@@ -53,6 +42,22 @@ layout(std430, set = 1, binding = 2) readonly buffer MapsBuf {
     uint map_ids[];
 };
 #endif
+
+#ifdef ENTRY_depth
+layout(location = 0) in vec3 i_p;
+layout(location = 2) in uint i_row;
+
+void main() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    gl_Position = frame.shadow * vec4(world_pos(i_p, inst), 1.0);
+#ifdef VELA_PBR
+    v_uv = i_uv;
+    v_map = map_ids[i_row & 0x03ffffffu];
+#endif
+}
+#endif
+
+#ifdef ENTRY_vertex
 layout(location = 0) in vec3 i_p;
 layout(location = 1) in vec3 i_n;
 layout(location = 2) in uint i_row;
@@ -85,7 +90,7 @@ void main() {
 #endif
 
 #ifdef ENTRY_fragment
-#ifdef VELA_TEXTURES
+#if defined(VELA_TEXTURES) && !defined(VELA_PBR)
 layout(location = 5) in vec2 v_uv;
 layout(location = 6) flat in uint v_map;
 layout(set = 1, binding = 0) uniform texture2DArray base_maps;
@@ -125,7 +130,7 @@ float visibility(vec3 p, vec3 n, float nl) {
 
 void main() {
     vec3 base_color = v_base.rgb;
-#ifdef VELA_TEXTURES
+#if defined(VELA_TEXTURES) && !defined(VELA_PBR)
     // Sample before the LOD discard so derivatives are defined across the quad.
     vec3 uvw = vec3(v_uv, float(max(v_map, 1u) - 1u));
     vec3 texel = texture(sampler2DArray(base_maps, base_sampler), uvw).rgb;
@@ -136,7 +141,21 @@ void main() {
     float rough = abs(v_glow.w);
     vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
     vec3 front = normalize(v_n);
+#ifdef VELA_PBR
+    vec3 px = dFdx(v_p);
+    vec3 py = dFdy(v_p);
+    vec3 raw_ng = cross(px, py);
+    vec3 emission = v_glow.rgb;
+    float ao = 1.0;
+    vec2 dx = dFdx(v_uv);
+    vec2 dy = dFdy(v_uv);
+    SurfaceMaps mat = materials[v_map];
+    vec4 color = base_sample(mat.layers.x, dx, dy);
+    float opacity = coverage_alpha(mat, color.a);
+    base_color *= color.rgb;
+#else
     vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p));
+#endif
     // Same complementary ranks as the lighting visibility prepass.
     uint split = (v_draw >> 26u) & 31u;
     if (split != 0u) {
@@ -148,6 +167,18 @@ void main() {
     }
     vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
     bool flip = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
+#ifdef VELA_PBR
+    front = mapped_normal(mat, front, px, py, dx, dy);
+    if (mat.layers.z != 0u) {
+        vec3 orm = textureGrad(sampler2DArray(orm_maps, base_sampler), vec3(v_uv, float(mat.layers.z - 1u)), dx, dy).rgb;
+        ao = mix(1.0, orm.r, mat.factors.y);
+        rough = clamp(rough * orm.g, 0.08, 1.0);
+        metal = clamp(metal * orm.b, 0.0, 1.0);
+    }
+    if (mat.layers.w != 0u) {
+        emission *= textureGrad(sampler2DArray(emissive_maps, base_sampler), vec3(v_uv, float(mat.layers.w - 1u)), dx, dy).rgb;
+    }
+#endif
     vec3 n = flip ? -front : front;
     vec3 l = frame.sun.xyz;
     vec3 h = normalize(v + l);
@@ -170,6 +201,10 @@ void main() {
     vec3 hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     vec3 hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, specular_sky_weight(n.y, r_dir.y, rough));
     vec3 ambient = hemi_diff * energy.diffuse + hemi_spec * energy.specular;
+#ifdef VELA_PBR
+    o_color = vec4(tonemap(emission + ambient * ao + direct), opacity);
+#else
     o_color = vec4(tonemap(v_glow.rgb + ambient + direct), 1.0);
+#endif
 }
 #endif

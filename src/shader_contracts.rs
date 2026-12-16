@@ -42,6 +42,29 @@ pub fn scene_textured_contract() -> ShaderContract {
         )
 }
 
+#[cfg(feature = "pbr")]
+pub fn scene_pbr_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    let mut contract = scene_textured_contract()
+        .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
+        .fragment_entry("coverage");
+    contract.name = "scene_pbr".into();
+    for (binding, name) in [(4, "normal_maps"), (5, "orm_maps"), (6, "emissive_maps")] {
+        contract.bindings.push(BindingSpec {
+            group: 1,
+            binding,
+            name: name.into(),
+            visibility: StageMask::FRAGMENT,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D2Array,
+                sample: SampleKind::Float { filterable: true },
+                multisampled: false,
+            },
+        });
+    }
+    contract
+}
+
 /// Contract for `src/shaders/instance_scatter.glsl` (`scatter` compute pass).
 pub fn instance_scatter_contract() -> ShaderContract {
     ShaderContract::new("instance_scatter")
@@ -124,6 +147,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         scene_contract(),
         #[cfg(feature = "textures")]
         scene_textured_contract(),
+        #[cfg(feature = "pbr")]
+        scene_pbr_contract(),
         instance_scatter_contract(),
         cloud_compute_contract(),
         cloud_render_contract(),

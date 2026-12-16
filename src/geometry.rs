@@ -575,6 +575,10 @@ pub struct Mesh {
     /// Zero-based layer in the textured renderer's base color array.
     #[cfg(feature = "textures")]
     pub base_map: Option<u32>,
+    /// Zero-based entry in the forward PBR material table. Takes precedence
+    /// over `base_map` in that renderer only. Invalid IDs use scalar shading.
+    #[cfg(feature = "pbr")]
+    pub material_id: Option<u32>,
     pub surface_detail: SurfaceDetail,
     pub layers: u32,
     pub geometry: Geometry,
@@ -607,6 +611,8 @@ impl Mesh {
             surface_detail: SurfaceDetail::Standard,
             #[cfg(feature = "textures")]
             base_map: None,
+            #[cfg(feature = "pbr")]
+            material_id: None,
             layers: 1,
             levels: None,
             cast_shadows: true,
@@ -621,6 +627,11 @@ impl Mesh {
     #[cfg(feature = "textures")]
     pub fn with_base_map(mut self, layer: u32) -> Self {
         self.base_map = Some(layer);
+        self
+    }
+    #[cfg(feature = "pbr")]
+    pub fn with_material_id(mut self, id: u32) -> Self {
+        self.material_id = Some(id);
         self
     }
     /// Mark this mesh as a static shadow caster for cached static shadow maps.

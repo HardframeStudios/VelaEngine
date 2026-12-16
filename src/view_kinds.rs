@@ -26,6 +26,8 @@ use std::{
 pub struct KindKey {
     #[cfg(feature = "textures")]
     pub base_map: Option<u32>,
+    #[cfg(feature = "pbr")]
+    pub material_id: Option<u32>,
     pub geometry: usize,
     /// Address of the level list, zero without levels.
     pub levels: usize,
@@ -41,6 +43,8 @@ impl KindKey {
         Self {
             #[cfg(feature = "textures")]
             base_map: mesh.base_map,
+            #[cfg(feature = "pbr")]
+            material_id: mesh.material_id,
             geometry: mesh.geometry.key(),
             levels: mesh
                 .levels
@@ -63,6 +67,11 @@ impl Hash for KindKey {
             | u64::from(self.use_clusters) << 2;
         #[cfg(feature = "textures")]
         let flags = flags ^ self.base_map.map_or(0, |id| (u64::from(id) + 1) << 3);
+        #[cfg(feature = "pbr")]
+        let flags = flags
+            ^ self
+                .material_id
+                .map_or(0, |id| (u64::from(id) + 1).rotate_left(36));
         state.write_u64(
             self.geometry as u64
                 ^ (self.levels as u64).rotate_left(21)

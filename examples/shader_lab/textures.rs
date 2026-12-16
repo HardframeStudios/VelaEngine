@@ -105,6 +105,112 @@ pub mod generated {
             * (0.85 + grain)
     }
 
+    /// Volcanic crust, glowing fissures, cutout dust and translucent ice rings.
+    #[cfg(feature = "pbr")]
+    pub fn pbr(
+        device: &w::Device,
+        queue: &w::Queue,
+        gallery: &mut GalleryScene,
+    ) -> Result<vela::texture::MaterialTable> {
+        use vela::texture::{AlphaMode, MaterialTable, PbrMaterial, pack_orm};
+        let area = SIDE * SIDE;
+        let mut color = vec![[0u8; 4]; 3 * area];
+        let mut data = vec![[0u8; 4]; 2 * area];
+        let mut ao = Vec::with_capacity(area);
+        let mut rough = Vec::with_capacity(area);
+        let mut metal = Vec::with_capacity(area);
+        for i in 0..area {
+            let u = (i % SIDE) as f32 / SIDE as f32;
+            let v = (i / SIDE) as f32 / SIDE as f32;
+            let height = turbulence(u * 2., v);
+            let lava = (1. - height.abs() * 22.).max(0.);
+            let grain = (height * 220. + 95.) as u8;
+            color[i] = [
+                grain,
+                grain.saturating_add(28),
+                grain.saturating_add(72),
+                255,
+            ];
+            color[area + i] = [
+                255,
+                233,
+                205,
+                (140. + 108. * (TAU * 9. * v).cos() + height * 120.) as u8,
+            ];
+            color[2 * area + i] = [
+                (lava * 255.) as u8,
+                (lava * 138.) as u8,
+                (lava * 58.) as u8,
+                255,
+            ];
+            let slope = |h: f32| (128. + (height - h) * 850.) as u8;
+            let step = 1. / SIDE as f32;
+            data[i] = [
+                slope(turbulence((u + step) * 2., v)),
+                slope(turbulence(u * 2., v + step)),
+                255,
+                255,
+            ];
+            ao.push((240. - lava * 140.) as u8);
+            rough.push((250. - grain as f32 * 0.9) as u8);
+            metal.push(grain);
+        }
+        pack_orm(&mut data[area..], &ao, &rough, &metal)?;
+        let upload = |pixels: &[[u8; 4]], format| {
+            Texture::upload(
+                device,
+                queue,
+                TextureLayout {
+                    size: w::Extent3d {
+                        width: SIDE as u32,
+                        height: SIDE as u32,
+                        depth_or_array_layers: (pixels.len() / area) as u32,
+                    },
+                    format,
+                    mip_count: 1,
+                },
+                &[pixels.as_flattened()],
+            )
+        };
+        let maps = upload(&color, w::TextureFormat::Rgba8UnormSrgb)?;
+        let linear = upload(&data, w::TextureFormat::Rgba8Unorm)?;
+        let ring = PbrMaterial {
+            base_map: Some(1),
+            alpha: AlphaMode::Mask(0.4),
+            ..Default::default()
+        };
+        let mut table = MaterialTable::new(
+            maps.clone(),
+            [
+                PbrMaterial {
+                    base_map: Some(0),
+                    normal_map: Some(0),
+                    orm_map: Some(1),
+                    emissive_map: Some(2),
+                    ..Default::default()
+                },
+                ring,
+                PbrMaterial {
+                    alpha: AlphaMode::Blend,
+                    opacity: 0.75,
+                    ..ring
+                },
+            ],
+        );
+        table.normal = Some(linear.clone());
+        table.orm = Some(linear);
+        table.emissive = Some(maps);
+        if let Some(mesh) = gallery.scene.get_mut::<Mesh>(gallery.planet) {
+            mesh.material_id = Some(0);
+        }
+        for (i, &id) in gallery.rings.iter().enumerate() {
+            if let Some(mesh) = gallery.scene.get_mut::<Mesh>(id) {
+                mesh.material_id = Some(1 + (i % 2) as u32);
+            }
+        }
+        Ok(table)
+    }
+
     pub fn maps(device: &w::Device, queue: &w::Queue) -> Result<Texture> {
         let layout = TextureLayout {
             format: w::TextureFormat::Rgba8UnormSrgb,

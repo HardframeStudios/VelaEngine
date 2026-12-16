@@ -21,6 +21,7 @@ etc2 = []
 astc = []
 astc-hdr = []
 gpu = ["dep:wgpu"]
+pbr = ["gpu"]
 ktx2 = ["dep:ktx2"]
 zstd = ["ktx2", "dep:ruzstd"]
 

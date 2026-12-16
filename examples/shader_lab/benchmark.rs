@@ -134,6 +134,34 @@ pub fn bench_gpu_pass(
     })
 }
 
+#[cfg(feature = "pbr")]
+pub fn bench_orm() -> Result<[f64; 2]> {
+    use std::hint::black_box;
+    const PIXELS: usize = 512 * 512;
+    let planes = [vec![205; PIXELS], vec![81; PIXELS], vec![183; PIXELS]];
+    let mut pixels = vec![[0; 4]; PIXELS];
+    let mut medians = [0.; 2];
+    for (variant, median) in medians.iter_mut().enumerate() {
+        let mut samples = Vec::with_capacity(101);
+        for _ in 0..101 {
+            let [a, r, m] = black_box(&planes);
+            let start = Instant::now();
+            if variant == 0 {
+                for (((pixel, &ao), &rough), &metal) in pixels.iter_mut().zip(a).zip(r).zip(m) {
+                    *pixel = [ao, rough, metal, 255];
+                }
+            } else {
+                vela::texture::pack_orm(&mut pixels, a, r, m)?;
+            }
+            black_box(&pixels);
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        samples.sort_by(f64::total_cmp);
+        *median = percentile_sorted(&samples, 0.5);
+    }
+    Ok(medians)
+}
+
 pub fn run_benchmark(opts: Options) -> Result<()> {
     let frames = opts.frames.unwrap_or(60).max(1);
     let output = opts.output.clone();
@@ -189,6 +217,9 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         renderer.time_seconds = lab.anim_time;
         renderer.prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
     }
+    #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+    lab.renderer_pbr
+        .prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
     let results = {
         let mut ctx = GpuBenchCtx {
             device: &lab.device,
@@ -198,7 +229,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             clear,
             timer: &mut lab.timer,
         };
-        let mut passes = Vec::with_capacity(4);
+        let mut passes = Vec::with_capacity(5);
         passes.push((
             "Built-in scene.glsl",
             bench_gpu_pass(&mut ctx, &lab.renderer_builtin, frames)?,
@@ -210,6 +241,11 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
                 bench_gpu_pass(&mut ctx, renderer, frames)?,
             ));
         }
+        #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+        passes.push((
+            "Standard PBR maps",
+            bench_gpu_pass(&mut ctx, &lab.renderer_pbr, frames)?,
+        ));
         passes.push((
             "Runtime GLSL #version 450",
             bench_gpu_pass(&mut ctx, &lab.renderer_glsl, frames)?,
@@ -271,6 +307,13 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             stats.p50_ms, stats.p95_ms
         );
     }
+    #[cfg(feature = "pbr")]
+    let orm = bench_orm()?;
+    #[cfg(feature = "pbr")]
+    println!(
+        "   ORM 512x512 p50 (us): iterator {:.2}, pack_orm {:.2}",
+        orm[0], orm[1]
+    );
     if lab.opts.save {
         use vela::devtools::json;
         let rows: Vec<_> = results
@@ -281,11 +324,18 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
                 })
             })
             .collect();
+        let payload = json!({"frames": frames, "timing": timing_src, "rows": rows});
+        #[cfg(feature = "pbr")]
+        let payload = {
+            let mut data = payload;
+            data["orm_512_p50_us"] = json!({"iterator": orm[0], "pack_orm": orm[1]});
+            data
+        };
         crate::report::save_section(crate::report::SaveRequest {
             info: &info,
             resolution: [WIDTH, HEIGHT],
             key: "shaders",
-            payload: json!({"frames": frames, "timing": timing_src, "rows": rows}),
+            payload,
             explicit_path: None,
             save_auto: true,
         })?;

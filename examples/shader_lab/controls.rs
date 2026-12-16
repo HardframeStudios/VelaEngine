@@ -59,6 +59,8 @@ impl ShaderLab {
             self.renderer_textured
                 .as_ref()
                 .map(|_| (Mode(ViewMode::Textures), "TEXTURES")),
+            #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+            Some((Mode(ViewMode::Pbr), "PBR")),
             Some((Mode(ViewMode::Split), "SPLIT")),
             Some((Mode(ViewMode::Glsl), "GLSL")),
             Some((Mode(ViewMode::Tsl), "TSL")),

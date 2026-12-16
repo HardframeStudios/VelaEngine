@@ -26,6 +26,8 @@ glsl = ["vela-shader/glsl"]
 gpu = ["dep:wgpu", "dep:bytemuck", "glsl", "vela-lighting?/gpu"]
 # Renderer only; choose the on-device format(s) independently of the container.
 textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
+# Standard forward materials; select native texture formats separately.
+pbr = ["textures", "vela-texture/pbr"]
 texture-rgba8 = ["textures", "vela-texture/rgba8"]
 texture-r8 = ["textures", "vela-texture/r8"]
 texture-rg8 = ["textures", "vela-texture/rg8"]

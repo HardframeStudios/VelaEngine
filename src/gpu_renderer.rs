@@ -25,6 +25,8 @@ pub struct Renderer {
     pub main: w::RenderPipeline,
     #[cfg(feature = "textures")]
     pub textures: Option<super::textures::TextureBindings>,
+    #[cfg(feature = "pbr")]
+    pub pbr: Option<Box<super::pbr::PbrBindings>>,
     pub group: w::BindGroup,
     pub shadow: w::RenderPipeline,
     pub shadow_group: w::BindGroup,
@@ -203,6 +205,8 @@ impl Renderer {
             surface_format: format,
             #[cfg(feature = "textures")]
             textures: None,
+            #[cfg(feature = "pbr")]
+            pbr: None,
             uniform,
             main,
             group,
@@ -307,10 +311,12 @@ impl Renderer {
         self.draw_shadows(&mut encoder);
         if let Some((depth, _)) = &self.depth {
             let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
-            self.draw(&mut pass);
+            self.draw_opaque(&mut pass);
             if has_clouds && let Some(cloud) = &self.cloud {
                 cloud.draw(&mut pass);
             }
+            #[cfg(feature = "pbr")]
+            self.draw_blended(&mut pass);
         }
         queue.submit([encoder.finish()]);
         Ok(())
@@ -361,6 +367,11 @@ impl Renderer {
             gpu.pool.enable_uvs(&self.device, queue);
             textures.sync(&self.device, queue, &self.main, &view.table);
         }
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &mut self.pbr {
+            gpu.pool.enable_uvs(&self.device, queue);
+            pbr.sync(&self.device, queue, &self.main, &view.table);
+        }
         if self.bound_instances != gpu.instances.generation {
             (self.group, self.shadow_group) = bind_groups(
                 &self.device,
@@ -384,8 +395,27 @@ impl Renderer {
             self.casters
                 .resolve_clusters(&self.device, queue, &gpu.pool);
         }
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &mut self.pbr {
+            pbr.partition(view, &mut self.color);
+        }
         self.color.resolve_clusters(&self.device, queue, &gpu.pool);
         drop(gpu);
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &mut self.pbr
+            && !pbr.blended.is_empty()
+        {
+            pbr.blend_pipeline.get_or_insert_with(|| {
+                scene_pipeline(
+                    &self.device,
+                    &pbr.shader,
+                    Some(self.surface_format),
+                    true,
+                    Some(&pbr.layout),
+                    true,
+                )
+            });
+        }
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
         data[4..8].copy_from_slice(
@@ -436,10 +466,21 @@ impl Renderer {
         pass.set_pipeline(&self.shadow);
         pass.set_bind_group(0, &self.shadow_group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &self.pbr {
+            pbr.bind_pass(&mut pass, &gpu.pool);
+        }
         self.casters.draw(&mut pass, &gpu.pool);
     }
     /// Add scene draws to a caller-owned single-sample, reverse-Z pass.
     pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
+        self.draw_opaque(pass);
+        #[cfg(feature = "pbr")]
+        self.draw_blended(pass);
+    }
+
+    /// Draw solids and cutouts before other depth-writing passes.
+    pub fn draw_opaque(&self, pass: &mut w::RenderPass<'_>) {
         pass.set_pipeline(&self.main);
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
@@ -447,6 +488,10 @@ impl Renderer {
         if let (Some(textures), Some(uvs)) = (&self.textures, &gpu.pool.uvs) {
             pass.set_bind_group(1, &textures.group, &[]);
             pass.set_vertex_buffer(2, uvs.slice(..));
+        }
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &self.pbr {
+            pbr.bind_pass(pass, &gpu.pool);
         }
         self.color.draw(pass, &gpu.pool);
     }
@@ -674,10 +719,27 @@ pub fn pipeline_with_uv(
     format: Option<w::TextureFormat>,
     textured: bool,
 ) -> w::RenderPipeline {
-    let targets = [format.map(Into::into)];
+    scene_pipeline(device, shader, format, textured, None, false)
+}
+
+/// Explicit layouts let the PBR coverage, opaque and blend passes share the
+/// same material group. The legacy shaders retain automatic layout inference.
+pub fn scene_pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    format: Option<w::TextureFormat>,
+    textured: bool,
+    layout: Option<&w::PipelineLayout>,
+    blend: bool,
+) -> w::RenderPipeline {
+    let targets = [format.map(|format| w::ColorTargetState {
+        format,
+        blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
+        write_mask: w::ColorWrites::ALL,
+    })];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela opaque"),
-        layout: None,
+        label: Some(if blend { "vela blend" } else { "vela opaque" }),
+        layout,
         vertex: w::VertexState {
             module: shader,
             entry_point: Some(if format.is_some() { "vertex" } else { "depth" }),
@@ -703,18 +765,24 @@ pub fn pipeline_with_uv(
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(!blend),
             depth_compare: Some(w::CompareFunction::Greater),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: format.map(|_| w::FragmentState {
-            module: shader,
-            entry_point: Some("fragment"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &targets,
-        }),
+        fragment: (format.is_some() || (textured && layout.is_some())).then_some(
+            w::FragmentState {
+                module: shader,
+                entry_point: Some(if format.is_some() {
+                    "fragment"
+                } else {
+                    "coverage"
+                }),
+                compilation_options: FAST_PIPELINE_OPTIONS,
+                targets: if format.is_some() { &targets } else { &[] },
+            },
+        ),
         multiview_mask: None,
         cache: None,
     })

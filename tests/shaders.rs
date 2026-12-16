@@ -264,7 +264,7 @@ pub fn render_scene_64(
 #[test]
 fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
-    let total = 5 + usize::from(cfg!(feature = "textures"));
+    let total = 5 + usize::from(cfg!(feature = "textures")) + usize::from(cfg!(feature = "pbr"));
     assert_eq!(root.len(), total);
     let mut checked = 0usize;
     for contract in root {
@@ -272,6 +272,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "scene" => Cow::Borrowed(gpu::SHADER),
             #[cfg(feature = "textures")]
             "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
+            #[cfg(feature = "pbr")]
+            "scene_pbr" => Cow::Borrowed(gpu::pbr::SHADER),
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
@@ -440,6 +442,226 @@ fn shared_geometry_samples_uvs_and_independent_map_layers() -> TestResult {
         let p = (40 * 64 + 8) * 4;
         assert_eq!(&changed[p..p + 4], &white[p..p + 4]);
     }
+    Ok(())
+}
+
+#[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+#[test]
+fn standard_maps_and_shared_slot_updates() -> TestResult {
+    use vela::texture::{Texture, TextureLayout};
+    let Some((device, queue)) = request_gpu() else {
+        return Ok(());
+    };
+    let fmt = w::TextureFormat::Rgba8UnormSrgb;
+    let upload = |pixels: &[[u8; 4]], format| {
+        Texture::upload(
+            &device,
+            &queue,
+            TextureLayout {
+                format,
+                size: w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: pixels.len() as u32,
+                },
+                mip_count: 1,
+            },
+            &[pixels.as_flattened()],
+        )
+    };
+    let colors = upload(&[[255, 0, 0, 128], [0, 255, 0, 255], [0, 0, 255, 255]], fmt)?;
+    let linear = upload(
+        &[
+            [128, 255, 128, 255],
+            [0, 255, 255, 255],
+            [255, 255, 0, 255],
+            [255, 64, 255, 255],
+        ],
+        w::TextureFormat::Rgba8Unorm,
+    )?;
+    let red = PbrMaterial {
+        base_map: Some(0),
+        ..Default::default()
+    };
+    let green = PbrMaterial {
+        base_map: Some(1),
+        ..Default::default()
+    };
+    let mut table = MaterialTable::new(colors.clone(), [red, green]);
+    table.normal = Some(colors.clone());
+    assert!(table.validate().is_err());
+    table.normal = Some(linear.clone());
+    table.orm = Some(linear);
+    table.emissive = Some(colors);
+    let mut renderer = gpu::Renderer::with_materials(&device, fmt, 64, table)?;
+    let mut scene = Scene::new();
+    let plane = Geometry::plane_geometry(1., 1.)?;
+    // Submit near before far, sharing geometry. Blend must reverse their order.
+    let front = scene
+        .add("front")
+        .at(0., 0., 1.)
+        .with(Mesh::new(plane.clone(), 0xffffff).with_material_id(0))
+        .id();
+    scene
+        .add("back")
+        .with(Mesh::new(plane, 0xffffff).with_material_id(1));
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ZERO, 1.));
+    let camera = scene
+        .add("cam")
+        .at(0., 0., 5.)
+        .with(Camera::orthographic(2., 0.1, 10.))
+        .id();
+    let pixel = |renderer: &mut gpu::Renderer, scene: &mut Scene| -> TestResult<[u8; 3]> {
+        let frame = render_scene_64(&device, &queue, renderer, scene, camera)?;
+        let i = (32 * 64 + 32) * 4;
+        Ok(frame[i..i + 3].try_into()?)
+    };
+    let update = |renderer: &mut gpu::Renderer, id, entry| -> TestResult {
+        assert!(
+            renderer
+                .pbr
+                .as_mut()
+                .ok_or("no materials")?
+                .set_material(&queue, id, entry)
+        );
+        Ok(())
+    };
+    let opaque = pixel(&mut renderer, &mut scene)?;
+    assert!(opaque[0] > 100 && opaque[1] < 70, "{opaque:?}");
+    let mesh = scene.get_mut::<Mesh>(front).ok_or("front")?;
+    mesh.base_map = Some(0);
+    mesh.material_id = None;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, opaque);
+    scene.get_mut::<Mesh>(front).ok_or("front")?.material_id = Some(u32::MAX);
+    let scalar = pixel(&mut renderer, &mut scene)?;
+    assert_eq!(scalar[0], scalar[1]);
+    scene.get_mut::<Mesh>(front).ok_or("front")?.material_id = Some(0);
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            alpha: AlphaMode::Mask(0.51),
+            ..red
+        },
+    )?;
+    let mask = pixel(&mut renderer, &mut scene)?;
+    assert!(mask[1] > 100 && mask[0] < 70, "{mask:?}");
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            alpha: AlphaMode::Mask(0.5),
+            ..red
+        },
+    )?;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, opaque);
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            alpha: AlphaMode::Blend,
+            ..red
+        },
+    )?;
+    let blended = pixel(&mut renderer, &mut scene)?;
+    assert!(blended[0] > 80 && blended[1] > 80, "{blended:?}");
+    update(
+        &mut renderer,
+        1,
+        PbrMaterial {
+            alpha: AlphaMode::Blend,
+            ..green
+        },
+    )?;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, blended);
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            normal_map: Some(0),
+            ..red
+        },
+    )?;
+    let normal = pixel(&mut renderer, &mut scene)?;
+    assert!(normal[0].abs_diff(opaque[0]) > 12, "{normal:?} {opaque:?}");
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            normal_map: Some(0),
+            normal_scale: 0.,
+            orm_map: Some(1),
+            occlusion_strength: 0.,
+            ..red
+        },
+    )?;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, opaque);
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            orm_map: Some(1),
+            emissive_map: Some(2),
+            ..red
+        },
+    )?;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, [0; 3]);
+    let mesh = scene.get_mut::<Mesh>(front).ok_or("front")?;
+    mesh.material.emissive = Vec3::ONE;
+    let glow = pixel(&mut renderer, &mut scene)?;
+    assert!(glow[2] > 160 && glow[0] == 0 && glow[1] == 0, "{glow:?}");
+    let mesh = scene.get_mut::<Mesh>(front).ok_or("front")?;
+    mesh.material.emissive = Vec3::ZERO;
+    mesh.material.metalness = 1.;
+    mesh.material.roughness = 1.;
+    scene
+        .add("sun")
+        .at(0., 0., 5.)
+        .with(DirectionalLight::new(Vec3::ONE, 1.).with_shadows(true));
+    let mut samples = [[0; 3]; 3];
+    for (layer, sample) in [u32::MAX, 2, 3].into_iter().zip(&mut samples) {
+        update(
+            &mut renderer,
+            0,
+            PbrMaterial {
+                orm_map: Some(layer),
+                ..red
+            },
+        )?;
+        *sample = pixel(&mut renderer, &mut scene)?;
+    }
+    assert_ne!(samples[0], samples[1], "metallic");
+    assert_ne!(samples[0], samples[2], "roughness");
+
+    // Move the caster out of the center pixel's line of sight but keep it
+    // between the receiver and a diagonal sun. Only shadow coverage can change.
+    scene.transform_mut(front)?.position = Vec3::new(1., 0., 1.);
+    let sun = scene.iter::<DirectionalLight>().next().ok_or("sun")?.0;
+    scene.transform_mut(sun)?.position = Vec3::new(5., 0., 5.);
+    update(&mut renderer, 1, green)?;
+    update(&mut renderer, 0, red)?;
+    let shadowed = pixel(&mut renderer, &mut scene)?;
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            alpha: AlphaMode::Mask(0.51),
+            ..red
+        },
+    )?;
+    let lit = pixel(&mut renderer, &mut scene)?;
+    assert!(lit[1] > shadowed[1], "masked {lit:?}, opaque {shadowed:?}");
+    update(
+        &mut renderer,
+        0,
+        PbrMaterial {
+            alpha: AlphaMode::Blend,
+            ..red
+        },
+    )?;
+    assert_eq!(pixel(&mut renderer, &mut scene)?, lit);
     Ok(())
 }
 

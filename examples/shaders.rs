@@ -1,5 +1,6 @@
 //! cargo run --release --example shaders
 //! cargo run --release --features texture-rgba8 --example shaders -- --mode textures
+//! cargo run --release --features pbr --example shaders -- --mode pbr
 //! cargo run --release --features texture-bc7,ktx2 --example shaders -- --ktx2 map.ktx2
 //! Interactive visual parity showcase & benchmark comparing GLSL `#version 450` against
 //! Three.js-style TSL `NodeMaterial` through Vela's common `scene_contract()` -> WGSL -> `wgpu`.
@@ -56,6 +57,8 @@ pub enum ViewMode {
     Diff,
     #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
     Textures,
+    #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+    Pbr,
 }
 
 impl ViewMode {
@@ -67,6 +70,8 @@ impl ViewMode {
             Self::Diff => "DIFF |GLSL - TSL| x16",
             #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
             Self::Textures => "TEXTURES | ATMOSPHERE",
+            #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+            Self::Pbr => "PBR | NORMAL ORM EMISSIVE ALPHA",
         }
     }
 }
@@ -123,6 +128,8 @@ pub fn parse_args() -> Result<Options> {
                     "diff" => ViewMode::Diff,
                     #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
                     "textures" => ViewMode::Textures,
+                    #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+                    "pbr" => ViewMode::Pbr,
                     other => {
                         anyhow::bail!(
                             "unsupported --mode `{other}` (see --help for available modes and texture features)"
@@ -154,7 +161,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: shaders [--mode split|glsl|tsl|diff|textures] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nDrag to orbit, scroll to zoom, R to reset. Click modes or press 1-5. Space pauses, H hides the HUD.\nGenerated maps use texture-rgba8 (default); use e.g. --features texture-bc7,ktx2 for files."
+                    "Usage: shaders [--mode split|glsl|tsl|diff|textures|pbr] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nDrag to orbit, scroll to zoom, R to reset. Click modes or press 1-5. Space pauses, H hides the HUD.\nGenerated maps use texture-rgba8 (default); add --features pbr for standard materials or e.g. --features texture-bc7,ktx2 for files."
                 );
                 std::process::exit(0);
             }
@@ -235,6 +242,8 @@ pub struct ShaderLab {
     pub renderer_builtin: Renderer,
     #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
     pub renderer_textured: Option<Renderer>,
+    #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+    pub renderer_pbr: Renderer,
     pub compiled_glsl_us: f64,
     pub compiled_tsl_us: f64,
     pub compile_speedup: f64,
@@ -318,6 +327,14 @@ impl ShaderLab {
             }
             renderer
         };
+        #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+        let renderer_pbr = Renderer::with_materials_and_scene(
+            &device,
+            format,
+            SHADOW_SIZE,
+            textures::generated::pbr(&device, &queue, &mut gallery)?,
+            Arc::clone(&renderer_builtin.scene_gpu),
+        )?;
         let paused = opts.frozen;
         let dt_bridge = ShaderDevtools::start(opts.port, opts.headless);
 
@@ -335,6 +352,8 @@ impl ShaderLab {
             renderer_builtin,
             #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
             renderer_textured,
+            #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+            renderer_pbr,
             compiled_glsl_us: compiled.glsl_us,
             compiled_tsl_us: compiled.tsl_us,
             compile_speedup: compiled.speedup(),
@@ -374,6 +393,24 @@ impl ShaderLab {
 
     pub fn prepare_scene(&mut self, width: u32, height: u32) -> Result<bool> {
         self.gallery.update(self.anim_time, self.camera_override);
+        #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+        {
+            let enabled = self.opts.mode == ViewMode::Pbr;
+            let scene = &mut self.gallery.scene;
+            let planet = self.gallery.planet;
+            if scene
+                .get::<Mesh>(planet)
+                .is_some_and(|m| (m.material.metalness != 0.) != enabled)
+                && let Some(mesh) = scene.get_mut::<Mesh>(planet)
+            {
+                mesh.material.emissive = if enabled {
+                    Vec3::new(1.6, 0.53, 0.12)
+                } else {
+                    Vec3::ZERO
+                };
+                mesh.material.metalness = if enabled { 0.8 } else { 0. };
+            }
+        }
         self.view
             .capture(&mut self.gallery.scene, self.gallery.camera, width, height)?;
         self.light = Light::from_scene(&self.gallery.scene);
@@ -602,6 +639,8 @@ impl ShaderLab {
                         .renderer_textured
                         .as_mut()
                         .context("no texture loaded")?,
+                    #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
+                    ViewMode::Pbr => &mut self.renderer_pbr,
                     ViewMode::Tsl => &mut self.renderer_tsl,
                     _ => &mut self.renderer_glsl,
                 };

@@ -6,6 +6,11 @@ pub use wgpu_types::{Extent3d, TextureFormat};
 
 pub mod formats;
 
+#[cfg(feature = "pbr")]
+pub mod pbr;
+#[cfg(feature = "pbr")]
+pub use pbr::{AlphaMode, MaterialTable, PbrMaterial, pack_orm};
+
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]

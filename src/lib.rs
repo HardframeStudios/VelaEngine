@@ -55,6 +55,8 @@ pub mod prelude {
     };
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
+    #[cfg(feature = "pbr")]
+    pub use crate::texture::{AlphaMode, MaterialTable, PbrMaterial};
     pub use crate::{
         cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},

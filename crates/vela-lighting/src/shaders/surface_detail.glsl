@@ -11,6 +11,8 @@ vec3 surface_color(Surface i, vec3 n, float rough, float dist, vec3 base) {
     float amount = clamp(frame.environment.y, 0.0, 1.0);
     if (amount <= 0.0 || dist >= 28.0) { return base; }
     float weight = amount * smoothstep(0.55, 0.9, rough) * (1.0 - smoothstep(12.0, 28.0, dist));
+    // Every branch below mixes from `base` by `weight`: a smooth surface keeps it.
+    if (weight <= 0.0) { return base; }
     float kind = i.base.w;
     if (kind == FOLIAGE) {
         // Ambient occlusion at the crown of the root, not on the blade tips.

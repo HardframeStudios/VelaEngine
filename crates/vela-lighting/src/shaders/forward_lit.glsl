@@ -325,7 +325,9 @@ vec4 evaluate_volumetric_stack(
             acc_trans = gr.a;
         }
         if (height_on) {
-            float tail_tau = height_tau(obs_y, ray_dir.y, end_gr, ray_dist);
+            // An empty interval has no depth: most shaft pixels end inside
+            // the shaft range and skip the eight exponentials of this integral.
+            float tail_tau = (ray_dist > end_gr) ? height_tau(obs_y, ray_dir.y, end_gr, ray_dist) : 0.0;
             float trans = acc_trans * exp(-tail_tau);
             float physical_opacity = 1.0 - trans;
             if (curve == 1u) {
@@ -338,8 +340,11 @@ vec4 evaluate_volumetric_stack(
             float fog_f = 1.0 - trans;
             float lit_start = max(end_gr, fog_u.distance_params.w);
             if (lit_start < ray_dist && fog_u.sun_phase_a.x > 0.0) {
-                float prior_tau = height_tau(obs_y, ray_dir.y, end_gr, lit_start);
-                float lit_tau = height_tau(obs_y, ray_dir.y, lit_start, ray_dist);
+                // Lit from where the shafts end: nothing before it, and the
+                // rest is the tail integral above with the same endpoints.
+                bool split = lit_start > end_gr;
+                float prior_tau = split ? height_tau(obs_y, ray_dir.y, end_gr, lit_start) : 0.0;
+                float lit_tau = split ? height_tau(obs_y, ray_dir.y, lit_start, ray_dist) : tail_tau;
                 float weight = acc_trans * exp(-prior_tau) * (lit_tau * phi1_neg(lit_tau));
                 float t = (lit_start + ray_dist) * 0.5;
                 float beam = fog_sun(eye + ray_dir * t, rate * t);

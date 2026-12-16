@@ -572,6 +572,9 @@ pub enum SurfaceDetail {
 #[derive(Clone)]
 pub struct Mesh {
     pub material: Material,
+    /// Zero-based layer in the textured renderer's base color array.
+    #[cfg(feature = "textures")]
+    pub base_map: Option<u32>,
     pub surface_detail: SurfaceDetail,
     pub layers: u32,
     pub geometry: Geometry,
@@ -602,6 +605,8 @@ impl Mesh {
             geometry,
             material: material.into(),
             surface_detail: SurfaceDetail::Standard,
+            #[cfg(feature = "textures")]
+            base_map: None,
             layers: 1,
             levels: None,
             cast_shadows: true,
@@ -610,6 +615,13 @@ impl Mesh {
             use_clusters: true,
             double_sided: true,
         }
+    }
+    /// Multiply base RGB by the selected layer. UVs are passed through without
+    /// flipping. Missing UVs sample (0,0); missing layers leave the tint intact.
+    #[cfg(feature = "textures")]
+    pub fn with_base_map(mut self, layer: u32) -> Self {
+        self.base_map = Some(layer);
+        self
     }
     /// Mark this mesh as a static shadow caster for cached static shadow maps.
     pub fn as_static(mut self) -> Self {

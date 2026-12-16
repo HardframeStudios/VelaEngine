@@ -1,4 +1,6 @@
 //! cargo run --release --example shaders
+//! cargo run --release --features texture-rgba8 --example shaders -- --mode textures
+//! cargo run --release --features texture-bc7,ktx2 --example shaders -- --ktx2 map.ktx2
 //! Interactive visual parity showcase & benchmark comparing GLSL `#version 450` against
 //! Three.js-style TSL `NodeMaterial` through Vela's common `scene_contract()` -> WGSL -> `wgpu`.
 
@@ -10,8 +12,13 @@ pub mod devtools;
 pub mod materials;
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
+#[path = "garden_sim/report.rs"]
+pub mod report;
 #[path = "shader_lab/scene.rs"]
 pub mod scene;
+#[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+#[path = "shader_lab/textures.rs"]
+pub mod textures;
 #[path = "shader_lab/window.rs"]
 pub mod window;
 
@@ -45,6 +52,8 @@ pub enum ViewMode {
     Glsl,
     Tsl,
     Diff,
+    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+    Textures,
 }
 
 impl ViewMode {
@@ -54,6 +63,8 @@ impl ViewMode {
             Self::Glsl => "GLSL #version 450",
             Self::Tsl => "TSL NodeMaterial",
             Self::Diff => "DIFF |GLSL - TSL| x16",
+            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+            Self::Textures => "TEXTURES | BASE COLOR",
         }
     }
 }
@@ -63,6 +74,9 @@ pub struct Options {
     pub mode: ViewMode,
     pub headless: bool,
     pub benchmark: bool,
+    pub save: bool,
+    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+    pub map_file: Option<String>,
     pub frames: Option<u32>,
     pub output: Option<String>,
     pub hud: bool,
@@ -77,6 +91,9 @@ impl Default for Options {
             mode: ViewMode::Split,
             headless: false,
             benchmark: false,
+            save: false,
+            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+            map_file: None,
             frames: None,
             output: None,
             hud: true,
@@ -99,13 +116,23 @@ pub fn parse_args() -> Result<Options> {
                     "glsl" => ViewMode::Glsl,
                     "tsl" => ViewMode::Tsl,
                     "diff" => ViewMode::Diff,
+                    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+                    "textures" => ViewMode::Textures,
                     other => {
-                        anyhow::bail!("unsupported --mode `{other}` (expected split|glsl|tsl|diff)")
+                        anyhow::bail!(
+                            "unsupported --mode `{other}` (see --help for available modes and texture features)"
+                        )
                     }
                 };
             }
             "--headless" => o.headless = true,
             "--benchmark" => o.benchmark = true,
+            "--save" => o.save = true,
+            #[cfg(feature = "ktx2")]
+            "--ktx2" => {
+                o.map_file = Some(it.next().context("--ktx2 requires a file")?);
+                o.mode = ViewMode::Textures;
+            }
             "--frames" => {
                 let raw = it.next().context("--frames requires a count")?;
                 o.frames = Some(raw.parse::<u32>()?.max(1));
@@ -122,7 +149,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: shaders [--mode split|glsl|tsl|diff] [--headless] [--benchmark] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]"
+                    "Usage: shaders [--mode split|glsl|tsl|diff|textures] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nUse --features texture-rgba8 for the demo or e.g. --features texture-bc7,ktx2 for files."
                 );
                 std::process::exit(0);
             }
@@ -201,6 +228,8 @@ pub struct ShaderLab {
     pub renderer_glsl: Renderer,
     pub renderer_tsl: Renderer,
     pub renderer_builtin: Renderer,
+    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+    pub renderer_textured: Option<Renderer>,
     pub compiled_glsl_us: f64,
     pub compiled_tsl_us: f64,
     pub compile_speedup: f64,
@@ -256,6 +285,27 @@ impl ShaderLab {
         let hud = Hud::new(&device, format);
         let timer = PassTimer::new(&device, &queue);
         let gallery = scene::build_gallery()?;
+        #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+        let (gallery, renderer_textured) = {
+            let mut gallery = gallery;
+            let renderer =
+                textures::gallery_maps(&device, &queue, &mut gallery, opts.map_file.as_deref())?
+                    .map(|maps| {
+                        Renderer::with_textures_and_scene(
+                            &device,
+                            format,
+                            SHADOW_SIZE,
+                            maps,
+                            Arc::clone(&renderer_builtin.scene_gpu),
+                        )
+                    });
+            if opts.mode == ViewMode::Textures && renderer.is_none() {
+                anyhow::bail!(
+                    "enable texture-rgba8 for generated maps or supply --ktx2 FILE with the matching format feature"
+                );
+            }
+            (gallery, renderer)
+        };
         let paused = opts.frozen;
         let dt_bridge = ShaderDevtools::start(opts.port, opts.headless);
 
@@ -271,6 +321,8 @@ impl ShaderLab {
             renderer_glsl,
             renderer_tsl,
             renderer_builtin,
+            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+            renderer_textured,
             compiled_glsl_us: compiled.glsl_us,
             compiled_tsl_us: compiled.tsl_us,
             compile_speedup: compiled.speedup(),
@@ -473,32 +525,6 @@ impl ShaderLab {
                     self.hud.draw(&self.device, &self.queue, &mut pass);
                 }
             }
-            ViewMode::Glsl => {
-                self.renderer_glsl.time_seconds = self.anim_time;
-                self.renderer_glsl
-                    .prepare(&self.queue, &self.view, self.light, shadow_ref)?;
-                self.renderer_glsl.draw_shadows(&mut encoder);
-
-                let ts = self.timer.as_ref().and_then(PassTimer::writes);
-                let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, clear, ts);
-                self.renderer_glsl.draw(&mut pass);
-                if self.opts.hud {
-                    self.hud.draw(&self.device, &self.queue, &mut pass);
-                }
-            }
-            ViewMode::Tsl => {
-                self.renderer_tsl.time_seconds = self.anim_time;
-                self.renderer_tsl
-                    .prepare(&self.queue, &self.view, self.light, shadow_ref)?;
-                self.renderer_tsl.draw_shadows(&mut encoder);
-
-                let ts = self.timer.as_ref().and_then(PassTimer::writes);
-                let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, clear, ts);
-                self.renderer_tsl.draw(&mut pass);
-                if self.opts.hud {
-                    self.hud.draw(&self.device, &self.queue, &mut pass);
-                }
-            }
             ViewMode::Diff => {
                 if !parity_just_rendered {
                     self.renderer_glsl.time_seconds = self.anim_time;
@@ -550,6 +576,26 @@ impl ShaderLab {
                 if self.opts.hud {
                     self.hud
                         .draw_without_depth(&self.device, &self.queue, &mut pass);
+                }
+            }
+            mode => {
+                let renderer = match mode {
+                    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+                    ViewMode::Textures => self
+                        .renderer_textured
+                        .as_mut()
+                        .context("no texture loaded")?,
+                    ViewMode::Tsl => &mut self.renderer_tsl,
+                    _ => &mut self.renderer_glsl,
+                };
+                renderer.time_seconds = self.anim_time;
+                renderer.prepare(&self.queue, &self.view, self.light, shadow_ref)?;
+                renderer.draw_shadows(&mut encoder);
+                let ts = self.timer.as_ref().and_then(PassTimer::writes);
+                let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, clear, ts);
+                renderer.draw(&mut pass);
+                if self.opts.hud {
+                    self.hud.draw(&self.device, &self.queue, &mut pass);
                 }
             }
         }
@@ -704,6 +750,15 @@ impl ShaderLab {
                     scale,
                     cyan,
                     "TSL NodeMaterial (Rust Arena)",
+                );
+            }
+            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+            ViewMode::Textures => {
+                hud.text(
+                    [20.0, badge_y + 7.5 * scale],
+                    scale,
+                    cyan,
+                    "BASE COLOR | TRILINEAR",
                 );
             }
             ViewMode::Glsl => {

@@ -45,6 +45,14 @@ void main() {
 #endif
 
 #ifdef ENTRY_vertex
+#ifdef VELA_TEXTURES
+layout(location = 3) in vec2 i_uv;
+layout(location = 5) out vec2 v_uv;
+layout(location = 6) flat out uint v_map;
+layout(std430, set = 1, binding = 2) readonly buffer MapsBuf {
+    uint map_ids[];
+};
+#endif
 layout(location = 0) in vec3 i_p;
 layout(location = 1) in vec3 i_n;
 layout(location = 2) in uint i_row;
@@ -69,10 +77,20 @@ void main() {
     v_base = inst.base;
     v_glow = inst.glow;
     v_draw = i_row;
+#ifdef VELA_TEXTURES
+    v_uv = i_uv;
+    v_map = map_ids[i_row & 0x03ffffffu];
+#endif
 }
 #endif
 
 #ifdef ENTRY_fragment
+#ifdef VELA_TEXTURES
+layout(location = 5) in vec2 v_uv;
+layout(location = 6) flat in uint v_map;
+layout(set = 1, binding = 0) uniform texture2DArray base_maps;
+layout(set = 1, binding = 1) uniform sampler base_sampler;
+#endif
 layout(location = 0) in vec3 v_p;
 layout(location = 1) in vec3 v_n;
 layout(location = 2) flat in vec4 v_base;
@@ -106,6 +124,13 @@ float visibility(vec3 p, vec3 n, float nl) {
 }
 
 void main() {
+    vec3 base_color = v_base.rgb;
+#ifdef VELA_TEXTURES
+    // Sample before the LOD discard so derivatives are defined across the quad.
+    vec3 uvw = vec3(v_uv, float(max(v_map, 1u) - 1u));
+    vec3 texel = texture(sampler2DArray(base_maps, base_sampler), uvw).rgb;
+    base_color *= (v_map == 0u) ? vec3(1.0) : texel;
+#endif
     float metal = max(v_base.w, 0.0);
     // The sign carries the contact-shadow flag of the instance table.
     float rough = abs(v_glow.w);
@@ -136,9 +161,9 @@ void main() {
         nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2),
         0.00001
     );
-    vec3 f0 = mix(vec3(0.04), v_base.rgb, metal);
+    vec3 f0 = mix(vec3(0.04), base_color, metal);
     vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
-    vec3 albedo = v_base.rgb * (1.0 - metal);
+    vec3 albedo = base_color * (1.0 - metal);
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
     vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
     vec3 r_dir = reflect(-v, n);

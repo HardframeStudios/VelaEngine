@@ -160,6 +160,8 @@ pub struct Slot {
 /// Every uploaded geometry in shared GPU storage buffers.
 pub struct GeometryPool {
     pub vertices: w::Buffer,
+    #[cfg(feature = "textures")]
+    pub uvs: Option<w::Buffer>,
     pub indices: w::Buffer,
     pub clusters: w::Buffer,
     pub cluster_verts: w::Buffer,
@@ -221,6 +223,8 @@ impl GeometryPool {
         let max_slab_bytes = Self::storage_limit(device);
         Self {
             vertices: Self::vertex_buffer(device, vertex_capacity),
+            #[cfg(feature = "textures")]
+            uvs: None,
             indices: Self::index_buffer(device, index_capacity),
             clusters: Self::storage_buffer(
                 device,
@@ -463,6 +467,14 @@ impl GeometryPool {
                 );
             }
             self.vertices = next;
+            #[cfg(feature = "textures")]
+            if let Some(uvs) = &mut self.uvs {
+                let next = Self::uv_buffer(device, self.vertex_capacity);
+                if self.vertex_len > 0 {
+                    encoder.copy_buffer_to_buffer(uvs, 0, &next, 0, self.vertex_len * 8);
+                }
+                *uvs = next;
+            }
         }
         if indices > self.index_capacity {
             self.index_capacity = indices.next_power_of_two().min(max_indices);
@@ -626,6 +638,10 @@ impl GeometryPool {
             first_index * 4,
             bytemuck::cast_slice(g.indices()),
         );
+        #[cfg(feature = "textures")]
+        if let Some(uvs) = &self.uvs {
+            Self::write_uvs(queue, uvs, base_vertex, g);
+        }
 
         let (mut c_off, mut c_cnt, mut cv_off, mut cv_cnt, mut ct_off, mut ct_cnt) =
             (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
@@ -767,6 +783,10 @@ impl GeometryPool {
         if need[0] > self.vertex_capacity {
             self.vertex_capacity = grow(need[0], Self::VERTEX_BYTES);
             self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
+            #[cfg(feature = "textures")]
+            if self.uvs.is_some() {
+                self.uvs = Some(Self::uv_buffer(device, self.vertex_capacity));
+            }
         }
         if need[1] > self.index_capacity {
             self.index_capacity = grow(need[1], 4);

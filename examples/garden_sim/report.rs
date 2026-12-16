@@ -591,6 +591,25 @@ pub fn render_markdown(root: &Value) -> String {
         res.0, res.1
     );
 
+    if let Some(rows) = root["shaders"]["rows"].as_array() {
+        let section = &root["shaders"];
+        let _ = writeln!(
+            out,
+            "\n## Shader gallery ({} frames, {})\n",
+            section["frames"],
+            section["timing"].as_str().unwrap_or("unknown")
+        );
+        let _ = writeln!(out, "| Pipeline | p50 ms | p95 ms |\n| --- | ---: | ---: |");
+        for row in rows {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} |",
+                row["pipeline"].as_str().unwrap_or("unknown"),
+                opt_f(row.get("p50_ms"), 4),
+                opt_f(row.get("p95_ms"), 4)
+            );
+        }
+    }
     if let Some(garden) = root.get("garden") {
         render_garden_md(&mut out, garden);
     }

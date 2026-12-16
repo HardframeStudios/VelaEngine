@@ -569,6 +569,10 @@ impl Stream {
     }
 }
 
+#[cfg(feature = "textures")]
+#[path = "gpu_texture.rs"]
+pub mod textures;
+
 #[path = "gpu_renderer.rs"]
 pub mod renderer;
 pub use renderer::*;

@@ -262,13 +262,16 @@ pub fn render_scene_64(
 }
 
 #[test]
-fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
+fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
-    assert_eq!(root.len(), 5);
+    let total = 5 + usize::from(cfg!(feature = "textures"));
+    assert_eq!(root.len(), total);
     let mut checked = 0usize;
     for contract in root {
         let wgsl: Cow<'static, str> = match contract.name.as_ref() {
             "scene" => Cow::Borrowed(gpu::SHADER),
+            #[cfg(feature = "textures")]
+            "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
@@ -288,7 +291,7 @@ fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
         assert_clean_wgsl(&contract.name, &wgsl);
         checked += 1;
     }
-    assert_eq!(checked, if cfg!(feature = "hud") { 5 } else { 4 });
+    assert_eq!(checked, total - usize::from(!cfg!(feature = "hud")));
 
     #[cfg(feature = "lighting")]
     {
@@ -322,6 +325,120 @@ fn all_18_engine_contracts_validate_compiled_wgsl() -> TestResult {
             contract.validate_wgsl(wgsl)?;
             assert_clean_wgsl(&contract.name, wgsl);
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "textures")]
+#[test]
+fn native_texture_uploads_include_partial_blocks_and_small_mips() -> TestResult {
+    use vela::texture::{Texture, TextureLayout, formats::FORMATS};
+    let Some((device, queue)) = request_gpu() else {
+        return Ok(());
+    };
+    for &format in FORMATS {
+        let layout = TextureLayout {
+            format,
+            size: w::Extent3d {
+                width: 12,
+                height: 8,
+                depth_or_array_layers: 2,
+            },
+            mip_count: 4,
+        };
+        let levels = (0..4)
+            .map(|mip| layout.level(mip).map(|info| vec![0; info.bytes]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let texture = Texture::upload(&device, &queue, layout, &levels);
+        if device.features().contains(format.required_features()) {
+            assert_eq!(texture?.texture.mip_level_count(), 4);
+        } else {
+            assert!(matches!(
+                texture,
+                Err(vela::texture::TextureError::UnsupportedFormat(_))
+            ));
+        }
+    }
+    queue.submit([]);
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
+#[cfg(feature = "texture-rgba8")]
+#[test]
+fn shared_geometry_samples_uvs_and_independent_map_layers() -> TestResult {
+    use vela::texture::{Texture, TextureLayout};
+    let Some((device, queue)) = request_gpu() else {
+        return Ok(());
+    };
+    let fmt = w::TextureFormat::Rgba8UnormSrgb;
+    let layout = TextureLayout {
+        size: w::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        },
+        format: fmt,
+        mip_count: 1,
+    };
+    let pixels: [[u8; 4]; 8] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255; 4],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+    ];
+    let maps = Texture::upload(&device, &queue, layout, &[pixels.as_flattened()])?;
+    let mut scene = Scene::new();
+    let plane = Geometry::plane_geometry(1., 1.)?;
+    let left = scene
+        .add("left")
+        .at(-0.5, 0., 0.)
+        .with(Mesh::new(plane.clone(), 0xffffff).with_base_map(0))
+        .id();
+    scene
+        .add("right")
+        .at(0.5, 0., 0.)
+        .with(Mesh::new(plane, 0xffffff).with_base_map(1));
+    scene
+        .add("light")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.));
+    let camera = scene
+        .add("cam")
+        .at(0., 0., 5.)
+        .with(Camera::orthographic(2., 0.1, 10.))
+        .id();
+    let mut plain = gpu::Renderer::new(&device, fmt, 1);
+    let white = render_scene_64(&device, &queue, &mut plain, &mut scene, camera)?;
+    assert!(gpu::lock_scene(&plain.scene_gpu).pool.uvs.is_none());
+    let mut renderer =
+        gpu::Renderer::with_textures_and_scene(&device, fmt, 1, maps, plain.scene_gpu);
+    let image = render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+    for (x, y, dominant) in [(8, 40, 0), (24, 40, 1), (8, 24, 2), (40, 40, 1)] {
+        let start = (y * 64 + x) * 4;
+        let rgb = &image[start..start + 3];
+        assert!(
+            rgb[dominant] > 140 && rgb[(dominant + 1) % 3] < 100,
+            "{x},{y}: {rgb:?}"
+        );
+    }
+    {
+        let mut gpu = gpu::lock_scene(&renderer.scene_gpu);
+        let capacity = gpu.pool.vertex_capacity;
+        assert!(gpu.pool.grow_base_buffers(&device, &queue, capacity, 0));
+    }
+    assert_eq!(
+        render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
+        image
+    );
+    for layer in [None, Some(u32::MAX)] {
+        scene.get_mut::<Mesh>(left).ok_or("missing plane")?.base_map = layer;
+        let changed = render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+        let p = (40 * 64 + 8) * 4;
+        assert_eq!(&changed[p..p + 4], &white[p..p + 4]);
     }
     Ok(())
 }

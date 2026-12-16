@@ -537,10 +537,16 @@ pub fn lock_scene(scene: &SharedGpuScene) -> MutexGuard<'_, GpuScene> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(feature = "textures")]
+pub const TEXTURE_FEATURES: w::Features = vela_texture::formats::DEVICE_FEATURES;
+#[cfg(not(feature = "textures"))]
+pub const TEXTURE_FEATURES: w::Features = w::Features::empty();
+
 /// Optional features actively used by Vela when the adapter offers them:
 /// GPU pass timing, indirect `first_instance` batching and optional packed bloom.
 pub const OPTIONAL_FEATURES: w::Features = w::Features::TIMESTAMP_QUERY
     .union(w::Features::INDIRECT_FIRST_INSTANCE)
+    .union(TEXTURE_FEATURES)
     .union(if cfg!(feature = "post") {
         w::Features::RG11B10UFLOAT_RENDERABLE
     } else {

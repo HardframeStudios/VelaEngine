@@ -24,6 +24,8 @@ use std::{
 /// Identity of a kind. The addresses stay unique while the kind holds its `Arc`s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KindKey {
+    #[cfg(feature = "textures")]
+    pub base_map: Option<u32>,
     pub geometry: usize,
     /// Address of the level list, zero without levels.
     pub levels: usize,
@@ -37,6 +39,8 @@ impl KindKey {
     #[inline]
     pub fn of(mesh: &Mesh) -> Self {
         Self {
+            #[cfg(feature = "textures")]
+            base_map: mesh.base_map,
             geometry: mesh.geometry.key(),
             levels: mesh
                 .levels
@@ -57,6 +61,8 @@ impl Hash for KindKey {
         let flags = u64::from(self.cast_shadows)
             | u64::from(self.static_caster) << 1
             | u64::from(self.use_clusters) << 2;
+        #[cfg(feature = "textures")]
+        let flags = flags ^ self.base_map.map_or(0, |id| (u64::from(id) + 1) << 3);
         state.write_u64(
             self.geometry as u64
                 ^ (self.levels as u64).rotate_left(21)

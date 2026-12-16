@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -24,6 +24,28 @@ diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
 glsl = ["vela-shader/glsl"]
 gpu = ["dep:wgpu", "dep:bytemuck", "glsl", "vela-lighting?/gpu"]
+# Renderer only; choose the on-device format(s) independently of the container.
+textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
+texture-rgba8 = ["textures", "vela-texture/rgba8"]
+texture-r8 = ["textures", "vela-texture/r8"]
+texture-rg8 = ["textures", "vela-texture/rg8"]
+texture-r16 = ["textures", "vela-texture/r16"]
+texture-rgba16f = ["textures", "vela-texture/rgba16f"]
+texture-rgb9e5 = ["textures", "vela-texture/rgb9e5"]
+texture-bc4 = ["textures", "vela-texture/bc4"]
+texture-bc5 = ["textures", "vela-texture/bc5"]
+texture-bc6h = ["textures", "vela-texture/bc6h"]
+texture-bc7 = ["textures", "vela-texture/bc7"]
+texture-etc2 = ["textures", "vela-texture/etc2"]
+texture-astc = ["textures", "vela-texture/astc"]
+texture-astc-hdr = ["textures", "vela-texture/astc-hdr"]
+texture-all = [
+    "texture-rgba8", "texture-r8", "texture-rg8", "texture-r16", "texture-rgba16f",
+    "texture-rgb9e5", "texture-bc4", "texture-bc5", "texture-bc6h", "texture-bc7",
+    "texture-etc2", "texture-astc", "texture-astc-hdr",
+]
+ktx2 = ["textures", "vela-texture/ktx2"]
+zstd = ["ktx2", "vela-texture/zstd"]
 hud = ["gpu", "dep:font8x8"]
 desktop = ["gpu", "dep:winit"]
 atom = ["desktop", "hud", "diagnostics", "devtools"]
@@ -41,6 +63,7 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-texture = { path = "crates/vela-texture", optional = true }
 vela-post = { path = "crates/vela-post", optional = true }
 vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
 vela-lighting = { path = "crates/vela-lighting", optional = true }

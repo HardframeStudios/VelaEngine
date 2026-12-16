@@ -184,7 +184,11 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         .prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
 
     let clear = lab.gallery.scene.background;
-    let (builtin_gpu, glsl_gpu, tsl_gpu) = {
+    #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+    if let Some(renderer) = &mut lab.renderer_textured {
+        renderer.prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
+    }
+    let results = {
         let mut ctx = GpuBenchCtx {
             device: &lab.device,
             queue: &lab.queue,
@@ -193,15 +197,32 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             clear,
             timer: &mut lab.timer,
         };
-        let b = bench_gpu_pass(&mut ctx, &lab.renderer_builtin, frames)?;
-        let g = bench_gpu_pass(&mut ctx, &lab.renderer_glsl, frames)?;
-        let t = bench_gpu_pass(&mut ctx, &lab.renderer_tsl, frames)?;
-        (b, g, t)
+        let mut passes = Vec::with_capacity(4);
+        passes.push((
+            "Built-in scene.glsl",
+            bench_gpu_pass(&mut ctx, &lab.renderer_builtin, frames)?,
+        ));
+        #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+        if let Some(renderer) = &lab.renderer_textured {
+            passes.push((
+                "Base map array",
+                bench_gpu_pass(&mut ctx, renderer, frames)?,
+            ));
+        }
+        passes.push((
+            "Runtime GLSL #version 450",
+            bench_gpu_pass(&mut ctx, &lab.renderer_glsl, frames)?,
+        ));
+        passes.push((
+            "Runtime TSL NodeMaterial",
+            bench_gpu_pass(&mut ctx, &lab.renderer_tsl, frames)?,
+        ));
+        passes
     };
 
     let parity = lab.measure_parity()?;
 
-    let timing_src = if glsl_gpu.used_timestamps {
+    let timing_src = if results.iter().all(|(_, stats)| stats.used_timestamps) {
         "GPU timestamp"
     } else {
         "sync wall-clock"
@@ -243,18 +264,31 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         "   {:<34} {:>12} {:>12}",
         "Pipeline", "p50 (ms)", "p95 (ms)"
     );
-    println!(
-        "   {:<34} {:>12.4} {:>12.4}",
-        "Built-in Trusted scene.glsl", builtin_gpu.p50_ms, builtin_gpu.p95_ms
-    );
-    println!(
-        "   {:<34} {:>12.4} {:>12.4}",
-        "Runtime GLSL #version 450", glsl_gpu.p50_ms, glsl_gpu.p95_ms
-    );
-    println!(
-        "   {:<34} {:>12.4} {:>12.4}",
-        "Runtime TSL NodeMaterial", tsl_gpu.p50_ms, tsl_gpu.p95_ms
-    );
+    for (name, stats) in &results {
+        println!(
+            "   {name:<34} {:>12.4} {:>12.4}",
+            stats.p50_ms, stats.p95_ms
+        );
+    }
+    if lab.opts.save {
+        use vela::devtools::json;
+        let rows: Vec<_> = results
+            .iter()
+            .map(|(name, s)| {
+                json!({
+                    "pipeline": name, "p50_ms": s.p50_ms, "p95_ms": s.p95_ms,
+                })
+            })
+            .collect();
+        crate::report::save_section(crate::report::SaveRequest {
+            info: &info,
+            resolution: [WIDTH, HEIGHT],
+            key: "shaders",
+            payload: json!({"frames": frames, "timing": timing_src, "rows": rows}),
+            explicit_path: None,
+            save_auto: true,
+        })?;
+    }
     println!("-----------------------------------------------------------------------------");
     println!(" [3] Visual Parity (Full-Frame Offscreen GLSL vs TSL Readback)");
     println!(

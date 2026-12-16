@@ -23,6 +23,8 @@ pub struct Renderer {
     /// The `Frame` uniform of `scene.glsl`: 14 `vec4f`.
     pub uniform: w::Buffer,
     pub main: w::RenderPipeline,
+    #[cfg(feature = "textures")]
+    pub textures: Option<super::textures::TextureBindings>,
     pub group: w::BindGroup,
     pub shadow: w::RenderPipeline,
     pub shadow_group: w::BindGroup,
@@ -158,9 +160,20 @@ impl Renderer {
         shader: &w::ShaderModule,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        let shadow_size = shadow_size.max(1);
         let main = pipeline(device, shader, Some(format));
         let shadow = pipeline(device, shader, None);
+        Self::from_pipelines(device, format, shadow_size, main, shadow, scene_gpu)
+    }
+
+    pub fn from_pipelines(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        main: w::RenderPipeline,
+        shadow: w::RenderPipeline,
+        scene_gpu: SharedGpuScene,
+    ) -> Self {
+        let shadow_size = shadow_size.max(1);
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela view"),
             size: 14 * 16,
@@ -188,6 +201,8 @@ impl Renderer {
         Self {
             device: device.clone(),
             surface_format: format,
+            #[cfg(feature = "textures")]
+            textures: None,
             uniform,
             main,
             group,
@@ -341,6 +356,11 @@ impl Renderer {
             gpu.instances.upload(&self.device, queue, &view.table)?;
         }
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
+        #[cfg(feature = "textures")]
+        if let Some(textures) = &mut self.textures {
+            gpu.pool.enable_uvs(&self.device, queue);
+            textures.sync(&self.device, queue, &self.main, &view.table);
+        }
         if self.bound_instances != gpu.instances.generation {
             (self.group, self.shadow_group) = bind_groups(
                 &self.device,
@@ -423,6 +443,11 @@ impl Renderer {
         pass.set_pipeline(&self.main);
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
+        #[cfg(feature = "textures")]
+        if let (Some(textures), Some(uvs)) = (&self.textures, &gpu.pool.uvs) {
+            pass.set_bind_group(1, &textures.group, &[]);
+            pass.set_vertex_buffer(2, uvs.slice(..));
+        }
         self.color.draw(pass, &gpu.pool);
     }
 }
@@ -640,6 +665,15 @@ pub fn pipeline(
     shader: &w::ShaderModule,
     format: Option<w::TextureFormat>,
 ) -> w::RenderPipeline {
+    pipeline_with_uv(device, shader, format, false)
+}
+
+pub fn pipeline_with_uv(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    format: Option<w::TextureFormat>,
+    textured: bool,
+) -> w::RenderPipeline {
     let targets = [format.map(Into::into)];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela opaque"),
@@ -659,7 +693,12 @@ pub fn pipeline(
                     step_mode: w::VertexStepMode::Instance,
                     attributes: &ROW_ATTRIBUTES,
                 }),
-            ],
+                Some(w::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: w::VertexStepMode::Vertex,
+                    attributes: &w::vertex_attr_array![3 => Float32x2],
+                }),
+            ][..if textured { 3 } else { 2 }],
         },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {

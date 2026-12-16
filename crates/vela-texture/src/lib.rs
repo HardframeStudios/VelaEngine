@@ -1,0 +1,122 @@
+//! Filterable 2D textures and arrays. Each mip contains all layers, tightly
+//! packed, in layer order. RGB transfer is determined by the format, not the slot.
+
+use wgpu_types::TextureDimension;
+pub use wgpu_types::{Extent3d, TextureFormat};
+
+pub mod formats;
+
+#[cfg(feature = "gpu")]
+pub mod gpu;
+#[cfg(feature = "gpu")]
+pub use gpu::Texture;
+#[cfg(feature = "ktx2")]
+pub mod container;
+#[cfg(feature = "ktx2")]
+pub use container::Ktx2;
+
+#[derive(Debug)]
+pub enum TextureError {
+    InvalidSize,
+    InvalidMipCount,
+    UnalignedBase,
+    UnsupportedFormat(TextureFormat),
+    LevelSize {
+        mip: u32,
+        expected: usize,
+        actual: u64,
+    },
+    #[cfg(feature = "ktx2")]
+    Container(ktx2::ParseError),
+    #[cfg(feature = "ktx2")]
+    UnsupportedContainer,
+    #[cfg(feature = "ktx2")]
+    UnsupportedVkFormat(Option<ktx2::Format>),
+    #[cfg(feature = "ktx2")]
+    UnsupportedCompression(ktx2::SupercompressionScheme),
+    #[cfg(feature = "zstd")]
+    InvalidZstd(u32),
+}
+
+impl std::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "texture error: {self:?}")
+    }
+}
+impl std::error::Error for TextureError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureLayout {
+    pub size: Extent3d,
+    pub format: TextureFormat,
+    pub mip_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MipLayout {
+    pub mip: u32,
+    /// Copy extent rounded out to whole blocks, even for the 1x1 mip.
+    pub physical: Extent3d,
+    pub bytes_per_row: u32,
+    pub rows_per_image: u32,
+    pub bytes: usize,
+}
+
+impl TextureLayout {
+    /// WebGPU requires block-aligned base dimensions, but not aligned mip tails.
+    pub fn level(self, mip: u32) -> Result<MipLayout, TextureError> {
+        let Self {
+            size,
+            format,
+            mip_count,
+        } = self;
+        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+            return Err(TextureError::InvalidSize);
+        }
+        if mip >= mip_count || mip_count > size.max_mips(TextureDimension::D2) {
+            return Err(TextureError::InvalidMipCount);
+        }
+        if !formats::enabled(format) {
+            return Err(TextureError::UnsupportedFormat(format));
+        }
+        let block = format
+            .block_copy_size(None)
+            .ok_or(TextureError::UnsupportedFormat(format))?;
+        let (bw, bh) = format.block_dimensions();
+        if !size.width.is_multiple_of(bw) || !size.height.is_multiple_of(bh) {
+            return Err(TextureError::UnalignedBase);
+        }
+        let physical = size
+            .mip_level_size(mip, TextureDimension::D2)
+            .physical_size(format);
+        let bytes_per_row = (physical.width / bw)
+            .checked_mul(block)
+            .ok_or(TextureError::InvalidSize)?;
+        let rows_per_image = physical.height / bh;
+        let bytes = (bytes_per_row as usize)
+            .checked_mul(rows_per_image as usize)
+            .and_then(|n| n.checked_mul(size.depth_or_array_layers as usize))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(TextureError::InvalidSize)?;
+        Ok(MipLayout {
+            mip,
+            physical,
+            bytes_per_row,
+            rows_per_image,
+            bytes,
+        })
+    }
+}
+
+impl MipLayout {
+    pub fn check(self, actual: u64) -> Result<(), TextureError> {
+        if actual != self.bytes as u64 {
+            return Err(TextureError::LevelSize {
+                mip: self.mip,
+                expected: self.bytes,
+                actual,
+            });
+        }
+        Ok(())
+    }
+}

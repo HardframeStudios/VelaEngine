@@ -11,6 +11,37 @@ pub fn scene_contract() -> ShaderContract {
     vela_shader::scene_contract()
 }
 
+#[cfg(feature = "textures")]
+pub fn scene_textured_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    let mut contract = scene_contract();
+    contract.name = "scene_textured".into();
+    contract.bindings.push(BindingSpec {
+        group: 1,
+        binding: 0,
+        name: "base_maps".into(),
+        visibility: StageMask::FRAGMENT,
+        kind: BindingKind::Texture {
+            dim: TextureDim::D2Array,
+            sample: SampleKind::Float { filterable: true },
+            multisampled: false,
+        },
+    });
+    contract
+        .sampler(1, 1, "base_sampler", StageMask::FRAGMENT)
+        .storage_ro(1, 2, "map_ids", StageMask::VERTEX, Some(4))
+        .vertex_stream(
+            2,
+            8,
+            VertexStep::Vertex,
+            &[VertexAttrSpec {
+                location: 3,
+                offset: 0,
+                format: AttrFormat::Float32x2,
+            }],
+        )
+}
+
 /// Contract for `src/shaders/instance_scatter.glsl` (`scatter` compute pass).
 pub fn instance_scatter_contract() -> ShaderContract {
     ShaderContract::new("instance_scatter")
@@ -91,6 +122,8 @@ pub fn hud_contract() -> ShaderContract {
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
         scene_contract(),
+        #[cfg(feature = "textures")]
+        scene_textured_contract(),
         instance_scatter_contract(),
         cloud_compute_contract(),
         cloud_render_contract(),

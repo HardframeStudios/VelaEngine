@@ -4,6 +4,8 @@
 
 pub use glam;
 pub use vela_shader;
+#[cfg(feature = "textures")]
+pub use vela_texture as texture;
 #[cfg(all(
     feature = "desktop",
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))

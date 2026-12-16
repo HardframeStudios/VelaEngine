@@ -148,6 +148,8 @@ impl Session {
                 "1" => d.opts.mode = ViewMode::Split,
                 "2" => d.opts.mode = ViewMode::Glsl,
                 "3" => d.opts.mode = ViewMode::Tsl,
+                #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
+                "5" if d.renderer_textured.is_some() => d.opts.mode = ViewMode::Textures,
                 "4" => {
                     d.opts.mode = ViewMode::Diff;
                     d.parity_dirty = true;

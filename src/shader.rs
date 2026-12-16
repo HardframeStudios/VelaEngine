@@ -1,6 +1,8 @@
 //! Unified GLSL (`#version 450`) and TSL (Rust arena) shader pipeline targeting Vela's
 //! common [`ShaderContract`] → WGSL → `wgpu` backend.
 
+#[cfg(feature = "textures")]
+pub use crate::shader_contracts::scene_textured_contract;
 pub use crate::shader_contracts::{
     all_root_contracts, cloud_compute_contract, cloud_render_contract, hud_contract,
     instance_scatter_contract, scene_contract,

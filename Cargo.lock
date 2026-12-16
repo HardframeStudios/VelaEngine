@@ -751,6 +751,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "ktx2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d50be8a24c37debdf3170be6ca396d5b5b165f37f94837891adac735ca416b8"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1554,6 +1563,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1988,6 +2003,7 @@ dependencies = [
  "vela-lighting",
  "vela-post",
  "vela-shader",
+ "vela-texture",
  "wgpu",
  "winit",
 ]
@@ -2029,6 +2045,16 @@ version = "0.1.0"
 dependencies = [
  "naga",
  "wgpu",
+]
+
+[[package]]
+name = "vela-texture"
+version = "0.1.0"
+dependencies = [
+ "ktx2",
+ "ruzstd",
+ "wgpu",
+ "wgpu-types",
 ]
 
 [[package]]

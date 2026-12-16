@@ -8,10 +8,7 @@ use crate::{
     simd::{BoundingSphere, compute_normal_cone, compute_sphere_epos14},
 };
 use glam::Vec3;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One raw meshlet produced during LOD-0 or coarse re-partitioning.
 #[derive(Clone, Debug)]
@@ -746,7 +743,7 @@ pub fn build_lod0_meshlets(
     };
     let reordered = concat(|part| &part.reordered);
     let sources: Vec<&[u32]> = meshlets.iter().map(|m| m.source_tris.as_slice()).collect();
-    let source_tris = crate::workers::parallel_concat(&sources, workers);
+    let source_tris = crate::workers::parallel_concat_arc(&sources, workers);
     let mut clusters = Clusters::with_capacities(meshlets.len(), 0);
     clusters.local_verts = concat(|part| &part.local_verts);
     clusters.local_tris = concat(|part| &part.local_tris);
@@ -781,7 +778,7 @@ pub fn build_lod0_meshlets(
             tri_offset += tri_count;
         }
     }
-    clusters.source_triangles = Some(Arc::from(source_tris));
+    clusters.source_triangles = Some(source_tris);
 
     (meshlets, reordered, clusters)
 }

@@ -45,6 +45,7 @@ fn pool_maps_and_concatenates_in_order() {
     assert_eq!(parallel_concat(&slices, 8), serial);
     assert_eq!(parallel_concat(&slices, 1), serial);
     assert!(parallel_concat::<u32>(&[], 8).is_empty());
+    assert_eq!(*vela::workers::parallel_concat_arc(&slices, 8), *serial);
 }
 
 #[test]

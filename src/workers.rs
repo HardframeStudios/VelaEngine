@@ -360,28 +360,39 @@ where
     slots.into_iter().filter_map(OnceLock::into_inner).collect()
 }
 
-/// Elements below which [`parallel_concat`] copies on the caller alone.
+/// Elements below which [`parallel_fill`] copies on the caller alone.
 pub const CONCAT_SERIAL: usize = 1 << 18;
 
-/// Concatenate `parts` in order, copying runs of them on up to `max_workers`
-/// threads. The pages of the result are first touched by the thread that
-/// fills them, so a large result is neither copied nor faulted in by one core.
-pub fn parallel_concat<T: Copy + Send + Sync>(parts: &[&[T]], max_workers: usize) -> Vec<T> {
+/// Write `parts` in order into `slots`, which they fill exactly, copying runs
+/// of them on up to `max_workers` threads. Every slot is written when this
+/// returns. A page of `slots` is first touched by the thread that fills it, so
+/// a large buffer is neither copied nor faulted in by one core.
+///
+/// # Panics
+/// When the parts and `slots` differ in length.
+pub fn parallel_fill<T: Copy + Send + Sync>(
+    slots: &mut [std::mem::MaybeUninit<T>],
+    parts: &[&[T]],
+    max_workers: usize,
+) {
     let total: usize = parts.iter().map(|part| part.len()).sum();
-    let mut out: Vec<T> = Vec::with_capacity(total);
+    assert_eq!(slots.len(), total, "parts must fill the slots exactly");
+    let fill = |run: &[&[T]], mut slots: &mut [std::mem::MaybeUninit<T>]| {
+        for part in run {
+            let (head, tail) = slots.split_at_mut(part.len());
+            head.write_copy_of_slice(part);
+            slots = tail;
+        }
+    };
     let workers = max_workers.min(cpu_count());
     if workers <= 1 || total < CONCAT_SERIAL {
-        for part in parts {
-            out.extend_from_slice(part);
-        }
-        return out;
+        return fill(parts, slots);
     }
     // Consecutive parts of about `grain` elements with their share of the
-    // spare capacity, split off front to back.
+    // slots, split off front to back.
     let grain = total.div_ceil(workers * 4);
     let mut tasks = Vec::with_capacity(workers * 4 + 1);
-    let mut spare = &mut out.spare_capacity_mut()[..total];
-    let mut rest = parts;
+    let (mut rest, mut spare) = (parts, slots);
     while !rest.is_empty() {
         let (mut count, mut len) = (0, 0);
         while count < rest.len() && (count == 0 || len < grain) {
@@ -389,28 +400,42 @@ pub fn parallel_concat<T: Copy + Send + Sync>(parts: &[&[T]], max_workers: usize
             count += 1;
         }
         let (run, later) = rest.split_at(count);
-        let (slots, after) = std::mem::take(&mut spare).split_at_mut(len);
-        tasks.push(Mutex::new((run, slots)));
+        let (head, after) = spare.split_at_mut(len);
+        tasks.push(Mutex::new((run, head)));
         (rest, spare) = (later, after);
     }
     parallel_for(tasks.len(), workers, |index| {
         let mut task = tasks[index]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (run, slots) = &mut *task;
-        for part in run.iter() {
-            let (head, tail) = std::mem::take(slots).split_at_mut(part.len());
-            head.write_copy_of_slice(part);
-            *slots = tail;
-        }
+        let (run, head) = &mut *task;
+        fill(run, std::mem::take(head));
     });
-    drop(tasks);
-    // SAFETY: the tasks split the first `total` slots of the spare capacity
-    // front to back, each task owning exactly as many slots as its parts have
-    // elements, and `parallel_for` returned, so every task ran to its end and
-    // wrote each of its slots once. A panic in a task unwinds past this line.
+}
+
+/// Concatenate `parts` in order with [`parallel_fill`].
+pub fn parallel_concat<T: Copy + Send + Sync>(parts: &[&[T]], max_workers: usize) -> Vec<T> {
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    let mut out: Vec<T> = Vec::with_capacity(total);
+    parallel_fill(&mut out.spare_capacity_mut()[..total], parts, max_workers);
+    // SAFETY: `parallel_fill` returned, so it wrote each of the first `total`
+    // slots of the spare capacity. A panic in it unwinds past this line.
     unsafe {
         out.set_len(total);
     }
     out
+}
+
+/// [`parallel_concat`] straight into a shared slice, without the copy of
+/// `Arc::from(Vec)`.
+pub fn parallel_concat_arc<T: Copy + Send + Sync>(parts: &[&[T]], max_workers: usize) -> Arc<[T]> {
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    let mut out = Arc::<[T]>::new_uninit_slice(total);
+    let Some(slots) = Arc::get_mut(&mut out) else {
+        // Not reached: nothing else holds the allocation yet.
+        return parts.concat().into();
+    };
+    parallel_fill(slots, parts, max_workers);
+    // SAFETY: `parallel_fill` returned, so it wrote every slot of the slice.
+    unsafe { out.assume_init() }
 }

@@ -1,0 +1,74 @@
+{
+  "metadata": {
+    "commit": "9e2cb767597bd4f16a739baebbab83b3ce59053c40660d9b2525f0f863bd4a63",
+    "commit_short": "9e2cb76",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "post": {
+    "controlled": {
+      "camera_motion": "deterministic gentle pan/yaw toward sun, hero orb, and lanterns",
+      "frames": 60,
+      "lighting_preset": "6: All 5 Combined",
+      "resolution": [
+        1280,
+        720
+      ],
+      "scene": "volumetrics canyon",
+      "warmup": 16
+    },
+    "rows": [
+      {
+        "cpu_delta_ms_p50": 0.0,
+        "frame_delta_ms_p50": 0.0,
+        "frame_wall_ms_p50": 3.064,
+        "label": "Off",
+        "submitted_cpu_ms_p50": 0.354
+      },
+      {
+        "cpu_delta_ms_p50": 0.174,
+        "frame_delta_ms_p50": 0.851,
+        "frame_wall_ms_p50": 3.915,
+        "label": "Clean",
+        "submitted_cpu_ms_p50": 0.528
+      },
+      {
+        "cpu_delta_ms_p50": 0.083,
+        "frame_delta_ms_p50": 0.674,
+        "frame_wall_ms_p50": 3.738,
+        "label": "Bodycam",
+        "submitted_cpu_ms_p50": 0.437
+      },
+      {
+        "cpu_delta_ms_p50": 0.111,
+        "frame_delta_ms_p50": 0.843,
+        "frame_wall_ms_p50": 3.907,
+        "label": "Rain",
+        "submitted_cpu_ms_p50": 0.465
+      },
+      {
+        "cpu_delta_ms_p50": 0.111,
+        "frame_delta_ms_p50": 0.741,
+        "frame_wall_ms_p50": 3.805,
+        "label": "Underwater",
+        "submitted_cpu_ms_p50": 0.465
+      }
+    ]
+  }
+}

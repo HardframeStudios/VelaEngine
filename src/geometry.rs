@@ -13,6 +13,21 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
 }
+/// Create indexed bind geometry once at load time. Morph deltas and skin
+/// influences stay in the primitive and use this same vertex order.
+#[cfg(feature = "animation-asset")]
+impl TryFrom<&crate::animation::archive::Primitive> for Geometry {
+    type Error = GeometryError;
+    fn try_from(mesh: &crate::animation::archive::Primitive) -> Result<Self, Self::Error> {
+        Self::new(
+            mesh.vertices
+                .iter()
+                .map(|p| Vertex::new(p.position, p.normal))
+                .collect(),
+            mesh.indices.clone(),
+        )
+    }
+}
 impl Vertex {
     pub fn new(position: Vec3, normal: Vec3) -> Self {
         Self {

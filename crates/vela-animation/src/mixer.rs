@@ -1,0 +1,118 @@
+use crate::{AnimationClip, Local, Pose, Result, Skeleton};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnimationLod {
+    pub visible: bool,
+    pub stride: u32,
+    pub phase: u32,
+}
+impl Default for AnimationLod {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            stride: 1,
+            phase: 0,
+        }
+    }
+}
+impl AnimationLod {
+    pub fn for_screen_height(pixels: f32, phase: u32) -> Self {
+        Self {
+            visible: pixels > 0.,
+            stride: if pixels >= 160. {
+                1
+            } else if pixels >= 48. {
+                2
+            } else {
+                4
+            },
+            phase,
+        }
+    }
+}
+
+/// Like VibeEngine's Apathy PoseAnimator, a fade starts at the last displayed
+/// pose. Interrupting a fade neither pops nor creates another player.
+pub struct AnimationMixer {
+    pub pose: Pose,
+    pub clip: Arc<AnimationClip>,
+    pub time: f32,
+    pub speed: f32,
+    pub looping: bool,
+    pub from: Vec<Local>,
+    #[cfg(feature = "morph-targets")]
+    pub from_weights: Vec<f32>,
+    pub fade_duration: f32,
+    pub fade_elapsed: f32,
+    pub frame: u64,
+    pub visible: bool,
+}
+impl AnimationMixer {
+    pub fn new(skeleton: Arc<Skeleton>, clip: Arc<AnimationClip>) -> Result<Self> {
+        let mut pose = Pose::new(skeleton);
+        clip.sample(0., &mut pose)?;
+        Ok(Self {
+            from: pose.local.clone(),
+            #[cfg(feature = "morph-targets")]
+            from_weights: pose.weights.clone(),
+            pose,
+            clip,
+            time: 0.,
+            speed: 1.,
+            looping: true,
+            fade_duration: 0.,
+            fade_elapsed: 0.,
+            frame: 0,
+            visible: false,
+        })
+    }
+    pub fn play(&mut self, clip: Arc<AnimationClip>, fade_seconds: f32) -> &mut Self {
+        self.from.copy_from_slice(&self.pose.local);
+        #[cfg(feature = "morph-targets")]
+        self.from_weights.copy_from_slice(&self.pose.weights);
+        self.fade_duration = fade_seconds.max(0.);
+        self.fade_elapsed = 0.;
+        self.clip = clip;
+        self.time = 0.;
+        self.visible = false;
+        self
+    }
+    pub fn seek(&mut self, time: f32) -> Result<()> {
+        self.time = self.clip.time(time, self.looping);
+        self.fade_elapsed = self.fade_duration;
+        self.clip.sample(self.time, &mut self.pose)
+    }
+    /// Advance even when culled. Returns whether a new pose was evaluated.
+    /// For shared poses pass the most detailed LOD of all visible followers.
+    pub fn update(&mut self, dt: f32, lod: AnimationLod) -> Result<bool> {
+        let dt = if dt.is_finite() { dt.max(0.) } else { 0. };
+        self.time = self.clip.time(self.time + dt * self.speed, self.looping);
+        self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);
+        let due = !self.visible
+            || self
+                .frame
+                .wrapping_add(lod.phase as u64)
+                .is_multiple_of(lod.stride.max(1) as u64);
+        self.frame = self.frame.wrapping_add(1);
+        self.visible = lod.visible;
+        if !due || !lod.visible {
+            return Ok(false);
+        }
+        self.clip.sample_local(self.time, &mut self.pose)?;
+        if self.fade_elapsed < self.fade_duration {
+            let t = self.fade_elapsed / self.fade_duration;
+            for (p, a) in self.pose.local.iter_mut().zip(&self.from) {
+                p.translation = a.translation.lerp(p.translation, t);
+                p.scale = a.scale.lerp(p.scale, t);
+                p.rotation = a.rotation.slerp(p.rotation, t);
+            }
+            #[cfg(feature = "morph-targets")]
+            for (w, &a) in self.pose.weights.iter_mut().zip(&self.from_weights) {
+                *w = a + (*w - a) * t;
+            }
+        }
+        self.pose.compose();
+        Ok(true)
+    }
+}

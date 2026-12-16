@@ -1,0 +1,20 @@
+[package]
+name = "vela-animation"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["simd"]
+simd = []
+blending = []
+skinning = []
+morph-targets = []
+collision = []
+archive = ["skinning", "morph-targets"]
+
+[dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

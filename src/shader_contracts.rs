@@ -153,6 +153,16 @@ pub fn hud_contract() -> ShaderContract {
         .fragment_entry("fragment")
 }
 
+#[cfg(feature = "gpu-skinning")]
+pub fn skinning_contract() -> ShaderContract {
+    ShaderContract::new("skinning")
+        .storage_ro(0, 0, "source", StageMask::COMPUTE, Some(16))
+        .storage_ro(0, 1, "pose", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 2, "vertices", StageMask::COMPUTE, Some(4))
+        .storage_rw(0, 3, "previous", StageMask::COMPUTE, Some(16))
+        .compute_entry("skin", [64, 1, 1])
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -161,6 +171,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         scene_textured_contract(),
         #[cfg(feature = "pbr")]
         scene_pbr_contract(),
+        #[cfg(feature = "gpu-skinning")]
+        skinning_contract(),
         instance_scatter_contract(),
         cloud_compute_contract(),
         cloud_render_contract(),

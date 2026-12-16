@@ -50,6 +50,12 @@ pub fn import_profile(
     root: Option<&Path>,
     profile: vela::asset::Profile,
 ) -> Result<Bake> {
+    let (doc, buffers) = document(bytes, root)?;
+    static_scene(&doc, &buffers, root, profile)
+}
+
+pub type Buffers<'a> = Vec<Cow<'a, [u8]>>;
+pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, Buffers<'a>)> {
     // Preserve the borrowed BIN chunk. Gltf::from_slice otherwise duplicates
     // the entire binary payload just to attach it to the owned document.
     let (json, mut blob) = if bytes.starts_with(b"glTF") {
@@ -112,7 +118,16 @@ pub fn import_profile(
             check_span(&s.values().view(), s.values().offset(), a.size(), s.count())?;
         }
     }
-    let mut bake = materials::import_profile(&doc, &buffers, root, profile)?;
+    Ok((doc, buffers))
+}
+
+pub fn static_scene(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    profile: vela::asset::Profile,
+) -> Result<Bake> {
+    let mut bake = materials::import_profile(doc, buffers, root, profile)?;
     let mut meshes = Vec::with_capacity(doc.meshes().len());
     let mut default = None;
     for mesh in doc.meshes() {
@@ -129,7 +144,7 @@ pub fn import_profile(
                     bake.materials.len() as u32
                 }),
             };
-            let g = primitive(&p, &buffers)
+            let g = primitive(&p, buffers)
                 .with_context(|| format!("mesh {} primitive {}", mesh.index(), p.index()))?;
             ensure!(
                 g.uvs().is_some() || bake.materials[material as usize - 1].maps == [0; 4],
@@ -230,6 +245,15 @@ pub fn primitive(p: &Primitive<'_>, buffers: &[Cow<'_, [u8]>]) -> Result<Geometr
         p.morph_targets().next().is_none(),
         "morph targets require a static export"
     );
+    geometry(p, buffers, None)
+}
+
+/// When missing normals split indexed vertices, remap deformation streams too.
+pub fn geometry(
+    p: &Primitive<'_>,
+    buffers: &[Cow<'_, [u8]>],
+    corner_map: Option<&mut Vec<u32>>,
+) -> Result<Geometry> {
     let n = p
         .get(&Semantic::Positions)
         .context("missing POSITION")?
@@ -311,6 +335,9 @@ pub fn primitive(p: &Primitive<'_>, buffers: &[Cow<'_, [u8]>]) -> Result<Geometr
         attrs.uvs = expand(attrs.uvs, &indices);
         attrs.colors = expand(attrs.colors, &indices);
         attrs.tangents = None;
+        if let Some(map) = corner_map {
+            map.extend_from_slice(&indices);
+        }
         for (i, next) in indices.iter_mut().zip(0u32..) {
             *i = next;
         }

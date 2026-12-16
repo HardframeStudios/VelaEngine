@@ -2105,6 +2105,7 @@ dependencies = [
  "pollster",
  "softbuffer",
  "tobj",
+ "vela-animation",
  "vela-devtools",
  "vela-lighting",
  "vela-post",
@@ -2112,6 +2113,13 @@ dependencies = [
  "vela-texture",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "vela-animation"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]

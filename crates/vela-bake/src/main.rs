@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Instant};
 use vela::asset::Asset;
 use vela_bake::Bake;
 
-pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.";
+pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
 
 pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
     let mut runs = [0u64; 31];
@@ -70,6 +70,24 @@ pub fn main() -> Result<()> {
     }
     let input = input.context(USAGE)?;
     let output = output.unwrap_or_else(|| input.with_extension("vela"));
+    #[cfg(feature = "animation")]
+    if output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vanim"))
+    {
+        let asset = vela_bake::animation::import(&std::fs::read(&input)?, input.parent())?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
+        asset.write(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+        println!(
+            "{}: {} joints, {} clips, {} primitives",
+            output.display(),
+            asset.skeleton.joints.len(),
+            asset.clips.len(),
+            asset.meshes.len()
+        );
+        return Ok(());
+    }
     ensure!(
         output
             .extension()

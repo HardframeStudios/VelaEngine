@@ -28,6 +28,11 @@ pub fn compile(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("src/shaders/{name}.glsl");
     let mut source = vela_shader::preprocess_file(&path)?;
+    if cfg!(feature = "morph-targets") && name == "skinning" {
+        source
+            .source
+            .insert_str("#version 450".len(), "\n#define VELA_MORPHS 1");
+    }
     if cfg!(feature = "texture-buckets") && name == "scene_pbr" {
         source
             .source

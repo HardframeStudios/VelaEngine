@@ -1,0 +1,329 @@
+//! Offline glTF/GLB → .vanim. Keep helper nodes, including animated ancestors
+//! outside a skin, and map palette entries independently of traversal order.
+//! The animation stream stores positions and normals, not materials, UVs or
+//! tangents. Tangent deltas are omitted along with their base attribute.
+use anyhow::{Context, Result, ensure};
+use gltf::{
+    accessor::{DataType as D, Dimensions as Dim},
+    animation::{Property, util::ReadOutputs},
+    mesh::Semantic,
+};
+use std::{borrow::Cow, path::Path, sync::Arc};
+use vela::{
+    animation::{
+        AnimationClip, AnimationTrack, Channel, Influence, Interpolation, Joint, Local,
+        MorphTargets, Skeleton, Skin, SurfacePoint,
+        archive::{AnimationAsset, Primitive},
+    },
+    glam::{Mat4, Quat, Vec3, Vec4},
+};
+
+#[derive(Clone, Copy, Default)]
+pub struct Binding {
+    pub node: u32,
+    pub offset: u32,
+    pub count: usize,
+}
+
+pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
+    let (doc, buffers) = crate::gltf::document(bytes, root)?;
+    let n = doc.nodes().len();
+    let mut child = vec![false; n];
+    for node in doc.nodes() {
+        for c in node.children() {
+            ensure!(
+                !std::mem::replace(&mut child[c.index()], true),
+                "shared child"
+            );
+        }
+    }
+    let mut stack = Vec::with_capacity(n);
+    stack.extend(doc.nodes().filter(|j| !child[j.index()]).map(|j| (j, None)));
+    stack.reverse();
+    let mut bindings = vec![Binding::default(); n];
+    let mut joints = Vec::with_capacity(n);
+    let mut weights = Vec::with_capacity(n);
+    let mut meshes = Vec::with_capacity(
+        doc.nodes()
+            .filter_map(|j| j.mesh())
+            .map(|m| m.primitives().len())
+            .sum(),
+    );
+    while let Some((node, parent)) = stack.pop() {
+        let id = u32::try_from(joints.len())?;
+        let (t, q, s) = node.transform().decomposed();
+        joints.push(Joint {
+            name: node.name().unwrap_or_default().into(),
+            parent,
+            rest: Local {
+                translation: t.into(),
+                rotation: Quat::from_array(q),
+                scale: s.into(),
+            },
+        });
+        let mut binding = Binding {
+            node: id,
+            offset: u32::try_from(weights.len())?,
+            count: 0,
+        };
+        if let Some(mesh) = node.mesh() {
+            binding.count = mesh
+                .primitives()
+                .next()
+                .context("empty mesh")?
+                .morph_targets()
+                .len();
+            if let Some(defaults) = node.weights().or_else(|| mesh.weights()) {
+                ensure!(
+                    defaults.len() == binding.count && defaults.iter().all(|v| v.is_finite()),
+                    "invalid default weights"
+                );
+                weights.extend_from_slice(defaults);
+            } else {
+                weights.resize(weights.len() + binding.count, 0.);
+            }
+            for p in mesh.primitives() {
+                meshes.push(primitive(&p, &buffers, binding, node.skin())?);
+            }
+        }
+        bindings[node.index()] = binding;
+        let start = stack.len();
+        stack.extend(node.children().map(|j| (j, Some(id))));
+        stack[start..].reverse();
+    }
+    ensure!(joints.len() == n, "cyclic glTF hierarchy");
+    let mut skeleton = Skeleton::new(joints)?;
+    skeleton.weights = weights;
+    let mut skins = Vec::with_capacity(doc.skins().len());
+    for skin in doc.skins() {
+        let joints: Vec<_> = skin.joints().map(|j| bindings[j.index()].node).collect();
+        let inverse_bind = if let Some(a) = skin.inverse_bind_matrices() {
+            ensure!(
+                a.data_type() == D::F32 && a.dimensions() == Dim::Mat4 && a.count() == joints.len(),
+                "invalid inverse binds"
+            );
+            skin.reader(|b| Some(&buffers[b.index()]))
+                .read_inverse_bind_matrices()
+                .context("missing inverse binds")?
+                .map(|m| Mat4::from_cols_array_2d(&m))
+                .collect()
+        } else {
+            vec![Mat4::IDENTITY; joints.len()]
+        };
+        ensure!(
+            inverse_bind.iter().all(|m| m.is_finite()),
+            "nonfinite inverse bind"
+        );
+        skins.push(Skin {
+            joints,
+            inverse_bind,
+        });
+    }
+    let mut clips = Vec::with_capacity(doc.animations().len());
+    for anim in doc.animations() {
+        let mut tracks = Vec::with_capacity(anim.channels().count());
+        for channel in anim.channels() {
+            let binding = bindings[channel.target().node().index()];
+            append_channel(channel, binding, &buffers, &mut tracks)?;
+        }
+        clips.push(Arc::new(AnimationClip::new(
+            anim.name().unwrap_or_default(),
+            tracks,
+        )));
+    }
+    Ok(AnimationAsset {
+        skeleton: Arc::new(skeleton),
+        clips,
+        skins,
+        meshes,
+    })
+}
+
+pub fn append_channel(
+    channel: gltf::animation::Channel<'_>,
+    binding: Binding,
+    buffers: &[Cow<'_, [u8]>],
+    tracks: &mut Vec<AnimationTrack>,
+) -> Result<()> {
+    use gltf::animation::Interpolation as I;
+    let sampler = channel.sampler();
+    let kind = match sampler.interpolation() {
+        I::Step => Interpolation::Step,
+        I::Linear => Interpolation::Linear,
+        I::CubicSpline => Interpolation::Cubic,
+    };
+    let input = sampler.input();
+    let output = sampler.output();
+    ensure!(
+        input.data_type() == D::F32 && input.dimensions() == Dim::Scalar,
+        "invalid timeline"
+    );
+    let float = output.data_type() == D::F32;
+    let numeric = float
+        || (output.normalized() && matches!(output.data_type(), D::I8 | D::U8 | D::I16 | D::U16));
+    let valid = match channel.target().property() {
+        Property::Translation | Property::Scale => float && output.dimensions() == Dim::Vec3,
+        Property::Rotation => numeric && output.dimensions() == Dim::Vec4,
+        Property::MorphTargetWeights => {
+            numeric && output.dimensions() == Dim::Scalar && binding.count > 0
+        }
+    };
+    ensure!(valid, "invalid animation output");
+    let reader = channel.reader(|b| Some(&buffers[b.index()]));
+    let times: Vec<_> = reader.read_inputs().context("missing times")?.collect();
+    let (channel, values): (Channel, Vec<Vec4>) = match reader
+        .read_outputs()
+        .context("missing keys")?
+    {
+        ReadOutputs::Translations(it) => (
+            Channel::Translation,
+            it.map(|x| Vec3::from(x).extend(0.)).collect(),
+        ),
+        ReadOutputs::Scales(it) => (
+            Channel::Scale,
+            it.map(|x| Vec3::from(x).extend(0.)).collect(),
+        ),
+        ReadOutputs::Rotations(it) => (Channel::Rotation, it.into_f32().map(Vec4::from).collect()),
+        ReadOutputs::MorphTargetWeights(it) => {
+            let weights: Vec<_> = it.into_f32().collect();
+            ensure!(
+                weights.len().is_multiple_of(binding.count),
+                "invalid morph channel"
+            );
+            tracks.reserve(binding.count);
+            let mut values = Vec::with_capacity(weights.len() / binding.count);
+            for i in 0..binding.count {
+                values.clear();
+                values.extend(
+                    weights
+                        .chunks_exact(binding.count)
+                        .map(|row| Vec4::X * row[i]),
+                );
+                tracks.push(AnimationTrack::compress(
+                    Channel::Weight,
+                    binding.offset + u32::try_from(i)?,
+                    kind,
+                    &times,
+                    &values,
+                )?);
+            }
+            return Ok(());
+        }
+    };
+    tracks.push(AnimationTrack::compress(
+        channel,
+        binding.node,
+        kind,
+        &times,
+        &values,
+    )?);
+    Ok(())
+}
+
+pub fn primitive(
+    p: &gltf::Primitive<'_>,
+    buffers: &[Cow<'_, [u8]>],
+    binding: Binding,
+    skin: Option<gltf::Skin<'_>>,
+) -> Result<Primitive> {
+    let n = p
+        .get(&Semantic::Positions)
+        .context("missing positions")?
+        .count();
+    let mut corners = Vec::with_capacity(if p.get(&Semantic::Normals).is_some() {
+        0
+    } else {
+        p.indices().map_or(n, |a| a.count())
+    });
+    let g = crate::gltf::geometry(p, buffers, Some(&mut corners))?;
+    let source = |i: usize| corners.get(i).map_or(i, |&v| v as usize);
+    let vertices: Vec<_> = g
+        .vertices()
+        .iter()
+        .map(|v| SurfacePoint {
+            position: v.position.into(),
+            normal: v.normal.into(),
+        })
+        .collect();
+    let reader = p.reader(|b| Some(&buffers[b.index()]));
+    let mut influences = Vec::with_capacity(if skin.is_some() { vertices.len() } else { 0 });
+    if let Some(s) = &skin {
+        ensure!(
+            p.get(&Semantic::Joints(1)).is_none() && p.get(&Semantic::Weights(1)).is_none(),
+            "only four influences supported"
+        );
+        let j = p.get(&Semantic::Joints(0)).context("missing JOINTS_0")?;
+        let w = p.get(&Semantic::Weights(0)).context("missing WEIGHTS_0")?;
+        ensure!(
+            j.count() == n
+                && w.count() == n
+                && j.dimensions() == Dim::Vec4
+                && w.dimensions() == Dim::Vec4
+                && matches!(j.data_type(), D::U8 | D::U16)
+                && (w.data_type() == D::F32
+                    || (w.normalized() && matches!(w.data_type(), D::U8 | D::U16))),
+            "invalid influences"
+        );
+        let joints = reader.read_joints(0).context("invalid joints")?.into_u16();
+        let weights = reader
+            .read_weights(0)
+            .context("invalid weights")?
+            .into_f32();
+        let count = s.joints().len();
+        let mut original = Vec::with_capacity(n);
+        for (joints, weights) in joints.zip(weights) {
+            original.push(Influence { joints, weights }.normalized(count)?);
+        }
+        ensure!(original.len() == n, "missing influences");
+        influences.extend((0..vertices.len()).map(|i| original[source(i)]));
+    }
+    ensure!(
+        p.morph_targets().len() == binding.count,
+        "inconsistent morph count"
+    );
+    let mut deltas = Vec::with_capacity(
+        vertices
+            .len()
+            .checked_mul(binding.count)
+            .context("oversized morph data")?,
+    );
+    for target in p.morph_targets() {
+        let start = deltas.len();
+        deltas.resize(start + vertices.len(), SurfacePoint::default());
+        for (is_normal, accessor) in [(false, target.positions()), (true, target.normals())] {
+            let Some(a) = accessor else { continue };
+            ensure!(
+                a.count() == n && a.data_type() == D::F32 && a.dimensions() == Dim::Vec3,
+                "invalid morph data"
+            );
+            let values: Vec<_> =
+                gltf::accessor::Iter::<[f32; 3]>::new(a, |b| Some(&buffers[b.index()]))
+                    .context("invalid morph accessor")?
+                    .map(Vec3::from)
+                    .collect();
+            ensure!(
+                values.len() == n && values.iter().all(|v| v.is_finite()),
+                "invalid morph deltas"
+            );
+            for (i, d) in deltas[start..].iter_mut().enumerate() {
+                if is_normal {
+                    d.normal = values[source(i)]
+                } else {
+                    d.position = values[source(i)]
+                }
+            }
+        }
+    }
+    Ok(Primitive {
+        node: binding.node,
+        skin: skin.map(|s| s.index() as u32),
+        weight_offset: binding.offset,
+        morphs: MorphTargets {
+            vertices: vertices.len(),
+            deltas,
+        },
+        vertices,
+        indices: g.indices().to_vec(),
+        influences,
+    })
+}

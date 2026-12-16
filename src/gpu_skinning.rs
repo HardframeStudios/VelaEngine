@@ -1,0 +1,217 @@
+//! Compute skinning into an indexed pool slot. Prepare all draws first, then
+//! encode once before shadows/color. Share `geometry` across followers of the
+//! same pose, never across independent players. Use movable (uncached) casters.
+use super::{GeometryPool, w};
+use crate::{
+    animation::{AnimationError, BonePalette, Influence, Result},
+    geometry::{Bounds, Data, Geometry},
+};
+use std::sync::Arc;
+use w::util::DeviceExt;
+
+pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
+
+pub struct SkinningPipeline {
+    pub pipeline: w::ComputePipeline,
+    pub layout: w::BindGroupLayout,
+}
+impl SkinningPipeline {
+    pub fn new(device: &w::Device) -> Self {
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("Vela skinning"),
+            source: w::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("Vela skinning"),
+            layout: None,
+            module: &module,
+            entry_point: Some("skin"),
+            compilation_options: Default::default(),
+            cache: vela_shader::pipeline_cache!(device),
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        Self { pipeline, layout }
+    }
+}
+
+pub struct SkinSource<'a> {
+    pub geometry: &'a Geometry,
+    /// Conservative envelope over the whole animation, in mesh-local space.
+    pub bounds: Bounds,
+    pub influences: &'a [Influence],
+    pub bones: usize,
+    #[cfg(feature = "morph-targets")]
+    pub morphs: Option<&'a crate::animation::MorphTargets>,
+}
+
+pub struct GpuSkin {
+    pub geometry: Geometry,
+    pub source: w::Buffer,
+    pub frame: w::Buffer,
+    /// Previous mesh-local positions (vec4 with w=1). Multiply by the previous
+    /// model/view/projection for per-vertex motion; indexed relative to this mesh.
+    pub previous: w::Buffer,
+    pub staging: Vec<[f32; 4]>,
+    pub bones: usize,
+    pub targets: usize,
+    pub binding: Option<(w::Buffer, w::BindGroup)>,
+    pub pipeline: Arc<SkinningPipeline>,
+}
+impl GpuSkin {
+    pub fn new(
+        device: &w::Device,
+        pipeline: Arc<SkinningPipeline>,
+        input: SkinSource<'_>,
+    ) -> Result<Self> {
+        let g = input.geometry;
+        let n = g.vertices().len();
+        let bones = input.bones;
+        if n == 0
+            || n.div_ceil(64) > device.limits().max_compute_workgroups_per_dimension as usize
+            || bones > 65536
+            || input.influences.len() != if bones > 0 { n } else { 0 }
+        {
+            return Err(AnimationError::Mesh);
+        }
+        #[cfg(feature = "morph-targets")]
+        let deltas = match input.morphs {
+            Some(m) if m.vertices == n && m.deltas.len().is_multiple_of(n) => m.deltas.as_slice(),
+            Some(_) => return Err(AnimationError::Mesh),
+            None => &[],
+        };
+        #[cfg(feature = "morph-targets")]
+        let targets = deltas.len() / n;
+        #[cfg(not(feature = "morph-targets"))]
+        let targets = 0;
+        let limit = device.limits().max_storage_buffer_binding_size as usize / 16;
+        let size = n * (4 + 2 * targets);
+        if size > limit || 1 + bones * 6 + targets > limit {
+            return Err(AnimationError::Mesh);
+        }
+        let mut data = Vec::with_capacity(size);
+        for (i, v) in g.vertices().iter().enumerate() {
+            let [x, y, z] = v.position;
+            let [a, b, c] = v.normal;
+            data.extend([[x, y, z, 1.], [a, b, c, 0.]]);
+            if bones > 0 {
+                let j = input.influences[i].normalized(bones)?;
+                data.extend([j.joints.map(f32::from), j.weights]);
+            } else {
+                data.extend([[0.; 4]; 2]);
+            }
+        }
+        #[cfg(feature = "morph-targets")]
+        for d in deltas {
+            data.extend([
+                d.position.extend(0.).to_array(),
+                d.normal.extend(0.).to_array(),
+            ]);
+        }
+        let source = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("skin bind vertices"),
+            contents: bytemuck::cast_slice(&data),
+            usage: w::BufferUsages::STORAGE,
+        });
+        let staging = vec![[0.; 4]; 1 + bones * 6 + targets];
+        let frame = device.create_buffer(&w::BufferDescriptor {
+            label: Some("skin pose"),
+            size: staging.len() as u64 * 16,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let previous = device.create_buffer(&w::BufferDescriptor {
+            label: Some("previous positions"),
+            size: n as u64 * 16,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::VERTEX | w::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let geometry = Geometry(Arc::new(Data {
+            vertices: g.0.vertices.clone(),
+            indices: g.0.indices.clone(),
+            attributes: g.0.attributes.clone(),
+            clusters: None,
+            bounds: input.bounds.union(g.bounds()),
+        }));
+        Ok(Self {
+            geometry,
+            source,
+            frame,
+            previous,
+            staging,
+            bones,
+            targets,
+            binding: None,
+            pipeline,
+        })
+    }
+    /// Queue writes precede submission: submit before reusing this instance.
+    /// Pass current/previous weights, equal on the first frame or a camera cut.
+    pub fn encode(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        pool: &GeometryPool,
+        palette: &BonePalette,
+        weights: [&[f32]; 2],
+    ) -> Result<()> {
+        let slot = pool.slot(self.geometry.key()).ok_or(AnimationError::Mesh)?;
+        let n = self.geometry.vertices().len();
+        if slot.vertex_count as usize != n
+            || slot.base_vertex > 1 << 24
+            || palette.current.len() != self.bones
+            || palette.previous.len() != self.bones
+            || weights.iter().any(|w| w.len() != self.targets)
+        {
+            return Err(AnimationError::Skin);
+        }
+        self.staging[0] = [
+            n as f32,
+            self.bones as f32,
+            self.targets as f32,
+            slot.base_vertex as f32,
+        ];
+        let (bones, morphs) = self.staging[1..].split_at_mut(self.bones * 6);
+        for ((dst, now), old) in bones
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .zip(&palette.current)
+            .zip(&palette.previous)
+        {
+            dst[..3].copy_from_slice(&now.transpose().to_cols_array_2d()[..3]);
+            dst[3..].copy_from_slice(&old.transpose().to_cols_array_2d()[..3]);
+        }
+        for ((dst, &now), &old) in morphs.iter_mut().zip(weights[0]).zip(weights[1]) {
+            *dst = [now, old, 0., 0.];
+        }
+        queue.write_buffer(&self.frame, 0, bytemuck::cast_slice(&self.staging));
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|(buf, _)| buf != &pool.vertices)
+        {
+            self.binding = None;
+        }
+        let (_, group) = self.binding.get_or_insert_with(|| {
+            let buffers = [&self.source, &self.frame, &pool.vertices, &self.previous];
+            let entries: [_; 4] = std::array::from_fn(|i| w::BindGroupEntry {
+                binding: i as u32,
+                resource: buffers[i].as_entire_binding(),
+            });
+            (
+                pool.vertices.clone(),
+                device.create_bind_group(&w::BindGroupDescriptor {
+                    label: Some("skin"),
+                    layout: &self.pipeline.layout,
+                    entries: &entries,
+                }),
+            )
+        });
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.pipeline.pipeline);
+        pass.set_bind_group(0, &*group, &[]);
+        pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        Ok(())
+    }
+}

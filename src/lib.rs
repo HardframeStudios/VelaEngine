@@ -3,6 +3,10 @@
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
 pub use glam;
+#[cfg(feature = "animation")]
+pub use vela_animation as animation;
+#[cfg(feature = "collision")]
+pub use vela_animation::collision;
 pub use vela_shader;
 #[cfg(feature = "textures")]
 pub use vela_texture as texture;
@@ -50,6 +54,14 @@ pub mod view;
 pub mod workers;
 
 pub mod prelude {
+    #[cfg(feature = "animation-blending")]
+    pub use crate::animation::AnimationMixer;
+    #[cfg(feature = "morph-targets")]
+    pub use crate::animation::MorphTargets;
+    #[cfg(feature = "skinning")]
+    pub use crate::animation::Skin;
+    #[cfg(feature = "animation")]
+    pub use crate::animation::{AnimationClip, AnimationTrack, Pose, Skeleton};
     #[cfg(any(feature = "csm", feature = "hdr"))]
     pub use crate::lighting::{
         FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,

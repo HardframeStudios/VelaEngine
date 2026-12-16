@@ -3,6 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 use vela::{asset::*, geometry::Geometry};
 
+#[cfg(feature = "animation")]
+pub mod animation;
 #[cfg(feature = "hdr")]
 pub mod environment;
 #[cfg(feature = "gltf")]

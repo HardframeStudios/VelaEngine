@@ -5,6 +5,8 @@
 pub use crate::shader_contracts::scene_pbr_contract;
 #[cfg(feature = "textures")]
 pub use crate::shader_contracts::scene_textured_contract;
+#[cfg(feature = "gpu-skinning")]
+pub use crate::shader_contracts::skinning_contract;
 pub use crate::shader_contracts::{
     all_root_contracts, cloud_compute_contract, cloud_render_contract, hud_contract,
     instance_scatter_contract, scene_contract,

@@ -14,6 +14,7 @@ texture-buckets = ["vela/texture-buckets"]
 async-asset = ["vela/async-asset"]
 obj = ["vela/obj"]
 gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
+animation = ["gltf", "vela/animation-asset"]
 png = ["dep:image", "image/png", "dep:texture-compressor"]
 hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
 

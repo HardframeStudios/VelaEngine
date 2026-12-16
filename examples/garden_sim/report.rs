@@ -610,6 +610,27 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
+    if let Some(animation) = root.get("animation") {
+        let _ = writeln!(
+            out,
+            "\n## Animation ({} joints, {} vertices)\n",
+            animation["joints"], animation["vertices"]
+        );
+        let _ = writeln!(out, "| CPU workload | ns / update |\n| --- | ---: |");
+        for (label, key) in [
+            ("Full pose + palette", "full_ns"),
+            ("Quarter rate + palette", "lod_ns"),
+            ("Culled clock", "hidden_ns"),
+        ] {
+            let _ = writeln!(out, "| {label} | {} |", opt_f(animation.get(key), 2));
+        }
+        let _ = writeln!(
+            out,
+            "\nGPU skinning + render (wall, {} frames): {} ms/frame",
+            animation["frames"],
+            opt_f(animation.get("wall_ms"), 3)
+        );
+    }
     if let Some(garden) = root.get("garden") {
         render_garden_md(&mut out, garden);
     }

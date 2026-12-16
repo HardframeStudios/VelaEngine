@@ -9,6 +9,9 @@ use std::ops::Range;
 #[cfg(feature = "pipeline-cache")]
 pub use vela_shader::cache::PipelineLibrary;
 pub use wgpu;
+#[cfg(feature = "gpu-skinning")]
+#[path = "gpu_skinning.rs"]
+pub mod skinning;
 #[cfg(all(feature = "pipeline-cache", any(feature = "hdr", feature = "csm")))]
 #[path = "gpu_warmup.rs"]
 pub mod warmup;

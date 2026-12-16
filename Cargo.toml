@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -19,6 +19,13 @@ include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.
 [features]
 default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "taa"]
 software = ["vela-lighting?/software"]
+animation = ["dep:vela-animation", "vela-animation/simd"]
+animation-blending = ["animation", "vela-animation/blending"]
+skinning = ["animation", "vela-animation/skinning"]
+morph-targets = ["animation", "vela-animation/morph-targets"]
+animation-asset = ["skinning", "morph-targets", "vela-animation/archive"]
+gpu-skinning = ["skinning", "gpu"]
+collision = ["dep:vela-animation", "vela-animation/collision"]
 obj = ["dep:tobj"]
 asset = ["dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-cache = ["asset"]
@@ -90,6 +97,7 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-animation = { path = "crates/vela-animation", optional = true, default-features = false }
 vela-texture = { path = "crates/vela-texture", optional = true }
 vela-post = { path = "crates/vela-post", optional = true }
 vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
@@ -115,6 +123,10 @@ pollster = "0.4"
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 winit = { version = "0.30.13", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[[example]]
+name = "animation"
+required-features = ["devtools", "animation-blending", "gpu-skinning", "morph-targets", "collision"]
 
 [[example]]
 name = "large_world"

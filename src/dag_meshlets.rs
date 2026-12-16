@@ -526,6 +526,108 @@ pub fn spatial_meshlets(
     out
 }
 
+/// [`radix_sort_morton`] on several workers: split the pairs by the top byte
+/// of their 30-bit key, keeping their order, then sort every bucket on its
+/// own. A bucket fits the second-level cache, where the scattered writes of a
+/// radix pass over the whole list each miss it.
+pub fn sort_morton(items: &mut Vec<(u32, u32)>, workers: usize) {
+    const BUCKETS: usize = 256;
+    const SHIFT: u32 = 22;
+    if workers <= 1 || items.len() < 1 << 16 {
+        return radix_sort_morton(items);
+    }
+    let chunk = items.len().div_ceil(workers);
+    let chunks: Vec<&[(u32, u32)]> = items.chunks(chunk).collect();
+    let split = crate::workers::parallel_map(chunks.len(), workers, |at| {
+        let mut counts = [0u32; BUCKETS];
+        for &(key, _) in chunks[at] {
+            counts[(key >> SHIFT) as usize & (BUCKETS - 1)] += 1;
+        }
+        let mut buckets: Vec<Vec<(u32, u32)>> = counts
+            .iter()
+            .map(|&count| Vec::with_capacity(count as usize))
+            .collect();
+        for &item in chunks[at] {
+            buckets[(item.0 >> SHIFT) as usize & (BUCKETS - 1)].push(item);
+        }
+        buckets
+    });
+    let sorted = crate::workers::parallel_map(BUCKETS, workers, |bucket| {
+        let total = split.iter().map(|buckets| buckets[bucket].len()).sum();
+        let mut pairs = Vec::with_capacity(total);
+        for buckets in &split {
+            pairs.extend_from_slice(&buckets[bucket]);
+        }
+        radix_sort_morton(&mut pairs);
+        pairs
+    });
+    items.clear();
+    for pairs in &sorted {
+        items.extend_from_slice(pairs);
+    }
+}
+
+/// The flat streams of one run of LOD-0 meshlets: packed on any worker, then
+/// appended in meshlet order.
+pub struct Lod0Part {
+    /// Every corner of every triangle, as a vertex of the geometry.
+    pub reordered: Vec<u32>,
+    /// The vertices of each meshlet in order of first use.
+    pub local_verts: Vec<u32>,
+    /// Three 9-bit indices into the meshlet's vertices per triangle.
+    pub local_tris: Vec<u32>,
+    /// Vertices of each meshlet.
+    pub vert_counts: Vec<u32>,
+}
+
+impl Lod0Part {
+    /// Meshlets per unit of parallel work.
+    pub const CHUNK: usize = 256;
+    /// Slots of the table that numbers a meshlet's vertices: a power of two
+    /// well above the 384 corners of a full meshlet.
+    pub const SLOTS: usize = 1024;
+
+    /// Pack the first [`Self::CHUNK`] of `meshlets`. The table of one meshlet
+    /// stays in the first-level cache, where one stamp per vertex of the
+    /// geometry does not.
+    pub fn pack(meshlets: &[MeshletRaw]) -> Self {
+        let chunk = &meshlets[..meshlets.len().min(Self::CHUNK)];
+        let tris: usize = chunk.iter().map(|m| m.tris.len()).sum();
+        let mut part = Self {
+            reordered: Vec::with_capacity(tris * 3),
+            local_verts: Vec::with_capacity(tris * 2),
+            local_tris: Vec::with_capacity(tris),
+            vert_counts: Vec::with_capacity(chunk.len()),
+        };
+        let mut keys = [u32::MAX; Self::SLOTS];
+        let mut locals = [0u16; Self::SLOTS];
+        for m in chunk {
+            keys.fill(u32::MAX);
+            let mut count = 0u16;
+            for tri in &m.tris {
+                part.reordered.extend_from_slice(tri);
+                let local = tri.map(|id| {
+                    let mut slot = (id.wrapping_mul(0x9E37_79B9) >> 22) as usize;
+                    while keys[slot] != u32::MAX && keys[slot] != id {
+                        slot = (slot + 1) & (Self::SLOTS - 1);
+                    }
+                    if keys[slot] == u32::MAX {
+                        keys[slot] = id;
+                        locals[slot] = count;
+                        part.local_verts.push(id);
+                        count += 1;
+                    }
+                    u32::from(locals[slot])
+                });
+                part.local_tris
+                    .push(local[0] | (local[1] << 9) | (local[2] << 18));
+            }
+            part.vert_counts.push(u32::from(count));
+        }
+        part
+    }
+}
+
 /// Build LOD-0 meshlets in parallel across persistent workers using fixed core-count-independent
 /// Morton slices, plus compatible flat [`Clusters`] streams for CPU picking and bounds queries.
 pub fn build_lod0_meshlets(
@@ -574,7 +676,7 @@ pub fn build_lod0_meshlets(
             }
         });
     }
-    radix_sort_morton(&mut morton);
+    sort_morton(&mut morton, workers);
 
     let max_tris = (cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let max_verts = (cfg.max_vertices as usize).clamp(3, MAX_CLUSTER_VERTICES);
@@ -582,7 +684,7 @@ pub fn build_lod0_meshlets(
     // LOD-0 meshlets and downstream DAG regardless of CPU core count!
     let slice_target = (max_tris * 64).max(4096);
     let num_slices = nt.div_ceil(slice_target);
-    let mut meshlets = if workers <= 1 || num_slices <= 1 {
+    let meshlets = if workers <= 1 || num_slices <= 1 {
         let mut scratch = MeshletScratch::default();
         let mut all = Vec::with_capacity(nt.div_ceil(max_tris) + 8);
         for sub in morton.chunks(slice_target) {
@@ -636,67 +738,49 @@ pub fn build_lod0_meshlets(
     };
 
     // Pack LOD-0 reordered indices + flat `Clusters` reusing parallel-computed spheres & cones.
+    let parts =
+        crate::workers::parallel_map(meshlets.len().div_ceil(Lod0Part::CHUNK), workers, |at| {
+            Lod0Part::pack(&meshlets[at * Lod0Part::CHUNK..])
+        });
     let mut reordered = Vec::with_capacity(indices.len());
     let mut source_tris = Vec::with_capacity(nt);
     let mut clusters = Clusters::with_capacities(meshlets.len(), nt);
-    let mut vert_stamp = vec![0u32; vertices.len()];
-    let mut vert_local = vec![0u16; vertices.len()];
-    let mut stamp = 0u32;
+    for (part, chunk) in parts.iter().zip(meshlets.chunks(Lod0Part::CHUNK)) {
+        let mut first = reordered.len() as u32;
+        let mut vert_offset = clusters.local_verts.len() as u32;
+        let mut tri_offset = clusters.local_tris.len() as u32;
+        reordered.extend_from_slice(&part.reordered);
+        clusters.local_verts.extend_from_slice(&part.local_verts);
+        clusters.local_tris.extend_from_slice(&part.local_tris);
+        for (m, &vert_count) in chunk.iter().zip(&part.vert_counts) {
+            source_tris.extend_from_slice(&m.source_tris);
+            let tri_count = m.tris.len() as u32;
+            let center = (m.aabb_min + m.aabb_max) * 0.5;
+            let half = (m.aabb_max - m.aabb_min) * 0.5;
 
-    for m in &mut meshlets {
-        source_tris.extend_from_slice(&m.source_tris);
-        let first = reordered.len() as u32;
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            vert_stamp.fill(0);
-            stamp = 1;
+            clusters.ranges.push([first, tri_count * 3]);
+            clusters.cx.push(center.x);
+            clusters.cy.push(center.y);
+            clusters.cz.push(center.z);
+            clusters.hx.push(half.x);
+            clusters.hy.push(half.y);
+            clusters.hz.push(half.z);
+            clusters.spheres.push(m.sphere);
+            clusters.cones.push(m.cone);
+            clusters.gpu_clusters.push(GpuClusterDesc {
+                center: center.to_array(),
+                radius: m.box_radius,
+                half: half.to_array(),
+                cone: m.cone,
+                vert_offset,
+                vert_count,
+                tri_offset,
+                tri_count,
+            });
+            first += tri_count * 3;
+            vert_offset += vert_count;
+            tri_offset += tri_count;
         }
-        let cur_stamp = stamp;
-        let vert_offset = clusters.local_verts.len() as u32;
-        let tri_offset = clusters.local_tris.len() as u32;
-        let mut local_count = 0u32;
-
-        for &tri in &m.tris {
-            let mut lv = [0u32; 3];
-            for k in 0..3 {
-                let gi = tri[k] as usize;
-                reordered.push(tri[k]);
-                if vert_stamp[gi] != cur_stamp {
-                    vert_stamp[gi] = cur_stamp;
-                    vert_local[gi] = local_count as u16;
-                    clusters.local_verts.push(tri[k]);
-                    local_count += 1;
-                }
-                lv[k] = u32::from(vert_local[gi]);
-            }
-            clusters
-                .local_tris
-                .push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
-        }
-        let center = (m.aabb_min + m.aabb_max) * 0.5;
-        let half = (m.aabb_max - m.aabb_min) * 0.5;
-
-        clusters
-            .ranges
-            .push([first, reordered.len() as u32 - first]);
-        clusters.cx.push(center.x);
-        clusters.cy.push(center.y);
-        clusters.cz.push(center.z);
-        clusters.hx.push(half.x);
-        clusters.hy.push(half.y);
-        clusters.hz.push(half.z);
-        clusters.spheres.push(m.sphere);
-        clusters.cones.push(m.cone);
-        clusters.gpu_clusters.push(GpuClusterDesc {
-            center: center.to_array(),
-            radius: m.box_radius,
-            half: half.to_array(),
-            cone: m.cone,
-            vert_offset,
-            vert_count: local_count,
-            tri_offset,
-            tri_count: m.tris.len() as u32,
-        });
     }
     clusters.source_triangles = Some(Arc::from(source_tris));
 

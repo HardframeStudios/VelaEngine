@@ -345,3 +345,17 @@ pub fn parallel_for<F: Fn(usize) + Sync>(count: usize, max_workers: usize, body:
         }
     });
 }
+
+/// [`parallel_for`] that collects `task(index)` in index order.
+pub fn parallel_map<T, F>(count: usize, max_workers: usize, task: F) -> Vec<T>
+where
+    T: Send + Sync,
+    F: Fn(usize) -> T + Sync,
+{
+    let slots: Vec<OnceLock<T>> = (0..count).map(|_| OnceLock::new()).collect();
+    parallel_for(count, max_workers, |index| {
+        // Every index is handed out once: its slot is empty.
+        let _ = slots[index].set(task(index));
+    });
+    slots.into_iter().filter_map(OnceLock::into_inner).collect()
+}

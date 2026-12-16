@@ -10,10 +10,6 @@ use crate::{
     geometry::Bounds,
 };
 use glam::Vec3;
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicUsize, Ordering},
-};
 
 /// The canonical vertices of every cluster, each once and ascending, as one
 /// flat stream. A cluster names a vertex about five times across its
@@ -33,48 +29,30 @@ impl ClusterCanon {
     /// chunks so the stream does not depend on the worker count.
     pub fn build(clusters: &[MeshletRaw], pos_remap: &[u32]) -> Self {
         let chunks: Vec<&[MeshletRaw]> = clusters.chunks(Self::CHUNK).collect();
-        let parts: Vec<OnceLock<(Vec<u32>, Vec<u32>)>> =
-            chunks.iter().map(|_| OnceLock::new()).collect();
-        let cursor = AtomicUsize::new(0);
-        let work = |_wid: usize| {
+        let workers = crate::workers::cpu_count();
+        let parts = crate::workers::parallel_map(chunks.len(), workers, |at| {
+            let chunk = chunks[at];
+            let corner_count: usize = chunk.iter().map(|c| c.tris.len() * 3).sum();
             let mut corners = Vec::with_capacity(3 * 128);
-            loop {
-                let at = cursor.fetch_add(1, Ordering::Relaxed);
-                let (Some(part), Some(chunk)) = (parts.get(at), chunks.get(at)) else {
-                    break;
-                };
-                let corner_count: usize = chunk.iter().map(|c| c.tris.len() * 3).sum();
-                let mut counts = Vec::with_capacity(chunk.len());
-                let mut verts = Vec::with_capacity(corner_count / 3);
-                for c in chunk.iter() {
-                    corners.clear();
-                    corners.extend(c.tris.iter().flatten().map(|&v| pos_remap[v as usize]));
-                    corners.sort_unstable();
-                    corners.dedup();
-                    counts.push(corners.len() as u32);
-                    verts.extend_from_slice(&corners);
-                }
-                // The cursor hands out every chunk once: the slot is empty.
-                let _ = part.set((counts, verts));
+            let mut counts = Vec::with_capacity(chunk.len());
+            let mut verts = Vec::with_capacity(corner_count / 3);
+            for c in chunk {
+                corners.clear();
+                corners.extend(c.tris.iter().flatten().map(|&v| pos_remap[v as usize]));
+                corners.sort_unstable();
+                corners.dedup();
+                counts.push(corners.len() as u32);
+                verts.extend_from_slice(&corners);
             }
-        };
-        let workers = crate::workers::cpu_count().min(parts.len());
-        if workers <= 1 || parts.len() < 4 {
-            work(0);
-        } else {
-            crate::workers::parallel_workers(workers, work);
-        }
+            (counts, verts)
+        });
 
-        let total: usize = parts
-            .iter()
-            .filter_map(OnceLock::get)
-            .map(|(_, verts)| verts.len())
-            .sum();
+        let total: usize = parts.iter().map(|(_, verts)| verts.len()).sum();
         let mut off = Vec::with_capacity(clusters.len() + 1);
         let mut verts = Vec::with_capacity(total);
         off.push(0);
         let mut end = 0u32;
-        for (counts, part) in parts.iter().filter_map(OnceLock::get) {
+        for (counts, part) in &parts {
             off.extend(counts.iter().map(|&count| {
                 end += count;
                 end

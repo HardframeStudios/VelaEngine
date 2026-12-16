@@ -148,8 +148,21 @@ impl Renderer {
         scene_gpu: SharedGpuScene,
     ) -> Self {
         let shader = create_checked_shader_module(device, Some("vela textured scene"), SHADER);
-        let main = pipeline_with_uv(device, &shader, Some(format), true);
-        let shadow = pipeline(device, &shader, None);
+        Self::with_textured_shader(device, format, shadow_size, maps, scene_gpu, &shader)
+    }
+
+    /// A custom module matching `scene_textured_contract`, sharing the base-map
+    /// array, row bindings and geometry pool used by the built-in material.
+    pub fn with_textured_shader(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        maps: Texture,
+        scene_gpu: SharedGpuScene,
+        shader: &w::ShaderModule,
+    ) -> Self {
+        let main = pipeline_with_uv(device, shader, Some(format), true);
+        let shadow = pipeline(device, shader, None);
         let ids = GeometryPool::storage_buffer(device, "vela map IDs", 1024);
         let group = TextureBindings::bind(device, &main, &maps, &ids);
         let mut renderer =

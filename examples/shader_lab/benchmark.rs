@@ -186,6 +186,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
     let clear = lab.gallery.scene.background;
     #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
     if let Some(renderer) = &mut lab.renderer_textured {
+        renderer.time_seconds = lab.anim_time;
         renderer.prepare(&lab.queue, &lab.view, lab.light, shadow_ref)?;
     }
     let results = {
@@ -205,7 +206,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
         if let Some(renderer) = &lab.renderer_textured {
             passes.push((
-                "Base map array",
+                "Textured atmosphere",
                 bench_gpu_pass(&mut ctx, renderer, frames)?,
             ));
         }
@@ -293,7 +294,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
     println!(" [3] Visual Parity (Full-Frame Offscreen GLSL vs TSL Readback)");
     println!(
         "   PSNR: {}  |  Mean |delta|: {:.4}/255  |  Max ch delta: {}  |  Non-black: {:.1}% ({} px)",
-        parity.format_psnr(),
+        parity.psnr(),
         parity.mean_abs_diff,
         parity.max_channel_diff,
         parity.non_black_pct,

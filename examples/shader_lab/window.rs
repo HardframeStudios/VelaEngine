@@ -1,6 +1,6 @@
 //! Interactive uncapped-FPS desktop window for `examples/shaders.rs`.
 
-use crate::{HEIGHT, Options, ShaderLab, ViewMode, WIDTH};
+use crate::{HEIGHT, Options, ShaderLab, ViewMode, WIDTH, controls::Action};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
@@ -8,7 +8,7 @@ use vela::{
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
-        event::WindowEvent,
+        event::{MouseButton, MouseScrollDelta, WindowEvent},
         event_loop::{ActiveEventLoop, EventLoop},
         keyboard::{Key, NamedKey},
         window::{Window, WindowId},
@@ -31,9 +31,7 @@ impl Session {
             events.create_window(
                 Window::default_attributes()
                     .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-                    .with_title(
-                        "Vela Shader Lab | 1:Split 2:GLSL 3:TSL D:Diff+PSNR P/Space:Pause H:HUD V:VSync",
-                    ),
+                    .with_title("Aurelia  /  Vela Shader Lab"),
             )?,
         );
         let mut descriptor =
@@ -135,34 +133,29 @@ impl Session {
                 d.gallery.orbit += 0.08;
             }
             Key::Named(NamedKey::ArrowUp) => {
-                d.camera_override = false;
-                d.gallery.zoom = (d.gallery.zoom * 0.90).clamp(4.0, 26.0);
+                d.zoom(1.0);
             }
             Key::Named(NamedKey::ArrowDown) => {
-                d.camera_override = false;
-                d.gallery.zoom = (d.gallery.zoom * 1.11).clamp(4.0, 26.0);
+                d.zoom(-1.0);
             }
             _ if repeat => {}
-            Key::Named(NamedKey::Space) => d.paused = !d.paused,
+            Key::Named(NamedKey::Space) => d.activate(Action::Pause),
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "1" => d.opts.mode = ViewMode::Split,
-                "2" => d.opts.mode = ViewMode::Glsl,
-                "3" => d.opts.mode = ViewMode::Tsl,
+                "1" => d.activate(Action::Mode(ViewMode::Split)),
+                "2" => d.activate(Action::Mode(ViewMode::Glsl)),
+                "3" => d.activate(Action::Mode(ViewMode::Tsl)),
                 #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
-                "5" if d.renderer_textured.is_some() => d.opts.mode = ViewMode::Textures,
-                "4" => {
-                    d.opts.mode = ViewMode::Diff;
-                    d.parity_dirty = true;
+                "5" if d.renderer_textured.is_some() => {
+                    d.activate(Action::Mode(ViewMode::Textures))
                 }
-                "d" => {
-                    d.opts.mode = if d.opts.mode == ViewMode::Diff {
-                        ViewMode::Split
-                    } else {
-                        ViewMode::Diff
-                    };
-                    d.parity_dirty = true;
-                }
-                "p" => d.paused = !d.paused,
+                "4" => d.activate(Action::Mode(ViewMode::Diff)),
+                "d" => d.activate(Action::Mode(if d.opts.mode == ViewMode::Diff {
+                    ViewMode::Split
+                } else {
+                    ViewMode::Diff
+                })),
+                "r" => d.activate(Action::Reset),
+                "p" => d.activate(Action::Pause),
                 "h" => d.opts.hud = !d.opts.hud,
                 "v" => {
                     d.opts.vsync = !d.opts.vsync;
@@ -201,7 +194,30 @@ impl ApplicationHandler for Host {
         let Some(s) = &mut self.session else {
             return;
         };
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
         match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                s.lab.move_pointer(position.x as f32, position.y as f32)
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state.is_pressed() {
+                    s.lab.press();
+                } else {
+                    s.lab.controls.drag = None;
+                }
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                s.lab.controls.pointer = None;
+                s.lab.controls.drag = None;
+            }
+            WindowEvent::MouseWheel { delta, .. } => s.lab.zoom(match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+            }),
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
@@ -213,7 +229,10 @@ impl ApplicationHandler for Host {
                     events.exit();
                 }
             }
-            _ => {}
+            _ => return,
+        }
+        if !redraw {
+            s.window.set_cursor(s.lab.cursor());
         }
     }
 }

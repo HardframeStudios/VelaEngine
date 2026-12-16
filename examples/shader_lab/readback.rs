@@ -14,13 +14,21 @@ pub struct ParityReport {
     pub pixels: usize,
 }
 
-impl ParityReport {
-    pub fn format_psnr(&self) -> String {
-        if self.psnr_db.is_infinite() {
-            "INF dB".to_string()
+pub struct Psnr(pub f64);
+
+impl std::fmt::Display for Psnr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_infinite() {
+            f.write_str("INF dB")
         } else {
-            format!("{:.2} dB", self.psnr_db)
+            write!(f, "{:.2} dB", self.0)
         }
+    }
+}
+
+impl ParityReport {
+    pub fn psnr(&self) -> Psnr {
+        Psnr(self.psnr_db)
     }
 }
 

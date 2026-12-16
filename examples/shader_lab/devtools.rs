@@ -141,7 +141,7 @@ impl ShaderDevtools {
                     }
                     if let Some(parity) = snap.parity {
                         frame
-                            .metric("Parity PSNR", parity.format_psnr())
+                            .metric("Parity PSNR", parity.psnr().to_string())
                             .metric("Parity mean abs diff", parity.mean_abs_diff)
                             .metric(
                                 "Parity max channel diff",

@@ -6,6 +6,8 @@
 
 #[path = "shader_lab/benchmark.rs"]
 pub mod benchmark;
+#[path = "shader_lab/controls.rs"]
+pub mod controls;
 #[path = "shader_lab/devtools.rs"]
 pub mod devtools;
 #[path = "shader_lab/materials.rs"]
@@ -64,7 +66,7 @@ impl ViewMode {
             Self::Tsl => "TSL NodeMaterial",
             Self::Diff => "DIFF |GLSL - TSL| x16",
             #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
-            Self::Textures => "TEXTURES | BASE COLOR",
+            Self::Textures => "TEXTURES | ATMOSPHERE",
         }
     }
 }
@@ -88,6 +90,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "texture-rgba8")]
+            mode: ViewMode::Textures,
+            #[cfg(not(feature = "texture-rgba8"))]
             mode: ViewMode::Split,
             headless: false,
             benchmark: false,
@@ -149,7 +154,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: shaders [--mode split|glsl|tsl|diff|textures] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nUse --features texture-rgba8 for the demo or e.g. --features texture-bc7,ktx2 for files."
+                    "Usage: shaders [--mode split|glsl|tsl|diff|textures] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nDrag to orbit, scroll to zoom, R to reset. Click modes or press 1-5. Space pauses, H hides the HUD.\nGenerated maps use texture-rgba8 (default); use e.g. --features texture-bc7,ktx2 for files."
                 );
                 std::process::exit(0);
             }
@@ -236,6 +241,7 @@ pub struct ShaderLab {
     pub glsl_wgsl_bytes: usize,
     pub tsl_wgsl_bytes: usize,
     pub hud: Hud,
+    pub controls: controls::Controls,
     pub timer: Option<PassTimer>,
     pub frames: FrameTimes<120>,
     pub gallery: GalleryScene,
@@ -284,19 +290,25 @@ impl ShaderLab {
         let offscreen = OffscreenTargets::new(&device, format, width, height, &diff_pipe);
         let hud = Hud::new(&device, format);
         let timer = PassTimer::new(&device, &queue);
-        let gallery = scene::build_gallery()?;
+        let mut gallery = scene::build_gallery()?;
+        gallery.fit_viewport(width, height);
         #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
-        let (gallery, renderer_textured) = {
-            let mut gallery = gallery;
+        let renderer_textured = {
+            let shader = vela::shader::create_shader_module(
+                &device,
+                &textures::compile_atmosphere()?,
+                Some("Orbital atmosphere"),
+            );
             let renderer =
                 textures::gallery_maps(&device, &queue, &mut gallery, opts.map_file.as_deref())?
                     .map(|maps| {
-                        Renderer::with_textures_and_scene(
+                        Renderer::with_textured_shader(
                             &device,
                             format,
                             SHADOW_SIZE,
                             maps,
                             Arc::clone(&renderer_builtin.scene_gpu),
+                            &shader,
                         )
                     });
             if opts.mode == ViewMode::Textures && renderer.is_none() {
@@ -304,7 +316,7 @@ impl ShaderLab {
                     "enable texture-rgba8 for generated maps or supply --ktx2 FILE with the matching format feature"
                 );
             }
-            (gallery, renderer)
+            renderer
         };
         let paused = opts.frozen;
         let dt_bridge = ShaderDevtools::start(opts.port, opts.headless);
@@ -329,6 +341,7 @@ impl ShaderLab {
             glsl_wgsl_bytes: compiled.glsl.wgsl.len(),
             tsl_wgsl_bytes: compiled.tsl.wgsl.len(),
             hud,
+            controls: controls::Controls::default(),
             timer,
             frames: FrameTimes::default(),
             gallery,
@@ -354,6 +367,7 @@ impl ShaderLab {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
+        self.gallery.fit_viewport(w, h);
         self.depth = gpu::depth_texture(&self.device, w, h);
         self.offscreen = OffscreenTargets::new(&self.device, self.format, w, h, &self.diff_pipe);
     }
@@ -466,7 +480,10 @@ impl ShaderLab {
             && let Ok(tr) = self.gallery.scene.transform(self.gallery.camera)
         {
             let offset = tr.position - scene::CAMERA_TARGET;
-            self.gallery.zoom = offset.length().clamp(4.0, 26.0);
+            self.gallery.zoom = offset
+                .length()
+                .clamp(*scene::ZOOM_RANGE.start(), *scene::ZOOM_RANGE.end());
+            self.gallery.pitch = offset.y.atan2(offset.x.hypot(offset.z)).clamp(-1.54, 1.54);
             self.gallery.orbit = offset.x.atan2(offset.z).rem_euclid(TAU);
             self.camera_override = true;
         }
@@ -513,7 +530,7 @@ impl ShaderLab {
 
                 let ts = self.timer.as_ref().and_then(PassTimer::writes);
                 let mut pass = gpu::begin_pass_fast(&mut encoder, target, &self.depth, clear, ts);
-                let split_x = (width / 2).clamp(1, width);
+                let split_x = ((width as f32 * self.controls.split).round() as u32).clamp(1, width);
                 pass.set_scissor_rect(0, 0, split_x, height);
                 self.renderer_glsl.draw(&mut pass);
                 if width > split_x {
@@ -661,7 +678,7 @@ impl ShaderLab {
             write!(
                 self.status,
                 "  |  PSNR {}  mean {:.3}  max {}",
-                p.format_psnr(),
+                p.psnr(),
                 p.mean_abs_diff,
                 p.max_channel_diff
             )?;
@@ -669,133 +686,14 @@ impl ShaderLab {
         writeln!(self.status)?;
         write!(
             self.status,
-            "1:Split  2:GLSL  3:TSL  D:Diff+PSNR  P/Space:Pause  H:HUD  V:VSync  Arrows:Cam  Esc:Quit"
+            "1:Split  2:GLSL  3:TSL  D:Diff  Space:Pause  H:HUD  V:VSync  Drag:Orbit  Wheel:Zoom  R:Reset"
         )?;
 
         if !self.opts.hud {
             return Ok(());
         }
 
-        let scale = if width >= 1200 && height >= 680 {
-            1.1
-        } else {
-            1.0
-        };
-        let wf = width as f32;
-        let hf = height as f32;
-        let cyan = [56, 224, 255, 255];
-        let amber = [255, 184, 72, 255];
-        let hud = &mut self.hud;
-        hud.begin(width, height);
-
-        // Draw crisp 2px vertical center divider first so top telemetry panel renders cleanly over it.
-        if self.opts.mode == ViewMode::Split {
-            let split_x = (width / 2) as f32;
-            hud.rect([split_x - 1.0, 0.0, 2.0, hf], [56, 224, 255, 220]);
-        }
-
-        let panel_w = (756.0_f32 * scale).min((wf - 16.0_f32).max(200.0));
-        let panel_h = 90.0 * scale;
-        hud.rect([8.0, 8.0, panel_w, panel_h], [4, 10, 22, 218]);
-        hud.rect([8.0, 8.0, 3.0 * scale, panel_h], cyan);
-        let x = 8.0 + 10.0 * scale;
-        hud.text(
-            [x, 8.0 + 7.0 * scale],
-            scale,
-            cyan,
-            "VELA SHADER LAB | GLSL #version 450 <-> TSL NodeMaterial -> Common Contract -> WGSL -> wgpu",
-        );
-
-        for (i, ms) in self.frames.history().enumerate() {
-            let bh = (ms as f32 * 0.9).round().clamp(1.0, 16.0);
-            hud.rect(
-                [
-                    x + (i as f32 * 2.5).floor() * scale,
-                    8.0 + (34.0 - bh) * scale,
-                    2.0 * scale,
-                    bh * scale,
-                ],
-                if ms > 16.67 { amber } else { cyan },
-            );
-        }
-
-        hud.text(
-            [x, 8.0 + 39.0 * scale],
-            scale,
-            [224, 242, 255, 255],
-            &self.status,
-        );
-
-        // Bottom mode badges.
-        let badge_h = 24.0 * scale;
-        let badge_y = (hf - badge_h - 10.0).max(panel_h + 14.0);
-        match self.opts.mode {
-            ViewMode::Split => {
-                let left_w = 166.0 * scale;
-                hud.rect([12.0, badge_y, left_w, badge_h], [8, 12, 24, 220]);
-                hud.rect([12.0, badge_y, 3.0 * scale, badge_h], amber);
-                hud.text(
-                    [12.0 + 10.0 * scale, badge_y + 7.5 * scale],
-                    scale,
-                    amber,
-                    "GLSL #version 450",
-                );
-
-                let right_w = 258.0 * scale;
-                let right_x = (wf - right_w - 12.0).max(12.0 + left_w + 8.0);
-                hud.rect([right_x, badge_y, right_w, badge_h], [8, 12, 24, 220]);
-                hud.rect([right_x, badge_y, 3.0 * scale, badge_h], cyan);
-                hud.text(
-                    [right_x + 10.0 * scale, badge_y + 7.5 * scale],
-                    scale,
-                    cyan,
-                    "TSL NodeMaterial (Rust Arena)",
-                );
-            }
-            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
-            ViewMode::Textures => {
-                hud.text(
-                    [20.0, badge_y + 7.5 * scale],
-                    scale,
-                    cyan,
-                    "BASE COLOR | TRILINEAR",
-                );
-            }
-            ViewMode::Glsl => {
-                let bw = 200.0 * scale;
-                hud.rect([12.0, badge_y, bw, badge_h], [8, 12, 24, 220]);
-                hud.rect([12.0, badge_y, 3.0 * scale, badge_h], amber);
-                hud.text(
-                    [12.0 + 10.0 * scale, badge_y + 7.5 * scale],
-                    scale,
-                    amber,
-                    "FULL-SCREEN: GLSL #450",
-                );
-            }
-            ViewMode::Tsl => {
-                let bw = 278.0 * scale;
-                hud.rect([12.0, badge_y, bw, badge_h], [8, 12, 24, 220]);
-                hud.rect([12.0, badge_y, 3.0 * scale, badge_h], cyan);
-                hud.text(
-                    [12.0 + 10.0 * scale, badge_y + 7.5 * scale],
-                    scale,
-                    cyan,
-                    "FULL-SCREEN: TSL NodeMaterial",
-                );
-            }
-            ViewMode::Diff => {
-                let bw = 382.0 * scale;
-                hud.rect([12.0, badge_y, bw, badge_h], [8, 12, 24, 220]);
-                hud.rect([12.0, badge_y, 3.0 * scale, badge_h], [255, 96, 168, 255]);
-                hud.text(
-                    [12.0 + 10.0 * scale, badge_y + 7.5 * scale],
-                    scale,
-                    [255, 160, 208, 255],
-                    "DIFF: |GLSL - TSL| x16 (black = exact parity)",
-                );
-            }
-        }
-        Ok(())
+        self.draw_controls(width, height)
     }
 }
 
@@ -852,7 +750,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
     if let Some(p) = lab.parity {
         println!(
             "Parity (GLSL vs TSL): PSNR {} | mean |delta| {:.4}/255 | max ch delta {} | non-black {:.1}%",
-            p.format_psnr(),
+            p.psnr(),
             p.mean_abs_diff,
             p.max_channel_diff,
             p.non_black_pct

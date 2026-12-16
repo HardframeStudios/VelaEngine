@@ -142,7 +142,7 @@ Interactive visual parity showcase and compiler/GPU benchmark comparing a custom
 - Press `P` / `Space` to pause animation, `H` to toggle HUD telemetry, `V` to toggle VSync, arrow keys to orbit/zoom, and `Esc` to quit.
 
 ```sh
-cargo run --release --example shaders                                            # Split-screen GLSL vs TSL showcase + DevTools/MCP
+cargo run --release --example shaders                                            # Aurelia: click a palette or shader mode, drag to orbit, scroll to zoom, R to reset
 cargo run --release --example shaders -- --benchmark                             # Compile-time (µs), GPU pass (ms), and PSNR parity report
 cargo run --release --example shaders -- --headless --mode split --output /tmp/shaders.ppm
 cargo run --release --example shaders -- --headless --mode diff --output /tmp/shaders_diff.ppm

@@ -1,0 +1,93 @@
+{
+  "metadata": {
+    "commit": "bfb0f4cbd1c17b9b5cfbc2e7c9e86d55e85fc6b2aeefd353abaf88c1911dd4c7",
+    "commit_short": "bfb0f4c",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "terrain_shadows": {
+    "build_ms": 1535.165,
+    "cluster_micro": [],
+    "cluster_triangles": 128,
+    "clusters": 35157,
+    "dag_groups": 7916,
+    "modes": [
+      {
+        "clusters_total": 35157,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.065,
+        "cpu_ms_p95": 0.104,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": true,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 3.358,
+        "frame_ms_p95": 6.274,
+        "frames": 20,
+        "gpu_ms_p50": {
+          "contact": 0.639,
+          "gtao": 0.898,
+          "lighting": 1.771,
+          "occlusion_early": 0.093,
+          "occlusion_late": 0.022,
+          "prepass": 0.203,
+          "prepass_late": 0.014,
+          "pyramid": 0.069,
+          "shadows": 0.113,
+          "tonemap": null,
+          "total": 2.142
+        },
+        "in_frustum_tris": 0,
+        "label": "custom",
+        "occlusion_stats": {
+          "candidates": 2146,
+          "early_drawn": 1659,
+          "late_drawn": 42,
+          "skipped": 440
+        },
+        "ranges": 0,
+        "wall_fps": 281.6,
+        "warmup": 30
+      }
+    ],
+    "shadows": true,
+    "triangles": 4500000
+  },
+  "asset": {
+    "fixture": "128x128 XY grid, 129x129 shared position/UV pairs, no input normals, two indexed triangles per quad",
+    "in_memory_runs": 31,
+    "triangles": 32768,
+    "obj_bytes": 1635123,
+    "native_bytes": 890098,
+    "materials": 1,
+    "meshlets": 256,
+    "native_read_ns": {
+      "p50": 163125,
+      "p95": 167541
+    },
+    "obj_decode_ns": {
+      "p50": 8075541,
+      "p95": 11431459
+    },
+    "texture_arrays": 0
+  }
+}

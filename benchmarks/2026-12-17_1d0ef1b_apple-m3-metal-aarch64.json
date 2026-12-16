@@ -1,0 +1,75 @@
+{
+  "metadata": {
+    "commit": "1d0ef1be75aac328ba863534ef05ffc430d12f38d135d90f48d2ed9bbc2bfd44",
+    "commit_short": "1d0ef1b",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "terrain_shadows": {
+    "build_ms": 1469.343,
+    "cluster_micro": [],
+    "cluster_triangles": 128,
+    "clusters": 35157,
+    "dag_groups": 7916,
+    "modes": [
+      {
+        "clusters_total": 35157,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.055,
+        "cpu_ms_p95": 0.064,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": true,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 3.089,
+        "frame_ms_p95": 3.922,
+        "frames": 20,
+        "gpu_ms_p50": {
+          "contact": 0.71,
+          "gtao": 0.976,
+          "lighting": 1.843,
+          "occlusion_early": 0.085,
+          "occlusion_late": 0.02,
+          "prepass": 0.204,
+          "prepass_late": 0.013,
+          "pyramid": 0.07,
+          "shadows": 0.112,
+          "tonemap": null,
+          "total": 2.213
+        },
+        "in_frustum_tris": 0,
+        "label": "custom",
+        "occlusion_stats": {
+          "candidates": 2146,
+          "early_drawn": 1659,
+          "late_drawn": 42,
+          "skipped": 440
+        },
+        "ranges": 0,
+        "wall_fps": 316.6,
+        "warmup": 30
+      }
+    ],
+    "shadows": true,
+    "triangles": 4500000
+  }
+}

@@ -125,26 +125,36 @@ pub fn pack_orm(
         all(target_arch = "x86_64", target_feature = "sse2")
     ))]
     let start = {
-        let (blocks, _) = dst.as_chunks_mut::<16>();
+        const BLOCK: usize = if cfg!(target_arch = "aarch64") {
+            64
+        } else {
+            16
+        };
+        let (blocks, _) = dst.as_chunks_mut::<BLOCK>();
         for (((out, a), r), m) in blocks
             .iter_mut()
-            .zip(ao.as_chunks::<16>().0)
-            .zip(roughness.as_chunks::<16>().0)
-            .zip(metallic.as_chunks::<16>().0)
+            .zip(ao.as_chunks::<BLOCK>().0)
+            .zip(roughness.as_chunks::<BLOCK>().0)
+            .zip(metallic.as_chunks::<BLOCK>().0)
         {
-            // SAFETY: each chunk holds 16 readable bytes or 64 exclusive output
-            // bytes, unaligned access is supported, and the ISA is a target feature.
+            // Load four independent vectors per plane before the interleaved stores.
+            // SAFETY: NEON is enabled. Each input chunk is 64 readable bytes;
+            // each unaligned ST4 writes one distinct 64-byte quarter of `out`.
             #[cfg(target_arch = "aarch64")]
             unsafe {
                 use core::arch::aarch64::*;
-                let lanes = uint8x16x4_t(
-                    vld1q_u8(a.as_ptr()),
-                    vld1q_u8(r.as_ptr()),
-                    vld1q_u8(m.as_ptr()),
-                    vdupq_n_u8(255),
-                );
-                vst4q_u8(out.as_mut_ptr().cast(), lanes);
+                let a = vld1q_u8_x4(a.as_ptr());
+                let r = vld1q_u8_x4(r.as_ptr());
+                let m = vld1q_u8_x4(m.as_ptr());
+                let w = vdupq_n_u8(255);
+                let dst = out.as_mut_ptr().cast::<u8>();
+                vst4q_u8(dst, uint8x16x4_t(a.0, r.0, m.0, w));
+                vst4q_u8(dst.add(64), uint8x16x4_t(a.1, r.1, m.1, w));
+                vst4q_u8(dst.add(128), uint8x16x4_t(a.2, r.2, m.2, w));
+                vst4q_u8(dst.add(192), uint8x16x4_t(a.3, r.3, m.3, w));
             }
+            // SAFETY: SSE2 is enabled. Each input chunk is 16 readable bytes;
+            // each 8-pixel output pair holds two disjoint unaligned 16-byte stores.
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 use core::arch::x86_64::*;
@@ -160,7 +170,7 @@ pub fn pack_orm(
                 }
             }
         }
-        blocks.len() * 16
+        blocks.len() * BLOCK
     };
     #[cfg(not(any(
         all(target_arch = "aarch64", target_feature = "neon"),

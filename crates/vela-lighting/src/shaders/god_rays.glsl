@@ -109,6 +109,12 @@ void main() {
 
     float accum_lit = 0.0;
     float accum_t = 1.0;
+    // sun_optical_depth() per layer is density / rate, or opaque when a
+    // nonempty layer does not thin out towards the sun. Both are per frame.
+    vec2 sun_rate = vec2(fog_u.layer0.z, fog_u.layer1.z) * gr.sun_dir_g.y;
+    vec2 sun_scale = mix(vec2(0.0), 1.0 / max(sun_rate, vec2(1e-30)), greaterThan(sun_rate, vec2(0.0)));
+    bvec2 sun_blocked = bvec2(fog_u.layer0.x > 0.0 && sun_rate.x <= 0.0, fog_u.layer1.x > 0.0 && sun_rate.y <= 0.0);
+    float sun_floor = any(sun_blocked) ? 1e30 : 0.0;
 
     {
         // Distribute the existing taps across a finite solar disk. Rotate by
@@ -147,6 +153,22 @@ void main() {
             float penumbra = 0.5 * length(row_x) * min(6.0, max_dist * 0.15) * gr.light_z_params.w;
             vec3 live_x = vec3(gr.movable_vp[c][0].x, gr.movable_vp[c][1].x, gr.movable_vp[c][2].x);
             float live_scale = length(live_x) / max(length(row_x), 1e-8);
+            // Equal steps along a ray see each exponential layer in geometric
+            // progression. Anchor the densities once per interval: a step then
+            // costs two exponentials, for the path to the sun and for itself.
+            vec2 step_depth = vec2(dt);
+            vec2 sigma_step = vec2(ext, 0.0);
+            vec2 sigma_sun = vec2(0.0);
+            vec2 ratio = vec2(1.0);
+            if (shared_fog) {
+                vec2 falloff = vec2(fog_u.layer0.z, fog_u.layer1.z);
+                float dh = abs(ray_dir.y) * dt;
+                step_depth = dt * vec2(phi1_neg(falloff.x * dh), phi1_neg(falloff.y * dh));
+                sigma_step = height_density(obs_y + ray_dir.y * (ta + ((ray_dir.y < 0.0) ? dt : 0.0)));
+                sigma_sun = height_density(obs_y + ray_dir.y * (ta + dt * jitter));
+                ratio = exp(clamp(-falloff * (ray_dir.y * dt), vec2(-85.0), vec2(40.0)));
+            }
+            float sun_fade = exp(-ext * max_dist);
             for (uint s = 0u; s < steps_c; s = s + 1u) {
                 vec3 offset = vec3(0.0);
                 if (soft_sun) {
@@ -155,16 +177,19 @@ void main() {
                     disk = turn * disk;
                 }
                 float vis = mapped ? volume_shadow(c, uvw + offset, live + offset * live_scale, layers) : 1.0;
-                float a = ta + float(s) * dt;
-                float tau = ext * dt;
-                float sun_tau = ext * max_dist;
+                float tau = dot(sigma_step, step_depth);
                 if (shared_fog) {
-                    vec2 density = height_density(obs_y + ray_dir.y * (a + dt * jitter));
-                    tau = height_tau(obs_y, ray_dir.y, a, a + dt);
-                    sun_tau = sun_optical_depth(density, gr.sun_dir_g.y);
+                    sun_fade = exp(-(dot(sigma_sun, sun_scale) + sun_floor));
+                    sigma_step *= ratio;
+                    sigma_sun *= ratio;
                 }
-                accum_lit += accum_t * vis * exp(-sun_tau) * (tau * phi1_neg(tau));
-                accum_t *= exp(-tau);
+                // tau * phi1(-tau) is 1 - exp(-tau): share the exponential with the transmittance.
+                float fade = exp(-tau);
+                float scattered = (tau < 1e-2)
+                    ? tau * (1.0 + tau * (-0.5 + tau * (0.16666667 - tau * 0.041666668)))
+                    : 1.0 - fade;
+                accum_lit += accum_t * vis * sun_fade * scattered;
+                accum_t *= fade;
                 uvw += duvw;
                 live += dlive;
             }
@@ -211,7 +236,13 @@ void main() {
                 float dt_l = (t1 - t0) / float(local_steps);
                 float inv_r2 = 1.0 / max(rad * rad, 1e-4);
                 float sum_l = 0.0;
-                for (uint s = 0u; s < local_steps; s = s + 1u) {
+                // A light spans many cells but each tap belongs to one: visit
+                // only the taps near this cell. The exact test below still
+                // decides, so one tap of slack on either side costs nothing.
+                float inv_dt = 1.0 / dt_l;
+                uint s_first = uint(clamp((cell_start - t0) * inv_dt - jitter - 1.0, 0.0, float(local_steps)));
+                uint s_end = uint(clamp((cell_end - t0) * inv_dt - jitter + 2.0, 0.0, float(local_steps)));
+                for (uint s = s_first; s < s_end; s = s + 1u) {
                     float t_cur = t0 + (float(s) + jitter) * dt_l;
                     if (t_cur < cell_start || t_cur >= cell_end) { continue; }
                     vec3 pos = eye + ray_dir * t_cur;

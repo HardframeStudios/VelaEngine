@@ -1,4 +1,4 @@
-//! Saturn ring survey. Run `cargo run --release --example large_world --features streaming-demo`.
+//! Saturn ring survey. Run `cargo run --release --example large_world`.
 //! 1/2: cameras, A: automatic tour, arrows: orbit/zoom, +/-: time scale,
 //! K: velocity map, Space: pause, H: instruments, Esc: exit. `--frames N` keeps the headless
 //! stress test; add `--output view.ppm` for a capture or `--window` for a window.

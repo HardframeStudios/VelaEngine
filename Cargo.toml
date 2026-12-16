@@ -17,7 +17,7 @@ publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
-default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "post"]
+default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "post", "streaming-demo"]
 software = ["vela-lighting?/software"]
 obj = ["dep:tobj"]
 asset = ["dep:bytemuck", "bytemuck/extern_crate_alloc"]

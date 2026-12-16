@@ -216,14 +216,13 @@ void main() {
             }
             float sd = view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho);
             vec3 sn = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
-            float w_d = exp2(-abs(sd - center_d) * depth_scale);
             float nd = max(dot(center_n, sn), 0.0);
             float nd2 = nd * nd;
             float nd4 = nd2 * nd2;
             float w_n = nd4 * nd4;
             vec2 dxy = vec2(fpx - center_px);
-            float w_s = exp2(-dot(dxy, dxy) * inv_sigma2);
-            float w = w_d * w_n * w_s;
+            // Depth and distance falloff share one exponential.
+            float w = w_n * exp2(-(abs(sd - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
             vec4 raw_sample = texelFetch(raw_gtao, p, 0);
             sum_bn = sum_bn + (raw_sample.rgb * 2.0 - vec3(1.0)) * w;
             sum_ao = sum_ao + raw_sample.a * w;

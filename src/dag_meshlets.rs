@@ -3,7 +3,10 @@
 
 use crate::{
     clusters::{Clusters, GpuClusterDesc, MAX_GPU_CLUSTER_TRIANGLES},
-    dag::{DagBuildConfig, INVALID_GROUP, MAX_CLUSTER_VERTICES, morton3d_10bit, radix_sort_morton},
+    dag::{
+        DagBuildConfig, INVALID_GROUP, MAX_CLUSTER_VERTICES, TriOrder, morton3d_10bit,
+        radix_sort_morton,
+    },
     geometry::{Bounds, Vertex},
     simd::{BoundingSphere, compute_normal_cone, compute_sphere_epos14},
 };
@@ -29,6 +32,10 @@ pub struct MeshletRaw {
 #[derive(Default)]
 pub struct MeshletScratch {
     pub spatial_faces: Vec<SpatialFace>,
+    /// Copy of one leaf while it is permuted into vertex-reuse order.
+    pub leaf_faces: Vec<SpatialFace>,
+    /// Workspace for the triangle order inside each spatial leaf.
+    pub tri_order: TriOrder,
     pub ht_key: Vec<u32>,
     pub ht_val: Vec<u32>,
     pub local_tris: Vec<[u32; 3]>,
@@ -450,6 +457,20 @@ pub fn spatial_meshlets(
         });
     }
     partition_faces(&mut faces, max_tris);
+    // Partitioning scrambles triangles inside a leaf. Their order is also the
+    // base index buffer, so restore vertex reuse for every draw.
+    scratch.leaf_faces.clear();
+    scratch.leaf_faces.reserve(max_tris);
+    for leaf in faces.chunks_mut(max_tris) {
+        scratch.leaf_faces.clear();
+        scratch.leaf_faces.extend_from_slice(leaf);
+        let order = scratch
+            .tri_order
+            .grow(leaf.iter().map(|f| triangles[f.source as usize]));
+        for (dst, &src) in leaf.iter_mut().zip(order) {
+            *dst = scratch.leaf_faces[usize::from(src)];
+        }
+    }
     let mut out = Vec::with_capacity(ids.len().div_ceil(max_tris));
     let mut keys = [u32::MAX; MAX_CLUSTER_VERTICES * 2];
     scratch.scratch_pts.clear();

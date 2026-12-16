@@ -22,6 +22,9 @@ pub use simplify::*;
 #[path = "dag_tiles.rs"]
 pub mod tiles;
 pub use tiles::*;
+#[path = "dag_tri_order.rs"]
+pub mod tri_order;
+pub use tri_order::*;
 
 /// The fixed parent list bounds the number of clusters a group may emit.
 pub const DAG_GROUP_SIZE: usize = 16;

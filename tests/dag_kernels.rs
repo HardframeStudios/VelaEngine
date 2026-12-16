@@ -297,3 +297,47 @@ fn a_collapse_leaves_no_thin_face_between_three_locked_vertices() -> Result<()> 
     ensure!(onto(&fan_over_a_border(0.01, &[1, 2])));
     Ok(())
 }
+
+#[test]
+fn meshlet_order_is_a_permutation_that_grows_one_connected_front() -> Result<()> {
+    // An 8x8 quad patch (128 triangles) in a scrambled order, as the spatial
+    // partition leaves it, plus one isolated triangle that must reseed.
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(128);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = y * 9 + x;
+            tris.push([v, v + 1, v + 10]);
+            tris.push([v, v + 10, v + 9]);
+        }
+    }
+    let mut dice = Dice(11);
+    for i in (1..tris.len()).rev() {
+        let j = ((dice.roll() * (i + 1) as f32) as usize).min(i);
+        tris.swap(i, j);
+    }
+    tris[127] = [1000, 1001, 1002];
+
+    let mut order = vela::dag::TriOrder::default();
+    let perm = order.grow(tris.iter().copied()).to_vec();
+    let mut sorted = perm.clone();
+    sorted.sort_unstable();
+    ensure!(
+        sorted.iter().copied().eq(0..tris.len() as u8),
+        "not a permutation: {perm:?}"
+    );
+
+    let mut seen = std::collections::HashSet::with_capacity(256);
+    let mut reseeds = 0;
+    for &t in &perm {
+        let tri = tris[usize::from(t)];
+        if !seen.is_empty() && !tri.iter().any(|v| seen.contains(v)) {
+            reseeds += 1;
+        }
+        seen.extend(tri);
+    }
+    ensure!(
+        reseeds == 1,
+        "expected one reseed for the isolated triangle, got {reseeds}"
+    );
+    Ok(())
+}

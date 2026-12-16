@@ -234,9 +234,6 @@ impl InstanceBuffer {
         table: &InstanceTable,
         allow_scatter: bool,
     ) -> Result<(), BufferTooLarge> {
-        if let Some(scatter) = self.scatter.as_mut() {
-            scatter.pending_count = 0;
-        }
         let rows = table.instances.len() as u64;
         let mut full = self.table_id != table.id
             || self.scene_id != table.scene_id
@@ -260,7 +257,17 @@ impl InstanceBuffer {
             full = true;
         }
         self.uploaded_bytes = 0;
-        if full || table.dirty.len() * 2 > table.instances.len() {
+        // The delta survives camera-only syncs for readers one version behind.
+        // Do not replay it or cancel a scatter still awaiting this frame's encoder.
+        if !full && table.version == self.version && allow_scatter {
+            return Ok(());
+        }
+        if let Some(scatter) = self.scatter.as_mut() {
+            full |= scatter.pending_count != 0;
+            scatter.pending_count = 0;
+        }
+        if full || (table.version != self.version && table.dirty.len() * 2 > table.instances.len())
+        {
             self.write(queue, table, 0, table.instances.len());
         } else if table.version != self.version && !table.dirty.is_empty() {
             self.rows.clear();

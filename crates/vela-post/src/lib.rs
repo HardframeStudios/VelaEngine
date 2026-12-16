@@ -21,13 +21,38 @@ pub use motion::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Temporal {
-    /// Zero disables jitter, history allocation and the resolve pass.
+    /// Materialize an RGBA16F velocity field for downstream passes. Off by
+    /// default: TAA and shutter can evaluate the same motion inline instead.
+    #[cfg(feature = "motion-vectors")]
+    pub motion_vectors: bool,
+    /// Requires `taa`. Zero disables jitter, history allocation and the resolve pass.
     pub feedback: f32,
     pub clip_sigma: f32,
     /// 180 degrees integrates half a frame. Zero omits the blur pass.
     pub shutter_degrees: f32,
     pub max_radius_px: f32,
     pub max_taps: u32,
+}
+
+impl Temporal {
+    pub fn taa_enabled(self) -> bool {
+        cfg!(feature = "taa") && self.feedback > 0.
+    }
+
+    pub fn blur_enabled(self) -> bool {
+        self.shutter_degrees > 0. && self.max_radius_px >= 0.4 && self.max_taps >= 3
+    }
+
+    pub fn export_motion(self) -> bool {
+        #[cfg(feature = "motion-vectors")]
+        {
+            self.motion_vectors
+        }
+        #[cfg(not(feature = "motion-vectors"))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,7 +146,9 @@ impl Default for PostSettings {
     fn default() -> Self {
         Self {
             temporal: Temporal {
-                feedback: 0.9,
+                #[cfg(feature = "motion-vectors")]
+                motion_vectors: false,
+                feedback: if cfg!(feature = "taa") { 0.9 } else { 0. },
                 clip_sigma: 1.35,
                 shutter_degrees: 0.,
                 max_radius_px: 24.,

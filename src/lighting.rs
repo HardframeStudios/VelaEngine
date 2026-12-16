@@ -383,7 +383,10 @@ impl LightingPipeline {
                 #[cfg(feature = "post")]
                 if let (Some(post), Some(frame)) = (&mut self.post, post_frame) {
                     let temporal = post.settings.temporal;
-                    let motion = if temporal.feedback > 0. || temporal.shutter_degrees > 0. {
+                    let motion = if temporal.taa_enabled()
+                        || temporal.blur_enabled()
+                        || temporal.export_motion()
+                    {
                         self.motion
                             .capture(scene, &list.table, frame, post.previous);
                         Some(crate::post::ObjectMotion {

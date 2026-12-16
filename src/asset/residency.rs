@@ -37,6 +37,8 @@ pub struct ResourceStats {
     pub geometry_uploaded: u64,
     pub instance_uploaded: u64,
     pub texture_uploaded: u64,
+    /// Shared mip payload copied on-device, not charged to host bandwidth.
+    pub texture_copied: u64,
     pub evicted: usize,
     pub pending: usize,
     pub denied: usize,
@@ -113,6 +115,8 @@ pub struct Upload {
     pub allocation: Resident,
     pub layout: TextureLayout,
     pub mip: u32,
+    /// Exclusive source mip index of the host transfer.
+    pub end_mip: u32,
     pub offset: usize,
 }
 
@@ -152,7 +156,7 @@ impl Upload {
                     .start;
                 let end = source
                     .levels
-                    .last()
+                    .get(self.end_mip as usize - 1)
                     .ok_or(TextureError::InvalidMipCount)?
                     .end;
                 let relative = range
@@ -235,6 +239,7 @@ pub struct Entry {
     pub last_seen: u64,
     pub priority: u32,
     pub side: u32,
+    pub speculative: bool,
     pub target: Option<Tail>,
     pub preview: bool,
     /// Old and new tails cannot coexist. Only swap on a complete transfer.
@@ -244,12 +249,26 @@ pub struct Entry {
     pub sequence: u64,
 }
 
+/// Compute once per entry, not inside O(n log n) sorting comparisons.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct Retention {
+    pub seen: Reverse<u64>,
+    pub speculative: bool,
+    pub score: Reverse<u64>,
+    pub sequence: u64,
+    pub key: usize,
+}
+
 pub struct ResidencyManager {
     pub device: w::Device,
     pub queue: w::Queue,
     pub budget: ResourceBudget,
     /// Persistent display storage sharing the texture cap. Set before planning.
     pub display_bytes: u64,
+    /// Two-tier displays sample only the minimum tail and this detail side.
+    /// None admits all intermediate mip levels.
+    pub detail_side: Option<u32>,
+    pub ranking: Vec<Retention>,
     pub stats: ResourceStats,
     pub entries: HashMap<usize, Entry>,
     pub order: Vec<usize>,
@@ -272,6 +291,8 @@ impl ResidencyManager {
             queue: queue.clone(),
             budget,
             display_bytes: 0,
+            detail_side: None,
+            ranking: Vec::with_capacity(32),
             stats: ResourceStats::default(),
             entries: HashMap::with_capacity(32),
             order: Vec::with_capacity(32),
@@ -404,6 +425,21 @@ impl ResidencyManager {
         if side == 0 {
             return;
         }
+        self.record_request(source, side, priority, false);
+    }
+
+    /// Speculative previews must not reduce visible detail or take its upload turn.
+    pub fn prefetch(&mut self, source: &Arc<SharedImage>) {
+        self.record_request(source, 1, 0, true);
+    }
+
+    pub fn record_request(
+        &mut self,
+        source: &Arc<SharedImage>,
+        side: u32,
+        priority: u32,
+        speculative: bool,
+    ) {
         let key = Arc::as_ptr(source).addr();
         let entry = self.entries.entry(key).or_insert_with(|| {
             self.sequence += 1;
@@ -412,6 +448,7 @@ impl ResidencyManager {
                 last_seen: self.frame,
                 priority,
                 side,
+                speculative,
                 target: None,
                 preview: false,
                 atomic_swap: false,
@@ -422,10 +459,12 @@ impl ResidencyManager {
         });
         if entry.last_seen != self.frame {
             entry.side = side;
+            entry.speculative = speculative;
             entry.priority = priority;
             entry.last_seen = self.frame;
         } else {
             entry.side = entry.side.max(side);
+            entry.speculative &= speculative;
             entry.priority = entry.priority.max(priority);
         }
     }
@@ -469,17 +508,43 @@ impl ResidencyManager {
     /// Reserve a minimum tail for visible arrays before spending on detail.
     /// Keep cold arrays in MRU order only with genuinely spare capacity.
     pub fn plan(&mut self) {
+        self.ranking.clear();
+        self.ranking.reserve(self.entries.len());
+        self.ranking.extend(self.entries.iter().map(|(&key, e)| {
+            // A challenger needs a meaningful improvement over a resident or
+            // in-flight tail. Never put speculative work ahead of current demand.
+            let priority = u64::from(e.priority);
+            let bonus = if e.active.is_some() || e.pending.is_some() {
+                let detail = e
+                    .pending
+                    .as_ref()
+                    .map(|p| &p.allocation)
+                    .or(e.active.as_ref())
+                    .is_some_and(|r| {
+                        (e.source.header.width.max(e.source.header.height) >> r.tail.first)
+                            > e.source.header.block().0
+                    });
+                priority / if detail { 4 } else { 8 }
+            } else {
+                0
+            };
+            Retention {
+                seen: Reverse(e.last_seen),
+                speculative: e.speculative,
+                score: Reverse(priority + bonus),
+                sequence: e.sequence,
+                key,
+            }
+        }));
+        self.ranking.sort_unstable();
         self.order.clear();
-        self.order.extend(self.entries.keys().copied());
-        self.order.sort_unstable_by_key(|key| {
-            let e = &self.entries[key];
-            (Reverse(e.last_seen), Reverse(e.priority), e.sequence)
-        });
+        self.order.reserve(self.ranking.len());
+        self.order.extend(self.ranking.iter().map(|r| r.key));
         let limit = self.device.limits().max_texture_dimension_2d;
         let mut free = self.budget.texture_bytes.saturating_sub(self.display_bytes);
         let visible = self
-            .order
-            .partition_point(|key| self.entries[key].last_seen == self.frame);
+            .ranking
+            .partition_point(|r| r.seen.0 == self.frame && !r.speculative);
         let (hot, cold) = self.order.split_at(visible);
         for key in hot {
             if let Some(e) = self.entries.get_mut(key) {
@@ -496,7 +561,24 @@ impl ResidencyManager {
                 && let Some(minimum) = e.target
             {
                 let available = free + minimum.bytes;
-                let desired = e.source.tail(e.side, available, limit).unwrap_or(minimum);
+                let select = |bytes| {
+                    if let Some(detail) = self.detail_side {
+                        // Do not pay for a resolution the atlas cannot display.
+                        if e.side < detail {
+                            return minimum;
+                        }
+                        return e
+                            .source
+                            .tail(detail, bytes, limit)
+                            .filter(|t| {
+                                e.source.header.width.max(e.source.header.height) >> t.first
+                                    == detail
+                            })
+                            .unwrap_or(minimum);
+                    }
+                    e.source.tail(e.side, bytes, limit).unwrap_or(minimum)
+                };
+                let desired = select(available);
                 // Publish previews before detail on multi-frame transfers. A disk
                 // miss always costs at least one frame, even for a small upload.
                 let progressive = desired.bytes > self.budget.upload_bytes_per_frame;
@@ -516,10 +598,12 @@ impl ResidencyManager {
                     && desired.bytes > atomic_limit
                     && available - desired.bytes < old.tail.bytes
                 {
-                    e.source
-                        .tail(e.side, available - old.tail.bytes, limit)
-                        .filter(|t| t.bytes > old.tail.bytes)
-                        .unwrap_or(old.tail)
+                    let smaller = select(available - old.tail.bytes);
+                    if smaller.bytes > old.tail.bytes {
+                        smaller
+                    } else {
+                        old.tail
+                    }
                 } else {
                     desired
                 };
@@ -537,7 +621,7 @@ impl ResidencyManager {
                 free = available - affordable.bytes;
                 e.atomic_swap = false;
                 if let Some(old) = &e.active
-                    && old.tail != target
+                    && old.tail.bytes < target.bytes
                 {
                     if old.tail.bytes <= free {
                         free -= old.tail.bytes;
@@ -555,6 +639,25 @@ impl ResidencyManager {
                 }
             }
         }
+        // Keep excess detail only after funding every requested visible tail.
+        // A downshift with spare memory should cost no transfers or rebinds.
+        for key in hot {
+            if let Some(e) = self.entries.get_mut(key)
+                && let (Some(old), Some(target)) = (&e.active, e.target)
+                && old.tail.bytes > target.bytes
+            {
+                let extra = old.tail.bytes - target.bytes;
+                if extra <= free {
+                    free -= extra;
+                    e.target = Some(old.tail);
+                    e.preview = false;
+                } else {
+                    e.active = None;
+                    self.generation += 1;
+                    self.stats.evicted += 1;
+                }
+            }
+        }
         for key in cold {
             if let Some(e) = self.entries.get_mut(key) {
                 e.preview = false;
@@ -564,6 +667,13 @@ impl ResidencyManager {
                     .as_ref()
                     .map(|a| a.tail)
                     .filter(|t| t.bytes <= free);
+                if e.last_seen == self.frame && e.target.is_none() {
+                    e.target = e.source.tail(1, free, limit);
+                    if e.target.is_some() && e.active.take().is_some() {
+                        self.generation += 1;
+                        self.stats.evicted += 1;
+                    }
+                }
                 if let Some(t) = e.target {
                     free -= t.bytes;
                 }
@@ -573,6 +683,16 @@ impl ResidencyManager {
             let Some(e) = self.entries.get_mut(key) else {
                 continue;
             };
+            // Pause a single missing observation, without scheduling any I/O.
+            if self.frame.wrapping_sub(e.last_seen) == 1
+                && let Some(p) = &e.pending
+                && p.allocation.tail.bytes <= free
+                && (e.active.is_none() || e.target.is_some())
+            {
+                e.target = Some(p.allocation.tail);
+                free -= p.allocation.tail.bytes;
+                continue;
+            }
             if e.atomic_swap
                 || e.pending
                     .as_ref()
@@ -601,6 +721,39 @@ impl ResidencyManager {
             .saturating_sub(self.stats.geometry_uploaded)
             .saturating_sub(self.stats.instance_uploaded);
         let mut remaining = budget;
+        #[cfg(feature = "mip-reuse")]
+        let mut copies = None;
+        let result = self.transfer(
+            &mut remaining,
+            #[cfg(feature = "mip-reuse")]
+            &mut copies,
+        );
+        // Even if a later file failed, earlier published promotions need their suffix.
+        #[cfg(feature = "mip-reuse")]
+        if let Some(encoder) = copies {
+            self.queue.submit([encoder.finish()]);
+        }
+        result?;
+        self.entries
+            .retain(|_, e| e.active.is_some() || e.pending.is_some());
+        self.stats.texture_uploaded = budget - remaining;
+        pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: remaining,
+            // Zero means unlimited for the legacy policy. A byte cannot fit a page.
+            max_resident_bytes: self
+                .budget
+                .geometry_bytes
+                .saturating_sub(self.flat_bytes)
+                .max(1),
+        };
+        Ok(self.stats)
+    }
+
+    pub fn transfer(
+        &mut self,
+        remaining: &mut u64,
+        #[cfg(feature = "mip-reuse")] copies: &mut Option<w::CommandEncoder>,
+    ) -> Result<(), TextureError> {
         // Let first-time disk previews claim worker slots before refinements.
         #[cfg(feature = "range-streaming")]
         if self
@@ -612,7 +765,7 @@ impl ResidencyManager {
             self.refinements.reserve(self.order.len());
             self.order.retain(|key| {
                 let e = &self.entries[key];
-                let refine = e.active.is_some() && e.source.disk.is_some();
+                let refine = e.speculative || (e.active.is_some() && e.source.disk.is_some());
                 if refine {
                     self.refinements.push(*key);
                 }
@@ -632,7 +785,7 @@ impl ResidencyManager {
             } else if e.atomic_swap
                 && !e.source.can_replace(
                     tail,
-                    remaining,
+                    *remaining,
                     #[cfg(feature = "range-streaming")]
                     &mut self.pages,
                 )?
@@ -640,17 +793,21 @@ impl ResidencyManager {
                 // Another texture (or geometry) spent this frame's bandwidth,
                 // or the file page hasn't arrived. Keep drawing the old tail.
                 self.stats.cache_hits += 1;
-            } else if remaining >= e.source.header.block().1 as u64 {
+            } else if e.last_seen == self.frame && *remaining >= e.source.header.block().1 as u64 {
                 if e.pending.is_none() {
                     let layout = e.source.header.layout(tail.first)?;
                     if e.atomic_swap {
                         e.active = None;
                     }
                     let texture = Texture::allocate(&self.device, layout)?;
+                    let end_mip = tail.first + layout.mip_count;
+                    #[cfg(feature = "mip-reuse")]
+                    let end_mip = e.active.as_ref().map_or(end_mip, |old| old.tail.first);
                     e.pending = Some(Upload {
                         allocation: Resident { texture, tail },
                         layout,
-                        mip: layout.mip_count - 1,
+                        end_mip,
+                        mip: end_mip - tail.first - 1,
                         offset: 0,
                     });
                 }
@@ -658,11 +815,32 @@ impl ResidencyManager {
                     && upload.advance(
                         &e.source,
                         &self.queue,
-                        &mut remaining,
+                        remaining,
                         #[cfg(feature = "range-streaming")]
                         &mut self.pages,
                     )?
                 {
+                    #[cfg(feature = "mip-reuse")]
+                    if let Some(old) = &e.active {
+                        let encoder = copies.get_or_insert_with(|| {
+                            self.device.create_command_encoder(&Default::default())
+                        });
+                        let start = old.tail.first - tail.first;
+                        for mip in start..upload.layout.mip_count {
+                            encoder.copy_texture_to_texture(
+                                w::TexelCopyTextureInfo {
+                                    mip_level: mip - start,
+                                    ..old.texture.texture.as_image_copy()
+                                },
+                                w::TexelCopyTextureInfo {
+                                    mip_level: mip,
+                                    ..upload.allocation.texture.texture.as_image_copy()
+                                },
+                                upload.layout.level(mip)?.physical,
+                            );
+                        }
+                        self.stats.texture_copied += old.tail.bytes;
+                    }
                     e.active = e.pending.take().map(|p| p.allocation);
                     self.generation += 1;
                 }
@@ -678,18 +856,6 @@ impl ResidencyManager {
                 self.stats.texture_bytes += p.allocation.tail.bytes;
             }
         }
-        self.entries
-            .retain(|_, e| e.active.is_some() || e.pending.is_some());
-        self.stats.texture_uploaded = budget - remaining;
-        pool.policy = StreamingPolicy::Budgeted {
-            upload_bytes_per_frame: remaining,
-            // Zero means unlimited for the legacy policy. A byte cannot fit a page.
-            max_resident_bytes: self
-                .budget
-                .geometry_bytes
-                .saturating_sub(self.flat_bytes)
-                .max(1),
-        };
-        Ok(self.stats)
+        Ok(())
     }
 }

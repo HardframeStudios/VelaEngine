@@ -1,20 +1,22 @@
 // Depth is stored alongside the *unblurred*, unexposed color. Compare in
 // view space: a fixed device-Z tolerance leaks across distant silhouettes.
-float view_distance(float z) {
+float view_distance(float z, vec2 terms) {
     float ortho = f.optics.w == 0.0 ? 1.0 : 0.0;
-    return abs((f.optics.z - z * ortho) / max(abs(f.optics.y - z * f.optics.w), 1e-8));
+    return abs((terms.y - z * ortho) / max(abs(terms.x - z * f.optics.w), 1e-8));
 }
 
-bool depth_match(float a, float b) {
+bool depth_match(float a, float b, vec2 terms) {
     if (a <= 0.0 || b <= 0.0) { return a == b; }
-    float x = view_distance(a);
-    float y = view_distance(b);
+    float x = view_distance(a,terms);
+    float y = view_distance(b,terms);
     return abs(x-y) <= 0.055 * min(x,y) + 0.002;
 }
 
 // xy = previous unjittered UV, z = expected reverse depth, w <= 0 behind eye.
-vec4 reproject(vec2 uv, float z) {
-    vec2 ndc = uv * vec2(2.0,-2.0) + vec2(-1.0,1.0);
+vec4 project_surface(vec2 uv, float z) {
+    // Depth and visibility belong to the jittered raster sample. Measure
+    // displacement there, but apply it to the unjittered history grid.
+    vec2 ndc = (uv-f.temporal.xy) * vec2(2.0,-2.0) + vec2(-1.0,1.0);
     // Sky is a direction, not a point on the finite far plane.
     float clip_z = z == 0.0 && f.optics.w != 0.0 ? -f.optics.y : z;
     vec4 clip = vec4(ndc,clip_z,1.0);
@@ -32,16 +34,22 @@ vec4 reproject(vec2 uv, float z) {
         }
     }
     vec3 projected = prev.xyz / max(prev.w,1e-6);
-    vec2 old_uv = projected.xy * vec2(0.5,-0.5) + 0.5;
-    float old_z = projected.z;
-    if (f.shutter.w > 0.5) {
-        vec3 velocity = texelFetch(velocity_tex, ivec2(gl_FragCoord.xy), 0).xyz;
-        old_uv = uv - velocity.xy;
-        if (velocity.z > 0.0) { old_z = velocity.z; }
-    }
-    return vec4(old_uv, z == 0.0 ? 0.0 : old_z, prev.w);
+    vec2 old_uv = uv + (projected.xy-ndc)*vec2(0.5,-0.5);
+    return vec4(old_uv, z == 0.0 ? 0.0 : projected.z, prev.w);
 }
 
+vec4 reproject(vec2 uv, float z) {
+    if (f.shutter.w > 0.5) {
+        vec4 velocity = texelFetch(velocity_tex,ivec2(gl_FragCoord.xy),0);
+        if (f.shutter.w > 1.5) { return vec4(uv-velocity.xy,velocity.zw); }
+        // External RG motion can omit expected previous depth.
+        vec4 prev = project_surface(uv,z);
+        return vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+    }
+    return project_surface(uv,z);
+}
+
+#ifdef ENTRY_taa_fs
 vec3 to_ycocg(vec3 c) {
     float rb = 0.5 * (c.r + c.b);
     return vec3(0.5*(rb+c.g), 0.5*(c.r-c.b), 0.5*(c.g-rb));
@@ -93,19 +101,20 @@ vec4 temporal_resolve(vec2 uv) {
     }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
-    // A static edge can alternate sky and surface as jitter changes. Keep
-    // variance-clipped history there, but not on a moving disocclusion.
-    bool consistent = depth_match(hist.a,prev.z);
+    // RGB is resolved at pixel centers; alpha stores the raw jittered depth.
+    // Never accept a bilinear depth synthesized between unrelated surfaces.
+    vec2 sample_uv = prev.xy + f.prior.xy - f.temporal.xy;
+    ivec2 old_pixel = clamp(ivec2(sample_uv*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
+    vec4 nearest = texelFetch(aux_tex,old_pixel,0);
+    bool consistent = depth_match(nearest.a,prev.z,f.prior.zw);
     if (!consistent) {
-        // A bilinear depth between a bright foreground and the sky belongs
-        // to neither. Rescue only a *matching* nearest color/depth pair.
-        vec4 nearest = texelFetch(aux_tex,ivec2(prev.xy*f.size.xy),0);
-        consistent = depth_match(nearest.a,prev.z);
-        if (consistent) {
-            hist = nearest;
-        } else if (motion >= 1.0) {
-            return vec4(mix(center,source(uv+f.temporal.xy),0.45),z);
-        }
+        // Allow subpixel coverage changes against sky on stationary edges,
+        // not a replaced surface at zero velocity or a moving disocclusion.
+        bool coverage = (prev.z == 0.0 || nearest.a == 0.0) && motion < 0.5 &&
+                        any(notEqual(f.temporal.xy,f.prior.xy));
+        if (!coverage) { return vec4(mix(center,source(uv+f.temporal.xy),0.45),z); }
+    } else if (!depth_match(hist.a,prev.z,f.prior.zw)) {
+        hist = nearest;
     }
 
     // Clip to the box along the color vector, preserving hue.
@@ -125,8 +134,10 @@ vec4 temporal_resolve(vec2 uv) {
     return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),z);
 }
 
+#endif
+#ifdef ENTRY_shutter_fs
 vec4 shutter_blur(vec2 uv) {
-    float z = depth_at(uv+f.temporal.xy);
+    float z = texelFetch(depth_tex,ivec2(gl_FragCoord.xy),0).r;
     vec4 prev = reproject(uv,z);
     vec3 center = texelFetch(source_tex,ivec2(gl_FragCoord.xy),0).rgb;
     vec2 radius = (uv-prev.xy)*(0.5*f.shutter.x);
@@ -149,7 +160,7 @@ vec4 shutter_blur(vec2 uv) {
         for (int side=-1; side<=1; side+=2) {
             vec2 p = uv+float(side)*offset;
             if (all(greaterThanEqual(p,vec2(0.0))) && all(lessThan(p,vec2(1.0))) &&
-                depth_match(depth_at(p+f.temporal.xy),z)) {
+                depth_match(depth_at(p+f.temporal.xy),z,f.optics.yz)) {
                 sum += source(p);
                 weight += 1.0;
             }
@@ -157,3 +168,4 @@ vec4 shutter_blur(vec2 uv) {
     }
     return vec4(sum/weight,1.0);
 }
+#endif

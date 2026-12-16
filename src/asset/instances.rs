@@ -111,14 +111,26 @@ impl ResidencyManager {
         order.clear();
         *requested = requests.len();
         order.reserve(*requested);
-        order.extend(
-            requests
-                .drain()
-                .map(|(offset, priority)| (Reverse(priority), offset)),
-        );
-        order.sort_unstable();
-        order.truncate(free.len() + slots.len());
-        for &(_, offset) in order.iter() {
+        let capacity = free.len() + slots.len();
+        let pressure = *requested > capacity;
+        order.extend(requests.drain().map(|(offset, priority)| {
+            // Keep a 12.5% margin around the capacity cutoff, including for
+            // partially written slots. Bit 31 is a separate visibility tier.
+            let rank = if pressure && slots.contains_key(&offset) {
+                let mask = u32::MAX >> 1;
+                let score = priority & mask;
+                (priority & !mask) | (score + score / 8).min(mask)
+            } else {
+                priority
+            };
+            (Reverse(rank), offset)
+        }));
+        if pressure {
+            order.select_nth_unstable(capacity);
+        }
+        let (admitted, waiting) = order.split_at_mut(capacity.min(*requested));
+        admitted.sort_unstable();
+        for &(_, offset) in admitted.iter() {
             if let Some(slot) = slots.get_mut(&offset) {
                 slot.last_seen = self.frame;
             }
@@ -134,7 +146,7 @@ impl ResidencyManager {
         let batch = (self.pages.budget / size.min(window) / 2)
             .clamp(1, 32)
             .min(limit.div_ceil(size as u64) as usize);
-        for &(_, offset) in order.iter() {
+        for &(_, offset) in admitted.iter() {
             let written = slots.get(&offset).map_or(0, |s| s.written);
             if written == size || remaining < 4 {
                 continue;
@@ -185,7 +197,7 @@ impl ResidencyManager {
             slot.written += len as usize;
             remaining -= len;
         }
-        for &(_, offset) in order.iter() {
+        for &(_, offset) in admitted.iter() {
             let written = slots.get(&offset).map_or(0, |s| s.written);
             if written == size {
                 active.push(slots[&offset].index);
@@ -195,6 +207,17 @@ impl ResidencyManager {
                 queued += self.pages.stats.pending - pending;
             }
         }
+        // Keep still-visible, complete pages while their replacements fault.
+        // Recheck ownership after writes: never expose a recycled partial slot.
+        if active.len() < capacity {
+            active.extend(waiting.iter().filter_map(|&(_, offset)| {
+                slots
+                    .get(&offset)
+                    .filter(|s| s.written == size)
+                    .map(|s| s.index)
+            }));
+        }
+        order.truncate(capacity);
         self.stats.instance_uploaded += limit - remaining;
         Ok(())
     }

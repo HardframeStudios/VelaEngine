@@ -17,7 +17,7 @@ publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
-default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "post", "streaming-demo"]
+default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "taa", "motion-vectors", "streaming-demo"]
 software = ["vela-lighting?/software"]
 obj = ["dep:tobj"]
 asset = ["dep:bytemuck", "bytemuck/extern_crate_alloc"]
@@ -30,7 +30,8 @@ visibility-streaming = ["texture-streaming", "pbr"]
 resource-streaming = ["range-streaming", "texture-buckets", "visibility-streaming"]
 pipeline-cache = ["gpu", "vela-shader/pipeline-cache"]
 gpu-driven = ["advanced-lighting", "vela-lighting/gpu-driven"]
-streaming-demo = ["resource-streaming", "gpu-driven", "pipeline-cache", "profile-bc", "textured-geometry", "vela-texture/copy-source"]
+streaming-demo = ["resource-streaming", "gpu-driven", "pipeline-cache", "profile-bc", "textured-geometry", "mip-reuse"]
+mip-reuse = ["texture-streaming", "vela-texture/copy-source"]
 profile-bc = ["asset", "texture-bc5", "texture-bc6h", "texture-bc7"]
 profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
 profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
@@ -67,6 +68,8 @@ desktop = ["gpu", "dep:winit"]
 atom = ["desktop", "hud", "diagnostics", "devtools"]
 csm = ["dep:vela-lighting", "vela-lighting/csm"]
 shadow-cache = ["csm", "vela-lighting/shadow-cache"]
+taa = ["post", "vela-post/taa"]
+motion-vectors = ["post", "vela-post/motion-vectors"]
 post = ["gpu", "hdr", "dep:vela-post", "vela-post/gpu"]
 hdr = ["dep:vela-lighting", "vela-lighting/hdr"]
 ibl = ["hdr", "vela-lighting/ibl"]
@@ -136,11 +139,11 @@ required-features = ["desktop", "hud", "diagnostics", "devtools"]
 
 [[example]]
 name = "afterlight"
-required-features = ["post", "devtools"]
+required-features = ["taa", "devtools"]
 
 [[example]]
 name = "volumetrics"
-required-features = ["post", "lighting", "desktop", "hud", "diagnostics", "devtools"]
+required-features = ["taa", "motion-vectors", "lighting", "desktop", "hud", "diagnostics", "devtools"]
 
 [lints]
 workspace = true

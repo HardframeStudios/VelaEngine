@@ -4,7 +4,8 @@
 //!   cargo run --release --example volumetrics -- --headless --software --output /tmp/volumetrics_sw.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --save
 //!
-//!   cargo run --release --example volumetrics -- --post bodycam
+//!   cargo run --release --example volumetrics -- --post taa
+//! Compare spatial, taa (inline motion), vectors (TAA with exported motion).
 //!   cargo run --release --example volumetrics -- --headless --post rain --output /tmp/volumetrics_post.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
 //!
@@ -69,18 +70,27 @@ pub enum PostMode {
     Bodycam,
     Rain,
     Underwater,
+    Spatial,
+    Taa,
+    Vectors,
 }
 
-pub const POST_PRESETS: [PostMode; 4] = [
+pub const POST_PRESETS: [PostMode; 7] = [
     PostMode::Clean,
     PostMode::Bodycam,
     PostMode::Rain,
     PostMode::Underwater,
+    PostMode::Spatial,
+    PostMode::Taa,
+    PostMode::Vectors,
 ];
 
 impl PostMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "spatial" => Some(Self::Spatial),
+            "taa" => Some(Self::Taa),
+            "vectors" => Some(Self::Vectors),
             "off" => Some(Self::Off),
             "clean" => Some(Self::Clean),
             "bodycam" => Some(Self::Bodycam),
@@ -92,6 +102,9 @@ impl PostMode {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Spatial => "Spatial",
+            Self::Taa => "TAA",
+            Self::Vectors => "TAA + vectors",
             Self::Off => "Off",
             Self::Clean => "Clean",
             Self::Bodycam => "Bodycam",
@@ -102,6 +115,13 @@ impl PostMode {
 
     pub fn settings(self) -> Option<PostSettings> {
         match self {
+            Self::Spatial | Self::Taa | Self::Vectors => {
+                let mut s = PostSettings::linear();
+                s.color.filmic = true;
+                s.temporal.feedback = if self == Self::Spatial { 0. } else { 0.9 };
+                s.temporal.motion_vectors = self == Self::Vectors;
+                Some(s)
+            }
             Self::Off => None,
             Self::Clean => Some(PostSettings::default()),
             Self::Bodycam => Some(PostSettings::bodycam()),
@@ -116,7 +136,10 @@ impl PostMode {
             Self::Clean => Self::Bodycam,
             Self::Bodycam => Self::Rain,
             Self::Rain => Self::Underwater,
-            Self::Underwater => Self::Off,
+            Self::Underwater => Self::Spatial,
+            Self::Spatial => Self::Taa,
+            Self::Taa => Self::Vectors,
+            Self::Vectors => Self::Off,
         }
     }
 }
@@ -195,11 +218,11 @@ pub fn parse_args() -> Result<Options> {
                 opts.port = Some(v.parse().context("invalid --port")?);
             }
             "--post" => {
-                let v = it
-                    .next()
-                    .context("--post requires off|clean|bodycam|rain|underwater")?;
+                let v = it.next().context(
+                    "--post requires off|clean|bodycam|rain|underwater|spatial|taa|vectors",
+                )?;
                 opts.post = PostMode::parse(&v).with_context(|| {
-                    format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater)")
+                    format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater|spatial|taa|vectors)")
                 })?;
             }
             other => anyhow::bail!("unknown option `{other}`"),

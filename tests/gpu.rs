@@ -213,6 +213,15 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
     scene.transform_mut(ids[4])?.position.x += 1.;
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
     assert_eq!(list.table.caster_version, shadow_version);
+    for &id in &ids[..120] {
+        scene.transform_mut(id)?.position.z += 0.25;
+    }
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
+    assert!(list.table.dirty.len() > 100);
+    buffer.upload(&device, &queue, &list.table)?;
+    assert_eq!(buffer.uploaded_bytes, 0);
+    scene.transform_mut(camera)?.position.x += 0.1;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 0);
     // A reader that missed a table version starts over. So does one that sees a rebuild.
     scene.transform_mut(ids[1])?.position.y = 3.;
     list.capture(&mut scene, camera, 64, 64)?;

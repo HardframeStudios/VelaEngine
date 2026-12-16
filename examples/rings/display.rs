@@ -26,6 +26,7 @@ pub struct DisplayArrays {
 impl DisplayArrays {
     pub fn new(manager: &mut ResidencyManager, pipe: &mut LightingPipeline) -> Result<Self> {
         let cap = manager.budget.texture_bytes.saturating_sub(16);
+        manager.detail_side = Some(SIDE[1]);
         ensure!(
             cap >= 64,
             "need 48 bytes for a BC7 tail, 16 for its display tile and 16 for staging"

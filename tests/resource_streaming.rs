@@ -129,12 +129,21 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
             upload_bytes_per_frame: 16,
         },
     );
-    for i in 0..10 {
+    let transfers = if cfg!(feature = "mip-reuse") { 7 } else { 10 };
+    for i in 0..transfers {
+        if i == 1 {
+            m.begin_frame(&mut pool);
+            let paused = m.update(&mut pool)?;
+            assert_eq!((paused.texture_uploaded, paused.texture_bytes), (0, 48));
+        }
         m.begin_frame(&mut pool);
         m.request_asset(&asset, 4, 0);
         m.request(image, 8, 1);
         let stats = m.update(&mut pool)?;
         assert_eq!(stats.texture_uploaded, 16);
+        if cfg!(feature = "mip-reuse") && i + 1 == transfers {
+            assert_eq!(stats.texture_copied, 48);
+        }
         assert!(stats.texture_bytes <= 160);
         assert!(matches!(
             pool.policy,
@@ -147,7 +156,7 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
             m.texture(image).map(|t| t.texture.width()),
             match i {
                 0..=1 => None,
-                2..=8 => Some(4),
+                _ if i + 1 < transfers => Some(4),
                 _ => Some(8),
             }
         );
@@ -164,6 +173,15 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
         ),
         (1, 0, 112)
     );
+    assert_eq!(m.stats.texture_copied, 0);
+    let challenger = other.images[0].as_ref().ok_or(AssetError::Texture)?;
+    m.budget.texture_bytes = 112;
+    m.begin_frame(&mut pool);
+    m.request(image, 4, 100);
+    m.prefetch(challenger);
+    let stable = m.update(&mut pool)?;
+    assert_eq!((stable.texture_uploaded, stable.texture_bytes), (0, 112));
+    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
     m.budget.texture_bytes = 48;
     m.budget.upload_bytes_per_frame = 48;
     m.begin_frame(&mut pool);
@@ -175,6 +193,13 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
         (1, 1, 48)
     );
     assert!(m.texture(image).is_none());
+    for i in 0..32 {
+        m.begin_frame(&mut pool);
+        m.request(image, 8, 100 + i % 2);
+        m.request(challenger, 8, 101 - i % 2);
+        let stable = m.update(&mut pool)?;
+        assert_eq!((stable.evicted, stable.texture_uploaded), (0, 0));
+    }
     m.budget.texture_bytes = 0;
     m.begin_frame(&mut pool);
     assert_eq!(m.update(&mut pool)?.texture_bytes, 0);
@@ -211,6 +236,19 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     assert_eq!((stats.texture_uploaded, stats.texture_bytes), (112, 128));
     assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
     m.display_bytes = 0;
+    m.budget.texture_bytes = 0;
+    m.begin_frame(&mut pool);
+    m.update(&mut pool)?;
+    // The display consumes 4 or 32, never the intermediate 8-pixel mip.
+    m.detail_side = Some(32);
+    m.budget.texture_bytes = 160;
+    for expected in [48, 0] {
+        m.begin_frame(&mut pool);
+        m.request(image, 32, 1);
+        assert_eq!(m.update(&mut pool)?.texture_uploaded, expected);
+        assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(4));
+    }
+    m.detail_side = None;
     m.budget.texture_bytes = 0;
     m.begin_frame(&mut pool);
     m.update(&mut pool)?;
@@ -450,7 +488,8 @@ fn instance_pages_are_atomic_and_reuse_slots() -> anyhow::Result<()> {
                 stats.instance_uploaded,
                 if matches!(frame, 1 | 2) { 16 } else { 0 }
             );
-            assert_eq!(stream.active.len(), usize::from(frame >= 2));
+            let waiting = offset == 32 && frame == 0;
+            assert_eq!(stream.active.len(), usize::from(frame >= 2 || waiting));
             assert_eq!(stream.order.len(), 1);
             assert!(manager.pages.stats.bytes <= 16);
             if frame < 2 {
@@ -462,6 +501,15 @@ fn instance_pages_are_atomic_and_reuse_slots() -> anyhow::Result<()> {
             }
             queue.submit([]);
         }
+    }
+    for i in 0..16 {
+        manager.begin_frame(&mut pool);
+        stream.request(0, 100 + i % 2)?;
+        stream.request(32, 101 - i % 2)?;
+        manager.stream_instances(&mut stream, 32)?;
+        assert_eq!(stream.active, [0]);
+        assert_eq!(stream.order[0].1, 32);
+        assert_eq!(manager.update(&mut pool)?.instance_uploaded, 0);
     }
     assert_eq!(stream.evictions, 1);
     assert_eq!(manager.pages.stats.read, 64);

@@ -29,6 +29,9 @@ pub struct Pipelines {
     pub uniform: w::Buffer,
     pub motion: crate::MotionBindings,
     pub custom: Option<w::RenderPipeline>,
+    #[cfg(feature = "motion-vectors")]
+    pub velocity: w::RenderPipeline,
+    #[cfg(feature = "taa")]
     pub temporal: w::RenderPipeline,
     pub shutter: w::RenderPipeline,
     pub meter: w::ComputePipeline,
@@ -84,6 +87,9 @@ impl Pipelines {
                 ..Default::default()
             }),
             custom: None,
+            #[cfg(feature = "motion-vectors")]
+            velocity: pass("velocity_fs", HDR),
+            #[cfg(feature = "taa")]
             temporal: pass("taa_fs", HDR),
             shutter: pass("shutter_fs", HDR),
             prefilter: pass("prefilter_fs", bloom),
@@ -230,6 +236,27 @@ pub fn image_with_format(
     } else {
         w::TextureUsages::RENDER_ATTACHMENT
     };
+    image_with_usage(device, label, [width, height], format, usage)
+}
+
+#[cfg(feature = "motion-vectors")]
+pub fn velocity_image(device: &w::Device, extent: [u32; 2]) -> w::TextureView {
+    image_with_usage(
+        device,
+        "motion vectors",
+        extent,
+        HDR,
+        w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+    )
+}
+
+pub fn image_with_usage(
+    device: &w::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    format: w::TextureFormat,
+    usage: w::TextureUsages,
+) -> w::TextureView {
     device
         .create_texture(&w::TextureDescriptor {
             label: Some(label),
@@ -252,6 +279,7 @@ pub fn image_with_format(
 pub struct Topology {
     pub extent: [u32; 2],
     pub taa: bool,
+    pub export_motion: bool,
     pub blur: bool,
     pub levels: u32,
     pub meter: bool,
@@ -269,10 +297,9 @@ impl Topology {
         let max_levels = u32::BITS - extent[0].max(extent[1]).saturating_sub(1).leading_zeros();
         Self {
             extent,
-            taa: s.temporal.feedback > 0.,
-            blur: s.temporal.shutter_degrees > 0.
-                && s.temporal.max_radius_px >= 0.4
-                && s.temporal.max_taps >= 3,
+            taa: s.temporal.taa_enabled(),
+            export_motion: s.temporal.export_motion(),
+            blur: s.temporal.blur_enabled(),
             levels: if s.bloom.strength > 0. {
                 s.bloom.levels.min(8).min(max_levels.max(1))
             } else {
@@ -287,6 +314,8 @@ impl Topology {
 pub struct Targets {
     pub topology: Topology,
     pub meter: [w::TextureView; 2],
+    #[cfg(feature = "motion-vectors")]
+    pub velocity: Option<w::TextureView>,
     pub history: Option<[w::TextureView; 2]>,
     pub custom: Option<w::TextureView>,
     pub blurred: Option<w::TextureView>,
@@ -302,6 +331,10 @@ impl Targets {
         Self {
             topology,
             meter: std::array::from_fn(|_| image(device, "exposure + visibility", [1, 1], true)),
+            #[cfg(feature = "motion-vectors")]
+            velocity: topology
+                .export_motion
+                .then(|| velocity_image(device, topology.extent)),
             history: topology
                 .taa
                 .then(|| std::array::from_fn(|_| full("temporal history"))),
@@ -320,6 +353,12 @@ impl Targets {
             return false;
         }
         self.plans = [[None, None], [None, None]];
+        #[cfg(feature = "motion-vectors")]
+        if topology.export_motion != self.topology.export_motion {
+            self.velocity = topology
+                .export_motion
+                .then(|| velocity_image(device, topology.extent));
+        }
         if topology.blur != self.topology.blur {
             self.blurred = topology
                 .blur
@@ -349,7 +388,8 @@ impl Targets {
     }
 
     pub fn plan(&self, p: &Pipelines, inputs: PostInputs<'_>, index: usize, moving: bool) -> Plan {
-        let mut steps = Vec::with_capacity(5 + 2 * self.bloom.len());
+        let mut steps =
+            Vec::with_capacity(5 + usize::from(self.topology.export_motion) + 2 * self.bloom.len());
         let old_meter = &self.meter[index ^ 1];
         let meter = &self.meter[index];
         let mut source = inputs.color;
@@ -362,6 +402,23 @@ impl Targets {
             ));
             source = view;
         }
+        let velocity = inputs.velocity.cloned();
+        #[cfg(feature = "motion-vectors")]
+        let inputs = if let Some(view) = &self.velocity {
+            steps.push(Step::draw(
+                &p.velocity,
+                p.bind(inputs, source, source, old_meter),
+                view,
+                false,
+            ));
+            PostInputs {
+                velocity: Some(view),
+                ..inputs
+            }
+        } else {
+            inputs
+        };
+        #[cfg(feature = "taa")]
         if let Some(history) = &self.history {
             steps.push(Step::draw(
                 &p.temporal,
@@ -423,7 +480,7 @@ impl Targets {
         Plan {
             color: inputs.color.clone(),
             depth: inputs.depth.clone(),
-            velocity: inputs.velocity.cloned(),
+            velocity,
             steps,
         }
     }

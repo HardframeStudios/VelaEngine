@@ -59,8 +59,17 @@ impl PostProcessor {
         Ok(self)
     }
 
+    /// Generated RGBA16F: current minus previous unjittered UV, previous
+    /// reverse depth and validity (zero on cuts/new surfaces). External
+    /// velocity takes precedence and suppresses this allocation and pass.
+    #[cfg(feature = "motion-vectors")]
+    pub fn motion_vectors(&self) -> Option<&w::TextureView> {
+        self.previous?;
+        self.targets.as_ref()?.velocity.as_ref()
+    }
+
     pub fn jitter_uv(&self, [width, height]: [u32; 2]) -> Vec2 {
-        if self.settings.temporal.feedback <= 0. {
+        if !self.settings.temporal.taa_enabled() {
             return Vec2::ZERO;
         }
         JITTER[self.frame_index as usize % JITTER.len()]
@@ -90,11 +99,12 @@ impl PostProcessor {
         objects: Option<crate::ObjectMotion<'_>>,
     ) {
         let size = inputs.color.texture().size();
-        let topology = Topology::new(
+        let mut topology = Topology::new(
             &self.settings,
             [size.width, size.height],
             self.pipelines.custom.is_some(),
         );
+        topology.export_motion &= inputs.velocity.is_none();
         let device = &self.pipelines.device;
         let targets = self.targets.get_or_insert_with(|| {
             self.previous = None;
@@ -113,7 +123,9 @@ impl PostProcessor {
         });
         let (range, rebind) = objects
             .filter(|_| {
-                previous.is_some() && inputs.velocity.is_none() && (topology.taa || topology.blur)
+                previous.is_some()
+                    && inputs.velocity.is_none()
+                    && (topology.taa || topology.blur || topology.export_motion)
             })
             .map_or(([0; 2], false), |motion| {
                 self.pipelines
@@ -182,6 +194,7 @@ pub struct FrameUniform {
     pub optics: [f32; 4],
     pub motion_ids: [u32; 2],
     pub percentiles: [f32; 2],
+    pub prior: [f32; 4],
 }
 const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
 
@@ -197,6 +210,7 @@ impl FrameUniform {
     ) -> Self {
         let [w, h] = topology.extent.map(|v| v as f32);
         let p = frame.projection;
+        let prior = previous.unwrap_or(frame);
         let transform = previous.map_or(Mat4::IDENTITY, |old| {
             if old.view == frame.view && old.projection == p {
                 return Mat4::IDENTITY;
@@ -261,7 +275,11 @@ impl FrameUniform {
                 (t.shutter_degrees / 360.).clamp(0., 1.),
                 t.max_radius_px.clamp(0., 128.),
                 t.max_taps.clamp(1, 17) as f32,
-                f32::from(velocity),
+                if topology.export_motion {
+                    2.
+                } else {
+                    f32::from(velocity)
+                },
             ],
             meter: [
                 e.middle_grey.max(0.),
@@ -313,6 +331,12 @@ impl FrameUniform {
                 .tint
                 .extend(s.underwater.amount.clamp(0., 1.))
                 .to_array(),
+            prior: [
+                prior.jitter_uv.x,
+                prior.jitter_uv.y,
+                prior.projection.z_axis.z,
+                prior.projection.w_axis.z,
+            ],
             motion_ids: [0; 2],
             percentiles: [low, e.percentiles[1].clamp(low + 0.01, 1.)],
             optics: [

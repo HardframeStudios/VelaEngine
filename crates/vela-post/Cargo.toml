@@ -7,6 +7,8 @@ description = "Temporal HDR, photographic optics and GPU post-processing for Vel
 
 [features]
 default = []
+taa = ["gpu"]
+motion-vectors = ["gpu"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
 
 [build-dependencies]

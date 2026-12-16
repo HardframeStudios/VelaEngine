@@ -1,17 +1,73 @@
-//! Per-view motion history for the lighting visibility buffer. The normal path
-//! visits only rows in the instance table's most recent change log.
+//! Per-view rigid motion. The steady-state path visits only dirty instance rows.
 use crate::{
     geometry::Mesh,
     post::{MotionTransform, PostFrame},
     scene::{Object, Scene},
     view::{Instance, InstanceTable},
 };
-use glam::{Affine3A, Mat4};
+use glam::{Affine3A, Mat4, Vec3};
+use std::collections::HashMap;
+
+pub type Rows = [[f32; 4]; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Stationary,
+    Translation,
+    Affine,
+}
+
+/// Compare all three affine rows before unpacking either matrix. Lane 3 is
+/// translation; the other lanes form the linear part. IEEE equality treats
+/// signed zero as stationary and never silently accepts a NaN.
+#[inline]
+pub fn classify(a: &Rows, b: &Rows) -> Change {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (same, linear) = {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled at compile time. Each unaligned load reads
+        // exactly four initialized f32s within one borrowed row.
+        unsafe {
+            let eq = |i: usize| vceqq_f32(vld1q_f32(a[i].as_ptr()), vld1q_f32(b[i].as_ptr()));
+            let lanes = vandq_u32(eq(0), vandq_u32(eq(1), eq(2)));
+            (
+                vminvq_u32(lanes) != 0,
+                vminvq_u32(vsetq_lane_u32::<3>(u32::MAX, lanes)) != 0,
+            )
+        }
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let (same, linear) = {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is enabled. The unaligned reads stay within the
+        // respective four-float arrays and do not modify either input.
+        unsafe {
+            let eq =
+                |i: usize| _mm_cmpeq_ps(_mm_loadu_ps(a[i].as_ptr()), _mm_loadu_ps(b[i].as_ptr()));
+            let mask = _mm_movemask_ps(_mm_and_ps(eq(0), _mm_and_ps(eq(1), eq(2))));
+            (mask == 15, mask & 7 == 7)
+        }
+    };
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    let (same, linear) = (a == b, a.iter().zip(b).all(|(x, y)| x[..3] == y[..3]));
+    if same {
+        Change::Stationary
+    } else if linear {
+        Change::Translation
+    } else {
+        Change::Affine
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Pose {
     pub object: Object,
-    pub rows: [[f32; 4]; 3],
+    /// Zero for Mesh; one-based local transform index for InstancedMesh.
+    pub instance: u32,
+    pub rows: Rows,
 }
 
 #[derive(Default)]
@@ -20,11 +76,13 @@ pub struct MotionHistory {
     pub version: u64,
     pub poses: Vec<Pose>,
     pub transforms: Vec<MotionTransform>,
+    /// Only populated on structural changes, never on ordinary animation.
+    pub displaced: HashMap<(Object, u32), Rows>,
 }
 
 impl MotionHistory {
-    /// A row can change owner after swap-removal. Never interpret that as a
-    /// high-velocity move; compare the complete generational object handle.
+    /// A streamed spawn or swap-removal must neither erase the other objects'
+    /// history nor inherit a different generation's transform.
     pub fn capture(
         &mut self,
         scene: &Scene,
@@ -33,64 +91,64 @@ impl MotionHistory {
         previous: Option<PostFrame>,
     ) {
         self.transforms.clear();
-        let same_table = self.table_id == table.id && self.poses.len() == table.len();
+        let same_table = self.table_id == table.id;
         if same_table && self.version == table.version {
             return;
         }
-        let incremental =
-            same_table && self.version.wrapping_add(1) == table.version && !table.dirty.is_empty();
-        self.table_id = table.id;
-        self.version = table.version;
         let ids = scene
             .components
             .get::<Mesh>()
             .map_or(&[][..], |column| column.ids.as_slice());
-        let pose = |row: usize| Pose {
-            object: if row < table.base_mesh_rows {
-                ids[row]
-            } else {
-                table.instanced_meta[row - table.base_mesh_rows].0
-            },
-            rows: table.instances[row].rows,
-        };
-        let Some(old) = previous.filter(|_| same_table) else {
-            self.poses.clear();
-            self.poses.reserve(table.len());
-            self.poses.extend((0..table.len()).map(pose));
-            return;
-        };
-        // glam uses SIMD on NEON/SSE2 and a portable scalar implementation elsewhere.
-        let prev_clip = old.projection * old.view;
+        let incremental = same_table
+            && self.poses.len() == table.len()
+            && self.version.wrapping_add(1) == table.version
+            && !table.dirty.is_empty()
+            && table.instanced_meta.is_empty()
+            && table
+                .dirty
+                .iter()
+                .all(|&r| self.poses[r as usize].object == ids[r as usize]);
+        self.table_id = table.id;
+        self.version = table.version;
+        let previous = previous.filter(|_| same_table);
+        let prev_clip = previous.map(|old| old.projection * old.view);
         let inv_clip = frame.view.inverse() * frame.projection.inverse();
-        // A full table refresh need not mean the whole world moved. On a
-        // rebuild, avoid reserving a second matrix for every stationary mesh.
         let candidates = if incremental {
             table.dirty.len()
         } else {
             table.len()
         };
         self.transforms.reserve(candidates.min(64));
-        let mut update = |row: usize| {
-            let current = pose(row);
-            let prior = std::mem::replace(&mut self.poses[row], current);
-            if prior.object != current.object
-                || prior.rows == current.rows
-                || !table.cx[row].is_finite()
-            {
+        self.poses
+            .reserve(table.len().saturating_sub(self.poses.len()));
+        let mut record = |row: usize, prior: Option<Rows>| {
+            let Some(clip) = prev_clip else {
+                return;
+            };
+            if !table.cx[row].is_finite() {
                 return;
             }
-            let old_world = Instance::world_from_rows(prior.rows);
-            let world = table.instances[row].world();
-            // Translation-only animation needs no per-object matrix inverse.
-            let delta = if old_world.matrix3 == world.matrix3 {
-                Affine3A::from_translation((old_world.translation - world.translation).into())
-            } else {
-                if world.matrix3.determinant() == 0. || old_world.matrix3.determinant() == 0. {
-                    return;
+            let current = &table.instances[row].rows;
+            let delta = prior.and_then(|old| match classify(&old, current) {
+                Change::Stationary => None,
+                Change::Translation => Some(Affine3A::from_translation(Vec3::from_array(
+                    std::array::from_fn(|i| old[i][3] - current[i][3]),
+                ))),
+                Change::Affine => {
+                    let world = table.instances[row].world();
+                    let old_world = Instance::world_from_rows(old);
+                    if world.matrix3.determinant() == 0. || old_world.matrix3.determinant() == 0. {
+                        return None;
+                    }
+                    Some(old_world * world.inverse())
                 }
-                old_world * world.inverse()
+            });
+            let previous_from_current = match delta {
+                Some(delta) => clip * Mat4::from(delta) * inv_clip,
+                None if prior.is_some() => return,
+                // No correspondence: w=0 rejects history even at identical depth.
+                None => Mat4::ZERO,
             };
-            let previous_from_current = prev_clip * Mat4::from(delta) * inv_clip;
             if previous_from_current.is_finite() {
                 self.transforms.push(MotionTransform {
                     row: row as u32,
@@ -99,9 +157,63 @@ impl MotionHistory {
             }
         };
         if incremental {
-            table.dirty.iter().for_each(|&row| update(row as usize));
-        } else {
-            (0..table.len()).for_each(update);
+            for &r in &table.dirty {
+                let row = r as usize;
+                let old = std::mem::replace(&mut self.poses[row].rows, table.instances[row].rows);
+                record(row, Some(old));
+            }
+            return;
         }
+        let mut owner = None;
+        let mut instance = 0;
+        let mut remap = false;
+        for (row, item) in table.instances.iter().enumerate() {
+            let object = if row < table.base_mesh_rows {
+                ids[row]
+            } else {
+                let id = table.instanced_meta[row - table.base_mesh_rows].0;
+                instance = if owner == Some(id) { instance + 1 } else { 1 };
+                owner = Some(id);
+                id
+            };
+            let key = (object, instance);
+            if previous.is_some()
+                && !remap
+                && self
+                    .poses
+                    .get(row)
+                    .is_some_and(|p| (p.object, p.instance) != key)
+            {
+                // The common prefix and simple appends need no hash lookups.
+                self.displaced.reserve(self.poses.len() - row);
+                self.displaced.extend(
+                    self.poses[row..]
+                        .iter()
+                        .map(|p| ((p.object, p.instance), p.rows)),
+                );
+                remap = true;
+            }
+            let pose = Pose {
+                object,
+                instance,
+                rows: item.rows,
+            };
+            let old = if let Some(slot) = self.poses.get_mut(row) {
+                Some(std::mem::replace(slot, pose).rows)
+            } else {
+                self.poses.push(pose);
+                None
+            };
+            record(
+                row,
+                if remap {
+                    self.displaced.get(&key).copied()
+                } else {
+                    old
+                },
+            );
+        }
+        self.poses.truncate(table.len());
+        self.displaced.clear();
     }
 }

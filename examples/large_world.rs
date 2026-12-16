@@ -479,7 +479,7 @@ impl Survey {
             if prefetch {
                 for &(_, row) in &next.visible {
                     if let Some(id) = next.table.kind_of(row).key.material_id {
-                        manager.request(&images[id as usize], 1, 0);
+                        manager.prefetch(&images[id as usize]);
                     }
                 }
             }
@@ -539,6 +539,8 @@ impl Survey {
                 .metric("Instance cap", stream.buffer.size())
                 .metric("Instance evictions", stream.evictions)
                 .metric("Instance uploads", stats.instance_uploaded)
+                .metric("Renderer uploads", pipe.uploaded_bytes)
+                .metric("Mip copies (bytes)", stats.texture_copied)
                 .metric("Mesh objects", OBJECTS)
                 .metric("Visible objects", visible)
                 .metric("Visible rows", pipe.list.visible.len())

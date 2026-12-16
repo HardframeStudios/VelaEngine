@@ -326,6 +326,110 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     write(&visibility, &[6_u32.to_ne_bytes(); 81]);
     assert_eq!(sparse(&mut post, &[])?, 0, "stopped");
 
+    #[cfg(feature = "motion-vectors")]
+    {
+        post.settings = PostSettings::linear();
+        post.settings.temporal.motion_vectors = true;
+        post.reset_history();
+        let sample = |post: &PostProcessor| -> Result<[u16; 4]> {
+            let texture = post.motion_vectors().context("motion target")?.texture();
+            let bytes = read_bytes::<8>(&device, &queue, texture)?;
+            Ok(std::array::from_fn(|i| {
+                u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+            }))
+        };
+        let object = [MotionTransform {
+            row: 5,
+            previous_from_current: Mat4::from_translation(Vec3::new(-0.5, 0.25, 0.)),
+        }];
+        sparse(&mut post, &object)?;
+        assert_eq!(sample(&post)?, [0; 4], "no history");
+        sparse(&mut post, &object)?;
+        let [x, y, z, w] = sample(&post)?;
+        // Metal can truncate the interpolated UV difference to the next lower half.
+        assert!(x.abs_diff(0x3400) <= 1 && y.abs_diff(0x3000) <= 1);
+        assert_eq!(w, 0x3c00);
+        assert!(z.abs_diff(0x3804) <= 1);
+        sparse(&mut post, &[])?;
+        let [x, y, _, w] = sample(&post)?;
+        assert_eq!([x & 0x7fff, y & 0x7fff, w], [0, 0, 0x3c00]);
+        // Orthographic camera motion alone; changing jitter adds no velocity.
+        for (step, expected) in [0, 0x3400, 0].into_iter().enumerate() {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let camera = PostFrame {
+                view: Mat4::from_translation(Vec3::X * if step == 0 { 0. } else { 0.5 }),
+                jitter_uv: JITTER[step] / 9.,
+                ..Default::default()
+            };
+            post.encode(
+                &queue,
+                &mut encoder,
+                PostInputs {
+                    velocity: None,
+                    ..inputs
+                },
+                camera,
+            );
+            queue.submit([encoder.finish()]);
+            let [x, y, _, w] = sample(&post)?;
+            assert!((x & 0x7fff).abs_diff(expected) <= 1);
+            assert_eq!([y & 0x7fff, w], [0, if step == 0 { 0 } else { 0x3c00 }]);
+        }
+        render(&mut post)?;
+        assert!(post.motion_vectors().is_none(), "external input wins");
+    }
+
+    #[cfg(feature = "taa")]
+    {
+        post.settings = PostSettings::linear();
+        post.settings.temporal.feedback = 0.9;
+        post.reset_history();
+        assert_ne!(post.jitter_uv([9, 9]), Vec2::ZERO);
+        pixels.fill([255; 4]);
+        write(&color, &pixels);
+        assert_eq!(sparse(&mut post, &[])?, 255);
+        pixels[0] = [0; 4];
+        write(&color, &pixels);
+        assert!(
+            sparse(&mut post, &[])? > 140,
+            "same-depth history contributes"
+        );
+        #[cfg(feature = "motion-vectors")]
+        {
+            post.settings.temporal.motion_vectors = true;
+        }
+        // Alternate subpixel coverage at an edge. Switching to the dense
+        // field must keep history and suppress the full black/white swing.
+        pixels[1] = [0; 4];
+        let mut last = None;
+        for coverage in [255, 0, 255, 0, 255, 0] {
+            pixels[0] = [coverage; 4];
+            write(&color, &pixels);
+            let resolved = sparse(&mut post, &[])?;
+            if let Some(previous) = last {
+                assert!(resolved.abs_diff(previous) < 128, "unstable coverage");
+            }
+            last = Some(resolved);
+        }
+        write(&depth, &[[64; 4]; 81]);
+        assert_eq!(sparse(&mut post, &[])?, 0, "zero-motion disocclusion");
+        write(&color, &[[255; 4]; 81]);
+        sparse(&mut post, &[])?;
+        write(&color, &pixels);
+        let new_surface = [MotionTransform {
+            row: 5,
+            previous_from_current: Mat4::ZERO,
+        }];
+        assert_eq!(
+            sparse(&mut post, &new_surface)?,
+            0,
+            "new object at same depth"
+        );
+        post.settings.temporal.feedback = 0.;
+        assert_eq!(post.jitter_uv([9, 9]), Vec2::ZERO);
+        sparse(&mut post, &[])?;
+        assert!(post.targets.as_ref().is_some_and(|t| t.history.is_none()));
+    }
     // Meter a bright neutral field with a black bar. Excluding the bottom
     // quarter of the histogram should recover the neutral target precisely.
     pixels.fill([128; 4]);
@@ -361,6 +465,63 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
         post.settings.bloom.anamorphic = wide;
         assert!(render(&mut post)?.abs_diff(128) <= 2);
     }
+    Ok(())
+}
+
+#[test]
+fn streamed_rows_preserve_rigid_motion() -> Result<()> {
+    use vela::lighting::motion::{Change, MotionHistory, classify};
+    let base = [[0.; 4]; 3];
+    for i in 0..3 {
+        for j in 0..4 {
+            let mut next = base;
+            next[i][j] = -0.;
+            assert_eq!(classify(&base, &next), Change::Stationary);
+            next[i][j] = f32::NAN;
+            assert_eq!(
+                classify(&base, &next),
+                if j == 3 {
+                    Change::Translation
+                } else {
+                    Change::Affine
+                }
+            );
+        }
+    }
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
+    let a = scene.add("leaves").at(0., 0., -4.).with(mesh.clone()).id();
+    let b = scene.add("stays").at(1., 0., -4.).with(mesh.clone()).id();
+    let mut list = RenderList::new();
+    let mut history = MotionHistory::default();
+    let frame = PostFrame::default();
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, None);
+    scene.remove(a)?;
+    scene.transform_mut(b)?.position.x = 1.5;
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, Some(frame));
+    assert_eq!(history.transforms.len(), 1);
+    assert_eq!(
+        history.transforms[0].previous_from_current,
+        Mat4::from_translation(-0.5 * Vec3::X)
+    );
+    scene.add("new generation").at(0., 0., -4.).with(mesh);
+    scene.transform_mut(b)?.position.x = 2.;
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, Some(frame));
+    assert_eq!(history.transforms.len(), 2);
+    // Slot-ordered compaction puts the new generation before the survivor.
+    assert_eq!(history.poses[1].object, b);
+    assert_eq!(history.transforms[0].previous_from_current, Mat4::ZERO);
+    assert_eq!(
+        history.transforms[1].previous_from_current,
+        Mat4::from_translation(-0.5 * Vec3::X)
+    );
     Ok(())
 }
 

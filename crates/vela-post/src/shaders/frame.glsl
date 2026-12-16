@@ -21,6 +21,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 optics;               // underwater distortion px, depth reconstruction (proj zz, wz, zw)
     uvec2 motion_ids;          // inclusive visibility ID bounds, 0 disables sparse motion
     vec2 percentiles;          // low and high CDF fractions retained for exposure
+    vec4 prior;                // previous jitter UV and projection zz, wz
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;
 layout(set = 0, binding = 2) uniform texture2D source_tex;

@@ -4,10 +4,19 @@
 #ifdef ENTRY_meter_cs
 #include "meter.glsl"
 #endif
-#if defined(ENTRY_taa_fs) || defined(ENTRY_shutter_fs)
+#if defined(ENTRY_taa_fs) || defined(ENTRY_shutter_fs) || defined(ENTRY_velocity_fs)
 #include "temporal.glsl"
 #ifdef ENTRY_taa_fs
 void main() { o_color = temporal_resolve(v_uv); }
+#elif defined(ENTRY_velocity_fs)
+void main() {
+    float z = texelFetch(depth_tex,ivec2(gl_FragCoord.xy),0).r;
+    vec4 prev = project_surface(v_uv,z);
+    o_color = vec4(0.0);
+    if (f.clock.w > 0.0 && prev.w > 0.0 && prev.z >= 0.0 && prev.z <= 1.001) {
+        o_color = vec4(clamp(v_uv-prev.xy,vec2(-65504.0),vec2(65504.0)),prev.z,1.0);
+    }
+}
 #else
 void main() { o_color = shutter_blur(v_uv); }
 #endif

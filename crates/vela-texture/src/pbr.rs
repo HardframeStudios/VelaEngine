@@ -12,6 +12,12 @@ pub enum AlphaMode {
     Blend,
 }
 
+/// Base-color atlas addressing under `buckets`: bit 29 selects the bucket,
+/// bits 24..28 encode log2(tile side), low 24 bits select a row-major tile.
+/// A zero exponent keeps the normal array-layer path.
+#[cfg(feature = "buckets")]
+pub const TILE_SHIFT: u32 = 24;
+
 /// Zero-based array layers. Missing or out-of-range layers are identities.
 /// Base RGB, roughness, metallic and emissive multiply the mesh's linear
 /// factors. Use unit factors to display a map without additional tinting.
@@ -107,6 +113,18 @@ impl MaterialTable {
             };
             #[cfg(not(feature = "buckets"))]
             let (map, index) = (primary[slot], i);
+            #[cfg(feature = "buckets")]
+            if slot == 0 && index >> TILE_SHIFT != 0 {
+                let shift = index >> TILE_SHIFT;
+                let tile = index & 0x00ff_ffff;
+                let valid = shift < 24
+                    && tile < 0x00ff_ffff
+                    && map.is_some_and(|m| {
+                        let size = m.texture.size();
+                        tile < (size.width >> shift) * (size.height >> shift)
+                    });
+                return (if valid { i + 1 } else { 0 }, false);
+            }
             map.filter(|m| index < m.texture.depth_or_array_layers())
                 .map_or((0, false), |m| {
                     (i + 1, m.texture.format().components() == 2)

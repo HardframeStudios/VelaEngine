@@ -1,6 +1,6 @@
 #version 450
-// One analytic background and thin-sheet dust pass, composited against the
-// same reversed-Z depth as the individually streamed ice fragments.
+// Planet, stars and eclipses. All visible ring material comes from the
+// streamed mesh and debris passes; optical depth only shades the planet.
 #ifdef ENTRY_vertex
 layout(location=0) out vec2 uv;
 void main() {
@@ -134,13 +134,8 @@ void main() {
     vec3 closest = ro+t*rd;
     float altitude = length(closest)-R;
     float hit = t-sqrt(max(0.0,R*R-dot(closest,closest))/dot(rd,rd));
-    float plane = -eye.y/min(-0.00001,ray.y);
-    vec3 sheet = eye+ray*plane;
-    float r = length(sheet.xz);
-    float blur = clamp(0.46*fwidth(r),0.013,0.65);
     vec3 c;
     if(t>0.0 && altitude<=0.0 && hit<dist) {
-        dist = hit;
         vec3 p = eye+ray*hit;
         c = atmosphere(p,normalize(p*stretch*stretch),ray,sun);
     } else if(z>0.0) {
@@ -155,17 +150,6 @@ void main() {
             c += vec3(0.14,0.55,1.0)*(0.12+day)*
                 (0.82*line(altitude,0.45) + 0.23*line(altitude,2.4) + 0.038*line(altitude,9.5));
         }
-    }
-    if(plane<dist && r<142.0 && r>73.0) {
-        float tau = rings(r,blur);
-        float transmission = exp(-tau/max(abs(ray.y),0.09));
-        float light = eclipse(sheet,sun);
-        float grain = hash(floor(sheet.xz*35.0));
-        vec3 tint = mix(vec3(0.64,0.39,0.22),vec3(0.78,0.86,0.99),smoothstep(90.0,134.0,r));
-        float detail = 0.49 + 0.47*noise(vec2(r*1.9,14.0)) + 0.11*grain;
-        if(cam.survey.y>0.5) tint = velocityMap(sheet,r);
-        vec3 scatter = tint*detail*(0.36+0.50*tau)*mix(vec3(0.013,0.041,0.081),vec3(1.0),light);
-        c = mix(scatter,c,transmission);
     }
     float vignette = 1.0-0.25*dot(ndc,ndc);
     c *= vignette;

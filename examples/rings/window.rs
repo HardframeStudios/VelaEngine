@@ -6,8 +6,8 @@ use vela::{
     gpu::{pick_present_mode, wgpu as w},
     winit::{
         application::ApplicationHandler,
-        dpi::PhysicalSize,
-        event::WindowEvent,
+        dpi::{PhysicalPosition, PhysicalSize},
+        event::{MouseButton, MouseScrollDelta, WindowEvent},
         event_loop::{ActiveEventLoop, EventLoop},
         keyboard::{Key, NamedKey},
         window::{Window, WindowId},
@@ -19,6 +19,8 @@ pub struct Session {
     pub surface: w::Surface<'static>,
     pub config: w::SurfaceConfiguration,
     pub demo: Survey,
+    pub cursor: Option<PhysicalPosition<f64>>,
+    pub dragging: bool,
 }
 
 impl Session {
@@ -27,7 +29,7 @@ impl Session {
             events.create_window(
                 Window::default_attributes()
                     .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-                    .with_title("Vela / Saturn   |   1 2 Cameras   A Tour   Arrows Orbit/Zoom   +/- Rate   K Velocity   Space Pause   H HUD"),
+                    .with_title("Vela / Saturn   |   Drag Orbit   Scroll Zoom   1 2 Cameras   A Tour   +/- Rate   K Velocity   Space Pause   H HUD"),
             )?,
         );
         let mut descriptor =
@@ -60,6 +62,8 @@ impl Session {
             surface,
             config,
             demo,
+            cursor: None,
+            dragging: false,
         })
     }
 
@@ -110,16 +114,22 @@ impl Session {
         let f = &mut self.demo.opts.flight;
         match key {
             Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => f.azimuth -= 0.04,
-            Key::Named(NamedKey::ArrowRight) => f.azimuth += 0.04,
-            Key::Named(NamedKey::ArrowUp) => f.zoom = (f.zoom * 0.97).max(0.75),
-            Key::Named(NamedKey::ArrowDown) => f.zoom = (f.zoom * 1.03).min(1.9),
+            Key::Named(NamedKey::ArrowLeft) => f.navigate(-0.04, 0., 0.),
+            Key::Named(NamedKey::ArrowRight) => f.navigate(0.04, 0., 0.),
+            Key::Named(NamedKey::ArrowUp) => f.navigate(0., 0., 0.08),
+            Key::Named(NamedKey::ArrowDown) => f.navigate(0., 0., -0.08),
             _ if repeat => {}
             Key::Named(NamedKey::Space) => f.paused = !f.paused,
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                 "1" => f.manual = Some(0),
                 "2" => f.manual = Some(1),
-                "a" => f.manual = None,
+                "a" => {
+                    f.manual = None;
+                    f.orbit_time = None;
+                    f.azimuth = 0.;
+                    f.elevation = 0.;
+                    f.zoom = 1.;
+                }
                 "h" => f.hud = !f.hud,
                 "k" => f.velocity = !f.velocity,
                 "=" | "+" => f.rate = (f.rate * 2.).min(5760.),
@@ -158,6 +168,38 @@ impl ApplicationHandler for Host {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                s.dragging = state.is_pressed();
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                s.dragging = false;
+                s.cursor = None;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(old) = s.cursor.replace(position)
+                    && s.dragging
+                {
+                    let scale = std::f32::consts::PI / s.config.height as f32;
+                    s.demo.opts.flight.navigate(
+                        (old.x - position.x) as f32 * scale,
+                        (position.y - old.y) as f32 * scale,
+                        0.,
+                    );
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 0.13,
+                    MouseScrollDelta::PixelDelta(p) => {
+                        (p.y / s.window.scale_factor()) as f32 * 0.003
+                    }
+                };
+                s.demo.opts.flight.navigate(0., 0., amount);
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 s.key(events, event.logical_key, event.repeat)
             }

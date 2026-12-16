@@ -178,6 +178,42 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     m.budget.texture_bytes = 0;
     m.begin_frame(&mut pool);
     assert_eq!(m.update(&mut pool)?.texture_bytes, 0);
+    // Exactly one full tail fits alongside the display cache, not an extra
+    // preview. Neither a partial transfer nor an exhausted frame may unbind it.
+    m.display_bytes = 16;
+    m.budget.texture_bytes = 128;
+    m.begin_frame(&mut pool);
+    m.request(image, 4, 1);
+    assert_eq!(m.update(&mut pool)?.texture_bytes, 64);
+    let generation = m.generation;
+    for bandwidth in [0, 16, 96, 48] {
+        m.budget.upload_bytes_per_frame = bandwidth;
+        m.begin_frame(&mut pool);
+        m.request(image, 8, 1);
+        let stats = m.update(&mut pool)?;
+        assert_eq!(
+            (stats.evicted, stats.texture_uploaded, stats.pending),
+            (0, 0, 1)
+        );
+        assert_eq!(stats.texture_bytes, 64);
+        assert_eq!(m.generation, generation);
+        assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(4));
+    }
+    m.budget.upload_bytes_per_frame = 112;
+    m.begin_frame(&mut pool);
+    m.stats.geometry_uploaded = 16;
+    m.request(image, 8, 1);
+    assert_eq!(m.update(&mut pool)?.texture_uploaded, 0);
+    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(4));
+    m.begin_frame(&mut pool);
+    m.request(image, 8, 1);
+    let stats = m.update(&mut pool)?;
+    assert_eq!((stats.texture_uploaded, stats.texture_bytes), (112, 128));
+    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+    m.display_bytes = 0;
+    m.budget.texture_bytes = 0;
+    m.begin_frame(&mut pool);
+    m.update(&mut pool)?;
     let mut mesh = cache.decode(image_file(0, 5))?;
     let geometry = vela::geometry::Geometry::sphere_geometry(1., 8, 4)?;
     let bytes = geometry.vertices().len() as u64 * 32 + geometry.indices().len() as u64 * 4;
@@ -305,6 +341,16 @@ fn indexed_tail_and_bounded_pages() -> anyhow::Result<()> {
         pages.budget = 0;
         pages.poll();
         assert_eq!(pages.stats.bytes, 0);
+        let tail = image.tail(8, 112, 8).ok_or(AssetError::Texture)?;
+        assert!(!image.can_replace(tail, 112, &mut pages)?);
+        pages.budget = 112;
+        assert!(!image.can_replace(tail, 96, &mut pages)?);
+        assert_eq!(pages.stats.pending, 0);
+        assert!(!image.can_replace(tail, 112, &mut pages)?);
+        let completion = pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        pages.tx.send(completion)?;
+        pages.poll();
+        assert!(image.can_replace(tail, 112, &mut pages)?);
     }
     file.pop();
     fs::write(&path, &file)?;

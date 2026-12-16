@@ -1,5 +1,6 @@
 use super::{
     HEIGHT, TEXTURES, WIDTH,
+    debris::{self, Debris},
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
@@ -17,6 +18,7 @@ pub struct Observatory {
     pub pipeline: w::RenderPipeline,
     pub group: w::BindGroup,
     pub uniform: w::Buffer,
+    pub debris: Debris,
     pub hud: Hud,
     pub frames: FrameTimes<60>,
     pub text: String,
@@ -28,6 +30,7 @@ impl Observatory {
         format: w::TextureFormat,
         depth: &w::TextureView,
         ice: &w::TextureView,
+        pipe: &vela::lighting::LightingPipeline,
     ) -> Result<Self> {
         let contract = ShaderContract::new("ring observatory")
             .uniform(0, 0, "cam", StageMask::FRAGMENT, Some(112))
@@ -44,7 +47,7 @@ impl Observatory {
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("Saturn and optically thin ring plane"),
+            label: Some("Saturn and eclipse composite"),
             layout: Some(&pipeline_layout),
             vertex: w::VertexState {
                 module: &module,
@@ -93,6 +96,7 @@ impl Observatory {
         Ok(Self {
             pipeline,
             group,
+            debris: Debris::new(device, format, depth, &uniform, pipe)?,
             uniform,
             hud,
             frames: FrameTimes::default(),
@@ -114,7 +118,13 @@ impl Observatory {
             list.far,
         ];
         let light = SUN.normalize().extend(flight.seconds as f32).to_array();
-        let mode = [GM, f32::from(flight.velocity), 0., 0.];
+        self.debris.count = debris::MAIN + if w[1] < 12. { debris::FINE } else { 0 };
+        let mode = [
+            GM,
+            f32::from(flight.velocity),
+            debris::MAIN as f32,
+            HEIGHT as f32,
+        ];
         manager.queue.write_buffer(
             &self.uniform,
             0,
@@ -142,10 +152,11 @@ impl Observatory {
         let stats = manager.stats;
         write!(
             text,
-            "\nVISIBLE  {:>5}/{}\nLOW LOD  {:>5}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
+            "\nMESH VIS {:>5}/{}\nLOW LOD  {:>5}\nGPU INST {:>6}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
             view.considered - view.culled,
             view.considered,
             view.simplified,
+            self.debris.drawn,
             stats.resident,
             pages.stats.bytes / 1024,
             pages.budget / 1024,
@@ -153,7 +164,7 @@ impl Observatory {
             manager.budget.texture_bytes / 1024,
         )?;
         let columns = text.lines().map(str::len).max().unwrap_or_default();
-        hud.rect([16., 16., 24. + columns as f32 * 12., 116.], [1, 3, 6, 215]);
+        hud.rect([16., 16., 24. + columns as f32 * 12., 132.], [1, 3, 6, 215]);
         hud.text([28., 27.], 1.5, [220, 239, 255, 255], text);
         Ok(())
     }

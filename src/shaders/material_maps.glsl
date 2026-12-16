@@ -24,6 +24,22 @@ vec4 base_sample(uint word, vec2 dx, vec2 dy) {
     uint layer = word & 0x3fffffffu;
     if (layer == 0u) { return vec4(1.0); }
 #ifdef VELA_BUCKETS
+    // A virtual layer is a square tile on slice zero. Clamp the bilinear
+    // footprint to texel centers; adjacent slots can belong to unrelated maps.
+    uint shift = (layer >> 24u) & 31u;
+    if (shift != 0u) {
+        bool extra = (layer & 0x20000000u) != 0u;
+        uvec2 size = uvec2(extra ? textureSize(base_extra, 0).xy : textureSize(base_maps, 0).xy);
+        uint tile = (layer & 0x00ffffffu) - 1u;
+        uint side = 1u << shift;
+        uint cols = max(1u, size.x / side);
+        vec2 origin = vec2(uvec2(tile % cols, tile / cols) * side);
+        vec2 uv = (origin + clamp(fract(v_uv) * float(side), vec2(0.5), vec2(float(side)-0.5))) / vec2(size);
+        if (extra) {
+            return textureLod(sampler2DArray(base_extra, base_sampler), vec3(uv, 0.0), 0.0);
+        }
+        return textureLod(sampler2DArray(base_maps, base_sampler), vec3(uv, 0.0), 0.0);
+    }
     if ((layer & 0x20000000u) != 0u) {
         return textureGrad(sampler2DArray(base_extra, base_sampler), vec3(v_uv, float((layer & 0x1fffffffu) - 1u)), dx, dy);
     }

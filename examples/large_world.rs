@@ -1,18 +1,25 @@
 //! Saturn ring survey. Run `cargo run --release --example large_world`.
-//! 1/2: cameras, A: automatic tour, arrows: orbit/zoom, +/-: time scale,
-//! K: velocity map, Space: pause, H: engine stats, Esc: exit. `--frames N` keeps the headless
-//! stress test; add `--output view.ppm` for a capture or `--window` for a window.
+//! Drag: orbit and tilt, scroll: zoom, 1/2: cameras, A: reset tour, +/-: time scale,
+//! K: velocity map, Space: pause, H: engine stats, Esc: exit.
+//! `--frames N` runs headless unless `--window` is set. Use `--paused --no-hud`
+//! for fixed-camera streaming comparisons and `--output view.ppm` to capture.
+//! `--cpu`, `--gpu` (texture cap including display), `--upload` take bytes.
+#[path = "rings/debris.rs"]
+pub mod debris;
+#[path = "rings/display.rs"]
+pub mod display;
 #[path = "rings/observatory.rs"]
 pub mod observatory;
 #[path = "rings/orbits.rs"]
 pub mod orbits;
-#[path = "rings/window.rs"]
-pub mod window;
-use observatory::Observatory;
-use orbits::{Flight, RATE, world};
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
+#[path = "rings/window.rs"]
+pub mod window;
 use anyhow::{Context, Result, ensure};
+use display::DisplayArrays;
+use observatory::Observatory;
+use orbits::{Flight, RATE, world};
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -22,7 +29,7 @@ use std::{
 };
 use vela::{
     asset::{
-        BUCKET, ImageHeader,
+        ImageHeader,
         cache::SharedImage,
         ranges::Source,
         residency::{ResidencyManager, ResourceBudget},
@@ -32,7 +39,6 @@ use vela::{
     gpu::{self, wgpu as w},
     lighting::{LightingPipeline, gpu::Occlusion},
     prelude::*,
-    texture::{Texture, TextureLayout},
 };
 
 pub const TEXTURES: usize = 4096;
@@ -40,7 +46,6 @@ pub const FRAGMENTS_PER_TEXTURE: usize = 6;
 pub const OBJECTS: usize = TEXTURES * FRAGMENTS_PER_TEXTURE;
 pub const WIDTH: u32 = 1600;
 pub const HEIGHT: u32 = 900;
-pub const LAYERS: u32 = 256;
 
 pub struct Pack(pub PathBuf);
 impl Drop for Pack {
@@ -78,7 +83,11 @@ impl Pack {
             // BC7 mode 6, equal endpoints, shared odd p-bits and zero indices.
             let seed = (id as u32).wrapping_mul(0x9e3779b9);
             let frost = 99 + (seed & 15);
-            let rgb = [frost, frost + 5, frost + 10];
+            let rgb = [
+                frost + (seed >> 9 & 7),
+                frost + (seed >> 13 & 7),
+                frost + (seed >> 17 & 7),
+            ];
             for (mip, level) in levels.iter().enumerate() {
                 let mut blocks = [[0; 16]; 4];
                 for (shade, out) in blocks.iter_mut().enumerate() {
@@ -96,12 +105,14 @@ impl Pack {
                 for block in 0..level.len() / 16 {
                     // Fracture veins in the fine levels; converge to pale ice at distance.
                     let side = (32 >> mip).max(1);
-                    let vein = (block % side + (block / side) * 3 + id) % 11;
+                    let grain_id = (seed >> 12) as usize;
+                    let vein = (block % side + (block / side) * (1 + grain_id % 5) + id)
+                        % (7 + grain_id % 9);
                     let grain = (block as u32).wrapping_mul(0x9165db15) ^ seed;
                     let shade = if side == 1 {
                         0
                     } else if vein == 0 {
-                        3
+                        2
                     } else {
                         (grain >> 31) as usize
                     };
@@ -120,107 +131,6 @@ impl Pack {
         }
         file.flush()?;
         Ok((pack, images))
-    }
-}
-
-/// Two fixed display arrays outside the streaming budget. Copy an actual
-/// resident level for each visible layer, never a CPU stand-in or readback.
-pub struct DisplayArrays {
-    pub maps: [Texture; 2],
-    pub layers: [u32; 2],
-    pub packed: Vec<[u32; 8]>,
-}
-impl DisplayArrays {
-    pub fn new(device: &w::Device, pipe: &mut LightingPipeline) -> Result<Self> {
-        let allocate = |side| {
-            Texture::allocate(
-                device,
-                TextureLayout {
-                    size: w::Extent3d {
-                        width: side,
-                        height: side,
-                        depth_or_array_layers: LAYERS,
-                    },
-                    mip_count: 1,
-                    format: w::TextureFormat::Bc7RgbaUnormSrgb,
-                },
-            )
-        };
-        let maps = [allocate(4)?, allocate(32)?];
-        let mut table = MaterialTable::new(maps[0].clone(), vec![PbrMaterial::default(); TEXTURES]);
-        table.buckets[0] = Some(maps[1].clone());
-        pipe.set_materials(table)?;
-        Ok(Self {
-            maps,
-            layers: [0; 2],
-            packed: vec![[0; 8]; TEXTURES],
-        })
-    }
-    pub fn bind(
-        &mut self,
-        pipe: &mut LightingPipeline,
-        manager: &ResidencyManager,
-        images: &[Arc<SharedImage>],
-    ) -> Result<()> {
-        self.layers.fill(0);
-        let table = pipe
-            .materials
-            .table
-            .as_mut()
-            .context("missing display arrays")?;
-        table.entries.fill(PbrMaterial::default());
-        self.packed.fill(table.pack(PbrMaterial::default()));
-        let mut encoder = manager.device.create_command_encoder(&Default::default());
-        for &(_, row) in &pipe.list.visible {
-            let Some(id) = pipe.list.table.kind_of(row).key.material_id else {
-                continue;
-            };
-            let entry = &mut table.entries[id as usize];
-            if entry.base_map.is_some() {
-                continue;
-            }
-            let Some(src) = manager.texture(&images[id as usize]) else {
-                continue;
-            };
-            let bucket = usize::from(src.texture.width() >= 32);
-            let layer = self.layers[bucket];
-            if layer == LAYERS {
-                continue;
-            }
-            let dst = &self.maps[bucket].texture;
-            let side = dst.width();
-            encoder.copy_texture_to_texture(
-                w::TexelCopyTextureInfo {
-                    mip_level: (src.texture.width() / side).ilog2(),
-                    ..src.texture.as_image_copy()
-                },
-                w::TexelCopyTextureInfo {
-                    origin: w::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
-                    },
-                    ..dst.as_image_copy()
-                },
-                w::Extent3d {
-                    width: side,
-                    height: side,
-                    depth_or_array_layers: 1,
-                },
-            );
-            entry.base_map = Some(layer | if bucket == 1 { BUCKET } else { 0 });
-            self.packed[id as usize] = table.pack(table.entries[id as usize]);
-            self.layers[bucket] += 1;
-        }
-        // Slot zero is reserved. The opaque entries and array handles are
-        // stable, so neither a new bind group nor an ID upload is needed.
-        manager.queue.write_buffer(
-            &pipe.materials.records,
-            32,
-            bytemuck::cast_slice(&self.packed),
-        );
-        manager.queue.submit([encoder.finish()]);
-        Ok(())
     }
 }
 
@@ -243,6 +153,8 @@ impl Options {
             elapsed: 0.,
             rate: RATE,
             azimuth: 0.,
+            elevation: 0.,
+            orbit_time: None,
             zoom: 1.,
             manual: None,
             camera: 0,
@@ -269,6 +181,10 @@ impl Options {
                     window = Some(false);
                     continue;
                 }
+                "--paused" => {
+                    flight.paused = true;
+                    continue;
+                }
                 "--velocity" => {
                     flight.velocity = true;
                     continue;
@@ -289,6 +205,8 @@ impl Options {
                         _ => anyhow::bail!("camera must be 1 or 2"),
                     })
                 }
+                "--zoom" => flight.zoom = value.parse()?,
+                "--azimuth" => flight.azimuth = value.parse()?,
                 "--frames" => frames = value.parse()?,
                 "--port" => port = Some(value.parse()?),
                 "--cpu" => cpu = value.parse()?,
@@ -302,9 +220,19 @@ impl Options {
             "need at least one block"
         );
         if output.is_some() && frames == u64::MAX {
-            frames = 1;
+            // An implicit still waits through the cold start, without moving
+            // the requested camera. Explicit frame counts expose the load-in.
+            flight.paused = true;
+            frames = 80;
         }
         ensure!(frames > 0, "--frames must be positive");
+        ensure!(
+            (0.025..=1.9).contains(&flight.zoom) && flight.azimuth.is_finite(),
+            "need --zoom 0.025..1.9 and finite --azimuth (radians)"
+        );
+        if flight.zoom != 1. || flight.azimuth != 0. {
+            flight.navigate(0., 0., 0.);
+        }
         Ok(Self {
             frames,
             window: window.unwrap_or(frames == u64::MAX),
@@ -377,10 +305,12 @@ impl Survey {
         let mut pipe = library.scope(|| {
             let mut pipe = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 512);
             pipe.renderer.occlusion = Some(Occlusion::new(&device));
+            pipe.list.lod_fade = 0.12;
             // No terrain or atmosphere in the mesh pass. Meter-scale contact
             // shadows self-occlude at the survey's megameter coordinate scale.
             pipe.settings.stages = vela::lighting::STAGE_HDR;
             pipe.settings.hdr.edge_aa = true;
+            pipe.settings.surface_grain = 0.57;
             pipe.prewarm(false);
             pipe
         });
@@ -388,9 +318,10 @@ impl Survey {
         manager.entries.reserve(TEXTURES);
         manager.order.reserve(TEXTURES);
         manager.pages.budget = cpu;
-        let display = DisplayArrays::new(&device, &mut pipe)?;
-        let observatory = library
-            .scope(|| Observatory::new(&device, format, pipe.renderer.depth_view(), &view))?;
+        let display = DisplayArrays::new(&mut manager, &mut pipe)?;
+        let observatory = library.scope(|| {
+            Observatory::new(&device, format, pipe.renderer.depth_view(), &view, &pipe)
+        })?;
         let (pack, images) = Pack::create()?;
         let (scene, cameras) = world()?;
         let inspector = Inspector::new(8);
@@ -491,6 +422,7 @@ impl Survey {
                 &mut gpu.pool,
                 pipe.list.batches().iter().map(|b| &b.geometry),
             )?;
+            observatory.debris.request(manager, images)?;
             projected(&pipe.list, HEIGHT, |row, pixels| {
                 if let Some(id) = pipe.list.table.kind_of(row).key.material_id {
                     manager.request_projected(&images[id as usize], pixels);
@@ -531,6 +463,7 @@ impl Survey {
         let capture = (publish || window.is_none()).then_some(&*target);
         let extract = start.elapsed();
         pipe.render_captured(&manager.queue, scene, camera, view, |encoder| {
+            observatory.debris.draw(encoder, view);
             for output in window.into_iter().chain(capture) {
                 observatory.draw(encoder, output, manager);
             }
@@ -546,6 +479,8 @@ impl Survey {
             snap.sample.render_ms = devtools::ms(start.elapsed() - extract);
             let visible = pipe.list.stats.considered - pipe.list.stats.culled;
             snap.metric("Assets", TEXTURES)
+                .metric("Debris candidates", observatory.debris.count)
+                .metric("Debris drawn", observatory.debris.drawn)
                 .metric("Mesh objects", OBJECTS)
                 .metric("Visible objects", visible)
                 .metric("Visible rows", pipe.list.visible.len())
@@ -554,7 +489,14 @@ impl Survey {
                 .metric("Pending", stats.pending)
                 .metric("Camera", active + 1)
                 .metric("Simulated seconds", flight.seconds)
-                .metric("Time scale", if flight.paused { 0. } else { flight.rate })
+                .metric(
+                    "Time scale",
+                    if flight.paused {
+                        0.
+                    } else {
+                        flight.time_scale()
+                    },
+                )
                 .metric("Velocity map", flight.velocity)
                 .metric("GPU evictions", *evicted)
                 .metric("CPU bytes", pages.bytes)
@@ -568,7 +510,10 @@ impl Survey {
                     "Upload bytes",
                     stats.geometry_uploaded + stats.texture_uploaded,
                 )
-                .metric("Bound layers", display.layers.iter().sum::<u32>())
+                .metric("Bound tiles", display.layers.iter().sum::<u32>())
+                .metric("Denied", stats.denied)
+                .metric("Display bytes", manager.display_bytes)
+                .metric("Display copies", display.copies)
                 .metric("GPU culled", occ.skipped)
                 .metric("Compacted early", live[0])
                 .metric("Compacted late", live[1])
@@ -588,10 +533,14 @@ impl Survey {
             snap.pixels(devtools::Image::new(WIDTH, HEIGHT, rgb)?);
             inspector.recorder.publish(snap, flight.paused);
             println!(
-                "frame {frame}: camera {} visible {visible} LOD {} bound {:?} indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
+                "frame {frame}: camera {} visible {visible} debris {}/{} LOD {} bound {:?} copies {} display {} B indirect {} compacted {live:?} GPU evictions {evicted} {stats:?} {pages:?}",
                 active + 1,
+                observatory.debris.drawn,
+                observatory.debris.count,
                 pipe.list.stats.simplified,
                 display.layers,
+                display.copies,
+                manager.display_bytes,
                 pipe.whole_batches.len()
             );
         }

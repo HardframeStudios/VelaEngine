@@ -50,6 +50,37 @@ pub struct Tail {
 }
 
 impl SharedImage {
+    /// A no-overlap replacement must be uploadable in full right now. Disk
+    /// uploads walk mips backwards; require the entire suffix in one ready
+    /// page so no later window can fault after releasing the old allocation.
+    pub fn can_replace(
+        &self,
+        tail: Tail,
+        remaining: u64,
+        #[cfg(feature = "range-streaming")] pages: &mut super::ranges::PageCache,
+    ) -> Result<bool, TextureError> {
+        if tail.bytes > remaining {
+            return Ok(false);
+        }
+        let levels = self
+            .levels
+            .get(tail.first as usize..)
+            .filter(|levels| !levels.is_empty())
+            .ok_or(TextureError::InvalidMipCount)?;
+        #[cfg(feature = "range-streaming")]
+        if let Some(file) = &self.disk {
+            if tail.bytes > (pages.budget.min(64 << 10) & !15) as u64 {
+                return Ok(false);
+            }
+            let start = levels[0].start;
+            let end = self.levels.last().ok_or(TextureError::InvalidMipCount)?.end;
+            return Ok(pages
+                .window(file, start..end, 0)
+                .map_err(|e| TextureError::Read(e.kind()))?
+                .is_some_and(|data| data.len() as u64 == tail.bytes));
+        }
+        Ok(levels.iter().all(|r| self.file.get(r.clone()).is_some()))
+    }
     /// Pick the largest valid texture suffix within the requested footprint, or
     /// the smallest representable one if even that exceeds the footprint.
     pub fn tail(&self, side: u32, budget: u64, limit: u32) -> Option<Tail> {
@@ -205,6 +236,8 @@ pub struct Entry {
     pub side: u32,
     pub target: Option<Tail>,
     pub preview: bool,
+    /// Old and new tails cannot coexist. Only swap on a complete transfer.
+    pub atomic_swap: bool,
     pub active: Option<Resident>,
     pub pending: Option<Upload>,
     pub sequence: u64,
@@ -214,6 +247,8 @@ pub struct ResidencyManager {
     pub device: w::Device,
     pub queue: w::Queue,
     pub budget: ResourceBudget,
+    /// Persistent display storage sharing the texture cap. Set before planning.
+    pub display_bytes: u64,
     pub stats: ResourceStats,
     pub entries: HashMap<usize, Entry>,
     pub order: Vec<usize>,
@@ -235,6 +270,7 @@ impl ResidencyManager {
             device: device.clone(),
             queue: queue.clone(),
             budget,
+            display_bytes: 0,
             stats: ResourceStats::default(),
             entries: HashMap::with_capacity(32),
             order: Vec::with_capacity(32),
@@ -377,6 +413,7 @@ impl ResidencyManager {
                 side,
                 target: None,
                 preview: false,
+                atomic_swap: false,
                 active: None,
                 pending: None,
                 sequence: self.sequence,
@@ -438,7 +475,7 @@ impl ResidencyManager {
             (Reverse(e.last_seen), Reverse(e.priority), e.sequence)
         });
         let limit = self.device.limits().max_texture_dimension_2d;
-        let mut free = self.budget.texture_bytes;
+        let mut free = self.budget.texture_bytes.saturating_sub(self.display_bytes);
         let visible = self
             .order
             .partition_point(|key| self.entries[key].last_seen == self.frame);
@@ -453,9 +490,6 @@ impl ResidencyManager {
                 }
             }
         }
-        // Reserve space for existing disk previews during asynchronous upgrades.
-        #[cfg(feature = "range-streaming")]
-        let mut headroom = 0;
         for key in hot {
             if let Some(e) = self.entries.get_mut(key)
                 && let Some(minimum) = e.target
@@ -467,32 +501,63 @@ impl ResidencyManager {
                 let progressive = desired.bytes > self.budget.upload_bytes_per_frame;
                 #[cfg(feature = "range-streaming")]
                 let progressive = progressive || e.source.disk.is_some();
-                let target = if e.active.is_none() && e.pending.is_none() && progressive {
-                    minimum
-                } else if let Some(p) = &e.pending
-                    && p.allocation.tail.bytes <= desired.bytes
+                // If a single-frame swap is impossible, spend only what can
+                // coexist with the preview. Leave the rest for other textures.
+                let atomic_limit = self.budget.upload_bytes_per_frame;
+                #[cfg(feature = "range-streaming")]
+                let atomic_limit = if e.source.disk.is_some() {
+                    atomic_limit.min((self.pages.budget.min(64 << 10) & !15) as u64)
+                } else {
+                    atomic_limit
+                };
+                let affordable = if let Some(old) = &e.active
+                    && desired.bytes > old.tail.bytes
+                    && desired.bytes > atomic_limit
+                    && available - desired.bytes < old.tail.bytes
                 {
-                    p.allocation.tail
+                    e.source
+                        .tail(e.side, available - old.tail.bytes, limit)
+                        .filter(|t| t.bytes > old.tail.bytes)
+                        .unwrap_or(old.tail)
                 } else {
                     desired
                 };
-                e.preview = target != desired;
-                free = available - desired.bytes;
-                #[cfg(feature = "range-streaming")]
-                if e.source.disk.is_some()
-                    && target != minimum
-                    && e.active.as_ref().is_some_and(|a| a.tail == minimum)
-                    && free >= minimum.bytes
+                let target = if e.active.is_none() && e.pending.is_none() && progressive {
+                    minimum
+                } else if let Some(p) = &e.pending
+                    && p.allocation.tail.bytes <= affordable.bytes
                 {
-                    free -= minimum.bytes;
-                    headroom += minimum.bytes;
-                }
+                    p.allocation.tail
+                } else {
+                    affordable
+                };
+                e.preview = target != desired;
                 e.target = Some(target);
+                free = available - affordable.bytes;
+                e.atomic_swap = false;
+                if let Some(old) = &e.active
+                    && old.tail != target
+                {
+                    if old.tail.bytes <= free {
+                        free -= old.tail.bytes;
+                    } else if old.tail.bytes <= available {
+                        // Reuse the larger of the two reservations, but do
+                        // not unbind until the transfer can finish this frame.
+                        free = available - old.tail.bytes.max(affordable.bytes);
+                        e.atomic_swap = true;
+                    } else {
+                        // Only a genuine budget/priority cut can force this.
+                        e.active = None;
+                        self.generation += 1;
+                        self.stats.evicted += 1;
+                    }
+                }
             }
         }
         for key in cold {
             if let Some(e) = self.entries.get_mut(key) {
                 e.preview = false;
+                e.atomic_swap = false;
                 e.target = e
                     .active
                     .as_ref()
@@ -503,32 +568,20 @@ impl ResidencyManager {
                 }
             }
         }
-        #[cfg(feature = "range-streaming")]
-        {
-            free += headroom;
-        }
-        // Reserve replacement headroom before any new allocation. If tight,
-        // unbind the old version first and use scalar factors until complete.
         for key in &self.order {
             let Some(e) = self.entries.get_mut(key) else {
                 continue;
             };
-            if e.pending
-                .as_ref()
-                .is_some_and(|p| Some(p.allocation.tail) != e.target)
+            if e.atomic_swap
+                || e.pending
+                    .as_ref()
+                    .is_some_and(|p| Some(p.allocation.tail) != e.target)
             {
                 e.pending = None;
             }
-            if let Some(active) = &e.active
-                && Some(active.tail) != e.target
-            {
-                if e.target.is_some() && active.tail.bytes <= free {
-                    free -= active.tail.bytes;
-                } else {
-                    e.active = None;
-                    self.generation += 1;
-                    self.stats.evicted += 1;
-                }
+            if e.target.is_none() && e.active.take().is_some() {
+                self.generation += 1;
+                self.stats.evicted += 1;
             }
         }
     }
@@ -536,6 +589,10 @@ impl ResidencyManager {
     /// Call once after submitting requests and before the renderer ticks DAG
     /// streaming. Stats describe native uploads; DAG counters live on the pool.
     pub fn update(&mut self, pool: &mut GeometryPool) -> Result<ResourceStats, TextureError> {
+        if self.display_bytes > self.budget.texture_bytes {
+            return Err(TextureError::InvalidSize);
+        }
+        self.stats.texture_bytes = self.display_bytes;
         self.plan();
         let budget = self
             .budget
@@ -570,9 +627,23 @@ impl ResidencyManager {
             };
             if e.active.as_ref().is_some_and(|a| a.tail == tail) {
                 self.stats.cache_hits += usize::from(e.last_seen == self.frame);
+            } else if e.atomic_swap
+                && !e.source.can_replace(
+                    tail,
+                    remaining,
+                    #[cfg(feature = "range-streaming")]
+                    &mut self.pages,
+                )?
+            {
+                // Another texture (or geometry) spent this frame's bandwidth,
+                // or the file page hasn't arrived. Keep drawing the old tail.
+                self.stats.cache_hits += 1;
             } else if remaining >= e.source.header.block().1 as u64 {
                 if e.pending.is_none() {
                     let layout = e.source.header.layout(tail.first)?;
+                    if e.atomic_swap {
+                        e.active = None;
+                    }
                     let texture = Texture::allocate(&self.device, layout)?;
                     e.pending = Some(Upload {
                         allocation: Resident { texture, tail },

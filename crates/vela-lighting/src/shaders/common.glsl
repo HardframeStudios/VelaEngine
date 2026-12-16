@@ -159,7 +159,10 @@ uint pack_oct_normal(vec3 n) {
             (oct.y >= 0.0) ? 1.0 : -1.0
         );
     }
-    return packSnorm2x16(oct);
+    // The Metal prepass can write zero for packSnorm2x16, collapsing every
+    // resolved normal to +Z. Keep the snorm16x2 ABI but pack explicitly.
+    ivec2 xy = ivec2(round(oct * 32767.0));
+    return (uint(xy.x) & 65535u) | (uint(xy.y) << 16u);
 }
 
 // Branchless octahedral unit-normal decoding from snorm16x2 (0 divisions, 1 inversesqrt).

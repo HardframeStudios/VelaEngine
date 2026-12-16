@@ -1,0 +1,965 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.464,
+        "cpu_ms_p95": 3.169,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": false,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": false,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 26.522,
+        "frame_ms_p95": 42.687,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 1.284,
+          "gtao": 2.019,
+          "light_grid": 0.638,
+          "lighting": 3.925,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 13.425,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 18.542,
+          "tonemap": null,
+          "total": 37.346
+        },
+        "label": "ab: retained table",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 20.766,
+        "shadow_ms_p95": 35.001,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 11609422,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 34.7,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 3.754,
+        "cpu_ms_p95": 4.147,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": false,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": false,
+          "receiver_culling": true,
+          "retained_table": false
+        },
+        "frame_ms_p50": 26.922,
+        "frame_ms_p95": 30.117,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 1.415,
+          "gtao": 1.883,
+          "light_grid": 0.644,
+          "lighting": 3.857,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 13.286,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 17.517,
+          "tonemap": null,
+          "total": 34.719
+        },
+        "label": "ab: no retained table",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 17.566,
+        "shadow_ms_p95": 19.693,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 11609422,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 7623280,
+        "visible_meshes": 28750,
+        "wall_fps": 36.5,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 4.682,
+        "cpu_ms_p95": 9.102,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": false,
+          "edit_meshes": 512,
+          "frozen": false,
+          "occlusion": false,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 26.729,
+        "frame_ms_p95": 38.568,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 1.169,
+          "gtao": 1.746,
+          "light_grid": 0.58,
+          "lighting": 4.603,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 12.485,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 16.65,
+          "tonemap": null,
+          "total": 32.676
+        },
+        "label": "ab: 512 mesh edits/frame",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 17.163,
+        "shadow_ms_p95": 21.936,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 11609422,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 758288,
+        "visible_meshes": 28750,
+        "wall_fps": 33.6,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.933,
+        "cpu_ms_p95": 3.496,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": false,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 27.311,
+        "frame_ms_p95": 28.891,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 0.846,
+          "gtao": 1.508,
+          "light_grid": 1.334,
+          "lighting": 6.367,
+          "occlusion_early": 1.772,
+          "occlusion_late": null,
+          "prepass": 10.768,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 17.838,
+          "tonemap": null,
+          "total": 33.717
+        },
+        "label": "ab: clusters",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 17.636,
+        "shadow_ms_p95": 19.328,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 36.5,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.518,
+        "cpu_ms_p95": 2.582,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 21.588,
+        "frame_ms_p95": 25.436,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 0.742,
+          "gtao": 1.368,
+          "light_grid": 0.811,
+          "lighting": 2.212,
+          "occlusion_early": 1.651,
+          "occlusion_late": 0.074,
+          "prepass": 6.884,
+          "prepass_late": 0.021,
+          "pyramid": 0.092,
+          "shadows": 16.652,
+          "tonemap": null,
+          "total": 28.193
+        },
+        "label": "ab: clusters + occlusion",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 38592,
+          "early_drawn": 16704,
+          "late_drawn": 17,
+          "skipped": 21860
+        },
+        "shadow_ms_mean": 16.788,
+        "shadow_ms_p95": 19.485,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 45.2,
+        "warmup": 30
+      }
+    ],
+    "micro": {
+      "extract_edited_512_ms": 1.323,
+      "extract_kinetic_ms": 1.299,
+      "mesh_count": 95291,
+      "scene_get_mut_ns": 4.49,
+      "simd_cull_boxes_active_ms": 0.222,
+      "simd_cull_boxes_scalar_ms": 0.414,
+      "simd_cull_boxes_speedup": 1.86,
+      "simd_cull_slabs_active_ms": 0.26,
+      "simd_cull_slabs_scalar_ms": 0.843,
+      "simd_cull_slabs_speedup": 3.24,
+      "simd_level": "NEON x4",
+      "table_rebuild_ms": 0.254,
+      "table_sync_kinetic_ms": 0.149
+    },
+    "stages": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 1.764,
+        "cpu_ms_p95": 2.098,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 22.137,
+        "frame_ms_p95": 23.594,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": null,
+          "gtao": null,
+          "light_grid": null,
+          "lighting": 17.721,
+          "occlusion_early": 0.654,
+          "occlusion_late": null,
+          "prepass": null,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": null,
+          "tonemap": null,
+          "total": 18.44
+        },
+        "label": "0: LDR No Shadows",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 0,
+        "movable_updates": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": null,
+        "shadow_ms_p95": null,
+        "stages_mask": 0,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 0,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 44.6,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 4.756,
+        "cpu_ms_p95": 5.39,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 42.272,
+        "frame_ms_p95": 44.636,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": null,
+          "gtao": null,
+          "light_grid": null,
+          "lighting": 19.615,
+          "occlusion_early": 1.488,
+          "occlusion_late": null,
+          "prepass": null,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 27.452,
+          "tonemap": null,
+          "total": 48.647
+        },
+        "label": "1: CSM Uncached (4x2K)",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 41917,
+        "movable_updates": [
+          90,
+          90,
+          90,
+          90
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 27.716,
+        "shadow_ms_p95": 28.975,
+        "stages_mask": 1,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 4,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 23.3,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.302,
+        "cpu_ms_p95": 2.671,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 40.539,
+        "frame_ms_p95": 66.882,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": null,
+          "gtao": null,
+          "light_grid": null,
+          "lighting": 26.556,
+          "occlusion_early": 1.683,
+          "occlusion_late": null,
+          "prepass": null,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 18.465,
+          "tonemap": null,
+          "total": 46.307
+        },
+        "label": "1+2: CSM + Shadow Cache",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "shadow_ms_mean": 20.809,
+        "shadow_ms_p95": 31.136,
+        "stages_mask": 3,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 21.6,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 3.327,
+        "cpu_ms_p95": 3.938,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 21.627,
+        "frame_ms_p95": 25.12,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": null,
+          "gtao": null,
+          "light_grid": null,
+          "lighting": 0.726,
+          "occlusion_early": 1.665,
+          "occlusion_late": 0.076,
+          "prepass": 7.137,
+          "prepass_late": 0.037,
+          "pyramid": 0.096,
+          "shadows": 16.484,
+          "tonemap": null,
+          "total": 25.423
+        },
+        "label": "1-3: + HDR + Prepass Split",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 38592,
+          "early_drawn": 16643,
+          "late_drawn": 54,
+          "skipped": 21815
+        },
+        "shadow_ms_mean": 16.646,
+        "shadow_ms_p95": 19.328,
+        "stages_mask": 7,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 45.0,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 3.85,
+        "cpu_ms_p95": 5.95,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 24.994,
+        "frame_ms_p95": 38.629,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 0.819,
+          "gtao": 1.504,
+          "light_grid": null,
+          "lighting": 3.374,
+          "occlusion_early": 1.84,
+          "occlusion_late": 0.081,
+          "prepass": 7.498,
+          "prepass_late": 0.014,
+          "pyramid": 0.098,
+          "shadows": 18.002,
+          "tonemap": null,
+          "total": 30.142
+        },
+        "label": "1-5: + GTAO/Bent + Contact",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 38592,
+          "early_drawn": 16613,
+          "late_drawn": 0,
+          "skipped": 21978
+        },
+        "shadow_ms_mean": 19.183,
+        "shadow_ms_p95": 27.262,
+        "stages_mask": 63,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 35.9,
+        "warmup": 30
+      },
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 27156,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 5.514,
+        "cpu_ms_p95": 9.363,
+        "fading_meshes": 3736,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 32.982,
+        "frame_ms_p95": 51.741,
+        "frames": 90,
+        "gpu_ms_p50": {
+          "contact": 0.227,
+          "gtao": 1.77,
+          "light_grid": 2.17,
+          "lighting": 4.289,
+          "occlusion_early": 1.879,
+          "occlusion_late": 0.092,
+          "prepass": 9.738,
+          "prepass_late": 0.016,
+          "pyramid": 0.126,
+          "shadows": 20.651,
+          "tonemap": null,
+          "total": 38.105
+        },
+        "label": "1-6: FULL + F+ Lights",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 5489,
+        "movable_updates": [
+          90,
+          90,
+          45,
+          45
+        ],
+        "occlusion_stats": {
+          "candidates": 38592,
+          "early_drawn": 16613,
+          "late_drawn": 0,
+          "skipped": 21978
+        },
+        "shadow_ms_mean": 22.053,
+        "shadow_ms_p95": 33.197,
+        "stages_mask": 127,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 95291,
+        "triangles": 8784950,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 641776,
+        "visible_meshes": 28750,
+        "wall_fps": 29.4,
+        "warmup": 30
+      }
+    ]
+  },
+  "metadata": {
+    "commit": "745ac24e7e1a5480bdaa3a78a97c220b96d686adf717ee9a1b9f0ad5fcb8f2f6",
+    "commit_short": "745ac24",
+    "date": "2026-12-16",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "terrain_shadows": {
+    "cluster_micro": [
+      {
+        "clusters": 41686,
+        "cull_run_ms": 0.072,
+        "simd_level": "NEON x4",
+        "transform_active_ms": 0.049,
+        "transform_scalar_ms": 0.049,
+        "transform_speedup": 1.0
+      },
+      {
+        "clusters": 62500,
+        "cull_run_ms": 0.102,
+        "simd_level": "NEON x4",
+        "transform_active_ms": 0.064,
+        "transform_scalar_ms": 0.065,
+        "transform_speedup": 1.01
+      },
+      {
+        "clusters": 140625,
+        "cull_run_ms": 0.07,
+        "simd_level": "NEON x4",
+        "transform_active_ms": 0.159,
+        "transform_scalar_ms": 0.159,
+        "transform_speedup": 1.0
+      }
+    ],
+    "cluster_triangles": 128,
+    "clusters": 41686,
+    "modes": [
+      {
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.043,
+        "cpu_ms_p95": 0.048,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": false,
+          "occlusion": false,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 6.115,
+        "frame_ms_p95": 7.649,
+        "frames": 120,
+        "gpu_ms_p50": {
+          "contact": 0.499,
+          "gtao": 0.861,
+          "lighting": null,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 2.442,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 1.934,
+          "tonemap": null,
+          "total": 5.765
+        },
+        "in_frustum_tris": 4500000,
+        "label": "whole",
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "ranges": 0,
+        "wall_fps": 155.2,
+        "warmup": 30
+      },
+      {
+        "clusters_total": 0,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.043,
+        "cpu_ms_p95": 0.046,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": false,
+          "occlusion": false,
+          "retained_table": false,
+          "shadows": true
+        },
+        "frame_ms_p50": 6.057,
+        "frame_ms_p95": 7.639,
+        "frames": 120,
+        "gpu_ms_p50": {
+          "contact": 0.484,
+          "gtao": 0.855,
+          "lighting": null,
+          "occlusion_early": null,
+          "occlusion_late": null,
+          "prepass": 2.429,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 1.929,
+          "tonemap": null,
+          "total": 5.648
+        },
+        "in_frustum_tris": 4500000,
+        "label": "whole (no retained)",
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "ranges": 0,
+        "wall_fps": 156.9,
+        "warmup": 30
+      },
+      {
+        "clusters_total": 41686,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.062,
+        "cpu_ms_p95": 0.082,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": false,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 2.912,
+        "frame_ms_p95": 3.767,
+        "frames": 120,
+        "gpu_ms_p50": {
+          "contact": 0.603,
+          "gtao": 0.964,
+          "lighting": null,
+          "occlusion_early": 0.253,
+          "occlusion_late": null,
+          "prepass": 0.223,
+          "prepass_late": null,
+          "pyramid": null,
+          "shadows": 0.141,
+          "tonemap": null,
+          "total": 2.273
+        },
+        "in_frustum_tris": 0,
+        "label": "clusters",
+        "occlusion_stats": {
+          "candidates": 0,
+          "early_drawn": 0,
+          "late_drawn": 0,
+          "skipped": 0
+        },
+        "ranges": 0,
+        "wall_fps": 330.5,
+        "warmup": 30
+      },
+      {
+        "clusters_total": 41686,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.07,
+        "cpu_ms_p95": 0.092,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": true,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 3.6,
+        "frame_ms_p95": 4.811,
+        "frames": 120,
+        "gpu_ms_p50": {
+          "contact": 0.65,
+          "gtao": 1.091,
+          "lighting": null,
+          "occlusion_early": 0.246,
+          "occlusion_late": 0.045,
+          "prepass": 0.203,
+          "prepass_late": 0.02,
+          "pyramid": 0.1,
+          "shadows": 0.186,
+          "tonemap": null,
+          "total": 2.59
+        },
+        "in_frustum_tris": 0,
+        "label": "clusters + occlusion",
+        "occlusion_stats": {
+          "candidates": 1800,
+          "early_drawn": 1389,
+          "late_drawn": 22,
+          "skipped": 279
+        },
+        "ranges": 0,
+        "wall_fps": 273.1,
+        "warmup": 30
+      }
+    ],
+    "shadows": true,
+    "triangles": 4500000
+  }
+}

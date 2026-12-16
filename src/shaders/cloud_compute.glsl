@@ -149,10 +149,11 @@ void main() {
         : (axis_bounds(c_view.y, cz, r_world, near_z) * frame.proj_params.y);
     float w = frame.viewport.x;
     float h = frame.viewport.y;
-    float px0 = (bx.x * 0.5 + 0.5) * w;
-    float px1 = (bx.y * 0.5 + 0.5) * w;
-    float py0 = (0.5 - by.y * 0.5) * h;
-    float py1 = (0.5 - by.x * 0.5) * h;
+    vec2 shift = cloud_ndc_shift();
+    float px0 = ((bx.x + shift.x) * 0.5 + 0.5) * w;
+    float px1 = ((bx.y + shift.x) * 0.5 + 0.5) * w;
+    float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;
+    float py1 = (0.5 - (by.x + shift.y) * 0.5) * h;
     if (px1 < 0.0 || px0 >= w || py1 < 0.0 || py0 >= h) {
         atomicAdd(state[STAT_INST_CULLED], 1u);
         return;
@@ -265,6 +266,7 @@ void main() {
             bool is_ortho = frame.tuning.w > 0.5;
             float w = frame.viewport.x;
             float h = frame.viewport.y;
+            vec2 shift = cloud_ndc_shift();
 
             // Emit volumetric / GTO orbital shell into additive indirect render stream.
             if (has_orbital && !is_ortho) {
@@ -273,10 +275,10 @@ void main() {
                 if (r_outer > 0.0 && cz + r_outer > near_z && cz - r_outer < far_z) {
                     vec2 obx = axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x;
                     vec2 oby = axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y;
-                    float opx0 = (obx.x * 0.5 + 0.5) * w;
-                    float opx1 = (obx.y * 0.5 + 0.5) * w;
-                    float opy0 = (0.5 - oby.y * 0.5) * h;
-                    float opy1 = (0.5 - oby.x * 0.5) * h;
+                    float opx0 = ((obx.x + shift.x) * 0.5 + 0.5) * w;
+                    float opx1 = ((obx.y + shift.x) * 0.5 + 0.5) * w;
+                    float opy0 = (0.5 - (oby.y + shift.y) * 0.5) * h;
+                    float opy1 = (0.5 - (oby.x + shift.y) * 0.5) * h;
                     if (opx1 >= 0.0 && opx0 < w && opy1 >= 0.0 && opy0 < h) {
                         uint oslot = atomicAdd(state[ORBITAL_INST], 1u);
                         if (oslot < frame.extra_u.x) {
@@ -302,10 +304,10 @@ void main() {
                 vec2 by = is_ortho
                     ? (vec2(c_view.y - r_core, c_view.y + r_core) * frame.proj_params.y)
                     : (axis_bounds(c_view.y, cz, r_core, near_z) * frame.proj_params.y);
-                float px0 = (bx.x * 0.5 + 0.5) * w;
-                float px1 = (bx.y * 0.5 + 0.5) * w;
-                float py0 = (0.5 - by.y * 0.5) * h;
-                float py1 = (0.5 - by.x * 0.5) * h;
+                float px0 = ((bx.x + shift.x) * 0.5 + 0.5) * w;
+                float px1 = ((bx.y + shift.x) * 0.5 + 0.5) * w;
+                float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;
+                float py1 = (0.5 - (by.x + shift.y) * 0.5) * h;
 
                 if (px1 >= 0.0 && px0 < w && py1 >= 0.0 && py0 < h) {
                     float diam_px = max(px1 - px0, py1 - py0);
@@ -374,9 +376,9 @@ void main() {
                             ivec2 p_start = max(ivec2(x0, y0), ivec2(ceil(vec2(px0, py0) - 0.5 - guard)));
                             ivec2 p_end = min(ivec2(x1, y1), ivec2(floor(vec2(px1, py1) - 0.5 + guard)));
                             for (int py = p_start.y; py <= p_end.y; py++) {
-                                float ndc_y = 1.0 - ((float(py) + 0.5) * inv_h) * 2.0;
+                                float ndc_y = 1.0 - ((float(py) + 0.5) * inv_h) * 2.0 - shift.y;
                                 for (int px = p_start.x; px <= p_end.x; px++) {
-                                    float ndc_x = ((float(px) + 0.5) * inv_w) * 2.0 - 1.0;
+                                    float ndc_x = ((float(px) + 0.5) * inv_w) * 2.0 - 1.0 - shift.x;
                                     if (is_ortho) {
                                         float dx = ndc_x * inv_fx - c_view.x;
                                         float dy = ndc_y * inv_fy - c_view.y;

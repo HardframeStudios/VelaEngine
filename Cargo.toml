@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -17,7 +17,7 @@ publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
 [features]
-default = ["software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting"]
+default = ["software", "desktop", "hud", "diagnostics", "obj", "devtools", "lighting", "post"]
 software = ["vela-lighting?/software"]
 obj = ["dep:tobj"]
 diagnostics = []
@@ -29,6 +29,7 @@ desktop = ["gpu", "dep:winit"]
 atom = ["desktop", "hud", "diagnostics", "devtools"]
 csm = ["dep:vela-lighting", "vela-lighting/csm"]
 shadow-cache = ["csm", "vela-lighting/shadow-cache"]
+post = ["gpu", "hdr", "dep:vela-post", "vela-post/gpu"]
 hdr = ["dep:vela-lighting", "vela-lighting/hdr"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
@@ -40,6 +41,7 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-post = { path = "crates/vela-post", optional = true }
 vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
 vela-lighting = { path = "crates/vela-lighting", optional = true }
 vela-shader = { path = "crates/vela-shader", default-features = false }
@@ -82,7 +84,7 @@ required-features = ["desktop", "hud", "diagnostics", "devtools"]
 
 [[example]]
 name = "volumetrics"
-required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
+required-features = ["post", "lighting", "desktop", "hud", "diagnostics", "devtools"]
 
 [lints]
 workspace = true

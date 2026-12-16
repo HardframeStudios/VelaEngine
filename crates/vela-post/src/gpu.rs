@@ -1,0 +1,265 @@
+//! One processor per camera. All passes are recorded into the caller's encoder.
+use crate::{
+    JITTER, PostFrame, PostSettings,
+    graph::{Pipelines, Targets, Topology},
+};
+use glam::{Mat4, Vec2, Vec3};
+use wgpu as w;
+
+#[derive(Clone, Copy)]
+pub struct PostInputs<'a> {
+    /// Filterable HDR scene color, without exposure or display encoding.
+    pub color: &'a w::TextureView,
+    /// Matching single-sample reverse-Z, cleared to zero.
+    pub depth: &'a w::TextureView,
+    /// Optional unjittered current-minus-previous UV motion, including camera
+    /// motion. Supply expected previous reverse depth in Z for moving geometry.
+    pub velocity: Option<&'a w::TextureView>,
+    /// Distinct render attachment matching the processor's output format.
+    pub target: &'a w::TextureView,
+}
+
+pub struct PostProcessor {
+    pub settings: PostSettings,
+    pub pipelines: Pipelines,
+    pub targets: Option<Targets>,
+    pub previous: Option<PostFrame>,
+    pub frame_index: u32,
+    pub time: f32,
+}
+
+impl PostProcessor {
+    pub fn new(device: &w::Device, format: w::TextureFormat, settings: PostSettings) -> Self {
+        Self {
+            settings,
+            pipelines: Pipelines::new(device, format),
+            targets: None,
+            previous: None,
+            frame_index: 0,
+            time: 0.,
+        }
+    }
+
+    /// Invalidate both temporal filters at a cut. Preserves GPU allocations and glass motion.
+    pub fn reset_history(&mut self) {
+        self.previous = None;
+    }
+
+    /// Install a pre-chain GLSL function body (e.g. `return radiance / (1.0 + radiance);`).
+    /// `None` removes it. Compilation failure leaves the active graph untouched.
+    pub fn set_pre_tonemap(
+        &mut self,
+        body: Option<&str>,
+    ) -> Result<&mut Self, vela_shader::ShaderError> {
+        self.pipelines.custom = body
+            .map(|body| self.pipelines.custom_tonemap(body))
+            .transpose()?;
+        self.targets = None;
+        self.reset_history();
+        Ok(self)
+    }
+
+    pub fn jitter_uv(&self, [width, height]: [u32; 2]) -> Vec2 {
+        if self.settings.temporal.feedback <= 0. {
+            return Vec2::ZERO;
+        }
+        JITTER[self.frame_index as usize % JITTER.len()]
+            / Vec2::new(width.max(1) as f32, height.max(1) as f32)
+    }
+
+    /// Record once per submitted frame. All inputs and output must be the same
+    /// full extent and single-sampled. A changing swapchain view is not cached.
+    pub fn encode(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        inputs: PostInputs<'_>,
+        frame: PostFrame,
+    ) {
+        let size = inputs.color.texture().size();
+        let topology = Topology::new(
+            &self.settings,
+            [size.width, size.height],
+            self.pipelines.custom.is_some(),
+        );
+        if self.targets.as_ref().is_none_or(|t| t.topology != topology) {
+            self.targets = Some(Targets::new(&self.pipelines.device, topology));
+            self.reset_history();
+        }
+        let Some(targets) = &mut self.targets else {
+            return;
+        };
+        let index = self.frame_index as usize & 1;
+        let dt = frame.delta_seconds.clamp(0., 0.5);
+        self.time += dt;
+        let previous = self.previous.filter(|old| {
+            old.view.row(2).truncate().dot(frame.view.row(2).truncate()) > 0.7
+                && old.projection.z_axis.w == frame.projection.z_axis.w
+                && frame.delta_seconds < 0.5
+        });
+        let moving = topology.blur
+            && previous.is_some_and(|old| {
+                inputs.velocity.is_some()
+                    || old.view != frame.view
+                    || old.projection != frame.projection
+            });
+        let slot = usize::from(moving);
+        if targets.plans[index][slot]
+            .as_ref()
+            .is_none_or(|plan| !plan.matches(inputs))
+        {
+            targets.plans[index][slot] = Some(targets.plan(&self.pipelines, inputs, index, moving));
+        }
+        let uniform = FrameUniform::new(
+            &self.settings,
+            frame,
+            previous,
+            topology,
+            inputs.velocity.is_some(),
+            self.time,
+            self.frame_index,
+        );
+        queue.write_buffer(&self.pipelines.uniform, 0, bytemuck::bytes_of(&uniform));
+        if let Some(plan) = &targets.plans[index][slot] {
+            plan.encode(&self.pipelines, encoder, inputs.target);
+        }
+        self.previous = Some(frame);
+        self.frame_index = self.frame_index.wrapping_add(1);
+    }
+}
+
+/// std140 layout shared by every post pass. The CPU only computes per-view
+/// constants (glam's SIMD matrix operations); pixels never leave the GPU.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FrameUniform {
+    pub previous_from_current: [[f32; 4]; 4],
+    pub size: [f32; 4],
+    pub clock: [f32; 4],
+    pub temporal: [f32; 4],
+    pub shutter: [f32; 4],
+    pub meter: [f32; 4],
+    pub rates: [f32; 4],
+    pub bloom: [f32; 4],
+    pub lens: [f32; 4],
+    pub film: [f32; 4],
+    pub balance: [f32; 4],
+    pub grade: [f32; 4],
+    pub sun: [f32; 4],
+    pub solar: [f32; 4],
+    pub glass: [f32; 4],
+    pub water: [f32; 4],
+    pub optics: [f32; 4],
+}
+const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
+
+impl FrameUniform {
+    pub fn new(
+        s: &PostSettings,
+        frame: PostFrame,
+        previous: Option<PostFrame>,
+        topology: Topology,
+        velocity: bool,
+        time: f32,
+        index: u32,
+    ) -> Self {
+        let [w, h] = topology.extent.map(|v| v as f32);
+        let p = frame.projection;
+        let transform = previous.map_or(Mat4::IDENTITY, |old| {
+            if old.view == frame.view && old.projection == p {
+                return Mat4::IDENTITY;
+            }
+            old.projection * (old.view * frame.view.inverse()) * p.inverse()
+        });
+        let sun_clip = p * (frame.view * frame.sun_direction.extend(0.));
+        let uv = Vec2::splat(0.5)
+            + Vec2::new(0.5, -0.5) * sun_clip.truncate().truncate() / sun_clip.w.max(1e-5);
+        let intensity = frame.sun_radiance.max_element().max(0.);
+        let tint = frame.sun_radiance.max(Vec3::ZERO) / intensity.max(1e-5);
+        let flare = if sun_clip.w > 0. && uv.min_element() >= 0. && uv.max_element() <= 1. {
+            s.lens.sun_flare.max(0.) * intensity.min(1.)
+        } else {
+            0.
+        };
+        let t = s.temporal;
+        let e = s.exposure;
+        let b = s.bloom;
+        let scatter = b.scatter.clamp(0., 1.);
+        let energy = (0..topology.levels).fold(0., |sum, _| 1. + scatter * sum);
+        let strength = if energy > 0. { b.strength / energy } else { 0. };
+        let l = s.lens;
+        let c = s.color;
+        let g = s.glass;
+        let min_gain = e.min_gain.clamp(1e-4, 65504.);
+        Self {
+            previous_from_current: transform.to_cols_array_2d(),
+            size: [w, h, w.recip(), h.recip()],
+            clock: [
+                time,
+                frame.delta_seconds.clamp(0., 0.5),
+                (index % 1024) as f32,
+                f32::from(previous.is_some()),
+            ],
+            temporal: [
+                frame.jitter_uv.x,
+                frame.jitter_uv.y,
+                t.feedback.clamp(0., 0.98),
+                t.clip_sigma.clamp(0.1, 4.),
+            ],
+            shutter: [
+                (t.shutter_degrees / 360.).clamp(0., 1.),
+                t.max_radius_px.clamp(0., 128.),
+                t.max_taps.clamp(1, 17) as f32,
+                f32::from(velocity),
+            ],
+            meter: [
+                e.middle_grey.max(0.),
+                min_gain,
+                e.max_gain.clamp(min_gain, 65504.),
+                frame.exposure.max(0.) * e.compensation_ev.clamp(-16., 16.).exp2(),
+            ],
+            rates: [
+                e.brighten.max(0.),
+                e.darken.max(0.),
+                12.,
+                f32::from(topology.meter),
+            ],
+            bloom: [b.threshold.max(0.), b.knee.max(0.), strength, scatter],
+            lens: [
+                l.distortion.clamp(-0.3, 1.),
+                l.aberration_px,
+                l.sharpening.clamp(0., 2.),
+                l.vignette.clamp(0., 1.),
+            ],
+            film: [
+                l.grain,
+                c.gamma.clamp(0.1, 10.).recip(),
+                f32::from(c.filmic),
+                c.peak_white.clamp(1., 100.),
+            ],
+            balance: c.white_balance.extend(c.saturation).to_array(),
+            grade: c.lift.extend(c.contrast).to_array(),
+            sun: [uv.x, uv.y, flare, l.ghosts.max(0.)],
+            solar: tint
+                .extend((0.5 * h * p.y_axis.y.abs() * frame.sun_radius).max(1.))
+                .to_array(),
+            glass: [
+                g.condensation.clamp(0., 1.),
+                g.droplets.clamp(0., 1.),
+                g.refraction_px,
+                g.speed,
+            ],
+            water: s
+                .underwater
+                .tint
+                .extend(s.underwater.amount.clamp(0., 1.))
+                .to_array(),
+            optics: [
+                s.underwater.refraction_px,
+                p.z_axis.z,
+                p.w_axis.z,
+                p.z_axis.w,
+            ],
+        }
+    }
+}

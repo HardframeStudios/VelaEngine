@@ -2,8 +2,11 @@
 //! Saves merged `"volumetrics"` results into `benchmarks/<date>_<commit>_<hardware>.{json,md}`.
 
 use crate::{
-    HEIGHT, WIDTH, report,
-    scene::{PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, step_world},
+    HEIGHT, POST_PRESETS, PostMode, WIDTH, report,
+    scene::{
+        PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_post_camera,
+        step_world,
+    },
 };
 use anyhow::Result;
 use std::time::Instant;
@@ -131,6 +134,142 @@ impl VolumetricBenchCtx<'_> {
             active_froxels: self.pipeline.extractor.telemetry.active_froxels,
         })
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PostBenchRow {
+    pub label: String,
+    pub submitted_cpu_ms_p50: f64,
+    pub frame_wall_ms_p50: f64,
+    pub cpu_delta_ms_p50: f64,
+    pub frame_delta_ms_p50: f64,
+}
+
+impl VolumetricBenchCtx<'_> {
+    fn measure_post(&mut self, mode: PostMode) -> Result<PostBenchRow> {
+        *self.world = build_world()?;
+        let mut settings = LightingSettings::default();
+        apply_preset(&mut settings, PRESET_COUNT - 1, 12.0);
+        self.pipeline.settings = settings;
+        self.pipeline.extractor.invalidate_static_shadows();
+        self.pipeline.post = None;
+        if let Some(post) = mode.settings() {
+            self.pipeline.enable_post(post);
+        }
+
+        let run_frame =
+            |ctx: &mut Self, sample: bool, cpu: &mut Vec<f64>, wall: &mut Vec<f64>| -> Result<()> {
+                step_world(ctx.world, 1.0 / 60.0);
+                step_post_camera(ctx.world, 0., 0.);
+                ctx.pipeline.post_delta_seconds = 1.0 / 60.0;
+                let t0 = Instant::now();
+                ctx.pipeline.render(
+                    ctx.queue,
+                    &mut ctx.world.scene,
+                    ctx.world.camera,
+                    ctx.target_view,
+                )?;
+                let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                ctx.device.poll(w::PollType::wait_indefinitely())?;
+                let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if sample {
+                    cpu.push(cpu_ms);
+                    wall.push(frame_ms);
+                }
+                Ok(())
+            };
+
+        let mut cpu_samples = Vec::with_capacity(self.frames as usize);
+        let mut wall_samples = Vec::with_capacity(self.frames as usize);
+        for _ in 0..self.warmup {
+            run_frame(self, false, &mut cpu_samples, &mut wall_samples)?;
+        }
+        for _ in 0..self.frames {
+            run_frame(self, true, &mut cpu_samples, &mut wall_samples)?;
+        }
+        Ok(PostBenchRow {
+            label: mode.label().to_string(),
+            submitted_cpu_ms_p50: median(&mut cpu_samples).unwrap_or(0.0),
+            frame_wall_ms_p50: median(&mut wall_samples).unwrap_or(0.0),
+            cpu_delta_ms_p50: 0.0,
+            frame_delta_ms_p50: 0.0,
+        })
+    }
+}
+
+/// Controlled A/B benchmark across post off + every preset, reusing the same
+/// deterministic world, lighting, and camera motion for each configuration.
+pub fn run_post_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
+    println!(
+        "\n=== Vela Post-Processing A/B Benchmark ({} · {:?}, {}x{}, warmup={}, frames={}) ===",
+        ctx.info.name, ctx.info.backend, WIDTH, HEIGHT, ctx.warmup, ctx.frames
+    );
+
+    let mut rows = Vec::with_capacity(POST_PRESETS.len() + 1);
+    rows.push(ctx.measure_post(PostMode::Off)?);
+    let (base_cpu, base_wall) = (rows[0].submitted_cpu_ms_p50, rows[0].frame_wall_ms_p50);
+    for mode in POST_PRESETS {
+        rows.push(ctx.measure_post(mode)?);
+    }
+    for row in rows.iter_mut().skip(1) {
+        row.cpu_delta_ms_p50 = row.submitted_cpu_ms_p50 - base_cpu;
+        row.frame_delta_ms_p50 = row.frame_wall_ms_p50 - base_wall;
+    }
+
+    println!(
+        "\n{:<14} | {:>16} | {:>16} | {:>13} | {:>13}",
+        "Post", "Sub CPU p50 ms", "Frame wall p50", "CPU vs Off", "Wall vs Off"
+    );
+    println!("{}", "-".repeat(84));
+    for r in &rows {
+        println!(
+            "{:<14} | {:>16.2} | {:>16.2} | {:>+13.2} | {:>+13.2}",
+            r.label,
+            r.submitted_cpu_ms_p50,
+            r.frame_wall_ms_p50,
+            r.cpu_delta_ms_p50,
+            r.frame_delta_ms_p50,
+        );
+    }
+
+    if ctx.save || ctx.json_path.is_some() {
+        let payload = build_post_payload(&rows, &ctx);
+        report::save_section(report::SaveRequest {
+            info: ctx.info,
+            resolution: [WIDTH, HEIGHT],
+            key: "post",
+            payload,
+            explicit_path: ctx.json_path,
+            save_auto: ctx.save,
+        })?;
+    }
+    Ok(())
+}
+
+fn build_post_payload(rows: &[PostBenchRow], ctx: &VolumetricBenchCtx<'_>) -> Value {
+    let post_rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "label": r.label,
+                "submitted_cpu_ms_p50": round3(r.submitted_cpu_ms_p50),
+                "frame_wall_ms_p50": round3(r.frame_wall_ms_p50),
+                "cpu_delta_ms_p50": round3(r.cpu_delta_ms_p50),
+                "frame_delta_ms_p50": round3(r.frame_delta_ms_p50),
+            })
+        })
+        .collect();
+    json!({
+        "controlled": {
+            "lighting_preset": PRESETS[PRESET_COUNT - 1].short_name,
+            "scene": "volumetrics canyon",
+            "camera_motion": "deterministic gentle pan/yaw toward sun, hero orb, and lanterns",
+            "warmup": ctx.warmup,
+            "frames": ctx.frames,
+            "resolution": [WIDTH, HEIGHT],
+        },
+        "rows": post_rows,
+    })
 }
 
 pub fn run_volumetrics_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {

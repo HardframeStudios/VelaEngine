@@ -112,6 +112,7 @@ pub struct VisResolveState {
     pub shader: w::ShaderModule,
     pub filtered_pipeline: Option<w::RenderPipeline>,
     pub edge_aa: bool,
+    pub linear_output: bool,
     pub dummy_instances: w::Buffer,
     pub dummy_instances_bg: w::BindGroup,
     pub last_exposure: f32,
@@ -158,6 +159,7 @@ impl VisResolveState {
             shader: lit_mod.clone(),
             filtered_pipeline: None,
             edge_aa: false,
+            linear_output: false,
             dummy_instances,
             dummy_instances_bg,
             last_exposure: 1.0,
@@ -175,8 +177,8 @@ impl VisResolveState {
 }
 
 impl LitRenderer {
-    /// Keep the fused ACES resolve. Only the opt-in edge filter needs an
-    /// intermediate image, reusing the existing full-size HDR allocation.
+    /// Resolve directly to the target unless edge filtering or a linear HDR
+    /// consumer needs the intermediate. Both share one float pipeline.
     #[cfg(feature = "hdr")]
     pub fn encode_vis_resolve(
         &mut self,
@@ -185,7 +187,7 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
-        let (output, pipeline) = if self.vis_resolve.edge_aa {
+        let (output, pipeline) = if self.vis_resolve.edge_aa || self.vis_resolve.linear_output {
             let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
                 create_vis_resolve_pipeline(
                     &self.device,
@@ -200,7 +202,11 @@ impl LitRenderer {
         } else {
             (target, &self.vis_resolve.pipeline)
         };
-        let tc = tonemap_aces_cpu(clear * self.vis_resolve.last_exposure);
+        let tc = if self.vis_resolve.linear_output {
+            clear
+        } else {
+            tonemap_aces_cpu(clear * self.vis_resolve.last_exposure)
+        };
         let clear_color = w::Color {
             r: tc.x as f64,
             g: tc.y as f64,

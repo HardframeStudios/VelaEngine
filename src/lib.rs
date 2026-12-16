@@ -25,6 +25,8 @@ pub mod large_world;
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub mod lighting;
 pub mod lights;
+#[cfg(feature = "post")]
+pub use vela_post as post;
 #[cfg(feature = "obj")]
 pub mod obj;
 pub mod runtime;

@@ -1,0 +1,446 @@
+//! Reusable GPU resources and two alternating binding plans. No texture copies,
+//! bind-group creation, pipeline compilation or host reads on a steady-state frame.
+use crate::{PostSettings, contracts::*, gpu::PostInputs};
+use vela_shader::{FAST_PIPELINE_OPTIONS, ShaderError, create_checked_shader_module};
+use wgpu as w;
+
+pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
+pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/post.wgsl"));
+
+pub struct Pipelines {
+    pub device: w::Device,
+    pub layout: w::BindGroupLayout,
+    pub meter_layout: w::BindGroupLayout,
+    pub render_layout: w::PipelineLayout,
+    pub sampler: w::Sampler,
+    pub uniform: w::Buffer,
+    pub custom: Option<w::RenderPipeline>,
+    pub temporal: w::RenderPipeline,
+    pub shutter: w::RenderPipeline,
+    pub meter: w::ComputePipeline,
+    pub prefilter: w::RenderPipeline,
+    pub reduce: w::RenderPipeline,
+    pub expand: w::RenderPipeline,
+    pub composite: w::RenderPipeline,
+}
+
+impl Pipelines {
+    pub fn new(device: &w::Device, output: w::TextureFormat) -> Self {
+        let contract = post_contract();
+        let layout = contract.create_bind_group_layout(device, 0, Some("post inputs"));
+        let meter_layout = contract.create_bind_group_layout(device, 1, Some("post meter output"));
+        let shader = create_checked_shader_module(device, Some("vela post"), SHADER);
+        let compute_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("post meter"),
+            bind_group_layouts: &[Some(&layout), Some(&meter_layout)],
+            immediate_size: 0,
+        });
+        // All 256 lanes initialize their partial before the first barrier.
+        let meter = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("post meter"),
+            layout: Some(&compute_layout),
+            module: &shader,
+            entry_point: Some("meter_cs"),
+            compilation_options: FAST_PIPELINE_OPTIONS,
+            cache: None,
+        });
+        let render_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("post fullscreen"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pass = |entry, format| fullscreen(device, &render_layout, &shader, entry, format);
+        Self {
+            device: device.clone(),
+            layout,
+            meter_layout,
+            meter,
+            uniform: device.create_buffer(&w::BufferDescriptor {
+                label: Some("post frame"),
+                size: FRAME_BYTES,
+                usage: w::BufferUsages::COPY_DST | w::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            }),
+            sampler: device.create_sampler(&w::SamplerDescriptor {
+                label: Some("post clamp"),
+                min_filter: w::FilterMode::Linear,
+                mag_filter: w::FilterMode::Linear,
+                ..Default::default()
+            }),
+            custom: None,
+            temporal: pass("taa_fs", HDR),
+            shutter: pass("shutter_fs", HDR),
+            prefilter: pass("prefilter_fs", HDR),
+            reduce: pass("reduce_fs", HDR),
+            expand: pass("expand_fs", HDR),
+            composite: pass("composite_fs", output),
+            render_layout,
+        }
+    }
+
+    /// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope.
+    pub fn custom_tonemap(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
+        let mut contract = post_contract();
+        contract.entry_points.clear();
+        let contract = contract
+            .vertex_entry("fullscreen_vs")
+            .fragment_entry("custom_fs");
+        let glsl = format!(
+            r#"#version 450
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
+void main() {{ o_color = vec4(custom_tonemap(source(v_uv),v_uv),1.0); }}
+#endif"#
+        );
+        let compiled = vela_shader::compile_glsl_str(
+            &glsl,
+            &[
+                ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+                ("frame.glsl", include_str!("shaders/frame.glsl")),
+            ],
+            contract,
+        )?;
+        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+        Ok(fullscreen(
+            &self.device,
+            &self.render_layout,
+            &module,
+            "custom_fs",
+            HDR,
+        ))
+    }
+
+    pub fn bind(
+        &self,
+        inputs: PostInputs<'_>,
+        source: &w::TextureView,
+        aux: &w::TextureView,
+        meter: &w::TextureView,
+    ) -> w::BindGroup {
+        let texture = |binding, view| w::BindGroupEntry {
+            binding,
+            resource: w::BindingResource::TextureView(view),
+        };
+        self.device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("post inputs"),
+            layout: &self.layout,
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::Sampler(&self.sampler),
+                },
+                texture(2, source),
+                texture(3, inputs.depth),
+                texture(4, aux),
+                texture(5, meter),
+                texture(6, inputs.velocity.unwrap_or(inputs.color)),
+            ],
+        })
+    }
+}
+
+pub fn fullscreen(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    module: &w::ShaderModule,
+    entry: &str,
+    format: w::TextureFormat,
+) -> w::RenderPipeline {
+    let add = w::BlendComponent {
+        src_factor: w::BlendFactor::One,
+        dst_factor: w::BlendFactor::One,
+        operation: w::BlendOperation::Add,
+    };
+    let blend = (entry == "expand_fs").then_some(w::BlendState {
+        color: add,
+        alpha: add,
+    });
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module,
+            entry_point: Some("fullscreen_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(w::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format,
+                blend,
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        multisample: Default::default(),
+        depth_stencil: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub fn image(
+    device: &w::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    storage: bool,
+) -> w::TextureView {
+    let usage = if storage {
+        w::TextureUsages::STORAGE_BINDING
+    } else {
+        w::TextureUsages::RENDER_ATTACHMENT
+    };
+    device
+        .create_texture(&w::TextureDescriptor {
+            label: Some(label),
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: HDR,
+            usage: usage | w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Topology {
+    pub extent: [u32; 2],
+    pub taa: bool,
+    pub blur: bool,
+    pub levels: u32,
+    pub meter: bool,
+    pub custom: bool,
+}
+impl Topology {
+    pub fn new(s: &PostSettings, extent: [u32; 2], custom: bool) -> Self {
+        let max_levels = u32::BITS - extent[0].max(extent[1]).saturating_sub(1).leading_zeros();
+        Self {
+            extent,
+            taa: s.temporal.feedback > 0.,
+            blur: s.temporal.shutter_degrees > 0.
+                && s.temporal.max_radius_px >= 0.4
+                && s.temporal.max_taps >= 3,
+            levels: if s.bloom.strength > 0. {
+                s.bloom.levels.min(8).min(max_levels.max(1))
+            } else {
+                0
+            },
+            meter: s.exposure.middle_grey > 0. || s.lens.sun_flare > 0.,
+            custom,
+        }
+    }
+}
+
+pub struct Targets {
+    pub topology: Topology,
+    pub meter: [w::TextureView; 2],
+    pub history: Option<[w::TextureView; 2]>,
+    pub custom: Option<w::TextureView>,
+    pub blurred: Option<w::TextureView>,
+    pub bloom: Vec<w::TextureView>,
+    /// History parity × shutter active. Stationary frames can bypass the entire blur pass.
+    pub plans: [[Option<Plan>; 2]; 2],
+}
+impl Targets {
+    pub fn new(device: &w::Device, topology: Topology) -> Self {
+        let full = |label| image(device, label, topology.extent, false);
+        let mut size = topology.extent;
+        let mut bloom = Vec::with_capacity(topology.levels as usize);
+        for _ in 0..topology.levels {
+            size = size.map(|v| v.div_ceil(2));
+            bloom.push(image(device, "bloom", size, false));
+        }
+        Self {
+            topology,
+            meter: std::array::from_fn(|_| image(device, "exposure + visibility", [1, 1], true)),
+            history: topology
+                .taa
+                .then(|| std::array::from_fn(|_| full("temporal history"))),
+            custom: topology.custom.then(|| full("custom tone map")),
+            blurred: topology.blur.then(|| full("shutter")),
+            bloom,
+            plans: [[None, None], [None, None]],
+        }
+    }
+
+    pub fn plan(&self, p: &Pipelines, inputs: PostInputs<'_>, index: usize, moving: bool) -> Plan {
+        let mut steps = Vec::with_capacity(5 + 2 * self.bloom.len());
+        let old_meter = &self.meter[index ^ 1];
+        let meter = &self.meter[index];
+        let mut source = inputs.color;
+        if let (Some(custom), Some(view)) = (&p.custom, &self.custom) {
+            steps.push(Step::draw(
+                custom,
+                p.bind(inputs, source, source, old_meter),
+                view,
+                false,
+            ));
+            source = view;
+        }
+        if let Some(history) = &self.history {
+            steps.push(Step::draw(
+                &p.temporal,
+                p.bind(inputs, source, &history[index ^ 1], old_meter),
+                &history[index],
+                false,
+            ));
+            source = &history[index];
+        }
+        if self.topology.meter {
+            let output = p.device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("meter destination"),
+                layout: &p.meter_layout,
+                entries: &[w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::TextureView(meter),
+                }],
+            });
+            steps.push(Step::Meter {
+                group: p.bind(inputs, source, source, old_meter),
+                output,
+            });
+        }
+        if moving && let Some(view) = &self.blurred {
+            steps.push(Step::draw(
+                &p.shutter,
+                p.bind(inputs, source, source, meter),
+                view,
+                false,
+            ));
+            source = view;
+        }
+        let mut smaller = source;
+        for (i, level) in self.bloom.iter().enumerate() {
+            let pipe = if i == 0 { &p.prefilter } else { &p.reduce };
+            steps.push(Step::draw(
+                pipe,
+                p.bind(inputs, smaller, source, meter),
+                level,
+                false,
+            ));
+            smaller = level;
+        }
+        for pair in self.bloom.windows(2).rev() {
+            steps.push(Step::draw(
+                &p.expand,
+                p.bind(inputs, &pair[1], source, meter),
+                &pair[0],
+                true,
+            ));
+        }
+        let bloom = self.bloom.first().unwrap_or(source);
+        steps.push(Step::Draw {
+            pipeline: p.composite.clone(),
+            group: p.bind(inputs, source, bloom, meter),
+            view: None,
+            add: false,
+        });
+        Plan {
+            color: inputs.color.clone(),
+            depth: inputs.depth.clone(),
+            velocity: inputs.velocity.cloned(),
+            steps,
+        }
+    }
+}
+
+pub struct Plan {
+    pub color: w::TextureView,
+    pub depth: w::TextureView,
+    pub velocity: Option<w::TextureView>,
+    pub steps: Vec<Step>,
+}
+impl Plan {
+    pub fn matches(&self, inputs: PostInputs<'_>) -> bool {
+        self.color == *inputs.color
+            && self.depth == *inputs.depth
+            && self.velocity.as_ref() == inputs.velocity
+    }
+    pub fn encode(&self, p: &Pipelines, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        for step in &self.steps {
+            match step {
+                Step::Meter { group, output } => {
+                    let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                        label: Some("auto exposure + sun visibility"),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&p.meter);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.set_bind_group(1, output, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                Step::Draw {
+                    pipeline,
+                    group,
+                    view,
+                    add,
+                } => {
+                    let load = if *add {
+                        w::LoadOp::Load
+                    } else {
+                        w::LoadOp::Clear(w::Color::TRANSPARENT)
+                    };
+                    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                        label: Some("post fullscreen"),
+                        color_attachments: &[Some(w::RenderPassColorAttachment {
+                            view: view.as_ref().unwrap_or(target),
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: w::Operations {
+                                load,
+                                store: w::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+    }
+}
+
+pub enum Step {
+    Meter {
+        group: w::BindGroup,
+        output: w::BindGroup,
+    },
+    Draw {
+        pipeline: w::RenderPipeline,
+        group: w::BindGroup,
+        view: Option<w::TextureView>,
+        add: bool,
+    },
+}
+impl Step {
+    pub fn draw(
+        pipeline: &w::RenderPipeline,
+        group: w::BindGroup,
+        view: &w::TextureView,
+        add: bool,
+    ) -> Self {
+        Self::Draw {
+            pipeline: pipeline.clone(),
+            group,
+            view: Some(view.clone()),
+            add,
+        }
+    }
+}

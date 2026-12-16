@@ -1,0 +1,42 @@
+// std140 mirror of FrameUniform. All UVs are top-left origin.
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 previous_from_current; // unjittered current clip -> unjittered previous clip
+    vec4 size;                 // width, height, reciprocal dimensions
+    vec4 clock;                // time, dt, frame index, valid history (0/1)
+    vec4 temporal;             // current projection displacement in UV, feedback, clip sigma
+    vec4 shutter;              // fraction of frame, max radius px, max taps, motion override
+    vec4 meter;                // target grey (0 = manual), min gain, max gain, manual gain
+    vec4 rates;                // brighten, darken, flare response, metering enabled
+    vec4 bloom;                // threshold, knee, strength, scatter
+    vec4 lens;                 // distortion, aberration px, sharpening, vignette
+    vec4 film;                 // grain, inverse gamma, filmic enabled, peak white
+    vec4 balance;              // RGB gain, saturation
+    vec4 grade;                // RGB lift, contrast
+    vec4 sun;                  // UV, intensity (zero when behind), ghost strength
+    vec4 solar;                // RGB tint, occlusion radius in pixels
+    vec4 glass;                // condensation, rain, refraction px, speed
+    vec4 water;                // underwater tint, amount
+    vec4 optics;               // underwater distortion px, depth reconstruction (proj zz, wz, zw)
+} f;
+layout(set = 0, binding = 1) uniform sampler bilinear;
+layout(set = 0, binding = 2) uniform texture2D source_tex;
+layout(set = 0, binding = 3) uniform texture2D depth_tex;
+layout(set = 0, binding = 4) uniform texture2D aux_tex;
+layout(set = 0, binding = 5) uniform texture2D meter_tex;
+layout(set = 0, binding = 6) uniform texture2D velocity_tex;
+
+vec3 source(vec2 uv) {
+    return textureLod(sampler2D(source_tex, bilinear), uv, 0.0).rgb;
+}
+float depth_at(vec2 uv) {
+    ivec2 pixel = clamp(ivec2(uv * f.size.xy), ivec2(0), ivec2(f.size.xy) - 1);
+    return texelFetch(depth_tex, pixel, 0).x;
+}
+float luma(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec2 metered() {
+    if (f.rates.w == 0.0) { return vec2(1.0,0.0); }
+    return texelFetch(meter_tex,ivec2(0),0).rg;
+}

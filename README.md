@@ -25,6 +25,55 @@
 | `devtools` | Optional `vela-devtools` loopback inspector (`127.0.0.1:53353`) + stateless JSON-RPC 2.0 MCP (`/mcp`). The periodic frame capture runs only while a client asks for it (`Hub::watched`, `Audience`); an idle inspector costs the frame nothing. |
 
 
+## Photographic post-processing (`post` / `vela-post`)
+
+```sh
+cargo run --release --example volumetrics -- --post rain
+cargo run --release --example volumetrics -- --headless --post underwater --output /tmp/underwater.ppm
+cargo run --release --example volumetrics -- --benchmark --post bodycam --save
+```
+
+**O** cycles Off → Clean → Bodycam → Rain → Underwater. The benchmark compares
+all five on the same camera path, including submission and completion time. The
+HUD's lighting timestamps stop before post; frame time includes it.
+
+```rust,ignore
+pipeline.enable_post(vela::post::PostSettings::bodycam()); // once
+pipeline.post_delta_seconds = dt; // seconds, every frame
+pipeline.render(&queue, &mut scene, camera, &target)?;
+```
+
+The default features include the crate, but a pipeline with `post = None` keeps
+the fused lighting resolve. The chain runs in the same submission after meshes
+and sphere clouds, before overlays. It requires the HDR stage and Lit view.
+`PostSettings::linear()` starts neutral. For a custom curve **before** the chain:
+
+```rust,ignore
+pipeline.enable_post(vela::post::PostSettings::linear());
+if let Some(post) = &mut pipeline.post {
+    post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;
+}
+```
+
+This GLSL body receives `vec3 radiance` and `vec2 uv`. It runs before exposure;
+set lighting exposure to 1 for passthrough. For an external chain instead, leave
+`post = None` and set `settings.hdr.linear_output = true`: lighting writes raw
+RGBA16F to `pipeline.renderer.screen.hdr_view`, **not** the display target.
+For extended highlights use a float output and `color.peak_white > 1`; this is
+linear display headroom, not PQ/HLG encoding. Leave `color.gamma = 1` for sRGB
+attachments. The display transfer is then applied once by the attachment.
+
+`PostProcessor::encode` also works standalone. Use one per view, supply actual
+`jitter_uv` in `PostFrame` and use `jitter_projection` only for rasterization.
+TAA stores unexposed, unblurred color and reverse depth. Motion defaults to
+camera reprojection; for independently moving geometry provide `PostInputs.velocity`
+(current minus previous unjittered UV in XY, optional previous reverse Z in Z).
+Call `reset_history()` on teleports. Resize, scene/camera changes and rebases
+reset automatically in `LightingPipeline`. A 256-lane GPU reduction adapts
+exposure and sun visibility. Shutter, reduced-resolution bloom and a fused
+lens/glass/underwater/color pass use cached targets and bindings. No pixel
+readbacks, CPU image loops or extra queue submissions are needed.
+
 ## Rendering ranges and budgets
 
 - **Shadow precision:** The shadow rasterizer uses `f32` world coordinates. For cameras travelling more than roughly 250 m from the origin, use `Scene::spawn_at_world` or `Scene::set_world_pos` for world anchors (including the camera) and call `scene.rebase_origin(camera_world_position, 256.0)` before extraction. It shifts `WorldPos` nodes, not arbitrary local transforms, and invalidates cached pages only on a cell change. Smaller cells may be necessary for very fine shadow texels.

@@ -603,6 +603,9 @@ pub fn render_markdown(root: &Value) -> String {
     if let Some(vol) = root.get("volumetrics") {
         render_volumetrics_md(&mut out, vol);
     }
+    if let Some(post) = root.get("post") {
+        render_post_md(&mut out, post);
+    }
     out
 }
 
@@ -673,6 +676,43 @@ pub fn render_volumetrics_md(out: &mut String, section: &Value) {
             opt_f(s.get("froxel_integrate_simd_ms"), 3),
             opt_f(s.get("froxel_integrate_speedup"), 2),
         );
+    }
+}
+
+pub fn render_post_md(out: &mut String, section: &Value) {
+    let _ = writeln!(out, "\n## Post-Processing (Controlled A/B)\n");
+    if let Some(c) = section.get("controlled") {
+        let _ = writeln!(
+            out,
+            "Scene: {} | Lighting: {} | Camera: {} | Warmup: {} | Frames: {}\n",
+            c.get("scene").and_then(Value::as_str).unwrap_or("unknown"),
+            c.get("lighting_preset")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            c.get("camera_motion")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            c.get("warmup").and_then(Value::as_u64).unwrap_or(0),
+            c.get("frames").and_then(Value::as_u64).unwrap_or(0),
+        );
+    }
+    if let Some(rows) = section.get("rows").and_then(Value::as_array) {
+        let _ = writeln!(
+            out,
+            "| Post | Submitted CPU p50 (ms) | Frame Wall p50 (ms) | CPU vs Off (ms) | Frame vs Off (ms) |"
+        );
+        let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: |");
+        for r in rows {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                r.get("label").and_then(Value::as_str).unwrap_or(""),
+                opt_f(r.get("submitted_cpu_ms_p50"), 2),
+                opt_f(r.get("frame_wall_ms_p50"), 2),
+                opt_f(r.get("cpu_delta_ms_p50"), 2),
+                opt_f(r.get("frame_delta_ms_p50"), 2),
+            );
+        }
     }
 }
 

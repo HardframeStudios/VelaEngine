@@ -18,6 +18,7 @@ pub struct VolumetricDevtoolsSnapshot<'a> {
     pub settings: &'a LightingSettings,
     pub telemetry: LightingTelemetry,
     pub preset_label: &'static str,
+    pub post_label: &'static str,
     pub droplet_um: f32,
     pub fps: f64,
     pub cpu_ms: f64,
@@ -124,6 +125,7 @@ impl VolumetricsDevtools {
                     frame
                         .metric("Application", "Volumetrics")
                         .metric("Preset", snap.preset_label)
+                        .metric("Post", snap.post_label)
                         .metric("SIMD ISA", VolumetricSimdIsa::active().label())
                         .metric("Mie droplet um", f64::from(snap.droplet_um))
                         .metric("Stages mask", snap.settings.stages)

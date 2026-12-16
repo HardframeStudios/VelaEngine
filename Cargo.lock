@@ -1986,6 +1986,7 @@ dependencies = [
  "tobj",
  "vela-devtools",
  "vela-lighting",
+ "vela-post",
  "vela-shader",
  "wgpu",
  "winit",
@@ -2004,6 +2005,16 @@ dependencies = [
 
 [[package]]
 name = "vela-lighting"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "vela-shader",
+ "wgpu",
+]
+
+[[package]]
+name = "vela-post"
 version = "0.1.0"
 dependencies = [
  "bytemuck",

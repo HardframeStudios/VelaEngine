@@ -869,11 +869,11 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             let settings = &inputs.settings;
-            let edge_aa = settings.hdr.enabled
-                && settings.hdr.edge_aa
-                && settings.stage_enabled(crate::STAGE_HDR)
-                && settings.debug_view == crate::DebugView::Lit;
-            dirty |= self.screen.set_hdr_scratch(&self.device, edge_aa);
+            let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            let hdr_scratch = hdr_on
+                && (settings.hdr.linear_output
+                    || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
+            dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
         }
 
         #[cfg(feature = "csm")]

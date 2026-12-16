@@ -99,6 +99,12 @@ pub fn draw_shadow_stream(
 
 impl LitRenderer {
     /// Encode all active Stages 1-6 render and compute passes into `encoder`.
+    ///
+    /// With HDR active, the default resolve tonemaps into `target`. When
+    /// `HdrConfig::linear_output` is enabled, the visibility resolve instead
+    /// writes unexposed scene-linear HDR (including sky and `clear`) directly
+    /// into `self.screen.hdr_view` and skips edge AA and tonemap; the caller
+    /// consumes that view and can ignore `target` for the lighting pass.
     pub fn encode_frame(
         &mut self,
         encoder: &mut w::CommandEncoder,

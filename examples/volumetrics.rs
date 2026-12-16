@@ -4,7 +4,11 @@
 //!   cargo run --release --example volumetrics -- --headless --software --output /tmp/volumetrics_sw.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --save
 //!
-//! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | P pause | WASD move
+//!   cargo run --release --example volumetrics -- --post bodycam
+//!   cargo run --release --example volumetrics -- --headless --post rain --output /tmp/volumetrics_post.ppm
+//!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
+//!
+//! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | O cycle Post | P pause | WASD move
 
 #[path = "volumetrics_sim/bench.rs"]
 pub mod bench;
@@ -19,7 +23,9 @@ pub mod scene;
 
 use anyhow::{Context, Result};
 use devtools::{VolumetricDevtoolsSnapshot, VolumetricsDevtools};
-use scene::{PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_world};
+use scene::{
+    PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_post_camera, step_world,
+};
 use std::{
     fmt::Write,
     fs::File,
@@ -32,6 +38,7 @@ use vela::{
     gpu::wgpu as w,
     hud::Hud,
     lighting::{DebugView, LightingPipeline, LightingSettings, simd_fog::VolumetricSimdIsa},
+    post::PostSettings,
     prelude::*,
     simd_volumetric::SoftwareVolumetricScratch,
     software::ShadowMap,
@@ -48,6 +55,65 @@ use vela::{
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostMode {
+    Off,
+    Clean,
+    Bodycam,
+    Rain,
+    Underwater,
+}
+
+pub const POST_PRESETS: [PostMode; 4] = [
+    PostMode::Clean,
+    PostMode::Bodycam,
+    PostMode::Rain,
+    PostMode::Underwater,
+];
+
+impl PostMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "clean" => Some(Self::Clean),
+            "bodycam" => Some(Self::Bodycam),
+            "rain" => Some(Self::Rain),
+            "underwater" => Some(Self::Underwater),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Clean => "Clean",
+            Self::Bodycam => "Bodycam",
+            Self::Rain => "Rain",
+            Self::Underwater => "Underwater",
+        }
+    }
+
+    pub fn settings(self) -> Option<PostSettings> {
+        match self {
+            Self::Off => None,
+            Self::Clean => Some(PostSettings::default()),
+            Self::Bodycam => Some(PostSettings::bodycam()),
+            Self::Rain => Some(PostSettings::rain()),
+            Self::Underwater => Some(PostSettings::underwater()),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Clean,
+            Self::Clean => Self::Bodycam,
+            Self::Bodycam => Self::Rain,
+            Self::Rain => Self::Underwater,
+            Self::Underwater => Self::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub preset: usize,
@@ -61,6 +127,7 @@ pub struct Options {
     pub json: Option<String>,
     pub output: Option<String>,
     pub port: Option<u16>,
+    pub post: PostMode,
 }
 
 impl Default for Options {
@@ -77,6 +144,7 @@ impl Default for Options {
             json: None,
             output: None,
             port: None,
+            post: PostMode::Off,
         }
     }
 }
@@ -119,9 +187,18 @@ pub fn parse_args() -> Result<Options> {
                 let v = it.next().context("--port requires u16")?;
                 opts.port = Some(v.parse().context("invalid --port")?);
             }
+            "--post" => {
+                let v = it
+                    .next()
+                    .context("--post requires off|clean|bodycam|rain|underwater")?;
+                opts.post = PostMode::parse(&v).with_context(|| {
+                    format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater)")
+                })?;
+            }
             other => anyhow::bail!("unknown option `{other}`"),
         }
     }
+    anyhow::ensure!(opts.frames > 0, "--frames must be positive");
     Ok(opts)
 }
 
@@ -206,7 +283,12 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
 
     if opts.benchmark {
-        return bench::run_volumetrics_benchmark(bench::VolumetricBenchCtx {
+        let run = if opts.post != PostMode::Off {
+            bench::run_post_benchmark
+        } else {
+            bench::run_volumetrics_benchmark
+        };
+        return run(bench::VolumetricBenchCtx {
             info: &info,
             device: &device,
             queue: &queue,
@@ -221,18 +303,26 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     }
 
     apply_preset(&mut pipeline.settings, opts.preset, opts.droplet_um);
+    if let Some(post) = opts.post.settings() {
+        pipeline.enable_post(post);
+    }
     let frames = opts.frames.max(1);
     for _ in 0..frames {
         step_world(&mut world, 1.0 / 60.0);
+        if opts.post != PostMode::Off {
+            step_post_camera(&mut world, 0., 0.);
+            pipeline.post_delta_seconds = 1.0 / 60.0;
+        }
         pipeline.render(&queue, &mut world.scene, world.camera, &target_view)?;
         device.poll(w::PollType::wait_indefinitely())?;
         let _ = pipeline.renderer.poll_timings();
     }
     let tm = pipeline.renderer.poll_timings();
     println!(
-        "Headless GPU ({}) — {} | god_rays={:.2}ms froxel={:.2}ms lighting={:.2}ms total={:.2}ms",
+        "Headless GPU ({}) — {} | Post {} | god_rays={:.2}ms froxel={:.2}ms lighting={:.2}ms lighting_chain={:.2}ms",
         info.name,
         PRESETS[opts.preset].short_name,
+        opts.post.label(),
         tm.god_rays_ms.unwrap_or(0.0),
         tm.froxel_fog_ms.unwrap_or(0.0),
         tm.lighting_ms.unwrap_or(0.0),
@@ -255,6 +345,7 @@ struct InteractiveApp {
     world: VolumetricWorld,
     preset_idx: usize,
     droplet_um: f32,
+    post: PostMode,
     paused: bool,
     frames: FrameTimes<120>,
     time: Time,
@@ -273,7 +364,9 @@ impl ApplicationHandler for InteractiveApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Vela — Volumetric & Fog Showcase (1-6 presets, [/] Mie um, V debug)")
+            .with_title(
+                "Vela — Volumetric & Fog Showcase (1-6 presets, [/] Mie um, V debug, O post)",
+            )
             .with_inner_size(LogicalSize::new(WIDTH, HEIGHT));
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
@@ -316,6 +409,9 @@ impl ApplicationHandler for InteractiveApp {
             LightingPipeline::new(&device, &queue, format, config.width, config.height, 2048);
         pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
         apply_preset(&mut pipeline.settings, self.preset_idx, self.droplet_um);
+        if let Some(post) = self.post.settings() {
+            pipeline.enable_post(post);
+        }
         let hud = Hud::new(&device, format);
         self.window = Some(window);
         self.surface = Some(surface);
@@ -384,6 +480,17 @@ impl ApplicationHandler for InteractiveApp {
                             p.settings.debug_view = p.settings.debug_view.next();
                         }
                     }
+                    KeyCode::KeyO => {
+                        self.post = self.post.next();
+                        if let Some(p) = &mut self.pipeline {
+                            match self.post.settings() {
+                                Some(post) => {
+                                    p.enable_post(post);
+                                }
+                                None => p.post = None,
+                            }
+                        }
+                    }
                     KeyCode::KeyP => self.paused = !self.paused,
                     KeyCode::KeyW => self.cam_pos.z -= 2.0,
                     KeyCode::KeyS => self.cam_pos.z += 2.0,
@@ -405,7 +512,7 @@ impl ApplicationHandler for InteractiveApp {
                     .dt_bridge
                     .poll_command(&mut self.world.scene, &mut self.paused);
                 if !self.paused || step_once {
-                    step_world(&mut self.world, dt.max(1.0 / 60.0));
+                    step_world(&mut self.world, dt);
                 }
                 let look = self.cam_pos + Vec3::new(-self.yaw.sin(), -0.04, -self.yaw.cos()) * 20.0;
                 if let Ok(xf) = self.world.scene.transform_mut(self.world.camera) {
@@ -413,6 +520,9 @@ impl ApplicationHandler for InteractiveApp {
                     xf.look_at(look, Vec3::Y);
                 }
                 self.world.scene.update_world();
+                if self.post != PostMode::Off {
+                    step_post_camera(&mut self.world, self.cam_pos.z - 28., self.yaw);
+                }
 
                 let (Some(surf), Some(dev), Some(queue), Some(pipeline), Some(hud), Some(cfg)) = (
                     &self.surface,
@@ -455,15 +565,16 @@ impl ApplicationHandler for InteractiveApp {
                 self.hud_text.clear();
                 let _ = writeln!(
                     self.hud_text,
-                    "{} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
+                    "{} | Post {} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
                     PRESETS[self.preset_idx].short_name,
+                    self.post.label(),
                     fps,
                     cpu_ms,
                     VolumetricSimdIsa::active().label()
                 );
                 let _ = writeln!(
                     self.hud_text,
-                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | tot {:.2}ms | Mie {:.1}um | LFV {} | {}",
+                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | pre-post {:.2}ms | Mie {:.1}um | LFV {} | {}",
                     tm.god_rays_ms.unwrap_or(0.0),
                     tm.froxel_fog_ms.unwrap_or(0.0),
                     tm.lighting_ms.unwrap_or(0.0),
@@ -484,6 +595,7 @@ impl ApplicationHandler for InteractiveApp {
                     .fold(0.0_f32, f32::max);
                 hud.rect([12.0, 12.0, box_w + 20.0, 44.0], [8, 12, 22, 200]);
                 hud.text([22.0, 22.0], 1.0, [235, 245, 255, 255], &self.hud_text);
+                pipeline.post_delta_seconds = dt;
                 let t0 = Instant::now();
                 let rendered = pipeline.render_with(
                     queue,
@@ -519,6 +631,7 @@ impl ApplicationHandler for InteractiveApp {
                             settings: &pipeline.settings,
                             telemetry: pipeline.extractor.telemetry,
                             preset_label: PRESETS[self.preset_idx].short_name,
+                            post_label: self.post.label(),
                             droplet_um: self.droplet_um,
                             fps,
                             cpu_ms: self.cpu_ms,
@@ -541,6 +654,7 @@ impl ApplicationHandler for InteractiveApp {
 fn main() -> Result<()> {
     let opts = parse_args()?;
     if opts.software {
+        anyhow::ensure!(opts.post == PostMode::Off, "--post needs the GPU renderer");
         return run_software(&opts);
     }
     if opts.headless {
@@ -552,6 +666,7 @@ fn main() -> Result<()> {
     let mut app = InteractiveApp {
         preset_idx: opts.preset,
         droplet_um: opts.droplet_um,
+        post: opts.post,
         window: None,
         surface: None,
         config: None,

@@ -362,6 +362,27 @@ pub fn build_world() -> Result<VolumetricWorld> {
     })
 }
 
+/// Aim the camera at the sunlit canyon, bright hero orb, and lanterns, with a gentle
+/// deterministic drift. Used only by `--post` mode so regular demos stay unchanged.
+pub fn step_post_camera(world: &mut VolumetricWorld, dolly: f32, yaw: f32) {
+    let t = world.time;
+    let sway = (t * 0.32).sin();
+    let bob = (t * 0.47).cos();
+    let pos = Vec3::new(
+        1.5 + sway * 2.0,
+        5.3 + bob * 0.22,
+        27.0 + dolly + (t * 0.21).cos() * 1.2,
+    );
+    let look = pos
+        + glam::Quat::from_rotation_y(yaw)
+            * (Vec3::new(-15.0 + sway * 4.5, 11.2 + bob * 0.5, -12.0 + dolly) - pos);
+    if let Ok(xf) = world.scene.transform_mut(world.camera) {
+        xf.position = pos;
+        xf.look_at(look, Vec3::Y);
+    }
+    world.scene.update_world();
+}
+
 /// Gently animate lanterns and drifting Local Fog Volume pockets.
 pub fn step_world(world: &mut VolumetricWorld, dt: f32) {
     world.time += dt;

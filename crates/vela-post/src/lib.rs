@@ -1,0 +1,245 @@
+//! GPU-resident photographic post-processing. Use one [`PostSettings`] per view.
+//! The `gpu` feature adds a reusable wgpu graph. Inputs are scene-linear HDR,
+//! reverse-Z depth and an optional unjittered motion field, all single-sampled.
+
+use glam::{Mat4, Vec2, Vec3};
+
+#[cfg(feature = "gpu")]
+pub mod contracts;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod graph;
+#[cfg(feature = "gpu")]
+pub use gpu::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Temporal {
+    /// Zero disables jitter, history allocation and the resolve pass.
+    pub feedback: f32,
+    pub clip_sigma: f32,
+    /// 180 degrees integrates half a frame. Zero omits the blur pass.
+    pub shutter_degrees: f32,
+    pub max_radius_px: f32,
+    pub max_taps: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Exposure {
+    /// Desired metered linear luminance. Zero for manual exposure.
+    pub middle_grey: f32,
+    pub min_gain: f32,
+    pub max_gain: f32,
+    pub compensation_ev: f32,
+    /// Exponential adaptation rates, in inverse seconds.
+    pub brighten: f32,
+    pub darken: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bloom {
+    /// Threshold and soft knee in exposed linear light.
+    pub threshold: f32,
+    pub knee: f32,
+    pub strength: f32,
+    /// Contribution of the next wider lobe, 0..1.
+    pub scatter: f32,
+    /// Up to eight reduced resolutions. Zero omits the pyramid.
+    pub levels: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lens {
+    pub distortion: f32,
+    pub aberration_px: f32,
+    pub sharpening: f32,
+    pub vignette: f32,
+    pub grain: f32,
+    pub sun_flare: f32,
+    pub ghosts: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColorGrade {
+    pub white_balance: Vec3,
+    pub lift: Vec3,
+    pub saturation: f32,
+    pub contrast: f32,
+    /// Creative gamma; use 1 on an sRGB attachment for standard sRGB encoding.
+    pub gamma: f32,
+    /// False preserves linear light (e.g. after a custom tone mapper).
+    pub filmic: bool,
+    /// Display headroom relative to SDR white. Values >1 need a float target.
+    pub peak_white: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    pub condensation: f32,
+    pub droplets: f32,
+    pub refraction_px: f32,
+    pub speed: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Underwater {
+    pub amount: f32,
+    pub tint: Vec3,
+    pub refraction_px: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PostSettings {
+    pub temporal: Temporal,
+    pub exposure: Exposure,
+    pub bloom: Bloom,
+    pub lens: Lens,
+    pub color: ColorGrade,
+    pub glass: Glass,
+    pub underwater: Underwater,
+}
+
+impl Default for PostSettings {
+    fn default() -> Self {
+        Self {
+            temporal: Temporal {
+                feedback: 0.9,
+                clip_sigma: 1.35,
+                shutter_degrees: 0.,
+                max_radius_px: 24.,
+                max_taps: 13,
+            },
+            exposure: Exposure {
+                middle_grey: 0.18,
+                min_gain: 0.125,
+                max_gain: 8.,
+                compensation_ev: 0.,
+                brighten: 1.6,
+                darken: 4.,
+            },
+            bloom: Bloom {
+                threshold: 0.95,
+                knee: 0.5,
+                strength: 0.12,
+                scatter: 0.8,
+                levels: 6,
+            },
+            lens: Lens {
+                sharpening: 0.15,
+                sun_flare: 0.24,
+                ghosts: 0.35,
+                ..Default::default()
+            },
+            color: ColorGrade {
+                white_balance: Vec3::ONE,
+                lift: Vec3::ZERO,
+                saturation: 1.,
+                contrast: 1.,
+                gamma: 1.,
+                filmic: true,
+                peak_white: 1.,
+            },
+            glass: Glass {
+                condensation: 0.,
+                droplets: 0.,
+                refraction_px: 9.,
+                speed: 1.,
+            },
+            underwater: Underwater {
+                amount: 0.,
+                tint: Vec3::new(0.016, 0.165, 0.214),
+                refraction_px: 2.8,
+            },
+        }
+    }
+}
+
+impl PostSettings {
+    /// A neutral passthrough, useful for custom tone mapping or enabling effects one by one.
+    pub fn linear() -> Self {
+        let mut s = Self::default();
+        s.temporal.feedback = 0.;
+        s.exposure.middle_grey = 0.;
+        s.bloom.strength = 0.;
+        s.lens = Lens::default();
+        s.color.filmic = false;
+        s
+    }
+    pub fn bodycam() -> Self {
+        let mut s = Self::default();
+        s.temporal.shutter_degrees = 180.;
+        s.lens = Lens {
+            distortion: 0.155,
+            aberration_px: 1.35,
+            sharpening: 0.28,
+            vignette: 0.42,
+            grain: 0.032,
+            sun_flare: 0.52,
+            ghosts: 0.7,
+        };
+        s.color.white_balance = Vec3::new(1.045, 1., 0.953);
+        s.color.lift = Vec3::new(0.002, 0.004, 0.008);
+        s.color.saturation = 0.9;
+        s.color.contrast = 1.06;
+        s
+    }
+    pub fn rain() -> Self {
+        let mut s = Self::bodycam();
+        s.glass.droplets = 0.82;
+        s.glass.condensation = 0.48;
+        s.color.white_balance = Vec3::new(0.935, 1., 1.09);
+        s
+    }
+    pub fn underwater() -> Self {
+        let mut s = Self::bodycam();
+        s.underwater.amount = 0.9;
+        s.lens.sun_flare = 0.1;
+        s.lens.ghosts = 0.;
+        s
+    }
+}
+
+/// Unjittered camera and timing, in Vela's right-handed reverse-Z convention.
+#[derive(Clone, Copy, Debug)]
+pub struct PostFrame {
+    pub projection: Mat4,
+    pub view: Mat4,
+    pub sun_direction: Vec3,
+    pub sun_radiance: Vec3,
+    pub sun_radius: f32,
+    pub delta_seconds: f32,
+    pub exposure: f32,
+    /// Actual subpixel displacement applied at rasterization, in top-left UV units.
+    pub jitter_uv: Vec2,
+}
+
+impl Default for PostFrame {
+    fn default() -> Self {
+        Self {
+            projection: Mat4::IDENTITY,
+            view: Mat4::IDENTITY,
+            sun_direction: Vec3::Y,
+            sun_radiance: Vec3::ZERO,
+            sun_radius: 0.005,
+            delta_seconds: 1. / 60.,
+            exposure: 1.,
+            jitter_uv: Vec2::ZERO,
+        }
+    }
+}
+
+/// Eight centered Halton(2,3) samples in pixel units, zero mean over a cycle.
+pub const JITTER: [Vec2; 8] = [
+    Vec2::new(1. / 32., -1. / 6.),
+    Vec2::new(-7. / 32., 1. / 6.),
+    Vec2::new(9. / 32., -7. / 18.),
+    Vec2::new(-11. / 32., -1. / 18.),
+    Vec2::new(5. / 32., 5. / 18.),
+    Vec2::new(-3. / 32., -5. / 18.),
+    Vec2::new(13. / 32., 1. / 18.),
+    Vec2::new(-13. / 32., 7. / 18.),
+];
+
+pub fn jitter_projection(projection: Mat4, uv: Vec2) -> Mat4 {
+    Mat4::from_translation(Vec3::new(2. * uv.x, -2. * uv.y, 0.)) * projection
+}

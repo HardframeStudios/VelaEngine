@@ -129,6 +129,8 @@ pub struct CloudRenderer {
     pub split_px: f32,
     /// Animation time in seconds.
     pub time_seconds: f32,
+    /// Write linear HDR radiance instead of ACES-tonemapped output.
+    pub linear_output: bool,
     pub active_batches: u32,
     pub stat_staging: w::Buffer,
     pub stat_tx: SyncSender<bool>,
@@ -215,6 +217,7 @@ impl CloudRenderer {
             allocated_orbital: max_orbital,
             split_px: 7.0,
             time_seconds: 0.0,
+            linear_output: false,
             active_batches: 0,
             stat_staging,
             stat_tx,
@@ -583,6 +586,11 @@ impl CloudRenderer {
         } else {
             0.0
         };
+        let ndc_shift = if ortho > 0.5 {
+            [proj.w_axis.x, proj.w_axis.y]
+        } else {
+            [-proj.z_axis.x, -proj.z_axis.y]
+        };
 
         for b in batches {
             self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
@@ -623,7 +631,12 @@ impl CloudRenderer {
                     self.time_seconds,
                     ortho,
                 ],
-                extra_u: [self.allocated_orbital, 0, 0, 0],
+                extra_u: [
+                    self.allocated_orbital,
+                    u32::from(self.linear_output),
+                    ndc_shift[0].to_bits(),
+                    ndc_shift[1].to_bits(),
+                ],
             };
             let byte_off = u64::from(bi as u32) * u64::from(self.uniform_stride);
             queue.write_buffer(&self.uniform, byte_off, bytemuck::bytes_of(&ubo));

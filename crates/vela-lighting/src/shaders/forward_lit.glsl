@@ -835,7 +835,11 @@ layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
 layout(location = 0) out vec4 o_color;
 
-// Single-pass Visibility Buffer resolve calling `shade(Surface)` with fused ACES tonemap.
+// Bit 16 in flags.w requests raw radiance before exposure and display mapping.
+vec3 resolve_color(vec3 radiance) {
+    if ((frame.flags.w & 65536u) != 0u) { return radiance; }
+    return tonemap(radiance * frame.eye.w);
+}
 void main() {
     uint debug_mode = frame.flags.z;
     vec2 screen_uv = gl_FragCoord.xy * frame.viewport.zw;
@@ -877,7 +881,7 @@ void main() {
             vec3 heat = heatmap_color(float(sky_lfv_count) / 8.0);
             sky_hdr = (sky_lfv_count > 0u) ? heat : vec3(0.05);
         }
-        o_color = vec4(tonemap(sky_hdr * frame.eye.w), 1.0);
+        o_color = vec4(resolve_color(sky_hdr), 1.0);
         return;
     }
     if (debug_mode == DEBUG_GEOMETRY_CLUSTERS) {
@@ -900,6 +904,6 @@ void main() {
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
     vec4 hdr = shade(Surface(object_p, world_p, n, vec3(0.0), true, inst.base, inst.glow, gl_FragCoord.xy));
-    o_color = vec4(tonemap(hdr.rgb * frame.eye.w), 1.0);
+    o_color = vec4(resolve_color(hdr.rgb), 1.0);
 }
 #endif

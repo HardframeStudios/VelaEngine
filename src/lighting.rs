@@ -77,6 +77,13 @@ pub struct LightingPipeline {
     pub list: RenderList,
     pub extractor: SceneLightingExtractor,
     pub settings: LightingSettings,
+    #[cfg(feature = "post")]
+    pub post: Option<crate::post::PostProcessor>,
+    /// Elapsed seconds for exposure, glass and flare adaptation.
+    #[cfg(feature = "post")]
+    pub post_delta_seconds: f32,
+    #[cfg(feature = "post")]
+    pub post_camera: Option<(u32, crate::scene::Object, u64)>,
     pub sun_radius: f32,
     /// Lazily constructed QAVR sphere-cloud renderer used when a scene has [`crate::cloud::SphereCloud`]s.
     pub cloud: Option<crate::gpu::CloudRenderer>,
@@ -162,11 +169,32 @@ impl LightingPipeline {
             },
             extractor: SceneLightingExtractor::new(),
             settings: LightingSettings::default(),
+            #[cfg(feature = "post")]
+            post: None,
+            #[cfg(feature = "post")]
+            post_delta_seconds: 1.0 / 60.0,
+            #[cfg(feature = "post")]
+            post_camera: None,
             sun_radius: SunLight::default().source_radius,
             cloud: None,
             cloud_active: false,
             frame_clip: glam::Mat4::IDENTITY,
         }
+    }
+
+    /// Install or update a scene-linear chain. Set `post = None` to return
+    /// to fused lighting. Debug views and non-HDR frames bypass the chain.
+    #[cfg(feature = "post")]
+    pub fn enable_post(&mut self, settings: crate::post::PostSettings) -> &mut Self {
+        let post = self.post.get_or_insert_with(|| {
+            crate::post::PostProcessor::new(
+                &self.renderer.device,
+                self.renderer.surface_format,
+                settings,
+            )
+        });
+        post.settings = settings;
+        self
     }
 
     /// Attach an externally owned [`SharedGpuScene`] so geometry and instances upload once.
@@ -220,6 +248,25 @@ impl LightingPipeline {
             std::mem::take(&mut self.extractor),
         );
         let settings = self.settings;
+        #[cfg(feature = "post")]
+        let (settings, post_active) = {
+            let mut settings = settings;
+            let active = self.post.is_some()
+                && settings.hdr.enabled
+                && settings.stage_enabled(STAGE_HDR)
+                && settings.debug_view == DebugView::Lit;
+            settings.hdr.linear_output |= active;
+            let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
+            if self.post_camera != id
+                && let Some(post) = &mut self.post
+            {
+                post.reset_history();
+            }
+            self.post_camera = id;
+            (settings, active)
+        };
+        #[cfg(feature = "post")]
+        let mut post_frame = None;
         self.sync_shadow_cache(&mut extractor);
         list.gpu_clusters = self.supports_gpu_cull();
         list.cluster_group = if !list.gpu_clusters && self.renderer.occlusion.is_some() {
@@ -247,6 +294,24 @@ impl LightingPipeline {
                 );
                 let sun = sun_from_light(light, radius);
                 extractor.extract(scene, &list, sun, &settings, width, height);
+                #[cfg(feature = "post")]
+                if post_active && let Some(post) = &self.post {
+                    let frame = crate::post::PostFrame {
+                        view: glam::Mat4::from(list.view),
+                        projection: list.projection,
+                        jitter_uv: post.jitter_uv([width, height]),
+                        sun_direction: sun.direction,
+                        sun_radiance: sun.radiance,
+                        sun_radius: sun.angular_radius(settings.fog.sun_angular_radius),
+                        exposure: settings.exposure * settings.hdr.exposure,
+                        delta_seconds: self.post_delta_seconds,
+                    };
+                    // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
+                    list.projection =
+                        crate::post::jitter_projection(frame.projection, frame.jitter_uv);
+                    list.clip = list.projection * frame.view;
+                    post_frame = Some(frame);
+                }
                 self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
                 Ok(light)
             });
@@ -262,9 +327,28 @@ impl LightingPipeline {
             if cloud_res.is_ok() {
                 self.encode(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds(&mut encoder, target);
+                #[cfg(feature = "post")]
+                if let (Some(post), Some(frame)) = (&mut self.post, post_frame) {
+                    post.encode(
+                        queue,
+                        &mut encoder,
+                        crate::post::PostInputs {
+                            color: &self.renderer.screen.hdr_view,
+                            depth: self.renderer.depth_view(),
+                            velocity: None,
+                            target,
+                        },
+                        frame,
+                    );
+                }
                 overlay(&mut encoder);
                 queue.submit([encoder.finish()]);
             }
+        }
+        #[cfg(feature = "post")]
+        if let Some(frame) = post_frame {
+            list.projection = frame.projection;
+            list.clip = frame.projection * frame.view;
         }
         (self.list, self.extractor) = (list, extractor);
         prepared.map(|_| ()).and(cloud_res)
@@ -284,8 +368,26 @@ impl LightingPipeline {
             self.cloud_active = false;
             return Ok(());
         }
+        #[cfg(feature = "hdr")]
+        let linear = self.renderer.vis_resolve.linear_output;
+        #[cfg(not(feature = "hdr"))]
+        let linear = false;
+        if self
+            .cloud
+            .as_ref()
+            .is_some_and(|c| c.linear_output != linear)
+        {
+            self.cloud = None;
+        }
         let cloud = self.cloud.get_or_insert_with(|| {
-            crate::gpu::CloudRenderer::new(&self.renderer.device, self.renderer.surface_format)
+            let format = if linear {
+                w::TextureFormat::Rgba16Float
+            } else {
+                self.renderer.surface_format
+            };
+            let mut cloud = crate::gpu::CloudRenderer::new(&self.renderer.device, format);
+            cloud.linear_output = linear;
+            cloud
         });
         cloud.encode(
             queue,
@@ -308,6 +410,12 @@ impl LightingPipeline {
         }
         let Some(cloud) = &self.cloud else {
             return;
+        };
+        #[cfg(feature = "hdr")]
+        let target = if cloud.linear_output {
+            &self.renderer.screen.hdr_view
+        } else {
+            target
         };
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("vela-lighting clouds"),

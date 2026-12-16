@@ -153,8 +153,11 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             self.vis_resolve.last_exposure = exposure;
-            self.vis_resolve.edge_aa =
-                hdr_on && s.hdr.edge_aa && s.debug_view == crate::DebugView::Lit;
+            self.vis_resolve.linear_output = hdr_on && s.hdr.linear_output;
+            self.vis_resolve.edge_aa = hdr_on
+                && !s.hdr.linear_output
+                && s.hdr.edge_aa
+                && s.debug_view == crate::DebugView::Lit;
         }
         let inv_fx = 1.0 / cam.projection.x_axis.x.abs().max(1e-6);
         let inv_fy = 1.0 / cam.projection.y_axis.y.abs().max(1e-6);
@@ -210,7 +213,11 @@ impl LitRenderer {
                 u32::from(inputs.cache_hit_mask) | (u32::from(inputs.movable_cascade_mask) << 8),
             ],
         };
-        lit.flags[0] = mask;
+        // Upper flags.w bits are resolve options, not part of the stage mask.
+        #[cfg(feature = "hdr")]
+        if self.vis_resolve.linear_output {
+            lit.flags[3] |= 1 << 16;
+        }
 
         #[cfg(feature = "csm")]
         if let Some(cascades) = inputs.cascades {

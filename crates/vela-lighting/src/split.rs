@@ -8,6 +8,9 @@ pub struct HdrConfig {
     pub exposure: f32,
     /// Filter high-contrast subpixel silhouettes after ACES. Lit view only.
     pub edge_aa: bool,
+    /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
+    /// for an external post-processing chain. Overrides `edge_aa`.
+    pub linear_output: bool,
 }
 
 impl Default for HdrConfig {
@@ -16,6 +19,7 @@ impl Default for HdrConfig {
             enabled: true,
             exposure: 1.0,
             edge_aa: false,
+            linear_output: false,
         }
     }
 }

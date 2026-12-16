@@ -64,10 +64,11 @@ void main() {
     vec2 by = is_ortho
         ? (vec2(c_view.y - r, c_view.y + r) * frame.proj_params.y)
         : (axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y);
+    vec2 shift = cloud_ndc_shift();
     float pad_x = 1.0 / frame.viewport.x;
     float pad_y = 1.0 / frame.viewport.y;
-    float x = ((vid & 1u) != 0u) ? (bx.y + pad_x) : (bx.x - pad_x);
-    float y = ((vid & 2u) != 0u) ? (by.y + pad_y) : (by.x - pad_y);
+    float x = ((vid & 1u) != 0u) ? (bx.y + shift.x + pad_x) : (bx.x + shift.x - pad_x);
+    float y = ((vid & 2u) != 0u) ? (by.y + shift.y + pad_y) : (by.x + shift.y - pad_y);
     float front_z = max(cz - r, near_z);
     float rev_z = is_ortho
         ? (frame.proj_params.z * (-front_z) + frame.proj_params.w)
@@ -87,8 +88,9 @@ layout(location = 2) flat in uint v_macro_idx;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0;
-    float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0;
+    vec2 shift = cloud_ndc_shift();
+    float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0 - shift.x;
+    float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0 - shift.y;
     bool is_ortho = frame.tuning.w > 0.5;
     float near_z = frame.viewport.z;
     vec3 n_view = vec3(0.0);
@@ -204,10 +206,11 @@ void main() {
     float near_z = frame.viewport.z;
     vec2 bx = axis_bounds(c_view.x, cz, r, near_z) * frame.proj_params.x;
     vec2 by = axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y;
+    vec2 shift = cloud_ndc_shift();
     float pad_x = 1.0 / frame.viewport.x;
     float pad_y = 1.0 / frame.viewport.y;
-    float x = ((vid & 1u) != 0u) ? (bx.y + pad_x) : (bx.x - pad_x);
-    float y = ((vid & 2u) != 0u) ? (by.y + pad_y) : (by.x - pad_y);
+    float x = ((vid & 1u) != 0u) ? (bx.y + shift.x + pad_x) : (bx.x + shift.x - pad_x);
+    float y = ((vid & 2u) != 0u) ? (by.y + shift.y + pad_y) : (by.x + shift.y - pad_y);
     float front_z = max(cz - r, near_z);
     float rev_z = clamp(-frame.proj_params.z + frame.proj_params.w / front_z, 0.0, 1.0);
     gl_Position = vec4(x, y, rev_z, 1.0);
@@ -225,14 +228,15 @@ layout(location = 2) flat in uint v_macro_idx;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0;
-    float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0;
+    vec2 shift = cloud_ndc_shift();
+    float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0 - shift.x;
+    float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0 - shift.y;
     vec3 d = normalize(vec3(ndc_x / frame.proj_params.x, ndc_y / frame.proj_params.y, -1.0));
     Sphere s = orbital_spheres[v_macro_idx];
     vec3 glow = eval_orbital_glow(s.orbital, v_radius, v_c_view, d, frame.inv_view, frame.tuning.z);
     if (dot(glow, glow) <= 1e-7) {
         discard;
     }
-    o_color = vec4(tonemap(glow), 1.0);
+    o_color = vec4(cloud_output(glow), 1.0);
 }
 #endif

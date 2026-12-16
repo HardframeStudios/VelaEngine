@@ -17,7 +17,7 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     uvec4 batch_u;      // instance_offset, instance_count, template_count, pinned_prefix
     vec4 batch_bounds;  // local bounds center xyz, bounding sphere radius
     vec4 tuning;        // split_px, lod_density, time_seconds, ortho_flag
-    uvec4 extra_u;      // max_orbital, 0, 0, 0
+    uvec4 extra_u;      // max_orbital, linear_output, ndc_shift.x bits, ndc_shift.y bits
 } frame;
 
 struct Sphere {
@@ -36,6 +36,19 @@ struct CloudInstance {
 vec3 quat_rotate(vec4 q, vec3 v) {
     vec3 t = 2.0 * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
+}
+
+bool cloud_linear_output() {
+    return (frame.extra_u.y & 1u) != 0u;
+}
+
+// Camera NDC offset from subpixel projection offsets (perspective: -z_axis.xy, ortho: w_axis.xy).
+vec2 cloud_ndc_shift() {
+    return vec2(uintBitsToFloat(frame.extra_u.z), uintBitsToFloat(frame.extra_u.w));
+}
+
+vec3 cloud_output(vec3 radiance) {
+    return cloud_linear_output() ? max(radiance, vec3(0.0)) : tonemap(radiance);
 }
 
 // Mirror-aware similarity transform matching `CloudInstance::transform_point`.
@@ -76,9 +89,21 @@ float subpixel_hash(uint inst_idx, uint sphere_idx) {
     return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
-// 15-bit gamma-encoded RGB555 color payload (non-zero sentinel so 0u marks empty pixels).
+// 5-bit/channel color companding: gamma in LDR, reversible sqrt HDR up to 16x.
+vec3 encode_rgb555(vec3 linear_rgb) {
+    if (cloud_linear_output()) {
+        return sqrt(clamp(linear_rgb, vec3(0.0), vec3(16.0)) * (1.0 / 16.0));
+    }
+    return sqrt(clamp(linear_rgb, vec3(0.0), vec3(1.0)));
+}
+
+vec3 decode_rgb555(vec3 s) {
+    return cloud_linear_output() ? (s * s * 16.0) : (s * s);
+}
+
+// 15-bit companded RGB555 color payload (non-zero sentinel so 0u marks empty pixels).
 uint pack_rgb555(vec3 linear_rgb) {
-    vec3 s = sqrt(clamp(linear_rgb, vec3(0.0), vec3(1.0)));
+    vec3 s = encode_rgb555(linear_rgb);
     uint r = uint(round(s.r * 31.0));
     uint g = uint(round(s.g * 31.0));
     uint b = uint(round(s.b * 31.0));
@@ -89,8 +114,7 @@ vec3 unpack_rgb555(uint p) {
     float r = float((p >> 10u) & 31u) * (1.0 / 31.0);
     float g = float((p >> 5u) & 31u) * (1.0 / 31.0);
     float b = float(p & 31u) * (1.0 / 31.0);
-    vec3 s = vec3(r, g, b);
-    return s * s;
+    return decode_rgb555(vec3(r, g, b));
 }
 
 // 17-bit half-ULP-rounded IEEE Reverse-Z depth key (exact binary16 precision, monotonic in uint).
@@ -147,7 +171,7 @@ vec3 shade_pbr(
     float rim = pow(1.0 - nv, 3.0);
     float ao = 0.55 + 0.45 * nv;
     vec3 ambient = (hemi * albedo * (vec3(1.0) - f0) + env_spec * (f0 * env_brdf.x + vec3(env_brdf.y))) * ao;
-    return tonemap(emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim);
+    return cloud_output(emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim);
 }
 
 // Trig-free Cartesian real spherical harmonic matching `Orbital::harmonic`.

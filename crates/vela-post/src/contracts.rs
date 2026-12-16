@@ -1,0 +1,32 @@
+use vela_shader::{ShaderContract, StageMask, StorageFormat, StorageTextureAccess};
+
+pub const FRAME_BYTES: u64 = 20 * 16;
+
+/// Shared read-only frame inputs. Only the meter writes a storage texture.
+pub fn post_contract() -> ShaderContract {
+    let both = StageMask::COMPUTE | StageMask::FRAGMENT;
+    ShaderContract::new("post")
+        .uniform(0, 0, "f", both, Some(FRAME_BYTES))
+        .sampler(0, 1, "bilinear", both)
+        .texture_2d(0, 2, "source_tex", both, true)
+        .texture_2d(0, 3, "depth_tex", both, false)
+        .texture_2d(0, 4, "aux_tex", StageMask::FRAGMENT, true)
+        .texture_2d(0, 5, "meter_tex", both, false)
+        .texture_2d(0, 6, "velocity_tex", StageMask::FRAGMENT, false)
+        .storage_texture_2d(
+            1,
+            0,
+            "meter_out",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("meter_cs", [16, 16, 1])
+        .vertex_entry("fullscreen_vs")
+        .fragment_entry("taa_fs")
+        .fragment_entry("shutter_fs")
+        .fragment_entry("prefilter_fs")
+        .fragment_entry("reduce_fs")
+        .fragment_entry("expand_fs")
+        .fragment_entry("composite_fs")
+}

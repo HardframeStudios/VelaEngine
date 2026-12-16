@@ -329,6 +329,8 @@ pub struct TerrainDemo {
     pub terrain: Object,
     /// Single clustered terrain geometry toggled between whole and clustered draws via `Mesh::use_clusters`.
     pub geometry: Geometry,
+    /// Wall time of clustering the terrain, its DAG included.
+    pub build_ms: f64,
     pub clustered: bool,
     pub cam_pos: Vec3,
     pub yaw: f32,
@@ -365,10 +367,10 @@ impl TerrainDemo {
         } else {
             base_geo.virtualized(opts.cluster_triangles)?
         };
+        let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(dag) = geometry.dag() {
             eprintln!(
-                "Built virtualized terrain DAG in {:.2}ms: {} leaves, {} groups, {} tiles, {} LODs",
-                build_t0.elapsed().as_secs_f64() * 1000.0,
+                "Built virtualized terrain DAG in {build_ms:.2}ms: {} leaves, {} groups, {} tiles, {} LODs",
                 dag.leaf_clusters,
                 dag.groups.len(),
                 dag.tiles.len(),
@@ -414,6 +416,7 @@ impl TerrainDemo {
             camera,
             terrain,
             geometry,
+            build_ms,
             cam_pos: Vec3::new(0.0, ground(0.0, 0.0) + 12.0, 0.0),
             yaw: 0.4,
             pitch: -0.08,

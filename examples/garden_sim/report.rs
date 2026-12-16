@@ -459,6 +459,16 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
         .unwrap_or(0);
     let clusters = section.get("clusters").and_then(Value::as_u64).unwrap_or(0);
     let _ = writeln!(out, "\n## {title} ({tris} tris, {clusters} clusters)\n");
+    if let Some(build_ms) = section.get("build_ms").and_then(Value::as_f64) {
+        let groups = section
+            .get("dag_groups")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "Cluster build, DAG included: **{build_ms:.0} ms** ({groups} groups).\n"
+        );
+    }
     let _ = writeln!(
         out,
         "| Mode | In Frustum | Clusters | Ranges | Skipped (GPU) | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | Shd | Pre+Lt | Pyr+Oc | Lit | GPU p50 (ms) |"

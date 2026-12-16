@@ -506,6 +506,8 @@ pub fn terrain_payload(
         "triangles": demo.geometry.indices().len() / 3,
         "clusters": demo.geometry.clusters().map_or(0, |c| c.len()),
         "cluster_triangles": demo.opts.cluster_triangles,
+        "dag_groups": demo.geometry.dag().map_or(0, |dag| dag.groups.len()),
+        "build_ms": round3(demo.build_ms),
         "shadows": demo.opts.shadows,
         "modes": mode_vals,
         "cluster_micro": micro_vals,
@@ -573,6 +575,12 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         demo.opts.cluster_triangles,
         if demo.opts.shadows { "ON" } else { "OFF" },
         simd::level().name(),
+    );
+
+    println!(
+        "Cluster build: {:.1} ms ({} DAG groups)",
+        demo.build_ms,
+        demo.geometry.dag().map_or(0, |dag| dag.groups.len()),
     );
 
     let mut mode_rows = Vec::with_capacity(4);

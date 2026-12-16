@@ -12,6 +12,8 @@ use crate::{
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 use wgpu as w;
 
+pub mod handoff;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceBudget {
     pub geometry_bytes: u64,
@@ -269,6 +271,10 @@ pub struct ResidencyManager {
     /// None admits all intermediate mip levels.
     pub detail_side: Option<u32>,
     pub ranking: Vec<Retention>,
+    /// Ordinary replacements per frame; a smaller hard byte cap takes precedence.
+    pub eviction_limit: usize,
+    /// Worst-ranked unfunded residents are popped first, only on actual admission.
+    pub victims: Vec<usize>,
     pub stats: ResourceStats,
     pub entries: HashMap<usize, Entry>,
     pub order: Vec<usize>,
@@ -293,6 +299,8 @@ impl ResidencyManager {
             display_bytes: 0,
             detail_side: None,
             ranking: Vec::with_capacity(32),
+            eviction_limit: 64,
+            victims: Vec::with_capacity(64),
             stats: ResourceStats::default(),
             entries: HashMap::with_capacity(32),
             order: Vec::with_capacity(32),
@@ -618,23 +626,17 @@ impl ResidencyManager {
                 };
                 e.preview = target != desired;
                 e.target = Some(target);
-                free = available - affordable.bytes;
+                // Reserve only this frame's actual target, not a future refinement.
+                free = available - target.bytes;
                 e.atomic_swap = false;
                 if let Some(old) = &e.active
                     && old.tail.bytes < target.bytes
                 {
                     if old.tail.bytes <= free {
                         free -= old.tail.bytes;
-                    } else if old.tail.bytes <= available {
-                        // Reuse the larger of the two reservations, but do
-                        // not unbind until the transfer can finish this frame.
-                        free = available - old.tail.bytes.max(affordable.bytes);
-                        e.atomic_swap = true;
                     } else {
-                        // Only a genuine budget/priority cut can force this.
-                        e.active = None;
-                        self.generation += 1;
-                        self.stats.evicted += 1;
+                        // Reuse the larger reservation only for a complete transfer.
+                        e.atomic_swap = true;
                     }
                 }
             }
@@ -651,10 +653,6 @@ impl ResidencyManager {
                     free -= extra;
                     e.target = Some(old.tail);
                     e.preview = false;
-                } else {
-                    e.active = None;
-                    self.generation += 1;
-                    self.stats.evicted += 1;
                 }
             }
         }
@@ -667,18 +665,16 @@ impl ResidencyManager {
                     .as_ref()
                     .map(|a| a.tail)
                     .filter(|t| t.bytes <= free);
-                if e.last_seen == self.frame && e.target.is_none() {
+                if e.last_seen == self.frame && e.active.is_none() {
                     e.target = e.source.tail(1, free, limit);
-                    if e.target.is_some() && e.active.take().is_some() {
-                        self.generation += 1;
-                        self.stats.evicted += 1;
-                    }
                 }
                 if let Some(t) = e.target {
                     free -= t.bytes;
                 }
             }
         }
+        self.stats.texture_bytes = self.display_bytes;
+        self.victims.clear();
         for key in &self.order {
             let Some(e) = self.entries.get_mut(key) else {
                 continue;
@@ -691,20 +687,24 @@ impl ResidencyManager {
             {
                 e.target = Some(p.allocation.tail);
                 free -= p.allocation.tail.bytes;
-                continue;
-            }
-            if e.atomic_swap
+            } else if e.atomic_swap
                 || e.pending
                     .as_ref()
                     .is_some_and(|p| Some(p.allocation.tail) != e.target)
             {
                 e.pending = None;
             }
-            if e.target.is_none() && e.active.take().is_some() {
-                self.generation += 1;
-                self.stats.evicted += 1;
+            if let Some(old) = &e.active {
+                self.stats.texture_bytes += old.tail.bytes;
+                if e.target.is_none() {
+                    self.victims.push(*key);
+                }
+            }
+            if let Some(p) = &e.pending {
+                self.stats.texture_bytes += p.allocation.tail.bytes;
             }
         }
+        self.trim_residents();
     }
 
     /// Call once after submitting requests and before the renderer ticks DAG
@@ -713,7 +713,6 @@ impl ResidencyManager {
         if self.display_bytes > self.budget.texture_bytes {
             return Err(TextureError::InvalidSize);
         }
-        self.stats.texture_bytes = self.display_bytes;
         self.plan();
         let budget = self
             .budget
@@ -734,8 +733,10 @@ impl ResidencyManager {
             self.queue.submit([encoder.finish()]);
         }
         result?;
-        self.entries
-            .retain(|_, e| e.active.is_some() || e.pending.is_some());
+        self.entries.retain(|_, e| {
+            self.stats.resident += usize::from(e.active.is_some());
+            e.active.is_some() || e.pending.is_some()
+        });
         self.stats.texture_uploaded = budget - remaining;
         pool.policy = StreamingPolicy::Budgeted {
             upload_bytes_per_frame: remaining,
@@ -773,87 +774,65 @@ impl ResidencyManager {
             });
             self.order.append(&mut self.refinements);
         }
-        for key in &self.order {
-            let Some(e) = self.entries.get_mut(key) else {
-                continue;
-            };
+        for index in 0..self.order.len() {
+            let key = self.order[index];
+            let e = &self.entries[&key];
             let Some(tail) = e.target else {
                 continue;
             };
             if e.active.as_ref().is_some_and(|a| a.tail == tail) {
                 self.stats.cache_hits += usize::from(e.last_seen == self.frame);
-            } else if e.atomic_swap
-                && !e.source.can_replace(
-                    tail,
-                    *remaining,
+                self.stats.pending += usize::from(e.preview);
+                continue;
+            }
+            if e.last_seen != self.frame
+                || *remaining < e.source.header.block().1 as u64
+                || (e.pending.is_none() && !self.admit(key, tail, *remaining)?)
+            {
+                self.stats.pending += 1;
+                continue;
+            }
+            let Some(e) = self.entries.get_mut(&key) else {
+                continue;
+            };
+            if let Some(upload) = &mut e.pending
+                && upload.advance(
+                    &e.source,
+                    &self.queue,
+                    remaining,
                     #[cfg(feature = "range-streaming")]
                     &mut self.pages,
                 )?
             {
-                // Another texture (or geometry) spent this frame's bandwidth,
-                // or the file page hasn't arrived. Keep drawing the old tail.
-                self.stats.cache_hits += 1;
-            } else if e.last_seen == self.frame && *remaining >= e.source.header.block().1 as u64 {
-                if e.pending.is_none() {
-                    let layout = e.source.header.layout(tail.first)?;
-                    if e.atomic_swap {
-                        e.active = None;
-                    }
-                    let texture = Texture::allocate(&self.device, layout)?;
-                    let end_mip = tail.first + layout.mip_count;
-                    #[cfg(feature = "mip-reuse")]
-                    let end_mip = e.active.as_ref().map_or(end_mip, |old| old.tail.first);
-                    e.pending = Some(Upload {
-                        allocation: Resident { texture, tail },
-                        layout,
-                        end_mip,
-                        mip: end_mip - tail.first - 1,
-                        offset: 0,
+                #[cfg(feature = "mip-reuse")]
+                if let Some(old) = &e.active {
+                    let encoder = copies.get_or_insert_with(|| {
+                        self.device.create_command_encoder(&Default::default())
                     });
-                }
-                if let Some(upload) = &mut e.pending
-                    && upload.advance(
-                        &e.source,
-                        &self.queue,
-                        remaining,
-                        #[cfg(feature = "range-streaming")]
-                        &mut self.pages,
-                    )?
-                {
-                    #[cfg(feature = "mip-reuse")]
-                    if let Some(old) = &e.active {
-                        let encoder = copies.get_or_insert_with(|| {
-                            self.device.create_command_encoder(&Default::default())
-                        });
-                        let start = old.tail.first - tail.first;
-                        for mip in start..upload.layout.mip_count {
-                            encoder.copy_texture_to_texture(
-                                w::TexelCopyTextureInfo {
-                                    mip_level: mip - start,
-                                    ..old.texture.texture.as_image_copy()
-                                },
-                                w::TexelCopyTextureInfo {
-                                    mip_level: mip,
-                                    ..upload.allocation.texture.texture.as_image_copy()
-                                },
-                                upload.layout.level(mip)?.physical,
-                            );
-                        }
-                        self.stats.texture_copied += old.tail.bytes;
+                    let start = old.tail.first - tail.first;
+                    for mip in start..upload.layout.mip_count {
+                        encoder.copy_texture_to_texture(
+                            w::TexelCopyTextureInfo {
+                                mip_level: mip - start,
+                                ..old.texture.texture.as_image_copy()
+                            },
+                            w::TexelCopyTextureInfo {
+                                mip_level: mip,
+                                ..upload.allocation.texture.texture.as_image_copy()
+                            },
+                            upload.layout.level(mip)?.physical,
+                        );
                     }
-                    e.active = e.pending.take().map(|p| p.allocation);
-                    self.generation += 1;
+                    self.stats.texture_copied += old.tail.bytes;
                 }
+                if let Some(old) = &e.active {
+                    self.stats.texture_bytes -= old.tail.bytes;
+                }
+                e.active = e.pending.take().map(|p| p.allocation);
+                self.generation += 1;
             }
             if e.preview || e.active.as_ref().is_none_or(|a| a.tail != tail) {
                 self.stats.pending += 1;
-            }
-            if let Some(a) = &e.active {
-                self.stats.texture_bytes += a.tail.bytes;
-                self.stats.resident += 1;
-            }
-            if let Some(p) = &e.pending {
-                self.stats.texture_bytes += p.allocation.tail.bytes;
             }
         }
         Ok(())

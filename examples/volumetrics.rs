@@ -5,7 +5,7 @@
 //!   cargo run --release --example volumetrics -- --headless --benchmark --save
 //!
 //!   cargo run --release --example volumetrics -- --post taa
-//! Compare spatial, taa (inline motion), vectors (TAA with exported motion).
+//!   cargo run --release --features motion-vectors --example volumetrics -- --post vectors
 //!   cargo run --release --example volumetrics -- --headless --post rain --output /tmp/volumetrics_post.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
 //!
@@ -72,16 +72,18 @@ pub enum PostMode {
     Underwater,
     Spatial,
     Taa,
+    #[cfg(feature = "motion-vectors")]
     Vectors,
 }
 
-pub const POST_PRESETS: [PostMode; 7] = [
+pub const POST_PRESETS: &[PostMode] = &[
     PostMode::Clean,
     PostMode::Bodycam,
     PostMode::Rain,
     PostMode::Underwater,
     PostMode::Spatial,
     PostMode::Taa,
+    #[cfg(feature = "motion-vectors")]
     PostMode::Vectors,
 ];
 
@@ -90,6 +92,7 @@ impl PostMode {
         match value {
             "spatial" => Some(Self::Spatial),
             "taa" => Some(Self::Taa),
+            #[cfg(feature = "motion-vectors")]
             "vectors" => Some(Self::Vectors),
             "off" => Some(Self::Off),
             "clean" => Some(Self::Clean),
@@ -104,6 +107,7 @@ impl PostMode {
         match self {
             Self::Spatial => "Spatial",
             Self::Taa => "TAA",
+            #[cfg(feature = "motion-vectors")]
             Self::Vectors => "TAA + vectors",
             Self::Off => "Off",
             Self::Clean => "Clean",
@@ -115,11 +119,16 @@ impl PostMode {
 
     pub fn settings(self) -> Option<PostSettings> {
         match self {
-            Self::Spatial | Self::Taa | Self::Vectors => {
+            Self::Spatial | Self::Taa => {
                 let mut s = PostSettings::linear();
                 s.color.filmic = true;
                 s.temporal.feedback = if self == Self::Spatial { 0. } else { 0.9 };
-                s.temporal.motion_vectors = self == Self::Vectors;
+                Some(s)
+            }
+            #[cfg(feature = "motion-vectors")]
+            Self::Vectors => {
+                let mut s = Self::Taa.settings()?;
+                s.temporal.motion_vectors = true;
                 Some(s)
             }
             Self::Off => None,
@@ -138,8 +147,12 @@ impl PostMode {
             Self::Rain => Self::Underwater,
             Self::Underwater => Self::Spatial,
             Self::Spatial => Self::Taa,
+            #[cfg(feature = "motion-vectors")]
             Self::Taa => Self::Vectors,
+            #[cfg(feature = "motion-vectors")]
             Self::Vectors => Self::Off,
+            #[cfg(not(feature = "motion-vectors"))]
+            Self::Taa => Self::Off,
         }
     }
 }
@@ -221,6 +234,10 @@ pub fn parse_args() -> Result<Options> {
                 let v = it.next().context(
                     "--post requires off|clean|bodycam|rain|underwater|spatial|taa|vectors",
                 )?;
+                anyhow::ensure!(
+                    v != "vectors" || cfg!(feature = "motion-vectors"),
+                    "--post vectors requires --features motion-vectors"
+                );
                 opts.post = PostMode::parse(&v).with_context(|| {
                     format!("invalid --post `{v}` (expected off|clean|bodycam|rain|underwater|spatial|taa|vectors)")
                 })?;

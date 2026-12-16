@@ -208,7 +208,7 @@ pub fn run_post_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
     let mut rows = Vec::with_capacity(POST_PRESETS.len() + 1);
     rows.push(ctx.measure_post(PostMode::Off)?);
     let (base_cpu, base_wall) = (rows[0].submitted_cpu_ms_p50, rows[0].frame_wall_ms_p50);
-    for mode in POST_PRESETS {
+    for &mode in POST_PRESETS {
         rows.push(ctx.measure_post(mode)?);
     }
     for row in rows.iter_mut().skip(1) {

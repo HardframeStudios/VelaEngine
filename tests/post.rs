@@ -329,8 +329,9 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     #[cfg(feature = "motion-vectors")]
     {
         post.settings = PostSettings::linear();
+        sparse(&mut post, &[])?;
+        assert!(post.previous.is_some(), "spatial frame kept camera history");
         post.settings.temporal.motion_vectors = true;
-        post.reset_history();
         let sample = |post: &PostProcessor| -> Result<[u16; 4]> {
             let texture = post.motion_vectors().context("motion target")?.texture();
             let bytes = read_bytes::<8>(&device, &queue, texture)?;
@@ -343,7 +344,7 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
             previous_from_current: Mat4::from_translation(Vec3::new(-0.5, 0.25, 0.)),
         }];
         sparse(&mut post, &object)?;
-        assert_eq!(sample(&post)?, [0; 4], "no history");
+        assert_eq!(sample(&post)?, [0; 4], "no poses after spatial-only frame");
         sparse(&mut post, &object)?;
         let [x, y, z, w] = sample(&post)?;
         // Metal can truncate the interpolated UV difference to the next lower half.
@@ -374,6 +375,28 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
             let [x, y, _, w] = sample(&post)?;
             assert!((x & 0x7fff).abs_diff(expected) <= 1);
             assert_eq!([y & 0x7fff, w], [0, if step == 0 { 0 } else { 0x3c00 }]);
+        }
+        #[cfg(feature = "taa")]
+        {
+            post.settings.temporal.feedback = 0.9;
+            sparse(&mut post, &object)?;
+            assert_eq!(sample(&post)?, [0; 4], "new TAA history");
+            sparse(&mut post, &object)?;
+            let [x, y, _, w] = sample(&post)?;
+            assert!(x.abs_diff(0x3400) <= 1 && y.abs_diff(0x3000) <= 1);
+            assert_eq!(w, 0x3c00);
+            let targets = post.targets.as_ref().context("missing TAA targets")?;
+            for plan in targets.plans.iter().flatten().flatten() {
+                assert_eq!(plan.steps.len(), 2, "fused resolve and composite");
+            }
+            sparse(
+                &mut post,
+                &[MotionTransform {
+                    row: 5,
+                    previous_from_current: Mat4::ZERO,
+                }],
+            )?;
+            assert_eq!(sample(&post)?, [0; 4], "unmatched object in fused pass");
         }
         render(&mut post)?;
         assert!(post.motion_vectors().is_none(), "external input wins");

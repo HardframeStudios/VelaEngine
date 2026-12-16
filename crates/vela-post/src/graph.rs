@@ -33,6 +33,8 @@ pub struct Pipelines {
     pub velocity: w::RenderPipeline,
     #[cfg(feature = "taa")]
     pub temporal: w::RenderPipeline,
+    #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+    pub temporal_velocity: w::RenderPipeline,
     pub shutter: w::RenderPipeline,
     pub meter: w::ComputePipeline,
     pub prefilter: w::RenderPipeline,
@@ -91,6 +93,8 @@ impl Pipelines {
             velocity: pass("velocity_fs", HDR),
             #[cfg(feature = "taa")]
             temporal: pass("taa_fs", HDR),
+            #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+            temporal_velocity: pass("taa_velocity_fs", HDR),
             shutter: pass("shutter_fs", HDR),
             prefilter: pass("prefilter_fs", bloom),
             reduce: pass("reduce_fs", bloom),
@@ -188,6 +192,13 @@ pub fn fullscreen(
         color: add,
         alpha: add,
     });
+    let color = Some(w::ColorTargetState {
+        format,
+        blend,
+        write_mask: w::ColorWrites::ALL,
+    });
+    let targets = [color.clone(), color];
+    let count = if entry == "taa_velocity_fs" { 2 } else { 1 };
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(entry),
         layout: Some(layout),
@@ -201,11 +212,7 @@ pub fn fullscreen(
             module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            targets: &[Some(w::ColorTargetState {
-                format,
-                blend,
-                write_mask: w::ColorWrites::ALL,
-            })],
+            targets: &targets[..count],
         }),
         primitive: Default::default(),
         multisample: Default::default(),
@@ -286,6 +293,10 @@ pub struct Topology {
     pub custom: bool,
 }
 impl Topology {
+    pub fn tracks_motion(self) -> bool {
+        self.taa || self.blur || self.export_motion
+    }
+
     /// Only changes after the temporal and metering passes preserve history.
     pub fn shares_history(self, other: Self) -> bool {
         self.extent == other.extent
@@ -388,8 +399,7 @@ impl Targets {
     }
 
     pub fn plan(&self, p: &Pipelines, inputs: PostInputs<'_>, index: usize, moving: bool) -> Plan {
-        let mut steps =
-            Vec::with_capacity(5 + usize::from(self.topology.export_motion) + 2 * self.bloom.len());
+        let mut steps = Vec::with_capacity(5 + 2 * self.bloom.len());
         let old_meter = &self.meter[index ^ 1];
         let meter = &self.meter[index];
         let mut source = inputs.color;
@@ -403,14 +413,35 @@ impl Targets {
             source = view;
         }
         let velocity = inputs.velocity.cloned();
+        #[cfg(feature = "taa")]
+        if let Some(history) = &self.history {
+            let pipeline = &p.temporal;
+            #[cfg(feature = "motion-vectors")]
+            let pipeline = self
+                .velocity
+                .as_ref()
+                .map_or(pipeline, |_| &p.temporal_velocity);
+            steps.push(Step::Draw {
+                pipeline: pipeline.clone(),
+                group: p.bind(inputs, source, &history[index ^ 1], old_meter),
+                view: Some(history[index].clone()),
+                #[cfg(feature = "motion-vectors")]
+                velocity: self.velocity.clone(),
+                add: false,
+            });
+            source = &history[index];
+        }
+        // Only downstream passes can sample the generated attachment.
         #[cfg(feature = "motion-vectors")]
         let inputs = if let Some(view) = &self.velocity {
-            steps.push(Step::draw(
-                &p.velocity,
-                p.bind(inputs, source, source, old_meter),
-                view,
-                false,
-            ));
+            if !self.topology.taa {
+                steps.push(Step::draw(
+                    &p.velocity,
+                    p.bind(inputs, source, source, old_meter),
+                    view,
+                    false,
+                ));
+            }
             PostInputs {
                 velocity: Some(view),
                 ..inputs
@@ -418,16 +449,6 @@ impl Targets {
         } else {
             inputs
         };
-        #[cfg(feature = "taa")]
-        if let Some(history) = &self.history {
-            steps.push(Step::draw(
-                &p.temporal,
-                p.bind(inputs, source, &history[index ^ 1], old_meter),
-                &history[index],
-                false,
-            ));
-            source = &history[index];
-        }
         if self.topology.meter {
             let output = p.device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("meter destination"),
@@ -475,6 +496,8 @@ impl Targets {
             pipeline: p.composite.clone(),
             group: p.bind(inputs, source, bloom, meter),
             view: None,
+            #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+            velocity: None,
             add: false,
         });
         Plan {
@@ -515,6 +538,8 @@ impl Plan {
                     pipeline,
                     group,
                     view,
+                    #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+                    velocity,
                     add,
                 } => {
                     let load = if *add {
@@ -522,17 +547,24 @@ impl Plan {
                     } else {
                         w::LoadOp::Clear(w::Color::TRANSPARENT)
                     };
+                    let attachment = |view| w::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations {
+                            load,
+                            store: w::StoreOp::Store,
+                        },
+                    };
+                    let attachments = [
+                        Some(attachment(view.as_ref().unwrap_or(target))),
+                        #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+                        velocity.as_ref().map(attachment),
+                    ];
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("post fullscreen"),
-                        color_attachments: &[Some(w::RenderPassColorAttachment {
-                            view: view.as_ref().unwrap_or(target),
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: w::Operations {
-                                load,
-                                store: w::StoreOp::Store,
-                            },
-                        })],
+                        color_attachments: &attachments
+                            [..1 + usize::from(attachments.get(1).is_some_and(Option::is_some))],
                         ..Default::default()
                     });
                     pass.set_pipeline(pipeline);
@@ -553,6 +585,8 @@ pub enum Step {
         pipeline: w::RenderPipeline,
         group: w::BindGroup,
         view: Option<w::TextureView>,
+        #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+        velocity: Option<w::TextureView>,
         add: bool,
     },
 }
@@ -567,6 +601,8 @@ impl Step {
             pipeline: pipeline.clone(),
             group,
             view: Some(view.clone()),
+            #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+            velocity: None,
             add,
         }
     }

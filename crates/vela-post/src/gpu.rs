@@ -110,6 +110,9 @@ impl PostProcessor {
             self.previous = None;
             Targets::new(device, topology)
         });
+        // Spatial-only frames retain exposure and camera data, but not poses.
+        // Do not synthesize valid camera-only velocities for moving objects.
+        let tracked = targets.topology.tracks_motion();
         if targets.topology != topology && !targets.reconfigure(device, topology) {
             self.previous = None;
         }
@@ -123,9 +126,10 @@ impl PostProcessor {
         });
         let (range, rebind) = objects
             .filter(|_| {
-                previous.is_some()
+                tracked
+                    && previous.is_some()
                     && inputs.velocity.is_none()
-                    && (topology.taa || topology.blur || topology.export_motion)
+                    && topology.tracks_motion()
             })
             .map_or(([0; 2], false), |motion| {
                 self.pipelines
@@ -136,6 +140,7 @@ impl PostProcessor {
             targets.plans = [[None, None], [None, None]];
         }
         let moving = topology.blur
+            && (tracked || inputs.velocity.is_some())
             && previous.is_some_and(|old| {
                 inputs.velocity.is_some()
                     || range[0] != 0
@@ -159,6 +164,10 @@ impl PostProcessor {
             self.frame_index,
         );
         uniform.motion_ids = range;
+        if !tracked && topology.export_motion {
+            // w=0 invalidates the first export without resetting adaptation.
+            uniform.previous_from_current = Mat4::ZERO.to_cols_array_2d();
+        }
         queue.write_buffer(&self.pipelines.uniform, 0, bytemuck::bytes_of(&uniform));
         if let Some(plan) = &targets.plans[index][slot] {
             plan.encode(&self.pipelines, encoder, inputs.target);

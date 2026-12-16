@@ -49,7 +49,7 @@ vec4 reproject(vec2 uv, float z) {
     return project_surface(uv,z);
 }
 
-#ifdef ENTRY_taa_fs
+#if defined(ENTRY_taa_fs) || defined(ENTRY_taa_velocity_fs)
 vec3 to_ycocg(vec3 c) {
     float rb = 0.5 * (c.r + c.b);
     return vec3(0.5*(rb+c.g), 0.5*(c.r-c.b), 0.5*(c.g-rb));
@@ -90,11 +90,9 @@ vec3 neighborhood(ivec2 pixel, vec3 center, out vec3 mean, out vec3 sigma) {
     return mix(center,aligned,0.45);
 }
 
-vec4 temporal_resolve(vec2 uv) {
+vec4 temporal_resolve(vec2 uv, float z, vec4 prev) {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    float z = texelFetch(depth_tex,pixel,0).r;
     vec3 center = texelFetch(source_tex,pixel,0).rgb;
-    vec4 prev = reproject(uv,z);
     if (f.clock.w == 0.0 || prev.w <= 0.0 || any(lessThan(prev.xyz,vec3(0.0))) ||
         any(greaterThanEqual(prev.xy,vec2(1.0))) || prev.z > 1.001) {
         return vec4(mix(center,source(uv+f.temporal.xy),0.45),z);

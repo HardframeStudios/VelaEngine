@@ -203,6 +203,58 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     m.budget.texture_bytes = 0;
     m.begin_frame(&mut pool);
     assert_eq!(m.update(&mut pool)?.texture_bytes, 0);
+    // A cut with no remaining bandwidth must not flush the outgoing view.
+    m.budget.texture_bytes = 96;
+    m.budget.upload_bytes_per_frame = 96;
+    m.eviction_limit = 1;
+    m.begin_frame(&mut pool);
+    m.request(image, 4, 1);
+    m.request(challenger, 4, 1);
+    assert_eq!(m.update(&mut pool)?.resident, 2);
+    let incoming = [
+        cache.decode(image_file(0, 9))?,
+        cache.decode(image_file(0, 10))?,
+    ];
+    for (used, evictions, pending) in [(96, 0, 2), (0, 1, 1), (0, 1, 0)] {
+        m.begin_frame(&mut pool);
+        m.stats.instance_uploaded = used;
+        for next in &incoming {
+            m.request_asset(next, 4, 100);
+        }
+        let stats = m.update(&mut pool)?;
+        assert_eq!((stats.evicted, stats.pending), (evictions, pending));
+        assert_eq!((stats.resident, stats.texture_bytes), (2, 96));
+        assert_eq!(stats.texture_uploaded, 48 * evictions as u64);
+    }
+    #[cfg(feature = "range-streaming")]
+    if vela::workers::global_pool().helper_count > 0 {
+        let path = std::env::temp_dir().join(format!("vela-cut-{}.vela", std::process::id()));
+        std::fs::write(&path, image_file(0, 11))?;
+        let disk = ranges::Source::index(&path, 40)?;
+        let generation = m.generation;
+        m.begin_frame(&mut pool);
+        m.request_asset(&disk, 4, 200);
+        let miss = m.update(&mut pool)?;
+        assert_eq!((miss.evicted, miss.resident, miss.pending), (0, 2, 1));
+        assert_eq!(m.generation, generation);
+        assert!(m.entries.values().all(|e| e.pending.is_none()));
+        let completion = m.pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        m.pages.tx.send(completion)?;
+        m.begin_frame(&mut pool);
+        m.request_asset(&disk, 4, 200);
+        let hit = m.update(&mut pool)?;
+        assert_eq!(
+            (hit.evicted, hit.resident, hit.texture_uploaded),
+            (1, 2, 48)
+        );
+        std::fs::remove_file(path)?;
+    }
+    // External budget cuts must be honored even above the turnover limit.
+    m.budget.texture_bytes = 0;
+    m.begin_frame(&mut pool);
+    let empty = m.update(&mut pool)?;
+    assert_eq!((empty.evicted, empty.texture_bytes), (2, 0));
+    m.budget.upload_bytes_per_frame = 48;
     // Exactly one full tail fits alongside the display cache, not an extra
     // preview. Neither a partial transfer nor an exhausted frame may unbind it.
     m.display_bytes = 16;

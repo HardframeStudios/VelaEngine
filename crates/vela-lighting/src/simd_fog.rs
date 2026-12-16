@@ -330,15 +330,8 @@ pub fn fast_exp2_slice(src: &[f32], dst: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA verified at runtime; `i + 8 <= n` verified.
-            unsafe {
-                use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
-                while i + 8 <= n {
-                    let v = _mm256_loadu_ps(src.as_ptr().add(i));
-                    _mm256_storeu_ps(dst.as_mut_ptr().add(i), x86::exp2_avx2(v));
-                    i += 8;
-                }
-            }
+            // SAFETY: AVX2+FMA verified at runtime.
+            i = unsafe { x86::exp2_slice_avx2(&src[..n], &mut dst[..n]) };
         }
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= n` verified.
         unsafe {
@@ -389,15 +382,8 @@ pub fn fast_erf_slice(src: &[f32], dst: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA checked at runtime; `i + 8 <= n` verified.
-            unsafe {
-                use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
-                while i + 8 <= n {
-                    let v = _mm256_loadu_ps(src.as_ptr().add(i));
-                    _mm256_storeu_ps(dst.as_mut_ptr().add(i), x86::erf_avx2(v));
-                    i += 8;
-                }
-            }
+            // SAFETY: AVX2+FMA checked at runtime.
+            i = unsafe { x86::erf_slice_avx2(&src[..n], &mut dst[..n]) };
         }
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= n`.
         unsafe {

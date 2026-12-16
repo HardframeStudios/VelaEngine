@@ -9,15 +9,16 @@ use core::arch::x86_64::{
     _mm_set1_ps, _mm_slli_epi32, _mm_srai_epi32, _mm_sub_epi32, _mm_sub_ps, _mm256_add_epi32,
     _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_blendv_ps, _mm256_castps_si256,
     _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_cvtps_epi32, _mm256_div_ps,
-    _mm256_fmadd_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_or_si256,
-    _mm256_round_ps, _mm256_rsqrt_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32,
-    _mm256_srai_epi32, _mm256_sub_epi32, _mm256_sub_ps,
+    _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps,
+    _mm256_or_si256, _mm256_round_ps, _mm256_rsqrt_ps, _mm256_set1_epi32, _mm256_set1_ps,
+    _mm256_slli_epi32, _mm256_srai_epi32, _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_ps,
 };
 
 /// 8-wide AVX2+FMA `2^x`.
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn exp2_avx2(x: __m256) -> __m256 {
     let min_x = _mm256_set1_ps(-126.0);
@@ -42,10 +43,44 @@ pub unsafe fn exp2_avx2(x: __m256) -> __m256 {
     _mm256_and_ps(valid, _mm256_mul_ps(p, pow2n))
 }
 
+/// [`exp2_avx2`] over the common prefix of two slices, eight floats per step.
+/// Returns how many floats it wrote: a multiple of eight. The loop sits inside
+/// the feature boundary so the kernel inlines into it; called per register from
+/// baseline code, each step is an opaque call with its vector passed in memory.
+///
+/// # Safety
+/// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn exp2_slice_avx2(src: &[f32], dst: &mut [f32]) -> usize {
+    let (src, _) = src.as_chunks::<8>();
+    let (dst, _) = dst.as_chunks_mut::<8>();
+    for (s, d) in src.iter().zip(dst.iter_mut()) {
+        // SAFETY: each chunk is eight readable or writable floats; unaligned access.
+        unsafe { _mm256_storeu_ps(d.as_mut_ptr(), exp2_avx2(_mm256_loadu_ps(s.as_ptr()))) };
+    }
+    8 * src.len().min(dst.len())
+}
+
+/// [`erf_avx2`] over the common prefix of two slices, as [`exp2_slice_avx2`].
+///
+/// # Safety
+/// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn erf_slice_avx2(src: &[f32], dst: &mut [f32]) -> usize {
+    let (src, _) = src.as_chunks::<8>();
+    let (dst, _) = dst.as_chunks_mut::<8>();
+    for (s, d) in src.iter().zip(dst.iter_mut()) {
+        // SAFETY: each chunk is eight readable or writable floats; unaligned access.
+        unsafe { _mm256_storeu_ps(d.as_mut_ptr(), erf_avx2(_mm256_loadu_ps(s.as_ptr()))) };
+    }
+    8 * src.len().min(dst.len())
+}
+
 /// 8-wide AVX2+FMA `e^x` using Cody-Waite + Cephes degree-7 FMA.
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn exp_avx2(x: __m256) -> __m256 {
     let min_x = _mm256_set1_ps(-87.336_55);
@@ -85,6 +120,7 @@ pub unsafe fn exp_avx2(x: __m256) -> __m256 {
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn log2_avx2(x: __m256) -> __m256 {
     let xs = _mm256_max_ps(x, _mm256_set1_ps(f32::MIN_POSITIVE));
@@ -110,6 +146,7 @@ pub unsafe fn log2_avx2(x: __m256) -> __m256 {
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn rsqrt_avx2(x: __m256) -> __m256 {
     let xs = _mm256_max_ps(x, _mm256_set1_ps(f32::MIN_POSITIVE));
@@ -125,6 +162,7 @@ pub unsafe fn rsqrt_avx2(x: __m256) -> __m256 {
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn erf_avx2(x: __m256) -> __m256 {
     let sign_mask = _mm256_set1_ps(-0.0);
@@ -149,6 +187,7 @@ pub unsafe fn erf_avx2(x: __m256) -> __m256 {
 ///
 /// # Safety
 /// Caller must ensure `avx2` and `fma` CPU features are enabled.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn phi1_neg_avx2(u: __m256) -> __m256 {
     let abs_u = _mm256_and_ps(u, _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF)));

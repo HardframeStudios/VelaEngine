@@ -516,22 +516,32 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     }
     let mut dst_s = vec![0.0f32; n_tr];
     let mut dst_v = vec![0.0f32; n_tr];
-    let t0 = Instant::now();
-    for i in 0..n_tr {
-        dst_s[i] = src[i].exp2() + erf_scalar(src[i]);
-    }
-    black_box(&dst_s);
-    let tr_scalar_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
     let mut tmp = vec![0.0f32; n_tr];
-    let t1 = Instant::now();
-    fast_exp2_slice(&src, &mut tmp);
-    fast_erf_slice(&src, &mut dst_v);
-    for i in 0..n_tr {
-        dst_v[i] += tmp[i];
-    }
-    black_box(&dst_v);
-    let tr_simd_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    // Best of five for each side: the first pass over a fresh buffer also
+    // measures its page faults, and one preempted run must not decide.
+    let best_of = |run: &mut dyn FnMut()| {
+        (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                run();
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let tr_scalar_ms = best_of(&mut || {
+        for (out, &x) in dst_s.iter_mut().zip(&src) {
+            *out = x.exp2() + erf_scalar(x);
+        }
+        black_box(&dst_s);
+    });
+    let tr_simd_ms = best_of(&mut || {
+        fast_exp2_slice(&src, &mut tmp);
+        fast_erf_slice(&src, &mut dst_v);
+        for (out, &e) in dst_v.iter_mut().zip(&tmp) {
+            *out += e;
+        }
+        black_box(&dst_v);
+    });
 
     // 2. 1280x720 (921,600 rays) dual-layer height fog + Jendersie & d'Eon (2023) Mie phase.
     let n_rays = 1280 * 720;

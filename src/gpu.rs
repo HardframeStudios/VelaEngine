@@ -6,7 +6,12 @@ use crate::{
 };
 use glam::Vec3;
 use std::ops::Range;
+#[cfg(feature = "pipeline-cache")]
+pub use vela_shader::cache::PipelineLibrary;
 pub use wgpu;
+#[cfg(all(feature = "pipeline-cache", any(feature = "hdr", feature = "csm")))]
+#[path = "gpu_warmup.rs"]
+pub mod warmup;
 use wgpu as w;
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;

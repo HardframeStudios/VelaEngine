@@ -12,15 +12,31 @@ pub fn compress(
     size: u32,
     samples: u32,
 ) -> Result<TextureData> {
+    compress_profile(vela::asset::Profile::Bc, pixels, extent, size, samples)
+}
+pub fn compress_profile(
+    profile: vela::asset::Profile,
+    pixels: &[[f32; 3]],
+    extent: [u32; 2],
+    size: u32,
+    samples: u32,
+) -> Result<TextureData> {
     ensure!(size >= 4, "BC6H cube sides must be at least four texels");
     let probe = Probe::bake(pixels, extent, size, samples)
         .context("invalid panorama, face size or sample count")?;
     let header = ImageHeader {
-        slot: Slot::Environment as u32,
+        slot: Slot::Environment as u32 | ((profile as u32) << 8),
         width: size,
         height: size,
         layers: 6,
     };
+    if profile != vela::asset::Profile::Bc {
+        return Ok(TextureData {
+            header,
+            diffuse: Some(probe.diffuse),
+            bytes: bytemuck::cast_slice(&probe.texels).to_vec(),
+        });
+    }
     let settings = Settings::new(Format::Bc6hUf16, Effort::Fast);
     let mut bytes = vec![0; crate::chain_size(header)?];
     let mut src = probe.texels.as_slice();

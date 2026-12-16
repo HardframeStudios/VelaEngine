@@ -6,6 +6,7 @@ publish = false
 description = "Vela GLSL and TSL shader compiler, common binding/layout contract, and WGSL emitter"
 
 [features]
+pipeline-cache = ["wgpu"]
 default = []
 glsl = ["dep:naga"]
 wgpu = ["dep:wgpu"]

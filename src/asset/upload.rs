@@ -7,11 +7,26 @@ impl ImageHeader {
     /// A suffix is a real smaller allocation, not a sampler LOD restriction.
     /// A BC mip whose logical dimensions aren't block-aligned cannot be a base.
     pub fn layout(self, first: u32) -> Result<TextureLayout, TextureError> {
-        let format = match Slot::semantic(self.slot as usize).ok_or(TextureError::InvalidSize)? {
-            Slot::Base | Slot::Emissive => F::Bc7RgbaUnormSrgb,
-            Slot::Normal => F::Bc5RgUnorm,
-            Slot::Orm => F::Bc7RgbaUnorm,
-            Slot::Environment => F::Bc6hRgbUfloat,
+        let slot = Slot::semantic(self.binding()).ok_or(TextureError::InvalidSize)?;
+        let srgb = matches!(slot, Slot::Base | Slot::Emissive);
+        let format = match self.profile().ok_or(TextureError::InvalidSize)? {
+            Profile::Bc => match slot {
+                Slot::Base | Slot::Emissive => F::Bc7RgbaUnormSrgb,
+                Slot::Normal => F::Bc5RgUnorm,
+                Slot::Orm => F::Bc7RgbaUnorm,
+                Slot::Environment => F::Bc6hRgbUfloat,
+            },
+            _ if slot == Slot::Environment => F::Rgba16Float,
+            Profile::Etc2 if srgb => F::Etc2Rgba8UnormSrgb,
+            Profile::Etc2 => F::Etc2Rgba8Unorm,
+            Profile::Astc => F::Astc {
+                block: w::AstcBlock::B4x4,
+                channel: if srgb {
+                    w::AstcChannel::UnormSrgb
+                } else {
+                    w::AstcChannel::Unorm
+                },
+            },
         };
         if first >= self.mip_count() {
             return Err(TextureError::InvalidMipCount);

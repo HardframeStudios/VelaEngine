@@ -36,7 +36,25 @@ pub fn draw_whole_indirect(
     pass.set_vertex_buffer(0, buffers.vertices.slice(..));
     pass.set_vertex_buffer(1, rows.slice(..));
     pass.set_index_buffer(buffers.indices.slice(..), w::IndexFormat::Uint32);
-    pass.multi_draw_indexed_indirect(draws, 0, whole.active_batches);
+    let count = whole.active_batches;
+    #[cfg(feature = "gpu-driven")]
+    {
+        let offset = u64::from(count) * 20;
+        if whole.counted {
+            pass.multi_draw_indexed_indirect_count(
+                draws,
+                offset,
+                &whole.ctrl_buf,
+                28 + 4 * u64::from(late),
+                count,
+            );
+        } else {
+            // Backends without indirect count consume a reset, zero-instance tail.
+            pass.multi_draw_indexed_indirect(draws, offset, count);
+        }
+    }
+    #[cfg(not(feature = "gpu-driven"))]
+    pass.multi_draw_indexed_indirect(draws, 0, count);
 }
 
 /// Flags describing which GPU-driven culling paths run for the current frame.

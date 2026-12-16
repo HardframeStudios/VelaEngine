@@ -228,7 +228,7 @@ pub fn cluster_compact_contract() -> ShaderContract {
 
 /// Contract for `src/shaders/instance_cull.glsl` (whole-instance batched GPU Hi-Z occlusion).
 pub fn instance_cull_contract() -> ShaderContract {
-    ShaderContract::new("instance_cull")
+    let contract = ShaderContract::new("instance_cull")
         .uniform(0, 0, "params", StageMask::COMPUTE, Some(192))
         .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
         .storage_ro(0, 2, "batches", StageMask::COMPUTE, Some(64))
@@ -242,7 +242,10 @@ pub fn instance_cull_contract() -> ShaderContract {
         .compute_entry("reset_inst_draws", [64, 1, 1])
         .compute_entry("cull_instances_early", [64, 1, 1])
         .compute_entry("prepare_inst_late", [1, 1, 1])
-        .compute_entry("cull_instances_late", [64, 1, 1])
+        .compute_entry("cull_instances_late", [64, 1, 1]);
+    #[cfg(feature = "gpu-driven")]
+    let contract = contract.compute_entry("compact_inst_draws", [64, 1, 1]);
+    contract
 }
 
 /// Contract for `src/shaders/shadow_depth.glsl` (CSM depth & LOD-dithered coverage passes).

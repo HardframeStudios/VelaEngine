@@ -13,7 +13,8 @@ use super::prepare::{
 };
 
 pub const CTRL_BYTES: u64 = 48 * 4;
-pub const INST_CTRL_BYTES: u64 = 8 * 4;
+pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 36 } else { 32 };
+pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
 pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
@@ -75,7 +76,7 @@ pub struct InstCullParams {
 pub struct GpuWholeBatch {
     /// `[first_index, index_count, base_vertex, first_instance]`
     pub draw_base: [u32; 4],
-    /// `[instance_count, prefix_end, 0, 0]`
+    /// `[instance_count, prefix_end, material_id, 0]`
     pub count_prefix: [u32; 4],
     pub local_center: [f32; 4],
     pub local_half: [f32; 4],
@@ -657,6 +658,8 @@ impl ClusterSlotBuffers {
 
 /// Reusable GPU buffers and cached bind groups for whole-instance batched occlusion.
 pub struct WholeInstSlotBuffers {
+    #[cfg(feature = "gpu-driven")]
+    pub counted: bool,
     pub batches_buf: w::Buffer,
     pub batches_cap: u32,
     pub early_draws: w::Buffer,
@@ -723,15 +726,19 @@ impl WholeInstSlotBuffers {
                 u64::from(init_b) * size_of::<GpuWholeBatch>() as u64,
                 w::BufferUsages::COPY_DST,
             ),
+            #[cfg(feature = "gpu-driven")]
+            counted: device
+                .features()
+                .contains(w::Features::MULTI_DRAW_INDIRECT_COUNT),
             batches_cap: init_b,
             early_draws: storage(
                 "vela whole draws early",
-                u64::from(init_b) * 20,
+                u64::from(init_b) * DRAW_BYTES,
                 w::BufferUsages::INDIRECT,
             ),
             late_draws: storage(
                 "vela whole draws late",
-                u64::from(init_b) * 20,
+                u64::from(init_b) * DRAW_BYTES,
                 w::BufferUsages::INDIRECT,
             ),
             early_rows: storage(
@@ -779,13 +786,13 @@ impl WholeInstSlotBuffers {
             });
             self.early_draws = device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela whole draws early"),
-                size: u64::from(self.batches_cap) * 20,
+                size: u64::from(self.batches_cap) * DRAW_BYTES,
                 usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
             self.late_draws = device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela whole draws late"),
-                size: u64::from(self.batches_cap) * 20,
+                size: u64::from(self.batches_cap) * DRAW_BYTES,
                 usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             });
@@ -881,7 +888,7 @@ pub fn make_compute(
         module,
         entry_point: Some(entry),
         compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -918,7 +925,7 @@ pub fn create_lit_pipeline_virtual(
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -957,7 +964,7 @@ pub fn create_prepass_pipeline_virtual(
             ],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -987,6 +994,6 @@ pub fn create_shadow_pipeline_virtual(
         multisample: Default::default(),
         fragment: Some(crate::gpu_layouts::shadow_coverage(shader)),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }

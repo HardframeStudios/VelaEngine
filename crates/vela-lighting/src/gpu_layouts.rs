@@ -592,7 +592,7 @@ pub fn create_lit_pipeline(
             })],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -643,7 +643,7 @@ pub fn shadow_depth_pipeline(
         multisample: Default::default(),
         fragment: masked.then(|| shadow_coverage(shader)),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -683,7 +683,7 @@ pub fn create_prepass_pipeline(
             ],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -789,7 +789,7 @@ pub fn create_resolve_pipeline(
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 
@@ -990,6 +990,6 @@ pub fn create_compute_pipeline(
         module: shader,
         entry_point: Some(entry),
         compilation_options: FAST_PIPELINE_OPTIONS,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }

@@ -10,6 +10,8 @@ pub mod gltf;
 #[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
+#[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
+pub mod mobile;
 
 pub struct TextureData {
     pub header: ImageHeader,
@@ -24,6 +26,7 @@ pub fn chain_size(h: ImageHeader) -> Result<usize> {
 }
 #[derive(Default)]
 pub struct Bake {
+    pub profile: Profile,
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, String)>,
@@ -32,6 +35,17 @@ pub struct Bake {
 
 impl Bake {
     pub fn open(path: &Path, size: u32, samples: u32) -> Result<Self> {
+        Self::open_profile(path, size, samples, Profile::Bc)
+    }
+    pub fn open_profile(path: &Path, size: u32, samples: u32, profile: Profile) -> Result<Self> {
+        ensure!(
+            match profile {
+                Profile::Bc => true,
+                Profile::Astc => cfg!(feature = "profile-astc"),
+                Profile::Etc2 => cfg!(feature = "profile-etc2"),
+            },
+            "baking profile not enabled: {profile:?}"
+        );
         let extension = path
             .extension()
             .and_then(|e| e.to_str())
@@ -39,18 +53,24 @@ impl Bake {
             .to_ascii_lowercase();
         match extension.as_str() {
             #[cfg(feature = "obj")]
-            "obj" => Self::obj(&std::fs::read(path)?),
+            "obj" => Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b }),
             #[cfg(feature = "gltf")]
-            "gltf" | "glb" => gltf::import(&std::fs::read(path)?, path.parent()),
+            "gltf" | "glb" => gltf::import_profile(&std::fs::read(path)?, path.parent(), profile),
             #[cfg(feature = "png")]
             "png" => {
-                let mut result = Self::default();
+                let mut result = Self {
+                    profile,
+                    ..Self::default()
+                };
                 result.base_map(path)?;
                 Ok(result)
             }
             #[cfg(feature = "hdr")]
             "hdr" => {
-                let mut result = Self::default();
+                let mut result = Self {
+                    profile,
+                    ..Self::default()
+                };
                 result.environment(path, size, samples)?;
                 Ok(result)
             }
@@ -87,7 +107,8 @@ impl Bake {
     #[cfg(feature = "png")]
     pub fn base_map(&mut self, path: &Path) -> Result<()> {
         let image = image::open(path)?.into_rgba8();
-        self.textures[Slot::Base as usize] = Some(maps::compress(Slot::Base, &[image])?);
+        self.textures[Slot::Base as usize] =
+            Some(maps::compress_profile(Slot::Base, &[image], self.profile)?);
         if let Some(extra) = self.textures.get_mut(5) {
             *extra = None;
         }
@@ -104,7 +125,8 @@ impl Bake {
     pub fn environment(&mut self, path: &Path, size: u32, samples: u32) -> Result<()> {
         let rgb = image::open(path)?.into_rgb32f();
         let pixels = rgb.as_raw().as_chunks::<3>().0;
-        self.textures[Slot::Environment as usize] = Some(environment::compress(
+        self.textures[Slot::Environment as usize] = Some(environment::compress_profile(
+            self.profile,
             pixels,
             [rgb.width(), rgb.height()],
             size,
@@ -128,7 +150,9 @@ impl Bake {
         );
         let header = Header {
             magic: MAGIC,
-            version: if self.textures[5..].iter().any(Option::is_some) {
+            version: if self.textures.iter().flatten().any(|t| t.header.slot >= 256) {
+                PROFILE_VERSION
+            } else if self.textures[5..].iter().any(Option::is_some) {
                 BUCKET_VERSION
             } else {
                 VERSION

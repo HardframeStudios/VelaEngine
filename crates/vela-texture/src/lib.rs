@@ -22,6 +22,7 @@ pub use container::Ktx2;
 
 #[derive(Debug)]
 pub enum TextureError {
+    Read(std::io::ErrorKind),
     InvalidSize,
     InvalidMipCount,
     UnalignedBase,

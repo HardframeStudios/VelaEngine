@@ -25,7 +25,15 @@ asset-cache = ["asset"]
 async-asset = ["asset-cache"]
 texture-buckets = ["asset", "vela-texture?/buckets", "vela-lighting?/buckets"]
 texture-streaming = ["asset-cache", "textures"]
-resource-streaming = ["async-asset", "texture-buckets", "texture-streaming"]
+range-streaming = ["async-asset", "texture-streaming"]
+visibility-streaming = ["texture-streaming", "pbr"]
+resource-streaming = ["range-streaming", "texture-buckets", "visibility-streaming"]
+pipeline-cache = ["gpu", "vela-shader/pipeline-cache"]
+gpu-driven = ["advanced-lighting", "vela-lighting/gpu-driven"]
+streaming-demo = ["resource-streaming", "gpu-driven", "pipeline-cache", "profile-bc", "textured-geometry", "vela-texture/copy-source"]
+profile-bc = ["asset", "texture-bc5", "texture-bc6h", "texture-bc7"]
+profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
+profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
 diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
 glsl = ["vela-shader/glsl"]
@@ -101,6 +109,10 @@ pollster = "0.4"
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 winit = { version = "0.30.13", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[[example]]
+name = "large_world"
+required-features = ["devtools", "streaming-demo"]
 
 [[example]]
 name = "baked"

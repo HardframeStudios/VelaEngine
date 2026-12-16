@@ -18,7 +18,11 @@ pub fn main() -> Result<()> {
     let path = args.next().context("expected a .vela file")?;
     let output = args.next().unwrap_or_else(|| "preview.png".into());
     #[cfg(feature = "resource-streaming")]
-    let handle = vela::asset::loader::AssetLoader::default().request(path)?;
+    let handle = vela::asset::loader::AssetLoader {
+        metadata_budget: Some(256 << 20),
+        ..Default::default()
+    }
+    .request(path)?;
     #[cfg(not(feature = "resource-streaming"))]
     let bytes = std::fs::read(path)?;
     #[cfg(not(feature = "resource-streaming"))]
@@ -41,7 +45,14 @@ pub fn main() -> Result<()> {
         usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
+    #[cfg(not(feature = "pipeline-cache"))]
     let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    #[cfg(feature = "pipeline-cache")]
+    let mut pipe = gpu::PipelineLibrary::new(&device).scope(|| {
+        let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+        pipe.prewarm(false);
+        pipe
+    });
     // Only this one-shot capture waits after GPU setup. Interactive frames
     // poll handle.get() and continue rendering their current scene.
     #[cfg(feature = "resource-streaming")]
@@ -54,7 +65,7 @@ pub fn main() -> Result<()> {
             budget.upload_bytes_per_frame = upload.parse()?;
             anyhow::ensure!(
                 budget.upload_bytes_per_frame >= 16,
-                "need at least one BC block per frame"
+                "need at least one compressed block per frame"
             );
         }
         if let Some(textures) = args.next() {
@@ -62,22 +73,6 @@ pub fn main() -> Result<()> {
         }
         ResidencyManager::new(&device, &queue, budget)
     };
-    #[cfg(feature = "resource-streaming")]
-    loop {
-        let ready = {
-            let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-            manager.begin_frame(&mut gpu.pool);
-            let ready = manager.prepare_geometry(&mut gpu.pool, asset)?;
-            manager.request_asset(asset, width, 1);
-            let stats = manager.update(&mut gpu.pool)?;
-            println!("frame {}: {stats:?}", manager.frame);
-            ready
-        };
-        if ready {
-            break;
-        }
-        queue.submit([]);
-    }
     let mut scene = Scene::new();
     asset.instantiate(&mut scene)?;
     if scene.iter::<Mesh>().next().is_none() {
@@ -113,10 +108,23 @@ pub fn main() -> Result<()> {
         asset.upload_environment(&mut pipe.renderer, &queue)?;
     }
     let view = target.create_view(&Default::default());
+    pipe.capture_view(&mut scene, camera, &view)?;
     #[cfg(feature = "resource-streaming")]
     let mut bound = None;
     #[cfg(feature = "resource-streaming")]
     loop {
+        let ready = {
+            let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
+            manager.begin_frame(&mut gpu.pool);
+            let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?;
+            let stats = manager.update(&mut gpu.pool)?;
+            println!("frame {}: {stats:?}", manager.frame);
+            ready
+        };
+        if !ready {
+            queue.submit([]);
+            continue;
+        }
         if bound != Some(manager.generation) {
             if !asset.materials.is_empty() {
                 pipe.set_materials(manager.materials(asset)?)?;
@@ -132,14 +140,9 @@ pub fn main() -> Result<()> {
         if manager.stats.pending == 0 {
             break;
         }
-        pipe.render(&queue, &mut scene, camera, &view)?;
-        let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-        manager.begin_frame(&mut gpu.pool);
-        manager.request_asset(asset, width, 1);
-        let stats = manager.update(&mut gpu.pool)?;
-        println!("frame {}: {stats:?}", manager.frame);
+        pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
     }
-    pipe.render(&queue, &mut scene, camera, &view)?;
+    pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
     let mut frame =
         devtools::Probe::default().capture_scene(&scene, Time::default(), camera, &pipe.list)?;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);

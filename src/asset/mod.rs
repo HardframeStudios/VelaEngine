@@ -1,4 +1,4 @@
-//! VELA v1: little-endian, padding-free POD records, then tightly packed BC mips.
+//! VELA: little-endian POD records and tightly packed mips. V1/V2 use BC; V3 tags the codec.
 //! All references are one-based (zero means absent). Nodes are parent-first.
 //! Meshlets carry the topology once; the indexed draw fallback is expanded on read.
 use crate::{
@@ -12,14 +12,29 @@ use glam::{Quat, Vec3};
 pub mod cache;
 #[cfg(feature = "async-asset")]
 pub mod loader;
+#[cfg(feature = "range-streaming")]
+pub mod ranges;
 pub mod read;
 #[cfg(feature = "texture-streaming")]
 pub mod residency;
 #[cfg(feature = "textures")]
 pub mod upload;
+#[cfg(feature = "visibility-streaming")]
+pub mod visibility;
 
 pub const MAGIC: [u8; 4] = *b"VELA";
 pub const VERSION: u32 = 1;
+/// V3 packs the profile above the low eight slot bits; legacy files imply BC.
+pub const PROFILE_VERSION: u32 = 3;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Profile {
+    #[default]
+    Bc,
+    Astc,
+    Etc2,
+}
+
 /// V2 adds a second independent resolution array per material semantic.
 /// Slots 5..9 correspond to slots 0..4. Bit 29 selects that array in a map ID.
 pub const BUCKET_VERSION: u32 = 2;
@@ -154,6 +169,25 @@ pub struct ImageHeader {
     pub layers: u32,
 }
 impl ImageHeader {
+    pub fn binding(self) -> usize {
+        (self.slot & 255) as usize
+    }
+    pub fn profile(self) -> Option<Profile> {
+        match self.slot >> 8 {
+            0 => Some(Profile::Bc),
+            1 => Some(Profile::Astc),
+            2 => Some(Profile::Etc2),
+            _ => None,
+        }
+    }
+    /// Mobile profiles store HDR cubes as RGBA16F; all material codecs are 16 B per 4×4 block.
+    pub fn block(self) -> (u32, usize) {
+        if self.binding() == Slot::Environment as usize && self.profile() != Some(Profile::Bc) {
+            (1, 8)
+        } else {
+            (4, 16)
+        }
+    }
     pub fn mip_count(self) -> u32 {
         self.width
             .max(self.height)
@@ -161,11 +195,12 @@ impl ImageHeader {
             .map_or(0, |n| n + 1)
     }
     pub fn level_bytes(self, mip: u32) -> Option<usize> {
-        let blocks = |n: u32| Some(n.checked_shr(mip)?.max(1).div_ceil(4) as usize);
+        let (side, bytes) = self.block();
+        let blocks = |n: u32| Some(n.checked_shr(mip)?.max(1).div_ceil(side) as usize);
         blocks(self.width)?
             .checked_mul(blocks(self.height)?)?
             .checked_mul(self.layers as usize)?
-            .checked_mul(16)
+            .checked_mul(bytes)
     }
 }
 
@@ -181,7 +216,7 @@ pub struct AssetData<N, I> {
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, N)>,
     pub images: [Option<I>; IMAGE_SLOTS],
-    /// Preconvolved SH, present with the BC6H environment only.
+    /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }
 impl<N: AsRef<str>, I> AssetData<N, I> {

@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [features]
+profile-astc = ["png"]
+profile-etc2 = ["png"]
+profile-bc = ["png", "hdr"]
 default = ["devtools", "obj", "gltf", "hdr", "png"]
 devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]

@@ -50,7 +50,7 @@ pub struct Tail {
 }
 
 impl SharedImage {
-    /// Pick the largest valid BC suffix within the requested footprint, or
+    /// Pick the largest valid texture suffix within the requested footprint, or
     /// the smallest representable one if even that exceeds the footprint.
     pub fn tail(&self, side: u32, budget: u64, limit: u32) -> Option<Tail> {
         let mut best = None;
@@ -63,7 +63,8 @@ impl SharedImage {
             if bytes > budget || w.max(h) > limit || (best.is_some() && w.max(h) > side) {
                 break;
             }
-            if w >= 4 && h >= 4 && (w | h).is_multiple_of(4) {
+            let (block, _) = self.header.block();
+            if w >= block && h >= block && (w | h).is_multiple_of(block) {
                 best = Some(Tail { first, bytes });
             }
         }
@@ -85,22 +86,61 @@ pub struct Upload {
 
 impl Upload {
     /// Write complete levels when possible, otherwise split at layer, row
-    /// or individual BC block boundaries. Never expose a partially filled view.
+    /// or individual block boundaries. Never expose a partially filled view.
     pub fn advance(
         &mut self,
         source: &SharedImage,
         queue: &w::Queue,
         remaining: &mut u64,
+        #[cfg(feature = "range-streaming")] pages: &mut super::ranges::PageCache,
     ) -> Result<bool, TextureError> {
-        while *remaining >= 16 {
+        let (block, bytes) = source.header.block();
+        while *remaining >= bytes as u64 {
             let level = self.layout.level(self.mip)?;
             let mip = self.allocation.tail.first + self.mip;
-            let data = source
-                .level(mip as usize)
+            let range = source
+                .levels
+                .get(mip as usize)
                 .ok_or(TextureError::InvalidMipCount)?;
-            level.check(data.len() as u64)?;
+            level.check(range.len() as u64)?;
+            if self.offset >= range.len() || !self.offset.is_multiple_of(bytes) {
+                return Err(TextureError::InvalidSize);
+            }
+            let memory = source
+                .level(mip as usize)
+                .and_then(|v| v.get(self.offset..));
+            #[cfg(feature = "range-streaming")]
+            let memory = if let Some(file) = &source.disk {
+                // Combine the small, contiguous suffix into one read. Never read a
+                // larger mip than requested; a partial page can also split a row.
+                let first = source
+                    .levels
+                    .get(self.allocation.tail.first as usize)
+                    .ok_or(TextureError::InvalidMipCount)?
+                    .start;
+                let end = source
+                    .levels
+                    .last()
+                    .ok_or(TextureError::InvalidMipCount)?
+                    .end;
+                let relative = range
+                    .start
+                    .checked_sub(first)
+                    .and_then(|n| n.checked_add(self.offset))
+                    .ok_or(TextureError::InvalidSize)?;
+                let Some(data) = pages
+                    .window(file, first..end, relative)
+                    .map_err(|e| TextureError::Read(e.kind()))?
+                else {
+                    return Ok(false);
+                };
+                Some(&data[..data.len().min(range.len() - self.offset)])
+            } else {
+                memory
+            };
+            let data = memory.ok_or(TextureError::InvalidMipCount)?;
             let texture = &self.allocation.texture;
-            if self.offset == 0 && data.len() as u64 <= *remaining {
+            if self.offset == 0 && data.len() == range.len() && data.len() as u64 <= *remaining {
                 texture.write(queue, level, data);
                 *remaining -= data.len() as u64;
             } else {
@@ -109,7 +149,10 @@ impl Upload {
                 let x = self.offset % pitch;
                 let y = self.offset / pitch % rows;
                 let z = self.offset / pitch / rows;
-                let available = (*remaining & !15).min(data.len() as u64) as usize;
+                let available = (*remaining).min(data.len() as u64) as usize / bytes * bytes;
+                if available == 0 {
+                    return Err(TextureError::InvalidSize);
+                }
                 let width = available.min(pitch - x);
                 let height = if width == pitch {
                     (available / pitch).min(rows - y)
@@ -121,27 +164,27 @@ impl Upload {
                     w::TexelCopyTextureInfo {
                         mip_level: self.mip,
                         origin: w::Origin3d {
-                            x: (x / 16 * 4) as u32,
-                            y: y as u32 * 4,
+                            x: (x / bytes * block as usize) as u32,
+                            y: y as u32 * block,
                             z: z as u32,
                         },
                         ..texture.texture.as_image_copy()
                     },
-                    &data[self.offset..self.offset + len],
+                    &data[..len],
                     w::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(width as u32),
                         rows_per_image: Some(height as u32),
                     },
                     w::Extent3d {
-                        width: (width / 16 * 4) as u32,
-                        height: height as u32 * 4,
+                        width: (width / bytes * block as usize) as u32,
+                        height: height as u32 * block,
                         depth_or_array_layers: 1,
                     },
                 );
                 *remaining -= len as u64;
                 self.offset += len;
-                if self.offset < data.len() {
+                if self.offset < range.len() {
                     continue;
                 }
                 self.offset = 0;
@@ -174,10 +217,14 @@ pub struct ResidencyManager {
     pub stats: ResourceStats,
     pub entries: HashMap<usize, Entry>,
     pub order: Vec<usize>,
+    #[cfg(feature = "range-streaming")]
+    pub refinements: Vec<usize>,
     pub frame: u64,
     pub generation: u64,
     pub sequence: u64,
     pub flat_bytes: u64,
+    #[cfg(feature = "range-streaming")]
+    pub pages: super::ranges::PageCache,
     #[cfg(feature = "pbr")]
     pub fallback: Option<Texture>,
 }
@@ -191,10 +238,14 @@ impl ResidencyManager {
             stats: ResourceStats::default(),
             entries: HashMap::with_capacity(32),
             order: Vec::with_capacity(32),
+            #[cfg(feature = "range-streaming")]
+            refinements: Vec::with_capacity(32),
             frame: 0,
             generation: 0,
             sequence: 0,
             flat_bytes: 0,
+            #[cfg(feature = "range-streaming")]
+            pages: super::ranges::PageCache::new(32 << 20),
             #[cfg(feature = "pbr")]
             fallback: None,
         }
@@ -202,6 +253,8 @@ impl ResidencyManager {
 
     pub fn begin_frame(&mut self, pool: &mut GeometryPool) {
         self.frame += 1;
+        #[cfg(feature = "range-streaming")]
+        self.pages.poll();
         self.stats = ResourceStats::default();
         pool.release_dead();
         pool.strict_budget = true;
@@ -248,6 +301,14 @@ impl ResidencyManager {
         pool: &mut GeometryPool,
         asset: &CachedAsset,
     ) -> Result<bool, BufferTooLarge> {
+        self.prepare_meshes(pool, &asset.geometries)
+    }
+    /// Upload only the LOD cuts selected by the existing visibility pass.
+    pub fn prepare_meshes<'a>(
+        &mut self,
+        pool: &mut GeometryPool,
+        meshes: impl IntoIterator<Item = &'a crate::geometry::Geometry>,
+    ) -> Result<bool, BufferTooLarge> {
         if pool.uvs.is_none() {
             let backfill = pool
                 .slots
@@ -264,7 +325,7 @@ impl ResidencyManager {
             pool.enable_uvs(&self.device, &self.queue);
             self.stats.geometry_uploaded += backfill;
         }
-        for g in &asset.geometries {
+        for g in meshes {
             if pool.slot(g.key()).is_some_and(|s| s.index_count != 0) {
                 continue;
             }
@@ -392,17 +453,21 @@ impl ResidencyManager {
                 }
             }
         }
+        // Reserve space for existing disk previews during asynchronous upgrades.
+        #[cfg(feature = "range-streaming")]
+        let mut headroom = 0;
         for key in hot {
             if let Some(e) = self.entries.get_mut(key)
                 && let Some(minimum) = e.target
             {
                 let available = free + minimum.bytes;
                 let desired = e.source.tail(e.side, available, limit).unwrap_or(minimum);
-                // Publish a small preview first on multi-frame uploads.
-                let target = if e.active.is_none()
-                    && e.pending.is_none()
-                    && desired.bytes > self.budget.upload_bytes_per_frame
-                {
+                // Publish previews before detail on multi-frame transfers. A disk
+                // miss always costs at least one frame, even for a small upload.
+                let progressive = desired.bytes > self.budget.upload_bytes_per_frame;
+                #[cfg(feature = "range-streaming")]
+                let progressive = progressive || e.source.disk.is_some();
+                let target = if e.active.is_none() && e.pending.is_none() && progressive {
                     minimum
                 } else if let Some(p) = &e.pending
                     && p.allocation.tail.bytes <= desired.bytes
@@ -413,6 +478,15 @@ impl ResidencyManager {
                 };
                 e.preview = target != desired;
                 free = available - desired.bytes;
+                #[cfg(feature = "range-streaming")]
+                if e.source.disk.is_some()
+                    && target != minimum
+                    && e.active.as_ref().is_some_and(|a| a.tail == minimum)
+                    && free >= minimum.bytes
+                {
+                    free -= minimum.bytes;
+                    headroom += minimum.bytes;
+                }
                 e.target = Some(target);
             }
         }
@@ -428,6 +502,10 @@ impl ResidencyManager {
                     free -= t.bytes;
                 }
             }
+        }
+        #[cfg(feature = "range-streaming")]
+        {
+            free += headroom;
         }
         // Reserve replacement headroom before any new allocation. If tight,
         // unbind the old version first and use scalar factors until complete.
@@ -464,6 +542,25 @@ impl ResidencyManager {
             .upload_bytes_per_frame
             .saturating_sub(self.stats.geometry_uploaded);
         let mut remaining = budget;
+        // Let first-time disk previews claim worker slots before refinements.
+        #[cfg(feature = "range-streaming")]
+        if self
+            .order
+            .iter()
+            .any(|key| self.entries[key].preview && self.entries[key].source.disk.is_some())
+        {
+            self.refinements.clear();
+            self.refinements.reserve(self.order.len());
+            self.order.retain(|key| {
+                let e = &self.entries[key];
+                let refine = e.active.is_some() && e.source.disk.is_some();
+                if refine {
+                    self.refinements.push(*key);
+                }
+                !refine
+            });
+            self.order.append(&mut self.refinements);
+        }
         for key in &self.order {
             let Some(e) = self.entries.get_mut(key) else {
                 continue;
@@ -473,7 +570,7 @@ impl ResidencyManager {
             };
             if e.active.as_ref().is_some_and(|a| a.tail == tail) {
                 self.stats.cache_hits += usize::from(e.last_seen == self.frame);
-            } else if remaining >= 16 {
+            } else if remaining >= e.source.header.block().1 as u64 {
                 if e.pending.is_none() {
                     let layout = e.source.header.layout(tail.first)?;
                     let texture = Texture::allocate(&self.device, layout)?;
@@ -485,7 +582,13 @@ impl ResidencyManager {
                     });
                 }
                 if let Some(upload) = &mut e.pending
-                    && upload.advance(&e.source, &self.queue, &mut remaining)?
+                    && upload.advance(
+                        &e.source,
+                        &self.queue,
+                        &mut remaining,
+                        #[cfg(feature = "range-streaming")]
+                        &mut self.pages,
+                    )?
                 {
                     e.active = e.pending.take().map(|p| p.allocation);
                     self.generation += 1;

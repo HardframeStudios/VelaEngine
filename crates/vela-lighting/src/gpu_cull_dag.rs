@@ -572,8 +572,17 @@ impl GpuClusterCuller {
                     } else {
                         [0; 8]
                     };
+                    let dag = (CLUSTER_STATS_BYTES + INST_CTRL_BYTES) as usize;
+                    #[cfg(feature = "gpu-driven")]
+                    {
+                        self.live_draws = if self.inflight_whole {
+                            bytemuck::pod_read_unaligned(&bytes[dag - 8..dag])
+                        } else {
+                            [0; 2]
+                        };
+                    }
                     let [de, dl, dc, _] = if self.inflight_dag {
-                        bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[48..64])
+                        bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[dag..])
                     } else {
                         [0; 4]
                     };
@@ -594,6 +603,10 @@ impl GpuClusterCuller {
             }
         }
         if !self.last_encoded_any {
+            #[cfg(feature = "gpu-driven")]
+            {
+                self.live_draws = [0; 2];
+            }
             self.latest_stats = OcclusionStats::default();
         }
         self.latest_stats

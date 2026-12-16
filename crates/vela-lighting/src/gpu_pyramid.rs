@@ -83,7 +83,7 @@ impl DepthPyramid {
             module: &module,
             entry_point: Some("reduce"),
             compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         });
         Self {
             pipeline,

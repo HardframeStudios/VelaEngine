@@ -14,6 +14,8 @@ pub type CachedAsset = AssetData<Box<str>, Arc<SharedImage>>;
 pub struct SharedImage {
     pub header: ImageHeader,
     pub file: Arc<Vec<u8>>,
+    #[cfg(feature = "range-streaming")]
+    pub disk: Option<Arc<super::ranges::Source>>,
     pub levels: Vec<Range<usize>>,
 }
 
@@ -104,10 +106,13 @@ impl ResourceCache {
                 // Binding and layer IDs belong to the material. Only the format
                 // matters here: emissive and base both use sRGB BC7.
                 let mut header = image.header;
-                header.slot %= 5;
-                if header.slot == Slot::Emissive as u32 {
-                    header.slot = Slot::Base as u32;
-                }
+                let binding = header.binding() % 5;
+                header.slot = (header.slot & !255)
+                    | if binding == Slot::Emissive as usize {
+                        0
+                    } else {
+                        binding as u32
+                    };
                 let levels: Vec<_> = image
                     .levels
                     .iter()
@@ -137,6 +142,8 @@ impl ResourceCache {
                     header,
                     levels,
                     file: file.clone(),
+                    #[cfg(feature = "range-streaming")]
+                    disk: None,
                 });
                 if cache.len() == cache.capacity() {
                     cache.retain(|_, weak| weak.strong_count() != 0);

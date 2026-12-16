@@ -1,0 +1,293 @@
+//! Native file indexing (loading thread) and demand-paged mip I/O (shared workers).
+//! The CPU budget covers resident + outstanding compressed pages. Scene metadata,
+//! decoded meshes and caller-owned memory assets are pinned outside that budget.
+use super::{
+    cache::{CachedAsset, SharedImage},
+    *,
+};
+use crate::{clusters::GpuClusterDesc, geometry::Vertex, workers::global_pool};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+};
+
+#[derive(Debug)]
+pub struct Source {
+    pub path: PathBuf,
+    pub len: u64,
+    /// Seek-independent reads on Unix. One descriptor per pack, not per mip.
+    pub file: File,
+}
+
+impl Source {
+    /// Read only the record prefix and image descriptors, seeking over all mip payloads.
+    /// The source must remain immutable until the last request is retired.
+    pub fn index(path: impl AsRef<Path>, metadata_limit: usize) -> io::Result<CachedAsset> {
+        Self::index_limited(path, metadata_limit, u64::MAX)
+    }
+    pub fn index_limited(
+        path: impl AsRef<Path>,
+        metadata_limit: usize,
+        max_file_bytes: u64,
+    ) -> io::Result<CachedAsset> {
+        let path = std::path::absolute(path)?;
+        let file = File::open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > max_file_bytes || meta.len() > usize::MAX as u64 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let source = Arc::new(Self {
+            path,
+            len: meta.len(),
+            file,
+        });
+        let mut index = Index {
+            file: &source.file,
+            bytes: Vec::with_capacity(metadata_limit.min(4096)),
+            limit: metadata_limit.min(meta.len() as usize),
+        };
+        let h: Header = index.record()?;
+        if h.magic != MAGIC || h.textures as usize > IMAGE_SLOTS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        index.append(u64::from(h.materials) * size_of::<Surface>() as u64)?;
+        for _ in 0..h.geometries {
+            let g: MeshHeader = index.record()?;
+            let stride = size_of::<Vertex>()
+                + 8 * usize::from(g.attributes & UV != 0)
+                + 16 * usize::from(g.attributes & COLOR != 0)
+                + 16 * usize::from(g.attributes & TANGENT != 0);
+            index.append(
+                u64::from(g.vertices) * stride as u64
+                    + u64::from(g.clusters) * size_of::<GpuClusterDesc>() as u64
+                    + u64::from(g.local_vertices) * 4
+                    + u64::from(g.triangles) * 8,
+            )?;
+        }
+        for _ in 0..h.nodes {
+            let n: Node = index.record()?;
+            index.append(u64::from(n.name_len))?;
+        }
+        let mut images = [const { None }; IMAGE_SLOTS];
+        let empty = Arc::new(Vec::default());
+        for _ in 0..h.textures {
+            let header: ImageHeader = index.record()?;
+            if header.binding() == Slot::Environment as usize {
+                index.append(9 * 16)?;
+            }
+            let mut start = index.file.stream_position()? as usize;
+            let mut levels = Vec::with_capacity(header.mip_count() as usize);
+            for mip in 0..header.mip_count() {
+                let end = header
+                    .level_bytes(mip)
+                    .and_then(|n| start.checked_add(n))
+                    .filter(|&n| n <= meta.len() as usize)
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                levels.push(start..end);
+                start = end;
+            }
+            index.file.seek(SeekFrom::Start(start as u64))?;
+            *images
+                .get_mut(header.binding())
+                .ok_or(io::ErrorKind::InvalidData)? = Some(Arc::new(SharedImage {
+                header,
+                levels,
+                file: empty.clone(),
+                disk: Some(source.clone()),
+            }));
+        }
+        if index.file.stream_position()? != meta.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let asset = Asset::parse(&index.bytes, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(CachedAsset {
+            images,
+            materials: asset.materials,
+            geometries: asset.geometries,
+            diffuse: asset.diffuse,
+            nodes: asset
+                .nodes
+                .into_iter()
+                .map(|(n, s)| (n, s.into()))
+                .collect(),
+        })
+    }
+    pub fn read(&self, offset: usize, len: usize) -> io::Result<Vec<u8>> {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end as u64 > self.len)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if len > isize::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = vec![0; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(&mut bytes, offset as u64)?;
+        }
+        #[cfg(not(unix))]
+        {
+            // A cloned File may share a seek position with other workers.
+            let mut file = File::open(&self.path)?;
+            file.seek(SeekFrom::Start(offset as u64))?;
+            file.read_exact(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
+pub struct Index<'a> {
+    pub file: &'a File,
+    pub bytes: Vec<u8>,
+    pub limit: usize,
+}
+impl Index<'_> {
+    pub fn append(&mut self, len: u64) -> io::Result<()> {
+        let start = self.bytes.len();
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .filter(|&n| n <= self.limit)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.bytes.resize(end, 0);
+        self.file.read_exact(&mut self.bytes[start..])
+    }
+    pub fn record<T: Pod>(&mut self) -> io::Result<T> {
+        let start = self.bytes.len();
+        self.append(size_of::<T>() as u64)?;
+        Ok(bytemuck::pod_read_unaligned(&self.bytes[start..]))
+    }
+}
+
+/// Source identity (kept alive by Page), absolute offset and exact read length.
+pub type Key = (usize, usize, usize);
+pub struct Page {
+    pub source: Arc<Source>,
+    pub stamp: u64,
+    pub data: Option<io::Result<Vec<u8>>>,
+}
+pub type Completion = (Key, io::Result<Vec<u8>>);
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CpuStats {
+    pub bytes: usize,
+    pub pending: usize,
+    pub read: u64,
+    pub evicted: u64,
+    pub hits: u64,
+}
+pub struct PageCache {
+    pub budget: usize,
+    pub stats: CpuStats,
+    pub pages: HashMap<Key, Page>,
+    pub lru: BTreeSet<(u64, Key)>,
+    pub tick: u64,
+    pub tx: mpsc::Sender<Completion>,
+    pub rx: mpsc::Receiver<Completion>,
+}
+impl PageCache {
+    pub fn new(budget: usize) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            budget,
+            stats: CpuStats::default(),
+            pages: HashMap::with_capacity(64),
+            lru: BTreeSet::new(),
+            tick: 0,
+            tx,
+            rx,
+        }
+    }
+    /// In-flight pages stay charged even across budget cuts. Only completed pages are evictable.
+    pub fn trim(&mut self, needed: usize) -> bool {
+        while self.stats.bytes.saturating_add(needed) > self.budget {
+            let Some((_, key)) = self.lru.pop_first() else {
+                return false;
+            };
+            self.pages.remove(&key);
+            self.stats.bytes -= key.2;
+            self.stats.evicted += 1;
+        }
+        true
+    }
+    pub fn poll(&mut self) {
+        for (key, result) in self.rx.try_iter() {
+            if let Some(page) = self.pages.get_mut(&key) {
+                self.stats.pending -= 1;
+                self.stats.read += result.as_ref().map_or(0, |v| v.len() as u64);
+                page.data = Some(result);
+                self.tick += 1;
+                page.stamp = self.tick;
+                self.lru.insert((self.tick, key));
+            }
+        }
+        self.trim(0);
+    }
+    /// Return a contiguous block-aligned window or enqueue a single flight. Pages
+    /// never cross the requested suffix, even on the first low-resolution preview.
+    pub fn window(
+        &mut self,
+        source: &Arc<Source>,
+        range: std::ops::Range<usize>,
+        offset: usize,
+    ) -> io::Result<Option<&[u8]>> {
+        let size = self.budget.min(64 << 10) & !15;
+        if size == 0 {
+            return Ok(None);
+        }
+        if offset >= range.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let start = range.start + offset / size * size;
+        let len = (range.end - start).min(size);
+        let key = (Arc::as_ptr(source).addr(), start, len);
+        if !self.pages.contains_key(&key) {
+            if self.stats.pending >= 64 || !self.trim(len) {
+                return Ok(None);
+            }
+            let tx = self.tx.clone();
+            let file = source.clone();
+            let workers = global_pool();
+            if workers.helper_count == 0 {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            if !workers.try_submit(move || {
+                let _ = tx.send((key, file.read(start, len)));
+            }) {
+                return Ok(None);
+            }
+            self.stats.bytes += len;
+            self.stats.pending += 1;
+            self.pages.insert(
+                key,
+                Page {
+                    source: source.clone(),
+                    stamp: 0,
+                    data: None,
+                },
+            );
+            return Ok(None);
+        }
+        let Some(page) = self.pages.get_mut(&key) else {
+            return Ok(None);
+        };
+        let Some(result) = &page.data else {
+            return Ok(None);
+        };
+        if page.stamp != self.tick {
+            self.lru.remove(&(page.stamp, key));
+            self.tick += 1;
+            page.stamp = self.tick;
+            self.lru.insert((page.stamp, key));
+        }
+        self.stats.hits += 1;
+        let bytes = result.as_ref().map_err(|e| io::Error::from(e.kind()))?;
+        Ok(Some(&bytes[offset % size..]))
+    }
+}

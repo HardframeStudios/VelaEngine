@@ -83,9 +83,9 @@ pub fn bucket(bake: &mut crate::Bake, slot: Slot, layers: &[impl Borrow<RgbaImag
             refs.push(layers[i].borrow());
             remap[i + 1] = refs.len() as u32 | if tier == 1 { BUCKET } else { 0 };
         }
-        let mut data = compress(slot, &refs)?;
+        let mut data = compress_profile(slot, &refs, bake.profile)?;
         let binding = index + tier * 5;
-        data.header.slot = binding as u32;
+        data.header.slot = (data.header.slot & !255) | binding as u32;
         bake.textures[binding] = Some(data);
     }
     for material in &mut bake.materials {
@@ -99,6 +99,13 @@ pub fn bucket(bake: &mut crate::Bake, slot: Slot, layers: &[impl Borrow<RgbaImag
 /// Resample layers to the same block-aligned extent. Filter RGB in linear
 /// light and normalize averaged tangent normals before dropping their Z.
 pub fn compress(slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<TextureData> {
+    compress_profile(slot, layers, vela::asset::Profile::Bc)
+}
+pub fn compress_profile(
+    slot: Slot,
+    layers: &[impl Borrow<RgbaImage>],
+    profile: vela::asset::Profile,
+) -> Result<TextureData> {
     ensure!(
         !layers.is_empty() && slot != Slot::Environment,
         "invalid color array"
@@ -118,7 +125,7 @@ pub fn compress(slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<Texture
         "empty image"
     );
     let header = ImageHeader {
-        slot: slot as u32,
+        slot: slot as u32 | ((profile as u32) << 8),
         width,
         height,
         layers: layers.len().try_into()?,
@@ -167,11 +174,24 @@ pub fn compress(slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<Texture
             let len = header.level_bytes(mip).context("image too large")?;
             let stride = len / header.layers as usize;
             let start = offset + stride * layer;
-            encode_into(
-                ImageView::rgba8(&rgba, w, h, w as usize * 4)?,
-                &settings,
-                &mut bytes[start..start + stride],
-            )?;
+            if profile != vela::asset::Profile::Bc {
+                #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
+                crate::mobile::encode(
+                    profile,
+                    &rgba,
+                    w as usize,
+                    h as usize,
+                    &mut bytes[start..start + stride],
+                )?;
+                #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
+                anyhow::bail!("mobile baking profile not enabled");
+            } else {
+                encode_into(
+                    ImageView::rgba8(&rgba, w, h, w as usize * 4)?,
+                    &settings,
+                    &mut bytes[start..start + stride],
+                )?;
+            }
             offset += len;
         }
     }

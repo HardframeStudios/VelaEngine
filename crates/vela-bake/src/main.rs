@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Instant};
 use vela::asset::Asset;
 use vela_bake::Bake;
 
-pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.";
+pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.";
 
 pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
     let mut runs = [0u64; 31];
@@ -26,6 +26,8 @@ pub fn main() -> Result<()> {
     let (mut input, mut output) = (None, None);
     let (mut size, mut samples) = (128, 128);
     let mut benchmark = false;
+    use vela::asset::Profile;
+    let mut profile = Profile::Bc;
     #[cfg(feature = "png")]
     let mut base = None;
     #[cfg(feature = "hdr")]
@@ -43,6 +45,14 @@ pub fn main() -> Result<()> {
                 return Ok(());
             }
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
+            "--profile" => {
+                profile = match value()?.as_str() {
+                    "astc" => Profile::Astc,
+                    "etc2" => Profile::Etc2,
+                    "bc" => Profile::Bc,
+                    _ => bail!("expected bc, astc or etc2"),
+                }
+            }
             "--size" => size = value()?.parse()?,
             "--samples" => samples = value()?.parse()?,
             "--benchmark" => benchmark = true,
@@ -67,7 +77,8 @@ pub fn main() -> Result<()> {
         "expected .vela output"
     );
     let start = Instant::now();
-    let bake = Bake::open(&input, size, samples).with_context(|| input.display().to_string())?;
+    let bake = Bake::open_profile(&input, size, samples, profile)
+        .with_context(|| input.display().to_string())?;
     #[cfg(any(feature = "png", feature = "hdr"))]
     let mut bake = bake;
     #[cfg(feature = "png")]

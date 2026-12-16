@@ -89,7 +89,7 @@ pub fn create_cloud_pipelines(
             module: &comp_mod,
             entry_point: Some(entry),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         })
     };
     let reset_pipe = mk_comp("vela cloud reset", "reset_frame");
@@ -157,7 +157,7 @@ pub fn create_cloud_pipelines(
         }),
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     });
 
     let micro_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -185,7 +185,7 @@ pub fn create_cloud_pipelines(
         }),
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     });
 
     let orbital_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -227,7 +227,7 @@ pub fn create_cloud_pipelines(
         }),
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     });
 
     CloudPipelines {

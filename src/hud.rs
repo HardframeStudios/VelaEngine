@@ -77,7 +77,7 @@ impl Hud {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: vela_shader::pipeline_cache!(device),
             })
         };
         let pipeline_no_depth = make(None);

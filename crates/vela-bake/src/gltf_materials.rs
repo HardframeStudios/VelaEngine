@@ -26,7 +26,16 @@ pub fn layer(keys: &mut Vec<Sources>, sources: Sources) -> u32 {
 }
 
 pub fn import(doc: &Document, buffers: &[Cow<'_, [u8]>], root: Option<&Path>) -> Result<Bake> {
+    import_profile(doc, buffers, root, vela::asset::Profile::Bc)
+}
+pub fn import_profile(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    profile: vela::asset::Profile,
+) -> Result<Bake> {
     let mut bake = Bake {
+        profile,
         materials: Vec::with_capacity(doc.materials().len() + 1),
         geometries: Vec::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum()),
         nodes: Vec::with_capacity(doc.nodes().len()),
@@ -104,7 +113,7 @@ pub fn import(doc: &Document, buffers: &[Cow<'_, [u8]>], root: Option<&Path>) ->
         maps::bucket(&mut bake, slot, &layers)?;
         #[cfg(not(feature = "texture-buckets"))]
         {
-            bake.textures[slot as usize] = Some(maps::compress(slot, &layers)?);
+            bake.textures[slot as usize] = Some(maps::compress_profile(slot, &layers, profile)?);
         }
     }
     Ok(bake)

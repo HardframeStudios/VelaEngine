@@ -56,7 +56,7 @@ impl Pipelines {
             module: &shader,
             entry_point: Some("meter_cs"),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         });
         let render_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("post fullscreen"),
@@ -205,7 +205,7 @@ pub fn fullscreen(
         multisample: Default::default(),
         depth_stencil: None,
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 

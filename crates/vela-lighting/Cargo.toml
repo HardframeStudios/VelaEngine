@@ -6,6 +6,7 @@ publish = false
 description = "Vela multi-stage directional and clustered lighting pipeline"
 
 [features]
+gpu-driven = ["gpu"]
 default = []
 csm = ["glam/f64"]
 shadow-cache = ["csm"]

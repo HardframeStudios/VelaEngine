@@ -54,7 +54,13 @@ impl Texture {
             dimension: w::TextureDimension::D2,
             mip_level_count: mip_count,
             sample_count: 1,
-            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            usage: w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_DST
+                | if cfg!(feature = "copy-source") {
+                    w::TextureUsages::COPY_SRC
+                } else {
+                    w::TextureUsages::empty()
+                },
             view_formats: &[],
         });
         let view = texture.create_view(&w::TextureViewDescriptor {

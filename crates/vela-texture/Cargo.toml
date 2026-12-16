@@ -6,6 +6,7 @@ publish = false
 description = "Block-aware mip layouts and GPU-native KTX2 uploads for Vela"
 
 [features]
+copy-source = ["gpu"]
 default = []
 rgba8 = []
 r8 = []

@@ -204,6 +204,149 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     drop(mesh);
     m.begin_frame(&mut pool);
     assert_eq!(m.stats.geometry_bytes, 0);
+    #[cfg(feature = "visibility-streaming")]
+    {
+        use vela::prelude::*;
+        let mut mapped = cache.decode(image_file(0, 7))?;
+        mapped.materials = vec![
+            Surface {
+                maps: [1, 0, 0, 0],
+                ..Surface::default()
+            },
+            Surface {
+                maps: [0, 1, 0, 0],
+                ..Surface::default()
+            },
+        ];
+        mapped.images[1] = cache.decode(image_file(1, 8))?.images[1].clone();
+        let mut scene = Scene::new();
+        let camera = scene
+            .add("camera")
+            .with(Camera::orthographic(20., 0.1, 100.))
+            .id();
+        let mesh = Mesh::new(Geometry::box_geometry(2., 2., 2.)?, Vec3::ONE);
+        scene
+            .add("visible")
+            .at(0., 0., -5.)
+            .with(mesh.clone().with_material_id(0));
+        scene
+            .add("behind")
+            .at(0., 0., 5.)
+            .with(mesh.with_material_id(1));
+        let mut list = RenderList::new();
+        list.capture(&mut scene, camera, 200, 200)?;
+        m.begin_frame(&mut pool);
+        m.request_view(&mapped, &list, 30);
+        let key = Arc::as_ptr(mapped.images[0].as_ref().ok_or(AssetError::Texture)?).addr();
+        assert_eq!(m.entries[&key].side, 4);
+        m.request_view(&mapped, &list, 200);
+        m.request_view(&mapped, &list, 30);
+        assert_eq!(m.entries[&key].side, 8);
+        assert_eq!(
+            m.entries
+                .values()
+                .filter(|e| e.last_seen == m.frame)
+                .count(),
+            1
+        );
+    }
+    #[cfg(feature = "pipeline-cache")]
+    {
+        let library = gpu::PipelineLibrary::new(&device);
+        library.scope(|| {
+            assert_eq!(
+                gpu::PipelineLibrary::current(&device).is_some(),
+                device.features().contains(w::Features::PIPELINE_CACHE)
+            )
+        });
+        assert!(gpu::PipelineLibrary::current(&device).is_none());
+        if let Some(data) = library.data() {
+            // SAFETY: freshly serialized by the same device, not read from disk.
+            let restored = unsafe { gpu::PipelineLibrary::from_trusted_data(&device, Some(&data)) };
+            assert!(restored.cache.is_some());
+        }
+    }
     queue.submit([]);
+    Ok(())
+}
+
+#[cfg(feature = "range-streaming")]
+#[test]
+fn indexed_tail_and_bounded_pages() -> anyhow::Result<()> {
+    use ranges::{PageCache, Source};
+    use std::fs;
+    let path = std::env::temp_dir().join(format!("vela-pages-{}.vela", std::process::id()));
+    let mut file = image_file(0, 42);
+    fs::write(&path, &file)?;
+    assert!(Source::index(&path, 39).is_err());
+    assert!(Source::index_limited(&path, 40, 151).is_err());
+    let asset = Source::index(&path, 40)?;
+    let image = asset.images[0].as_ref().ok_or(AssetError::Texture)?;
+    assert!(image.file.is_empty());
+    assert_eq!(image.levels, [40..104, 104..120, 120..136, 136..152]);
+    let source = image.disk.as_ref().ok_or(AssetError::Texture)?;
+    assert!(source.read(145, 8).is_err());
+    let mut pages = PageCache::new(16);
+    if vela::workers::global_pool().helper_count > 0 {
+        for offset in [32, 16, 0] {
+            assert!(pages.window(source, 104..152, offset)?.is_none());
+            assert!(pages.window(source, 104..152, offset)?.is_none());
+            assert_eq!(pages.stats.pending, 1);
+            let completion = pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
+            pages.tx.send(completion)?;
+            pages.poll();
+            assert_eq!(
+                pages.window(source, 104..152, offset)?,
+                Some([42u8; 16].as_slice())
+            );
+            assert_eq!(pages.stats.bytes, 16);
+        }
+        assert_eq!((pages.stats.evicted, pages.stats.read), (2, 48));
+        pages.budget = 0;
+        pages.poll();
+        assert_eq!(pages.stats.bytes, 0);
+    }
+    file.pop();
+    fs::write(&path, &file)?;
+    assert!(Source::index(&path, 40).is_err());
+    assert!(source.read(136, 16).is_err());
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(feature = "visibility-streaming")]
+#[test]
+fn projected_lod_and_mip_hysteresis() -> anyhow::Result<()> {
+    use vela::prelude::*;
+    let asset = ResourceCache::default().decode(image_file(0, 5))?;
+    let image = asset.images[0].as_ref().ok_or(AssetError::Texture)?;
+    assert_eq!(image.resolution(4, None), 4);
+    assert_eq!(image.resolution(5, Some(4)), 8);
+    assert_eq!(image.resolution(4, Some(8)), 8);
+    assert_eq!(image.resolution(3, Some(8)), 4);
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(90., 0.1, 100.))
+        .id();
+    let ortho = scene
+        .add("orthographic")
+        .with(Camera::orthographic(20., 0.1, 100.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(2., 2., 2.)?, Vec3::ONE).with_material_id(0);
+    for z in [-5., -10., -15., -20., -25., 10.] {
+        scene.add("box").at(0., 0., z).with(mesh.clone());
+    }
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 200, 200)?;
+    let mut sizes = Vec::with_capacity(5);
+    visibility::projected(&list, 200, |_, p| sizes.push(p));
+    sizes.sort_unstable();
+    assert_eq!(sizes.len(), 5);
+    assert!(sizes[4] > sizes[0] * 4);
+    list.capture(&mut scene, ortho, 200, 200)?;
+    sizes.clear();
+    visibility::projected(&list, 200, |_, p| sizes.push(p));
+    assert_eq!(sizes, [20; 5]);
     Ok(())
 }

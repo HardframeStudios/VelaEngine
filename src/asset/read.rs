@@ -170,10 +170,15 @@ pub fn indices_valid(words: &[u32], limit: u32) -> bool {
 
 impl<'a> Asset<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self, AssetError> {
+        Self::parse(bytes, false)
+    }
+    /// With separate payloads the input contains only records, image headers and SH.
+    pub fn parse(bytes: &'a [u8], separate_payloads: bool) -> Result<Self, AssetError> {
         let mut r = Reader(bytes);
         let h: Header = r.pod()?;
         let slots = match h.version {
             VERSION => 5,
+            PROFILE_VERSION => IMAGE_SLOTS,
             BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
             _ => return Err(AssetError::Header),
         };
@@ -212,7 +217,10 @@ impl<'a> Asset<'a> {
         let mut diffuse = None;
         for _ in 0..h.textures {
             let header: ImageHeader = r.pod()?;
-            let index = header.slot as usize;
+            let index = header.binding();
+            if header.profile().is_none() || (h.version != PROFILE_VERSION && header.slot >= 256) {
+                return Err(AssetError::Texture);
+            }
             let slot = Slot::semantic(index).ok_or(AssetError::Texture)?;
             if index >= slots
                 || images[index].is_some()
@@ -238,8 +246,10 @@ impl<'a> Asset<'a> {
                 diffuse = Some(sh);
             }
             let mut levels = Vec::with_capacity(header.mip_count() as usize);
-            for mip in 0..header.mip_count() {
-                levels.push(r.take(header.level_bytes(mip).ok_or(Size)?)?);
+            if !separate_payloads {
+                for mip in 0..header.mip_count() {
+                    levels.push(r.take(header.level_bytes(mip).ok_or(Size)?)?);
+                }
             }
             images[index] = Some(Image { header, levels });
         }

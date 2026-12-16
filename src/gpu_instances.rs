@@ -104,7 +104,7 @@ impl InstanceScatterState {
             module: &module,
             entry_point: Some("scatter"),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         });
         let initial_cap = 256u32;
         let staging = Self::create_staging(device, initial_cap);
@@ -547,6 +547,16 @@ pub const TEXTURE_FEATURES: w::Features = w::Features::empty();
 pub const OPTIONAL_FEATURES: w::Features = w::Features::TIMESTAMP_QUERY
     .union(w::Features::INDIRECT_FIRST_INSTANCE)
     .union(TEXTURE_FEATURES)
+    .union(if cfg!(feature = "gpu-driven") {
+        w::Features::MULTI_DRAW_INDIRECT_COUNT
+    } else {
+        w::Features::empty()
+    })
+    .union(if cfg!(feature = "pipeline-cache") {
+        w::Features::PIPELINE_CACHE
+    } else {
+        w::Features::empty()
+    })
     .union(if cfg!(feature = "post") {
         w::Features::RG11B10UFLOAT_RENDERABLE
     } else {

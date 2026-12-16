@@ -43,6 +43,13 @@ pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
 }
 
 pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<Bake> {
+    import_profile(bytes, root, vela::asset::Profile::Bc)
+}
+pub fn import_profile(
+    bytes: &[u8],
+    root: Option<&Path>,
+    profile: vela::asset::Profile,
+) -> Result<Bake> {
     // Preserve the borrowed BIN chunk. Gltf::from_slice otherwise duplicates
     // the entire binary payload just to attach it to the owned document.
     let (json, mut blob) = if bytes.starts_with(b"glTF") {
@@ -105,7 +112,7 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<Bake> {
             check_span(&s.values().view(), s.values().offset(), a.size(), s.count())?;
         }
     }
-    let mut bake = materials::import(&doc, &buffers, root)?;
+    let mut bake = materials::import_profile(&doc, &buffers, root, profile)?;
     let mut meshes = Vec::with_capacity(doc.meshes().len());
     let mut default = None;
     for mesh in doc.meshes() {

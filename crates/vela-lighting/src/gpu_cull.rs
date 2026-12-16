@@ -34,6 +34,8 @@ pub struct GpuClusterCuller {
     pub prepare_late_pipeline: w::ComputePipeline,
     pub compact_pipeline: w::ComputePipeline,
     pub clamp_compact_pipeline: w::ComputePipeline,
+    #[cfg(feature = "gpu-driven")]
+    pub compact_inst_pipeline: w::ComputePipeline,
     pub reset_inst_pipeline: w::ComputePipeline,
     pub cull_inst_early_pipeline: w::ComputePipeline,
     pub prepare_inst_late_pipeline: w::ComputePipeline,
@@ -70,6 +72,9 @@ pub struct GpuClusterCuller {
     pub last_encoded_any: bool,
     pub sample_seq: u64,
     pub latest_stats: OcclusionStats,
+    /// Compacted early and late commands from the last asynchronous stats sample.
+    #[cfg(feature = "gpu-driven")]
+    pub live_draws: [u32; 2],
     pub main_occlusion_active: bool,
 }
 
@@ -347,6 +352,14 @@ impl GpuClusterCuller {
                 &compact_mod,
                 "clamp_compact_args",
             ),
+            #[cfg(feature = "gpu-driven")]
+            compact_inst_pipeline: make_compute(
+                device,
+                "compact_inst_draws",
+                &inst_pl,
+                &inst_mod,
+                "compact_inst_draws",
+            ),
             reset_inst_pipeline: make_compute(
                 device,
                 "reset_inst_draws",
@@ -420,6 +433,8 @@ impl GpuClusterCuller {
             last_encoded_any: false,
             sample_seq: 0,
             latest_stats: OcclusionStats::default(),
+            #[cfg(feature = "gpu-driven")]
+            live_draws: [0; 2],
             main_occlusion_active: false,
         }
     }
@@ -722,7 +737,7 @@ impl GpuClusterCuller {
             state: [
                 whole.total_instances,
                 whole.batches.len() as u32,
-                u32::from(pyr.valid) << 1,
+                (u32::from(pyr.valid) << 1) | (u32::from(cfg!(feature = "gpu-driven")) << 2),
                 self.whole_insts.rows_cap,
             ],
         };
@@ -733,7 +748,7 @@ impl GpuClusterCuller {
             state: [
                 whole.total_instances,
                 whole.batches.len() as u32,
-                1u32 | 2u32,
+                1u32 | 2u32 | (u32::from(cfg!(feature = "gpu-driven")) << 2),
                 self.whole_insts.rows_cap,
             ],
         };
@@ -884,6 +899,11 @@ impl GpuClusterCuller {
         pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
         pass.set_pipeline(&self.cull_inst_early_pipeline);
         pass.dispatch_workgroups(self.whole_insts.active_instances.div_ceil(64), 1, 1);
+        #[cfg(feature = "gpu-driven")]
+        {
+            pass.set_pipeline(&self.compact_inst_pipeline);
+            pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+        }
         pass.set_bind_group(0, &self.whole_insts.prepare_bg, &[]);
         pass.set_pipeline(&self.prepare_inst_late_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
@@ -901,6 +921,11 @@ impl GpuClusterCuller {
         pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
         pass.set_pipeline(&self.cull_inst_late_pipeline);
         pass.dispatch_workgroups_indirect(&self.whole_insts.dispatch_buf, 0);
+        #[cfg(feature = "gpu-driven")]
+        {
+            pass.set_pipeline(&self.compact_inst_pipeline);
+            pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+        }
     }
 
     /// Issue one `draw_indexed_indirect` call for a compacted virtual-cluster slot.

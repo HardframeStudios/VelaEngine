@@ -126,7 +126,7 @@ impl Occlusion {
             module: &module,
             entry_point: Some("cull"),
             compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         });
         let params = [0, 1].map(|_| {
             device.create_buffer(&w::BufferDescriptor {

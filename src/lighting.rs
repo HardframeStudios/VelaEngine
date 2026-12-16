@@ -2,6 +2,9 @@
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
 
 pub use vela_lighting::*;
+#[cfg(feature = "gpu")]
+#[path = "lighting_runs.rs"]
+pub mod material_runs;
 #[cfg(feature = "advanced-lighting")]
 #[path = "lighting_materials.rs"]
 pub mod materials;
@@ -97,6 +100,8 @@ pub struct LightingPipeline {
     pub sun_radius: f32,
     /// Lazily constructed QAVR sphere-cloud renderer used when a scene has [`crate::cloud::SphereCloud`]s.
     pub cloud: Option<crate::gpu::CloudRenderer>,
+    #[cfg(feature = "pipeline-cache")]
+    pub alternate_cloud: Option<crate::gpu::CloudRenderer>,
     /// True when [`Self::encode_clouds`] encoded active sphere-cloud draws for the current frame.
     pub cloud_active: bool,
     /// View-projection of the view of the last `prepare`.
@@ -191,6 +196,8 @@ impl LightingPipeline {
             post_camera: None,
             sun_radius: SunLight::default().source_radius,
             cloud: None,
+            #[cfg(feature = "pipeline-cache")]
+            alternate_cloud: None,
             cloud_active: false,
             frame_clip: glam::Mat4::IDENTITY,
         }
@@ -232,6 +239,27 @@ impl LightingPipeline {
         let _ = extractor;
     }
 
+    /// Capture once, run streaming decisions, then submit with `render_captured`.
+    pub fn capture_view(
+        &mut self,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+    ) -> Result<(), RenderError> {
+        self.list.gpu_clusters = self.supports_gpu_cull();
+        self.list.cluster_group = if !self.list.gpu_clusters && self.renderer.occlusion.is_some() {
+            crate::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
+        self.list.capture(
+            scene,
+            camera,
+            target.texture().width(),
+            target.texture().height(),
+        )?;
+        Ok(())
+    }
     /// Draw the scene into `target` through every stage enabled in `settings` and
     /// submit, like three.js `renderer.render(scene, camera)`.
     pub fn render(
@@ -255,9 +283,23 @@ impl LightingPipeline {
         target: &w::TextureView,
         overlay: impl FnOnce(&mut w::CommandEncoder),
     ) -> Result<(), RenderError> {
+        self.capture_view(scene, camera, target)?;
+        self.render_captured(queue, scene, camera, target, overlay)
+    }
+    /// Submit `capture_view`'s list. Do not edit scene transforms between these calls.
+    pub fn render_captured(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
+        #[cfg(not(feature = "post"))]
+        let _ = camera;
         let size = target.texture().size();
         let (width, height) = (size.width, size.height);
-        let (mut list, mut extractor) = (
+        let (list, mut extractor) = (
             std::mem::take(&mut self.list),
             std::mem::take(&mut self.extractor),
         );
@@ -285,53 +327,45 @@ impl LightingPipeline {
         #[cfg(feature = "post")]
         let mut post_frame = None;
         self.sync_shadow_cache(&mut extractor);
-        list.gpu_clusters = self.supports_gpu_cull();
-        list.cluster_group = if !list.gpu_clusters && self.renderer.occlusion.is_some() {
-            crate::clusters::OCCLUSION_GROUP
-        } else {
-            0
-        };
-        let prepared = list
-            .capture(scene, camera, width, height)
-            .map_err(RenderError::from)
-            .and_then(|()| {
-                let light = Light::from_scene(scene);
-                let default_r = SunLight::default().source_radius;
-                let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
-                    self.sun_radius,
-                    |(_, s)| {
-                        if (self.sun_radius - default_r).abs() > 1e-6
-                            && (s.source_radius - default_r).abs() <= 1e-6
-                        {
-                            self.sun_radius
-                        } else {
-                            s.source_radius
-                        }
-                    },
-                );
-                let sun = sun_from_light(light, radius);
-                extractor.extract(scene, &list, sun, &settings, width, height);
-                #[cfg(feature = "post")]
-                if post_active && let Some(post) = &self.post {
-                    let frame = crate::post::PostFrame {
-                        view: glam::Mat4::from(list.view),
-                        projection: list.projection,
-                        jitter_uv: post.jitter_uv([width, height]),
-                        sun_direction: sun.direction,
-                        sun_radiance: sun.radiance,
-                        sun_radius: sun.angular_radius(settings.fog.sun_angular_radius),
-                        exposure: settings.exposure * settings.hdr.exposure,
-                        delta_seconds: self.post_delta_seconds,
-                    };
-                    // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
-                    list.projection =
-                        crate::post::jitter_projection(frame.projection, frame.jitter_uv);
-                    list.clip = list.projection * frame.view;
-                    post_frame = Some(frame);
-                }
-                self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
-                Ok(light)
-            });
+        #[cfg(feature = "post")]
+        let mut list = list;
+        let prepared = (|| -> Result<Light, RenderError> {
+            let light = Light::from_scene(scene);
+            let default_r = SunLight::default().source_radius;
+            let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
+                self.sun_radius,
+                |(_, s)| {
+                    if (self.sun_radius - default_r).abs() > 1e-6
+                        && (s.source_radius - default_r).abs() <= 1e-6
+                    {
+                        self.sun_radius
+                    } else {
+                        s.source_radius
+                    }
+                },
+            );
+            let sun = sun_from_light(light, radius);
+            extractor.extract(scene, &list, sun, &settings, width, height);
+            #[cfg(feature = "post")]
+            if post_active && let Some(post) = &self.post {
+                let frame = crate::post::PostFrame {
+                    view: glam::Mat4::from(list.view),
+                    projection: list.projection,
+                    jitter_uv: post.jitter_uv([width, height]),
+                    sun_direction: sun.direction,
+                    sun_radiance: sun.radiance,
+                    sun_radius: sun.angular_radius(settings.fog.sun_angular_radius),
+                    exposure: settings.exposure * settings.hdr.exposure,
+                    delta_seconds: self.post_delta_seconds,
+                };
+                // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
+                list.projection = crate::post::jitter_projection(frame.projection, frame.jitter_uv);
+                list.clip = list.projection * frame.view;
+                post_frame = Some(frame);
+            }
+            self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
+            Ok(light)
+        })();
         let mut cloud_res = Ok(());
         if let Ok(light) = prepared {
             let mut encoder = self
@@ -410,7 +444,12 @@ impl LightingPipeline {
             .as_ref()
             .is_some_and(|c| c.linear_output != linear)
         {
-            self.cloud = None;
+            #[cfg(feature = "pipeline-cache")]
+            std::mem::swap(&mut self.cloud, &mut self.alternate_cloud);
+            #[cfg(not(feature = "pipeline-cache"))]
+            {
+                self.cloud = None;
+            }
         }
         let cloud = self.cloud.get_or_insert_with(|| {
             let format = if linear {
@@ -731,29 +770,8 @@ impl LightingPipeline {
                 && !self.color.draws.is_empty()
                 && let Some(rows_buf) = &self.color.buffer
             {
-                let mut running = 0u32;
-                self.whole_batches.reserve(self.color.draws.len());
-                for (d, &(lc, lh)) in self.color.draws.iter().zip(&self.color.draw_bounds) {
-                    let Some(slot) = gpu.pool.slot(d.key) else {
-                        continue;
-                    };
-                    let count = d.instances.len() as u32;
-                    if count == 0 {
-                        continue;
-                    }
-                    running = running.saturating_add(count);
-                    self.whole_batches.push(gpu::GpuWholeBatch {
-                        draw_base: [
-                            slot.first_index,
-                            slot.index_count,
-                            slot.base_vertex,
-                            d.instances.start,
-                        ],
-                        count_prefix: [count, running, 0, 0],
-                        local_center: [lc[0], lc[1], lc[2], 0.0],
-                        local_half: [lh[0], lh[1], lh[2], 0.0],
-                    });
-                }
+                let running =
+                    material_runs::build(&mut self.whole_batches, &self.color, &gpu.pool, view);
                 (!self.whole_batches.is_empty()).then_some(gpu::GpuWholeStreamRef {
                     batches: &self.whole_batches,
                     rows: rows_buf,

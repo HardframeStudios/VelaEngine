@@ -267,7 +267,7 @@ impl VolumetricGpuState {
                 module: &gr_mod,
                 entry_point: Some("god_rays_cs"),
                 compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                cache: None,
+                cache: vela_shader::pipeline_cache!(device),
             });
 
             // SAFETY: Build-time Naga-validated GLSL shader matching froxel_scatter_contract().
@@ -290,7 +290,7 @@ impl VolumetricGpuState {
                     module: &fs_mod,
                     entry_point: Some("froxel_scatter_cs"),
                     compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                    cache: None,
+                    cache: vela_shader::pipeline_cache!(device),
                 });
 
             // SAFETY: Build-time Naga-validated GLSL shader matching froxel_integrate_contract().
@@ -313,7 +313,7 @@ impl VolumetricGpuState {
                     module: &fi_mod,
                     entry_point: Some("froxel_integrate_cs"),
                     compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                    cache: None,
+                    cache: vela_shader::pipeline_cache!(device),
                 });
 
             (

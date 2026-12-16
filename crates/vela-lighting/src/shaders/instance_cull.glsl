@@ -9,7 +9,7 @@ layout(std140, set = 0, binding = 0) uniform InstCullParams {
     mat4 hiz_clip;
     vec4 hiz_size;
     // (total_instances, num_batches, flags, max_rejects)
-    // flags: bit 0 = is_late, bit 1 = prev_valid
+    // flags: bit 0 = is_late, bit 1 = prev_valid, bit 2 = compact commands
     uvec4 state;
     vec4 planes[6];
 } params;
@@ -25,7 +25,7 @@ struct Instance {
 struct GpuWholeBatch {
     // (first_index, index_count, base_vertex, first_instance)
     uvec4 draw_base;
-    // (instance_count, prefix_end, 0, 0)
+    // (instance_count, prefix_end, material, 0)
     uvec4 count_prefix;
     vec4 local_center;
     vec4 local_half;
@@ -57,13 +57,13 @@ layout(std430, set = 0, binding = 5) buffer OutRowsBuf {
 layout(std430, set = 0, binding = 6) buffer RejectInstsBuf {
     uvec2 reject_insts[];
 };
-// 8 u32 control + stats block:
+// Control + stats block (8 u32, 9 with compaction):
 //   [0..2] late_dispatch (x, y, z)
 //   [3]    reject_count
 //   [4]    early_drawn
 //   [5]    late_drawn
 //   [6]    candidates
-//   [7]    reserved
+//   [7..8] compact early and late draw counts
 layout(std430, set = 0, binding = 7) buffer CtrlBuf {
     uint ctrl[];
 };
@@ -160,8 +160,17 @@ void main() {
         ctrl[5] = 0u;
         ctrl[6] = params.state.x;
         ctrl[7] = 0u;
+        if ((params.state.z & 4u) != 0u) { ctrl[8] = 0u; }
     }
     if (b < params.state.y) {
+        if ((params.state.z & 4u) != 0u) {
+            uint dst = params.state.y + b;
+            out_draws[dst].index_count = 0u;
+            out_draws[dst].instance_count = 0u;
+            out_draws[dst].first_index = 0u;
+            out_draws[dst].base_vertex = 0u;
+            out_draws[dst].first_instance = 0u;
+        }
         uvec4 base = batches[b].draw_base;
         out_draws[b].index_count = base.y;
         out_draws[b].instance_count = 0u;
@@ -267,5 +276,47 @@ void main() {
     uint dst = batch.draw_base.w + slot_off;
     out_rows[dst] = row;
     atomicAdd(ctrl[5], 1u);
+}
+#endif
+
+#ifdef ENTRY_compact_inst_draws
+// Stable rank sort within 64-command tiles. One global allocation per tile;
+// source and destination ranges are disjoint, including the partial last tile.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared uvec2 material_live[64];
+shared uint tile_base;
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint b = gl_GlobalInvocationID.x;
+    uint count = 0u;
+    uint key = 0u;
+    if (b < params.state.y) {
+        count = atomicAdd(out_draws[b].instance_count, 0u);
+        key = batches[b].count_prefix.z;
+    }
+    material_live[lane] = uvec2(key, count);
+    barrier();
+    uint rank = 0u;
+    uint live = 0u;
+    for (uint i = 0u; i < 64u; ++i) {
+        uvec2 other = material_live[i];
+        if (other.y != 0u) {
+            live++;
+            if (other.x < key || (other.x == key && i < lane)) { rank++; }
+        }
+    }
+    if (lane == 0u) {
+        tile_base = atomicAdd(ctrl[7u + (params.state.z & 1u)], live);
+    }
+    barrier();
+    if (count != 0u) {
+        uint dst = params.state.y + tile_base + rank;
+        uvec4 base = batches[b].draw_base;
+        out_draws[dst].index_count = base.y;
+        out_draws[dst].instance_count = count;
+        out_draws[dst].first_index = base.x;
+        out_draws[dst].base_vertex = base.z;
+        out_draws[dst].first_instance = base.w;
+    }
 }
 #endif

@@ -42,3 +42,20 @@ pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract}
 pub use wgpu_ext::{
     FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
 };
+
+#[cfg(feature = "pipeline-cache")]
+pub mod cache;
+#[cfg(feature = "pipeline-cache")]
+#[macro_export]
+macro_rules! pipeline_cache {
+    ($device:expr) => {
+        $crate::cache::PipelineLibrary::current($device).as_ref()
+    };
+}
+#[cfg(not(feature = "pipeline-cache"))]
+#[macro_export]
+macro_rules! pipeline_cache {
+    ($device:expr) => {
+        None
+    };
+}

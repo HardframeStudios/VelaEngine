@@ -60,6 +60,32 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Build lazy paths at load time, before sparse updates or transparent objects appear.
+    #[cfg(feature = "pipeline-cache")]
+    pub fn prewarm(&mut self, clouds: bool) -> &mut Self {
+        lock_scene(&self.scene_gpu)
+            .instances
+            .scatter
+            .get_or_insert_with(|| super::pool::InstanceScatterState::new(&self.device));
+        if clouds {
+            self.cloud
+                .get_or_insert_with(|| CloudRenderer::new(&self.device, self.surface_format));
+        }
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &mut self.pbr {
+            pbr.blend_pipeline.get_or_insert_with(|| {
+                scene_pipeline(
+                    &self.device,
+                    &pbr.shader,
+                    Some(self.surface_format),
+                    true,
+                    Some(&pbr.layout),
+                    true,
+                )
+            });
+        }
+        self
+    }
     /// Use an sRGB render target. `shadow_size` is the dimension of the square
     /// light depth texture; set to 1 for a minimal placeholder without shadows.
     pub fn new(device: &w::Device, format: w::TextureFormat, shadow_size: u32) -> Self {
@@ -784,7 +810,7 @@ pub fn scene_pipeline(
             },
         ),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 

@@ -115,7 +115,7 @@ pub fn create_vis_resolve_pipeline(
             targets: &[Some(surface_format.into())],
         }),
         multiview_mask: None,
-        cache: None,
+        cache: vela_shader::pipeline_cache!(device),
     })
 }
 

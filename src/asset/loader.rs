@@ -17,6 +17,10 @@ pub struct AssetLoader {
     pub requests: Mutex<HashMap<PathBuf, WeakAsset>>,
     pub resources: Arc<ResourceCache>,
     pub max_file_bytes: u64,
+    /// When set, index only the metadata (up to this many bytes) and page the
+    /// compressed mips via ResidencyManager. Set before the first request.
+    #[cfg(feature = "range-streaming")]
+    pub metadata_budget: Option<usize>,
 }
 
 impl Default for AssetLoader {
@@ -25,6 +29,8 @@ impl Default for AssetLoader {
             requests: Mutex::new(HashMap::with_capacity(32)),
             resources: Arc::new(ResourceCache::default()),
             max_file_bytes: 512 << 20,
+            #[cfg(feature = "range-streaming")]
+            metadata_budget: None,
         }
     }
 }
@@ -53,6 +59,8 @@ impl AssetLoader {
         let result = Arc::downgrade(&handle);
         let resources = self.resources.clone();
         let limit = self.max_file_bytes;
+        #[cfg(feature = "range-streaming")]
+        let metadata_budget = self.metadata_budget;
         let source = path.to_owned();
         let pool = global_pool();
         if pool.helper_count == 0 {
@@ -62,8 +70,14 @@ impl AssetLoader {
             if result.strong_count() == 0 {
                 return;
             }
-            let loaded = std::panic::catch_unwind(|| Self::read(&source, limit, &resources))
-                .unwrap_or_else(|_| Err(io::Error::other("asset worker panicked")));
+            let loaded = std::panic::catch_unwind(|| {
+                #[cfg(feature = "range-streaming")]
+                if let Some(budget) = metadata_budget {
+                    return super::ranges::Source::index_limited(&source, budget, limit);
+                }
+                Self::read(&source, limit, &resources)
+            })
+            .unwrap_or_else(|_| Err(io::Error::other("asset worker panicked")));
             if let Some(output) = result.upgrade() {
                 let _ = output.set(loaded);
             }

@@ -273,3 +273,56 @@ fn embedded_gltf_and_glb_share_mesh_and_materials() -> Result<()> {
     assert!(import(text.replace("[1,2]", "[0,2]").as_bytes(), None).is_err());
     Ok(())
 }
+
+#[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
+#[test]
+fn mobile_profiles_keep_rgba_mips_and_validate_tags() -> Result<()> {
+    use image::{Rgba, RgbaImage};
+    use vela::asset::{Header, Profile, Slot};
+    let layers = [RgbaImage::from_pixel(7, 5, Rgba([10, 30, 230, 83]))];
+    for profile in [
+        #[cfg(feature = "profile-astc")]
+        Profile::Astc,
+        #[cfg(feature = "profile-etc2")]
+        Profile::Etc2,
+    ] {
+        let mut bake = Bake {
+            profile,
+            ..Bake::default()
+        };
+        bake.textures[0] = Some(vela_bake::maps::compress_profile(
+            Slot::Base,
+            &layers,
+            profile,
+        )?);
+        let mut data = bake.encode()?;
+        let asset = Asset::read(&data)?;
+        let image = asset.images[0].as_ref().context("base")?;
+        assert_eq!(image.header.profile(), Some(profile));
+        assert_eq!(
+            image.levels.iter().map(|m| m.len()).collect::<Vec<_>>(),
+            [64, 16, 16, 16]
+        );
+        let block = image.levels[3];
+        match profile {
+            Profile::Astc => {
+                let bits = u128::from_le_bytes(block.try_into()?);
+                assert_eq!(bits & 2047, 0x42);
+                assert_eq!((bits >> 13) & 15, 12);
+                assert_eq!(
+                    (bits >> 17) as u64,
+                    u64::from_le_bytes([10, 10, 30, 30, 230, 230, 83, 83])
+                );
+            }
+            Profile::Etc2 => {
+                assert_eq!(block[0], 83);
+                assert_eq!(block[1], 0);
+                assert_eq!(block[11] & 3, 0);
+            }
+            Profile::Bc => anyhow::bail!("wrong profile"),
+        }
+        data[size_of::<Header>() + 1] = 99;
+        assert!(Asset::read(&data).is_err());
+    }
+    Ok(())
+}

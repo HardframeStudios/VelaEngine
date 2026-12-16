@@ -69,6 +69,12 @@ vec3 flare(vec2 uv, float visibility) {
                 + vec3(0.52,0.95,0.66)*ghost(p+axis*0.91,0.029)
                 + vec3(0.97,0.41,0.28)*ghost(p+axis*1.42,0.143)
                 + vec3(0.25,0.45,0.37)*ghost(p-axis*0.39,0.043);
+    // Dispersion along the optical axis separates the coatings on the rim
+    // of the largest ghost. Collapse the reflection train on-axis.
+    vec2 rim = p+axis*1.42;
+    vec3 fringe = vec3(ghost(rim-axis*0.023,0.142),0.0,ghost(rim+axis*0.023,0.144));
+    ghosts += fringe*vec3(0.36,0.0,0.67);
+    ghosts *= smoothstep(0.0,0.025,dot(axis,axis));
     return (f.solar.rgb*(halo+streak+rays) + ghosts*f.sun.w*0.19)*f.sun.z*visibility;
 }
 
@@ -79,7 +85,12 @@ vec3 filmic(vec3 c) {
     // or scaling middle gray when the display headroom changes.
     float room = f.film.w-1.0;
     vec3 excess = max(x-1.0,vec3(0.0));
-    return sdr + room*excess*excess/(excess*excess+4.0*room+1e-5);
+    vec3 mapped = sdr + room*excess*excess/(excess*excess+4.0*room+1e-5);
+    // Preserve colored emitters without changing gray or exceeding the
+    // existing display shoulder. Leave the toe and midtones alone.
+    float peak = max(x.r,max(x.g,x.b));
+    float white = max(mapped.r,max(mapped.g,mapped.b));
+    return mix(mapped,x*(white/max(peak,1e-6)),f.response.x*smoothstep(0.18,1.0,peak));
 }
 
 // Attenuate along the refracted sightline, not merely the axial Z distance.
@@ -97,8 +108,15 @@ vec3 underwater(vec3 color, vec2 uv, float t) {
             vec2 ripple = sin(x.yx*1.7 + t*vec2(0.62,-0.48));
             vec2 phase = x*vec2(3.9,4.3)+ripple*1.3+t*vec2(0.75,0.49);
             vec2 fold = sin(phase)+0.45*sin(phase.yx*1.7-t);
-            float focus = exp2(-19.0*min(fold.x*fold.x,fold.y*fold.y));
-            color *= 1.0 + f.eye.w*(focus-0.27)*(1.0-smoothstep(8.0,36.0,dist));
+            // Spectral separation at the caustic folds, with a soft foot
+            // under the narrow bright core. Fade out before distant aliasing.
+            vec3 band = vec3(-0.045,0.0,0.055);
+            vec3 a = fold.x+band;
+            vec3 b = fold.y-band;
+            vec3 width = min(a*a,b*b);
+            vec3 focus = exp2(-28.0*width)+0.32*exp2(-4.0*width);
+            float strength = f.water.w*f.eye.w*(1.0-smoothstep(8.0,36.0,dist));
+            color *= max(vec3(0.0),1.0+strength*(focus-0.32));
         }
     }
     vec3 trans = exp(-vec3(0.083,0.032,0.019)*min(dist+2.0,100.0));
@@ -130,15 +148,21 @@ void main() {
     }
     vec3 color = source(uv);
     if (f.lens.y > 0.0) {
-        vec2 shift = 2.0*p*r2*f.lens.y*f.size.zw;
+        vec2 shift = (2.0*p*r2 + wet.xy*0.045*f.glass.z)*f.lens.y*f.size.zw;
         color.r = source(uv+shift).r;
         color.b = source(uv-shift).b;
     }
     if (f.lens.z > 0.0 || fog > 0.0) {
-        vec3 low = tent(uv,0.85+fog*11.0);
-        vec3 limit = 0.2*color+0.008;
-        color += clamp((color-low)*f.lens.z,-limit,limit)*(1.0-fog);
-        color = mix(color,low,fog);
+        vec3 low = tent(uv,0.85);
+        // Sharpen only local detail, not the wider diffusion footprint.
+        // Taper the response at high-contrast edges to suppress halos.
+        float contrast = abs(luma(color-low))/(luma(abs(color)+abs(low))+0.01);
+        vec3 limit = 0.2*abs(color)+0.008;
+        color += clamp((color-low)*f.lens.z,-limit,limit)*(1.0-fog)*(1.0-contrast);
+        if (fog > 0.0) {
+            vec3 diffuse = 0.6*tent(uv,1.3+fog*4.0)+0.4*tent(uv,1.7+fog*10.0);
+            color = mix(color,diffuse,fog);
+        }
     }
     vec2 meter = metered();
     color *= meter.x*f.meter.w;

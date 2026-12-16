@@ -107,6 +107,18 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     scene.background = Vec3::splat(0.2);
     pipe.render(&queue, &mut scene, camera, &view)?;
     assert!(read_pixel(&device, &queue, &out)?[0] < 15);
+    // Downstream topology changes must not reset adaptation to the new
+    // scene's instant gain. Tightening a gain limit takes effect immediately.
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.settings.bloom.strength = 0.1;
+    post.settings.bloom.anamorphic = 1.;
+    post.settings.temporal.shutter_degrees = 180.;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_pixel(&device, &queue, &out)?[0] < 15);
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.settings.exposure.min_gain = 0.6;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_pixel(&device, &queue, &out)?[0].abs_diff(31) <= 2);
     pipe.post
         .as_mut()
         .context("missing processor")?
@@ -156,6 +168,16 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     assert!(!pipe.renderer.vis_resolve.linear_output);
     assert!(pipe.post.as_ref().is_some_and(|p| p.previous.is_none()));
 
+    // Peak-driven filmic compression keeps a bright line's color ratios.
+    scene.background = Vec3::new(8., 2., 1.);
+    let mut chroma = PostSettings::linear();
+    chroma.color.filmic = true;
+    chroma.color.highlight_chroma = 1.;
+    pipe.settings.hdr.enabled = true;
+    pipe.enable_post(chroma);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [r, g, b, _] = read_pixel(&device, &queue, &out)?;
+    assert!(r == 255 && g.abs_diff(64) <= 1 && b.abs_diff(32) <= 1);
     // Scene linear can exceed display white. The extended filmic shoulder must
     // compress, not clip, a value that would overflow the half-float source.
     let hdr = w::TextureFormat::Rgba16Float;
@@ -326,6 +348,19 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     post.settings.underwater.refraction_px = 0.;
     write(&depth, &[[0; 4]; 81]);
     assert!(render(&mut post)? < 6, "distant water absorbs red");
+
+    // Normalized bloom scatters the same energy across a uniform field even
+    // on an odd-sized pyramid with the widest horizontal kernel.
+    pixels.fill([64; 4]);
+    write(&color, &pixels);
+    post.settings = PostSettings::linear();
+    post.settings.bloom.strength = 1.;
+    post.settings.bloom.threshold = 0.;
+    post.settings.bloom.knee = 0.;
+    for wide in [0., 1.] {
+        post.settings.bloom.anamorphic = wide;
+        assert!(render(&mut post)?.abs_diff(128) <= 2);
+    }
     Ok(())
 }
 

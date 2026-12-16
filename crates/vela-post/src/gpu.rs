@@ -95,13 +95,14 @@ impl PostProcessor {
             [size.width, size.height],
             self.pipelines.custom.is_some(),
         );
-        if self.targets.as_ref().is_none_or(|t| t.topology != topology) {
-            self.targets = Some(Targets::new(&self.pipelines.device, topology));
-            self.reset_history();
+        let device = &self.pipelines.device;
+        let targets = self.targets.get_or_insert_with(|| {
+            self.previous = None;
+            Targets::new(device, topology)
+        });
+        if targets.topology != topology && !targets.reconfigure(device, topology) {
+            self.previous = None;
         }
-        let Some(targets) = &mut self.targets else {
-            return;
-        };
         let index = self.frame_index as usize & 1;
         let dt = frame.delta_seconds.clamp(0., 0.5);
         self.time += dt;
@@ -168,6 +169,7 @@ pub struct FrameUniform {
     pub meter: [f32; 4],
     pub rates: [f32; 4],
     pub bloom: [f32; 4],
+    pub response: [f32; 4],
     pub lens: [f32; 4],
     pub film: [f32; 4],
     pub grade: [[f32; 4]; 3],
@@ -232,6 +234,7 @@ impl FrameUniform {
         let e = s.exposure;
         let b = s.bloom;
         let scatter = b.scatter.clamp(0., 1.);
+        let wide = b.anamorphic.clamp(0., 1.);
         let energy = (0..topology.levels).fold(0., |sum, _| 1. + scatter * sum);
         let strength = if energy > 0. { b.strength / energy } else { 0. };
         let l = s.lens;
@@ -273,6 +276,13 @@ impl FrameUniform {
                 f32::from(topology.meter),
             ],
             bloom: [b.threshold.max(0.), b.knee.max(0.), strength, scatter],
+            // The center and two symmetric pairs always integrate to one.
+            response: [
+                c.highlight_chroma.clamp(0., 1.),
+                1. - 0.72 * wide,
+                0.25 * wide,
+                0.11 * wide,
+            ],
             lens: [
                 l.distortion.clamp(-0.3, 1.),
                 l.aberration_px,

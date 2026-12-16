@@ -53,6 +53,8 @@ pub struct Bloom {
     pub strength: f32,
     /// Contribution of the next wider lobe, 0..1.
     pub scatter: f32,
+    /// Horizontal diffusion in the upsample filter, 0 (round) to 1 (wide).
+    pub anamorphic: f32,
     /// Up to eight reduced resolutions. Zero omits the pyramid.
     pub levels: u32,
 }
@@ -80,6 +82,9 @@ pub struct ColorGrade {
     pub gamma: f32,
     /// False preserves linear light (e.g. after a custom tone mapper).
     pub filmic: bool,
+    /// Preserve RGB ratios in bright filmic highlights. Zero uses independent
+    /// channel shoulders; one maps the brightest channel and scales the others.
+    pub highlight_chroma: f32,
     /// Display headroom relative to SDR white. Values >1 need a float target.
     pub peak_white: f32,
 }
@@ -136,6 +141,7 @@ impl Default for PostSettings {
                 knee: 0.5,
                 strength: 0.12,
                 scatter: 0.8,
+                anamorphic: 0.,
                 levels: 6,
             },
             lens: Lens {
@@ -152,6 +158,7 @@ impl Default for PostSettings {
                 contrast: 1.,
                 gamma: 1.,
                 filmic: true,
+                highlight_chroma: 0.,
                 peak_white: 1.,
             },
             glass: Glass {

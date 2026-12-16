@@ -258,6 +258,13 @@ pub struct Topology {
     pub custom: bool,
 }
 impl Topology {
+    /// Only changes after the temporal and metering passes preserve history.
+    pub fn shares_history(self, other: Self) -> bool {
+        self.extent == other.extent
+            && self.taa == other.taa
+            && self.meter == other.meter
+            && self.custom == other.custom
+    }
     pub fn new(s: &PostSettings, extent: [u32; 2], custom: bool) -> Self {
         let max_levels = u32::BITS - extent[0].max(extent[1]).saturating_sub(1).leading_zeros();
         Self {
@@ -290,13 +297,8 @@ pub struct Targets {
 impl Targets {
     pub fn new(device: &w::Device, topology: Topology) -> Self {
         let full = |label| image(device, label, topology.extent, false);
-        let mut size = topology.extent;
         let mut bloom = Vec::with_capacity(topology.levels as usize);
-        let format = bloom_format(device);
-        for _ in 0..topology.levels {
-            size = size.map(|v| v.div_ceil(2));
-            bloom.push(image_with_format(device, "bloom", size, false, format));
-        }
+        Self::resize_bloom(device, topology, &mut bloom);
         Self {
             topology,
             meter: std::array::from_fn(|_| image(device, "exposure + visibility", [1, 1], true)),
@@ -307,6 +309,42 @@ impl Targets {
             blurred: topology.blur.then(|| full("shutter")),
             bloom,
             plans: [[None, None], [None, None]],
+        }
+    }
+
+    /// Update downstream passes without disturbing exposure, history parity
+    /// or the overlapping part of the bloom pyramid. Returns whether history survived.
+    pub fn reconfigure(&mut self, device: &w::Device, topology: Topology) -> bool {
+        if !self.topology.shares_history(topology) {
+            *self = Self::new(device, topology);
+            return false;
+        }
+        self.plans = [[None, None], [None, None]];
+        if topology.blur != self.topology.blur {
+            self.blurred = topology
+                .blur
+                .then(|| image(device, "shutter", topology.extent, false));
+        }
+        Self::resize_bloom(device, topology, &mut self.bloom);
+        self.topology = topology;
+        true
+    }
+
+    pub fn resize_bloom(device: &w::Device, topology: Topology, bloom: &mut Vec<w::TextureView>) {
+        let levels = topology.levels as usize;
+        bloom.truncate(levels);
+        if bloom.len() == levels {
+            return;
+        }
+        bloom.reserve(levels - bloom.len());
+        let format = bloom_format(device);
+        let mut size = bloom.last().map_or(topology.extent, |last| {
+            let extent = last.texture().size();
+            [extent.width, extent.height]
+        });
+        for _ in bloom.len()..levels {
+            size = size.map(|v| v.div_ceil(2));
+            bloom.push(image_with_format(device, "bloom", size, false, format));
         }
     }
 

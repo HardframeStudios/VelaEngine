@@ -56,7 +56,8 @@ void main() {
             gain = clamp(f.meter.x*exp2(-ev),f.meter.y,f.meter.z);
             if (f.clock.w > 0.0) {
                 float rate = gain > old.x ? f.rates.x : f.rates.y;
-                gain = exp2(mix(log2(max(old.x,1e-5)),log2(gain),1.0-exp(-rate*f.clock.y)));
+                float adapted = exp2(mix(log2(max(old.x,1e-5)),log2(gain),1.0-exp(-rate*f.clock.y)));
+                gain = clamp(adapted,f.meter.y,f.meter.z);
             }
         }
         float visibility = mix(float(visible)/208.0,old.y,f.clock.w*exp(-f.rates.z*f.clock.y));

@@ -8,6 +8,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 meter;                // target grey (0 = manual), min gain, max gain, manual gain
     vec4 rates;                // brighten, darken, flare response, metering enabled
     vec4 bloom;                // threshold, knee, strength, scatter
+    vec4 response;             // filmic chroma, bloom center / inner / outer weights
     vec4 lens;                 // distortion, aberration px, sharpening, vignette
     vec4 film;                 // grain, inverse gamma, filmic enabled, peak white
     vec4 grade[3];             // precomposed 3x4 linear color transform

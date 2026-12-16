@@ -96,7 +96,17 @@ vec4 temporal_resolve(vec2 uv) {
     // A static edge can alternate sky and surface as jitter changes. Keep
     // variance-clipped history there, but not on a moving disocclusion.
     bool consistent = depth_match(hist.a,prev.z);
-    if (!consistent && motion >= 1.0) { return vec4(mix(center,source(uv+f.temporal.xy),0.45),z); }
+    if (!consistent) {
+        // A bilinear depth between a bright foreground and the sky belongs
+        // to neither. Rescue only a *matching* nearest color/depth pair.
+        vec4 nearest = texelFetch(aux_tex,ivec2(prev.xy*f.size.xy),0);
+        consistent = depth_match(nearest.a,prev.z);
+        if (consistent) {
+            hist = nearest;
+        } else if (motion >= 1.0) {
+            return vec4(mix(center,source(uv+f.temporal.xy),0.45),z);
+        }
+    }
 
     // Clip to the box along the color vector, preserving hue.
     vec3 mean;
@@ -126,10 +136,16 @@ vec4 shutter_blur(vec2 uv) {
     float pixels = sqrt(squared);
     radius *= min(1.0,f.shutter.y/pixels);
     int pairs = min(int(ceil(min(pixels,f.shutter.y))),(int(f.shutter.z)-1)/2);
+    // Stratify undersampled long exposures to avoid comb-like copies of
+    // highlights. Mirror the offsets so a stationary centroid never drifts.
+    float phase = 0.0;
+    if (min(pixels,f.shutter.y) > float(pairs)) {
+        phase = fract(52.982*fract(dot(gl_FragCoord.xy,vec2(0.06711,0.005837))))-0.5;
+    }
     vec3 sum = center;
     float weight = 1.0;
     for (int i=1; i<=pairs; ++i) {
-        vec2 offset = radius*(float(i)/float(pairs));
+        vec2 offset = radius*((float(i)+phase)/(float(pairs)+abs(phase)));
         for (int side=-1; side<=1; side+=2) {
             vec2 p = uv+float(side)*offset;
             if (all(greaterThanEqual(p,vec2(0.0))) && all(lessThan(p,vec2(1.0))) &&

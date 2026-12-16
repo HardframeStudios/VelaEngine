@@ -34,10 +34,29 @@ void main() {
 }
 #endif
 #ifdef ENTRY_reduce_fs
-void main() { o_color = vec4(tent(v_uv,0.85),1.0); }
+// Overlapping 2x2 boxes (Jimenez, Next Generation Post Processing).
+// A thin moving highlight should feed neighboring lobes before decimation.
+void main() {
+    vec2 d = 2.0/vec2(textureSize(source_tex,0));
+    vec2 x = vec2(d.x,0.0);
+    vec2 y = vec2(0.0,d.y);
+    vec3 axes = source(v_uv+x)+source(v_uv-x)+source(v_uv+y)+source(v_uv-y);
+    vec3 outer = tent(v_uv,2.0);
+    vec3 inner = tent(v_uv,1.0);
+    o_color = vec4(0.5*inner+0.125*(outer+source(v_uv))+0.0625*axes,1.0);
+}
 #endif
 #ifdef ENTRY_expand_fs
-void main() { o_color = vec4(tent(v_uv,0.5)*f.bloom.w,0.0); }
+void main() {
+    vec3 c = tent(v_uv,0.5);
+    if (f.response.z > 0.0) {
+        // Scatter horizontally at *each* scale, not just on the final image.
+        vec2 x = vec2(1.0/float(textureSize(source_tex,0).x),0.0);
+        c = c*f.response.y + (source(v_uv+1.5*x)+source(v_uv-1.5*x))*f.response.z
+                           + (source(v_uv+3.5*x)+source(v_uv-3.5*x))*f.response.w;
+    }
+    o_color = vec4(c*f.bloom.w,0.0);
+}
 #endif
 #ifdef ENTRY_composite_fs
 #include "composite.glsl"

@@ -83,6 +83,10 @@ name = "shaders"
 required-features = ["desktop", "hud", "diagnostics", "devtools"]
 
 [[example]]
+name = "afterlight"
+required-features = ["post", "devtools"]
+
+[[example]]
 name = "volumetrics"
 required-features = ["post", "lighting", "desktop", "hud", "diagnostics", "devtools"]
 

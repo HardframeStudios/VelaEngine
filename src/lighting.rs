@@ -2,6 +2,9 @@
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
 
 pub use vela_lighting::*;
+#[cfg(feature = "advanced-lighting")]
+#[path = "lighting_materials.rs"]
+pub mod materials;
 
 #[path = "lighting_extract.rs"]
 pub mod extract;
@@ -40,6 +43,8 @@ const _: () = assert!(
 #[cfg(feature = "gpu")]
 pub struct LightingPipeline {
     pub renderer: gpu::LitRenderer,
+    #[cfg(feature = "advanced-lighting")]
+    pub materials: materials::LightingMaterials,
     /// Shared GPU geometry pool and persistent instance buffer (shareable with [`crate::gpu::Renderer`]).
     pub scene_gpu: SharedGpuScene,
     /// Group 1 of the mesh pipelines, and the buffer generation it was built for.
@@ -139,6 +144,8 @@ impl LightingPipeline {
             )
         };
         Self {
+            #[cfg(feature = "advanced-lighting")]
+            materials: materials::LightingMaterials::new(&renderer),
             instances_group: group,
             bound_instances,
             uploaded_bytes: 0,
@@ -335,8 +342,10 @@ impl LightingPipeline {
                 .encode_clouds(queue, &mut encoder, &list, light, [width, height])
                 .map_err(RenderError::from);
             if cloud_res.is_ok() {
-                self.encode(&mut encoder, target, &mut extractor, scene.background);
+                self.encode_opaque(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds(&mut encoder, target);
+                #[cfg(feature = "hdr-transparency")]
+                self.draw_transparent(&mut encoder, target);
                 #[cfg(feature = "post")]
                 if let (Some(post), Some(frame)) = (&mut self.post, post_frame) {
                     let temporal = post.settings.temporal;
@@ -507,6 +516,10 @@ impl LightingPipeline {
         #[cfg(not(feature = "shadow-cache"))]
         let hit_mask = 0u8;
 
+        #[cfg(feature = "advanced-lighting")]
+        let settings = self
+            .materials
+            .prepare(&self.renderer, queue, &mut gpu, view, settings)?;
         let proj = view.projection_matrix();
         let eff_lod_px = if view.lod_pixels > 0.0 {
             view.lod_pixels
@@ -791,6 +804,18 @@ impl LightingPipeline {
         extracted: &mut SceneLightingExtractor,
         clear: Vec3,
     ) {
+        self.encode_opaque(encoder, target, extracted, clear);
+        #[cfg(feature = "hdr-transparency")]
+        self.draw_transparent(encoder, target);
+    }
+
+    pub fn encode_opaque(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        extracted: &mut SceneLightingExtractor,
+        clear: Vec3,
+    ) {
         let shared = std::sync::Arc::clone(&self.scene_gpu);
         let mut gpu = lock_scene(&shared);
         #[cfg(not(feature = "csm"))]
@@ -798,11 +823,20 @@ impl LightingPipeline {
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
+            #[cfg(feature = "advanced-lighting")]
+            let Some(group) = &self.materials.group else {
+                return;
+            };
             let mut draws = std::mem::take(&mut self.draws);
             resolve_draws(&self.color, pool, &mut draws[0]);
             let buffers = Some(gpu::MeshBuffers {
                 vertices: &pool.vertices,
                 indices: &pool.indices,
+                #[cfg(feature = "advanced-lighting")]
+                resolve_instances: &self.instances_group,
+                #[cfg(feature = "advanced-lighting")]
+                instances: group,
+                #[cfg(not(feature = "advanced-lighting"))]
                 instances: &self.instances_group,
             });
             let (main_draws, shadow_draws) = draws.split_at_mut(1);
@@ -875,7 +909,14 @@ impl LightingPipeline {
             let shadow_inputs = gpu::ShadowPassInputs::default();
 
             self.renderer
-                .encode_frame(encoder, target, &main_ref, &shadow_inputs, clear);
+                .encode_opaque_passes(encoder, target, &main_ref, &shadow_inputs, clear);
+            #[cfg(feature = "hdr-transparency")]
+            let finish = self.materials.blended.is_empty();
+            #[cfg(not(feature = "hdr-transparency"))]
+            let finish = true;
+            if finish && let Some(timers) = &mut self.renderer.timers {
+                timers.finish(encoder);
+            }
             self.draws = draws;
         }
         {
@@ -911,72 +952,8 @@ impl LightingPipeline {
     }
 }
 
-/// Group 1 of the mesh pipelines over the instance storage buffer.
 #[cfg(feature = "gpu")]
-pub fn instances_group(
-    device: &w::Device,
-    renderer: &gpu::LitRenderer,
-    instances: &InstanceBuffer,
-) -> w::BindGroup {
-    device.create_bind_group(&w::BindGroupDescriptor {
-        label: Some("vela-lighting instances"),
-        layout: &renderer.instances_bgl,
-        entries: &[w::BindGroupEntry {
-            binding: 0,
-            resource: instances.buffer.as_entire_binding(),
-        }],
-    })
-}
-
-/// One pass's stream over the shared buffers.
+#[path = "lighting_stream.rs"]
+pub mod stream;
 #[cfg(feature = "gpu")]
-pub fn stream_ref<'a>(
-    buffers: Option<gpu::MeshBuffers<'a>>,
-    stream: &'a Stream,
-    draws: &'a [gpu::IndexedDraw],
-) -> gpu::MeshStreamRef<'a> {
-    gpu::MeshStreamRef {
-        buffers,
-        rows: stream.buffer.as_ref(),
-        draws,
-        indirect: stream.multi_draw(),
-        candidates: stream
-            .candidates()
-            .map(|(draws, boxes, count)| gpu::Candidates {
-                draws,
-                boxes,
-                count,
-            }),
-    }
-}
-
-/// Resolve the draws of a stream into pooled index ranges.
-#[cfg(feature = "gpu")]
-pub fn resolve_draws(stream: &Stream, pool: &GeometryPool, out: &mut Vec<gpu::IndexedDraw>) {
-    out.clear();
-    out.extend(stream.draws.iter().filter_map(|d| {
-        let slot = pool.slot(d.key)?;
-        Some(gpu::IndexedDraw {
-            first_index: slot.first_index,
-            index_count: slot.index_count,
-            base_vertex: slot.base_vertex as i32,
-            instances: d.instances.clone(),
-            lod_masked: false,
-        })
-    }));
-    // Without one multi-draw for the cluster runs, each becomes a draw of one instance.
-    if stream.multi_draw().is_none() {
-        out.extend(
-            stream
-                .args
-                .iter()
-                .map(|&[count, _, first, base, instance]| gpu::IndexedDraw {
-                    first_index: first,
-                    index_count: count,
-                    base_vertex: base as i32,
-                    instances: instance..instance + 1,
-                    lod_masked: false,
-                }),
-        );
-    }
-}
+pub use stream::*;

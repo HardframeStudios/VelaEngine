@@ -7,6 +7,8 @@ pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
 pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
+#[cfg(feature = "materials")]
+pub const SURFACE_FORMAT: w::TextureFormat = w::TextureFormat::Rgba32Uint;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
@@ -92,6 +94,8 @@ pub struct ScreenTargets {
     pub vis_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub vis_view: w::TextureView,
+    #[cfg(feature = "materials")]
+    pub surface_view: w::TextureView,
     #[cfg(feature = "hdr")]
     /// Full-size only for edge-AA or explicit forward HDR draws.
     pub hdr_texture: w::Texture,
@@ -124,7 +128,9 @@ impl ScreenTargets {
             width,
             height,
             HDR_FORMAT,
-            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            w::TextureUsages::RENDER_ATTACHMENT
+                | w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_SRC,
         )
     }
 
@@ -227,6 +233,16 @@ impl ScreenTargets {
             vis_texture,
             #[cfg(feature = "hdr")]
             vis_view,
+            #[cfg(feature = "materials")]
+            surface_view: create_2d(
+                device,
+                "vela surface factors",
+                width,
+                height,
+                SURFACE_FORMAT,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&Default::default()),
             #[cfg(feature = "hdr")]
             hdr_texture,
             #[cfg(feature = "hdr")]

@@ -28,6 +28,12 @@ pub struct LitRenderer {
     pub screen: ScreenTargets,
     pub fallback: FallbackResources,
     pub shadow_sampler: w::Sampler,
+    #[cfg(feature = "ibl")]
+    pub environment: crate::gpu_ibl::Environment,
+    #[cfg(feature = "materials")]
+    pub mesh_bgl: w::BindGroupLayout,
+    #[cfg(feature = "hdr-transparency")]
+    pub blend_pipeline: w::RenderPipeline,
     pub linear_sampler: w::Sampler,
     pub lit_uniform: w::Buffer,
     /// Set to `Some(Occlusion::new(&device))` to cull the draw candidates of the
@@ -162,12 +168,18 @@ impl LitRenderer {
             compare: Some(w::CompareFunction::GreaterEqual),
             min_filter: w::FilterMode::Linear,
             mag_filter: w::FilterMode::Linear,
+            #[cfg(feature = "ibl")]
+            mipmap_filter: w::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        #[cfg(feature = "ibl")]
+        let environment = crate::gpu_ibl::Environment::new(device, 1);
         let linear_sampler = device.create_sampler(&w::SamplerDescriptor {
             label: Some("vela-lighting linear"),
             min_filter: w::FilterMode::Linear,
             mag_filter: w::FilterMode::Linear,
+            #[cfg(feature = "ibl")]
+            mipmap_filter: w::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -177,7 +189,15 @@ impl LitRenderer {
             size_of::<LitFrameUniform>() as u64,
         );
         let lit_bgl = create_lit_bgl(device);
-        let instances_bgl = create_instances_bgl(device);
+        let row_bgl = create_instances_bgl(device);
+        #[cfg(feature = "materials")]
+        let instances_bgl = crate::contracts::prepass_contract().create_bind_group_layout(
+            device,
+            1,
+            Some("vela lit materials"),
+        );
+        #[cfg(not(feature = "materials"))]
+        let instances_bgl = row_bgl.clone();
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::forward_lit_contract().
         let lit_mod = unsafe {
             crate::gpu_layouts::create_trusted_shader_module(
@@ -191,6 +211,16 @@ impl LitRenderer {
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
+        #[cfg(feature = "hdr-transparency")]
+        let blend_pipeline = create_lit_pipeline(
+            device,
+            &lit_layout,
+            &lit_mod,
+            HDR_FORMAT,
+            false,
+            w::CompareFunction::Greater,
+            Some(w::BlendState::ALPHA_BLENDING),
+        );
         let lit_ldr_pipeline = create_lit_pipeline(
             device,
             &lit_layout,
@@ -198,6 +228,7 @@ impl LitRenderer {
             surface_format,
             true,
             w::CompareFunction::Greater,
+            None,
         );
         #[cfg(feature = "hdr")]
         let lit_hdr_pipeline = create_lit_pipeline(
@@ -207,6 +238,7 @@ impl LitRenderer {
             HDR_FORMAT,
             false,
             w::CompareFunction::GreaterEqual,
+            None,
         );
 
         #[cfg(feature = "csm")]
@@ -346,11 +378,10 @@ impl LitRenderer {
         let vis_resolve = VisResolveState::new(
             device,
             &lit_bgl,
-            &instances_bgl,
+            &row_bgl,
             &lit_mod,
             surface_format,
-            &screen.vis_view,
-            &screen.depth_view,
+            &screen,
         );
 
         #[cfg(feature = "gtao")]
@@ -543,6 +574,8 @@ impl LitRenderer {
                 shadow_sampler: &shadow_sampler,
                 gtao_view: gtao_v,
                 contact_view: contact_v,
+                #[cfg(feature = "ibl")]
+                environment: &environment,
                 linear_sampler: &linear_sampler,
                 lights: lb,
                 headers: hb,
@@ -606,7 +639,13 @@ impl LitRenderer {
             },
             used_legacy_occlusion: false,
             lit_bgl,
-            instances_bgl,
+            instances_bgl: row_bgl,
+            #[cfg(feature = "materials")]
+            mesh_bgl: instances_bgl,
+            #[cfg(feature = "ibl")]
+            environment,
+            #[cfg(feature = "hdr-transparency")]
+            blend_pipeline,
             lit_bg,
             lit_ldr_pipeline,
             #[cfg(feature = "hdr")]
@@ -721,122 +760,6 @@ impl LitRenderer {
         } else {
             OcclusionStats::default()
         }
-    }
-
-    pub fn rebuild_bind_groups(&mut self) {
-        #[cfg(feature = "gtao")]
-        {
-            self.gtao_bg = build_ao_bg(
-                &self.device,
-                &self.gtao_bgl,
-                &self.gtao_uniform,
-                &self.screen.depth_view,
-                &self.screen.vis_view,
-                &self.screen.gtao_raw_view,
-                None,
-            );
-            self.gtao_filter_bg = build_ao_bg(
-                &self.device,
-                &self.gtao_filter_bgl,
-                &self.gtao_uniform,
-                &self.screen.depth_view,
-                &self.screen.vis_view,
-                &self.screen.gtao_filtered_view,
-                Some(&self.screen.gtao_raw_view),
-            );
-        }
-        #[cfg(feature = "contact-shadows")]
-        {
-            self.contact_bg = build_ao_bg(
-                &self.device,
-                &self.contact_bgl,
-                &self.contact_uniform,
-                &self.screen.depth_view,
-                &self.screen.vis_view,
-                &self.screen.contact_view,
-                None,
-            );
-        }
-        #[cfg(feature = "clustered-lights")]
-        {
-            self.grid_bg = build_grid_bg(
-                &self.device,
-                &self.grid_bgl,
-                &self.grid_uniform,
-                &self.lights_buffer,
-                &self.cell_headers,
-                &self.cell_indices,
-                &self.grid_allocator,
-            );
-        }
-
-        #[cfg(feature = "gtao")]
-        let gtao_v = if self.gtao_spatial_filter {
-            &self.screen.gtao_filtered_view
-        } else {
-            &self.screen.gtao_raw_view
-        };
-        #[cfg(not(feature = "gtao"))]
-        let gtao_v = &self.fallback.gtao_view;
-
-        #[cfg(feature = "contact-shadows")]
-        let contact_v = &self.screen.contact_view;
-        #[cfg(not(feature = "contact-shadows"))]
-        let contact_v = &self.fallback.white_view;
-
-        #[cfg(feature = "clustered-lights")]
-        let (lb, hb, ib) = (&self.lights_buffer, &self.cell_headers, &self.cell_indices);
-        #[cfg(not(feature = "clustered-lights"))]
-        let (lb, hb, ib) = (
-            &self.fallback.dummy_lights,
-            &self.fallback.dummy_headers,
-            &self.fallback.dummy_indices,
-        );
-
-        #[cfg(feature = "shadow-cache")]
-        let static_arr = &self.shadow_targets.static_array_view;
-        #[cfg(not(feature = "shadow-cache"))]
-        let static_arr = &self.shadow_targets.active_array_view;
-
-        self.lit_bg = build_lit_bg(LitBindInputs {
-            device: &self.device,
-            layout: &self.lit_bgl,
-            uniform: &self.lit_uniform,
-            shadow_array: &self.shadow_targets.active_array_view,
-            static_shadow_array: static_arr,
-            shadow_sampler: &self.shadow_sampler,
-            gtao_view: gtao_v,
-            contact_view: contact_v,
-            linear_sampler: &self.linear_sampler,
-            lights: lb,
-            headers: hb,
-            indices: ib,
-            fog_uniform: &self.volumetric.fog_ubo,
-            lfv_instances: &self.volumetric.lfv_instances,
-            lfv_tiles: &self.volumetric.lfv_tiles,
-            froxel_lut: self.volumetric.froxel_lut_view(),
-            god_rays_view: self.volumetric.god_rays_view(),
-            half_depth_view: self.volumetric.half_depth_view(),
-        });
-
-        #[cfg(feature = "hdr")]
-        {
-            self.resolve_bg = build_resolve_bg(
-                &self.device,
-                &self.resolve_bgl,
-                &self.resolve_uniform,
-                &self.screen.hdr_view,
-                gtao_v,
-                contact_v,
-                &self.linear_sampler,
-            );
-            self.vis_resolve.rebuild_bg(
-                &self.device,
-                &self.screen.vis_view,
-                &self.screen.depth_view,
-            );
-        }
-        self.rebuild_volumetric_bind_groups();
     }
 
     /// Resize screen targets, shadow arrays, or light-grid buffers lazily as needed.
@@ -957,3 +880,6 @@ impl LitRenderer {
         }
     }
 }
+
+#[path = "gpu_rebind.rs"]
+pub mod rebind;

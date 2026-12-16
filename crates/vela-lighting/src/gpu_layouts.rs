@@ -55,6 +55,8 @@ pub struct IndexedDraw {
 pub struct MeshBuffers<'a> {
     pub vertices: &'a w::Buffer,
     pub indices: &'a w::Buffer,
+    #[cfg(feature = "materials")]
+    pub resolve_instances: &'a w::BindGroup,
     pub instances: &'a w::BindGroup,
 }
 
@@ -237,6 +239,8 @@ pub struct GridUniform {
 }
 
 pub struct LitBindInputs<'a> {
+    #[cfg(feature = "ibl")]
+    pub environment: &'a crate::gpu_ibl::Environment,
     pub device: &'a w::Device,
     pub layout: &'a w::BindGroupLayout,
     pub uniform: &'a w::Buffer,
@@ -262,6 +266,16 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
         label: Some("vela-lighting lit bg"),
         layout: i.layout,
         entries: &[
+            #[cfg(feature = "ibl")]
+            w::BindGroupEntry {
+                binding: 18,
+                resource: w::BindingResource::TextureView(&i.environment.cube),
+            },
+            #[cfg(feature = "ibl")]
+            w::BindGroupEntry {
+                binding: 19,
+                resource: i.environment.uniform.as_entire_binding(),
+            },
             w::BindGroupEntry {
                 binding: 0,
                 resource: i.uniform.as_entire_binding(),
@@ -522,6 +536,19 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
             tex2d_entry(15, w::ShaderStages::FRAGMENT, false),
             blocker_array(16),
             blocker_array(17),
+            #[cfg(feature = "ibl")]
+            w::BindGroupLayoutEntry {
+                binding: 18,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: true },
+                    view_dimension: w::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            #[cfg(feature = "ibl")]
+            uniform_entry(19, w::ShaderStages::FRAGMENT),
         ],
     })
 }
@@ -533,6 +560,7 @@ pub fn create_lit_pipeline(
     format: w::TextureFormat,
     depth_write: bool,
     depth_compare: w::CompareFunction,
+    blend: Option<w::BlendState>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -557,7 +585,11 @@ pub fn create_lit_pipeline(
             module: shader,
             entry_point: Some("fragment"),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(format.into())],
+            targets: &[Some(w::ColorTargetState {
+                format,
+                blend,
+                write_mask: w::ColorWrites::ALL,
+            })],
         }),
         multiview_mask: None,
         cache: None,
@@ -570,7 +602,7 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
-    shadow_depth_pipeline(device, layout, shader, false)
+    shadow_depth_pipeline(device, layout, shader, cfg!(feature = "materials"))
 }
 
 #[cfg(feature = "csm")]
@@ -644,7 +676,11 @@ pub fn create_prepass_pipeline(
             module: shader,
             entry_point: Some("prepass_fs"),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(VIS_FORMAT.into())],
+            targets: &[
+                Some(VIS_FORMAT.into()),
+                #[cfg(feature = "materials")]
+                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
+            ],
         }),
         multiview_mask: None,
         cache: None,

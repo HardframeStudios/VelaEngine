@@ -14,6 +14,8 @@ use glam::Vec3;
 
 /// One simplified group's output vertices, coarse clusters, and local simplification error.
 pub struct GroupSimplifyOut {
+    #[cfg(feature = "textured-geometry")]
+    pub uvs: Vec<[f32; 2]>,
     pub vertices: Vec<Vertex>,
     pub clusters: Vec<MeshletRaw>,
     pub local_error: f32,
@@ -21,6 +23,8 @@ pub struct GroupSimplifyOut {
 
 /// Bundled context for simplifying one cluster group inside a worker thread.
 pub struct GroupSimplifyCtx<'a> {
+    #[cfg(feature = "textured-geometry")]
+    pub uvs: Option<&'a [[f32; 2]]>,
     pub vertices: &'a [Vertex],
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
@@ -376,6 +380,8 @@ pub fn execute_collapse(
             }
         }
 
+        #[cfg(feature = "textured-geometry")]
+        let best_vw = ws.uv_targets.map(|pair| pair[ui]).or(best_vw);
         if let Some(vw_u) = best_vw {
             let vw = vw_u as usize;
             if !ws.local_locked[vw] {
@@ -475,6 +481,17 @@ pub fn simplify_one_group(
     ctx: &GroupSimplifyCtx<'_>,
 ) -> GroupSimplifyOut {
     let in_tris: usize = group_clusters.iter().map(|c| c.tris.len()).sum();
+    #[cfg(feature = "textured-geometry")]
+    let mut local_uvs = ctx.uvs.map(|_| {
+        let mut local = std::mem::take(&mut ws.local_uvs);
+        local.clear();
+        local.reserve(in_tris * 3);
+        local
+    });
+    #[cfg(feature = "textured-geometry")]
+    {
+        ws.uv_targets = None;
+    }
     let cap = (in_tris * 4).next_power_of_two().max(64);
     let mask = cap - 1;
     ws.g_to_l_keys.clear();
@@ -521,7 +538,14 @@ pub fn simplify_one_group(
                         let mut cur = head;
                         let mut ring_count = 0usize;
                         loop {
-                            if nrm.dot(ws.local_nrm[cur]) > 0.95 {
+                            let same = nrm.dot(ws.local_nrm[cur]) > 0.95;
+                            #[cfg(feature = "textured-geometry")]
+                            let same = same
+                                && ctx
+                                    .uvs
+                                    .zip(local_uvs.as_ref())
+                                    .is_none_or(|(src, local)| src[gi as usize] == local[cur]);
+                            if same {
                                 found = Some(cur as u32);
                                 break;
                             }
@@ -539,6 +563,10 @@ pub fn simplify_one_group(
                         let next = next_idx as u32;
                         ws.local_pos.push(ws.local_pos[head]);
                         ws.local_nrm.push(nrm);
+                        #[cfg(feature = "textured-geometry")]
+                        if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
+                            local.push(src[gi as usize]);
+                        }
                         ws.local_locked.push(ws.local_locked[head]);
                         ws.local_open.push(ws.local_open[head]);
                         ws.local_rep.push(next);
@@ -571,6 +599,10 @@ pub fn simplify_one_group(
                             v.position
                         }));
                         ws.local_nrm.push(nrm);
+                        #[cfg(feature = "textured-geometry")]
+                        if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
+                            local.push(src[gi as usize]);
+                        }
                         // Even a forced target cannot override a cross-group constraint.
                         ws.local_locked.push(ctx.locked_canon[cv as usize]);
                         ws.local_open.push(ctx.open_canon[cv as usize]);
@@ -748,6 +780,12 @@ pub fn simplify_one_group(
             continue;
         }
 
+        #[cfg(feature = "textured-geometry")]
+        if let Some(uvs) = &mut local_uvs
+            && !super::collapse_uv(ws, uvs, u, v, p_opt)
+        {
+            continue;
+        }
         max_err = max_err.max(err);
         execute_collapse(
             ws,
@@ -865,6 +903,8 @@ pub fn simplify_one_group(
     let nv = ws.local_pos.len();
     ws.compact_map.clear();
     ws.compact_map.resize(nv, u32::MAX);
+    #[cfg(feature = "textured-geometry")]
+    let mut uvs = Vec::with_capacity(local_uvs.as_ref().map_or(0, Vec::len));
     ws.out_verts.clear();
     ws.out_tris.clear();
     for (ti, &alive) in ws.tri_alive.iter().enumerate() {
@@ -880,6 +920,10 @@ pub fn simplify_one_group(
             } else {
                 let id = ws.out_verts.len() as u32;
                 ws.compact_map[lv] = id;
+                #[cfg(feature = "textured-geometry")]
+                if let Some(local) = &local_uvs {
+                    uvs.push(local[lv]);
+                }
                 let p = ws.local_pos[lv];
                 ws.out_verts
                     .push(Vertex::new(p, ws.local_nrm[lv].normalize_or(Vec3::Y)));
@@ -910,6 +954,8 @@ pub fn simplify_one_group(
         // Keep this group unchanged without blocking unrelated groups or
         // increasing the number of parents that a child must record.
         out_clusters.clear();
+        #[cfg(feature = "textured-geometry")]
+        uvs.clear();
         ws.out_verts.clear();
         ws.g_to_l_keys.fill(u32::MAX);
         for &c in group_clusters {
@@ -922,6 +968,10 @@ pub fn simplify_one_group(
                 if ws.g_to_l_keys[h] == u32::MAX {
                     ws.g_to_l_keys[h] = *index;
                     ws.g_to_l_vals[h] = ws.out_verts.len() as u32;
+                    #[cfg(feature = "textured-geometry")]
+                    if let Some(src) = ctx.uvs {
+                        uvs.push(src[*index as usize]);
+                    }
                     ws.out_verts.push(ctx.vertices[*index as usize]);
                 }
                 *index = ws.g_to_l_vals[h];
@@ -930,9 +980,15 @@ pub fn simplify_one_group(
         }
         max_err = 0.0;
     }
+    #[cfg(feature = "textured-geometry")]
+    if let Some(local) = local_uvs {
+        ws.local_uvs = local;
+    }
     let mut vertices = Vec::with_capacity(ws.out_verts.len());
     vertices.extend_from_slice(&ws.out_verts);
     GroupSimplifyOut {
+        #[cfg(feature = "textured-geometry")]
+        uvs,
         vertices,
         clusters: out_clusters,
         local_error: max_err,

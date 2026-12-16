@@ -39,6 +39,10 @@ pub use volumetric::{
     LocalFogVolume, PhaseModel, PrecomputedPhase, WeatherZone, WeatherZoneShape,
 };
 
+#[cfg(feature = "ibl")]
+pub use vela_ibl as ibl;
+#[cfg(all(feature = "ibl", feature = "gpu"))]
+pub mod gpu_ibl;
 pub mod simd_fog;
 pub mod simd_fog_cull;
 

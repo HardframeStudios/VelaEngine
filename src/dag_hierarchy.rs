@@ -16,7 +16,7 @@ use crate::{
     dag::{
         ClusterDag, DAG_CUT_BUCKETS, DAG_GROUP_SIZE, DagBuildConfig, DagCluster, DagGroup,
         DyadicLattice, INVALID_GROUP, MeshletRaw, build_dag_tiles, build_lod0_meshlets,
-        morton_coarse_to_fine_order, pack_dag_cluster_from_meshlet,
+        morton_coarse_to_fine_order, pack_meshlet_attributes,
     },
     geometry::{Bounds, Vertex},
     simd::{self, BoundingSphere, merge_spheres},
@@ -73,6 +73,8 @@ impl PackSlotPtr {
 pub struct LevelSimplifyInputs<'a> {
     pub cur_clusters: &'a [MeshletRaw],
     pub level_verts: &'a [Vertex],
+    #[cfg(feature = "textured-geometry")]
+    pub uvs: Option<&'a [[f32; 2]]>,
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
     pub open_canon: &'a [bool],
@@ -117,6 +119,8 @@ pub fn simplify_level_groups(
             });
             let ctx = GroupSimplifyCtx {
                 vertices: inp.level_verts,
+                #[cfg(feature = "textured-geometry")]
+                uvs: inp.uvs,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
                 open_canon: inp.open_canon,
@@ -163,6 +167,8 @@ pub fn simplify_level_groups(
             });
             let ctx = GroupSimplifyCtx {
                 vertices: inp.level_verts,
+                #[cfg(feature = "textured-geometry")]
+                uvs: inp.uvs,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
                 open_canon: inp.open_canon,
@@ -274,6 +280,27 @@ pub fn build_cluster_dag(
     bounds: Bounds,
     cfg: DagBuildConfig,
 ) -> (Vec<u32>, crate::clusters::Clusters, ClusterDag) {
+    build_cluster_dag_attributes(
+        vertices,
+        indices,
+        bounds,
+        cfg,
+        #[cfg(feature = "textured-geometry")]
+        None,
+    )
+}
+
+pub fn build_cluster_dag_attributes(
+    vertices: &[Vertex],
+    indices: &[u32],
+    bounds: Bounds,
+    cfg: DagBuildConfig,
+    #[cfg(feature = "textured-geometry")] uvs: Option<&[[f32; 2]]>,
+) -> (Vec<u32>, crate::clusters::Clusters, ClusterDag) {
+    #[cfg(feature = "textured-geometry")]
+    let mut level_uvs = uvs
+        .filter(|u| u.len() == vertices.len())
+        .map(std::borrow::Cow::Borrowed);
     let lattice = DyadicLattice::from_bounds(bounds);
     let (mut cur_clusters, reordered, flat_clusters) =
         build_lod0_meshlets(vertices, indices, bounds, cfg);
@@ -285,6 +312,20 @@ pub fn build_cluster_dag(
     let mut lod_level = 0u16;
     let max_t = (cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let group_limit = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
+    #[cfg(feature = "textured-geometry")]
+    let packed_uvs = cfg.quantize_vertices
+        && level_uvs
+            .as_ref()
+            .is_some_and(|uvs| uvs.iter().flatten().all(|x| (0.0..=1.0).contains(x)));
+    // Extra words per vertex: shrink coarse pages in proportion to the
+    // geometry stride so a refinement still fits a typical upload budget.
+    #[cfg(feature = "textured-geometry")]
+    let group_limit = if level_uvs.is_some() {
+        let stride = if cfg.quantize_vertices { 3 } else { 6 };
+        group_limit.min((DAG_GROUP_SIZE * stride).div_ceil(stride + if packed_uvs { 1 } else { 2 }))
+    } else {
+        group_limit
+    };
     let workers = crate::workers::cpu_count();
     let err_floor = (lattice.quantum * 0.5).max(1e-9);
     let sheet = SheetTally::of_mesh(vertices, indices, workers).axis();
@@ -314,6 +355,8 @@ pub fn build_cluster_dag(
         let inp = LevelSimplifyInputs {
             cur_clusters: &cur_clusters,
             level_verts: &level_verts,
+            #[cfg(feature = "textured-geometry")]
+            uvs: level_uvs.as_deref(),
             pos_remap: &pos_remap,
             locked_canon: &locked_canon,
             open_canon: &open_canon,
@@ -350,6 +393,8 @@ pub fn build_cluster_dag(
             let inp_shifted = LevelSimplifyInputs {
                 cur_clusters: &cur_clusters,
                 level_verts: &level_verts,
+                #[cfg(feature = "textured-geometry")]
+                uvs: level_uvs.as_deref(),
                 pos_remap: &pos_remap,
                 locked_canon: &locked_canon,
                 open_canon: &open_canon,
@@ -384,8 +429,10 @@ pub fn build_cluster_dag(
                     g_sphere = merge_spheres(g_sphere, cg.sphere);
                     max_child_err = max_child_err.max(cg.error);
                 }
-                let mut dc = pack_dag_cluster_from_meshlet(
+                let mut dc = pack_meshlet_attributes(
                     &level_verts,
+                    #[cfg(feature = "textured-geometry")]
+                    level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
                     c,
                     &lattice,
                     cfg.quantize_vertices,
@@ -447,6 +494,13 @@ pub fn build_cluster_dag(
         bu_groups.append(&mut packed_level);
 
         let vert_parts: Vec<&[Vertex]> = results.iter().map(|r| r.vertices.as_slice()).collect();
+        #[cfg(feature = "textured-geometry")]
+        if level_uvs.is_some() {
+            let parts: Vec<_> = results.iter().map(|r| r.uvs.as_slice()).collect();
+            level_uvs = Some(std::borrow::Cow::Owned(crate::workers::parallel_concat(
+                &parts, workers,
+            )));
+        }
         let next_verts = crate::workers::parallel_concat(&vert_parts, workers);
         let mut next_clusters = Vec::with_capacity(next_total_clusters);
         let mut v_base = 0u32;
@@ -489,8 +543,10 @@ pub fn build_cluster_dag(
             if c.generating_group != INVALID_GROUP {
                 r_sphere = merge_spheres(r_sphere, bu_groups[c.generating_group as usize].sphere);
             }
-            let mut dc = pack_dag_cluster_from_meshlet(
+            let mut dc = pack_meshlet_attributes(
                 &level_verts,
+                #[cfg(feature = "textured-geometry")]
+                level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
                 c,
                 &lattice,
                 cfg.quantize_vertices,
@@ -615,4 +671,93 @@ pub fn build_cluster_dag(
     dag.build_cut_table();
     let _ = simd::level();
     (reordered, flat_clusters, dag)
+}
+
+/// Pair both sides of a seam by triangle adjacency, not by normal similarity:
+/// a smooth surface may share normals across completely different charts.
+/// Pin junctions and reject the whole collapse if either chart would fold.
+#[cfg(feature = "textured-geometry")]
+pub fn collapse_uv(
+    ws: &mut crate::dag::SimplifyWorkspace,
+    uvs: &mut [[f32; 2]],
+    u: usize,
+    v: usize,
+    p: glam::Vec3,
+) -> bool {
+    let a = ws.wedge_next[u] as usize;
+    let b = ws.wedge_next[v] as usize;
+    ws.uv_targets = None;
+    if a == u && b == v {
+        let Some(next) = collapsed_uv(ws, uvs, u, v, p) else {
+            return false;
+        };
+        uvs[v] = next;
+        return true;
+    }
+    if a == u || b == v || ws.wedge_next[a] as usize != u || ws.wedge_next[b] as usize != v {
+        return false;
+    }
+    let adjacent = |i: usize, j: usize| {
+        ws.local_vtris[i]
+            .iter()
+            .any(|&ti| ws.tri_alive[ti as usize] && ws.tris[ti as usize].contains(&(j as u32)))
+    };
+    let (x, y) = if adjacent(u, v) { (v, b) } else { (b, v) };
+    if !adjacent(u, x) || !adjacent(a, y) || adjacent(u, y) || adjacent(a, x) {
+        return false;
+    }
+    let Some(first) = collapsed_uv(ws, uvs, u, x, p) else {
+        return false;
+    };
+    let Some(second) = collapsed_uv(ws, uvs, a, y, p) else {
+        return false;
+    };
+    uvs[x] = first;
+    uvs[y] = second;
+    ws.uv_targets = Some([x as u32, y as u32]);
+    true
+}
+
+#[cfg(feature = "textured-geometry")]
+pub fn collapsed_uv(
+    ws: &crate::dag::SimplifyWorkspace,
+    uvs: &[[f32; 2]],
+    u: usize,
+    v: usize,
+    p: glam::Vec3,
+) -> Option<[f32; 2]> {
+    use glam::Vec2;
+    let edge = ws.local_pos[u] - ws.local_pos[v];
+    let t = if ws.local_locked[v] {
+        0.
+    } else {
+        ((p - ws.local_pos[v]).dot(edge) / edge.length_squared().max(1e-30)).clamp(0., 1.)
+    };
+    let next = Vec2::from(uvs[v]).lerp(uvs[u].into(), t);
+    if !next.is_finite() {
+        return None;
+    }
+    let area = |[a, b, c]: [Vec2; 3]| (b - a).perp_dot(c - a);
+    for &tri in ws.local_vtris[u].iter().chain(&ws.local_vtris[v]) {
+        let i = tri as usize;
+        if !ws.tri_alive[i] {
+            continue;
+        }
+        let corners = ws.tris[i].map(|k| k as usize);
+        if corners.contains(&u) && corners.contains(&v) {
+            continue;
+        }
+        let old = area(corners.map(|k| Vec2::from(uvs[k])));
+        let new = area(corners.map(|k| {
+            if k == u || k == v {
+                next
+            } else {
+                uvs[k].into()
+            }
+        }));
+        if old != 0. && old * new <= 0. {
+            return None;
+        }
+    }
+    Some(next.to_array())
 }

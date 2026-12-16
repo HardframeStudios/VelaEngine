@@ -13,6 +13,33 @@ pub fn full_precision(g: &Geometry) -> Result<Geometry> {
     })?)
 }
 
+#[cfg(feature = "textured-geometry")]
+#[test]
+fn quantized_pages_preserve_normalized_and_tiled_charts() -> Result<()> {
+    let plane = Geometry::plane_geometry(2., 2.)?;
+    for scale in [1., 3.] {
+        let uvs: Vec<_> = plane
+            .uvs()
+            .context("plane UVs")?
+            .iter()
+            .map(|&[u, v]| [scale * u - (scale - 1.), v * 0.375])
+            .collect();
+        let mesh = plane.with_uvs(uvs.clone())?.virtualized(64)?;
+        let dag = mesh.dag().context("plane DAG")?;
+        assert_eq!(dag.clusters[0].packed_uvs(), scale == 1.);
+        let mut decoded: Vec<_> = dag.cluster_uvs(0).context("plane UVs")?.collect();
+        for [u, v] in uvs {
+            let i = decoded
+                .iter()
+                .position(|&[a, b]| (a - u).abs() + (b - v).abs() < 0.00001)
+                .context("UV missing or clamped")?;
+            decoded.swap_remove(i);
+        }
+        assert!(decoded.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn full_vertices_survive_every_level_without_source_indices() -> Result<()> {
     let source = Geometry::surface(24, 20, |u, v| {
@@ -29,7 +56,23 @@ fn full_vertices_survive_every_level_without_source_indices() -> Result<()> {
         .collect();
     for (ci, c) in dag.clusters.iter().enumerate() {
         assert!(!c.quantized);
-        assert_eq!(c.vert_word_count, 6 * u32::from(c.vert_count));
+        let stride = if cfg!(feature = "textured-geometry") {
+            8
+        } else {
+            6
+        };
+        assert_eq!(c.vert_word_count, stride * u32::from(c.vert_count));
+        #[cfg(feature = "textured-geometry")]
+        {
+            let uvs = dag.cluster_uvs(ci).context("missing UV plane")?;
+            assert_eq!(uvs.len(), usize::from(c.vert_count));
+            for (uv, v) in uvs.zip(dag.decode_cluster_vertices(ci, &[])) {
+                assert!(uv.iter().all(|x| (0.0..=1.0).contains(x)));
+                if c.lod_level == 0 {
+                    assert_eq!(uv, v.position[..2]);
+                }
+            }
+        }
         let decoded = dag.decode_cluster_vertices(ci, &[]);
         assert_eq!(decoded.len(), usize::from(c.vert_count));
         for (i, v) in decoded.into_iter().enumerate() {

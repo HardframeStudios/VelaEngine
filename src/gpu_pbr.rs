@@ -39,6 +39,72 @@ pub struct BlendDraw {
     pub indices: Option<Range<u32>>,
 }
 
+pub fn material_buffer(
+    device: &w::Device,
+    table: &MaterialTable,
+) -> Result<w::Buffer, TextureError> {
+    table.validate()?;
+    let layers = table.base.texture.depth_or_array_layers();
+    let count = table.entries.len() as u64 + 1 + u64::from(layers);
+    let limits = device.limits();
+    if count
+        > limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            / 32
+    {
+        return Err(TextureError::InvalidSize);
+    }
+    // Slot zero = plain mesh. Append legacy base-only slots so a row still
+    // needs just one u32 and no special-case branch in either shader.
+    let mut packed = Vec::with_capacity(count as usize);
+    packed.push(table.pack(PbrMaterial::default()));
+    packed.extend(table.entries.iter().map(|&entry| table.pack(entry)));
+    packed.extend((0..layers).map(|layer| {
+        table.pack(PbrMaterial {
+            base_map: Some(layer),
+            ..Default::default()
+        })
+    }));
+    let materials = device.create_buffer_init(&w::util::BufferInitDescriptor {
+        label: Some("vela PBR materials"),
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+        contents: bytemuck::cast_slice(&packed),
+    });
+    Ok(materials)
+}
+
+pub fn write_material_ids(
+    queue: &w::Queue,
+    ids: &w::Buffer,
+    table: &MaterialTable,
+    rows: &InstanceTable,
+) {
+    let bytes = rows.len() as u64 * 4;
+    if let Some(size) = w::BufferSize::new(bytes) {
+        let Some(mut dst) = queue.write_buffer_with(ids, 0, size) else {
+            return;
+        };
+        let count = table.entries.len() as u32;
+        let layers = table.base.texture.depth_or_array_layers();
+        dst.slice(..)
+            .into_chunks::<4>()
+            .0
+            .write_iter((0..rows.len()).map(|row| {
+                let key = rows.kind_of(row).key;
+                match key.material_id {
+                    Some(i) if i < count => i + 1,
+                    Some(_) => 0,
+                    None => key
+                        .base_map
+                        .filter(|&i| i < layers)
+                        .map_or(0, |i| count + i + 1),
+                }
+                .to_ne_bytes()
+            }));
+    }
+}
+
 impl Renderer {
     /// Standard metallic-roughness forward pass. No bindless features, tangent
     /// stream, dummy textures or changes to the shared instance layout required.
@@ -58,34 +124,7 @@ impl Renderer {
         table: MaterialTable,
         scene: SharedGpuScene,
     ) -> Result<Self, TextureError> {
-        table.validate()?;
-        let layers = table.base.texture.depth_or_array_layers();
-        let count = table.entries.len() as u64 + 1 + u64::from(layers);
-        let limits = device.limits();
-        if count
-            > limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-                / 32
-        {
-            return Err(TextureError::InvalidSize);
-        }
-        // Slot zero = plain mesh. Append legacy base-only slots so a row still
-        // needs just one u32 and no special-case branch in either shader.
-        let mut packed = Vec::with_capacity(count as usize);
-        packed.push(table.pack(PbrMaterial::default()));
-        packed.extend(table.entries.iter().map(|&entry| table.pack(entry)));
-        packed.extend((0..layers).map(|layer| {
-            table.pack(PbrMaterial {
-                base_map: Some(layer),
-                ..Default::default()
-            })
-        }));
-        let materials = device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: Some("vela PBR materials"),
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-            contents: bytemuck::cast_slice(&packed),
-        });
+        let materials = material_buffer(device, &table)?;
         let ids = GeometryPool::storage_buffer(device, "vela material IDs", 1024);
         let shader = create_checked_shader_module(device, Some("vela PBR"), SHADER);
         let mut contract = scene_pbr_contract();
@@ -247,28 +286,7 @@ impl PbrBindings {
             );
             self.group = Self::bind(device, main, &self.table, &self.materials, &self.ids);
         }
-        if let Some(size) = w::BufferSize::new(bytes) {
-            let Some(mut dst) = queue.write_buffer_with(&self.ids, 0, size) else {
-                return;
-            };
-            let count = self.table.entries.len() as u32;
-            let layers = self.table.base.texture.depth_or_array_layers();
-            dst.slice(..)
-                .into_chunks::<4>()
-                .0
-                .write_iter((0..rows.len()).map(|row| {
-                    let key = rows.kind_of(row).key;
-                    match key.material_id {
-                        Some(i) if i < count => i + 1,
-                        Some(_) => 0,
-                        None => key
-                            .base_map
-                            .filter(|&i| i < layers)
-                            .map_or(0, |i| count + i + 1),
-                    }
-                    .to_ne_bytes()
-                }));
-        }
+        write_material_ids(queue, &self.ids, &self.table, rows);
         self.stamp = Some(stamp);
     }
 

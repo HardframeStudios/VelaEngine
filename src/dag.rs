@@ -34,8 +34,9 @@ pub const MAX_CLUSTER_VERTICES: usize = 256;
 pub const INVALID_GROUP: u32 = u32::MAX;
 /// Bit 31 set on `GpuClusterMeta::vert_offset` marks 12-byte dyadic-quantized vertices.
 pub const QUANTIZED_VERT_FLAG: u32 = 0x8000_0000;
-/// Bit 30 marks six inline f32 words (position followed by normal). Neither bit
-/// is set for flat meshlets, whose words index the shared base vertex buffer.
+/// Bit 30 alone marks six inline f32 words (position followed by normal).
+/// Both bits mean dyadic vertices with UNORM16 UVs. Neither bit is set for
+/// flat meshlets, whose words index the shared base vertex buffer.
 pub const FULL_VERT_FLAG: u32 = 0x4000_0000;
 /// Bit 31 set on `group_residency[gid]` marks a resident group (`bits 1..30 = cluster_offset`).
 pub const RESIDENT_GROUP_FLAG: u32 = 0x8000_0000;
@@ -399,6 +400,33 @@ impl ClusterDag {
             + u64::from(g.tri_count) * 4
     }
 
+    #[cfg(feature = "textured-geometry")]
+    pub fn cluster_uvs(
+        &self,
+        cluster: usize,
+    ) -> Option<impl ExactSizeIterator<Item = [f32; 2]> + '_> {
+        let c = self.clusters.get(cluster)?;
+        if !c.has_uvs() {
+            return None;
+        }
+        let end = c.vert_word_offset as usize + c.vert_word_count as usize;
+        let n = usize::from(c.vert_count);
+        let packed = c.packed_uvs();
+        let stride = if packed { 1 } else { 2 };
+        let words = self.vert_words.get(end - n * stride..end)?;
+        Some((0..n).map(move |i| {
+            if packed {
+                let pair = words[i];
+                [(pair & 65535) as f32 / 65535., (pair >> 16) as f32 / 65535.]
+            } else {
+                [
+                    f32::from_bits(words[2 * i]),
+                    f32::from_bits(words[2 * i + 1]),
+                ]
+            }
+        }))
+    }
+
     /// Decode the local vertices of `cluster_idx` for verification or picking.
     /// Both formats are self-contained; the source slice is retained for API compatibility.
     pub fn decode_cluster_vertices(
@@ -501,6 +529,29 @@ pub fn pack_dag_cluster_from_meshlet(
     vert_words: &mut Vec<u32>,
     local_tris: &mut Vec<u32>,
 ) -> DagCluster {
+    pack_meshlet_attributes(
+        vertices,
+        #[cfg(feature = "textured-geometry")]
+        None,
+        m,
+        lattice,
+        quantize,
+        vert_words,
+        local_tris,
+    )
+}
+
+/// Compact normalized charts only when the *entire asset* uses [0,1].
+/// Adjacent pages must encode a shared UV identically even across LODs.
+pub fn pack_meshlet_attributes(
+    vertices: &[Vertex],
+    #[cfg(feature = "textured-geometry")] uvs: Option<(&[[f32; 2]], bool)>,
+    m: &MeshletRaw,
+    lattice: &DyadicLattice,
+    quantize: bool,
+    vert_words: &mut Vec<u32>,
+    local_tris: &mut Vec<u32>,
+) -> DagCluster {
     let vert_word_offset = vert_words.len() as u32;
     let tri_offset = local_tris.len() as u32;
     if quantize {
@@ -513,6 +564,8 @@ pub fn pack_dag_cluster_from_meshlet(
     } else {
         vert_words.reserve(6 * (m.tris.len() * 3).min(MAX_CLUSTER_VERTICES));
     }
+    #[cfg(feature = "textured-geometry")]
+    let mut sources = [0u32; MAX_CLUSTER_VERTICES];
     let mut keys = [u32::MAX; 512];
     let mut vals = [0u16; 512];
     let mut local_count = 0u16;
@@ -531,6 +584,10 @@ pub fn pack_dag_cluster_from_meshlet(
                     keys[h] = gi;
                     vals[h] = next;
                     local_count += 1;
+                    #[cfg(feature = "textured-geometry")]
+                    {
+                        sources[usize::from(next)] = gi;
+                    }
                     let v = vertices[gi as usize];
                     if quantize {
                         let qpos = lattice.quantize(v.position);
@@ -547,6 +604,21 @@ pub fn pack_dag_cluster_from_meshlet(
         local_tris.push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
     }
 
+    #[cfg(feature = "textured-geometry")]
+    if let Some((uvs, packed)) = uvs {
+        vert_words.reserve(usize::from(local_count) * if packed { 1 } else { 2 });
+        let ordered = sources[..usize::from(local_count)]
+            .iter()
+            .map(|&index| uvs[index as usize]);
+        if packed {
+            vert_words.extend(ordered.map(|uv| {
+                let [u, v] = uv.map(|x| (x.clamp(0., 1.) * 65535.).round() as u32);
+                u | (v << 16)
+            }));
+        } else {
+            vert_words.extend(ordered.flat_map(|uv| uv.map(f32::to_bits)));
+        }
+    }
     let pad = if quantize { lattice.quantum } else { 0.0 };
     let center = (m.aabb_min + m.aabb_max) * 0.5;
     let half = (m.aabb_max - m.aabb_min) * 0.5 + Vec3::splat(pad);
@@ -703,5 +775,17 @@ pub fn dag_group_refines(
         scaled > 1.0
     } else {
         simd::lod_splits_perspective(sphere, eye, scaled, z_near)
+    }
+}
+
+#[cfg(feature = "textured-geometry")]
+impl DagCluster {
+    pub fn packed_uvs(&self) -> bool {
+        self.quantized && self.vert_word_count == 4 + 4 * u32::from(self.vert_count)
+    }
+
+    pub fn has_uvs(&self) -> bool {
+        let n = u32::from(self.vert_count);
+        self.packed_uvs() || self.vert_word_count == if self.quantized { 4 + 5 * n } else { 8 * n }
     }
 }

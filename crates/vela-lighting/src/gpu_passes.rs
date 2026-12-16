@@ -113,6 +113,22 @@ impl LitRenderer {
         shadow_inputs: &ShadowPassInputs<'_>,
         clear: Vec3,
     ) {
+        self.encode_opaque_passes(encoder, target, main_stream, shadow_inputs, clear);
+        if let Some(timers) = &mut self.timers {
+            timers.finish(encoder);
+        }
+    }
+
+    /// Leave timestamps open for additional scene-linear passes. Call
+    /// `StageTimers::finish` once after the last pass in the frame.
+    pub fn encode_opaque_passes(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        main_stream: &MeshStreamRef<'_>,
+        shadow_inputs: &ShadowPassInputs<'_>,
+        clear: Vec3,
+    ) {
         #[cfg(feature = "csm")]
         self.encode_shadows(encoder, shadow_inputs);
         #[cfg(not(feature = "csm"))]
@@ -126,10 +142,6 @@ impl LitRenderer {
             self.encode_main_gpu_cull(encoder, target, main_stream, clear, hdr_on);
         } else {
             self.encode_main_legacy(encoder, target, main_stream, clear, hdr_on);
-        }
-
-        if let Some(timers) = &mut self.timers {
-            timers.finish(encoder);
         }
     }
 
@@ -534,19 +546,26 @@ impl LitRenderer {
                 "vela-lighting prepass"
             }),
             timestamp_writes: ts,
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: &self.screen.vis_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: if late {
-                        w::LoadOp::Load
-                    } else {
-                        w::LoadOp::Clear(w::Color::TRANSPARENT)
+            color_attachments: &[
+                &self.screen.vis_view,
+                #[cfg(feature = "materials")]
+                &self.screen.surface_view,
+            ]
+            .map(|view| {
+                Some(w::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: if late {
+                            w::LoadOp::Load
+                        } else {
+                            w::LoadOp::Clear(w::Color::TRANSPARENT)
+                        },
+                        store: w::StoreOp::Store,
                     },
-                    store: w::StoreOp::Store,
-                },
-            })],
+                })
+            }),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {

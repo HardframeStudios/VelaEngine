@@ -1,6 +1,7 @@
 //! cargo run --release --example shaders
 //! cargo run --release --features texture-rgba8 --example shaders -- --mode textures
 //! cargo run --release --features pbr --example shaders -- --mode pbr
+//! cargo run --release --features ibl,textured-geometry,hdr-transparency --example shaders -- --mode pbr
 //! cargo run --release --features texture-bc7,ktx2 --example shaders -- --ktx2 map.ktx2
 //! Interactive visual parity showcase & benchmark comparing GLSL `#version 450` against
 //! Three.js-style TSL `NodeMaterial` through Vela's common `scene_contract()` -> WGSL -> `wgpu`.
@@ -244,6 +245,8 @@ pub struct ShaderLab {
     pub renderer_textured: Option<Renderer>,
     #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
     pub renderer_pbr: Renderer,
+    #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+    pub lighting: vela::lighting::LightingPipeline,
     pub compiled_glsl_us: f64,
     pub compiled_tsl_us: f64,
     pub compile_speedup: f64,
@@ -335,6 +338,47 @@ impl ShaderLab {
             textures::generated::pbr(&device, &queue, &mut gallery)?,
             Arc::clone(&renderer_builtin.scene_gpu),
         )?;
+        #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+        let lighting = {
+            let mut pipe = vela::lighting::LightingPipeline::with_gpu_scene(
+                &device,
+                &queue,
+                format,
+                width,
+                height,
+                SHADOW_SIZE,
+                Arc::clone(&renderer_builtin.scene_gpu),
+            );
+            let table = renderer_pbr
+                .pbr
+                .as_ref()
+                .context("missing PBR table")?
+                .table
+                .clone();
+            pipe.set_materials(table)?;
+            #[cfg(feature = "textured-geometry")]
+            if let Some(mesh) = gallery.scene.get_mut::<Mesh>(gallery.planet) {
+                mesh.set_geometry(mesh.geometry.virtualized(96)?);
+            }
+            #[cfg(feature = "ibl")]
+            {
+                let sky: Vec<_> = (0..128 * 64)
+                    .map(|i| {
+                        let y = (i / 128) as f32 / 64.;
+                        let panel = if (28..40).contains(&(i % 128)) && y < 0.4 {
+                            4.
+                        } else {
+                            0.
+                        };
+                        [0.06 + panel, 0.08 + panel, 0.05 + (1. - y) * 0.32 + panel]
+                    })
+                    .collect();
+                let probe = vela::lighting::ibl::Probe::bake(&sky, [128, 64], 64, 128)
+                    .context("bake studio lighting")?;
+                anyhow::ensure!(pipe.renderer.set_environment(&queue, Some(&probe)));
+            }
+            pipe
+        };
         let paused = opts.frozen;
         let dt_bridge = ShaderDevtools::start(opts.port, opts.headless);
 
@@ -354,6 +398,8 @@ impl ShaderLab {
             renderer_textured,
             #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
             renderer_pbr,
+            #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+            lighting,
             compiled_glsl_us: compiled.glsl_us,
             compiled_tsl_us: compiled.tsl_us,
             compile_speedup: compiled.speedup(),
@@ -632,6 +678,33 @@ impl ShaderLab {
                         .draw_without_depth(&self.device, &self.queue, &mut pass);
                 }
             }
+            #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+            ViewMode::Pbr => {
+                self.lighting.render(
+                    &self.queue,
+                    &mut self.gallery.scene,
+                    self.gallery.camera,
+                    target,
+                )?;
+                self.gpu_ms = self.lighting.extractor.telemetry.timings.total_ms();
+                if self.opts.hud {
+                    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                        label: Some("lit gallery HUD"),
+                        color_attachments: &[Some(w::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: w::Operations {
+                                load: w::LoadOp::Load,
+                                store: w::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    self.hud
+                        .draw_without_depth(&self.device, &self.queue, &mut pass);
+                }
+            }
             mode => {
                 let renderer = match mode {
                     #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
@@ -656,7 +729,11 @@ impl ShaderLab {
             }
         }
 
-        if let Some(timer) = &mut self.timer {
+        #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+        let timed = self.opts.mode != ViewMode::Pbr;
+        #[cfg(not(all(feature = "advanced-lighting", feature = "texture-rgba8")))]
+        let timed = true;
+        if timed && let Some(timer) = &mut self.timer {
             timer.resolve(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);

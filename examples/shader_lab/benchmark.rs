@@ -162,6 +162,24 @@ pub fn bench_orm() -> Result<[f64; 2]> {
     Ok(medians)
 }
 
+#[cfg(feature = "ibl")]
+pub fn bench_probe() -> Result<f64> {
+    use std::hint::black_box;
+    let sky: Vec<_> = (0..128 * 64)
+        .map(|i| [i as f32 / 8192., 0.75, 2.])
+        .collect();
+    let mut samples = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let start = Instant::now();
+        let probe = vela::lighting::ibl::Probe::bake(black_box(&sky), [128, 64], 64, 128)
+            .ok_or_else(|| anyhow::anyhow!("invalid benchmark probe"))?;
+        black_box(probe);
+        samples.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    samples.sort_by(f64::total_cmp);
+    Ok(percentile_sorted(&samples, 0.5))
+}
+
 pub fn run_benchmark(opts: Options) -> Result<()> {
     let frames = opts.frames.unwrap_or(60).max(1);
     let output = opts.output.clone();
@@ -229,7 +247,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             clear,
             timer: &mut lab.timer,
         };
-        let mut passes = Vec::with_capacity(5);
+        let mut passes = Vec::with_capacity(7);
         passes.push((
             "Built-in scene.glsl",
             bench_gpu_pass(&mut ctx, &lab.renderer_builtin, frames)?,
@@ -254,6 +272,47 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             "Runtime TSL NodeMaterial",
             bench_gpu_pass(&mut ctx, &lab.renderer_tsl, frames)?,
         ));
+        #[cfg(all(feature = "advanced-lighting", feature = "texture-rgba8"))]
+        {
+            let mut samples = Vec::with_capacity(frames as usize);
+            let mut gpu = Vec::with_capacity(frames as usize);
+            for i in 0..frames + GPU_WARMUP_FRAMES {
+                let start = Instant::now();
+                lab.lighting.render(
+                    &lab.queue,
+                    &mut lab.gallery.scene,
+                    lab.gallery.camera,
+                    &target_view,
+                )?;
+                lab.device.poll(w::PollType::wait_indefinitely())?;
+                if i >= GPU_WARMUP_FRAMES {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.);
+                    if let Some(ms) = lab.lighting.extractor.telemetry.timings.total_ms() {
+                        gpu.push(ms);
+                    }
+                }
+            }
+            if !gpu.is_empty() {
+                gpu.sort_by(f64::total_cmp);
+                passes.push((
+                    "Lit PBR (sum of GPU stages)",
+                    GpuBenchStats {
+                        p50_ms: percentile_sorted(&gpu, 0.5),
+                        p95_ms: percentile_sorted(&gpu, 0.95),
+                        used_timestamps: true,
+                    },
+                ));
+            }
+            samples.sort_by(f64::total_cmp);
+            passes.push((
+                "Lit PBR frame (sync wall)",
+                GpuBenchStats {
+                    p50_ms: percentile_sorted(&samples, 0.5),
+                    p95_ms: percentile_sorted(&samples, 0.95),
+                    used_timestamps: false,
+                },
+            ));
+        }
         passes
     };
 
@@ -261,6 +320,8 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
 
     let timing_src = if results.iter().all(|(_, stats)| stats.used_timestamps) {
         "GPU timestamp"
+    } else if results.iter().any(|(_, s)| s.used_timestamps) {
+        "GPU timestamp except sync wall rows"
     } else {
         "sync wall-clock"
     };
@@ -314,6 +375,10 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         "   ORM 512x512 p50 (us): iterator {:.2}, pack_orm {:.2}",
         orm[0], orm[1]
     );
+    #[cfg(feature = "ibl")]
+    let probe_ms = bench_probe()?;
+    #[cfg(feature = "ibl")]
+    println!("   IBL bake 64px, 128 samples p50: {probe_ms:.3} ms");
     if lab.opts.save {
         use vela::devtools::json;
         let rows: Vec<_> = results
@@ -329,6 +394,12 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
         let payload = {
             let mut data = payload;
             data["orm_512_p50_us"] = json!({"iterator": orm[0], "pack_orm": orm[1]});
+            data
+        };
+        #[cfg(feature = "ibl")]
+        let payload = {
+            let mut data = payload;
+            data["ibl_64_128_p50_ms"] = json!(probe_ms);
             data
         };
         crate::report::save_section(crate::report::SaveRequest {

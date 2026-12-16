@@ -30,6 +30,17 @@ pub fn create_vis_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
                 },
                 count: None,
             },
+            #[cfg(feature = "materials")]
+            w::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Uint,
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
             w::BindGroupLayoutEntry {
                 binding: 11,
                 visibility: w::ShaderStages::FRAGMENT,
@@ -48,20 +59,24 @@ pub fn create_vis_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
 pub fn build_vis_resolve_bg(
     device: &w::Device,
     layout: &w::BindGroupLayout,
-    vis_view: &w::TextureView,
-    depth_view: &w::TextureView,
+    screen: &crate::gpu_targets::ScreenTargets,
 ) -> w::BindGroup {
     device.create_bind_group(&w::BindGroupDescriptor {
         label: Some("vela-lighting vis resolve bg"),
         layout,
         entries: &[
+            #[cfg(feature = "materials")]
+            w::BindGroupEntry {
+                binding: 12,
+                resource: w::BindingResource::TextureView(&screen.surface_view),
+            },
             w::BindGroupEntry {
                 binding: 10,
-                resource: w::BindingResource::TextureView(vis_view),
+                resource: w::BindingResource::TextureView(&screen.vis_view),
             },
             w::BindGroupEntry {
                 binding: 11,
-                resource: w::BindingResource::TextureView(depth_view),
+                resource: w::BindingResource::TextureView(&screen.depth_view),
             },
         ],
     })
@@ -125,11 +140,10 @@ impl VisResolveState {
         instances_bgl: &w::BindGroupLayout,
         lit_mod: &w::ShaderModule,
         surface_format: w::TextureFormat,
-        vis_view: &w::TextureView,
-        depth_view: &w::TextureView,
+        screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
-        let bg = build_vis_resolve_bg(device, &bgl, vis_view, depth_view);
+        let bg = build_vis_resolve_bg(device, &bgl, screen);
         let pipeline = create_vis_resolve_pipeline(
             device,
             lit_bgl,
@@ -166,13 +180,8 @@ impl VisResolveState {
         }
     }
 
-    pub fn rebuild_bg(
-        &mut self,
-        device: &w::Device,
-        vis_view: &w::TextureView,
-        depth_view: &w::TextureView,
-    ) {
-        self.bg = build_vis_resolve_bg(device, &self.bgl, vis_view, depth_view);
+    pub fn rebuild_bg(&mut self, device: &w::Device, screen: &crate::gpu_targets::ScreenTargets) {
+        self.bg = build_vis_resolve_bg(device, &self.bgl, screen);
     }
 }
 
@@ -219,7 +228,16 @@ impl LitRenderer {
             .and_then(|t| t.render_writes(SLOT_LIGHTING));
         let inst_bg = stream
             .buffers
-            .map_or(&self.vis_resolve.dummy_instances_bg, |b| b.instances);
+            .map_or(&self.vis_resolve.dummy_instances_bg, |b| {
+                #[cfg(feature = "materials")]
+                {
+                    b.resolve_instances
+                }
+                #[cfg(not(feature = "materials"))]
+                {
+                    b.instances
+                }
+            });
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("vela-lighting vis resolve"),
             timestamp_writes: ts,

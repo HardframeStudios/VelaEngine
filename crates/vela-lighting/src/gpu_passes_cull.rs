@@ -226,19 +226,26 @@ impl LitRenderer {
                 "vela-lighting prepass"
             }),
             timestamp_writes: ts,
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: &self.screen.vis_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: if late {
-                        w::LoadOp::Load
-                    } else {
-                        w::LoadOp::Clear(w::Color::TRANSPARENT)
+            color_attachments: &[
+                &self.screen.vis_view,
+                #[cfg(feature = "materials")]
+                &self.screen.surface_view,
+            ]
+            .map(|view| {
+                Some(w::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: if late {
+                            w::LoadOp::Load
+                        } else {
+                            w::LoadOp::Clear(w::Color::TRANSPARENT)
+                        },
+                        store: w::StoreOp::Store,
                     },
-                    store: w::StoreOp::Store,
-                },
-            })],
+                })
+            }),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {

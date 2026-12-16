@@ -24,6 +24,8 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 
+#include "material.glsl"
+
 #ifdef ENTRY_prepass_vs
 layout(location = 0) in vec3 in_p;
 layout(location = 1) in vec3 in_n;
@@ -35,6 +37,11 @@ layout(location = 2) flat out uint v_vis_meta;
 layout(location = 3) flat out uint v_lod;
 
 void main() {
+#ifdef VELA_MATERIALS
+    v_map = map_ids[instance_row(in_row)];
+    v_uv = vec2(0.0);
+    if (v_map != 0u) { v_uv = uvs[gl_VertexIndex]; }
+#endif
     Instance inst = instances[instance_row(in_row)];
     vec4 p4 = vec4(in_p, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -77,7 +84,7 @@ void main() {
     vec3 vp;
     vec3 vn;
     if ((vis.y & 0x80000000u) != 0u) {
-        uint qoff = vis.y & 0x7FFFFFFFu;
+        uint qoff = vis.y & 0x3FFFFFFFu;
         float ox = uintBitsToFloat(v_cluster_verts[qoff]);
         float oy = uintBitsToFloat(v_cluster_verts[qoff + 1u]);
         float oz = uintBitsToFloat(v_cluster_verts[qoff + 2u]);
@@ -100,6 +107,7 @@ void main() {
         vp = vec3(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
         vn = vec3(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
+#include "virtual_uv.glsl"
     Instance inst = instances[instance_row(vis.x)];
     vec4 p4 = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -124,6 +132,9 @@ layout(location = 2) flat in uint v_vis_meta;
 layout(location = 3) flat in uint v_lod;
 
 layout(location = 0) out uvec2 o_vis;
+#ifdef VELA_MATERIALS
+layout(location = 1) out uvec4 o_surface;
+#endif
 
 void main() {
     vec3 v = normalize((prepass.parallel.w > 0.0) ? prepass.parallel.xyz : (prepass.eye.xyz - v_p));
@@ -131,6 +142,12 @@ void main() {
     vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p));
     vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
     bool flip_n = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
+#ifdef VELA_MATERIALS
+    Factors m = read_maps(front, v_p);
+    // Preserve dark sRGB tints and HDR emissive textures in linear FP16.
+    o_surface = uvec4(packUnorm4x8(vec4(m.orm, 1.0)), packHalf2x16(m.color.rg),
+                      packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
+#endif
     vec3 n = flip_n ? -front : front;
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;

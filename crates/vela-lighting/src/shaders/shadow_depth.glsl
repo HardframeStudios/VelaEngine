@@ -21,6 +21,8 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 
+#include "material.glsl"
+
 #ifdef ENTRY_depth
 layout(location = 0) in vec3 in_p;
 layout(location = 2) in uint in_row;
@@ -39,6 +41,11 @@ layout(location = 2) in uint in_row;
 layout(location = 0) flat out uint v_coverage;
 
 void main() {
+#ifdef VELA_MATERIALS
+    v_map = map_ids[instance_row(in_row)];
+    v_uv = vec2(0.0);
+    if (v_map != 0u) { v_uv = uvs[gl_VertexIndex]; }
+#endif
     Instance inst = instances[instance_row(in_row)];
     vec4 p = vec4(in_p, 1.0);
     vec3 world = vec3(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p));
@@ -51,6 +58,15 @@ void main() {
 layout(location = 0) flat in uint v_coverage;
 
 void main() {
+#ifdef VELA_MATERIALS
+    SurfaceMaps mat = materials[v_map];
+    vec2 dx = dFdx(v_uv);
+    vec2 dy = dFdy(v_uv);
+    if ((mat.layers.x >> 30u) == 2u) { discard; }
+    if ((mat.layers.x >> 30u) == 1u) {
+        float opacity = coverage_alpha(mat, base_sample(mat.layers.x, dx, dy).a);
+    }
+#endif
     // Undo page and texel snapping so a cache recenter never reshuffles
     // the mask over stationary leaves. Keep the hash input small and exact.
     uvec2 grid = (uvec2(gl_FragCoord.xy) + shadow_view.origin.xy) & uvec2(255u);
@@ -79,7 +95,7 @@ void main() {
     uint local_v = vid & 511u;
     vec3 vp;
     if ((vis.y & 0x80000000u) != 0u) {
-        uint qoff = vis.y & 0x7FFFFFFFu;
+        uint qoff = vis.y & 0x3FFFFFFFu;
         float ox = uintBitsToFloat(v_cluster_verts[qoff]);
         float oy = uintBitsToFloat(v_cluster_verts[qoff + 1u]);
         float oz = uintBitsToFloat(v_cluster_verts[qoff + 2u]);
@@ -98,6 +114,7 @@ void main() {
         uint gv = v_cluster_verts[vis.y + local_v] * 6u;
         vp = vec3(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
     }
+#include "virtual_uv.glsl"
     Instance inst = instances[instance_row(vis.x)];
     vec4 p = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p));

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -55,6 +55,10 @@ csm = ["dep:vela-lighting", "vela-lighting/csm"]
 shadow-cache = ["csm", "vela-lighting/shadow-cache"]
 post = ["gpu", "hdr", "dep:vela-post", "vela-post/gpu"]
 hdr = ["dep:vela-lighting", "vela-lighting/hdr"]
+ibl = ["hdr", "vela-lighting/ibl"]
+advanced-lighting = ["hdr", "pbr", "vela-lighting/materials"]
+textured-geometry = ["advanced-lighting", "vela-lighting/textured-geometry"]
+hdr-transparency = ["advanced-lighting", "vela-lighting/hdr-transparency"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
 clustered-lights = ["hdr", "vela-lighting/clustered-lights"]

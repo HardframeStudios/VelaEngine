@@ -50,7 +50,21 @@ fn compile(
         .find(|c| c.name == name)
         .cloned()
         .ok_or_else(|| format!("missing ShaderContract for `{name}`"))?;
-    let compiled = vela_shader::compile_glsl_file(format!("src/shaders/{name}.glsl"), contract)
+    let mut source = vela_shader::preprocess_file(format!("src/shaders/{name}.glsl"))?;
+    let defines = [
+        (cfg!(feature = "ibl"), "VELA_IBL"),
+        (cfg!(feature = "materials"), "VELA_MATERIALS"),
+        (cfg!(feature = "textured-geometry"), "VELA_DAG_UVS"),
+        (cfg!(feature = "hdr-transparency"), "VELA_BLEND"),
+    ];
+    for (enabled, symbol) in defines {
+        if enabled {
+            source
+                .source
+                .insert_str("#version 450".len(), &format!("\n#define {symbol} 1"));
+        }
+    }
+    let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled

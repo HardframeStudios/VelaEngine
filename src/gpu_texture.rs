@@ -11,12 +11,10 @@ pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_textured.
 
 impl GeometryPool {
     pub fn uv_buffer(device: &w::Device, capacity: u64) -> w::Buffer {
-        Self::make_buffer(
-            device,
-            "vela UVs",
-            capacity * 8,
-            w::BufferUsages::VERTEX | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
-        )
+        let usage = w::BufferUsages::VERTEX | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
+        #[cfg(feature = "advanced-lighting")]
+        let usage = usage | w::BufferUsages::STORAGE;
+        Self::make_buffer(device, "vela UVs", capacity * 8, usage)
     }
 
     /// An untextured renderer can populate a shared pool first. Backfill its

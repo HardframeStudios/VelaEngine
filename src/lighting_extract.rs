@@ -50,6 +50,8 @@ pub fn camera_slice_from_view(view: &RenderList) -> CameraSliceInput {
 /// Per-row shadow caster metadata used to filter out material-only `Mesh` edits in O(|edited|).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowCasterMeta {
+    #[cfg(feature = "advanced-lighting")]
+    pub material_id: Option<u32>,
     pub geometry_key: usize,
     pub static_caster: bool,
     pub cast_shadows: bool,
@@ -65,6 +67,8 @@ impl RowCasterMeta {
                 key.rotate_left(11) ^ level.key().rotate_left(5) ^ error.to_bits() as usize
             });
         Self {
+            #[cfg(feature = "advanced-lighting")]
+            material_id: mesh.material_id,
             geometry_key,
             static_caster: mesh.static_caster,
             cast_shadows: mesh.cast_shadows,

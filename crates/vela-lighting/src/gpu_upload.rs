@@ -338,11 +338,19 @@ impl LitRenderer {
                 parallel: parallel_vec,
             };
             queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));
+            let edge_aa = u32::from(self.vis_resolve.edge_aa);
+            #[cfg(feature = "hdr-transparency")]
+            let edge_aa =
+                if s.hdr.linear_output && s.hdr.edge_aa && s.debug_view == crate::DebugView::Lit {
+                    2
+                } else {
+                    edge_aa
+                };
             let ru = ResolveUniform {
                 exposure,
                 debug_view: s.debug_view.as_u32(),
                 stage_mask: mask,
-                edge_aa: u32::from(self.vis_resolve.edge_aa),
+                edge_aa,
             };
             queue.write_buffer(&self.resolve_uniform, 0, bytemuck::bytes_of(&ru));
         }

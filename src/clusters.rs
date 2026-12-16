@@ -326,8 +326,14 @@ impl Geometry {
         if cfg.max_triangles == 0 || cfg.max_vertices < 3 || cfg.group_size < 2 {
             return Err(GeometryError::InvalidDimension);
         }
-        let (reordered, mut clusters, dag) =
-            crate::dag::build_cluster_dag(self.vertices(), self.indices(), self.bounds(), cfg);
+        let (reordered, mut clusters, dag) = crate::dag::build_cluster_dag_attributes(
+            self.vertices(),
+            self.indices(),
+            self.bounds(),
+            cfg,
+            #[cfg(feature = "textured-geometry")]
+            self.uvs(),
+        );
         clusters.dag = Some(Arc::new(dag));
         Ok(Self(Arc::new(Data {
             vertices: Arc::clone(&self.0.vertices),

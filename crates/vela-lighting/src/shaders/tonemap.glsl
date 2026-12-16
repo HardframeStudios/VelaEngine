@@ -36,7 +36,12 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 vec3 sample_color(vec2 uv) {
-    return textureLod(sampler2D(hdr_tex, linear_sampler), uv, 0.0).rgb;
+    vec3 c = textureLod(sampler2D(hdr_tex, linear_sampler), uv, 0.0).rgb;
+#ifdef VELA_BLEND
+    // A late transparent composite leaves raw HDR instead of display color.
+    if (r.edge_aa == 2u) { return tonemap(c * r.exposure); }
+#endif
+    return c;
 }
 
 float brightness(vec3 c) {
@@ -86,7 +91,7 @@ void main() {
         return;
     }
     if (r.edge_aa != 0u) {
-        // The visibility resolve has already applied exposure and ACES.
+        // Filter in display space, applying exposure and ACES exactly once.
         o_color = vec4(edge_filter(v_uv), 1.0);
         return;
     }

@@ -75,6 +75,8 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 
+#include "material.glsl"
+
 #ifdef ENTRY_vertex
 layout(location = 0) in vec3 in_p;
 layout(location = 1) in vec3 in_n;
@@ -88,6 +90,11 @@ layout(location = 4) out vec3 v_object_p;
 layout(location = 5) flat out uint v_lod;
 
 void main() {
+#ifdef VELA_MATERIALS
+    v_map = map_ids[instance_row(in_row)];
+    v_uv = vec2(0.0);
+    if (v_map != 0u) { v_uv = uvs[gl_VertexIndex]; }
+#endif
     Instance inst = instances[instance_row(in_row)];
     vec4 p4 = vec4(in_p, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -131,7 +138,7 @@ void main() {
     vec3 vp;
     vec3 vn;
     if ((vis.y & 0x80000000u) != 0u) {
-        uint qoff = vis.y & 0x7FFFFFFFu;
+        uint qoff = vis.y & 0x3FFFFFFFu;
         float ox = uintBitsToFloat(v_cluster_verts[qoff]);
         float oy = uintBitsToFloat(v_cluster_verts[qoff + 1u]);
         float oz = uintBitsToFloat(v_cluster_verts[qoff + 2u]);
@@ -154,6 +161,7 @@ void main() {
         vp = vec3(v_pool_verts[gv], v_pool_verts[gv + 1u], v_pool_verts[gv + 2u]);
         vn = vec3(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
+#include "virtual_uv.glsl"
     Instance inst = instances[instance_row(vis.x)];
     vec4 p4 = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -189,6 +197,16 @@ layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;
 layout(set = 0, binding = 5) uniform sampler linear_sampler;
+#ifdef VELA_IBL
+layout(set = 0, binding = 18) uniform textureCube environment_cube;
+layout(std140, set = 0, binding = 19) uniform Environment {
+    vec4 sh[9];
+    vec4 params; // sin(yaw), cos(yaw), intensity, max mip
+} probe;
+vec3 probe_direction(vec3 d) {
+    return vec3(d.x * probe.params.y - d.z * probe.params.x, d.y, dot(d.xz, probe.params.xy));
+}
+#endif
 layout(std430, set = 0, binding = 6) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };
@@ -607,6 +625,8 @@ struct Surface {
     vec4 base;
     vec4 glow;
     vec2 pixel;
+    float ao;
+    bool blend;
 };
 
 #include "surface_detail.glsl"
@@ -678,7 +698,7 @@ vec4 shade(Surface i) {
     uint cascade_idx = uint(csm.y);
 
     vec2 screen_uv = i.pixel * frame.viewport.zw;
-    if ((frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
+    if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
         // Full-resolution contact visibility maps one-to-one to framebuffer
         // pixels. Do not filter across neighboring silhouettes.
         float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
@@ -732,7 +752,7 @@ vec4 shade(Surface i) {
     // Orthogonal Stage 4 indirect split: Bent Normal hemisphere + multi-bounce GTAO.
     float gtao_vis = 1.0;
     vec3 indirect_n = n;
-    if ((frame.flags.x & STAGE_GTAO) != 0u) {
+    if (!i.blend && (frame.flags.x & STAGE_GTAO) != 0u) {
         vec4 ao_sample = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0);
         gtao_vis = ao_sample.a;
         if ((frame.flags.x & STAGE_BENT_NORMAL) != 0u) {
@@ -749,6 +769,18 @@ vec4 shade(Surface i) {
     vec3 refl = reflect(-v, n);
     float sky_weight = specular_sky_weight(n.y, refl.y, rough);
     vec3 env_spec = mix(frame.ground.rgb, frame.sky.rgb, sky_weight);
+#ifdef VELA_IBL
+    if (probe.params.y != 0.0 || probe.params.x != 0.0) {
+        vec3 d = probe_direction(indirect_n);
+        vec3 diffuse = probe.sh[0].rgb + probe.sh[1].rgb*d.x + probe.sh[2].rgb*d.y + probe.sh[3].rgb*d.z
+            + probe.sh[4].rgb*d.x*d.y + probe.sh[5].rgb*d.y*d.z + probe.sh[6].rgb*d.z*d.x
+            + probe.sh[7].rgb*(d.x*d.x-d.y*d.y) + probe.sh[8].rgb*(3.0*d.z*d.z-1.0);
+        hemi = max(diffuse, vec3(0.0)) * probe.params.z;
+        env_spec = textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(refl),
+                              rough * probe.params.w).rgb * probe.params.z;
+    }
+#endif
+    gtao_vis *= i.ao;
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
     vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
@@ -818,6 +850,23 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     vec3 ng = cross(dFdx(v_p), dFdy(v_p));
+    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
+    float alpha = 1.0;
+#ifdef VELA_MATERIALS
+    surface.n = normalize(surface.n);
+    Factors m = read_maps(surface.n, v_p);
+#ifndef VELA_BLEND
+    if (m.blend) { discard; }
+#else
+    if (m.blend && (frame.flags.x & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
+#endif
+    surface.base.rgb *= m.color.rgb;
+    if (surface.base.w >= 0.0) { surface.base.w *= m.orm.b; }
+    surface.glow *= vec4(m.emission, m.orm.g);
+    surface.ao = m.orm.r;
+    surface.blend = m.blend;
+    alpha = m.color.a;
+#endif
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }
@@ -825,11 +874,14 @@ void main() {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
-    o_color = shade(Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy));
+    o_color = vec4(min(shade(surface).rgb, vec3(65504.0)), alpha);
 }
 #endif
 
 #ifdef ENTRY_vis_resolve_fs
+#ifdef VELA_MATERIALS
+layout(set = 2, binding = 12) uniform utexture2D surface_tex;
+#endif
 layout(set = 2, binding = 10) uniform utexture2D vis_tex;
 layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
@@ -905,7 +957,17 @@ void main() {
     vec3 y = cross(inst.c.xyz, inst.a.xyz);
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
-    vec4 hdr = shade(Surface(object_p, world_p, n, vec3(0.0), true, inst.base, inst.glow, gl_FragCoord.xy));
+    float ao = 1.0;
+#ifdef VELA_MATERIALS
+    uvec4 packed = texelFetch(surface_tex, px, 0);
+    vec3 orm = unpackUnorm4x8(packed.x).rgb;
+    vec2 be = unpackHalf2x16(packed.z);
+    inst.base.rgb *= vec3(unpackHalf2x16(packed.y), be.x);
+    if (inst.base.w >= 0.0) { inst.base.w *= orm.b; }
+    inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
+    ao = orm.r;
+#endif
+    vec4 hdr = shade(Surface(object_p, world_p, n, vec3(0.0), true, inst.base, inst.glow, gl_FragCoord.xy, ao, false));
     o_color = vec4(resolve_color(hdr.rgb), 1.0);
 }
 #endif

@@ -257,6 +257,10 @@ impl SheetTally {
 /// Reusable per-worker scratch buffers so parallel group simplification performs zero heap churn.
 #[derive(Default)]
 pub struct SimplifyWorkspace {
+    #[cfg(feature = "textured-geometry")]
+    pub uv_targets: Option<[u32; 2]>,
+    #[cfg(feature = "textured-geometry")]
+    pub local_uvs: Vec<[f32; 2]>,
     pub surface: SurfaceScratch,
     pub g_to_l_keys: Vec<u32>,
     pub g_to_l_vals: Vec<u32>,

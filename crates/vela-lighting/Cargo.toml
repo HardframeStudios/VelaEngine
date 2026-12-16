@@ -10,6 +10,10 @@ default = []
 csm = ["glam/f64"]
 shadow-cache = ["csm"]
 hdr = []
+ibl = ["hdr", "dep:vela-ibl"]
+materials = ["hdr", "gpu", "vela-shader/wgpu"]
+textured-geometry = ["materials"]
+hdr-transparency = ["materials"]
 gtao = ["hdr"]
 contact-shadows = ["hdr"]
 clustered-lights = ["hdr"]
@@ -22,6 +26,7 @@ full = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-ligh
 vela-shader = { path = "../vela-shader", default-features = false }
 
 [dependencies]
+vela-ibl = { path = "../vela-ibl", optional = true }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 vela-shader = { path = "../vela-shader", default-features = false }
 wgpu = { version = "30.0.2", optional = true }

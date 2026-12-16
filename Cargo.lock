@@ -2020,11 +2020,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-ibl"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "half",
+]
+
+[[package]]
 name = "vela-lighting"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "vela-ibl",
  "vela-shader",
  "wgpu",
 ]

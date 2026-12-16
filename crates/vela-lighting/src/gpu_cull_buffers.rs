@@ -950,7 +950,11 @@ pub fn create_prepass_pipeline_virtual(
             module: shader,
             entry_point: Some("prepass_fs"),
             compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            targets: &[Some(VIS_FORMAT.into())],
+            targets: &[
+                Some(VIS_FORMAT.into()),
+                #[cfg(feature = "materials")]
+                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
+            ],
         }),
         multiview_mask: None,
         cache: None,

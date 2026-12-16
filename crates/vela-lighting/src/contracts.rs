@@ -46,9 +46,40 @@ pub fn blocker_array(binding: u32, name: &'static str) -> vela_shader::BindingSp
     }
 }
 
+pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContract {
+    if !cfg!(feature = "materials") {
+        return contract;
+    }
+    let map = |binding, name: &'static str| vela_shader::BindingSpec {
+        group: 1,
+        binding,
+        name: name.into(),
+        visibility: StageMask::FRAGMENT,
+        kind: vela_shader::BindingKind::Texture {
+            dim: vela_shader::TextureDim::D2Array,
+            sample: vela_shader::SampleKind::Float { filterable: true },
+            multisampled: false,
+        },
+    };
+    let contract = contract
+        .sampler(1, 1, "base_sampler", StageMask::FRAGMENT)
+        .storage_ro(1, 2, "map_ids", StageMask::VERTEX, Some(4))
+        .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
+        .storage_ro(1, 7, "uvs", StageMask::VERTEX, Some(8))
+        .with_binding(map(8, "base_maps"));
+    if shadow {
+        contract
+    } else {
+        contract
+            .with_binding(map(4, "normal_maps"))
+            .with_binding(map(5, "orm_maps"))
+            .with_binding(map(6, "emissive_maps"))
+    }
+}
+
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
 pub fn forward_lit_contract() -> ShaderContract {
-    ShaderContract::new("forward_lit")
+    let contract = ShaderContract::new("forward_lit")
         .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(960))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
         .comparison_sampler(0, 2, "shadow_sampler", StageMask::FRAGMENT)
@@ -79,7 +110,24 @@ pub fn forward_lit_contract() -> ShaderContract {
         .vertex_entry_invariant("vertex_virtual")
         .fragment_entry("fragment")
         .vertex_entry("vis_resolve_vs")
-        .fragment_entry("vis_resolve_fs")
+        .fragment_entry("vis_resolve_fs");
+    #[cfg(feature = "materials")]
+    let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
+    #[cfg(feature = "ibl")]
+    let contract = contract
+        .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
+        .with_binding(vela_shader::BindingSpec {
+            group: 0,
+            binding: 18,
+            name: "environment_cube".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: vela_shader::BindingKind::Texture {
+                dim: vela_shader::TextureDim::Cube,
+                sample: vela_shader::SampleKind::Float { filterable: true },
+                multisampled: false,
+            },
+        });
+    surface_contract(contract, false)
 }
 
 /// Contract for `src/shaders/depth_pyramid.glsl` (Reverse-Z Hi-Z min-depth reduction).
@@ -192,7 +240,7 @@ pub fn instance_cull_contract() -> ShaderContract {
 
 /// Contract for `src/shaders/shadow_depth.glsl` (CSM depth & LOD-dithered coverage passes).
 pub fn shadow_depth_contract() -> ShaderContract {
-    ShaderContract::new("shadow_depth")
+    let contract = ShaderContract::new("shadow_depth")
         .uniform_dynamic(0, 0, "shadow_view", StageMask::VERTEX_FRAGMENT, 80)
         .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
         .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
@@ -203,12 +251,13 @@ pub fn shadow_depth_contract() -> ShaderContract {
         .vertex_entry("depth")
         .vertex_entry("depth_masked")
         .fragment_entry("coverage_fs")
-        .vertex_entry("depth_virtual")
+        .vertex_entry("depth_virtual");
+    surface_contract(contract, true)
 }
 
 /// Contract for `src/shaders/prepass.glsl` (Stage 3 Reverse-Z depth + `Rg32Uint` visibility prepass).
 pub fn prepass_contract() -> ShaderContract {
-    ShaderContract::new("prepass")
+    let contract = ShaderContract::new("prepass")
         .uniform(0, 0, "prepass", StageMask::VERTEX_FRAGMENT, Some(96))
         .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
         .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
@@ -218,7 +267,8 @@ pub fn prepass_contract() -> ShaderContract {
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
         .vertex_entry_invariant("prepass_vs")
         .vertex_entry_invariant("prepass_vs_virtual")
-        .fragment_entry("prepass_fs")
+        .fragment_entry("prepass_fs");
+    surface_contract(contract, false)
 }
 
 /// Contract for `src/shaders/tonemap.glsl` (Stage 3 HDR ACES tonemap & diagnostic visualizers).

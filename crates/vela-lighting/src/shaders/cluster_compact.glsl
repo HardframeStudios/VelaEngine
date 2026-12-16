@@ -105,14 +105,14 @@ void main() {
         double_sided = (vis.z & 0x80000000u) != 0u;
         if (tid < tri_count) {
             active_tri = true;
-            uint pt = cluster_tris[(vis.z & 0x7FFFFFFFu) + tid];
+            uint pt = cluster_tris[(vis.z & 0x3FFFFFFFu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
         }
         Instance inst = instances[instance_row(vis.x)];
         bool is_quant = (vis.y & 0x80000000u) != 0u;
-        uint qoff = vis.y & 0x7FFFFFFFu;
+        uint qoff = vis.y & 0x3FFFFFFFu;
         vec3 origin = vec3(0.0);
         float q = 0.0;
         if (is_quant) {

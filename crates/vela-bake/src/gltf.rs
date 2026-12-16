@@ -1,0 +1,314 @@
+//! Static glTF 2.0 scene import. No filesystem access unless a base directory
+//! is supplied; relative resources must stay inside that directory.
+use crate::Bake;
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use gltf::{
+    Gltf, Primitive,
+    accessor::{DataType as D, Dimensions as Dim},
+    mesh::{Mode, Semantic},
+};
+use std::{path::Path, sync::Arc};
+use vela::{
+    asset::{Node, Surface},
+    geometry::{Geometry, Vertex, VertexAttributes},
+    glam::Vec3,
+};
+
+#[path = "gltf_materials.rs"]
+pub mod materials;
+
+pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        let (_, payload) = data
+            .split_once(";base64,")
+            .context("expected base64 data URI")?;
+        return Ok(STANDARD.decode(payload)?);
+    }
+    let base = root.context("external glTF resource requires a base directory")?;
+    let base = if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    }
+    .canonicalize()?;
+    let name = urlencoding::decode(uri)?;
+    ensure!(
+        !name.contains(':') && !Path::new(name.as_ref()).is_absolute(),
+        "expected relative glTF resource"
+    );
+    let path = base.join(name.as_ref()).canonicalize()?;
+    ensure!(path.starts_with(base), "resource outside glTF directory");
+    Ok(std::fs::read(path)?)
+}
+
+pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<Bake> {
+    if bytes.starts_with(b"glTF") {
+        let len = bytes.get(8..12).context("truncated GLB header")?;
+        ensure!(
+            u32::from_le_bytes(len.try_into()?) as usize == bytes.len(),
+            "invalid GLB length"
+        );
+    }
+    let Gltf {
+        document: doc,
+        mut blob,
+    } = Gltf::from_slice(bytes)?;
+    ensure!(doc.as_json().asset.version == "2.0", "expected glTF 2.0");
+    for image in &doc.as_json().images {
+        ensure!(
+            matches!(
+                (&image.uri, &image.buffer_view, &image.mime_type),
+                (Some(_), None, _) | (None, Some(_), Some(_))
+            ),
+            "expected image URI or typed buffer view"
+        );
+    }
+    for ext in doc.extensions_required() {
+        ensure!(
+            ext == "KHR_materials_emissive_strength",
+            "unsupported required extension: {ext}"
+        );
+    }
+    let mut buffers = Vec::with_capacity(doc.buffers().len());
+    for b in doc.buffers() {
+        let data = match b.source() {
+            gltf::buffer::Source::Bin => blob.take().context("missing GLB BIN chunk")?,
+            gltf::buffer::Source::Uri(uri) => resource(uri, root)?,
+        };
+        ensure!(data.len() >= b.length(), "truncated buffer");
+        buffers.push(data);
+    }
+    for v in doc.views() {
+        ensure!(
+            v.offset()
+                .checked_add(v.length())
+                .is_some_and(|end| end <= v.buffer().length()),
+            "invalid buffer view"
+        );
+    }
+    for a in doc.accessors() {
+        ensure!(
+            (1..=u32::MAX as usize).contains(&a.count()),
+            "invalid accessor count"
+        );
+        if let Some(v) = a.view() {
+            check_span(&v, a.offset(), a.size(), a.count())?;
+        }
+        if let Some(s) = a.sparse() {
+            ensure!((1..=a.count()).contains(&s.count()), "invalid sparse count");
+            let i = s.indices();
+            check_span(&i.view(), i.offset(), i.index_type().size(), s.count())?;
+            check_span(&s.values().view(), s.values().offset(), a.size(), s.count())?;
+        }
+    }
+    let mut bake = materials::import(&doc, &buffers, root)?;
+    let mut meshes = Vec::with_capacity(doc.meshes().len());
+    let mut default = None;
+    for mesh in doc.meshes() {
+        let mut parts = Vec::with_capacity(mesh.primitives().len());
+        for p in mesh.primitives() {
+            let material = match p.material().index() {
+                Some(i) => u32::try_from(i + 1)?,
+                None => *default.get_or_insert_with(|| {
+                    bake.materials.push(Surface {
+                        metallic: 1.,
+                        roughness: 1.,
+                        ..Surface::default()
+                    });
+                    bake.materials.len() as u32
+                }),
+            };
+            let g = primitive(&p, &buffers)
+                .with_context(|| format!("mesh {} primitive {}", mesh.index(), p.index()))?;
+            ensure!(
+                g.uvs().is_some() || bake.materials[material as usize - 1].maps == [0; 4],
+                "mapped primitive lacks TEXCOORD_0"
+            );
+            bake.geometries.push(g);
+            parts.push((u32::try_from(bake.geometries.len())?, material));
+        }
+        meshes.push(parts);
+    }
+    let mut visited = vec![false; doc.nodes().len()];
+    let mut stack = Vec::with_capacity(visited.len());
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        stack.extend(scene.nodes().map(|n| (n, 0)));
+    } else {
+        for n in doc.nodes() {
+            for c in n.children() {
+                visited[c.index()] = true;
+            }
+        }
+        stack.extend(doc.nodes().filter(|n| !visited[n.index()]).map(|n| (n, 0)));
+        visited.fill(false);
+    }
+    stack.reverse();
+    while let Some((n, parent)) = stack.pop() {
+        ensure!(
+            !std::mem::replace(&mut visited[n.index()], true),
+            "cycle or shared child node"
+        );
+        ensure!(n.skin().is_none(), "skinning requires a static pose export");
+        let (translation, rotation, scale) = n.transform().decomposed();
+        let mut node = Node {
+            parent,
+            translation,
+            rotation,
+            scale,
+            ..Node::default()
+        };
+        let parts = n.mesh().map_or(&[][..], |m| meshes[m.index()].as_slice());
+        if let &[(g, m)] = parts {
+            node.geometry = g;
+            node.material = m;
+        }
+        bake.nodes.push((node, n.name().unwrap_or_default().into()));
+        let id = u32::try_from(bake.nodes.len())?;
+        if parts.len() > 1 {
+            append_parts(&mut bake, parts, id);
+        }
+        let start = stack.len();
+        stack.extend(n.children().map(|c| (c, id)));
+        stack[start..].reverse();
+    }
+    if doc.nodes().len() == 0 {
+        for parts in &meshes {
+            append_parts(&mut bake, parts, 0);
+        }
+    }
+    ensure!(!bake.nodes.is_empty(), "empty glTF scene");
+    Ok(bake)
+}
+
+pub fn append_parts(bake: &mut Bake, parts: &[(u32, u32)], parent: u32) {
+    bake.nodes.reserve(parts.len());
+    for &(geometry, material) in parts {
+        bake.nodes.push((
+            Node {
+                parent,
+                geometry,
+                material,
+                ..Node::default()
+            },
+            String::new(),
+        ));
+    }
+}
+
+pub fn check_span(
+    v: &gltf::buffer::View<'_>,
+    offset: usize,
+    size: usize,
+    count: usize,
+) -> Result<()> {
+    let stride = v.stride().unwrap_or(size);
+    let end = count
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| n.checked_add(offset))
+        .and_then(|n| n.checked_add(size));
+    ensure!(
+        stride >= size && end.is_some_and(|n| n <= v.length()),
+        "invalid accessor extent"
+    );
+    Ok(())
+}
+
+pub fn primitive(p: &Primitive<'_>, buffers: &[Vec<u8>]) -> Result<Geometry> {
+    ensure!(
+        p.morph_targets().next().is_none(),
+        "morph targets require a static export"
+    );
+    let n = p
+        .get(&Semantic::Positions)
+        .context("missing POSITION")?
+        .count();
+    for (semantic, a) in p.attributes() {
+        let kind = (a.data_type(), a.dimensions());
+        let valid = match semantic {
+            Semantic::Positions | Semantic::Normals => kind == (D::F32, Dim::Vec3),
+            Semantic::Tangents => kind == (D::F32, Dim::Vec4),
+            Semantic::TexCoords(0) => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec2)),
+            Semantic::Colors(0) => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
+            _ => continue,
+        };
+        ensure!(valid && a.count() == n, "invalid vertex attribute");
+    }
+    if let Some(a) = p.indices() {
+        ensure!(
+            a.dimensions() == Dim::Scalar && matches!(a.data_type(), D::U8 | D::U16 | D::U32),
+            "invalid indices"
+        );
+    }
+    let reader = p.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+    let positions: Vec<_> = reader
+        .read_positions()
+        .context("invalid positions")?
+        .collect();
+    let mut indices: Vec<u32> = match p.indices() {
+        Some(_) => reader
+            .read_indices()
+            .context("invalid indices")?
+            .into_u32()
+            .collect(),
+        None => (0..u32::try_from(n)?).collect(),
+    };
+    ensure!(
+        indices.len() >= 3
+            && vela::asset::read::indices_valid(&indices, positions.len().try_into()?),
+        "invalid triangle index"
+    );
+    match p.mode() {
+        Mode::Triangles => ensure!(indices.len().is_multiple_of(3), "incomplete triangle"),
+        Mode::TriangleFan | Mode::TriangleStrip => {
+            let mut list = Vec::with_capacity((indices.len() - 2) * 3);
+            for (i, t) in indices.windows(3).enumerate() {
+                let a = if p.mode() == Mode::TriangleFan {
+                    indices[0]
+                } else {
+                    t[0]
+                };
+                if p.mode() == Mode::TriangleStrip && i % 2 != 0 {
+                    list.extend([t[1], a, t[2]]);
+                } else {
+                    list.extend([a, t[1], t[2]]);
+                }
+            }
+            indices = list;
+        }
+        _ => bail!("only triangle primitives are supported"),
+    }
+    let mut attrs = VertexAttributes {
+        uvs: reader.read_tex_coords(0).map(|v| v.into_f32().collect()),
+        colors: reader.read_colors(0).map(|v| v.into_rgba_f32().collect()),
+        tangents: reader.read_tangents().map(Iterator::collect),
+    };
+    let vertices = if let Some(normals) = reader.read_normals() {
+        positions
+            .into_iter()
+            .zip(normals)
+            .map(|(position, normal)| Vertex { position, normal })
+            .collect()
+    } else {
+        // glTF requires flat normals here. Split corners so hard edges survive.
+        let mut vertices = Vec::with_capacity(indices.len());
+        for tri in indices.as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|i| Vec3::from(positions[i as usize]));
+            let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+            vertices.extend([a, b, c].map(|v| Vertex::new(v, normal)));
+        }
+        attrs.uvs = expand(attrs.uvs, &indices);
+        attrs.colors = expand(attrs.colors, &indices);
+        attrs.tangents = None;
+        for (i, next) in indices.iter_mut().zip(0u32..) {
+            *i = next;
+        }
+        vertices
+    };
+    Ok(Geometry::new_with_attributes(vertices, indices, attrs)?)
+}
+
+pub fn expand<T: Copy>(stream: Option<Arc<[T]>>, indices: &[u32]) -> Option<Arc<[T]>> {
+    stream.map(|v| indices.iter().map(|&i| v[i as usize]).collect())
+}

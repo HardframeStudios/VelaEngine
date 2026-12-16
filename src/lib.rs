@@ -11,6 +11,8 @@ pub use vela_texture as texture;
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 ))]
 pub use winit;
+#[cfg(feature = "asset")]
+pub mod asset;
 pub mod cloud;
 pub mod clusters;
 pub mod dag;

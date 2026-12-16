@@ -20,6 +20,8 @@ pub const MAX_GPU_CLUSTER_TRIANGLES: usize = 128;
 pub const OCCLUSION_GROUP: u32 = 16;
 
 /// GPU-ready descriptor for one virtual cluster (`<= 128` triangles, `<= 512` local vertices).
+#[repr(C)]
+#[cfg_attr(feature = "asset", derive(bytemuck::Pod, bytemuck::Zeroable))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuClusterDesc {
     pub center: [f32; 3],

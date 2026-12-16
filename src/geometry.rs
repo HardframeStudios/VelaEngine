@@ -5,7 +5,10 @@ use std::{fmt, sync::Arc};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-#[cfg_attr(feature = "gpu", derive(bytemuck::Pod, bytemuck::Zeroable))]
+#[cfg_attr(
+    any(feature = "gpu", feature = "asset"),
+    derive(bytemuck::Pod, bytemuck::Zeroable)
+)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],

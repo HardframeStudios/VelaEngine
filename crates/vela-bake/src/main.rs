@@ -1,0 +1,157 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{path::PathBuf, time::Instant};
+use vela::asset::Asset;
+use vela_bake::Bake;
+
+pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.";
+
+pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
+    let mut runs = [0u64; 31];
+    for ns in &mut runs {
+        let start = Instant::now();
+        let loaded = load()?;
+        *ns = start.elapsed().as_nanos() as u64;
+        std::hint::black_box(loaded);
+    }
+    runs.sort_unstable();
+    println!(
+        "{label} (in memory, 31 runs): p50 {} ns, p95 {} ns",
+        runs[15], runs[29]
+    );
+    Ok([runs[15], runs[29]])
+}
+
+pub fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let (mut input, mut output) = (None, None);
+    let (mut size, mut samples) = (128, 128);
+    let mut benchmark = false;
+    #[cfg(feature = "png")]
+    let mut base = None;
+    #[cfg(feature = "hdr")]
+    let mut environment = None;
+    #[cfg(feature = "devtools")]
+    let mut report = None;
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .with_context(|| format!("missing value for {arg}"))
+        };
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "-o" | "--output" => output = Some(PathBuf::from(value()?)),
+            "--size" => size = value()?.parse()?,
+            "--samples" => samples = value()?.parse()?,
+            "--benchmark" => benchmark = true,
+            #[cfg(feature = "png")]
+            "--base-color" => base = Some(PathBuf::from(value()?)),
+            #[cfg(feature = "hdr")]
+            "--environment" => environment = Some(PathBuf::from(value()?)),
+            #[cfg(feature = "devtools")]
+            "--report" => report = Some(PathBuf::from(value()?)),
+            _ if arg.starts_with('-') => bail!("unknown or disabled option {arg}\n{USAGE}"),
+            _ if input.is_none() => input = Some(PathBuf::from(arg)),
+            _ if output.is_none() => output = Some(PathBuf::from(arg)),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let input = input.context(USAGE)?;
+    let output = output.unwrap_or_else(|| input.with_extension("vela"));
+    ensure!(
+        output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vela")),
+        "expected .vela output"
+    );
+    let start = Instant::now();
+    let bake = Bake::open(&input, size, samples).with_context(|| input.display().to_string())?;
+    #[cfg(any(feature = "png", feature = "hdr"))]
+    let mut bake = bake;
+    #[cfg(feature = "png")]
+    if let Some(path) = base {
+        bake.base_map(&path)?;
+    }
+    #[cfg(feature = "hdr")]
+    if let Some(path) = environment {
+        bake.environment(&path, size, samples)?;
+    }
+    let mut bytes = Vec::with_capacity(size_of::<vela::asset::Header>());
+    let asset = bake.write(&mut bytes)?;
+    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+    let triangles: u64 = asset
+        .geometries
+        .iter()
+        .map(|g| (g.indices().len() / 3) as u64)
+        .sum();
+    let meshlets: usize = asset
+        .geometries
+        .iter()
+        .filter_map(|g| g.clusters())
+        .map(|c| c.len())
+        .sum();
+    let materials = asset.materials.len();
+    let arrays = asset.images.iter().flatten().count();
+    let objects = asset.nodes.len();
+    drop(asset);
+    drop(bake);
+    std::fs::write(&output, &bytes)?;
+    println!(
+        "{}: {} bytes, {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
+        output.display(),
+        bytes.len()
+    );
+    let mut timings = Vec::with_capacity(2);
+    if benchmark {
+        timings.push((
+            "native_read_ns",
+            measure("Native read", || {
+                Ok(Asset::read(std::hint::black_box(&bytes))?)
+            })?,
+        ));
+        #[cfg(feature = "obj")]
+        if input
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("obj"))
+        {
+            let source = std::fs::read(&input)?;
+            timings.push((
+                "obj_decode_ns",
+                measure("OBJ decode (no meshlet build)", || {
+                    Bake::obj(std::hint::black_box(&source))
+                })?,
+            ));
+        }
+    }
+    #[cfg(feature = "devtools")]
+    {
+        use vela_devtools::{Frame, Sample, serde_json};
+        let mut frame = Frame {
+            sample: Sample {
+                wall_ms: elapsed,
+                objects,
+                triangles,
+                stream_bytes: bytes.len(),
+                ..Sample::default()
+            },
+            ..Frame::default()
+        };
+        frame
+            .metric("meshlets", meshlets)
+            .metric("materials", materials)
+            .metric("texture_arrays", arrays);
+        for (name, [p50, p95]) in timings {
+            frame.metric(name, serde_json::json!({"p50":p50,"p95":p95}));
+        }
+        if let Some(path) = report {
+            ensure!(
+                path.extension().is_some_and(|e| e == "json"),
+                "expected .json report"
+            );
+            std::fs::write(path, serde_json::to_vec_pretty(&frame)?)?;
+        }
+    }
+    Ok(())
+}

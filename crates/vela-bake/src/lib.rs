@@ -1,0 +1,164 @@
+//! Offline compiler. Only `vela`'s `asset` feature is needed to read the result.
+use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
+use vela::{asset::*, geometry::Geometry};
+
+#[cfg(feature = "hdr")]
+pub mod environment;
+#[cfg(feature = "gltf")]
+pub mod gltf;
+#[cfg(feature = "png")]
+pub mod maps;
+pub mod mesh;
+
+pub struct TextureData {
+    pub header: ImageHeader,
+    pub diffuse: Option<[[f32; 4]; 9]>,
+    pub bytes: Vec<u8>,
+}
+
+pub fn chain_size(h: ImageHeader) -> Result<usize> {
+    (0..h.mip_count())
+        .try_fold(0usize, |n, mip| n.checked_add(h.level_bytes(mip)?))
+        .context("texture too large")
+}
+#[derive(Default)]
+pub struct Bake {
+    pub materials: Vec<Surface>,
+    pub geometries: Vec<Geometry>,
+    pub nodes: Vec<(Node, String)>,
+    pub textures: [Option<TextureData>; 5],
+}
+
+impl Bake {
+    pub fn open(path: &Path, size: u32, samples: u32) -> Result<Self> {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            #[cfg(feature = "obj")]
+            "obj" => Self::obj(&std::fs::read(path)?),
+            #[cfg(feature = "gltf")]
+            "gltf" | "glb" => gltf::import(&std::fs::read(path)?, path.parent()),
+            #[cfg(feature = "png")]
+            "png" => {
+                let mut result = Self::default();
+                result.base_map(path)?;
+                Ok(result)
+            }
+            #[cfg(feature = "hdr")]
+            "hdr" => {
+                let mut result = Self::default();
+                result.environment(path, size, samples)?;
+                Ok(result)
+            }
+            _ => {
+                let _ = (size, samples);
+                bail!("unsupported or disabled source format: {extension}")
+            }
+        }
+    }
+
+    #[cfg(feature = "obj")]
+    pub fn obj(bytes: &[u8]) -> Result<Self> {
+        let groups = vela::obj::decode_groups(bytes)?;
+        let mut bake = Self {
+            materials: vec![Surface::default()],
+            geometries: Vec::with_capacity(groups.len()),
+            nodes: Vec::with_capacity(groups.len()),
+            ..Self::default()
+        };
+        for group in groups {
+            bake.geometries.push(group.geometry);
+            bake.nodes.push((
+                Node {
+                    geometry: bake.geometries.len().try_into()?,
+                    material: 1,
+                    ..Node::default()
+                },
+                group.name,
+            ));
+        }
+        Ok(bake)
+    }
+
+    #[cfg(feature = "png")]
+    pub fn base_map(&mut self, path: &Path) -> Result<()> {
+        let image = image::open(path)?.into_rgba8();
+        self.textures[Slot::Base as usize] = Some(maps::compress(Slot::Base, &[image])?);
+        if self.materials.is_empty() {
+            self.materials = vec![Surface::default()];
+        }
+        for s in &mut self.materials {
+            s.maps[0] = 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn environment(&mut self, path: &Path, size: u32, samples: u32) -> Result<()> {
+        let rgb = image::open(path)?.into_rgb32f();
+        let pixels = rgb.as_raw().as_chunks::<3>().0;
+        self.textures[Slot::Environment as usize] = Some(environment::compress(
+            pixels,
+            [rgb.width(), rgb.height()],
+            size,
+            samples,
+        )?);
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out =
+            Vec::with_capacity(size_of::<Header>() + size_of_val(self.materials.as_slice()));
+        self.write(&mut out)?;
+        Ok(out)
+    }
+
+    /// Reuse the destination allocation and return a validated view for inspection.
+    pub fn write<'a>(&self, out: &'a mut Vec<u8>) -> Result<Asset<'a>> {
+        ensure!(
+            cfg!(target_endian = "little"),
+            "VELA v1 requires little-endian storage"
+        );
+        let header = Header {
+            magic: MAGIC,
+            version: VERSION,
+            materials: self.materials.len().try_into()?,
+            geometries: self.geometries.len().try_into()?,
+            nodes: self.nodes.len().try_into()?,
+            textures: self.textures.iter().flatten().count().try_into()?,
+        };
+        out.clear();
+        out.reserve(size_of::<Header>() + size_of_val(self.materials.as_slice()));
+        out.extend_from_slice(bytemuck::bytes_of(&header));
+        out.extend_from_slice(bytemuck::cast_slice(&self.materials));
+        for g in &self.geometries {
+            mesh::write(out, g)?;
+        }
+        for (node, name) in &self.nodes {
+            let n = Node {
+                name_len: name.len().try_into()?,
+                ..*node
+            };
+            out.reserve(size_of::<Node>() + name.len());
+            out.extend_from_slice(bytemuck::bytes_of(&n));
+            out.extend_from_slice(name.as_bytes());
+        }
+        for texture in self.textures.iter().flatten() {
+            out.reserve(
+                size_of::<ImageHeader>()
+                    + texture.bytes.len()
+                    + texture.diffuse.as_ref().map_or(0, size_of_val),
+            );
+            out.extend_from_slice(bytemuck::bytes_of(&texture.header));
+            if let Some(sh) = &texture.diffuse {
+                out.extend_from_slice(bytemuck::bytes_of(sh));
+            }
+            out.extend_from_slice(&texture.bytes);
+        }
+        Asset::read(out).context("checking compiled asset")
+    }
+}

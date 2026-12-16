@@ -1,0 +1,213 @@
+//! VELA v1: little-endian, padding-free POD records, then tightly packed BC mips.
+//! All references are one-based (zero means absent). Nodes are parent-first.
+//! Meshlets carry the topology once; the indexed draw fallback is expanded on read.
+use crate::{
+    geometry::{Geometry, Material, Mesh},
+    scene::{Object, Scene, SceneError},
+};
+use bytemuck::{Pod, Zeroable};
+use glam::{Quat, Vec3};
+
+pub mod read;
+#[cfg(feature = "textures")]
+pub mod upload;
+
+pub const MAGIC: [u8; 4] = *b"VELA";
+pub const VERSION: u32 = 1;
+pub const UV: u32 = 1;
+pub const COLOR: u32 = 2;
+pub const TANGENT: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetError {
+    Header,
+    Truncated,
+    Size,
+    Geometry,
+    Material,
+    Node,
+    Texture,
+}
+impl std::fmt::Display for AssetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid VELA asset: {self:?}")
+    }
+}
+impl std::error::Error for AssetError {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Header {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub materials: u32,
+    pub geometries: u32,
+    pub nodes: u32,
+    pub textures: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct MeshHeader {
+    pub vertices: u32,
+    pub attributes: u32,
+    pub clusters: u32,
+    pub local_vertices: u32,
+    pub triangles: u32,
+    pub center: [f32; 3],
+    pub half: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Surface {
+    pub base: [f32; 4],
+    pub emissive: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    /// Base, normal, ORM, emissive array layers.
+    pub maps: [u32; 4],
+    /// 0 opaque, 1 mask, 2 blend.
+    pub alpha: u32,
+    pub cutoff: f32,
+    pub double_sided: u32,
+}
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            base: [1.; 4],
+            roughness: 0.55,
+            normal_scale: 1.,
+            occlusion_strength: 1.,
+            cutoff: 0.5,
+            ..Self::zeroed()
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Node {
+    pub parent: u32,
+    pub geometry: u32,
+    pub material: u32,
+    pub name_len: u32,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [1.; 3],
+            ..Self::zeroed()
+        }
+    }
+}
+
+/// The semantic also specifies the codec and color space in version 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Slot {
+    Base,
+    Normal,
+    Orm,
+    Emissive,
+    Environment,
+}
+impl Slot {
+    pub const ALL: [Self; 5] = [
+        Self::Base,
+        Self::Normal,
+        Self::Orm,
+        Self::Emissive,
+        Self::Environment,
+    ];
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ImageHeader {
+    pub slot: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+impl ImageHeader {
+    pub fn mip_count(self) -> u32 {
+        self.width
+            .max(self.height)
+            .checked_ilog2()
+            .map_or(0, |n| n + 1)
+    }
+    pub fn level_bytes(self, mip: u32) -> Option<usize> {
+        let blocks = |n: u32| Some(n.checked_shr(mip)?.max(1).div_ceil(4) as usize);
+        blocks(self.width)?
+            .checked_mul(blocks(self.height)?)?
+            .checked_mul(self.layers as usize)?
+            .checked_mul(16)
+    }
+}
+
+#[derive(Debug)]
+pub struct Image<'a> {
+    pub header: ImageHeader,
+    /// Largest first, all layers together. Cube order +X -X +Y -Y +Z -Z.
+    pub levels: Vec<&'a [u8]>,
+}
+pub struct Asset<'a> {
+    pub materials: Vec<Surface>,
+    pub geometries: Vec<Geometry>,
+    pub nodes: Vec<(Node, &'a str)>,
+    pub images: [Option<Image<'a>>; 5],
+    /// Preconvolved SH, present with the BC6H environment only.
+    pub diffuse: Option<[[f32; 4]; 9]>,
+}
+impl Asset<'_> {
+    /// Each call shares immutable geometry, including baked culling streams.
+    pub fn instantiate(&self, scene: &mut Scene) -> Result<Vec<Object>, SceneError> {
+        scene.reserve(self.nodes.len());
+        let mut objects = Vec::with_capacity(self.nodes.len());
+        for &(n, name) in &self.nodes {
+            let builder = match n.parent.checked_sub(1) {
+                Some(i) => scene.child(objects[i as usize], name)?,
+                None => scene.add(name),
+            };
+            let [x, y, z] = n.translation;
+            let builder = builder
+                .at(x, y, z)
+                .rotate(Quat::from_array(n.rotation).normalize())
+                .scale(n.scale.into());
+            let id = if n.geometry == 0 {
+                builder.id()
+            } else {
+                let s = self.materials[(n.material - 1) as usize];
+                let mesh = Mesh::new(
+                    self.geometries[(n.geometry - 1) as usize].clone(),
+                    Material {
+                        color: Vec3::from_slice(&s.base),
+                        emissive: s.emissive.into(),
+                        roughness: s.roughness,
+                        metalness: s.metallic,
+                    },
+                )
+                .with_double_sided(s.double_sided != 0);
+                #[cfg(feature = "textures")]
+                let mesh = Mesh {
+                    base_map: s.maps[0].checked_sub(1),
+                    ..mesh
+                };
+                #[cfg(feature = "pbr")]
+                let mesh = mesh.with_material_id(n.material - 1);
+                builder.with(mesh).id()
+            };
+            if !scene.contains(id) {
+                return Err(SceneError::Full);
+            }
+            objects.push(id);
+        }
+        Ok(objects)
+    }
+}

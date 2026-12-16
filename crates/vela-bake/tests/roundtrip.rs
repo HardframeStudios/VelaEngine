@@ -1,0 +1,187 @@
+use anyhow::{Context, Result};
+use vela::{
+    asset::{Asset, read::indices_valid},
+    prelude::*,
+};
+use vela_bake::Bake;
+
+#[test]
+fn meshlets_recover_each_original_triangle() -> Result<()> {
+    let source = Geometry::sphere_geometry(1., 32, 16)?;
+    let bake = Bake {
+        geometries: vec![source.clone()],
+        ..Bake::default()
+    };
+    let bytes = bake.encode()?;
+    assert_eq!(bytes, bake.encode()?);
+    let unaligned = [&[1][..], &bytes].concat();
+    let asset = Asset::read(&unaligned[1..])?;
+    let mesh = &asset.geometries[0];
+    let clusters = mesh.clusters().context("meshlets")?;
+    assert!(clusters.len() > 1);
+    let sources = clusters.source_triangles.as_deref().context("source IDs")?;
+    assert_eq!(sources.len() * 3, source.indices().len());
+    let mut seen = vec![false; sources.len()];
+    for (&face, tri) in sources.iter().zip(mesh.indices().as_chunks::<3>().0) {
+        assert!(!std::mem::replace(&mut seen[face as usize], true));
+        let original = source.indices().as_chunks::<3>().0[face as usize];
+        assert_eq!(
+            tri.map(|i| mesh.vertices()[i as usize].position),
+            original.map(|i| source.vertices()[i as usize].position)
+        );
+    }
+    let mut bad = bytes.clone();
+    let offset = bytes.len() - 8 * sources.len();
+    bad[offset..offset + 4].fill(255);
+    assert!(Asset::read(&bad).is_err());
+    for i in [0, 4, 8, 12, 16, 20, 24] {
+        let mut bad = bytes.clone();
+        bad[i..i + 4].fill(255);
+        assert!(Asset::read(&bad).is_err());
+    }
+    assert!(Asset::read(&bytes[..bytes.len() - 1]).is_err());
+    assert!(Asset::read(&[&bytes[..], &[0]].concat()).is_err());
+    Ok(())
+}
+
+#[test]
+fn index_validation_matches_scalar_including_tails() {
+    let words = [0, 1, 2, 3, 4, 3, u32::MAX, 9, 0, 4, 8];
+    for len in 0..=words.len() {
+        for limit in [0, 1, 4, 5, u32::MAX] {
+            assert_eq!(
+                indices_valid(&words[..len], limit),
+                words[..len].iter().all(|&i| i < limit)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "obj")]
+#[test]
+fn obj_groups() -> Result<()> {
+    let bake = Bake::obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\no A\nf 1 2 3\no B\nf 3 2 1\n")?;
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    let mut scene = Scene::new();
+    asset.instantiate(&mut scene)?;
+    assert_eq!(scene.iter::<Mesh>().count(), 2);
+    assert!(scene.get_object_by_name("B").is_some());
+    Ok(())
+}
+
+#[cfg(feature = "hdr")]
+#[test]
+fn compressed_furnace_keeps_hdr_in_all_faces_and_mips() -> Result<()> {
+    use texture_compressor::{Format, decode_bc6h};
+    use vela::asset::Slot;
+    let i = Slot::Environment as usize;
+    let mut bake = Bake::default();
+    bake.textures[i] = Some(vela_bake::environment::compress(
+        &[[4., 1., 0.5]],
+        [1, 1],
+        8,
+        16,
+    )?);
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    assert!(asset.diffuse.context("SH")?[0][0] > 1.);
+    let cube = asset.images[i].as_ref().context("probe")?;
+    assert_eq!(
+        cube.levels.iter().map(|v| v.len()).collect::<Vec<_>>(),
+        [384, 96, 96, 96]
+    );
+    for block in cube.levels.iter().flat_map(|mip| mip.as_chunks::<16>().0) {
+        let rgb = decode_bc6h(block, Format::Bc6hUf16)?[0];
+        for (actual, expected) in rgb.into_iter().zip([0x4400, 0x3c00, 0x3800]) {
+            assert!(actual.abs_diff(expected) < 50, "{rgb:x?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gltf")]
+#[test]
+fn embedded_gltf_and_glb_share_mesh_and_materials() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::ImageEncoder;
+    use vela_bake::gltf::import;
+    let mut png = Vec::with_capacity(256);
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &[128; 60],
+        5,
+        3,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    let mut bin = Vec::with_capacity(64);
+    bin.extend_from_slice(bytemuck::cast_slice(&[
+        0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1.,
+    ]));
+    bin.extend([0, 1, 2, 0]);
+    let json=r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":64@URI@}],
+    "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":3}],
+    "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"type":"VEC2","count":3},{"bufferView":2,"componentType":5121,"type":"SCALAR","count":3}],
+    "images":[{"uri":"data:image/png;base64,@PNG@"}],"textures":[{"source":0}],
+    "materials":[{"doubleSided":true,"normalTexture":{"index":0},"occlusionTexture":{"index":0},"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}}}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}]}],
+    "nodes":[{"translation":[1,2,3],"children":[1,2]},{"mesh":0,"name":"A"},{"mesh":0,"name":"B"}],"scenes":[{"nodes":[0]}],"scene":0}"#.replace("@PNG@",&STANDARD.encode(png));
+    let text = json.replace(
+        "@URI@",
+        &format!(
+            r#", "uri":"data:application/octet-stream;base64,{}""#,
+            STANDARD.encode(&bin)
+        ),
+    );
+    let baked = import(text.as_bytes(), None)?.encode()?;
+    let mut chunk = json.replace("@URI@", "").into_bytes();
+    chunk.resize(chunk.len().next_multiple_of(4), b' ');
+    let size = 28 + chunk.len() + bin.len();
+    let mut glb = Vec::with_capacity(size);
+    glb.extend_from_slice(bytemuck::cast_slice(&[
+        0x46546c67u32,
+        2,
+        size as u32,
+        chunk.len() as u32,
+        0x4e4f534a,
+    ]));
+    glb.extend(chunk);
+    glb.extend_from_slice(bytemuck::cast_slice(&[64u32, 0x004e4942]));
+    glb.extend(bin);
+    assert_eq!(baked, import(&glb, None)?.encode()?);
+    assert!(import(&glb[..12], None).is_err());
+    assert!(import(b"glTF\x02\0\0\0\0\0\0\0", None).is_err());
+    assert!(import(br#"{"asset":{"version":"2.0"},"images":[{}]}"#, None).is_err());
+    let asset = Asset::read(&baked)?;
+    assert_eq!(asset.geometries.len(), 1);
+    assert_eq!(asset.materials[0].maps, [1, 1, 1, 0]);
+    assert_eq!(
+        asset.images[0]
+            .as_ref()
+            .context("base")?
+            .levels
+            .iter()
+            .map(|x| x.len())
+            .collect::<Vec<_>>(),
+        [32, 16, 16, 16]
+    );
+    let mut scene = Scene::new();
+    let ids = asset.instantiate(&mut scene)?;
+    scene.update_world();
+    assert_eq!(scene.parent(ids[2])?, Some(ids[0]));
+    assert_eq!(
+        scene
+            .world_matrix(ids[1])
+            .context("world")?
+            .transform_point3(Vec3::ZERO),
+        Vec3::new(1., 2., 3.)
+    );
+    assert_eq!(
+        scene.get::<Mesh>(ids[1]).context("A")?.geometry.key(),
+        scene.get::<Mesh>(ids[2]).context("B")?.geometry.key()
+    );
+    let last = glb.len() - 2;
+    glb[last] = 3;
+    assert!(import(&glb, None).is_err());
+    assert!(import(text.replace("[1,2]", "[0,2]").as_bytes(), None).is_err());
+    Ok(())
+}

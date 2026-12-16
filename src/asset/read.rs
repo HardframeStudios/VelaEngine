@@ -1,0 +1,265 @@
+use super::*;
+use crate::{
+    clusters::{Clusters, GpuClusterDesc},
+    geometry::{Bounds, Data, Vertex, VertexAttributes},
+    simd::BoundingSphere,
+};
+use AssetError::{Geometry as BadMesh, Size, Truncated};
+use std::sync::Arc;
+
+pub struct Reader<'a>(pub &'a [u8]);
+impl<'a> Reader<'a> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], AssetError> {
+        let (bytes, rest) = self.0.split_at_checked(n).ok_or(Truncated)?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+    pub fn pod<T: Pod>(&mut self) -> Result<T, AssetError> {
+        Ok(bytemuck::pod_read_unaligned(self.take(size_of::<T>())?))
+    }
+    pub fn array<T: Pod>(&mut self, count: u32) -> Result<Vec<T>, AssetError> {
+        let bytes = self.take((count as usize).checked_mul(size_of::<T>()).ok_or(Size)?)?;
+        Ok(bytemuck::pod_collect_to_vec(bytes))
+    }
+    pub fn shared<T: Pod>(&mut self, count: u32) -> Result<Arc<[T]>, AssetError> {
+        let bytes = self.take((count as usize).checked_mul(size_of::<T>()).ok_or(Size)?)?;
+        Ok(match bytemuck::try_cast_slice(bytes) {
+            Ok(values) => Arc::from(values),
+            Err(_) => Arc::from(bytemuck::pod_collect_to_vec::<u8, T>(bytes)),
+        })
+    }
+    pub fn attribute<const N: usize>(
+        &mut self,
+        count: u32,
+        present: bool,
+    ) -> Result<Option<Arc<[[f32; N]]>>, AssetError>
+    where
+        [f32; N]: Pod,
+    {
+        if !present {
+            return Ok(None);
+        }
+        let data = self.shared::<[f32; N]>(count)?;
+        if !data.iter().flatten().all(|x| x.is_finite()) {
+            return Err(BadMesh);
+        }
+        Ok(Some(data))
+    }
+    pub fn geometry(&mut self) -> Result<Geometry, AssetError> {
+        let h: MeshHeader = self.pod()?;
+        let n = h.vertices;
+        if n == 0
+            || h.triangles == 0
+            || h.triangles > u32::MAX / 3
+            || h.attributes & !(UV | COLOR | TANGENT) != 0
+            || !valid_box(h.center, h.half)
+            || h.clusters > h.triangles
+            || h.local_vertices >= crate::dag::FULL_VERT_FLAG
+        {
+            return Err(BadMesh);
+        }
+        let vertices = self.shared::<Vertex>(n)?;
+        if vertices.iter().any(|v| {
+            !Vec3::from(v.position).is_finite() || Vec3::from(v.normal).try_normalize().is_none()
+        }) {
+            return Err(BadMesh);
+        }
+        let attributes = VertexAttributes {
+            uvs: self.attribute(n, h.attributes & UV != 0)?,
+            colors: self.attribute(n, h.attributes & COLOR != 0)?,
+            tangents: self.attribute(n, h.attributes & TANGENT != 0)?,
+        };
+        let descriptors = self.array::<GpuClusterDesc>(h.clusters)?;
+        let verts = self.array::<u32>(h.local_vertices)?;
+        let tris = self.array::<u32>(h.triangles)?;
+        let source = self.shared::<u32>(h.triangles)?;
+        if !indices_valid(&verts, n) || !indices_valid(&source, h.triangles) {
+            return Err(BadMesh);
+        }
+        let mut c = Clusters::with_capacity(descriptors.len());
+        let mut indices = Vec::with_capacity(tris.len().checked_mul(3).ok_or(Size)?);
+        let (mut v, mut t) = (0u32, 0u32);
+        for d in &descriptors {
+            if d.vert_offset != v
+                || d.tri_offset != t
+                || !(1..=crate::dag::MAX_CLUSTER_VERTICES as u32).contains(&d.vert_count)
+                || !(1..=crate::clusters::MAX_GPU_CLUSTER_TRIANGLES as u32).contains(&d.tri_count)
+                || !valid_box(d.center, d.half)
+                || !d.radius.is_finite()
+                || d.radius < 0.
+            {
+                return Err(BadMesh);
+            }
+            v = v.checked_add(d.vert_count).ok_or(Size)?;
+            t = t.checked_add(d.tri_count).ok_or(Size)?;
+            let local = verts
+                .get(d.vert_offset as usize..v as usize)
+                .ok_or(BadMesh)?;
+            for &tri in tris.get(d.tri_offset as usize..t as usize).ok_or(BadMesh)? {
+                for i in [tri & 511, (tri >> 9) & 511, tri >> 18] {
+                    indices.push(*local.get(i as usize).ok_or(BadMesh)?);
+                }
+            }
+            c.ranges.push([d.tri_offset * 3, d.tri_count * 3]);
+            c.cx.push(d.center[0]);
+            c.cy.push(d.center[1]);
+            c.cz.push(d.center[2]);
+            c.hx.push(d.half[0]);
+            c.hy.push(d.half[1]);
+            c.hz.push(d.half[2]);
+            c.spheres.push(BoundingSphere {
+                center: d.center,
+                radius: d.radius,
+            });
+            c.cones.push(d.cone);
+        }
+        if v != h.local_vertices || t != h.triangles {
+            return Err(BadMesh);
+        }
+        c.gpu_clusters = descriptors;
+        c.local_verts = verts;
+        c.local_tris = tris;
+        c.source_triangles = Some(source);
+        Ok(Geometry(Arc::new(Data {
+            vertices,
+            indices: indices.into(),
+            attributes,
+            clusters: Some(c),
+            bounds: Bounds {
+                center: h.center.into(),
+                half_size: h.half.into(),
+            },
+        })))
+    }
+}
+
+pub fn valid_box(center: [f32; 3], half: [f32; 3]) -> bool {
+    center.into_iter().all(f32::is_finite) && half.into_iter().all(|x| x.is_finite() && x >= 0.)
+}
+
+/// Validate meshlet references before either CPU expansion or GPU upload.
+pub fn indices_valid(words: &[u32], limit: u32) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        let (blocks, tail) = words.as_chunks::<4>();
+        // SAFETY: compile-time NEON; every unaligned load reads exactly one complete four-word chunk.
+        unsafe {
+            let mut max = vdupq_n_u32(0);
+            for block in blocks {
+                max = vmaxq_u32(max, vld1q_u32(block.as_ptr()));
+            }
+            (blocks.is_empty() || vmaxvq_u32(max) < limit) && tail.iter().all(|&i| i < limit)
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        words.iter().all(|&i| i < limit)
+    }
+}
+
+impl<'a> Asset<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Self, AssetError> {
+        let mut r = Reader(bytes);
+        let h: Header = r.pod()?;
+        if cfg!(target_endian = "big") || h.magic != MAGIC || h.version != VERSION || h.textures > 5
+        {
+            return Err(AssetError::Header);
+        }
+        let materials = r.array::<Surface>(h.materials)?;
+        if h.geometries as usize > r.0.len() / size_of::<MeshHeader>() {
+            return Err(Truncated);
+        }
+        let mut geometries = Vec::with_capacity(h.geometries as usize);
+        for _ in 0..h.geometries {
+            geometries.push(r.geometry()?);
+        }
+        if h.nodes as usize > r.0.len() / size_of::<Node>() {
+            return Err(Truncated);
+        }
+        let mut nodes = Vec::with_capacity(h.nodes as usize);
+        for i in 0..h.nodes {
+            let n: Node = r.pod()?;
+            if n.parent > i
+                || n.geometry > h.geometries
+                || n.material > h.materials
+                || (n.geometry == 0) != (n.material == 0)
+                || !Vec3::from(n.translation).is_finite()
+                || !Vec3::from(n.scale).is_finite()
+                || !Quat::from_array(n.rotation).is_normalized()
+            {
+                return Err(AssetError::Node);
+            }
+            let name =
+                std::str::from_utf8(r.take(n.name_len as usize)?).map_err(|_| AssetError::Node)?;
+            nodes.push((n, name));
+        }
+        let mut images = [const { None }; 5];
+        let mut diffuse = None;
+        for _ in 0..h.textures {
+            let header: ImageHeader = r.pod()?;
+            let slot = *Slot::ALL
+                .get(header.slot as usize)
+                .ok_or(AssetError::Texture)?;
+            if images[slot as usize].is_some()
+                || header.layers == 0
+                || [header.width, header.height]
+                    .iter()
+                    .any(|n| *n == 0 || !n.is_multiple_of(4))
+            {
+                return Err(AssetError::Texture);
+            }
+            if slot == Slot::Environment {
+                if header.width != header.height
+                    || !header.width.is_power_of_two()
+                    || header.layers != 6
+                {
+                    return Err(AssetError::Texture);
+                }
+                let sh: [[f32; 4]; 9] = r.pod()?;
+                if !sh.iter().flatten().all(|x| x.is_finite()) {
+                    return Err(AssetError::Texture);
+                }
+                diffuse = Some(sh);
+            }
+            let mut levels = Vec::with_capacity(header.mip_count() as usize);
+            for mip in 0..header.mip_count() {
+                levels.push(r.take(header.level_bytes(mip).ok_or(Size)?)?);
+            }
+            images[slot as usize] = Some(Image { header, levels });
+        }
+        for s in &materials {
+            if s.maps
+                .iter()
+                .zip(&images)
+                .any(|(&id, img)| id > img.as_ref().map_or(0, |i| i.header.layers))
+                || s.alpha > 2
+                || s.double_sided > 1
+                || !s
+                    .base
+                    .into_iter()
+                    .chain(s.emissive)
+                    .chain([
+                        s.roughness,
+                        s.metallic,
+                        s.normal_scale,
+                        s.occlusion_strength,
+                        s.cutoff,
+                    ])
+                    .all(f32::is_finite)
+            {
+                return Err(AssetError::Material);
+            }
+        }
+        if !r.0.is_empty() {
+            return Err(Size);
+        }
+        Ok(Self {
+            materials,
+            geometries,
+            nodes,
+            images,
+            diffuse,
+        })
+    }
+}

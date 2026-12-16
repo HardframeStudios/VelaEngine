@@ -1,0 +1,28 @@
+[package]
+name = "vela-bake"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["devtools", "obj", "gltf", "hdr", "png"]
+devtools = ["dep:vela-devtools"]
+obj = ["vela/obj"]
+gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
+png = ["dep:image", "image/png", "dep:texture-compressor"]
+hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
+
+[dependencies]
+vela = { path = "../..", default-features = false, features = ["asset"] }
+vela-devtools = { path = "../vela-devtools", optional = true, features = ["devtools"] }
+vela-ibl = { path = "../vela-ibl", optional = true }
+anyhow = "1"
+bytemuck = "1.25"
+image = { version = "0.25", optional = true, default-features = false }
+gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+base64 = { version = "0.22", optional = true }
+urlencoding = { version = "2", optional = true }
+texture-compressor = { version = "0.2.4", optional = true }
+
+[lints]
+workspace = true

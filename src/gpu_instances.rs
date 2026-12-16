@@ -538,9 +538,14 @@ pub fn lock_scene(scene: &SharedGpuScene) -> MutexGuard<'_, GpuScene> {
 }
 
 /// Optional features actively used by Vela when the adapter offers them:
-/// GPU pass timing and indirect `first_instance` batching.
-pub const OPTIONAL_FEATURES: w::Features =
-    w::Features::TIMESTAMP_QUERY.union(w::Features::INDIRECT_FIRST_INSTANCE);
+/// GPU pass timing, indirect `first_instance` batching and optional packed bloom.
+pub const OPTIONAL_FEATURES: w::Features = w::Features::TIMESTAMP_QUERY
+    .union(w::Features::INDIRECT_FIRST_INSTANCE)
+    .union(if cfg!(feature = "post") {
+        w::Features::RG11B10UFLOAT_RENDERABLE
+    } else {
+        w::Features::empty()
+    });
 
 /// Instance flags for Vela: wgpu's defaults for the build, minus its re-validation
 /// of indirect draw and dispatch arguments in release builds. That check runs

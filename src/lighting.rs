@@ -6,6 +6,9 @@ pub use vela_lighting::*;
 #[path = "lighting_extract.rs"]
 pub mod extract;
 pub use extract::*;
+#[cfg(feature = "post")]
+#[path = "lighting_motion.rs"]
+pub mod motion;
 #[cfg(all(feature = "gpu", feature = "csm"))]
 #[path = "lighting_shadows.rs"]
 pub mod shadows;
@@ -79,6 +82,8 @@ pub struct LightingPipeline {
     pub settings: LightingSettings,
     #[cfg(feature = "post")]
     pub post: Option<crate::post::PostProcessor>,
+    #[cfg(feature = "post")]
+    pub motion: motion::MotionHistory,
     /// Elapsed seconds for exposure, glass and flare adaptation.
     #[cfg(feature = "post")]
     pub post_delta_seconds: f32,
@@ -172,6 +177,8 @@ impl LightingPipeline {
             #[cfg(feature = "post")]
             post: None,
             #[cfg(feature = "post")]
+            motion: Default::default(),
+            #[cfg(feature = "post")]
             post_delta_seconds: 1.0 / 60.0,
             #[cfg(feature = "post")]
             post_camera: None,
@@ -262,6 +269,9 @@ impl LightingPipeline {
             {
                 post.reset_history();
             }
+            if !active {
+                self.motion.transforms.clear();
+            }
             self.post_camera = id;
             (settings, active)
         };
@@ -329,7 +339,20 @@ impl LightingPipeline {
                 self.draw_clouds(&mut encoder, target);
                 #[cfg(feature = "post")]
                 if let (Some(post), Some(frame)) = (&mut self.post, post_frame) {
-                    post.encode(
+                    let temporal = post.settings.temporal;
+                    let motion = if temporal.feedback > 0. || temporal.shutter_degrees > 0. {
+                        self.motion
+                            .capture(scene, &list.table, frame, post.previous);
+                        Some(crate::post::ObjectMotion {
+                            visibility: &self.renderer.screen.vis_view,
+                            transforms: &self.motion.transforms,
+                        })
+                    } else {
+                        self.motion.transforms.clear();
+                        self.motion.table_id = 0;
+                        None
+                    };
+                    post.encode_with_objects(
                         queue,
                         &mut encoder,
                         crate::post::PostInputs {
@@ -339,6 +362,7 @@ impl LightingPipeline {
                             target,
                         },
                         frame,
+                        motion,
                     );
                 }
                 overlay(&mut encoder);

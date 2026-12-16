@@ -10,13 +10,16 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 bloom;                // threshold, knee, strength, scatter
     vec4 lens;                 // distortion, aberration px, sharpening, vignette
     vec4 film;                 // grain, inverse gamma, filmic enabled, peak white
-    vec4 balance;              // RGB gain, saturation
-    vec4 grade;                // RGB lift, contrast
+    vec4 grade[3];             // precomposed 3x4 linear color transform
+    mat4 world_from_clip;      // unjittered, for underwater surfaces
+    vec4 eye;                  // camera world position and caustic intensity
     vec4 sun;                  // UV, intensity (zero when behind), ghost strength
     vec4 solar;                // RGB tint, occlusion radius in pixels
     vec4 glass;                // condensation, rain, refraction px, speed
     vec4 water;                // underwater tint, amount
     vec4 optics;               // underwater distortion px, depth reconstruction (proj zz, wz, zw)
+    uvec2 motion_ids;          // inclusive visibility ID bounds, 0 disables sparse motion
+    vec2 percentiles;          // low and high CDF fractions retained for exposure
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;
 layout(set = 0, binding = 2) uniform texture2D source_tex;
@@ -24,6 +27,8 @@ layout(set = 0, binding = 3) uniform texture2D depth_tex;
 layout(set = 0, binding = 4) uniform texture2D aux_tex;
 layout(set = 0, binding = 5) uniform texture2D meter_tex;
 layout(set = 0, binding = 6) uniform texture2D velocity_tex;
+layout(set = 0, binding = 7) uniform utexture2D visibility_tex;
+layout(std430, set = 0, binding = 8) readonly buffer MotionBuffer { uvec4 motion_words[]; };
 
 vec3 source(vec2 uv) {
     return textureLod(sampler2D(source_tex, bilinear), uv, 0.0).rgb;

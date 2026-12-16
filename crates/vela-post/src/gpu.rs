@@ -76,6 +76,19 @@ impl PostProcessor {
         inputs: PostInputs<'_>,
         frame: PostFrame,
     ) {
+        self.encode_with_objects(queue, encoder, inputs, frame, None);
+    }
+
+    /// As [`Self::encode`], with optional sparse object transforms. An explicit
+    /// velocity texture takes precedence over visibility-buffer reprojection.
+    pub fn encode_with_objects(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        inputs: PostInputs<'_>,
+        frame: PostFrame,
+        objects: Option<crate::ObjectMotion<'_>>,
+    ) {
         let size = inputs.color.texture().size();
         let topology = Topology::new(
             &self.settings,
@@ -97,9 +110,22 @@ impl PostProcessor {
                 && old.projection.z_axis.w == frame.projection.z_axis.w
                 && frame.delta_seconds < 0.5
         });
+        let (range, rebind) = objects
+            .filter(|_| {
+                previous.is_some() && inputs.velocity.is_none() && (topology.taa || topology.blur)
+            })
+            .map_or(([0; 2], false), |motion| {
+                self.pipelines
+                    .motion
+                    .upload(&self.pipelines.device, queue, motion)
+            });
+        if rebind {
+            targets.plans = [[None, None], [None, None]];
+        }
         let moving = topology.blur
             && previous.is_some_and(|old| {
                 inputs.velocity.is_some()
+                    || range[0] != 0
                     || old.view != frame.view
                     || old.projection != frame.projection
             });
@@ -110,7 +136,7 @@ impl PostProcessor {
         {
             targets.plans[index][slot] = Some(targets.plan(&self.pipelines, inputs, index, moving));
         }
-        let uniform = FrameUniform::new(
+        let mut uniform = FrameUniform::new(
             &self.settings,
             frame,
             previous,
@@ -119,6 +145,7 @@ impl PostProcessor {
             self.time,
             self.frame_index,
         );
+        uniform.motion_ids = range;
         queue.write_buffer(&self.pipelines.uniform, 0, bytemuck::bytes_of(&uniform));
         if let Some(plan) = &targets.plans[index][slot] {
             plan.encode(&self.pipelines, encoder, inputs.target);
@@ -143,13 +170,16 @@ pub struct FrameUniform {
     pub bloom: [f32; 4],
     pub lens: [f32; 4],
     pub film: [f32; 4],
-    pub balance: [f32; 4],
-    pub grade: [f32; 4],
+    pub grade: [[f32; 4]; 3],
+    pub world_from_clip: [[f32; 4]; 4],
+    pub eye: [f32; 4],
     pub sun: [f32; 4],
     pub solar: [f32; 4],
     pub glass: [f32; 4],
     pub water: [f32; 4],
     pub optics: [f32; 4],
+    pub motion_ids: [u32; 2],
+    pub percentiles: [f32; 2],
 }
 const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
 
@@ -174,10 +204,27 @@ impl FrameUniform {
         let sun_clip = p * (frame.view * frame.sun_direction.extend(0.));
         let uv = Vec2::splat(0.5)
             + Vec2::new(0.5, -0.5) * sun_clip.truncate().truncate() / sun_clip.w.max(1e-5);
+        let (world_from_clip, eye) = if s.underwater.amount > 0. {
+            let world = frame.view.inverse();
+            (
+                world * p.inverse(),
+                world
+                    .w_axis
+                    .truncate()
+                    .extend(s.underwater.caustics.max(0.))
+                    .to_array(),
+            )
+        } else {
+            (Mat4::IDENTITY, [0.; 4])
+        };
         let intensity = frame.sun_radiance.max_element().max(0.);
         let tint = frame.sun_radiance.max(Vec3::ZERO) / intensity.max(1e-5);
         let flare = if sun_clip.w > 0. && uv.min_element() >= 0. && uv.max_element() <= 1. {
-            s.lens.sun_flare.max(0.) * intensity.min(1.)
+            // Fade before the sun center leaves the sensor, including the
+            // occlusion history that would otherwise pop at the viewport edge.
+            let edge = uv.min(Vec2::ONE - uv).min_element();
+            let fade = (edge * 20.).clamp(0., 1.);
+            s.lens.sun_flare.max(0.) * intensity.min(1.) * fade * fade * (3. - 2. * fade)
         } else {
             0.
         };
@@ -190,6 +237,7 @@ impl FrameUniform {
         let l = s.lens;
         let c = s.color;
         let g = s.glass;
+        let low = e.percentiles[0].clamp(0., 0.99);
         let min_gain = e.min_gain.clamp(1e-4, 65504.);
         Self {
             previous_from_current: transform.to_cols_array_2d(),
@@ -237,8 +285,9 @@ impl FrameUniform {
                 f32::from(c.filmic),
                 c.peak_white.clamp(1., 100.),
             ],
-            balance: c.white_balance.extend(c.saturation).to_array(),
-            grade: c.lift.extend(c.contrast).to_array(),
+            grade: c.rows(),
+            world_from_clip: world_from_clip.to_cols_array_2d(),
+            eye,
             sun: [uv.x, uv.y, flare, l.ghosts.max(0.)],
             solar: tint
                 .extend((0.5 * h * p.y_axis.y.abs() * frame.sun_radius).max(1.))
@@ -254,6 +303,8 @@ impl FrameUniform {
                 .tint
                 .extend(s.underwater.amount.clamp(0., 1.))
                 .to_array(),
+            motion_ids: [0; 2],
+            percentiles: [low, e.percentiles[1].clamp(low + 0.01, 1.)],
             optics: [
                 s.underwater.refraction_px,
                 p.z_axis.z,

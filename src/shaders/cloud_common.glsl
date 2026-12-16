@@ -48,7 +48,7 @@ vec2 cloud_ndc_shift() {
 }
 
 vec3 cloud_output(vec3 radiance) {
-    return cloud_linear_output() ? max(radiance, vec3(0.0)) : tonemap(radiance);
+    return cloud_linear_output() ? clamp(radiance, vec3(0.0), vec3(65504.0)) : tonemap(radiance);
 }
 
 // Mirror-aware similarity transform matching `CloudInstance::transform_point`.

@@ -7,6 +7,19 @@ use wgpu as w;
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/post.wgsl"));
 
+/// Positive-only bloom needs neither alpha nor signed channels. Keep temporal
+/// history at full RGBA16F precision on every adapter.
+pub fn bloom_format(device: &w::Device) -> w::TextureFormat {
+    if device
+        .features()
+        .contains(w::Features::RG11B10UFLOAT_RENDERABLE)
+    {
+        w::TextureFormat::Rg11b10Ufloat
+    } else {
+        HDR
+    }
+}
+
 pub struct Pipelines {
     pub device: w::Device,
     pub layout: w::BindGroupLayout,
@@ -14,6 +27,7 @@ pub struct Pipelines {
     pub render_layout: w::PipelineLayout,
     pub sampler: w::Sampler,
     pub uniform: w::Buffer,
+    pub motion: crate::MotionBindings,
     pub custom: Option<w::RenderPipeline>,
     pub temporal: w::RenderPipeline,
     pub shutter: w::RenderPipeline,
@@ -35,7 +49,7 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout), Some(&meter_layout)],
             immediate_size: 0,
         });
-        // All 256 lanes initialize their partial before the first barrier.
+        // All shared histogram counters are initialized before the first barrier.
         let meter = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
             label: Some("post meter"),
             layout: Some(&compute_layout),
@@ -49,12 +63,14 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let bloom = bloom_format(device);
         let pass = |entry, format| fullscreen(device, &render_layout, &shader, entry, format);
         Self {
             device: device.clone(),
             layout,
             meter_layout,
             meter,
+            motion: crate::MotionBindings::new(device),
             uniform: device.create_buffer(&w::BufferDescriptor {
                 label: Some("post frame"),
                 size: FRAME_BYTES,
@@ -70,9 +86,9 @@ impl Pipelines {
             custom: None,
             temporal: pass("taa_fs", HDR),
             shutter: pass("shutter_fs", HDR),
-            prefilter: pass("prefilter_fs", HDR),
-            reduce: pass("reduce_fs", HDR),
-            expand: pass("expand_fs", HDR),
+            prefilter: pass("prefilter_fs", bloom),
+            reduce: pass("reduce_fs", bloom),
+            expand: pass("expand_fs", bloom),
             composite: pass("composite_fs", output),
             render_layout,
         }
@@ -91,7 +107,7 @@ impl Pipelines {
 #ifdef STAGE_FRAGMENT
 #include "frame.glsl"
 vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
-void main() {{ o_color = vec4(custom_tonemap(source(v_uv),v_uv),1.0); }}
+void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
 #endif"#
         );
         let compiled = vela_shader::compile_glsl_str(
@@ -140,6 +156,11 @@ void main() {{ o_color = vec4(custom_tonemap(source(v_uv),v_uv),1.0); }}
                 texture(4, aux),
                 texture(5, meter),
                 texture(6, inputs.velocity.unwrap_or(inputs.color)),
+                texture(7, &self.motion.visibility),
+                w::BindGroupEntry {
+                    binding: 8,
+                    resource: self.motion.buffer.as_entire_binding(),
+                },
             ],
         })
     }
@@ -194,6 +215,16 @@ pub fn image(
     [width, height]: [u32; 2],
     storage: bool,
 ) -> w::TextureView {
+    image_with_format(device, label, [width, height], storage, HDR)
+}
+
+pub fn image_with_format(
+    device: &w::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    storage: bool,
+    format: w::TextureFormat,
+) -> w::TextureView {
     let usage = if storage {
         w::TextureUsages::STORAGE_BINDING
     } else {
@@ -210,7 +241,7 @@ pub fn image(
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
-            format: HDR,
+            format,
             usage: usage | w::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
@@ -261,9 +292,10 @@ impl Targets {
         let full = |label| image(device, label, topology.extent, false);
         let mut size = topology.extent;
         let mut bloom = Vec::with_capacity(topology.levels as usize);
+        let format = bloom_format(device);
         for _ in 0..topology.levels {
             size = size.map(|v| v.div_ceil(2));
-            bloom.push(image(device, "bloom", size, false));
+            bloom.push(image_with_format(device, "bloom", size, false, format));
         }
         Self {
             topology,

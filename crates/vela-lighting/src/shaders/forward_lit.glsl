@@ -837,7 +837,9 @@ layout(location = 0) out vec4 o_color;
 
 // Bit 16 in flags.w requests raw radiance before exposure and display mapping.
 vec3 resolve_color(vec3 radiance) {
-    if ((frame.flags.w & 65536u) != 0u) { return radiance; }
+    // An unattenuated solar disk can exceed FP16. Do not poison neighboring
+    // temporal or bloom samples with an infinite render-target value.
+    if ((frame.flags.w & 65536u) != 0u) { return min(radiance,vec3(65504.0)); }
     return tonemap(radiance * frame.eye.w);
 }
 void main() {

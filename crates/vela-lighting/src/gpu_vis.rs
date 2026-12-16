@@ -203,7 +203,7 @@ impl LitRenderer {
             (target, &self.vis_resolve.pipeline)
         };
         let tc = if self.vis_resolve.linear_output {
-            clear
+            clear.min(Vec3::splat(65504.))
         } else {
             tonemap_aces_cpu(clear * self.vis_resolve.last_exposure)
         };

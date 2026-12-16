@@ -229,7 +229,9 @@ impl Instance {
         }
     }
     pub fn world(&self) -> Affine3A {
-        let [a, b, c] = self.rows;
+        Self::world_from_rows(self.rows)
+    }
+    pub fn world_from_rows([a, b, c]: [[f32; 4]; 3]) -> Affine3A {
         Affine3A::from_cols_array(&[
             a[0], b[0], c[0], a[1], b[1], c[1], a[2], b[2], c[2], a[3], b[3], c[3],
         ])

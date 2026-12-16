@@ -65,14 +65,23 @@ attachments. The display transfer is then applied once by the attachment.
 
 `PostProcessor::encode` also works standalone. Use one per view, supply actual
 `jitter_uv` in `PostFrame` and use `jitter_projection` only for rasterization.
-TAA stores unexposed, unblurred color and reverse depth. Motion defaults to
-camera reprojection; for independently moving geometry provide `PostInputs.velocity`
-(current minus previous unjittered UV in XY, optional previous reverse Z in Z).
-Call `reset_history()` on teleports. Resize, scene/camera changes and rebases
-reset automatically in `LightingPipeline`. A 256-lane GPU reduction adapts
-exposure and sun visibility. Shutter, reduced-resolution bloom and a fused
-lens/glass/underwater/color pass use cached targets and bindings. No pixel
-readbacks, CPU image loops or extra queue submissions are needed.
+TAA stores unexposed, unblurred color and reverse depth. `LightingPipeline`
+reuses visibility IDs for independent mesh and instance motion in TAA and shutter
+blur. It uploads transforms only for moving rows, not a full-screen velocity
+attachment. Standalone callers can use `encode_with_objects` or supply
+`PostInputs.velocity` (current minus previous unjittered UV in XY, optional
+previous reverse Z in Z). Explicit velocity takes precedence and also supports
+vertex deformation. Call `reset_history()` on teleports. Resize, scene/camera
+changes and rebases reset automatically in `LightingPipeline`.
+
+A 256-lane GPU pass computes sun visibility and a center-weighted log-luminance
+histogram. `exposure.percentiles` defaults to `[0.05, 0.95]` to reject deep
+shadows and hot highlights; use `[0., 1.]` for the full range. Bloom uses
+RG11B10F when enabled on the device, otherwise RGBA16F. The final pass combines
+lens effects, refractive glass, depth-dependent water absorption and caustics
+with a precomputed color matrix. `settings.color = settings.color.with_daylight(5000., 0.)`
+neutralizes a 5000 K illuminant; `color.white_balance` applies additional RGB
+gains. No pixel readbacks, CPU image loops or extra queue submissions are needed.
 
 ## Rendering ranges and budgets
 

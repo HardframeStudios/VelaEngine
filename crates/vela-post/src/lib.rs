@@ -2,7 +2,9 @@
 //! The `gpu` feature adds a reusable wgpu graph. Inputs are scene-linear HDR,
 //! reverse-Z depth and an optional unjittered motion field, all single-sampled.
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3};
+
+pub mod color;
 
 #[cfg(feature = "gpu")]
 pub mod contracts;
@@ -12,6 +14,10 @@ pub mod gpu;
 pub mod graph;
 #[cfg(feature = "gpu")]
 pub use gpu::*;
+#[cfg(feature = "gpu")]
+pub mod motion;
+#[cfg(feature = "gpu")]
+pub use motion::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Temporal {
@@ -28,6 +34,9 @@ pub struct Temporal {
 pub struct Exposure {
     /// Desired metered linear luminance. Zero for manual exposure.
     pub middle_grey: f32,
+    /// Central portion of the center-weighted log luminance distribution to
+    /// meter. `[0., 1.]` retains every sample, including black bars and sparks.
+    pub percentiles: [f32; 2],
     pub min_gain: f32,
     pub max_gain: f32,
     pub compensation_ev: f32,
@@ -61,6 +70,8 @@ pub struct Lens {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ColorGrade {
+    /// Linear RGB channel mixer or chromatic adaptation from `with_daylight`.
+    pub mixer: Mat3,
     pub white_balance: Vec3,
     pub lift: Vec3,
     pub saturation: f32,
@@ -86,6 +97,8 @@ pub struct Underwater {
     pub amount: f32,
     pub tint: Vec3,
     pub refraction_px: f32,
+    /// Intensity of animated, world-anchored light bands on nearby surfaces.
+    pub caustics: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +124,7 @@ impl Default for PostSettings {
             },
             exposure: Exposure {
                 middle_grey: 0.18,
+                percentiles: [0.05, 0.95],
                 min_gain: 0.125,
                 max_gain: 8.,
                 compensation_ev: 0.,
@@ -131,6 +145,7 @@ impl Default for PostSettings {
                 ..Default::default()
             },
             color: ColorGrade {
+                mixer: Mat3::IDENTITY,
                 white_balance: Vec3::ONE,
                 lift: Vec3::ZERO,
                 saturation: 1.,
@@ -149,6 +164,7 @@ impl Default for PostSettings {
                 amount: 0.,
                 tint: Vec3::new(0.016, 0.165, 0.214),
                 refraction_px: 2.8,
+                caustics: 0.42,
             },
         }
     }

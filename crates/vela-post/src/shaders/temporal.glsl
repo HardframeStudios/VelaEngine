@@ -17,7 +17,20 @@ vec4 reproject(vec2 uv, float z) {
     vec2 ndc = uv * vec2(2.0,-2.0) + vec2(-1.0,1.0);
     // Sky is a direction, not a point on the finite far plane.
     float clip_z = z == 0.0 && f.optics.w != 0.0 ? -f.optics.y : z;
-    vec4 prev = f.previous_from_current * vec4(ndc,clip_z,1.0);
+    vec4 clip = vec4(ndc,clip_z,1.0);
+    vec4 prev = f.previous_from_current * clip;
+    if (f.motion_ids.x != 0u && z > 0.0) {
+        uint id = texelFetch(visibility_tex,ivec2(gl_FragCoord.xy),0).x & 0x7fffffffu;
+        if (id >= f.motion_ids.x && id <= f.motion_ids.y) {
+            uint row = id - f.motion_ids.x;
+            uint k = motion_words[row >> 2u][row & 3u];
+            if (k != 0u) {
+                mat4 transform = mat4(uintBitsToFloat(motion_words[k]),uintBitsToFloat(motion_words[k+1u]),
+                                      uintBitsToFloat(motion_words[k+2u]),uintBitsToFloat(motion_words[k+3u]));
+                prev = transform * clip;
+            }
+        }
+    }
     vec3 projected = prev.xyz / max(prev.w,1e-6);
     vec2 old_uv = projected.xy * vec2(0.5,-0.5) + 0.5;
     float old_z = projected.z;
@@ -75,7 +88,11 @@ vec4 temporal_resolve(vec2 uv) {
     vec3 clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
     if (!consistent) { feedback *= 0.8*(1.0-motion); }
-    return vec4(mix(current,clipped,feedback),z);
+    // Blend in compressed luminance. A single hot sample (e.g. a subpixel
+    // reflection) cannot dominate the linear HDR history for several frames.
+    float old_weight = feedback*(1.0+max(0.0,luma(current)));
+    float new_weight = (1.0-feedback)*(1.0+luma(clipped));
+    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),z);
 }
 
 vec4 shutter_blur(vec2 uv) {
@@ -86,7 +103,7 @@ vec4 shutter_blur(vec2 uv) {
     float pixels = length(radius*f.size.xy);
     if (f.clock.w == 0.0 || prev.w <= 0.0 || pixels < 0.4) { return vec4(center,1.0); }
     radius *= min(1.0,f.shutter.y/pixels);
-    int pairs = min(int(ceil(min(pixels,f.shutter.y))),int(f.shutter.z)/2);
+    int pairs = min(int(ceil(min(pixels,f.shutter.y))),(int(f.shutter.z)-1)/2);
     vec3 sum = center;
     float weight = 1.0;
     for (int i=1; i<=pairs; ++i) {

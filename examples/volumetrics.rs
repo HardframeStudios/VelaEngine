@@ -565,12 +565,13 @@ impl ApplicationHandler for InteractiveApp {
                 self.hud_text.clear();
                 let _ = writeln!(
                     self.hud_text,
-                    "{} | Post {} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
+                    "{} | Post {} | {:.0} FPS | CPU {:.2}ms | SIMD {} | Motion {} rows",
                     PRESETS[self.preset_idx].short_name,
                     self.post.label(),
                     fps,
                     cpu_ms,
-                    VolumetricSimdIsa::active().label()
+                    VolumetricSimdIsa::active().label(),
+                    pipeline.motion.transforms.len()
                 );
                 let _ = writeln!(
                     self.hud_text,

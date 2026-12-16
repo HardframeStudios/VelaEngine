@@ -10,9 +10,17 @@ use vela::{
 };
 
 fn read_pixel(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Result<[u8; 4]> {
+    read_bytes(device, queue, texture)
+}
+
+fn read_bytes<const N: usize>(
+    device: &w::Device,
+    queue: &w::Queue,
+    texture: &w::Texture,
+) -> Result<[u8; N]> {
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: Some("post sample"),
-        size: 4,
+        size: N as u64,
         usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -44,7 +52,7 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     };
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let format = w::TextureFormat::Rgba8Unorm;
-    let target = |width, height| {
+    let target = |width, height, format| {
         device.create_texture(&w::TextureDescriptor {
             label: Some("post result"),
             size: w::Extent3d {
@@ -69,7 +77,7 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     let mut pipe = LightingPipeline::new(&device, &queue, format, 17, 11, 64);
     pipe.settings.stages = STAGE_HDR;
     pipe.settings.exposure = 0.5;
-    let out = target(17, 11);
+    let out = target(17, 11, format);
     let view = out.create_view(&Default::default());
     pipe.enable_post(PostSettings::linear());
     pipe.render(&queue, &mut scene, camera, &view)?;
@@ -106,18 +114,69 @@ fn linear_chain_and_temporal_resets() -> Result<()> {
     pipe.render(&queue, &mut scene, camera, &view)?;
     assert!(read_pixel(&device, &queue, &out)?[0].abs_diff(46) <= 2);
     pipe.enable_post(PostSettings::rain());
+    if adapter
+        .features()
+        .contains(w::Features::RG11B10UFLOAT_RENDERABLE)
+    {
+        assert_eq!(
+            graph::bloom_format(&device),
+            w::TextureFormat::Rg11b10Ufloat
+        );
+    }
     for (width, height) in [(1, 1), (5, 3), (17, 11)] {
-        let resized = target(width, height);
+        let resized = target(width, height, format);
         let view = resized.create_view(&Default::default());
         for _ in 0..2 {
             pipe.render(&queue, &mut scene, camera, &view)?;
         }
         assert_eq!(read_pixel(&device, &queue, &resized)?[3], 255);
     }
+    // Rigid motion and camera motion are independent. The same instance must
+    // not retain a velocity when its transform stops changing.
+    let cube = scene
+        .add("moving")
+        .at(0., 0., -4.)
+        .with(Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE))
+        .id();
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    scene.transform_mut(cube)?.position.x = 0.5;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [item] = pipe.motion.transforms.as_slice() else {
+        anyhow::bail!("missing rigid motion")
+    };
+    assert_eq!(item.row, 0);
+    let projection = Camera::perspective(60., 0.1, 100.).projection_matrix(17. / 11.)?;
+    let before = projection * Vec3::new(0., 0., -4.).extend(1.);
+    let after = projection * Vec3::new(0.5, 0., -4.).extend(1.);
+    assert!((item.previous_from_current * after).abs_diff_eq(before, 0.0001));
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(pipe.motion.transforms.is_empty());
     pipe.settings.hdr.enabled = false;
     pipe.render(&queue, &mut scene, camera, &view)?;
     assert!(!pipe.renderer.vis_resolve.linear_output);
     assert!(pipe.post.as_ref().is_some_and(|p| p.previous.is_none()));
+
+    // Scene linear can exceed display white. The extended filmic shoulder must
+    // compress, not clip, a value that would overflow the half-float source.
+    let hdr = w::TextureFormat::Rgba16Float;
+    let float_out = target(17, 11, hdr);
+    let float_view = float_out.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, hdr, 17, 11, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 1.;
+    scene.background = Vec3::new(100_000., 4., 0.18);
+    let mut grade = PostSettings::linear();
+    grade.color.filmic = true;
+    grade.color.peak_white = 4.;
+    pipe.enable_post(grade);
+    pipe.render(&queue, &mut scene, camera, &float_view)?;
+    let bytes = read_bytes::<8>(&device, &queue, &float_out)?;
+    let [r, g, b, a] =
+        std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+    assert!(
+        r <= 0x4400 && r > g && g > 0x3c00 && b < 0x3c00 && a == 0x3c00,
+        "HDR: {bytes:?}"
+    );
     Ok(())
 }
 
@@ -129,9 +188,11 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         return Ok(());
     };
-    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    // Standalone callers do not necessarily enable any optional device features.
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    assert_eq!(graph::bloom_format(&device), w::TextureFormat::Rgba16Float);
     let format = w::TextureFormat::Rgba8Unorm;
-    let texture = || {
+    let texture = |format| {
         device.create_texture(&w::TextureDescriptor {
             label: Some("post impulse"),
             size: w::Extent3d {
@@ -150,10 +211,10 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
             view_formats: &[],
         })
     };
-    let color = texture();
-    let depth = texture();
-    let motion = texture();
-    let out = texture();
+    let color = texture(format);
+    let depth = texture(format);
+    let motion = texture(format);
+    let out = texture(format);
     let inputs = PostInputs {
         color: &color.create_view(&Default::default()),
         depth: &depth.create_view(&Default::default()),
@@ -204,5 +265,81 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     write(&depth, &[[128; 4]; 81]);
     post.reset_history();
     assert_eq!(render(&mut post)?, 0);
+
+    let visibility = texture(w::TextureFormat::R32Uint);
+    let view = visibility.create_view(&Default::default());
+    let sparse = |post: &mut PostProcessor, transforms: &[MotionTransform]| -> Result<u8> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.encode_with_objects(
+            &queue,
+            &mut encoder,
+            PostInputs {
+                velocity: None,
+                ..inputs
+            },
+            frame,
+            Some(ObjectMotion {
+                visibility: &view,
+                transforms,
+            }),
+        );
+        queue.submit([encoder.finish()]);
+        Ok(read_pixel(&device, &queue, &out)?[0])
+    };
+    post.settings = s;
+    post.reset_history();
+    let rows = [0, 5].map(|row| MotionTransform {
+        row,
+        previous_from_current: Mat4::from_translation(Vec3::new(-8. / 9., 0., 0.)),
+    });
+    write(&visibility, &[0x8000_0006_u32.to_ne_bytes(); 81]);
+    assert_eq!(sparse(&mut post, &rows)?, 0);
+    assert!(sparse(&mut post, &rows)? > 100);
+    write(&visibility, &[3_u32.to_ne_bytes(); 81]);
+    assert_eq!(
+        sparse(&mut post, &rows)?,
+        0,
+        "static gap between moving rows"
+    );
+    write(&visibility, &[6_u32.to_ne_bytes(); 81]);
+    assert_eq!(sparse(&mut post, &[])?, 0, "stopped");
+
+    // Meter a bright neutral field with a black bar. Excluding the bottom
+    // quarter of the histogram should recover the neutral target precisely.
+    pixels.fill([128; 4]);
+    pixels[63..].fill([0; 4]);
+    write(&color, &pixels);
+    post.settings = PostSettings::linear();
+    post.settings.exposure.middle_grey = 0.18;
+    post.settings.exposure.percentiles = [0.25, 0.9];
+    let trimmed = render(&mut post)?;
+    assert!(trimmed.abs_diff(46) <= 2, "trimmed: {trimmed}");
+    post.settings.exposure.percentiles = [0., 1.];
+    post.reset_history();
+    assert!(render(&mut post)? > trimmed + 10);
+    post.settings = PostSettings::linear();
+    post.settings.color.white_balance = Vec3::new(0.5, 1., 1.);
+    post.settings.color.gamma = 2.;
+    assert!(render(&mut post)?.abs_diff(128) <= 1);
+    post.settings = PostSettings::linear();
+    post.settings.underwater.amount = 1.;
+    post.settings.underwater.refraction_px = 0.;
+    write(&depth, &[[0; 4]; 81]);
+    assert!(render(&mut post)? < 6, "distant water absorbs red");
     Ok(())
+}
+
+#[test]
+fn daylight_and_channel_mixing() {
+    let grade = PostSettings::linear().color;
+    let d65 = grade.with_daylight(6504., 0.);
+    assert!((d65.mixer * Vec3::ONE).abs_diff_eq(Vec3::ONE, 0.002));
+    let warm = grade.with_daylight(4000., 0.).mixer * Vec3::ONE;
+    assert!(warm.z > warm.y && warm.y > warm.x);
+    let mut mono = grade;
+    mono.saturation = 0.;
+    let [r, g, b] = mono.rows();
+    assert_eq!(r, g);
+    assert_eq!(r, b);
+    assert_eq!(r, [0.2126, 0.7152, 0.0722, 0.]);
 }

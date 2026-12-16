@@ -118,6 +118,13 @@ impl ReceiverFootprint {
     /// this retains off-screen trees whose shadows reach visible ground.
     #[inline]
     pub fn accepts(&self, center: Vec3, half: Vec3) -> bool {
+        self.sweep(center, half).is_some()
+    }
+
+    /// [`Self::accepts`], returning how far the box travels before it first
+    /// touches the receivers: no surface it can shadow is closer to it.
+    #[inline]
+    pub fn sweep(&self, center: Vec3, half: Vec3) -> Option<f32> {
         let mut enter = 0.0f32;
         let mut exit = f32::INFINITY;
         for (plane, rate) in self.planes.iter().zip(self.sun_dot) {
@@ -128,13 +135,13 @@ impl ReceiverFootprint {
             } else if rate < 0. {
                 enter = enter.max(dist / rate);
             } else if dist < 0. {
-                return false;
+                return None;
             }
             if enter > exit {
-                return false;
+                return None;
             }
         }
-        true
+        Some(enter)
     }
 
     /// Test the selected cut, not the union of every LOD. Transform the

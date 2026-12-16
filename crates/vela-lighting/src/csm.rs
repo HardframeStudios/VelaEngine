@@ -33,6 +33,11 @@ pub struct CascadeConfig {
     pub min_far_caster_texels: f32,
     /// Restrict transient raster and casters to the swept view slice.
     pub receiver_culling: bool,
+    /// Share of a penumbra's radius that the level of detail of a transient
+    /// caster may err by, measured where its shadow can first land: the sun's
+    /// disk blurs anything finer. Needs `receiver_culling`. Zero keeps the
+    /// texel-derived detail of the layer for every caster.
+    pub penumbra_lod: f32,
 }
 
 impl Default for CascadeConfig {
@@ -50,6 +55,7 @@ impl Default for CascadeConfig {
             pcf_radius_texels: 256.0,
             min_far_caster_texels: 0.5,
             receiver_culling: true,
+            penumbra_lod: 0.25,
         }
     }
 }

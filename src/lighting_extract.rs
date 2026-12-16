@@ -507,10 +507,12 @@ impl SceneLightingExtractor {
         self.movable_cascade_mask = 0;
         let filter_world = set.filter_radius_world(&settings.csm);
         let cone = sun.angular_radius(settings.fog.sun_angular_radius).tan();
+        let mut reaches = [0.0f32; csm::MAX_CASCADES];
         for (i, slice) in set.movable_slices.iter().take(count).enumerate() {
             // Bound the shadow cone by this layer's actual depth range. Distant
             // layers need far fewer texels to cover the same world footprint.
             let reach = filter_world.min(cone / slice.view_projection.row(2).truncate().length());
+            reaches[i] = reach;
             let filtered = csm::CascadeConfig {
                 pcf_radius_texels: reach / slice.texel_size,
                 ..settings.csm
@@ -534,9 +536,12 @@ impl SceneLightingExtractor {
 
         let cascade_bounds = set.simd;
         let texels = set.movable_slices.map(|slice| slice.texel_size);
+        let penumbra_lod = settings.csm.penumbra_lod.max(0.);
         let caster_lods: [_; csm::MAX_CASCADES] = std::array::from_fn(|i| casters::ShadowLod {
             receivers: self.receivers[i].as_ref(),
             error: set.movable_slices[i].lod_error(i),
+            penumbra: penumbra_lod * cone,
+            max_penumbra_error: penumbra_lod * reaches[i],
             width: self.shadow_lod_fade,
             clustered: settings.clustered_shadows,
         });

@@ -1,7 +1,7 @@
 //! Fast automated contracts for Vela Stages 1-6 lighting algorithms.
 #![cfg(feature = "lighting")]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(feature = "software")]
 use vela::lighting::software::{SurfacePoint, shade_surface_split};
 use vela::{
@@ -325,6 +325,74 @@ fn shadow_cuts_follow_the_cascade_grid_and_instance_scale() -> Result<()> {
             .len(),
         counts[0]
     );
+    Ok(())
+}
+
+#[test]
+fn distant_casters_trade_detail_for_their_own_penumbra() -> Result<()> {
+    use vela::lighting::{
+        casters::{CasterList, ShadowLod},
+        receivers::ReceiverFootprint,
+    };
+    let cfg = CascadeConfig {
+        cascade_count: 1,
+        max_distance: 20.,
+        ..Default::default()
+    };
+    let cam = CameraSliceInput::from_matrices(
+        Affine3A::IDENTITY,
+        Camera::perspective(60., 0.1, 100.).projection_matrix(1.6)?,
+        Vec3::ZERO,
+        0.1,
+        100.,
+        false,
+    );
+    let slice = build_cascades(&cam, Vec3::Y, &cfg).movable_slices[0];
+    let volume = ReceiverFootprint::new(&cam, &slice, &cfg).context("receiver bounds")?;
+    // A box inside the slice can shadow a surface next to it; one high above
+    // cannot shadow anything closer than the gap to the top of the slice.
+    let inside = Vec3::new(0., 0., -10.);
+    assert_eq!(volume.sweep(inside, Vec3::ONE), Some(0.));
+    let gap = volume
+        .sweep(inside + Vec3::Y * 200., Vec3::ONE)
+        .context("sunward caster")?;
+    assert!(gap > 150. && gap < 200.);
+    assert_eq!(volume.sweep(inside - Vec3::Y * 200., Vec3::ONE), None);
+
+    let fine = Geometry::sphere_geometry(1., 24, 16)?;
+    let coarse = Geometry::sphere_geometry(1., 8, 6)?;
+    let mesh = Mesh::new(fine.clone(), 0xffffff).with_lod(coarse.clone(), 0.2)?;
+    let mut scene = Scene::new();
+    let camera = scene.add("camera").with(Camera::default()).id();
+    scene.add("near").at(0., 0., -10.).with(mesh.clone());
+    scene.add("high").at(0., 200., -10.).with(mesh);
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 64, 64)?;
+    let lod = ShadowLod {
+        receivers: Some(&volume),
+        error: slice.lod_error(0),
+        penumbra: cfg.penumbra_lod * 0.02_f32.tan(),
+        max_penumbra_error: 1.,
+        width: 0.,
+        clustered: false,
+    };
+    assert!(lod.error < 0.2 && lod.penumbra * gap > 0.2);
+    let mut casters = CasterList::default();
+    for row in 0..2 {
+        casters.push_caster(list.table.kind_of(row), &list.table, row, lod);
+    }
+    let drawn: Vec<usize> = casters.batches.iter().map(|b| b.geometry.key()).collect();
+    assert_eq!(drawn, [fine.key(), coarse.key()]);
+    // Without the allowance both keep the detail of the layer's texels.
+    casters.clear();
+    for row in 0..2 {
+        let exact = ShadowLod {
+            penumbra: 0.,
+            ..lod
+        };
+        casters.push_caster(list.table.kind_of(row), &list.table, row, exact);
+    }
+    assert_eq!(casters.batches.len(), 1);
     Ok(())
 }
 

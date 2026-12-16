@@ -10,6 +10,11 @@ use crate::{
 pub struct ShadowLod<'a> {
     pub receivers: Option<&'a vela_lighting::receivers::ReceiverFootprint>,
     pub error: f32,
+    /// World error allowed per metre between a caster and the nearest surface
+    /// it can shadow: a fraction of the penumbra the sun's disk spreads there.
+    pub penumbra: f32,
+    /// Bound of that allowance: the widest penumbra the layer's filter resolves.
+    pub max_penumbra_error: f32,
     pub width: f32,
     pub clustered: bool,
 }
@@ -96,11 +101,14 @@ impl CasterList {
         let Some(base) = kind.levels.first() else {
             return;
         };
+        let mut error = lod.error;
         if let Some(volume) = lod.receivers {
             let b = table.bounds(row);
-            if !volume.accepts(b.center, b.half_size) {
+            let Some(separation) = volume.sweep(b.center, b.half_size) else {
                 return;
-            }
+            };
+            // Detail finer than the blur of its own shadow cannot be seen.
+            error = error.max((lod.penumbra * separation).min(lod.max_penumbra_error));
         }
         let clustered = lod.clustered && kind.use_clusters;
         let instance = &table.instances[row];
@@ -108,7 +116,7 @@ impl CasterList {
         let cut = if lods.is_empty() {
             lod::LodCut::single(0)
         } else {
-            let budget = lod.error / table.lod_scale[row].max(1e-6);
+            let budget = error / table.lod_scale[row].max(1e-6);
             if lod.width == 0. {
                 let rank = lods.iter().rposition(|l| l.error <= budget);
                 lod::LodCut::single(rank.map_or(0, |i| i as u32 + 1))

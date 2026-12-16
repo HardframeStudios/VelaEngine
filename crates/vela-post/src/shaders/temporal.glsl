@@ -50,38 +50,58 @@ vec3 from_ycocg(vec3 c) {
     return vec3(c.x+c.y-c.z, c.x+c.z, c.x-c.y-c.z);
 }
 
+// All Halton offsets lie inside one pixel. Orient the 3x3 neighborhood
+// toward the jitter, so its first four taps reconstruct the bilinear sample
+// as well as contributing to the variance bounds. Replicate border texels.
+vec3 neighborhood(ivec2 pixel, vec3 center, out vec3 mean, out vec3 sigma) {
+    vec2 jitter = f.temporal.xy*f.size.xy;
+    ivec2 step_px = ivec2(jitter.x < 0.0 ? -1 : 1, jitter.y < 0.0 ? -1 : 1);
+    ivec2 end_px = ivec2(f.size.xy)-1;
+    ivec2 a = clamp(pixel+step_px,ivec2(0),end_px);
+    ivec2 b = clamp(pixel-step_px,ivec2(0),end_px);
+    vec3 right = texelFetch(source_tex,ivec2(a.x,pixel.y),0).rgb;
+    vec3 down = texelFetch(source_tex,ivec2(pixel.x,a.y),0).rgb;
+    vec3 diagonal = texelFetch(source_tex,a,0).rgb;
+    vec2 t = abs(jitter);
+    vec3 aligned = mix(mix(center,right,t.x),mix(down,diagonal,t.x),t.y);
+    // Standalone renderers may supply wider projection offsets.
+    if (max(t.x,t.y)>1.0) { aligned = source((vec2(pixel)+0.5)*f.size.zw+f.temporal.xy); }
+
+    vec3 c0 = to_ycocg(center);
+    vec3 c1 = to_ycocg(right);
+    vec3 c2 = to_ycocg(down);
+    vec3 c3 = to_ycocg(diagonal);
+    vec3 c4 = to_ycocg(texelFetch(source_tex,ivec2(b.x,pixel.y),0).rgb);
+    vec3 c5 = to_ycocg(texelFetch(source_tex,ivec2(pixel.x,b.y),0).rgb);
+    vec3 c6 = to_ycocg(texelFetch(source_tex,ivec2(a.x,b.y),0).rgb);
+    vec3 c7 = to_ycocg(texelFetch(source_tex,ivec2(b.x,a.y),0).rgb);
+    vec3 c8 = to_ycocg(texelFetch(source_tex,b,0).rgb);
+    mean = ((c0+c1+c2)+(c3+c4+c5)+(c6+c7+c8)) / 9.0;
+    vec3 square = (c0*c0+c1*c1+c2*c2)+(c3*c3+c4*c4+c5*c5)+(c6*c6+c7*c7+c8*c8);
+    sigma = sqrt(max(square / 9.0 - mean*mean,vec3(0.0)));
+    return mix(center,aligned,0.45);
+}
+
 vec4 temporal_resolve(vec2 uv) {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float z = texelFetch(depth_tex,pixel,0).r;
-    // A narrow reconstruction footprint keeps detail between jitter samples.
     vec3 center = texelFetch(source_tex,pixel,0).rgb;
-    vec3 current = mix(center, source(uv + f.temporal.xy), 0.45);
     vec4 prev = reproject(uv,z);
     if (f.clock.w == 0.0 || prev.w <= 0.0 || any(lessThan(prev.xyz,vec3(0.0))) ||
         any(greaterThanEqual(prev.xy,vec2(1.0))) || prev.z > 1.001) {
-        return vec4(current,z);
+        return vec4(mix(center,source(uv+f.temporal.xy),0.45),z);
     }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
     // A static edge can alternate sky and surface as jitter changes. Keep
     // variance-clipped history there, but not on a moving disocclusion.
     bool consistent = depth_match(hist.a,prev.z);
-    if (!consistent && motion >= 1.0) { return vec4(current,z); }
+    if (!consistent && motion >= 1.0) { return vec4(mix(center,source(uv+f.temporal.xy),0.45),z); }
 
-    // Include both sides of edges in the variance envelope. Clip to the box
-    // along the color vector, rather than rotating the hue per channel.
-    vec3 sum = vec3(0.0);
-    vec3 square = vec3(0.0);
-    for (int y=-1; y<=1; ++y) {
-        for (int x=-1; x<=1; ++x) {
-            ivec2 p = clamp(pixel+ivec2(x,y),ivec2(0),ivec2(f.size.xy)-1);
-            vec3 c = to_ycocg(texelFetch(source_tex,p,0).rgb);
-            sum += c;
-            square += c*c;
-        }
-    }
-    vec3 mean = sum / 9.0;
-    vec3 sigma = sqrt(max(square / 9.0 - mean*mean,vec3(0.0)));
+    // Clip to the box along the color vector, preserving hue.
+    vec3 mean;
+    vec3 sigma;
+    vec3 current = neighborhood(pixel,center,mean,sigma);
     vec3 delta = to_ycocg(hist.rgb) - mean;
     vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
     float scale = max(1.0,max(deviation.x,max(deviation.y,deviation.z)));
@@ -98,10 +118,12 @@ vec4 temporal_resolve(vec2 uv) {
 vec4 shutter_blur(vec2 uv) {
     float z = depth_at(uv+f.temporal.xy);
     vec4 prev = reproject(uv,z);
-    vec3 center = source(uv);
+    vec3 center = texelFetch(source_tex,ivec2(gl_FragCoord.xy),0).rgb;
     vec2 radius = (uv-prev.xy)*(0.5*f.shutter.x);
-    float pixels = length(radius*f.size.xy);
-    if (f.clock.w == 0.0 || prev.w <= 0.0 || pixels < 0.4) { return vec4(center,1.0); }
+    vec2 r = radius*f.size.xy;
+    float squared = dot(r,r);
+    if (f.clock.w == 0.0 || prev.w <= 0.0 || squared < 0.16) { return vec4(center,1.0); }
+    float pixels = sqrt(squared);
     radius *= min(1.0,f.shutter.y/pixels);
     int pairs = min(int(ceil(min(pixels,f.shutter.y))),(int(f.shutter.z)-1)/2);
     vec3 sum = center;

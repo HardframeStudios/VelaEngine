@@ -644,47 +644,27 @@ impl LitRenderer {
         }
         let wx = self.screen.gtao_width.div_ceil(8);
         let wy = self.screen.gtao_height.div_ceil(8);
+        let ts = self
+            .timers
+            .as_mut()
+            .and_then(|t| t.compute_writes(SLOT_GTAO));
+        // One pass: a dispatch is its own usage scope, so the filter may read
+        // what the search just wrote without paying for a second pass.
+        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("vela-lighting gtao"),
+            timestamp_writes: ts,
+        });
+        pass.set_pipeline(&self.gtao_pipeline);
+        pass.set_bind_group(0, &self.gtao_bg, &[]);
+        pass.dispatch_workgroups(wx, wy, 1);
         if self.gtao_spatial_filter {
-            let ts0 = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_GTAO));
-            {
-                let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting gtao search"),
-                    timestamp_writes: ts0,
-                });
-                pass.set_pipeline(&self.gtao_pipeline);
-                pass.set_bind_group(0, &self.gtao_bg, &[]);
-                pass.dispatch_workgroups(wx, wy, 1);
-            }
-            let ts1 = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_GTAO));
-            {
-                let fw_x = self.screen.width.div_ceil(8);
-                let fw_y = self.screen.height.div_ceil(8);
-                let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting gtao filter"),
-                    timestamp_writes: ts1,
-                });
-                pass.set_pipeline(&self.gtao_filter_pipeline);
-                pass.set_bind_group(0, &self.gtao_filter_bg, &[]);
-                pass.dispatch_workgroups(fw_x, fw_y, 1);
-            }
-        } else {
-            let ts = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_GTAO));
-            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("vela-lighting gtao search"),
-                timestamp_writes: ts,
-            });
-            pass.set_pipeline(&self.gtao_pipeline);
-            pass.set_bind_group(0, &self.gtao_bg, &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
+            pass.set_pipeline(&self.gtao_filter_pipeline);
+            pass.set_bind_group(0, &self.gtao_filter_bg, &[]);
+            pass.dispatch_workgroups(
+                self.screen.width.div_ceil(8),
+                self.screen.height.div_ceil(8),
+                1,
+            );
         }
     }
 

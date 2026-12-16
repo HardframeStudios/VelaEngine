@@ -217,10 +217,30 @@ impl DepthPyramid {
         &mut self,
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
-        (depth, source, source_gen): (&w::TextureView, [u32; 2], u64),
+        source: (&w::TextureView, [u32; 2], u64),
         clip: Mat4,
         level_count: usize,
         timestamp_writes: Option<w::ComputePassTimestampWrites<'_>>,
+    ) {
+        if source.1.contains(&0) || level_count == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("vela-lighting depth pyramid"),
+            timestamp_writes,
+        });
+        self.build_levels_in(device, &mut pass, source, clip, level_count);
+    }
+    /// [`Self::build_levels_timed`] inside a compute pass the caller goes on to
+    /// use: every dispatch is its own usage scope, so the consumers of the
+    /// pyramid can follow in the same pass.
+    pub fn build_levels_in(
+        &mut self,
+        device: &w::Device,
+        pass: &mut w::ComputePass<'_>,
+        (depth, source, source_gen): (&w::TextureView, [u32; 2], u64),
+        clip: Mat4,
+        level_count: usize,
     ) {
         if source.contains(&0) || level_count == 0 {
             return;
@@ -251,10 +271,6 @@ impl DepthPyramid {
             ephemeral = self.group(device, depth, first_level);
             &ephemeral
         };
-        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-            label: Some("vela-lighting depth pyramid"),
-            timestamp_writes,
-        });
         pass.set_pipeline(&self.pipeline);
         for (level, group) in std::iter::once(first)
             .chain(&self.groups)
@@ -265,7 +281,6 @@ impl DepthPyramid {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
-        drop(pass);
         self.clip = clip;
         self.valid = level_count >= self.levels.len();
     }

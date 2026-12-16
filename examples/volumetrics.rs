@@ -176,7 +176,7 @@ fn run_software(opts: &Options) -> Result<()> {
 }
 
 fn run_headless_gpu(opts: &Options) -> Result<()> {
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(vela::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()
@@ -261,6 +261,8 @@ struct InteractiveApp {
     last: Instant,
     dt_bridge: VolumetricsDevtools,
     hud_text: String,
+    /// CPU time of the previous `render_with`, shown by the next frame's HUD.
+    cpu_ms: f64,
     cam_pos: Vec3,
     yaw: f32,
 }
@@ -278,7 +280,7 @@ impl ApplicationHandler for InteractiveApp {
             return;
         };
         let window = Arc::new(win);
-        let instance = w::Instance::default();
+        let instance = w::Instance::new(vela::gpu::instance_descriptor());
         let Ok(surface) = instance.create_surface(window.clone()) else {
             event_loop.exit();
             return;
@@ -441,52 +443,54 @@ impl ApplicationHandler for InteractiveApp {
                 let view = frame_tex
                     .texture
                     .create_view(&w::TextureViewDescriptor::default());
-                let t0 = Instant::now();
-                if pipeline
-                    .render(queue, &mut self.world.scene, self.world.camera, &view)
-                    .is_ok()
-                {
-                    let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
-                    let fps = self.frames.summary().fps;
-                    let tm = pipeline.renderer.poll_timings();
-                    self.time.frame = self.time.frame.wrapping_add(1);
-                    self.time.elapsed += Duration::from_secs_f32(dt);
+                // The HUD reports the previous frame, so that it can be encoded
+                // into this frame's command buffer: one submission, not two.
+                let cpu_ms = self.cpu_ms;
+                self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
+                let fps = self.frames.summary().fps;
+                let tm = pipeline.renderer.poll_timings();
+                self.time.frame = self.time.frame.wrapping_add(1);
+                self.time.elapsed += Duration::from_secs_f32(dt);
 
-                    self.hud_text.clear();
-                    let _ = writeln!(
-                        self.hud_text,
-                        "{} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
-                        PRESETS[self.preset_idx].short_name,
-                        fps,
-                        cpu_ms,
-                        VolumetricSimdIsa::active().label()
-                    );
-                    let _ = writeln!(
-                        self.hud_text,
-                        "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | tot {:.2}ms | Mie {:.1}um | LFV {} | {}",
-                        tm.god_rays_ms.unwrap_or(0.0),
-                        tm.froxel_fog_ms.unwrap_or(0.0),
-                        tm.lighting_ms.unwrap_or(0.0),
-                        tm.total_ms().unwrap_or(0.0),
-                        self.droplet_um,
-                        pipeline.extractor.telemetry.visible_fog_volumes,
-                        if pipeline.settings.debug_view == DebugView::Lit {
-                            "Lit"
-                        } else {
-                            pipeline.settings.debug_view.label()
-                        }
-                    );
-                    hud.begin(cfg.width, cfg.height);
-                    let box_w = self
-                        .hud_text
-                        .lines()
-                        .map(|line| line.chars().count() as f32 * 8.0)
-                        .fold(0.0_f32, f32::max);
-                    hud.rect([12.0, 12.0, box_w + 20.0, 44.0], [8, 12, 22, 200]);
-                    hud.text([22.0, 22.0], 1.0, [235, 245, 255, 255], &self.hud_text);
-                    let mut enc = dev.create_command_encoder(&Default::default());
-                    {
+                self.hud_text.clear();
+                let _ = writeln!(
+                    self.hud_text,
+                    "{} | {:.0} FPS | CPU {:.2}ms | SIMD {}",
+                    PRESETS[self.preset_idx].short_name,
+                    fps,
+                    cpu_ms,
+                    VolumetricSimdIsa::active().label()
+                );
+                let _ = writeln!(
+                    self.hud_text,
+                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | tot {:.2}ms | Mie {:.1}um | LFV {} | {}",
+                    tm.god_rays_ms.unwrap_or(0.0),
+                    tm.froxel_fog_ms.unwrap_or(0.0),
+                    tm.lighting_ms.unwrap_or(0.0),
+                    tm.total_ms().unwrap_or(0.0),
+                    self.droplet_um,
+                    pipeline.extractor.telemetry.visible_fog_volumes,
+                    if pipeline.settings.debug_view == DebugView::Lit {
+                        "Lit"
+                    } else {
+                        pipeline.settings.debug_view.label()
+                    }
+                );
+                hud.begin(cfg.width, cfg.height);
+                let box_w = self
+                    .hud_text
+                    .lines()
+                    .map(|line| line.chars().count() as f32 * 8.0)
+                    .fold(0.0_f32, f32::max);
+                hud.rect([12.0, 12.0, box_w + 20.0, 44.0], [8, 12, 22, 200]);
+                hud.text([22.0, 22.0], 1.0, [235, 245, 255, 255], &self.hud_text);
+                let t0 = Instant::now();
+                let rendered = pipeline.render_with(
+                    queue,
+                    &mut self.world.scene,
+                    self.world.camera,
+                    &view,
+                    |enc| {
                         let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
                             label: Some("volumetrics hud"),
                             color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -501,8 +505,10 @@ impl ApplicationHandler for InteractiveApp {
                             ..Default::default()
                         });
                         hud.draw_without_depth(dev, queue, &mut pass);
-                    }
-                    queue.submit([enc.finish()]);
+                    },
+                );
+                if rendered.is_ok() {
+                    self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     self.dt_bridge.maybe_publish(
                         self.paused,
                         &VolumetricDevtoolsSnapshot {
@@ -515,7 +521,7 @@ impl ApplicationHandler for InteractiveApp {
                             preset_label: PRESETS[self.preset_idx].short_name,
                             droplet_um: self.droplet_um,
                             fps,
-                            cpu_ms,
+                            cpu_ms: self.cpu_ms,
                         },
                     );
                 }
@@ -560,6 +566,7 @@ fn main() -> Result<()> {
         last: Instant::now(),
         dt_bridge,
         hud_text: String::with_capacity(256),
+        cpu_ms: 0.0,
         cam_pos: Vec3::new(0.0, 5.2, 28.0),
         yaw: 0.0,
     };

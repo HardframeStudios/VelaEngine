@@ -142,7 +142,7 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
     let glsl_compile = bench_compile(COMPILE_WARMUP, COMPILE_ITERS, compile_custom_glsl)?;
     let speedup = glsl_compile.median_us / tsl_compile.median_us.max(0.001);
 
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(vela::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()

@@ -629,17 +629,10 @@ impl GardenDemo {
                         store: w::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                    view: self.pipeline.depth_view(),
-                    depth_ops: Some(w::Operations {
-                        load: w::LoadOp::Load,
-                        store: w::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
                 ..Default::default()
             });
-            self.hud.draw(&self.device, &self.queue, &mut pass);
+            self.hud
+                .draw_without_depth(&self.device, &self.queue, &mut pass);
         }
         self.queue.submit([encoder.finish()]);
 
@@ -869,7 +862,7 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(vela::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()

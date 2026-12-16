@@ -36,9 +36,10 @@ impl Session {
                     ),
             )?,
         );
-        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
-            events.owned_display_handle(),
-        )));
+        let mut descriptor =
+            w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
+        descriptor.flags = vela::gpu::instance_flags();
+        let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             compatible_surface: Some(&surface),

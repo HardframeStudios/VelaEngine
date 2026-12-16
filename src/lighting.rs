@@ -199,6 +199,20 @@ impl LightingPipeline {
         camera: crate::scene::Object,
         target: &w::TextureView,
     ) -> Result<(), RenderError> {
+        self.render_with(queue, scene, camera, target, |_| {})
+    }
+
+    /// [`Self::render`] with a hook that encodes more passes (a HUD, gizmos, a
+    /// readback copy) into the frame's command buffer before its one submission.
+    /// A second encoder and submission per frame cost more than a small scene.
+    pub fn render_with(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
         let size = target.texture().size();
         let (width, height) = (size.width, size.height);
         let (mut list, mut extractor) = (
@@ -248,6 +262,7 @@ impl LightingPipeline {
             if cloud_res.is_ok() {
                 self.encode(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds(&mut encoder, target);
+                overlay(&mut encoder);
                 queue.submit([encoder.finish()]);
             }
         }

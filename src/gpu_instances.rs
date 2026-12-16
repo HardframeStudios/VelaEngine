@@ -542,6 +542,31 @@ pub fn lock_scene(scene: &SharedGpuScene) -> MutexGuard<'_, GpuScene> {
 pub const OPTIONAL_FEATURES: w::Features =
     w::Features::TIMESTAMP_QUERY.union(w::Features::INDIRECT_FIRST_INSTANCE);
 
+/// Instance flags for Vela: wgpu's defaults for the build, minus its re-validation
+/// of indirect draw and dispatch arguments in release builds. That check runs
+/// an extra compute dispatch on the GPU for every indirect call, and the cull
+/// shaders already clamp every argument they write. Debug builds keep it, and
+/// so does Windows, where Direct3D 12 needs it to report `instance_index`.
+/// The `WGPU_*` environment variables still override each flag, for example
+/// `WGPU_VALIDATION_INDIRECT_CALL=1`.
+pub fn instance_flags() -> w::InstanceFlags {
+    let flags = w::InstanceFlags::from_build_config();
+    if cfg!(any(debug_assertions, target_os = "windows")) {
+        flags
+    } else {
+        flags.difference(w::InstanceFlags::VALIDATION_INDIRECT_CALL)
+    }
+    .with_env()
+}
+
+/// An instance descriptor with [`instance_flags`] for rendering without a window.
+/// With one, set `flags` on `InstanceDescriptor::new_with_display_handle`.
+pub fn instance_descriptor() -> w::InstanceDescriptor {
+    let mut descriptor = w::InstanceDescriptor::new_without_display_handle();
+    descriptor.flags = instance_flags();
+    descriptor
+}
+
 /// A device descriptor for Vela: every [`OPTIONAL_FEATURES`] the adapter offers,
 /// and the adapter's own buffer and storage-binding size limits instead of the
 /// 256 MiB and 128 MiB defaults, so large geometry pools and instance buffers fit.

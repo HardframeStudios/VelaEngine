@@ -885,29 +885,56 @@ impl LitRenderer {
         }
 
         // Late visibility draws can change depth after occlusion. Reduce the
-        // final depth only as far as the active volume passes sample it.
-        let extent = [self.screen.width.max(1), self.screen.height.max(1)];
-        let (levels, slot) = if vol_mask & STAGE_FROXEL_FOG != 0 {
-            (
-                self.volumetric.froxel_active_dims[3] as usize,
-                SLOT_FROXEL_FOG,
-            )
-        } else {
-            (1, SLOT_GOD_RAYS)
-        };
-        let ts = self.timers.as_mut().and_then(|t| t.compute_writes(slot));
-        self.volumetric.vol_pyramid.build_levels_timed(
-            &self.device,
-            encoder,
-            (&self.screen.depth_view, extent, self.screen.generation),
-            self.frame_cam.clip,
-            levels,
-            ts,
+        // final depth only as far as the active volume passes sample it, in
+        // the pass of its first reader: each dispatch is its own usage scope.
+        let source = (
+            &self.screen.depth_view,
+            [self.screen.width.max(1), self.screen.height.max(1)],
+            self.screen.generation,
         );
+        let clip = self.frame_cam.clip;
+        let froxels = (vol_mask & STAGE_FROXEL_FOG) != 0;
+        let mut pyramid_levels = if froxels {
+            self.volumetric.froxel_active_dims[3] as usize
+        } else {
+            1
+        };
 
-        if (vol_mask & STAGE_GOD_RAYS) != 0
-            && let Some(bg) = self.volumetric.god_rays_bg.as_ref()
-        {
+        if froxels {
+            let ping = self.volumetric.ping & 1;
+            let [nx, ny, nz, _] = self.volumetric.froxel_active_dims;
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(SLOT_FROXEL_FOG));
+            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                label: Some("vela-lighting froxel fog"),
+                timestamp_writes: ts,
+            });
+            let volumetric = &mut self.volumetric;
+            volumetric.vol_pyramid.build_levels_in(
+                &self.device,
+                &mut pass,
+                source,
+                clip,
+                std::mem::take(&mut pyramid_levels),
+            );
+            if let (Some(sbgs), Some(ibgs)) = (
+                volumetric.froxel_scatter_bgs.as_ref(),
+                volumetric.froxel_integrate_bgs.as_ref(),
+            ) {
+                pass.set_pipeline(&volumetric.froxel_scatter_pipeline);
+                pass.set_bind_group(0, &sbgs[ping], &[]);
+                pass.dispatch_workgroups(nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
+                pass.set_pipeline(&volumetric.froxel_integrate_pipeline);
+                pass.set_bind_group(0, &ibgs[ping], &[]);
+                pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
+                volumetric.ping ^= 1;
+                volumetric.history_valid = true;
+            }
+        }
+
+        if (vol_mask & STAGE_GOD_RAYS) != 0 {
             let wx = self.volumetric.god_rays_size[0].div_ceil(8).max(1);
             let wy = self.volumetric.god_rays_size[1].div_ceil(8).max(1);
             let ts = self
@@ -918,47 +945,19 @@ impl LitRenderer {
                 label: Some("vela-lighting god rays"),
                 timestamp_writes: ts,
             });
-            pass.set_pipeline(&self.volumetric.god_rays_pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        }
-
-        if (vol_mask & STAGE_FROXEL_FOG) != 0
-            && let (Some(sbgs), Some(ibgs)) = (
-                self.volumetric.froxel_scatter_bgs.as_ref(),
-                self.volumetric.froxel_integrate_bgs.as_ref(),
-            )
-        {
-            let ping = self.volumetric.ping & 1;
-            let [nx, ny, nz, _] = self.volumetric.froxel_active_dims;
-            let ts0 = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_FROXEL_FOG));
-            {
-                let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting froxel scatter"),
-                    timestamp_writes: ts0,
-                });
-                pass.set_pipeline(&self.volumetric.froxel_scatter_pipeline);
-                pass.set_bind_group(0, &sbgs[ping], &[]);
-                pass.dispatch_workgroups(nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
+            let volumetric = &mut self.volumetric;
+            volumetric.vol_pyramid.build_levels_in(
+                &self.device,
+                &mut pass,
+                source,
+                clip,
+                pyramid_levels,
+            );
+            if let Some(bg) = volumetric.god_rays_bg.as_ref() {
+                pass.set_pipeline(&volumetric.god_rays_pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wx, wy, 1);
             }
-            let ts1 = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_FROXEL_FOG));
-            {
-                let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                    label: Some("vela-lighting froxel integrate"),
-                    timestamp_writes: ts1,
-                });
-                pass.set_pipeline(&self.volumetric.froxel_integrate_pipeline);
-                pass.set_bind_group(0, &ibgs[ping], &[]);
-                pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
-            }
-            self.volumetric.ping ^= 1;
-            self.volumetric.history_valid = true;
         }
     }
 }

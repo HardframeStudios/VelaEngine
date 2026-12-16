@@ -610,17 +610,10 @@ impl TerrainDemo {
                         store: w::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                    view: self.pipeline.depth_view(),
-                    depth_ops: Some(w::Operations {
-                        load: w::LoadOp::Load,
-                        store: w::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
                 ..Default::default()
             });
-            self.hud.draw(&self.device, &self.queue, &mut pass);
+            self.hud
+                .draw_without_depth(&self.device, &self.queue, &mut pass);
         }
         self.queue.submit([encoder.finish()]);
         self.devtools.publish(&stats);
@@ -633,12 +626,14 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(
-        &w::RequestAdapterOptions {
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        },
-    ))?;
+    let adapter = pollster::block_on(
+        w::Instance::new(vela::gpu::instance_descriptor()).request_adapter(
+            &w::RequestAdapterOptions {
+                power_preference: w::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        ),
+    )?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
@@ -692,9 +687,10 @@ impl Session {
                 "Vela · Terrain clusters | C: clusters/whole | O: occlusion | WASD | Arrows",
             );
         let window = Arc::new(events.create_window(attributes)?);
-        let instance = w::Instance::new(w::InstanceDescriptor::new_with_display_handle(Box::new(
-            events.owned_display_handle(),
-        )));
+        let mut descriptor =
+            w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
+        descriptor.flags = vela::gpu::instance_flags();
+        let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             compatible_surface: Some(&surface),

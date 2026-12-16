@@ -733,7 +733,7 @@ impl AtomDemo {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let instance = w::Instance::default();
+    let instance = w::Instance::new(vela::gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()

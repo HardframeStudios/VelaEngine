@@ -234,6 +234,25 @@ pub use lanes::*;
 /// Minimum box count to split [`cull_boxes`] and [`cull_boxes_slabs`] across persistent workers.
 pub const PARALLEL_CULL_BOXES: usize = 131_072;
 
+/// `inside` without the lanes whose box lies entirely behind the plane `q`
+/// (`xyzw`, then `|xyz|`). A function, not a closure: a closure would not
+/// inherit the caller's target features and every operation would be a call.
+///
+/// # Safety
+/// The CPU must support the instruction set of `V`.
+#[inline(always)]
+pub unsafe fn plane_side<V: Lanes>(q: &[V; 7], c: [V; 3], h: [V; 3], inside: V::Mask) -> V::Mask {
+    // SAFETY: the caller vouches for the instruction set.
+    unsafe {
+        let d = q[0]
+            .mul(c[0])
+            .add(q[1].mul(c[1]))
+            .add(q[2].mul(c[2]).add(q[3]))
+            .add(q[4].mul(h[0]).add(q[5].mul(h[1])).add(q[6].mul(h[2])));
+        V::and_mask(inside, d.ge_mask(V::splat(0.0)))
+    }
+}
+
 /// Generic body of [`cull_boxes`] writing into a pre-zeroed `bits` slice (`bits.len() >= boxes.len().div_ceil(64)`).
 ///
 /// # Safety
@@ -274,18 +293,20 @@ pub unsafe fn cull_boxes_slice_lanes<V: Lanes>(
                 V::load(boxes.hy.as_ptr().add(i)),
                 V::load(boxes.hz.as_ptr().add(i)),
             );
-            let mut inside = V::all_true_mask();
-            for q in &p {
-                let d = q[0]
-                    .mul(cx)
-                    .add(q[1].mul(cy))
-                    .add(q[2].mul(cz).add(q[3]))
-                    .add(q[4].mul(hx).add(q[5].mul(hy)).add(q[6].mul(hz)));
-                inside = V::and_mask(inside, d.ge_mask(zero));
+            let (c, h) = ([cx, cy, cz], [hx, hy, hz]);
+            // Everything behind the camera fails the left or the right plane,
+            // and rows of one place follow each other: most registers are
+            // empty after two planes and skip the other four. Same bits.
+            let mut inside = plane_side(&p[0], c, h, V::all_true_mask());
+            inside = plane_side(&p[1], c, h, inside);
+            if V::movemask(inside) != 0 {
+                for q in &p[2..] {
+                    inside = plane_side(q, c, h, inside);
+                }
+                let mask_bits = V::movemask(inside);
+                bits[i / 64] |= u64::from(mask_bits) << (i % 64);
+                count += mask_bits.count_ones() as usize;
             }
-            let mask_bits = V::movemask(inside);
-            bits[i / 64] |= u64::from(mask_bits) << (i % 64);
-            count += mask_bits.count_ones() as usize;
             i += V::N;
         }
     }

@@ -139,6 +139,7 @@ impl VolumetricBenchCtx<'_> {
 #[derive(Clone, Debug)]
 pub struct PostBenchRow {
     pub final_extent: [u32; 2],
+    pub last_feedback_ms: Option<f32>,
     pub label: String,
     pub submitted_cpu_ms_p50: f64,
     pub frame_wall_ms_p50: f64,
@@ -186,7 +187,16 @@ impl VolumetricBenchCtx<'_> {
         for _ in 0..self.frames {
             run_frame(self, true, &mut cpu_samples, &mut wall_samples)?;
         }
+        #[cfg(feature = "dynamic-resolution")]
+        let last_feedback_ms = self
+            .pipeline
+            .post
+            .as_ref()
+            .and_then(|post| post.resolution.last_ms);
+        #[cfg(not(feature = "dynamic-resolution"))]
+        let last_feedback_ms = None;
         Ok(PostBenchRow {
+            last_feedback_ms,
             final_extent: [
                 self.pipeline.renderer.screen.width,
                 self.pipeline.renderer.screen.height,
@@ -233,6 +243,10 @@ pub fn run_post_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
             r.cpu_delta_ms_p50,
             r.frame_delta_ms_p50,
         );
+        if let Some(ms) = r.last_feedback_ms {
+            let [width, height] = r.final_extent;
+            println!("  Last resolution feedback window: {ms:.2}ms; final scene: {width}x{height}");
+        }
     }
 
     if ctx.save || ctx.json_path.is_some() {
@@ -256,6 +270,7 @@ fn build_post_payload(rows: &[PostBenchRow], ctx: &VolumetricBenchCtx<'_>) -> Va
             json!({
                 "label": r.label,
                 "final_scene_extent": r.final_extent,
+                "last_resolution_feedback_ms": r.last_feedback_ms.map(f64::from).map(round3),
                 "submitted_cpu_ms_p50": round3(r.submitted_cpu_ms_p50),
                 "frame_wall_ms_p50": round3(r.frame_wall_ms_p50),
                 "cpu_delta_ms_p50": round3(r.cpu_delta_ms_p50),

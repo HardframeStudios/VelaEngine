@@ -6,6 +6,9 @@
 //!
 //!   cargo run --release --example volumetrics -- --post taa
 //!   cargo run --release --features motion-vectors --example volumetrics -- --post vectors
+//!   cargo run --release --features temporal-upscaling --example volumetrics -- --post upscale
+//!   cargo run --release --features dynamic-resolution --example volumetrics -- --post dynamic
+//!   cargo run --release --features ssr --example volumetrics -- --post ssr
 //!   cargo run --release --example volumetrics -- --headless --post rain --output /tmp/volumetrics_post.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
 //!
@@ -130,7 +133,7 @@ impl PostMode {
             #[cfg(feature = "temporal-upscaling")]
             Self::Upscale => "TAAU 67%",
             #[cfg(feature = "dynamic-resolution")]
-            Self::Dynamic => "Dynamic 3ms",
+            Self::Dynamic => "Dynamic 2.5ms",
             #[cfg(feature = "ssr")]
             Self::Ssr => "TAA + SSR",
             Self::Off => "Off",
@@ -165,7 +168,7 @@ impl PostMode {
             Self::Dynamic => {
                 let mut s = Self::Taa.settings()?;
                 s.dynamic_resolution = Some(vela::post::DynamicResolution {
-                    target_ms: 3.,
+                    target_ms: 2.5,
                     ..Default::default()
                 });
                 Some(s)
@@ -471,6 +474,14 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         "Scene {}x{} -> {}x{}",
         pipeline.renderer.screen.width, pipeline.renderer.screen.height, WIDTH, HEIGHT
     );
+    #[cfg(feature = "dynamic-resolution")]
+    if let Some(ms) = pipeline
+        .post
+        .as_ref()
+        .and_then(|post| post.resolution.last_ms)
+    {
+        println!("Last resolution feedback window: {ms:.2}ms");
+    }
     if let Some(path) = &opts.output {
         readback::save(&device, &queue, &target, path)?;
     }
@@ -708,6 +719,13 @@ impl ApplicationHandler for InteractiveApp {
                 self.time.frame = self.time.frame.wrapping_add(1);
                 self.time.elapsed += Duration::from_secs_f32(dt);
 
+                let timing = ("pre-post", tm.total_ms().unwrap_or(0.0));
+                #[cfg(feature = "dynamic-resolution")]
+                let timing = pipeline
+                    .post
+                    .as_ref()
+                    .and_then(|post| post.resolution.last_ms)
+                    .map_or(timing, |ms| ("feedback", f64::from(ms)));
                 self.hud_text.clear();
                 let _ = writeln!(
                     self.hud_text,
@@ -723,11 +741,12 @@ impl ApplicationHandler for InteractiveApp {
                 );
                 let _ = writeln!(
                     self.hud_text,
-                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | pre-post {:.2}ms | Mie {:.1}um | LFV {} | {}",
+                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | {} {:.2}ms | Mie {:.1}um | LFV {} | {}",
                     tm.god_rays_ms.unwrap_or(0.0),
                     tm.froxel_fog_ms.unwrap_or(0.0),
                     tm.lighting_ms.unwrap_or(0.0),
-                    tm.total_ms().unwrap_or(0.0),
+                    timing.0,
+                    timing.1,
                     self.droplet_um,
                     pipeline.extractor.telemetry.visible_fog_volumes,
                     if pipeline.settings.debug_view == DebugView::Lit {

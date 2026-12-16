@@ -11,12 +11,12 @@
 
 ## Post-Processing (Controlled A/B)
 
-Scene: volumetrics canyon | Lighting: 6: All 5 Combined | Camera: deterministic gentle pan/yaw toward sun, hero orb, and lanterns | Warmup: 16 | Frames: 32
+Scene: volumetrics canyon | Lighting: 6: All 5 Combined | Camera: deterministic gentle pan/yaw toward sun, hero orb, and lanterns | Warmup: 16 | Frames: 96
 
 | Post | Submitted CPU p50 (ms) | Frame Wall p50 (ms) | CPU vs Off (ms) | Frame vs Off (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Off | 0.36 | 4.52 | 0.00 | 0.00 |
-| Clean | 0.51 | 5.12 | 0.15 | 0.60 |
-| Bodycam | 0.52 | 5.21 | 0.16 | 0.69 |
-| Rain | 0.55 | 5.37 | 0.19 | 0.85 |
-| Underwater | 0.52 | 5.08 | 0.16 | 0.56 |
+| Off | 1.90 | 10.24 | 0.00 | 0.00 |
+| Clean | 2.66 | 14.05 | 0.76 | 3.81 |
+| Bodycam | 2.74 | 15.79 | 0.84 | 5.55 |
+| Rain | 2.76 | 16.40 | 0.86 | 6.16 |
+| Underwater | 2.77 | 14.45 | 0.87 | 4.21 |

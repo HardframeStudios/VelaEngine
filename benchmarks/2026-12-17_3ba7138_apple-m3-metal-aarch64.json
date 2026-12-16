@@ -24,7 +24,7 @@
   "post": {
     "controlled": {
       "camera_motion": "deterministic gentle pan/yaw toward sun, hero orb, and lanterns",
-      "frames": 32,
+      "frames": 96,
       "lighting_preset": "6: All 5 Combined",
       "resolution": [
         1280,
@@ -37,37 +37,37 @@
       {
         "cpu_delta_ms_p50": 0.0,
         "frame_delta_ms_p50": 0.0,
-        "frame_wall_ms_p50": 4.52,
+        "frame_wall_ms_p50": 10.245,
         "label": "Off",
-        "submitted_cpu_ms_p50": 0.363
+        "submitted_cpu_ms_p50": 1.9
       },
       {
-        "cpu_delta_ms_p50": 0.146,
-        "frame_delta_ms_p50": 0.599,
-        "frame_wall_ms_p50": 5.119,
+        "cpu_delta_ms_p50": 0.758,
+        "frame_delta_ms_p50": 3.81,
+        "frame_wall_ms_p50": 14.055,
         "label": "Clean",
-        "submitted_cpu_ms_p50": 0.509
+        "submitted_cpu_ms_p50": 2.657
       },
       {
-        "cpu_delta_ms_p50": 0.159,
-        "frame_delta_ms_p50": 0.693,
-        "frame_wall_ms_p50": 5.212,
+        "cpu_delta_ms_p50": 0.837,
+        "frame_delta_ms_p50": 5.546,
+        "frame_wall_ms_p50": 15.791,
         "label": "Bodycam",
-        "submitted_cpu_ms_p50": 0.522
+        "submitted_cpu_ms_p50": 2.737
       },
       {
-        "cpu_delta_ms_p50": 0.188,
-        "frame_delta_ms_p50": 0.847,
-        "frame_wall_ms_p50": 5.366,
+        "cpu_delta_ms_p50": 0.86,
+        "frame_delta_ms_p50": 6.157,
+        "frame_wall_ms_p50": 16.402,
         "label": "Rain",
-        "submitted_cpu_ms_p50": 0.551
+        "submitted_cpu_ms_p50": 2.76
       },
       {
-        "cpu_delta_ms_p50": 0.161,
-        "frame_delta_ms_p50": 0.563,
-        "frame_wall_ms_p50": 5.082,
+        "cpu_delta_ms_p50": 0.874,
+        "frame_delta_ms_p50": 4.207,
+        "frame_wall_ms_p50": 14.452,
         "label": "Underwater",
-        "submitted_cpu_ms_p50": 0.524
+        "submitted_cpu_ms_p50": 2.773
       }
     ]
   }

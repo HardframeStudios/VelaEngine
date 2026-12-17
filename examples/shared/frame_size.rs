@@ -28,7 +28,10 @@ fn trace(bytes: usize) {
         && bytes >= min
         && ALLOCS.load(Relaxed) > from
     {
-        eprintln!("ALLOC {bytes}\n{}", std::backtrace::Backtrace::force_capture());
+        eprintln!(
+            "ALLOC {bytes}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
     }
     let _ = INSIDE.try_with(|i| i.set(false));
 }

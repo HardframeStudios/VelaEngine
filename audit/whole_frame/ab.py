@@ -4,7 +4,7 @@ ab.py --rounds 6 --frames 240 --size 1920x1080 --mode still --args "--headless" 
 Prints, per pass and for the whole submission, min over all rounds and the median of the per-round
 p10 (the GPU is shared: low percentiles are the uncontended cost), and the B/A ratio with the
 number of rounds in which B won. --image also compares the last frames."""
-import argparse, json, os, statistics as st, subprocess, sys, tempfile
+import argparse, json, os, numpy as np, statistics as st, subprocess, sys, tempfile
 from analyze import load
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +90,7 @@ if o.image:
     for n, p in [*bins, (bins[0][0] + "-again", bins[0][1])]:
         path = f"{tmp}/{n}.ppm"; run(n, p, ["--output", path, "--no-hud"] if "volumetrics" not in p and "volumdyn" not in p else ["--output", path], layer=False); imgs.append((n, ppm(path)))
     ref = imgs[0][1]
+    ref = np.frombuffer(ref, np.uint8).astype(np.int16)
     for n, d in imgs[1:]:
-        diff = [abs(x - y) for x, y in zip(ref, d)] if ref != d else [0]
-        print(f"image {n} vs {base}: max {max(diff)} MAD {sum(diff) / len(ref):.5f} bytes differ {sum(x > 0 for x in diff)} of {len(ref)}")
+        diff = np.abs(np.frombuffer(d, np.uint8).astype(np.int16) - ref)
+        print(f"image {n} vs {base}: max {diff.max()} MAD {diff.mean():.5f} bytes differ {(diff > 0).sum()} of {diff.size}")

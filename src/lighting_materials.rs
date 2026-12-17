@@ -298,6 +298,10 @@ impl LightingPipeline {
                 }
             }
         }
+        #[cfg(feature = "transmission")]
+        if self.optics.active {
+            return;
+        }
         if self.materials.tonemap {
             self.renderer.encode_tonemap(encoder, target);
         }

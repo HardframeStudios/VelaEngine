@@ -9,6 +9,9 @@ pub mod material_runs;
 #[cfg(feature = "advanced-lighting")]
 #[path = "lighting_materials.rs"]
 pub mod materials;
+#[cfg(feature = "transmission")]
+#[path = "lighting_optics.rs"]
+pub mod optics;
 pub use extract::*;
 #[cfg(feature = "post")]
 #[path = "lighting_motion.rs"]
@@ -103,6 +106,8 @@ pub struct LightingPipeline {
     pub alternate_cloud: Option<crate::gpu::CloudRenderer>,
     /// True when [`Self::encode_clouds`] encoded active sphere-cloud draws for the current frame.
     pub cloud_active: bool,
+    #[cfg(feature = "transmission")]
+    pub optics: optics::SceneOptics,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
 }
@@ -200,6 +205,8 @@ impl LightingPipeline {
             #[cfg(feature = "pipeline-cache")]
             alternate_cloud: None,
             cloud_active: false,
+            #[cfg(feature = "transmission")]
+            optics: optics::SceneOptics::default(),
             frame_clip: glam::Mat4::IDENTITY,
         }
     }
@@ -357,11 +364,13 @@ impl LightingPipeline {
             self.texture_gradient_scale = render[0] as f32 / width.max(1) as f32;
             render
         };
+        let light = Light::from_scene(scene);
+        #[cfg(feature = "transmission")]
+        let settings = self.prepare_optics(scene, settings, light);
         self.sync_shadow_cache(&mut extractor);
         #[cfg(feature = "post")]
         let mut list = list;
         let prepared = (|| -> Result<Light, RenderError> {
-            let light = Light::from_scene(scene);
             let default_r = SunLight::default().source_radius;
             let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
                 self.sun_radius,
@@ -418,8 +427,12 @@ impl LightingPipeline {
                 }
                 self.encode_opaque(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds(&mut encoder, target);
+                #[cfg(feature = "transmission")]
+                self.draw_optics(queue, &mut encoder, &list, light);
                 #[cfg(feature = "hdr-transparency")]
                 self.draw_transparent(&mut encoder, target);
+                #[cfg(feature = "transmission")]
+                self.finish_optics(&mut encoder, target);
                 #[cfg(feature = "post")]
                 if let Some(frame) = post_frame {
                     self.encode_post(queue, &mut encoder, scene, &list, target, frame);
@@ -935,6 +948,8 @@ impl LightingPipeline {
             let finish = self.materials.blended.is_empty();
             #[cfg(not(feature = "hdr-transparency"))]
             let finish = true;
+            #[cfg(feature = "transmission")]
+            let finish = finish && !self.optics.active;
             if finish && let Some(timers) = &mut self.renderer.timers {
                 timers.finish(encoder);
             }

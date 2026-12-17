@@ -1,0 +1,330 @@
+//! HDR composition. Snapshot once, never sample the attachment being written.
+#[cfg(feature = "caustics")]
+use crate::photons::Photon;
+use crate::{GpuLens, contracts};
+use wgpu as w;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Frame {
+    pub clip: [[f32; 4]; 4],
+    pub unproject: [[f32; 4]; 4],
+    pub sun: [f32; 4],
+    pub energy: [f32; 4],
+    pub sky: [f32; 4],
+    pub ground: [f32; 4],
+    pub config: [f32; 4],
+}
+
+pub struct Inputs<'a> {
+    pub color: &'a w::TextureView,
+    pub depth: &'a w::TextureView,
+    pub panorama: Option<&'a w::TextureView>,
+    pub lenses: &'a [GpuLens],
+    #[cfg(feature = "caustics")]
+    pub photons: &'a [Photon],
+}
+
+pub struct Stream {
+    pub layout: w::BindGroupLayout,
+    pub data: w::Buffer,
+    pub group: Option<w::BindGroup>,
+}
+impl Stream {
+    pub fn new(device: &w::Device, contract: vela_shader::ShaderContract) -> Self {
+        Self {
+            layout: contract.create_bind_group_layout(device, 0, Some("optical stream")),
+            data: Self::allocate(device, 256),
+            group: None,
+        }
+    }
+    pub fn allocate(device: &w::Device, size: u64) -> w::Buffer {
+        device.create_buffer(&w::BufferDescriptor {
+            label: Some("optical instances"),
+            size,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+    pub fn upload(&mut self, device: &w::Device, queue: &w::Queue, bytes: &[u8]) {
+        let size = bytes.len() as u64;
+        if size > self.data.size() {
+            self.data = Self::allocate(device, size.next_power_of_two());
+            self.group = None;
+        }
+        if size != 0 {
+            queue.write_buffer(&self.data, 0, bytes);
+        }
+    }
+}
+
+pub struct Renderer {
+    pub frame: w::Buffer,
+    pub lenses: Stream,
+    pub surface: w::RenderPipeline,
+    pub sky: w::RenderPipeline,
+    pub snapshot: w::TextureView,
+    pub panorama: Option<w::TextureView>,
+    pub fallback: w::TextureView,
+    pub sampler: w::Sampler,
+    #[cfg(feature = "caustics")]
+    pub photons: Stream,
+    #[cfg(feature = "caustics")]
+    pub splat: w::RenderPipeline,
+    #[cfg(feature = "caustics")]
+    pub depth: Option<w::TextureView>,
+}
+
+pub fn pipeline(
+    device: &w::Device,
+    layout: &w::BindGroupLayout,
+    module: &w::ShaderModule,
+    vs: &str,
+    fs: &str,
+    depth: Option<w::CompareFunction>,
+) -> w::RenderPipeline {
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some(fs),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    let add = w::BlendComponent {
+        src_factor: w::BlendFactor::One,
+        dst_factor: w::BlendFactor::One,
+        operation: w::BlendOperation::Add,
+    };
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(&layout),
+        vertex: w::VertexState {
+            module,
+            entry_point: Some(vs),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(w::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(w::ColorTargetState {
+                format: w::TextureFormat::Rgba16Float,
+                blend: depth.is_none().then_some(w::BlendState {
+                    color: add,
+                    alpha: add,
+                }),
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+        depth_stencil: depth.map(|compare| w::DepthStencilState {
+            format: w::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(compare == w::CompareFunction::Greater),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+    })
+}
+
+pub fn image(device: &w::Device, size: w::Extent3d) -> w::TextureView {
+    device
+        .create_texture(&w::TextureDescriptor {
+            label: Some("dielectric background"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba16Float,
+            usage: w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+pub fn draw(
+    encoder: &mut w::CommandEncoder,
+    color: &w::TextureView,
+    depth: Option<&w::TextureView>,
+    pipeline: &w::RenderPipeline,
+    group: &w::BindGroup,
+    count: u32,
+) {
+    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+        label: Some("dielectric transport"),
+        color_attachments: &[Some(w::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: w::Operations {
+                load: w::LoadOp::Load,
+                store: w::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: depth.map(|view| w::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(w::Operations {
+                load: w::LoadOp::Load,
+                store: w::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..4, 0..count);
+}
+
+impl Renderer {
+    pub fn new(device: &w::Device, size: w::Extent3d) -> Self {
+        let lenses = Stream::new(device, contracts::optics());
+        let shader =
+            device.create_shader_module(w::include_wgsl!(concat!(env!("OUT_DIR"), "/optics.wgsl")));
+        #[cfg(feature = "caustics")]
+        let photons = Stream::new(device, contracts::photons());
+        Self {
+            frame: device.create_buffer(&w::BufferDescriptor {
+                label: Some("optics frame"),
+                size: size_of::<Frame>() as u64,
+                usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            surface: pipeline(
+                device,
+                &lenses.layout,
+                &shader,
+                "lens_vs",
+                "lens_fs",
+                Some(w::CompareFunction::Greater),
+            ),
+            sky: pipeline(
+                device,
+                &lenses.layout,
+                &shader,
+                "sky_vs",
+                "sky_fs",
+                Some(w::CompareFunction::Equal),
+            ),
+            lenses,
+            snapshot: image(device, size),
+            fallback: image(device, w::Extent3d::default()),
+            panorama: None,
+            sampler: device.create_sampler(&w::SamplerDescriptor {
+                mag_filter: w::FilterMode::Linear,
+                min_filter: w::FilterMode::Linear,
+                ..Default::default()
+            }),
+            #[cfg(feature = "caustics")]
+            splat: {
+                let module = device.create_shader_module(w::include_wgsl!(concat!(
+                    env!("OUT_DIR"),
+                    "/photons.wgsl"
+                )));
+                pipeline(
+                    device,
+                    &photons.layout,
+                    &module,
+                    "photon_vs",
+                    "photon_fs",
+                    None,
+                )
+            },
+            #[cfg(feature = "caustics")]
+            photons,
+            #[cfg(feature = "caustics")]
+            depth: None,
+        }
+    }
+    pub fn encode(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        frame: &Frame,
+        input: Inputs<'_>,
+    ) {
+        let size = input.color.texture().size();
+        if self.snapshot.texture().size() != size {
+            self.snapshot = image(device, size);
+            self.lenses.group = None;
+        }
+        if self.panorama.as_ref() != input.panorama {
+            self.panorama = input.panorama.cloned();
+            self.lenses.group = None;
+        }
+        queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(frame));
+        self.lenses
+            .upload(device, queue, bytemuck::cast_slice(input.lenses));
+        let entry = |binding, resource| w::BindGroupEntry { binding, resource };
+        let group = self.lenses.group.get_or_insert_with(|| {
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("dielectric lenses"),
+                layout: &self.lenses.layout,
+                entries: &[
+                    entry(0, self.frame.as_entire_binding()),
+                    entry(1, self.lenses.data.as_entire_binding()),
+                    entry(
+                        2,
+                        w::BindingResource::TextureView(
+                            self.panorama.as_ref().unwrap_or(&self.fallback),
+                        ),
+                    ),
+                    entry(3, w::BindingResource::Sampler(&self.sampler)),
+                    entry(4, w::BindingResource::TextureView(&self.snapshot)),
+                ],
+            })
+        });
+        if input.panorama.is_some() {
+            draw(encoder, input.color, Some(input.depth), &self.sky, group, 1);
+        }
+        #[cfg(feature = "caustics")]
+        if !input.photons.is_empty() {
+            self.photons
+                .upload(device, queue, bytemuck::cast_slice(input.photons));
+            if self.depth.as_ref() != Some(input.depth) {
+                self.depth = Some(input.depth.clone());
+                self.photons.group = None;
+            }
+            let group = self.photons.group.get_or_insert_with(|| {
+                device.create_bind_group(&w::BindGroupDescriptor {
+                    label: Some("sun caustics"),
+                    layout: &self.photons.layout,
+                    entries: &[
+                        entry(0, self.frame.as_entire_binding()),
+                        entry(1, self.photons.data.as_entire_binding()),
+                        entry(2, w::BindingResource::TextureView(input.depth)),
+                    ],
+                })
+            });
+            draw(
+                encoder,
+                input.color,
+                None,
+                &self.splat,
+                group,
+                input.photons.len() as u32,
+            );
+        }
+        if !input.lenses.is_empty() {
+            encoder.copy_texture_to_texture(
+                input.color.texture().as_image_copy(),
+                self.snapshot.texture().as_image_copy(),
+                size,
+            );
+            draw(
+                encoder,
+                input.color,
+                Some(input.depth),
+                &self.surface,
+                group,
+                input.lenses.len() as u32,
+            );
+        }
+    }
+}

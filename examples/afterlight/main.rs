@@ -28,6 +28,7 @@ use vela::{
     winit::keyboard::KeyCode,
 };
 
+const TITLE: &str = "Vela / Afterlight   ·   Magnetic bubble chamber";
 const SIZE: [u32; 2] = [1600, 900];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

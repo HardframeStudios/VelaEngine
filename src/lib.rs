@@ -5,6 +5,8 @@
 pub use glam;
 #[cfg(feature = "animation")]
 pub use vela_animation as animation;
+#[cfg(feature = "transmission")]
+pub use vela_optics as optics;
 #[cfg(feature = "collision")]
 pub mod collision;
 pub use vela_shader;
@@ -67,6 +69,8 @@ pub mod prelude {
         FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,
         LocalFogVolume, PhaseModel, WeatherZone, WeatherZoneShape,
     };
+    #[cfg(feature = "transmission")]
+    pub use crate::optics::Dielectric;
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
     #[cfg(feature = "pbr")]

@@ -29,7 +29,7 @@ impl Session {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
-                    .with_title("Vela / Afterlight   ·   Magnetic bubble chamber")
+                    .with_title(super::TITLE)
                     .with_inner_size(PhysicalSize::new(SIZE[0], SIZE[1])),
             )?,
         );

@@ -20,6 +20,16 @@ use crate::{
 use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
 use wgpu as w;
 
+/// World-to-unit spheres in light space; last column carries optical depth
+/// per local radius and interface transmission. Only affects directional light.
+#[cfg(feature = "transmission-shadows")]
+#[repr(C)]
+#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct OpticalShadows {
+    pub count: [u32; 4],
+    pub casters: [[[f32; 4]; 4]; 16],
+}
+
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
@@ -36,6 +46,8 @@ pub struct LitRenderer {
     pub blend_pipeline: w::RenderPipeline,
     pub linear_sampler: w::Sampler,
     pub lit_uniform: w::Buffer,
+    #[cfg(feature = "transmission-shadows")]
+    pub optical_shadows: OpticalShadows,
     /// Set to `Some(Occlusion::new(&device))` to cull the draw candidates of the
     /// main stream against the depth pyramid. Needs the HDR prepass stage.
     pub occlusion: Option<Occlusion>,
@@ -623,6 +635,8 @@ impl LitRenderer {
             shadow_sampler,
             linear_sampler,
             lit_uniform,
+            #[cfg(feature = "transmission-shadows")]
+            optical_shadows: OpticalShadows::default(),
             occlusion: None,
             culler,
             supports_gpu_cull,

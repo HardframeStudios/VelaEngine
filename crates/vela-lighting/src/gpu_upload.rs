@@ -175,6 +175,8 @@ impl LitRenderer {
         };
 
         let lit = LitFrameUniform {
+            #[cfg(feature = "transmission-shadows")]
+            shadows: self.optical_shadows,
             #[cfg(feature = "ssr")]
             ssr: [
                 s.ssr.distance,
@@ -357,7 +359,7 @@ impl LitRenderer {
             };
             queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));
             let edge_aa = u32::from(self.vis_resolve.edge_aa);
-            #[cfg(feature = "hdr-transparency")]
+            #[cfg(any(feature = "hdr-transparency", feature = "transmission"))]
             let edge_aa =
                 if s.hdr.linear_output && s.hdr.edge_aa && s.debug_view == crate::DebugView::Lit {
                     2

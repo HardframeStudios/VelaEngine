@@ -37,6 +37,16 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub const LIGHTING_SWITCHES: &[Switch] = &[
     ("VELA_SSR", cfg!(feature = "ssr"), None),
+    (
+        "VELA_LATE_HDR",
+        cfg!(any(feature = "hdr-transparency", feature = "transmission")),
+        None,
+    ),
+    (
+        "VELA_COLORED_SHADOWS",
+        cfg!(feature = "transmission-shadows"),
+        None,
+    ),
     ("VELA_IBL", cfg!(feature = "ibl"), None),
     ("VELA_MATERIALS", cfg!(feature = "advanced-lighting"), None),
     ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),
@@ -60,7 +70,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 4] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 5] = [
+    ("photons", cfg!(feature = "caustics")),
     ("scene_textured", cfg!(feature = "textures")),
     ("scene_pbr", cfg!(feature = "pbr")),
     ("skinning", cfg!(feature = "gpu-skinning")),
@@ -290,6 +301,25 @@ pub type ShaderSet = (&'static str, Vec<ShaderContract>, &'static [Switch]);
 pub fn shader_sets() -> Vec<ShaderSet> {
     vec![
         ("src/shaders", shader::all_root_contracts(), ROOT_SWITCHES),
+        #[cfg(feature = "transmission")]
+        (
+            "crates/vela-optics/src/shaders",
+            vec![
+                vela::optics::contracts::optics(),
+                #[cfg(feature = "caustics")]
+                vela::optics::contracts::photons(),
+            ],
+            &[
+                (
+                    "VELA_ROUGH_TRANSMISSION",
+                    cfg!(feature = "rough-transmission"),
+                    None,
+                ),
+                ("VELA_DISPERSION", cfg!(feature = "dispersion"), None),
+                ("VELA_FILM", cfg!(feature = "iridescence"), None),
+                ("VELA_SCATTER", cfg!(feature = "volume-scattering"), None),
+            ],
+        ),
         #[cfg(any(feature = "csm", feature = "hdr"))]
         (
             "crates/vela-lighting/src/shaders",
@@ -371,8 +401,7 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     .map(|(_, switch)| **switch)
                     .collect();
                 let has = |needed: &str| chosen.iter().any(|(symbol, ..)| *symbol == needed);
-                // A dependency counts only where the shader can see it: tonemap.glsl tests
-                // VELA_BLEND and not VELA_MATERIALS.
+                // A dependency counts only where the shader can see it.
                 let met = |needed: &str| !tested.contains(needed) || has(needed);
                 if !chosen.iter().all(|(.., needs)| needs.is_none_or(met)) {
                     continue;

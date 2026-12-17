@@ -2109,6 +2109,7 @@ dependencies = [
  "vela-animation",
  "vela-devtools",
  "vela-lighting",
+ "vela-optics",
  "vela-post",
  "vela-shader",
  "vela-texture",
@@ -2165,6 +2166,16 @@ dependencies = [
  "bytemuck",
  "glam",
  "vela-ibl",
+ "vela-shader",
+ "wgpu",
+]
+
+[[package]]
+name = "vela-optics"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
  "vela-shader",
  "wgpu",
 ]

@@ -54,6 +54,10 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     vec4 ssr;       // distance, thickness, roughness cutoff, strength
     vec4 ssr_range; // near, far, steps, unused
 #endif
+#ifdef VELA_COLORED_SHADOWS
+    uvec4 lens_count;
+    mat4 casters[16];
+#endif
 } frame;
 struct GpuLocalLight {
     vec4 world_pos_radius;
@@ -674,6 +678,7 @@ vec3 sky_radiance(vec3 ray_dir) {
     return sky;
 }
 
+#include "transmission_shadows.glsl"
 // All lighting of one surface point: sun with cascaded and contact shadows,
 // clustered local lights, ambient with occlusion, and the debug views.
 struct Lighting {
@@ -725,8 +730,12 @@ Lighting shade(Surface i, vec4 reflection) {
     if (i.base.w == FOLIAGE) {
         sun_brdf.diffuse += transmitted_sun(albedo, n, v);
     }
-    vec3 direct_diff = sun_brdf.diffuse * frame.radiance.rgb * sun_vis;
-    vec3 direct_spec = sun_brdf.specular * frame.radiance.rgb * sun_vis;
+    vec3 sunlight = frame.radiance.rgb * sun_vis;
+#ifdef VELA_COLORED_SHADOWS
+    sunlight *= lens_shadow(i.p);
+#endif
+    vec3 direct_diff = sun_brdf.diffuse * sunlight;
+    vec3 direct_spec = sun_brdf.specular * sunlight;
 
     uint cell_light_count = 0u;
     if ((frame.flags.x & STAGE_CLUSTERED_LIGHTS) != 0u && frame.grid_dims.x > 0u) {

@@ -92,7 +92,10 @@ pub fn forward_lit_contract() -> ShaderContract {
             0,
             "frame",
             StageMask::VERTEX_FRAGMENT,
-            Some(if cfg!(feature = "ssr") { 992 } else { 960 }),
+            Some(
+                960 + 32 * u64::from(cfg!(feature = "ssr"))
+                    + 1040 * u64::from(cfg!(feature = "transmission-shadows")),
+            ),
         )
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
         .comparison_sampler(0, 2, "shadow_sampler", StageMask::FRAGMENT)

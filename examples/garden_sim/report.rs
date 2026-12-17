@@ -637,6 +637,18 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
+    if let Some(o) = root.get("optics") {
+        let _ = writeln!(
+            out,
+            "## Optics — spectral orrery\n\n{} lenses, {} photons. Mean frame time (ms): {} without optics, {} with optics. Photon generation (µs): {} scalar, {} SIMD.\n",
+            o["lenses"],
+            o["photons"],
+            opt_f(o.get("baseline_ms"), 3),
+            opt_f(o.get("optics_ms"), 3),
+            opt_f(o.get("scalar_us"), 2),
+            opt_f(o.get("simd_us"), 2)
+        );
+    }
     if let Some(garden) = root.get("garden") {
         render_garden_md(&mut out, garden);
     }

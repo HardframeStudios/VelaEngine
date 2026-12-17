@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -86,6 +86,14 @@ ibl = ["hdr", "vela-lighting/ibl"]
 advanced-lighting = ["hdr", "pbr", "vela-lighting/materials"]
 textured-geometry = ["advanced-lighting", "vela-lighting/textured-geometry"]
 hdr-transparency = ["advanced-lighting", "vela-lighting/hdr-transparency"]
+transmission = ["gpu", "hdr", "dep:vela-optics", "vela-lighting/transmission"]
+rough-transmission = ["transmission", "vela-optics/rough-transmission"]
+dispersion = ["transmission", "vela-optics/dispersion"]
+iridescence = ["transmission", "vela-optics/iridescence"]
+volume-scattering = ["transmission", "vela-optics/scattering"]
+transmission-shadows = ["transmission", "vela-lighting/transmission-shadows"]
+caustics = ["transmission-shadows", "vela-optics/caustics"]
+optics = ["rough-transmission", "dispersion", "iridescence", "volume-scattering", "caustics"]
 showcase = ["texture-rgba8", "textured-geometry", "ibl", "hdr-transparency"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
@@ -97,6 +105,7 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-optics = { path = "crates/vela-optics", optional = true }
 vela-animation = { path = "crates/vela-animation", optional = true, default-features = false }
 vela-texture = { path = "crates/vela-texture", optional = true }
 vela-post = { path = "crates/vela-post", optional = true }
@@ -125,6 +134,10 @@ naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "w
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 winit = { version = "0.30.13", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[[example]]
+name = "optics"
+required-features = ["devtools", "optics", "post"]
 
 [[example]]
 name = "animation"

@@ -173,6 +173,8 @@ pub struct LitFrameUniform {
     pub ssr: [f32; 4],
     #[cfg(feature = "ssr")]
     pub ssr_range: [f32; 4],
+    #[cfg(feature = "transmission-shadows")]
+    pub shadows: crate::gpu::OpticalShadows,
 }
 
 #[repr(C)]

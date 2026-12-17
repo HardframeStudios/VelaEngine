@@ -58,6 +58,14 @@ fn compile(
         (cfg!(feature = "buckets"), "VELA_BUCKETS"),
         (cfg!(feature = "textured-geometry"), "VELA_DAG_UVS"),
         (cfg!(feature = "hdr-transparency"), "VELA_BLEND"),
+        (
+            cfg!(any(feature = "hdr-transparency", feature = "transmission")),
+            "VELA_LATE_HDR",
+        ),
+        (
+            cfg!(feature = "transmission-shadows"),
+            "VELA_COLORED_SHADOWS",
+        ),
     ];
     for (enabled, symbol) in defines {
         if enabled {

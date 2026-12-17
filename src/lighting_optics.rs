@@ -1,0 +1,192 @@
+//! Scene bridge for `Dielectric` components. Only the captured high-level
+//! renderer owns scene components; the low-level pass is also usable directly.
+use super::{DebugView, Light, LightingPipeline, LightingSettings, RenderList, STAGE_HDR, w};
+#[cfg(feature = "caustics")]
+use crate::optics::photons::{Photon, Receiver};
+use crate::{
+    optics::{Dielectric, GpuLens, Lens, gpu},
+    scene::Scene,
+};
+
+pub struct SceneOptics {
+    pub enabled: bool,
+    /// Optional linear equirectangular sky shared by background and reflection.
+    pub panorama: Option<w::TextureView>,
+    pub gain: f32,
+    /// World-space distance to sample along the refracted exit ray.
+    pub probe_distance: f32,
+    #[cfg(feature = "caustics")]
+    pub receiver: Option<Receiver>,
+    #[cfg(feature = "caustics")]
+    pub photons: Vec<Photon>,
+    pub lenses: Vec<Lens>,
+    pub visible: Vec<GpuLens>,
+    pub renderer: Option<gpu::Renderer>,
+    pub active: bool,
+    pub tonemap: bool,
+}
+impl Default for SceneOptics {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            panorama: None,
+            gain: 1.,
+            probe_distance: 5.,
+            #[cfg(feature = "caustics")]
+            receiver: None,
+            #[cfg(feature = "caustics")]
+            photons: Vec::with_capacity(0),
+            lenses: Vec::with_capacity(0),
+            visible: Vec::with_capacity(0),
+            renderer: None,
+            active: false,
+            tonemap: false,
+        }
+    }
+}
+impl LightingPipeline {
+    pub fn prepare_optics(
+        &mut self,
+        scene: &Scene,
+        mut settings: LightingSettings,
+        _light: Light,
+    ) -> LightingSettings {
+        let state = &mut self.optics;
+        state.lenses.clear();
+        state.visible.clear();
+        #[cfg(feature = "caustics")]
+        state.photons.clear();
+        #[cfg(feature = "transmission-shadows")]
+        {
+            self.renderer.optical_shadows.count[0] = 0;
+        }
+        let lit = settings.hdr.enabled
+            && settings.stage_enabled(STAGE_HDR)
+            && settings.debug_view == DebugView::Lit;
+        if lit && state.enabled {
+            let nodes = scene.iter::<Dielectric>();
+            if let Some(store) = scene.components.get::<Dielectric>() {
+                state.lenses.reserve(store.values.len());
+            }
+            state.lenses.extend(
+                nodes.filter_map(|(id, material)| {
+                    Lens::new(*scene.slot_visible_world(id)?, *material)
+                }),
+            );
+            #[cfg(feature = "transmission-shadows")]
+            if !state.lenses.is_empty() {
+                let sun = _light.direction;
+                let shadows = &mut self.renderer.optical_shadows;
+                for (slot, lens) in shadows
+                    .casters
+                    .iter_mut()
+                    .zip(state.lenses.iter().filter(|l| l.material.casts_shadow))
+                {
+                    let redirect = 0.;
+                    #[cfg(feature = "caustics")]
+                    let redirect = if state.receiver.is_some() && sun.y > 0. {
+                        lens.material.focus.clamp(0., 1.)
+                    } else {
+                        redirect
+                    };
+                    *slot = lens.shadow(sun, redirect);
+                    shadows.count[0] += 1;
+                }
+            }
+        }
+        state.active = lit && (!state.lenses.is_empty() || state.panorama.is_some());
+        state.tonemap = state.active && !settings.hdr.linear_output;
+        settings.hdr.linear_output |= state.active;
+        settings
+    }
+    pub fn draw_optics(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        view: &RenderList,
+        light: Light,
+    ) {
+        let state = &mut self.optics;
+        if !state.active {
+            return;
+        }
+        let screen = &self.renderer.screen;
+        let device = &self.renderer.device;
+        let clip = view.view_projection();
+        state.visible.reserve(state.lenses.len());
+        state
+            .visible
+            .extend(state.lenses.iter().filter_map(|lens| lens.gpu(clip)));
+        #[cfg(feature = "caustics")]
+        if let Some(receiver) = state.receiver
+            && light.radiance.max_element() > 0.
+            && light.direction.y > 0.
+        {
+            let casters = state
+                .lenses
+                .iter()
+                .filter(|l| l.material.casts_shadow)
+                .take(self.renderer.optical_shadows.casters.len())
+                .filter(|l| l.material.focus > 0.);
+            state
+                .photons
+                .reserve(casters.clone().count() * receiver.diameter().pow(2));
+            for lens in casters {
+                receiver.trace::<glam::Vec4>(*lens, light.direction, &mut state.photons);
+            }
+        }
+        #[cfg(feature = "caustics")]
+        let height = state.receiver.map_or(0., |r| r.y);
+        #[cfg(not(feature = "caustics"))]
+        let height = 0.;
+        let frame = gpu::Frame {
+            clip: clip.to_cols_array_2d(),
+            unproject: clip.inverse().to_cols_array_2d(),
+            sun: light
+                .direction
+                .extend(if state.panorama.is_some() {
+                    state.gain
+                } else {
+                    0.
+                })
+                .to_array(),
+            energy: light.radiance.extend(0.).to_array(),
+            sky: light.sky.extend(0.).to_array(),
+            ground: light.ground.extend(0.).to_array(),
+            config: [
+                1. / screen.width as f32,
+                1. / screen.height as f32,
+                state.probe_distance.max(0.),
+                height,
+            ],
+        };
+        let renderer = state
+            .renderer
+            .get_or_insert_with(|| gpu::Renderer::new(device, screen.hdr_texture.size()));
+        renderer.encode(
+            device,
+            queue,
+            encoder,
+            &frame,
+            gpu::Inputs {
+                color: &screen.hdr_view,
+                depth: &screen.depth_view,
+                panorama: state.panorama.as_ref(),
+                lenses: &state.visible,
+                #[cfg(feature = "caustics")]
+                photons: &state.photons,
+            },
+        );
+    }
+    pub fn finish_optics(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        if !self.optics.active {
+            return;
+        }
+        if self.optics.tonemap {
+            self.renderer.encode_tonemap(encoder, target);
+        }
+        if let Some(timers) = &mut self.renderer.timers {
+            timers.finish(encoder);
+        }
+    }
+}

@@ -37,7 +37,7 @@ layout(location = 0) out vec4 o_color;
 
 vec3 sample_color(vec2 uv) {
     vec3 c = textureLod(sampler2D(hdr_tex, linear_sampler), uv, 0.0).rgb;
-#ifdef VELA_BLEND
+#ifdef VELA_LATE_HDR
     // A late transparent composite leaves raw HDR instead of display color.
     if (r.edge_aa == 2u) { return tonemap(c * r.exposure); }
 #endif

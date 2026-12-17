@@ -55,6 +55,10 @@ impl Decoder {
             .probe(&Hint::new(), input, Default::default(), Default::default())
             .map_err(io::Error::other)?;
         let (track, codec, link) = Self::select_track(format.as_ref())?;
+        #[cfg(feature = "opus")]
+        let pages = (format.format_info().format
+            == symphonia::core::formats::well_known::FORMAT_ID_OGG)
+            .then_some(pages);
         let mut decoder = Self {
             track,
             link,
@@ -100,9 +104,9 @@ impl Decoder {
                 pre_skip,
                 #[cfg(feature = "opus")]
                 clock: Some(ogg::Clock::default()),
-                remaining: track
-                    .num_frames
-                    .map(|end| end.saturating_sub(pre_skip as u64)),
+                // A nonzero initial granule offset is not playable PCM.
+                // Only the final page delta supplies a length (§4.5).
+                remaining: None,
             }
         } else {
             Link::default()
@@ -161,9 +165,14 @@ impl Decoder {
                 self.packet
                     .extend_from_slice(self.scratch.as_chunks::<2>().0);
             }
-            // Some decoders return the full block (notably Opus); others
-            // already honor Ogg pre-skip and end padding. Never trim twice.
-            if self.packet.len() as u64 == packet.block_dur().get()
+            // Opus returns full packets. Use header pre-skip and the page
+            // clock exclusively, even when a mapper estimate happens to fit.
+            #[cfg(feature = "opus")]
+            let page_timed = self.link.clock.is_some();
+            #[cfg(not(feature = "opus"))]
+            let page_timed = false;
+            if !page_timed
+                && self.packet.len() as u64 == packet.block_dur().get()
                 && packet.dur != packet.block_dur()
             {
                 let start = packet.trim_start.get() as usize;
@@ -176,12 +185,8 @@ impl Decoder {
                 self.packet.truncate(len);
             }
             if self.link.pre_skip > 0 {
-                let delay = self
-                    .link
-                    .pre_skip
-                    .saturating_sub(packet.trim_start.get() as usize);
-                let skip = delay.min(self.packet.len());
-                self.link.pre_skip = delay - skip;
+                let skip = self.link.pre_skip.min(self.packet.len());
+                self.link.pre_skip -= skip;
                 self.packet.drain(..skip);
             }
             if let Some(left) = &mut self.link.remaining {
@@ -204,6 +209,11 @@ impl Decoder {
         }
         Ok(Clip::new(self.rate, frames))
     }
+    /// On a full ring, wait at most an eighth of the queued playback time.
+    /// Leave the callback free of locks, wakeups and other scheduler calls.
+    pub fn retry_delay(output_rate: u32, capacity: usize) -> Duration {
+        Duration::from_secs_f64((capacity as f64 / (8. * f64::from(output_rate.max(1)))).min(0.001))
+    }
     pub fn stream(
         mut self,
         output_rate: u32,
@@ -216,6 +226,7 @@ impl Decoder {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let (mut tx, music) = Music::channel(capacity);
+        let retry = Self::retry_delay(output_rate, capacity);
         let worker = thread::Builder::new()
             .name("vela-music".into())
             .spawn(move || {
@@ -260,7 +271,7 @@ impl Decoder {
                             if tx.is_abandoned() {
                                 return Ok(());
                             }
-                            thread::park_timeout(Duration::from_millis(1));
+                            thread::park_timeout(retry);
                         }
                         phase += u64::from(self.rate);
                     }

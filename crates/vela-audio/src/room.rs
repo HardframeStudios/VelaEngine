@@ -53,8 +53,10 @@ pub struct Room {
     pub previous: Vec<f32>,
     /// Solid cells contain their normal-incidence energy absorption [0,1].
     pub walls: Vec<Option<f32>>,
+    /// Air degree in the discrete Laplacian, not a rounded pressure gain.
     pub center: Vec<f32>,
     pub neighbor: Vec<f32>,
+    /// Fraction of the previous pressure increment retained after wall loss.
     pub memory: Vec<f32>,
     pub panels: Vec<PanelLink>,
 }
@@ -118,9 +120,9 @@ impl Room {
                     air += 1.;
                 }
             }
-            self.center[i] = (2. - air * lambda) / (1. + loss);
+            self.center[i] = air;
             self.neighbor[i] = lambda / (1. + loss);
-            self.memory[i] = (loss - 1.) / (1. + loss);
+            self.memory[i] = (1. - loss) / (1. + loss);
         }
     }
     /// Like `prepare`, but couple opposite air faces across straight runs of
@@ -197,7 +199,11 @@ impl Room {
         let now = &p[w..end];
         for (i, value) in dst.iter_mut().enumerate() {
             let neighbors = (left[i] + right[i]) + (up[i] + down[i]);
-            *value = center[i] * now[i] + neighbor[i] * neighbors + memory[i] * *value;
+            // Subtract before weighting: both differences vanish for a
+            // static uniform field, independently of rounded loss factors.
+            let laplacian = neighbors - center[i] * now[i];
+            let velocity = now[i] - *value;
+            *value = now[i] + (memory[i] * velocity + neighbor[i] * laplacian);
         }
         // Equal and opposite flux from the pressure-driven panel acceleration.
         // Keep the sparse pass separate from the vectorized air stencil.
@@ -217,5 +223,10 @@ impl Room {
 /// Zero-mean Ricker wavelet, peak at t = 1.5 / frequency.
 pub fn pulse(time: f32, frequency: f32) -> f32 {
     let t = std::f32::consts::PI * (time * frequency - 1.5);
+    // Beyond this support the wavelet is smaller than the least f32
+    // subnormal. Reject overflow before squaring or evaluating the tail.
+    if !(-11.0..=11.0).contains(&t) {
+        return 0.;
+    }
     (1. - 2. * t * t) * (-t * t).exp()
 }

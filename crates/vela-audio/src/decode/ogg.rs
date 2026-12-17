@@ -1,4 +1,4 @@
-//! Forward-only Ogg timing. The demuxer does not expose page boundaries and
+//! Single-pass Ogg timing. The demuxer does not expose page boundaries and
 //! can undercount Opus code-3 packets with 32–48 frames. Observe the lacing
 //! table and granule on the existing read, without buffering audio or seeking.
 //! Both ends run on the decoder thread, never in the render callback.
@@ -9,7 +9,7 @@ use std::{
 };
 use symphonia::core::{
     checksum::Crc32,
-    io::{MediaSource, Monitor, ReadOnlySource},
+    io::{MediaSource, Monitor},
 };
 
 pub struct Page {
@@ -54,13 +54,10 @@ pub struct Observer {
     pub used: usize,
     pub body_left: usize,
     pub crc: Crc32,
-    pub passthrough: bool,
+    pub ogg: bool,
 }
 impl Observer {
-    pub fn attach(source: Box<dyn MediaSource>) -> (Box<dyn MediaSource>, Option<Pages>) {
-        if source.is_seekable() && source.byte_len().is_some() {
-            return (source, None);
-        }
+    pub fn attach(source: Box<dyn MediaSource>) -> (Box<dyn MediaSource>, Pages) {
         let pages = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
         let reader = Self {
             source,
@@ -69,13 +66,30 @@ impl Observer {
             used: 0,
             body_left: 0,
             crc: Crc32::new(0),
-            passthrough: false,
+            ogg: false,
         };
-        (Box::new(ReadOnlySource::new(reader)), Some(pages))
+        (Box::new(reader), pages)
     }
     pub fn observe(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() && !self.passthrough {
+        const CAPTURE: &[u8; 5] = b"OggS\0";
+        while !bytes.is_empty() {
             if self.body_left == 0 {
+                // Match the demuxer's resynchronization after leading data.
+                // A capture pattern can straddle any number of short reads.
+                if self.used < CAPTURE.len() {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    if byte == CAPTURE[self.used] {
+                        self.used += 1;
+                    } else {
+                        self.used = usize::from(byte == CAPTURE[0]);
+                    }
+                    if self.used == CAPTURE.len() {
+                        self.header[..CAPTURE.len()].copy_from_slice(CAPTURE);
+                        self.ogg = true;
+                    }
+                    continue;
+                }
                 let end = if self.used < 27 {
                     27
                 } else {
@@ -87,10 +101,6 @@ impl Observer {
                 bytes = &bytes[n..];
                 if self.used < 27 {
                     continue;
-                }
-                if !self.header.starts_with(b"OggS\0") {
-                    self.passthrough = true;
-                    break;
                 }
                 if self.used < 27 + usize::from(self.header[26]) {
                     continue;
@@ -150,7 +160,36 @@ impl Observer {
 impl Read for Observer {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.source.read(buf)?;
-        self.observe(&buf[..n])?;
+        // Non-Ogg decoders drop their queue after probing.
+        if Arc::strong_count(&self.pages) > 1 {
+            self.observe(&buf[..n])?;
+        }
         Ok(n)
+    }
+}
+impl io::Seek for Observer {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let offset = self.source.seek(pos)?;
+        self.used = 0;
+        self.body_left = 0;
+        self.pages
+            .lock()
+            .map_err(|_| io::ErrorKind::InvalidData)?
+            .clear();
+        Ok(offset)
+    }
+}
+impl MediaSource for Observer {
+    fn is_seekable(&self) -> bool {
+        self.source.is_seekable()
+    }
+    fn byte_len(&self) -> Option<u64> {
+        // Disable the Ogg demuxer's speculative end scan: observing those
+        // pages twice would put the clock ahead of the decoded packets.
+        if self.ogg && Arc::strong_count(&self.pages) > 1 {
+            None
+        } else {
+            self.source.byte_len()
+        }
     }
 }

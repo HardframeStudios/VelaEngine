@@ -8,9 +8,19 @@ use crate::{Frame, resample::Sinc};
 use glam::Vec3;
 use std::sync::{Arc, Weak};
 
+/// How the measured directions cover listener space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// Use each measured ear pair as recorded, including negative X.
+    FullSphere,
+    /// Reflect negative X onto the right hemisphere and exchange ears.
+    MirroredRight,
+}
+
 pub struct Bank {
     pub rate: u32,
     pub taps: usize,
+    pub coverage: Coverage,
     pub directions: Vec<Vec3>,
     pub impulses: Vec<Frame>,
 }
@@ -43,6 +53,7 @@ impl Bank {
         Arc::new(Self {
             rate,
             taps,
+            coverage: Coverage::MirroredRight,
             directions,
             impulses,
         })
@@ -54,11 +65,13 @@ impl Bank {
             && self.directions.len().checked_mul(self.taps) == Some(self.impulses.len())
     }
     pub fn nearest(&self, dir: Vec3) -> Measurement {
-        let mirrored = dir.x < 0.;
-        let axis = if dir == Vec3::ZERO {
+        let mirrored = self.coverage == Coverage::MirroredRight && dir.x < 0.;
+        let axis = if mirrored {
+            dir.with_x(-dir.x)
+        } else if dir == Vec3::ZERO {
             Vec3::NEG_Z
         } else {
-            dir.with_x(dir.x.abs())
+            dir
         };
         let mut best = f32::NEG_INFINITY;
         let mut offset = 0;

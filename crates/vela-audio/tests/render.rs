@@ -144,6 +144,12 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
         ]
     });
     assert_eq!(SHARED.lookahead(1.), TAPS / 2);
+    for wrap in [false, true] {
+        assert_eq!(SHARED.wide.sample(&[], 0., 2., wrap), [0.; 2]);
+        assert_eq!(SHARED.wide.sample(&wave, f64::NAN, 2., wrap), [0.; 2]);
+        let wide = SHARED.prepare(2., &mut scratch);
+        assert_eq!(Sinc::sample_prepared(wide, &[], 0., wrap), [0.; 2]);
+    }
     for step in [0.81, 1., 1.025, 1.27, 1.625, 2., 3.42] {
         let phases = SHARED.prepare(step, &mut scratch);
         for i in 0..128 {
@@ -163,6 +169,9 @@ fn decimation_rejects_aliases_and_preserves_passband() -> std::io::Result<()> {
         (192000, 8000, 8000),
         (96000, 16000, 10000),
         (48000, 16000, 10000),
+        (48000, 44100, 23000),
+        (48000, 32000, 17000),
+        (48000, 24000, 13000),
     ] {
         let input = (0..source / 10)
             .map(|i| {
@@ -243,6 +252,40 @@ fn loop_finish_and_restart() {
     assert!(!mix.voices[1].playing);
     assert_eq!(mix.voices[1].cursor, 1.);
     assert_eq!(mix.voices[1].phase_ticks, 48000.);
+}
+
+#[test]
+fn invalid_gain_is_local_and_never_enters_automation() {
+    let mut mix = Mixer::new(48000, 2);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[0.25; 512])));
+    mix.voices.push(Voice::new(Clip::mono(48000, &[0.5; 512])));
+    let mut block = [[0.; 2]; 128];
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let cursor = mix.voices[0].cursor;
+        mix.voices[0].gain = invalid;
+        mix.render(&mut block[..1]);
+        assert_eq!(block[0], [0.5; 2]);
+        assert_eq!(mix.voices[0].cursor, cursor);
+        mix.voices[0].gain = 1.;
+        mix.render(&mut block);
+        assert_eq!(block, [[0.75; 2]; 128]);
+    }
+}
+
+#[test]
+fn opposing_extreme_gains_cross_zero_without_overflow() {
+    let mut mix = Mixer::new(48000, 1);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[1.; 130])));
+    mix.voices[0].gain = f32::MAX;
+    mix.render(&mut [[0.; 2]]);
+    mix.voices[0].gain = -f32::MAX;
+    let mut output = [[0.; 2]; 129];
+    mix.render(&mut output);
+    assert!(output.as_flattened().iter().all(|s| s.is_finite()));
+    assert!(output[0][0] > 0.);
+    assert_eq!(output[63], [0.; 2]);
+    assert_eq!(output[127], [-f32::MAX; 2]);
+    assert_eq!(output[128], output[127]);
 }
 
 #[test]
@@ -416,6 +459,24 @@ fn finite_extreme_positions_preserve_direction_and_mix() {
 
 #[cfg(feature = "hrtf")]
 #[test]
+fn full_sphere_keeps_independent_left_and_right_measurements() {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Coverage};
+    let mut bank = Bank {
+        rate: 48000,
+        taps: 1,
+        coverage: Coverage::FullSphere,
+        directions: vec![Vec3::X, Vec3::NEG_X],
+        impulses: vec![[1., 2.], [3., 4.]],
+    };
+    assert_eq!(bank.convolve(bank.nearest(Vec3::X), &[1.]), [1., 2.]);
+    assert_eq!(bank.convolve(bank.nearest(Vec3::NEG_X), &[1.]), [3., 4.]);
+    bank.coverage = Coverage::MirroredRight;
+    assert_eq!(bank.convolve(bank.nearest(Vec3::NEG_X), &[1.]), [2., 1.]);
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
 fn bank_changes_rebuild_history_off_thread_or_bypass() -> std::io::Result<()> {
     use glam::Vec3;
     use vela_audio::hrtf::{Bank, Binaural};
@@ -432,6 +493,7 @@ fn bank_changes_rebuild_history_off_thread_or_bypass() -> std::io::Result<()> {
     let malformed = std::sync::Arc::new(Bank {
         rate: 48000,
         taps: usize::MAX,
+        coverage: vela_audio::hrtf::Coverage::FullSphere,
         directions: vec![Vec3::X],
         impulses: vec![[0.; 2]],
     });

@@ -2,6 +2,49 @@
 use vela_audio::room::{Room, panel_energy, pulse};
 
 #[test]
+fn uniform_pressure_is_stationary_with_wall_loss() -> Result<(), &'static str> {
+    for alpha in [0., 0.00000012, 0.001, 0.01, 0.1, 0.2, 1.] {
+        let mut room = Room::new(3, 3, 0.04, 343.).ok_or("room")?;
+        for wall in room.walls.iter_mut().flatten() {
+            *wall = alpha;
+        }
+        room.prepare();
+        room.pressure[4] = 0.75;
+        room.previous[4] = 0.75;
+        for _ in 0..48000 {
+            room.step([1, 1], 0.);
+        }
+        assert_eq!(room.pressure[4], 0.75, "absorption {alpha}");
+        assert_eq!(room.previous, room.pressure);
+    }
+    // Include corners, three-neighbour edges and fully surrounded cells.
+    let mut room = Room::new(7, 6, 0.04, 343.).ok_or("room")?;
+    room.walls[3] = Some(0.001);
+    room.prepare();
+    for (p, wall) in room.pressure.iter_mut().zip(&room.walls) {
+        if wall.is_none() {
+            *p = 0.7;
+        }
+    }
+    room.previous.copy_from_slice(&room.pressure);
+    let initial = room.pressure.clone();
+    for _ in 0..1024 {
+        room.step([3, 2], 0.);
+    }
+    assert_eq!(room.pressure, initial);
+    Ok(())
+}
+
+#[test]
+fn pulse_has_finite_support() {
+    assert_eq!(pulse(1.5, 1.), 1.);
+    for time in [1e20, -1e20, f32::MAX] {
+        assert_eq!(pulse(time, 1.), 0.);
+        assert_eq!(pulse(time, f32::MAX), 0.);
+    }
+}
+
+#[test]
 fn near_rigid_admittance_preserves_small_loss() {
     use vela_audio::room::admittance;
     assert_eq!(admittance(1e-12), 2.5e-13);

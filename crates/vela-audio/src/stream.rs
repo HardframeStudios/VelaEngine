@@ -25,10 +25,11 @@ impl Music {
         self.reader.is_abandoned() && self.reader.is_empty()
     }
     pub fn mix(&mut self, output: &mut [Frame], master: f32) {
-        if self.paused {
+        let volume = master * self.gain;
+        if self.paused || !volume.is_finite() {
             return;
         }
-        let gain = [master * self.gain; 2];
+        let gain = [volume; 2];
         let available = self.reader.slots().min(output.len());
         if available < output.len() && !self.reader.is_abandoned() {
             self.underruns = self.underruns.saturating_add(1);

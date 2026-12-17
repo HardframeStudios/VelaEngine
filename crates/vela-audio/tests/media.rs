@@ -35,6 +35,11 @@ fn starvation_preserves_other_voices_and_resumes() {
     assert!(tx.push([0.5, -0.5]).is_ok());
     assert!(tx.push([0.; 2]).is_err());
     drop(tx);
+    music.gain = f32::NAN;
+    music.mix(&mut block, 0.5);
+    assert_eq!(block, [[1.; 2]; 2]);
+    assert_eq!(music.reader.slots(), 1);
+    music.gain = 1.;
     music.mix(&mut block, 0.5);
     assert_eq!(block, [[1.25, 0.75], [1.; 2]]);
     assert!(music.finished());
@@ -58,6 +63,21 @@ fn stopped_mixer_preserves_queued_and_resident_audio() {
     mix.render(&mut block[..1]);
     assert_eq!(block[0], [1.25; 2]);
     assert_eq!(mix.music[0].reader.slots(), 0);
+}
+
+#[cfg(any(
+    feature = "wav",
+    feature = "opus",
+    feature = "vorbis",
+    feature = "flac"
+))]
+#[test]
+fn full_queue_retry_scales_with_playback_time() {
+    use std::time::Duration;
+    use vela_audio::decode::Decoder;
+    assert_eq!(Decoder::retry_delay(48000, 32), Duration::from_nanos(83333));
+    assert_eq!(Decoder::retry_delay(96000, 32), Duration::from_nanos(41667));
+    assert_eq!(Decoder::retry_delay(48000, 4096), Duration::from_millis(1));
 }
 
 #[cfg(feature = "wav")]
@@ -156,7 +176,7 @@ fn opus_pre_skip_and_padding() -> std::io::Result<()> {
 
 #[cfg(feature = "opus")]
 #[test]
-fn forward_opus_uses_completed_page_granules() -> std::io::Result<()> {
+fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()> {
     use std::io::{Cursor, Error, Read};
     use symphonia::core::{
         checksum::Crc32,
@@ -174,7 +194,11 @@ fn forward_opus_uses_completed_page_granules() -> std::io::Result<()> {
     let forward = |data| Decoder::new(Box::new(ReadOnlySource::new(Fragments(Cursor::new(data)))));
     let aggregate = include_bytes!("aggregate.opus");
     let expected = Decoder::new(Box::new(Cursor::new(aggregate.as_slice())))?.clip()?;
-    assert_eq!(forward(aggregate.to_vec())?.clip()?.frames, expected.frames);
+    assert_eq!(expected.frames.len(), 4800);
+    for prefix in [b"".as_slice(), b"!", b"noiseO"] {
+        let bytes = [prefix, aggregate.as_slice()].concat();
+        assert_eq!(forward(bytes)?.clip()?.frames, expected.frames);
+    }
     let chain = [aggregate.as_slice(), include_bytes!("tone.opus")].concat();
     let (music, worker) = forward(chain)?.stream(48000, 10000)?;
     worker.join().map_err(|_| Error::other("worker"))??;
@@ -215,7 +239,9 @@ fn forward_opus_uses_completed_page_granules() -> std::io::Result<()> {
         &[179, 255, 179],
         &[&packet[255..], packet].concat(),
     );
-    assert_eq!(forward(data)?.clip()?.frames.len(), 3 * 5760 - 120 - 840);
+    let seekable = Decoder::new(Box::new(Cursor::new(data.clone())))?.clip()?;
+    assert_eq!(seekable.frames.len(), 3 * 5760 - 120 - 840);
+    assert_eq!(forward(data)?.clip()?.frames, seekable.frames);
     Ok(())
 }
 

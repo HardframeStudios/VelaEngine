@@ -71,7 +71,12 @@ impl Ramps {
             return target;
         }
         let t = self.gain_left as f32 / Self::FRAMES as f32;
-        std::array::from_fn(|i| target[i] + (self.gain_from[i] - target[i]) * t)
+        // The difference of opposite full-scale endpoints may exceed f32.
+        // Widen only during automation, then round the convex result once.
+        std::array::from_fn(|i| {
+            let end = f64::from(target[i]);
+            (end + (f64::from(self.gain_from[i]) - end) * f64::from(t)) as f32
+        })
     }
 
     pub fn step(&self, target: f64) -> f64 {
@@ -208,6 +213,11 @@ impl Voice {
             return;
         }
         let volume = self.gain * bus.gain;
+        // Invalid controls pause only this voice. Never persist them in a
+        // ramp, or a restored control would still poison the next block.
+        if !volume.is_finite() {
+            return;
+        }
         let ticks = f64::from(self.pitch) * f64::from(self.clip.rate);
         #[cfg(feature = "spatial")]
         let field = self.emitter.map(|emitter| bus.listener.field(emitter));
@@ -237,7 +247,12 @@ impl Voice {
         #[cfg(not(feature = "spatial"))]
         let target = [volume; 2];
         let step = ticks / rate;
-        if !step.is_finite() || step <= 0. || !self.cursor.is_finite() || self.cursor < 0. {
+        if !target.into_iter().all(f32::is_finite)
+            || !step.is_finite()
+            || step <= 0.
+            || !self.cursor.is_finite()
+            || self.cursor < 0.
+        {
             return;
         }
         if let Some(previous) = self.previous.replace((target, ticks)) {
@@ -294,7 +309,7 @@ impl Voice {
             binaural,
         );
     }
-    /// Render a prepared voice. Keep the resampler's 6 KiB stack buffer
+    /// Render a prepared voice. Keep the resampler's phase table
     /// and register spills out of native stereo callbacks.
     #[inline(never)]
     pub fn mix_filtered(

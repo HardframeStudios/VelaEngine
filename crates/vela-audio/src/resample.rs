@@ -2,18 +2,18 @@
 //! banks suppress aliases when pitching up; no transcendental work per tap.
 use crate::Frame;
 use std::f64::consts::PI;
-pub const TAPS: usize = 24;
-pub const PHASES: usize = 64;
-/// The wide filter takes over by 1.75:1. Only cutoffs 16/16 through
-/// 9/16 can participate in the fast path or its transition.
-pub const CUTOFF_STEPS: usize = 16;
-pub const BANKS: usize = 8;
+pub const TAPS: usize = 64;
+pub const PHASES: usize = 32;
+/// The wide filter takes over by 1.75:1. Cover reciprocal rates down
+/// to 18/32, including both sides of the last interpolated interval.
+pub const CUTOFF_STEPS: usize = 32;
+pub const BANKS: usize = 15;
 pub const LEFT: usize = TAPS / 2 - 1;
 pub type Kernel = [f32; TAPS];
 pub type Phases = [Kernel; PHASES + 1];
 
 /// For large reductions, keep the filter width constant in *output* time.
-/// The same scratch space fits 32:1 at full quality. Beyond that the work
+/// The same scratch space fits 44:1 at full quality. Beyond that the work
 /// stays bounded and the transition band widens.
 pub const WIDE_RADIUS: usize = 24;
 pub const MAX_TAPS: usize = TAPS * (PHASES + 1);
@@ -60,6 +60,9 @@ impl Prototype {
         }
     }
     pub fn sample(&self, frames: &[Frame], pos: f64, step: f64, wrap: bool) -> Frame {
+        if !(0.0..frames.len() as f64).contains(&pos) {
+            return [0.; 2];
+        }
         let mut scratch = [0.; MAX_TAPS];
         let kernel = &mut scratch[..self.taps(step)];
         self.fill(kernel, step, pos.fract());
@@ -91,7 +94,15 @@ impl Sinc {
     pub fn new() -> Self {
         let kernels = (0..BANKS * (PHASES + 1))
             .map(|index| {
-                let cutoff = (CUTOFF_STEPS - index / (PHASES + 1)) as f64 / CUTOFF_STEPS as f64;
+                let bank = index / (PHASES + 1);
+                // A sinc's cutoff is its half-amplitude point, not the
+                // stopband. Leave 3.2 Blackman bins before output Nyquist.
+                // Blend from the unfiltered unity bank for small pitch bends.
+                let cutoff = if bank == 0 {
+                    1.
+                } else {
+                    1. - bank as f64 / CUTOFF_STEPS as f64 - 6.4 / TAPS as f64
+                };
                 let phase = (index % (PHASES + 1)) as f64 / PHASES as f64;
                 let taps: [f32; TAPS] = std::array::from_fn(|i| {
                     let x = PI * (i as f64 - LEFT as f64 - phase);
@@ -121,7 +132,7 @@ impl Sinc {
         }
     }
     /// For constant pitch, resolve the low-pass cutoff once per block.
-    /// The caller supplies 6 KiB of scratch, reused across all output frames.
+    /// The caller supplies one phase table of scratch, reused across all output frames.
     pub fn prepare<'a>(&'a self, step: f64, scratch: &'a mut Phases) -> Prepared<'a> {
         if step > 1.5 {
             // Integer decimation visits a single phase. Compute only retained
@@ -165,6 +176,9 @@ impl Sinc {
         pos: f64,
         wrap: bool,
     ) -> Frame {
+        if !(0.0..frames.len() as f64).contains(&pos) {
+            return [0.; 2];
+        }
         let phases = match prepared {
             Prepared::Fast(phases) => phases,
             Prepared::Wide {
@@ -237,6 +251,9 @@ impl Sinc {
     }
     #[cold]
     pub fn edge(kernel: &[f32], frames: &[Frame], center: usize, wrap: bool) -> Frame {
+        if frames.is_empty() {
+            return [0.; 2];
+        }
         let left = kernel.len() / 2 - 1;
         if !wrap {
             // Outside the asset is silence. Clip both slices before the dot.

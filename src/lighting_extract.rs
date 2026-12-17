@@ -206,8 +206,12 @@ pub struct SceneLightingExtractor {
 include!("lighting_shadow_settle.rs");
 
 impl SceneLightingExtractor {
+    /// With every per-frame buffer reserved. `default()` is empty and does not allocate.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            volumetrics: super::volumetrics::VolumetricExtractState::new(),
+            ..Self::default()
+        }
     }
 
     /// Force static shadow cache invalidation (e.g. after bulk world rebuild).

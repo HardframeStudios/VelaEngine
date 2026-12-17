@@ -1,9 +1,16 @@
-//! A single physical-pixel layout drives both HUD drawing and pointer hit tests.
+//! Pointer routing for the shader lab: the `vela::ui` dock (see `hud.rs`)
+//! owns button hit tests, everything else orbits the camera or drags the
+//! split divider. Keys and clicks both end in [`ShaderLab::activate`].
 use crate::{ShaderLab, ViewMode, scene};
-use std::{f32::consts::TAU, fmt::Write};
-use vela::winit::window::CursorIcon;
+use std::f32::consts::TAU;
+use vela::{
+    input::Actions,
+    ui::Ui,
+    winit::{event::MouseButton, keyboard::KeyCode, window::CursorIcon},
+};
 
-#[derive(Clone, Copy, PartialEq)]
+/// Lab commands shared by keyboard shortcuts and dock buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Mode(ViewMode),
     #[cfg(feature = "texture-rgba8")]
@@ -12,7 +19,16 @@ pub enum Action {
     Reset,
 }
 
-#[derive(Clone, Copy)]
+/// Pointer and menu actions fed from window events into `Actions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Click,
+    Previous,
+    Next,
+    Accept,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Drag {
     Orbit,
     Divider,
@@ -22,98 +38,44 @@ pub struct Controls {
     pub pointer: Option<[f32; 2]>,
     pub drag: Option<Drag>,
     pub split: f32,
-    pub telemetry: String,
+    /// Native winit → UI bridge; consumed once per frame by the HUD.
+    pub actions: Actions<Pointer>,
+    /// Bottom mode dock.
+    pub dock: Ui<Action>,
+    /// Planet band selector shown in texture mode.
+    pub maps: Ui<Action>,
+    /// Passive readouts; kept apart so they never clear dock focus.
+    pub panels: Ui<Action>,
+    /// Reused readout strings, formatted in place every frame.
+    pub slots: [String; 12],
 }
 
 impl Default for Controls {
     fn default() -> Self {
+        let mut actions = Actions::default();
+        actions
+            .bind(Pointer::Click, MouseButton::Left)
+            .bind(Pointer::Previous, KeyCode::PageUp)
+            .bind(Pointer::Next, KeyCode::PageDown)
+            .bind(Pointer::Accept, KeyCode::Enter);
+        let themed = crate::hud::hud_kit::ss2::ui::<Action>;
         Self {
             pointer: None,
             drag: None,
             split: 0.5,
-            telemetry: String::with_capacity(96),
+            actions,
+            dock: themed(),
+            maps: themed(),
+            panels: themed(),
+            slots: std::array::from_fn(|_| String::with_capacity(48)),
         }
-    }
-}
-
-pub struct Button {
-    pub action: Action,
-    pub label: &'static str,
-    pub rect: [f32; 4],
-}
-
-impl Button {
-    pub fn contains(&self, [px, py]: [f32; 2]) -> bool {
-        let [x, y, w, h] = self.rect;
-        (x..x + w).contains(&px) && (y..y + h).contains(&py)
     }
 }
 
 impl ShaderLab {
-    pub fn buttons(&self) -> impl Iterator<Item = Button> + use<> {
-        use Action::*;
-        let w = self.offscreen.width as f32;
-        let h = self.offscreen.height as f32;
-        let actions = [
-            #[cfg(any(feature = "texture-rgba8", feature = "ktx2"))]
-            self.renderer_textured
-                .as_ref()
-                .map(|_| (Mode(ViewMode::Textures), "TEXTURES")),
-            #[cfg(all(feature = "pbr", feature = "texture-rgba8"))]
-            Some((Mode(ViewMode::Pbr), "PBR")),
-            Some((Mode(ViewMode::Split), "SPLIT")),
-            Some((Mode(ViewMode::Glsl), "GLSL")),
-            Some((Mode(ViewMode::Tsl), "TSL")),
-            Some((Mode(ViewMode::Diff), "DIFF")),
-            Some((Pause, if self.paused { "PLAY" } else { "PAUSE" })),
-            Some((Reset, "RESET")),
-        ];
-        let count = actions.iter().flatten().count();
-        let columns = if w < 540.0 { count.div_ceil(2) } else { count };
-        let rows = count.div_ceil(columns);
-        let step = ((w - 16.0) / columns as f32).clamp(1.0, 104.0);
-        let dock = actions
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(move |(i, (action, label))| {
-                let row = i / columns;
-                let n = (count - row * columns).min(columns);
-                let x = (w - step * n as f32) * 0.5 + step * (i % columns) as f32;
-                let y = h - 16.0 - 40.0 * (rows - row) as f32;
-                Button {
-                    action,
-                    label,
-                    rect: [x + 2.0, y, step - 4.0, 36.0],
-                }
-            });
-        #[cfg(feature = "texture-rgba8")]
-        let dock = {
-            let show = self.opts.mode == ViewMode::Textures
-                && self.opts.map_file.is_none()
-                && w >= 270.0
-                && h >= 320.0;
-            let palettes = [(0, "STORM"), (3, "FROST"), (4, "EMBER")]
-                .into_iter()
-                .enumerate()
-                .filter_map(move |(i, (layer, label))| {
-                    show.then_some(Button {
-                        action: Palette(layer),
-                        label,
-                        rect: [24.0 + 72.0 * i as f32, 90.0, 68.0, 28.0],
-                    })
-                });
-            dock.chain(palettes)
-        };
-        dock
-    }
-
-    pub fn hit(&self) -> Option<Action> {
-        let point = self.controls.pointer?;
-        if !self.opts.hud {
-            return None;
-        }
-        self.buttons().find(|b| b.contains(point)).map(|b| b.action)
+    /// True while the pointer rests on a HUD button (from the last layout).
+    pub fn over_hud(&self) -> bool {
+        self.opts.hud && (self.controls.dock.hover.is_some() || self.controls.maps.hover.is_some())
     }
 
     pub fn over_divider(&self) -> bool {
@@ -128,7 +90,7 @@ impl ShaderLab {
         match self.controls.drag {
             Some(Drag::Orbit) => CursorIcon::Grabbing,
             Some(Drag::Divider) => CursorIcon::EwResize,
-            None if self.hit().is_some() => CursorIcon::Pointer,
+            None if self.over_hud() => CursorIcon::Pointer,
             None if self.over_divider() => CursorIcon::EwResize,
             None => CursorIcon::Grab,
         }
@@ -140,6 +102,8 @@ impl ShaderLab {
             Action::Mode(mode) => {
                 self.opts.mode = mode;
                 self.parity_dirty |= mode == ViewMode::Diff;
+                // Keyboard focus follows the selected tab, whichever input chose it.
+                self.controls.dock.focus = Some(action);
             }
             #[cfg(feature = "texture-rgba8")]
             Action::Palette(layer) => {
@@ -150,6 +114,7 @@ impl ShaderLab {
                 {
                     mesh.base_map = Some(layer);
                 }
+                self.controls.maps.focus = Some(action);
             }
             Action::Pause => self.paused = !self.paused,
             Action::Reset => {
@@ -162,16 +127,17 @@ impl ShaderLab {
         }
     }
 
+    /// Left press: buttons are resolved by the dock `Ui` on release, so a
+    /// press over the HUD never starts an orbit or divider drag.
     pub fn press(&mut self) {
-        if let Some(action) = self.hit() {
-            self.activate(action);
-        } else if self.controls.pointer.is_some() {
-            self.controls.drag = Some(if self.over_divider() {
-                Drag::Divider
-            } else {
-                Drag::Orbit
-            });
+        if self.over_hud() || self.controls.pointer.is_none() {
+            return;
         }
+        self.controls.drag = Some(if self.over_divider() {
+            Drag::Divider
+        } else {
+            Drag::Orbit
+        });
     }
 
     pub fn move_pointer(&mut self, x: f32, y: f32) {
@@ -197,123 +163,5 @@ impl ShaderLab {
         self.camera_override = false;
         self.gallery.zoom = (self.gallery.zoom * (-steps * 0.105).exp())
             .clamp(*scene::ZOOM_RANGE.start(), *scene::ZOOM_RANGE.end());
-    }
-
-    pub fn draw_controls(&mut self, width: u32, height: u32) -> std::fmt::Result {
-        let (w, h) = (width as f32, height as f32);
-        let accent = [90, 219, 206, 255];
-        let muted = [96, 132, 157, 255];
-        let white = [231, 239, 247, 255];
-        let hover = self.hit();
-        let buttons = self.buttons();
-        let hud = &mut self.hud;
-        hud.begin(width, height);
-        if self.opts.mode == ViewMode::Split {
-            let x = (w * self.controls.split).round();
-            hud.rect([x, 0.0, 1.0, h], [130, 235, 224, 160]);
-            hud.rect([x - 12.0, h * 0.5 - 13.0, 25.0, 26.0], [3, 7, 13, 240]);
-            hud.text([x - 8.0, h * 0.5 - 4.0], 1.0, accent, "<>");
-            hud.text([x - 44.0, 88.0], 1.0, white, "GLSL");
-            hud.text([x + 12.0, 88.0], 1.0, white, "TSL");
-        }
-        if h > 200.0 {
-            hud.rect([24.0, 24.0, 24.0, 2.0], accent);
-            hud.text([56.0, 21.0], 1.0, accent, "VELA  /  SHADER LAB");
-            hud.text([24.0, 40.0], 2.0, white, "AURELIA");
-            hud.text([24.0, 66.0], 1.0, muted, "GAS GIANT   /   03 MOONS");
-            let info = &mut self.controls.telemetry;
-            info.clear();
-            if self.time.frame > 1 {
-                write!(info, "{:.0} FPS", self.frames.summary().fps)?;
-            }
-            if let Some(ms) = self.gpu_ms {
-                write!(info, "  /  GPU {ms:.2} ms")?;
-            }
-            if w >= 540.0 {
-                hud.text([w - 24.0 - info.len() as f32 * 8.0, 24.0], 1.0, white, info);
-                info.clear();
-                write!(
-                    info,
-                    "{:+.0} DEG  /  {:.2}x",
-                    self.gallery.pitch.to_degrees(),
-                    scene::DEFAULT_ZOOM / self.gallery.zoom
-                )?;
-                hud.text(
-                    [w - 24.0 - info.len() as f32 * 8.0, 42.0],
-                    1.0,
-                    accent,
-                    info,
-                );
-            }
-            if w >= 600.0 {
-                let hint = match self.opts.mode {
-                    ViewMode::Diff => "|GLSL - TSL| x16    /    BLACK = MATCH",
-                    ViewMode::Split => "DRAG DIVIDER TO COMPARE    /    DRAG SCENE TO ORBIT",
-                    _ => "DRAG TO ORBIT    /    SCROLL TO ZOOM    /    H  HIDE UI",
-                };
-                hud.text(
-                    [(w - hint.len() as f32 * 8.0) * 0.5, h - 78.0],
-                    1.0,
-                    muted,
-                    hint,
-                );
-            }
-            if matches!(self.opts.mode, ViewMode::Diff | ViewMode::Split)
-                && w >= 800.0
-                && let Some(p) = self.parity
-            {
-                info.clear();
-                write!(
-                    info,
-                    "SAMPLE PSNR {}   /   MAX DELTA {}",
-                    p.psnr(),
-                    p.max_channel_diff
-                )?;
-                hud.text(
-                    [(w - info.len() as f32 * 8.0) * 0.5, 24.0],
-                    1.0,
-                    white,
-                    info,
-                );
-            }
-        }
-        for b in buttons {
-            let active = match b.action {
-                Action::Mode(mode) => mode == self.opts.mode,
-                #[cfg(feature = "texture-rgba8")]
-                Action::Palette(layer) => self
-                    .gallery
-                    .scene
-                    .get::<vela::prelude::Mesh>(self.gallery.planet)
-                    .is_some_and(|mesh| mesh.base_map == Some(layer)),
-                _ => false,
-            };
-            let hot = hover == Some(b.action);
-            let [x, y, bw, bh] = b.rect;
-            hud.rect(
-                b.rect,
-                if active {
-                    accent
-                } else if hot {
-                    [14, 35, 46, 255]
-                } else {
-                    [2, 5, 10, 236]
-                },
-            );
-            if hot {
-                hud.rect([x, y, bw, 2.0], white);
-            }
-            let scale = ((bw - 4.0) / (8.0 * b.label.len() as f32)).clamp(0.5, 1.0);
-            hud.text(
-                [
-                    (x + bw * 0.5 - b.label.len() as f32 * 4.0 * scale).round(),
-                    y + bh * 0.5 - 4.0,
-                ],
-                scale,
-                if active { [1, 6, 11, 255] } else { white },
-                b.label,
-            );
-        }
-        Ok(())
     }
 }

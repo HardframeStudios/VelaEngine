@@ -8,6 +8,8 @@
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "terrain_sim/bench.rs"]
 pub mod bench;
+#[path = "terrain_sim/hud.rs"]
+pub mod hud;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -354,6 +356,7 @@ pub struct TerrainDemo {
     pub queue: w::Queue,
     pub pipeline: LightingPipeline,
     pub hud: Hud,
+    pub overlay: hud::Overlay,
     pub scene: Scene,
     pub camera: Object,
     pub terrain: Object,
@@ -389,7 +392,8 @@ impl TerrainDemo {
                 max_resident_bytes: cap_mb * 1024 * 1024,
             };
         }
-        let hud = Hud::new(&device, format);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1536);
         let base_geo = build_terrain(opts.size)?;
         let build_t0 = Instant::now();
         let geometry = if opts.flat_clusters {
@@ -472,6 +476,7 @@ impl TerrainDemo {
             queue,
             pipeline,
             hud,
+            overlay: hud::Overlay::default(),
             scene,
             camera,
             terrain,
@@ -575,6 +580,44 @@ impl TerrainDemo {
             .streamer
             .latest_stats
             .resident_groups;
+        let view_stats = view.stats();
+        let timings = extractor.telemetry.timings;
+        let occlusion_stats = extractor.telemetry.occlusion;
+        let triangles = self.geometry.indices().len() / 3;
+        if self.opts.hud {
+            self.build_hud(
+                width,
+                height,
+                hud::Readout {
+                    stats: view_stats,
+                    timings,
+                    occlusion: occlusion_stats,
+                    dag_groups,
+                    dag_levels,
+                    resident_groups,
+                    triangles,
+                    ranges: view.clusters.len(),
+                    cpu_ms,
+                },
+            )?;
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("vela terrain hud"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Load,
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.hud
+                .draw_without_depth(&self.device, &self.queue, &mut pass);
+        } else {
+            self.overlay.idle();
+        }
         let stats = TerrainStats {
             scene: &self.scene,
             view: &view,
@@ -586,9 +629,9 @@ impl TerrainDemo {
             dag_groups,
             dag_levels,
             resident_groups,
-            triangles: self.geometry.indices().len() / 3,
-            timings: extractor.telemetry.timings,
-            occlusion_stats: extractor.telemetry.occlusion,
+            triangles,
+            timings,
+            occlusion_stats,
             wall_ms: wall.as_secs_f64() * 1000.0,
             cpu_ms,
         };
@@ -645,41 +688,6 @@ impl TerrainDemo {
             vela::simd::level().name(),
         );
         let _ = write!(self.status, "{line1} | {line2}");
-        if self.opts.hud {
-            let line3 = "Keys: C clusters/whole | O occlusion | WASD walk | Arrows look | Space pause | V vsync | H hud";
-            let max_px = [
-                (1.15_f32, line1.as_str()),
-                (1.15, line2.as_str()),
-                (1.1, line3),
-            ]
-            .into_iter()
-            .map(|(scale, text)| text.chars().count() as f32 * scale * 8.0)
-            .fold(0.0_f32, f32::max);
-            let box_w = (max_px + 20.0).min(width.saturating_sub(24) as f32);
-            self.hud.begin(width, height);
-            self.hud.rect([12.0, 12.0, box_w, 84.0], [8, 12, 22, 200]);
-            self.hud
-                .text([22.0, 22.0], 1.15, [245, 250, 255, 255], &line1);
-            self.hud
-                .text([22.0, 44.0], 1.15, [190, 225, 255, 255], &line2);
-            self.hud
-                .text([22.0, 66.0], 1.1, [175, 190, 215, 255], line3);
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("vela terrain hud"),
-                color_attachments: &[Some(w::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: w::LoadOp::Load,
-                        store: w::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            self.hud
-                .draw_without_depth(&self.device, &self.queue, &mut pass);
-        }
         self.queue.submit([encoder.finish()]);
         self.devtools.publish(&stats);
         (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
@@ -798,6 +806,10 @@ impl Session {
     }
     pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         use w::CurrentSurfaceTexture::*;
+        // VSYNC can reconfigure the surface, which requires no outstanding frame.
+        if let Some(command) = self.demo.overlay.command.take() {
+            self.apply(command)?;
+        }
         let frame = match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => frame,
             Outdated | Lost => {
@@ -828,32 +840,54 @@ impl Session {
         }
         Ok(())
     }
-    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) -> Result<()> {
+    /// The single command path shared by keys and dock clicks.
+    pub fn apply(&mut self, command: hud::Command) -> Result<()> {
         let d = &mut self.demo;
+        match command {
+            hud::Command::Pause => d.paused = !d.paused,
+            hud::Command::Clusters => d.set_clustered(!d.clustered)?,
+            hud::Command::Occlusion => {
+                let on = !d.occlusion();
+                d.opts.occlusion = on;
+                d.set_occlusion(on);
+            }
+            hud::Command::Vsync => {
+                d.opts.vsync = !d.opts.vsync;
+                self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
+                self.surface.configure(&d.device, &self.config);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) -> Result<()> {
+        let mut command = None;
         match key {
             Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => d.yaw += 0.05,
-            Key::Named(NamedKey::ArrowRight) => d.yaw -= 0.05,
-            Key::Named(NamedKey::ArrowUp) => d.pitch = (d.pitch + 0.04).min(1.2),
-            Key::Named(NamedKey::ArrowDown) => d.pitch = (d.pitch - 0.04).max(-1.2),
-            Key::Named(NamedKey::Space) if !repeat => d.paused = !d.paused,
-            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "w" => d.walk(6.0, 0.0),
-                "s" => d.walk(-6.0, 0.0),
-                "a" => d.walk(0.0, -6.0),
-                "d" => d.walk(0.0, 6.0),
-                _ if repeat => {}
-                "c" => d.set_clustered(!d.clustered)?,
-                "o" => d.set_occlusion(!d.occlusion()),
-                "h" => d.opts.hud = !d.opts.hud,
-                "v" => {
-                    d.opts.vsync = !d.opts.vsync;
-                    self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
-                    self.surface.configure(&d.device, &self.config);
+            Key::Named(NamedKey::ArrowLeft) => self.demo.yaw += 0.05,
+            Key::Named(NamedKey::ArrowRight) => self.demo.yaw -= 0.05,
+            Key::Named(NamedKey::ArrowUp) => self.demo.pitch = (self.demo.pitch + 0.04).min(1.2),
+            Key::Named(NamedKey::ArrowDown) => self.demo.pitch = (self.demo.pitch - 0.04).max(-1.2),
+            Key::Named(NamedKey::Space) if !repeat => command = Some(hud::Command::Pause),
+            Key::Character(c) => {
+                let text = c.to_ascii_lowercase();
+                match text.as_str() {
+                    "w" => self.demo.walk(6.0, 0.0),
+                    "s" => self.demo.walk(-6.0, 0.0),
+                    "a" => self.demo.walk(0.0, -6.0),
+                    "d" => self.demo.walk(0.0, 6.0),
+                    _ if repeat => {}
+                    "c" => command = Some(hud::Command::Clusters),
+                    "o" => command = Some(hud::Command::Occlusion),
+                    "v" => command = Some(hud::Command::Vsync),
+                    "h" => self.demo.opts.hud = !self.demo.opts.hud,
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             _ => {}
+        }
+        if let Some(command) = command {
+            self.apply(command)?;
         }
         Ok(())
     }
@@ -880,6 +914,7 @@ impl ApplicationHandler for Host {
         let Some(session) = &mut self.session else {
             return;
         };
+        session.demo.overlay.actions.window_event(&event);
         let result = match event {
             WindowEvent::CloseRequested => {
                 events.exit();

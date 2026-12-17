@@ -1,0 +1,292 @@
+//! Shared HUD vocabulary for the examples, composed only from the engine's
+//! declarative `vela::ui` elements and the `vela::ui::Painter` trait that
+//! `vela::hud::Hud` implements. Nothing here owns GPU state or allocates per
+//! frame: elements are plain values measured bottom up, so a helper returns
+//! fixed-size arrays the caller keeps alive for one `Ui::show`.
+//!
+//! ```ignore
+//! let bar = hud_kit::meter(0.62, [180., 6.], ACCENT, TRACK);
+//! let body = [text("SHIELD"), row(&bar).gap(0.)];
+//! let panel = column(&body).padding(12.);
+//! let rail = hud_kit::rail(&panel, 3., ACCENT);
+//! let root = row(&[rail, panel]).gap(0.).background(SHADE);
+//! let at = hud_kit::anchor(root.size, screen, Corner::TopRight, 16.);
+//! panels.show(hud, at, UiInput::default(), root);
+//! hud_kit::brackets(hud, hud_kit::bounds(at, root.size), 10., 2., ACCENT);
+//! ```
+use vela::{
+    diagnostics::FrameTimes,
+    ui::{Color, Element, Painter, Point, Rect, column, text},
+};
+
+/// Fully transparent; useful as a meter track that should not draw.
+pub const CLEAR: Color = [0; 4];
+
+/// Screen corner or edge midpoint used by [`anchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+/// Origin that places an element of `size` against `corner` of `screen`,
+/// inset by `margin` physical pixels. Elements report their measured size
+/// before they are shown, so layout never needs a second pass.
+pub fn anchor(size: Point, [sw, sh]: Point, corner: Corner, margin: f32) -> Point {
+    use Corner::*;
+    let x = match corner {
+        TopLeft | Left | BottomLeft => margin,
+        Top | Center | Bottom => (sw - size[0]) * 0.5,
+        TopRight | Right | BottomRight => sw - size[0] - margin,
+    };
+    let y = match corner {
+        TopLeft | Top | TopRight => margin,
+        Left | Center | Right => (sh - size[1]) * 0.5,
+        BottomLeft | Bottom | BottomRight => sh - size[1] - margin,
+    };
+    [x.max(0.), y.max(0.)]
+}
+
+/// Rectangle covered by an element of `size` shown at `origin`.
+pub fn bounds([x, y]: Point, [w, h]: Point) -> Rect {
+    [x, y, w, h]
+}
+
+/// Solid block of exactly `w × h` pixels (an unscaled empty label).
+pub fn fill<M>(w: f32, h: f32, color: Color) -> Element<'static, M> {
+    text("").scale(0.).width(w).height(h).background(color)
+}
+
+/// Invisible spacer of exactly `w × h` pixels.
+pub fn space<M>(w: f32, h: f32) -> Element<'static, M> {
+    text("").scale(0.).width(w).height(h)
+}
+
+/// Vertical accent rail matching the measured height of `body`.
+pub fn rail<M>(body: &Element<'_, M>, width: f32, color: Color) -> Element<'static, M> {
+    fill(width, body.size[1], color)
+}
+
+/// Horizontal rule matching the measured width of `body`.
+pub fn rule<M>(body: &Element<'_, M>, height: f32, color: Color) -> Element<'static, M> {
+    fill(body.size[0], height, color)
+}
+
+/// Two-part progress bar; lay it out with `row(&meter(..)).gap(0.)`.
+pub fn meter<M>(value: f32, [w, h]: Point, color: Color, track: Color) -> [Element<'static, M>; 2] {
+    let lit = (value.clamp(0., 1.) * w).round();
+    [fill(lit, h, color), fill(w - lit, h, track)]
+}
+
+/// Segmented gauge of `N` cells; lay it out with `row(&cells).gap(gap)`.
+/// Cells past `value` use `off`, the partially filled cell uses `on`.
+pub fn segments<M, const N: usize>(
+    value: f32,
+    [w, h]: Point,
+    gap: f32,
+    on: Color,
+    off: Color,
+) -> [Element<'static, M>; N] {
+    let cell = ((w - gap * N.saturating_sub(1) as f32) / N.max(1) as f32).max(1.);
+    let lit = (value.clamp(0., 1.) * N as f32).ceil() as usize;
+    std::array::from_fn(|i| fill(cell, h, if i < lit { on } else { off }))
+}
+
+/// Key cap or tag: a padded label on a solid background.
+pub fn chip<M>(label: &str, scale: f32, ink: Color, background: Color) -> Element<'_, M> {
+    text(label)
+        .scale(scale)
+        .padding((3. * scale).max(2.))
+        .color(ink)
+        .background(background)
+}
+
+/// Visual style for [`spark`].
+#[derive(Clone, Copy, Debug)]
+pub struct Spark {
+    pub size: Point,
+    /// Sample value (milliseconds) that fills the full height.
+    pub ceiling: f32,
+    /// Samples above this value use `hot`.
+    pub alarm: f32,
+    pub color: Color,
+    pub hot: Color,
+    pub track: Color,
+}
+
+/// Bar-chart cells for the engine's frame-time ring, oldest on the left.
+/// Each cell is headroom over bar; wrap with [`bars`] for the row children.
+pub fn spark<M, const N: usize>(
+    frames: &FrameTimes<N>,
+    style: Spark,
+) -> [[Element<'static, M>; 2]; N] {
+    let Spark {
+        size: [w, h],
+        ceiling,
+        alarm,
+        color,
+        hot,
+        track,
+    } = style;
+    let bar_w = (w / N as f32).max(1.);
+    let pad = N - frames.count;
+    let mut values = frames.history();
+    std::array::from_fn(|i| {
+        let v = if i < pad {
+            0.
+        } else {
+            values.next().unwrap_or(0.) as f32
+        };
+        let lit = (v / ceiling.max(f32::EPSILON)).clamp(0., 1.) * h;
+        let lit = if v > 0. { lit.max(1.) } else { 0. }.round();
+        [
+            fill(bar_w, h - lit, track),
+            fill(bar_w, lit, if v > alarm { hot } else { color }),
+        ]
+    })
+}
+
+/// Turn [`spark`] cells into columns for `row(&bars(&cells)).gap(0.)`.
+pub fn bars<'a, M, const N: usize>(
+    cells: &'a [[Element<'static, M>; 2]; N],
+) -> [Element<'a, M>; N] {
+    std::array::from_fn(|i| column(&cells[i]).gap(0.))
+}
+
+/// Targeting-reticle corners around `rect`, drawn straight into the painter.
+pub fn brackets(p: &mut impl Painter, [x, y, w, h]: Rect, len: f32, thick: f32, color: Color) {
+    let len = len.min(w * 0.5).min(h * 0.5);
+    for [cx, cy, dx, dy] in [
+        [x, y, 1., 1.],
+        [x + w, y, -1., 1.],
+        [x, y + h, 1., -1.],
+        [x + w, y + h, -1., -1.],
+    ] {
+        let ox = if dx > 0. { cx } else { cx - len };
+        let oy = if dy > 0. { cy } else { cy - thick };
+        p.rect([ox, oy, len, thick], color);
+        let ox = if dx > 0. { cx } else { cx - thick };
+        let oy = if dy > 0. { cy } else { cy - len };
+        p.rect([ox, oy, thick, len], color);
+    }
+}
+
+/// Evenly spaced tick marks along a horizontal ruler starting at `origin`.
+pub fn ticks(
+    p: &mut impl Painter,
+    [x, y]: Point,
+    count: usize,
+    spacing: f32,
+    size: Point,
+    color: Color,
+) {
+    for i in 0..count {
+        let major = i % 5 == 0;
+        let h = if major { size[1] } else { size[1] * 0.5 };
+        p.rect([x + i as f32 * spacing, y, size[0], h], color);
+    }
+}
+
+/// Mix two colors; `t = 0` returns `a`, `t = 1` returns `b`.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0., 1.);
+    std::array::from_fn(|i| {
+        (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8
+    })
+}
+
+/// Same color with a new alpha.
+pub fn alpha([r, g, b, _]: Color, a: u8) -> Color {
+    [r, g, b, a]
+}
+
+/// Width in pixels of `label`'s widest line at `scale` (8×8 bitmap cells).
+pub fn text_width(label: &str, scale: f32) -> f32 {
+    label
+        .split('\n')
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as f32
+        * 8.
+        * scale
+}
+
+/// Colors are linear (the HUD targets sRGB surfaces), hence the low values.
+/// System Shock 2 inspired minimal palette and chrome shared by every example:
+/// dark translucent MFD glass, thin bevelled teal frames, phosphor text,
+/// terse uppercase labels, red/blue segmented bars and amber alerts.
+pub mod ss2 {
+    use super::{Color, Element, Painter, Rect, fill, text};
+    use vela::ui::{Theme, Ui};
+
+    /// Panel glass behind every readout.
+    pub const GLASS: Color = [0, 2, 3, 208];
+    /// Darker glass for nested wells (graphs, meter tracks).
+    pub const WELL: Color = [0, 0, 0, 228];
+    /// Bevel highlight (top/left edges) and main frame line.
+    pub const EDGE: Color = [20, 62, 54, 255];
+    /// Bevel shadow (bottom/right edges).
+    pub const SHADOW: Color = [2, 9, 8, 255];
+    /// Primary phosphor text.
+    pub const INK: Color = [40, 172, 132, 255];
+    /// Labels, units and inactive states.
+    pub const DIM: Color = [13, 42, 37, 255];
+    /// Bright selection / live value.
+    pub const LIT: Color = [150, 255, 214, 255];
+    /// Health-style bars and critical states.
+    pub const RED: Color = [182, 12, 8, 255];
+    /// Psi-style bars and secondary channels.
+    pub const BLUE: Color = [18, 52, 205, 255];
+    /// Warnings, paused, over budget.
+    pub const AMBER: Color = [222, 112, 10, 255];
+    /// Unlit meter segment.
+    pub const OFF: Color = [3, 12, 11, 255];
+
+    /// Button colors for `Ui::theme`.
+    pub const THEME: Theme = Theme {
+        text: INK,
+        button: [1, 7, 7, 235],
+        focus: [6, 30, 26, 245],
+        active: [22, 76, 62, 255],
+        muted: DIM,
+    };
+
+    /// A `Ui` already wearing [`THEME`].
+    pub fn ui<M>() -> Ui<M> {
+        Ui {
+            theme: THEME,
+            ..Ui::default()
+        }
+    }
+
+    /// One-pixel bevelled frame drawn around `rect` (light top/left, dark
+    /// bottom/right) like SS2's MFD chrome. `px` is the line width.
+    pub fn bevel(p: &mut impl Painter, [x, y, w, h]: Rect, px: f32) {
+        p.rect([x, y, w, px], EDGE);
+        p.rect([x, y, px, h], EDGE);
+        p.rect([x, y + h - px, w, px], SHADOW);
+        p.rect([x + w - px, y, px, h], SHADOW);
+    }
+
+    /// Small uppercase caption, e.g. `label("HLTH", s)`.
+    pub fn label<M>(caption: &str, scale: f32) -> Element<'_, M> {
+        text(caption).scale(scale).color(DIM)
+    }
+
+    /// Primary readout value.
+    pub fn value<M>(reading: &str, scale: f32) -> Element<'_, M> {
+        text(reading).scale(scale).color(INK)
+    }
+
+    /// Thin separator line of `width` pixels.
+    pub fn divider<M>(width: f32, px: f32) -> Element<'static, M> {
+        fill(width, px, SHADOW)
+    }
+}

@@ -51,6 +51,12 @@ impl Film {
     }
 }
 
+/// Beam pulse radiance `age` seconds after a collision: a bright flash that
+/// decays to a faint afterglow. Shared by the shader uniforms and the HUD.
+pub fn pulse(age: f32) -> f32 {
+    0.58 * (-0.38 * age).exp() + 4.8 * (-4.3 * age).exp() + 0.12
+}
+
 pub struct Renderer {
     pub device: w::Device,
     pub queue: w::Queue,
@@ -168,7 +174,7 @@ impl Renderer {
             post.pipelines.custom = Some(negative.clone());
         }
         let mut hud = Hud::with_depth_format(&device, format, None);
-        hud.glyphs.reserve(512);
+        hud.glyphs.reserve(1024);
         Ok(Self {
             plate: pipeline("plate_vs", "plate_fs", false),
             tracks: pipeline("track_vs", "track_fs", false),
@@ -208,7 +214,7 @@ impl Renderer {
         let view = Mat4::from(list.view);
         let clip = post::jitter_projection(list.projection, jitter_uv) * view;
         let age = time % 8.;
-        let pulse = 0.58 * (-0.38 * age).exp() + 4.8 * (-4.3 * age).exp() + 0.12;
+        let pulse = pulse(age);
         let camera = CameraData {
             clip: clip.to_cols_array_2d(),
             world: clip.inverse().to_cols_array_2d(),

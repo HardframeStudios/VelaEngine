@@ -5,11 +5,15 @@
 //! Films cycle at each collision. 0-4 lock a film, A resumes the tour.
 //! Drag to turn, right-drag to roll, scroll to zoom, R to resume the camera.
 //! Tab compare | Space hold | Enter fire | arrows field/orbit | +/- tracks | B bloom | M shutter | T TAA | H HUD.
+//! The bottom dock tabs click through the same key handlers.
 //! --view <yaw> <pitch> <roll> (degrees) fixes the camera for headless captures.
 
+mod hud;
+#[path = "../shared/hud_kit.rs"]
+pub mod hud_kit;
 mod orbit;
 mod orbit_input;
-use orbit_input::Input;
+use hud::Input;
 #[path = "../atom_sim/readback.rs"]
 pub mod readback;
 mod renderer;
@@ -17,10 +21,7 @@ mod window;
 
 use anyhow::{Context, Result, bail, ensure};
 use renderer::Renderer;
-use std::{
-    fmt::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use vela::{
     devtools::{Action, Command, Inspector, edit, json, web},
     diagnostics::FrameTimes,
@@ -208,7 +209,7 @@ struct Chamber {
     clock: Time,
     guided: bool,
     timing: FrameTimes<90>,
-    caption: String,
+    overlay: hud::Overlay,
     inspector: Inspector,
     server: Option<web::Server>,
     published: Instant,
@@ -266,7 +267,7 @@ impl Chamber {
             clock: Time::default(),
             guided,
             timing: FrameTimes::default(),
-            caption: String::with_capacity(128),
+            overlay: hud::Overlay::default(),
             inspector,
             server,
             published: Instant::now(),
@@ -355,94 +356,11 @@ impl Chamber {
         Ok(())
     }
 
-    fn overlay(&mut self, [width, height]: [u32; 2], fps: f64, time: f32) {
-        let hud = &mut self.renderer.hud;
-        hud.begin(width, height);
-        let s = (height as f32 / 720.).clamp(1., 3.).floor();
-        let pad = 24. * s;
-        let cyan = [38, 205, 247, 255];
-        let pale = [210, 235, 255, 255];
-        let shade = [3, 12, 24, 197];
-        hud.rect([pad, pad - 8. * s, 316. * s, 63. * s], shade);
-        hud.rect([pad, pad - 8. * s, 3. * s, 63. * s], cyan);
-        hud.text([pad + 12. * s, pad], 2. * s, pale, "AFTERLIGHT");
-        self.caption.clear();
-        let _ = write!(
-            self.caption,
-            "BUBBLE CHAMBER / {:.2} T / T+{:05.2} s",
-            self.opts.field,
-            time % 8.
-        );
-        hud.text([pad + 12. * s, pad + 24. * s], s, cyan, &self.caption);
-        self.caption.clear();
-        let _ = write!(self.caption, "{} TRACKS", self.opts.tracks);
-        hud.text([pad + 12. * s, pad + 40. * s], s, pale, &self.caption);
-        hud.text(
-            [pad + 136. * s, pad + 40. * s],
-            s,
-            [255, 171, 72, 255],
-            "+ CHARGE",
-        );
-        hud.text([pad + 222. * s, pad + 40. * s], s, cyan, "- CHARGE");
-        if width as f32 > 720. * s {
-            let x = width as f32 - pad - 248. * s;
-            hud.rect([x, pad - 8. * s, 248. * s, 45. * s], shade);
-            self.caption.clear();
-            let status = if self.inspector.paused {
-                "HOLD"
-            } else if self.opts.tour {
-                "TOUR"
-            } else {
-                "LIVE"
-            };
-            let _ = write!(
-                self.caption,
-                "{status}  /  {}  /  {:.0} FPS",
-                self.opts.look.label(),
-                fps
-            );
-            hud.text([x + 10. * s, pad], s, pale, &self.caption);
-            let settings = &self.renderer.post.settings;
-            for (i, (label, on)) in [
-                ("B BLOOM", settings.bloom.strength > 0.),
-                ("M SHUTTER", settings.temporal.shutter_degrees > 0.),
-                ("T TAA", settings.temporal.feedback > 0.),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                hud.text(
-                    [x + (10. + 84. * i as f32) * s, pad + 19. * s],
-                    s,
-                    if on { cyan } else { [122, 142, 160, 255] },
-                    label,
-                );
-            }
-        }
-        let y = height as f32 - pad - 8. * s;
-        if width as f32 > 740. * s {
-            hud.rect([pad - 8. * s, y - 27. * s, 676. * s, 44. * s], shade);
-            hud.text(
-                [pad, y - 18. * s],
-                s,
-                cyan,
-                "DRAG ROTATE   RIGHT DRAG ROLL   WHEEL ZOOM   R FLYBY   UP/DOWN FIELD   +/- TRACKS",
-            );
-            hud.text(
-                [pad, y],
-                s,
-                pale,
-                "0-4 FILM   A TOUR   TAB COMPARE   ENTER FIRE   SPACE HOLD   H HUD",
-            );
-        }
-        if self.opts.split {
-            let x = width as f32 * 0.5;
-            hud.rect([x, 0., s, height as f32], cyan);
-            hud.text([x - 64. * s, pad], s, pale, "LINEAR");
-        }
-    }
-
     fn draw(&mut self, target: &w::TextureView, delta: Duration) -> Result<()> {
+        // Dock clicks replay the keyboard path before this frame advances.
+        if let Some(code) = self.overlay.command.take() {
+            self.key(code)?;
+        }
         let request = self.inspector.recorder.pending();
         let mut step = false;
         if let Some(req) = &request {
@@ -484,9 +402,7 @@ impl Chamber {
         }
         self.view
             .capture(&mut self.scene, self.camera, size.width, size.height)?;
-        if self.opts.hud {
-            self.overlay([size.width, size.height], fps, time);
-        }
+        self.update_hud([size.width, size.height], fps, time)?;
         self.renderer.draw(
             target,
             &self.view,

@@ -195,6 +195,8 @@ impl ApplicationHandler for Host {
             return;
         };
         let redraw = matches!(event, WindowEvent::RedrawRequested);
+        // Native winit → UI bridge; the HUD resolves dock clicks each frame.
+        s.lab.controls.actions.window_event(&event);
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 s.lab.move_pointer(position.x as f32, position.y as f32)

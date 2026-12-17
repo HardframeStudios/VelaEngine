@@ -1,3 +1,11 @@
+//! Saturn compositor plus a System Shock 2 style survey overlay built from
+//! `vela::ui`: survey MFD (top left), telemetry MFD with the frame-time
+//! trace (top right), streaming MFD (bottom right) and a clickable control
+//! dock (bottom left). The overlay lives in the fixed `WIDTH × HEIGHT` HUD
+//! space that `draw` letterboxes into the window.
+#[path = "../shared/hud_kit.rs"]
+pub mod hud_kit;
+
 use super::{
     HEIGHT, TEXTURES, WIDTH,
     catalog::PER_PAGE,
@@ -5,15 +13,92 @@ use super::{
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
+use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::Write;
 use vela::{
     asset::residency::ResidencyManager,
     diagnostics::FrameTimes,
     gpu::wgpu as w,
     hud::Hud,
+    input::Actions,
     prelude::*,
     shader::{self, StageMask},
+    ui::{Element, Ui, UiInput, button, column, row, text},
+    winit::{event::MouseButton, keyboard::KeyCode},
 };
+
+/// Highest and lowest time acceleration reachable with `+`/`-`.
+pub const RATE_RANGE: [f32; 2] = [1., 5760.];
+/// Zoom clamp of `Flight::navigate`, shown as the range gauge.
+pub const ZOOM_RANGE: [f32; 2] = [0.025, 1.9];
+
+/// Pointer and menu actions fed from window events in HUD space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Click,
+    Previous,
+    Next,
+    Accept,
+}
+
+/// Survey commands shared by the keyboard and the control dock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Pause,
+    Camera(usize),
+    Tour,
+    Velocity,
+    Slower,
+    Faster,
+}
+
+impl Command {
+    /// The single code path for keys and dock clicks.
+    pub fn apply(self, f: &mut Flight) {
+        match self {
+            Self::Pause => f.paused = !f.paused,
+            Self::Camera(i) => f.manual = Some(i),
+            Self::Tour => {
+                f.manual = None;
+                f.orbit_time = None;
+                f.azimuth = 0.;
+                f.elevation = 0.;
+                f.zoom = 1.;
+            }
+            Self::Velocity => f.velocity = !f.velocity,
+            Self::Slower => f.rate = (f.rate * 0.5).max(RATE_RANGE[0]),
+            Self::Faster => f.rate = (f.rate * 2.).min(RATE_RANGE[1]),
+        }
+    }
+}
+
+/// Overlay state: input bridge, UI focus and reused readout strings.
+pub struct Overlay {
+    pub actions: Actions<Pointer>,
+    pub dock: Ui<Command>,
+    pub panels: Ui<Command>,
+    pub slots: [String; 13],
+    /// Last dock click, taken by the window and applied like a key.
+    pub command: Option<Command>,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        let mut actions = Actions::default();
+        actions
+            .bind(Pointer::Click, MouseButton::Left)
+            .bind(Pointer::Previous, KeyCode::PageUp)
+            .bind(Pointer::Next, KeyCode::PageDown)
+            .bind(Pointer::Accept, KeyCode::Enter);
+        Self {
+            actions,
+            dock: ss2::ui(),
+            panels: ss2::ui(),
+            slots: std::array::from_fn(|_| String::with_capacity(32)),
+            command: None,
+        }
+    }
+}
 
 pub struct Observatory {
     pub pipeline: w::RenderPipeline,
@@ -22,7 +107,7 @@ pub struct Observatory {
     pub debris: Debris,
     pub hud: Hud,
     pub frames: FrameTimes<60>,
-    pub text: String,
+    pub overlay: Overlay,
 }
 
 impl Observatory {
@@ -94,7 +179,7 @@ impl Observatory {
             ],
         });
         let mut hud = Hud::with_depth_format(device, format, None);
-        hud.glyphs.reserve(160);
+        hud.glyphs.reserve(1536);
         Ok(Self {
             pipeline,
             group,
@@ -102,7 +187,7 @@ impl Observatory {
             uniform,
             hud,
             frames: FrameTimes::default(),
-            text: String::with_capacity(192),
+            overlay: Overlay::default(),
         })
     }
 
@@ -131,43 +216,23 @@ impl Observatory {
             0,
             bytemuck::cast_slice(&[x, y, z, w, optics, light, mode]),
         );
-        let hud = &mut self.hud;
-        hud.begin(WIDTH, HEIGHT);
-        if !flight.hud {
-            return Ok(());
-        }
-        let text = &mut self.text;
-        text.clear();
-        let timing = self.frames.summary();
-        if timing.samples == 0 {
-            text.push_str("FPS --     FRAME -- MS");
-        } else {
-            write!(
-                text,
-                "FPS {:>4.0}   FRAME {:>5.2} MS",
-                timing.fps, timing.mean_ms
+        self.hud.begin(WIDTH, HEIGHT);
+        let o = &mut self.overlay;
+        if flight.hud {
+            overlay(
+                &mut self.hud,
+                o,
+                Readout {
+                    flight,
+                    list,
+                    manager,
+                    frames: &self.frames,
+                    debris: [self.debris.drawn, self.debris.classified],
+                },
             )?;
         }
-        let view = list.stats;
-        let pages = &manager.pages;
-        let stats = manager.stats;
-        write!(
-            text,
-            "\nMESH VIS {:>5}/{}\nLOW LOD  {:>5}\nGPU INST {:>6}/{}\nRESIDENT {:>5}/{TEXTURES} TEX\nCPU PAGE {:>5}/{} KiB\nGPU TEX  {:>5}/{} KiB",
-            view.considered - view.culled,
-            view.considered,
-            view.simplified,
-            self.debris.drawn,
-            self.debris.classified,
-            stats.resident,
-            pages.stats.bytes / 1024,
-            pages.budget / 1024,
-            stats.texture_bytes / 1024,
-            manager.budget.texture_bytes / 1024,
-        )?;
-        let columns = text.lines().map(str::len).max().unwrap_or_default();
-        hud.rect([16., 16., 24. + columns as f32 * 12., 132.], [1, 3, 6, 215]);
-        hud.text([28., 27.], 1.5, [220, 239, 255, 255], text);
+        o.actions.end_frame();
+        o.slots.iter_mut().for_each(String::clear);
         Ok(())
     }
 
@@ -206,4 +271,267 @@ impl Observatory {
                 .draw_without_depth(&manager.device, &manager.queue, &mut pass);
         }
     }
+}
+
+/// Fixed-width DIM caption followed by an INK reading.
+pub fn line<'a, M>(caption: &'a str, reading: &'a str, k: f32) -> [Element<'a, M>; 2] {
+    [
+        ss2::label(caption, k).width(48. * k),
+        ss2::value(reading, k),
+    ]
+}
+
+/// Borrowed survey state the overlay reads each frame.
+pub struct Readout<'a> {
+    pub flight: &'a Flight,
+    pub list: &'a RenderList,
+    pub manager: &'a ResidencyManager,
+    pub frames: &'a FrameTimes<60>,
+    /// Debris instances drawn and classified on the GPU.
+    pub debris: [u32; 2],
+}
+
+/// Lay out the four MFDs. Text stays at the font's native scale inside the
+/// fixed HUD space; the window letterbox scales it with the frame.
+pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Result {
+    let Readout {
+        flight,
+        list,
+        manager,
+        frames,
+        debris,
+    } = r;
+    let input = o.actions.ui_input(
+        Pointer::Click,
+        Pointer::Previous,
+        Pointer::Next,
+        Pointer::Accept,
+    );
+    let k = 1.;
+    let px = 1.;
+    let margin = 14.;
+    let screen = [WIDTH as f32, HEIGHT as f32];
+    let [
+        mode,
+        cam,
+        rate,
+        clock,
+        zoom,
+        fps,
+        ms,
+        mesh,
+        lod,
+        inst,
+        tex,
+        cpu,
+        gpu,
+    ] = &mut o.slots;
+    let line = |caption, reading| line(caption, reading, k);
+
+    // Survey MFD: what the camera is doing and how fast the rings turn.
+    let manual = flight.manual.is_some();
+    mode.push_str(if manual { "MANUAL" } else { "TOUR" });
+    write!(cam, "{}", flight.camera + 1)?;
+    write!(rate, "X{:.0}", flight.time_scale())?;
+    let t = flight.seconds.max(0.) as u64;
+    write!(clock, "{:03}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)?;
+    write!(zoom, "{:.3}", flight.zoom)?;
+    let [lo, hi] = ZOOM_RANGE;
+    let range = segments::<Command, 16>(
+        (flight.zoom / lo).ln() / (hi / lo).ln(),
+        [168. * k, 4. * k],
+        2. * k,
+        ss2::INK,
+        ss2::OFF,
+    );
+    let rows = [
+        line("MODE", mode),
+        line("CAM", cam),
+        line("RATE", rate),
+        line("T+", clock),
+        line("ZOOM", zoom),
+        line(
+            "MAP",
+            if flight.velocity {
+                "VELOCITY"
+            } else {
+                "ALBEDO"
+            },
+        ),
+    ];
+    let [r0, r1, r2, r3, r4, r5] = &rows;
+    let survey_header = [
+        text("SATURN").scale(2. * k).color(ss2::LIT),
+        ss2::label(if flight.paused { "HOLD" } else { "LIVE" }, k).color(if flight.paused {
+            ss2::AMBER
+        } else {
+            ss2::DIM
+        }),
+    ];
+    let survey = [
+        row(&survey_header).gap(12. * k),
+        ss2::label("RING SURVEY  A-B", k),
+        ss2::divider(168. * k, px),
+        row(r0),
+        row(r1),
+        row(r2),
+        row(r3),
+        row(r4),
+        row(&range).gap(2. * k),
+        row(r5),
+    ];
+    let survey = column(&survey)
+        .gap(5. * k)
+        .padding(9. * k)
+        .background(ss2::GLASS);
+    let at = anchor(survey.size, screen, Corner::TopLeft, margin);
+    o.panels.show(hud, at, UiInput::default(), survey);
+    ss2::bevel(hud, bounds(at, survey.size), px);
+
+    // Telemetry MFD: frame pacing and what the GPU actually drew.
+    let timing = frames.summary();
+    if timing.samples == 0 {
+        fps.push_str("  --");
+        ms.push_str("--.-- MS");
+    } else {
+        write!(fps, "{:>4.0}", timing.fps)?;
+        write!(ms, "{:>5.2} MS  P95 {:>5.2}", timing.mean_ms, timing.p95_ms)?;
+    }
+    let view = list.stats;
+    write!(
+        mesh,
+        "{:>6}/{}",
+        view.considered - view.culled,
+        view.considered
+    )?;
+    write!(lod, "{:>6}", view.simplified)?;
+    let [drawn, classified] = debris;
+    write!(inst, "{drawn:>6}/{classified}")?;
+    let cells = spark::<Command, 60>(
+        frames,
+        Spark {
+            size: [240. * k, 26. * k],
+            ceiling: 33.3,
+            alarm: 16.7,
+            color: ss2::INK,
+            hot: ss2::AMBER,
+            track: ss2::WELL,
+        },
+    );
+    let graph = bars(&cells);
+    let rows = [line("MESH", mesh), line("LOD", lod), line("INST", inst)];
+    let [r0, r1, r2] = &rows;
+    let telemetry_header = [
+        ss2::label("FPS", k),
+        text(fps).scale(3. * k).color(ss2::LIT),
+        ss2::value(ms, k),
+    ];
+    let telemetry = [
+        row(&telemetry_header).gap(8. * k),
+        row(&graph).gap(0.),
+        row(r0),
+        row(r1),
+        row(r2),
+    ];
+    let telemetry = column(&telemetry)
+        .gap(6. * k)
+        .padding(9. * k)
+        .background(ss2::GLASS);
+    let at = anchor(telemetry.size, screen, Corner::TopRight, margin);
+    o.panels.show(hud, at, UiInput::default(), telemetry);
+    ss2::bevel(hud, bounds(at, telemetry.size), px);
+
+    // Streaming MFD: residency against each budget.
+    let stats = manager.stats;
+    let pages = &manager.pages;
+    let fraction = |used: u64, cap: u64| used as f32 / cap.max(1) as f32;
+    write!(tex, "{:>5}/{TEXTURES}", stats.resident)?;
+    write!(
+        cpu,
+        "{:>5}/{} KIB",
+        pages.stats.bytes / 1024,
+        pages.budget / 1024
+    )?;
+    write!(
+        gpu,
+        "{:>5}/{} KIB",
+        stats.texture_bytes / 1024,
+        manager.budget.texture_bytes / 1024
+    )?;
+    let gauge =
+        |value, on| segments::<Command, 20>(value, [168. * k, 4. * k], 2. * k, on, ss2::OFF);
+    let gauges = [
+        gauge(fraction(stats.resident as u64, TEXTURES as u64), ss2::INK),
+        gauge(
+            fraction(pages.stats.bytes as u64, pages.budget as u64),
+            ss2::BLUE,
+        ),
+        gauge(
+            fraction(stats.texture_bytes, manager.budget.texture_bytes),
+            ss2::RED,
+        ),
+    ];
+    let [g0, g1, g2] = &gauges;
+    let rows = [line("TEX", tex), line("CPU", cpu), line("GPU", gpu)];
+    let [r0, r1, r2] = &rows;
+    let stream = [
+        ss2::label("STREAM", k),
+        ss2::divider(168. * k, px),
+        row(r0),
+        row(g0).gap(2. * k),
+        row(r1),
+        row(g1).gap(2. * k),
+        row(r2),
+        row(g2).gap(2. * k),
+    ];
+    let stream = column(&stream)
+        .gap(5. * k)
+        .padding(9. * k)
+        .background(ss2::GLASS);
+    let at = anchor(stream.size, screen, Corner::BottomRight, margin);
+    o.panels.show(hud, at, UiInput::default(), stream);
+    ss2::bevel(hud, bounds(at, stream.size), px);
+
+    // Control dock: the same commands as Space, 1, 2, A, K and +/-.
+    let tab = |label, command| button(label, command).scale(k).padding(5. * k);
+    let [slow, fast] = RATE_RANGE;
+    let dock = [
+        tab(
+            if flight.paused { "RESUME" } else { "PAUSE" },
+            Command::Pause,
+        ),
+        space(4. * k, 1.),
+        ss2::label("CAM", k).padding(5. * k),
+        tab("1", Command::Camera(0)).disabled(flight.manual == Some(0)),
+        tab("2", Command::Camera(1)).disabled(flight.manual == Some(1)),
+        tab("TOUR", Command::Tour).disabled(!manual),
+        space(4. * k, 1.),
+        tab(
+            if flight.velocity {
+                "ALBEDO"
+            } else {
+                "VELOCITY"
+            },
+            Command::Velocity,
+        ),
+        space(4. * k, 1.),
+        ss2::label("RATE", k).padding(5. * k),
+        tab("-", Command::Slower).disabled(flight.rate <= slow),
+        tab("+", Command::Faster).disabled(flight.rate >= fast),
+        space(6. * k, 1.),
+        chip("DRAG", k, ss2::INK, ss2::WELL).padding(5. * k),
+        ss2::label("ORBIT", k).padding(5. * k),
+        chip("WHEEL", k, ss2::INK, ss2::WELL).padding(5. * k),
+        ss2::label("ZOOM", k).padding(5. * k),
+        chip("H", k, ss2::INK, ss2::WELL).padding(5. * k),
+        ss2::label("HUD", k).padding(5. * k),
+    ];
+    let dock = row(&dock)
+        .gap(6. * k)
+        .padding(6. * k)
+        .background(ss2::GLASS);
+    let at = anchor(dock.size, screen, Corner::BottomLeft, margin);
+    o.command = o.dock.show(hud, at, input, dock).or(o.command);
+    ss2::bevel(hud, bounds(at, dock.size), px);
+    Ok(())
 }

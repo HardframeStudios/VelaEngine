@@ -1,5 +1,5 @@
 //! Desktop presentation and controls for the ring observatory.
-use super::{HEIGHT, Options, Survey, WIDTH};
+use super::{HEIGHT, Options, Survey, WIDTH, observatory::Command};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use vela::{
@@ -99,6 +99,10 @@ impl Session {
         };
         let view = frame.texture.create_view(&Default::default());
         self.demo.draw(Some(&view))?;
+        // Dock clicks take the same path as their keyboard shortcuts.
+        if let Some(command) = self.demo.observatory.overlay.command.take() {
+            command.apply(&mut self.demo.opts.flight);
+        }
         self.window.pre_present_notify();
         self.demo.manager.queue.present(frame);
         let done = self.demo.time.frame >= self.demo.opts.frames;
@@ -112,32 +116,45 @@ impl Session {
 
     pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) {
         let f = &mut self.demo.opts.flight;
-        match key {
-            Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => f.navigate(-0.04, 0., 0.),
-            Key::Named(NamedKey::ArrowRight) => f.navigate(0.04, 0., 0.),
-            Key::Named(NamedKey::ArrowUp) => f.navigate(0., 0., 0.08),
-            Key::Named(NamedKey::ArrowDown) => f.navigate(0., 0., -0.08),
-            _ if repeat => {}
-            Key::Named(NamedKey::Space) => f.paused = !f.paused,
+        let command = match key {
+            Key::Named(NamedKey::Escape) => {
+                events.exit();
+                return;
+            }
+            Key::Named(NamedKey::ArrowLeft) => return f.navigate(-0.04, 0., 0.),
+            Key::Named(NamedKey::ArrowRight) => return f.navigate(0.04, 0., 0.),
+            Key::Named(NamedKey::ArrowUp) => return f.navigate(0., 0., 0.08),
+            Key::Named(NamedKey::ArrowDown) => return f.navigate(0., 0., -0.08),
+            _ if repeat => return,
+            Key::Named(NamedKey::Space) => Command::Pause,
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "1" => f.manual = Some(0),
-                "2" => f.manual = Some(1),
-                "a" => {
-                    f.manual = None;
-                    f.orbit_time = None;
-                    f.azimuth = 0.;
-                    f.elevation = 0.;
-                    f.zoom = 1.;
+                "1" => Command::Camera(0),
+                "2" => Command::Camera(1),
+                "a" => Command::Tour,
+                "h" => {
+                    f.hud = !f.hud;
+                    return;
                 }
-                "h" => f.hud = !f.hud,
-                "k" => f.velocity = !f.velocity,
-                "=" | "+" => f.rate = (f.rate * 2.).min(5760.),
-                "-" => f.rate = (f.rate * 0.5).max(1.),
-                _ => {}
+                "k" => Command::Velocity,
+                "=" | "+" => Command::Faster,
+                "-" => Command::Slower,
+                _ => return,
             },
-            _ => {}
-        }
+            _ => return,
+        };
+        command.apply(f);
+    }
+
+    /// Map a window pixel into the letterboxed `WIDTH × HEIGHT` HUD space
+    /// that `Observatory::draw` uses for its viewport.
+    pub fn hud_point(&self, p: PhysicalPosition<f64>) -> PhysicalPosition<f64> {
+        let (w, h) = (f64::from(self.config.width), f64::from(self.config.height));
+        let (fw, fh) = (f64::from(WIDTH), f64::from(HEIGHT));
+        let scale = (w / fw).min(h / fh).max(f64::EPSILON);
+        PhysicalPosition::new(
+            (p.x - (w - (fw * scale).min(w)) * 0.5) / scale,
+            (p.y - (h - (fh * scale).min(h)) * 0.5) / scale,
+        )
     }
 }
 
@@ -165,6 +182,22 @@ impl ApplicationHandler for Host {
         let Some(s) = &mut self.session else {
             return;
         };
+        // The HUD bridge sees every event, with the cursor in HUD space.
+        let hud_event = match event {
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            } => Some(WindowEvent::CursorMoved {
+                device_id,
+                position: s.hud_point(position),
+            }),
+            _ => None,
+        };
+        s.demo
+            .observatory
+            .overlay
+            .actions
+            .window_event(hud_event.as_ref().unwrap_or(&event));
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
@@ -173,7 +206,10 @@ impl ApplicationHandler for Host {
                 state,
                 ..
             } => {
-                s.dragging = state.is_pressed();
+                // A press on a dock button is a click, not an orbit drag.
+                let over_dock =
+                    s.demo.opts.flight.hud && s.demo.observatory.overlay.dock.hover.is_some();
+                s.dragging = state.is_pressed() && !over_dock;
             }
             WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
                 s.dragging = false;

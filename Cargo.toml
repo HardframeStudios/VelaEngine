@@ -168,15 +168,15 @@ required-features = ["devtools", "input", "events", "navigation", "ui"]
 
 [[example]]
 name = "optics"
-required-features = ["devtools", "optics", "post"]
+required-features = ["devtools", "optics", "post", "ui", "input"]
 
 [[example]]
 name = "animation"
-required-features = ["devtools", "animation-blending", "gpu-skinning", "morph-targets", "collision"]
+required-features = ["devtools", "animation-blending", "gpu-skinning", "morph-targets", "collision", "input", "ui"]
 
 [[example]]
 name = "large_world"
-required-features = ["devtools", "streaming-demo"]
+required-features = ["devtools", "streaming-demo", "ui", "input"]
 
 [[example]]
 name = "baked"
@@ -184,27 +184,27 @@ required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency
 
 [[example]]
 name = "atom"
-required-features = ["desktop", "hud", "diagnostics", "devtools"]
+required-features = ["desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "garden"
-required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
+required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "terrain"
-required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
+required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "shaders"
-required-features = ["desktop", "hud", "diagnostics", "devtools"]
+required-features = ["desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "afterlight"
-required-features = ["taa", "devtools"]
+required-features = ["taa", "devtools", "ui", "input"]
 
 [[example]]
 name = "volumetrics"
-required-features = ["taa", "lighting", "desktop", "hud", "diagnostics", "devtools"]
+required-features = ["taa", "lighting", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [lints]
 workspace = true

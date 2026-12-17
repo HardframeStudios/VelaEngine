@@ -3,6 +3,8 @@
 //! instances a shared, illustrative closed-shell density and enlarged nucleus.
 #[path = "atom_sim/devtools.rs"]
 pub mod devtools;
+#[path = "atom_sim/hud.rs"]
+pub mod hud;
 #[path = "atom_sim/lattice.rs"]
 pub mod lattice;
 #[path = "atom_sim/model.rs"]
@@ -22,7 +24,6 @@ use model::{init_tddft_atom, pack_atom_cloud};
 use pool::{DENSITY_SAMPLES, Rng, WORLD_RADIUS};
 use std::{
     f32::consts::TAU,
-    fmt::Write,
     num::NonZero,
     sync::{
         Arc, Mutex,
@@ -61,6 +62,8 @@ pub struct Options {
     pub lod_density: f32,
     pub vsync: bool,
     pub hud: bool,
+    /// Keep the overlay in `--output` captures.
+    pub capture_hud: bool,
     pub headless: bool,
     pub software: bool,
     pub frozen: bool,
@@ -81,6 +84,7 @@ impl Default for Options {
             lod_density: 0.50,
             vsync: false,
             hud: true,
+            capture_hud: false,
             headless: false,
             software: false,
             frozen: false,
@@ -156,6 +160,7 @@ pub fn parse_args() -> Result<Options> {
             "--surface" => o.density_only = false,
             "--vsync" => o.vsync = true,
             "--no-hud" => o.hud = false,
+            "--capture-hud" => o.capture_hud = true,
             "--headless" => o.headless = true,
             "--software" => o.software = true,
             "--threads" => o.threads = it.next().context("--threads requires a count")?.parse()?,
@@ -181,7 +186,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: atom [--element Ne|Ar|Kr|Xe] [--temperature K] [--atoms N] [--cloud|--surface] [--lod F] [--split-px F] [--frozen] [--vsync] [--no-hud] [--headless] [--software] [--threads N] [--frames N] [--output FILE.ppm] [--port P]"
+                    "Usage: atom [--element Ne|Ar|Kr|Xe] [--temperature K] [--atoms N] [--cloud|--surface] [--lod F] [--split-px F] [--frozen] [--vsync] [--no-hud] [--capture-hud] [--headless] [--software] [--threads N] [--frames N] [--output FILE.ppm] [--port P]"
                 );
                 std::process::exit(0);
             }
@@ -417,6 +422,7 @@ pub struct AtomDemo {
     pub last_stats: CloudStats,
     pub present_label: String,
     pub status: String,
+    pub overlay: hud::Overlay,
     pub dt_bridge: devtools::AtomDevtools,
 }
 
@@ -434,7 +440,8 @@ impl AtomDemo {
         if let Some(split) = opts.split_px {
             cloud.split_px = split;
         }
-        let hud = Hud::new(&device, format);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1024);
         let timer = PassTimer::new(&device, &queue);
         let paused = opts.frozen;
         // Pause background TDDFT worker in headless mode so benchmarks and `--output` are deterministic.
@@ -473,6 +480,7 @@ impl AtomDemo {
             last_stats: CloudStats::default(),
             present_label: "Offscreen".into(),
             status: String::with_capacity(384),
+            overlay: hud::Overlay::default(),
             dt_bridge,
         })
     }
@@ -637,99 +645,6 @@ impl AtomDemo {
         self.dt_bridge.publish(self.paused, &snap);
         Ok(())
     }
-
-    pub fn update_hud(&mut self, width: u32, height: u32) -> std::fmt::Result {
-        let s = self.frames.summary();
-        let st = self.last_stats;
-        self.status.clear();
-        writeln!(
-            self.status,
-            "{} | {} {} | {:.2} ps | {:.1} K{}",
-            self.opts.element.isotope,
-            self.opts.atoms,
-            if self.opts.atoms == 1 {
-                "atom"
-            } else {
-                "atoms"
-            },
-            self.crystal.steps as f64 * STEP_PS as f64,
-            self.crystal.temperature(),
-            if self.paused { "  PAUSED" } else { "" }
-        )?;
-        writeln!(
-            self.status,
-            "E {:+.2} meV/atom   MD #{}   Cloud #{}",
-            self.crystal.energy_mev_per_atom(),
-            self.crystal.steps,
-            self.physics_step
-        )?;
-        write!(
-            self.status,
-            "{:.0} FPS   {:.2} ms   P95 {:.2}",
-            s.fps, s.mean_ms, s.p95_ms
-        )?;
-        if let Some(ms) = self.gpu_ms {
-            write!(self.status, "   GPU {ms:.2} ms")?;
-        }
-        writeln!(
-            self.status,
-            "\n{} visible   {} samples   {}",
-            st.instances_visible, st.particles_scheduled, self.present_label
-        )?;
-        write!(
-            self.status,
-            "Arrows: view  1-4: size  C: cloud  Space: pause"
-        )?;
-        if !self.opts.hud {
-            return Ok(());
-        }
-        let scale = if width >= 1200 && height >= 680 {
-            1.25
-        } else {
-            1.0
-        };
-        let hud = &mut self.hud;
-        hud.begin(width, height);
-        let cyan = [56, 224, 255, 255];
-        let panel_w = 405.0 * scale;
-        let panel_h = 100.0 * scale;
-        hud.rect([8.0, 8.0, panel_w, panel_h], [2, 6, 16, 212]);
-        hud.rect([8.0, 8.0, 2.5 * scale, panel_h], cyan);
-        let x = 8.0 + 9.0 * scale;
-        hud.text(
-            [x, 8.0 + 7.0 * scale],
-            scale,
-            cyan,
-            if self.opts.atoms == 1 {
-                "VELA / ISOLATED ATOM    VALENCE DENSITY"
-            } else {
-                "VELA / FCC CRYSTAL    LENNARD-JONES 12-6"
-            },
-        );
-        for (i, ms) in self.frames.history().enumerate() {
-            let bh = (ms as f32 * 0.9).round().clamp(1.0, 18.0);
-            hud.rect(
-                [
-                    x + (i as f32 * 2.5).floor() * scale,
-                    8.0 + (34.0 - bh) * scale,
-                    2.0 * scale,
-                    bh * scale,
-                ],
-                if ms > 16.67 {
-                    [255, 148, 42, 255]
-                } else {
-                    cyan
-                },
-            );
-        }
-        hud.text(
-            [x, 8.0 + 40.0 * scale],
-            scale,
-            [218, 242, 255, 255],
-            &self.status,
-        );
-        Ok(())
-    }
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
@@ -823,7 +738,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
     );
     report_crystal(&demo.crystal);
     if let Some(path) = output {
-        demo.opts.hud = false;
+        demo.opts.hud = demo.opts.capture_hud;
         demo.paused = true;
         demo.draw(&view, WIDTH, HEIGHT, true)?;
         readback::save(&demo.device, &demo.queue, &tex, &path)?;

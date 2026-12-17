@@ -12,6 +12,8 @@ pub mod benchmark;
 pub mod controls;
 #[path = "shader_lab/devtools.rs"]
 pub mod devtools;
+#[path = "shader_lab/hud.rs"]
+pub mod hud;
 #[path = "shader_lab/materials.rs"]
 pub mod materials;
 #[path = "shader_lab/readback.rs"]
@@ -302,7 +304,8 @@ impl ShaderLab {
         let diff_pipe = DiffPipeline::new(&device, format)?;
         let depth = gpu::depth_texture(&device, width.max(1), height.max(1));
         let offscreen = OffscreenTargets::new(&device, format, width, height, &diff_pipe);
-        let hud = Hud::new(&device, format);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1536);
         let timer = PassTimer::new(&device, &queue);
         let mut gallery = scene::build_gallery()?;
         gallery.fit_viewport(width, height);
@@ -810,11 +813,6 @@ impl ShaderLab {
             self.status,
             "1:Split  2:GLSL  3:TSL  D:Diff  Space:Pause  H:HUD  V:VSync  Drag:Orbit  Wheel:Zoom  R:Reset"
         )?;
-
-        if !self.opts.hud {
-            return Ok(());
-        }
-
         self.draw_controls(width, height)
     }
 }

@@ -1,4 +1,7 @@
 mod atlas;
+mod hud;
+#[path = "../shared/hud_kit.rs"]
+pub mod hud_kit;
 mod moon;
 mod runner;
 use super::{readback, report};
@@ -10,14 +13,11 @@ use vela::{
 mod orbit;
 #[path = "../afterlight/orbit_input.rs"]
 mod orbit_input;
-use orbit_input::Input;
+use hud::Input;
 #[path = "../afterlight/window.rs"]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    fmt::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use vela::{
     devtools::{Action, Command, Inspector, edit, json, web},
     diagnostics::FrameTimes,
@@ -85,7 +85,7 @@ struct Chamber {
     server: Option<web::Server>,
     published: Instant,
     timing: FrameTimes<90>,
-    caption: String,
+    overlay: hud::Overlay,
 }
 impl Chamber {
     fn new(
@@ -135,7 +135,8 @@ impl Chamber {
             emitting: false,
         };
         let dust_emitters = [emit(384, dust)?, emit(384, dust)?];
-        let hud = Hud::with_depth_format(&device, format, None);
+        let mut hud = Hud::with_depth_format(&device, format, None);
+        hud.glyphs.reserve(1024);
         let inspector = Inspector::new(32);
         let server = if opts.headless {
             None
@@ -174,7 +175,7 @@ impl Chamber {
             server,
             published: Instant::now(),
             timing: FrameTimes::default(),
-            caption: String::with_capacity(128),
+            overlay: hud::Overlay::default(),
         })
     }
     fn orbit(&mut self, angles: Vec3, zoom: f32) -> Result<()> {
@@ -200,6 +201,10 @@ impl Chamber {
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, delta: Duration) -> Result<()> {
+        // Dock clicks replay the keyboard path before this frame advances.
+        if let Some(code) = self.overlay.command.take() {
+            self.key(code)?;
+        }
         let request = self.inspector.recorder.pending();
         let mut step = false;
         if let Some(req) = &request {
@@ -252,11 +257,14 @@ impl Chamber {
             self.tick += 1;
             self.remainder -= STEP;
         }
-        let runner = &mut self.runner;
-        let feet = runner.controller.feet();
+        let feet = self.runner.controller.feet();
         self.moon
-            .track(&mut self.scene, feet, &runner.graph.mixer.pose, cut)?;
-        runner.prepare(&mut self.scene)?;
+            .track(&mut self.scene, feet, &self.runner.graph.mixer.pose, cut)?;
+        self.runner.prepare(&mut self.scene)?;
+        let size = target.texture().size();
+        self.update_hud([size.width, size.height], fps)?;
+        let show_hud = self.opts.hud;
+        let runner = &mut self.runner;
         let Renderer {
             device,
             queue,
@@ -265,57 +273,6 @@ impl Chamber {
             effects,
             dust_emitters,
         } = &mut self.renderer;
-        let size = target.texture().size();
-        if self.opts.hud {
-            hud.begin(size.width, size.height);
-            let s = (size.height as f32 / 800.).max(1.);
-            let white = [245, 244, 255, 255];
-            let accent = [255, 203, 140, 255];
-            let shade = [6, 10, 19, 201];
-            hud.rect([24., 24., 320. * s, 74. * s], shade);
-            hud.rect([24., 24., 5. * s, 74. * s], [232, 28, 30, 255]);
-            hud.text([40., 36.], s * 1.65, white, "CCCP   /   LUNA");
-            self.caption.clear();
-            write!(
-                self.caption,
-                "{}   {:.1} M/S    {:.0} FPS   {}",
-                runner.graph.mixer.clip.name,
-                runner.speed,
-                fps,
-                if self.inspector.paused {
-                    "PAUSED"
-                } else if self.intent.is_some() {
-                    "MANUAL"
-                } else {
-                    "AUTO"
-                }
-            )?;
-            hud.text([40., 36. + 29. * s], s, accent, &self.caption);
-            let right = size.width as f32 - 264. * s;
-            if right > 360. * s {
-                hud.text([right, 38.], s * 1.26, white, "MARE IMBRIUM    /   EVA");
-                hud.text([right, 64.], s, accent, "GRAVITY   1.62 M/S2");
-            }
-            let y = size.height as f32 - 45. * s;
-            if right > 660. * s {
-                self.caption.clear();
-                write!(
-                    self.caption,
-                    "DIST {:05.1} M   ALT {:.2} M",
-                    runner.distance,
-                    feet.y.max(0.)
-                )?;
-                hud.rect([right - 10., y - 10., 240. * s, 31. * s], shade);
-                hud.text([right, y], s, accent, &self.caption);
-            }
-            hud.rect([24., y - 10., 615. * s, 31. * s], shade);
-            hud.text(
-                [36., y],
-                s,
-                white,
-                "1 IDLE   2 WALK   3 RUN   SPACE JUMP   A AUTO   P PAUSE   H HUD   DRAG ORBIT",
-            );
-        }
         for (dust, bone) in dust_emitters.iter_mut().zip([6, 11]) {
             let boot =
                 runner.graph.mixer.pose.world[bone].transform_point3(Vec3::new(-0.05, -0.073, 0.));
@@ -381,7 +338,7 @@ impl Chamber {
                 },
             ),
             |encoder| {
-                if self.opts.hud {
+                if show_hud {
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("runner telemetry"),
                         color_attachments: &[Some(w::RenderPassColorAttachment {

@@ -2,16 +2,20 @@
 //! B hides the optical bench (`--sky-only`), R switches the exaggerated
 //! Hawking detector (`--no-hawking`), `--time 6` starts six seconds in.
 //! Drag to orbit, scroll to zoom. Tab toggles the dielectric pass; P toggles
-//! focused photons. Space freezes the orbits and sun. H toggles telemetry.
+//! focused photons. Space freezes the orbits and sun. H toggles telemetry;
+//! the bottom dock tabs click through the same key handlers.
 //! Headless: `--output /tmp/orrery.ppm` or `--benchmark --save`.
 //! `--raw` selects the lighting resolve without the bloom/film post stack.
 mod cosmos;
 mod horizon;
+mod hud;
+#[path = "../shared/hud_kit.rs"]
+pub mod hud_kit;
 #[path = "../afterlight/orbit.rs"]
 mod orbit;
 #[path = "../afterlight/orbit_input.rs"]
 mod orbit_input;
-use orbit_input::Input;
+use hud::Input;
 #[path = "../atom_sim/readback.rs"]
 pub mod readback;
 #[path = "../garden_sim/report.rs"]
@@ -20,10 +24,7 @@ mod sky_shader;
 #[path = "../afterlight/window.rs"]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    fmt::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use vela::{
     devtools::{Action, Command, Inspector, edit, json, web},
     diagnostics::FrameTimes,
@@ -108,7 +109,7 @@ struct Chamber {
     server: Option<web::Server>,
     published: Instant,
     timing: FrameTimes<90>,
-    caption: String,
+    overlay: hud::Overlay,
 }
 impl Chamber {
     fn new(
@@ -140,7 +141,8 @@ impl Chamber {
         let mut scene = Scene::new();
         let (camera, sun, bench) = cosmos::build(&mut scene)?;
         scene.set_visible(bench, !opts.sky_only)?;
-        let hud = Hud::with_depth_format(&device, format, None);
+        let mut hud = Hud::with_depth_format(&device, format, None);
+        hud.glyphs.reserve(1536);
         let inspector = Inspector::new(32);
         let server = if opts.headless {
             None
@@ -178,7 +180,7 @@ impl Chamber {
             server,
             published: Instant::now(),
             timing: FrameTimes::default(),
-            caption: String::with_capacity(128),
+            overlay: hud::Overlay::default(),
         })
     }
     fn orbit(&mut self, angles: Vec3, zoom: f32) -> Result<()> {
@@ -209,6 +211,10 @@ impl Chamber {
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, delta: Duration) -> Result<()> {
+        // Dock clicks replay the keyboard path before this frame advances.
+        if let Some(code) = self.overlay.command.take() {
+            self.key(code)?;
+        }
         let request = self.inspector.recorder.pending();
         let mut step = false;
         if let Some(req) = &request {
@@ -246,6 +252,8 @@ impl Chamber {
             self.scene.transform_mut(self.sun)?.position =
                 Quat::from_rotation_y(time * 0.24) * Vec3::new(-3.8, 8., -3.4);
         }
+        let size = target.texture().size();
+        self.update_hud(size.width, size.height, fps)?;
         let Renderer {
             device,
             queue,
@@ -253,7 +261,6 @@ impl Chamber {
             horizon,
             hud,
         } = &mut self.renderer;
-        let size = target.texture().size();
         horizon.update(
             queue,
             self.scene.transform(self.camera)?,
@@ -261,41 +268,6 @@ impl Chamber {
             time,
             self.opts.sky_only,
         );
-        if self.opts.hud {
-            hud.begin(size.width, size.height);
-            let s = (size.height as f32 / 800.).max(1.);
-            let cyan = [121, 226, 255, 255];
-            let white = [222, 235, 245, 255];
-            let shade = [2, 6, 17, 186];
-            hud.rect([20., 20., 365. * s, 78. * s], shade);
-            hud.text([32., 30.], s * 1.6, white, "BINARY HORIZON");
-            hud.text(
-                [32., 30. + 46. * s],
-                s,
-                cyan,
-                if horizon.hawking {
-                    "R  HAWKING  6.17E-16 K   AMPLIFIED"
-                } else {
-                    "R  HAWKING DETECTOR OFF"
-                },
-            );
-            self.caption.clear();
-            write!(
-                self.caption,
-                "{fps:.0} FPS   {} LENSES   {} PHOTONS",
-                pipe.optics.visible.len(),
-                pipe.optics.photons.len()
-            )?;
-            hud.text([32., 30. + 25. * s], s, cyan, &self.caption);
-            let y = size.height as f32 - 44. * s;
-            hud.rect([20., y - 10., 624. * s, 30. * s], shade);
-            hud.text(
-                [32., y],
-                s,
-                white,
-                "DRAG ORBIT  WHEEL ZOOM  B BENCH  TAB GLASS  P CAUSTICS  SPACE PAUSE  H HUD",
-            );
-        }
         pipe.post_delta_seconds = dt.as_secs_f32();
         pipe.render_with(queue, &mut self.scene, self.camera, target, |encoder| {
             if self.opts.hud {

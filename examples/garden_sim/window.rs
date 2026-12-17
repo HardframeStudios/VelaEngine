@@ -1,6 +1,6 @@
 //! Interactive uncapped-FPS desktop window for `examples/garden.rs`.
 
-use super::{GardenDemo, HEIGHT, Options, WIDTH};
+use super::{GardenDemo, HEIGHT, Options, WIDTH, hud::Command};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
@@ -100,6 +100,10 @@ impl Session {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
+        // VSYNC can reconfigure the surface, which requires no outstanding frame.
+        if let Some(command) = self.demo.overlay.command.take() {
+            self.apply(command)?;
+        }
         let frame = match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => frame,
             Outdated | Lost => {
@@ -113,6 +117,7 @@ impl Session {
             Validation => anyhow::bail!("surface validation failed"),
         };
         let view = frame.texture.create_view(&Default::default());
+        self.demo.overlay.captured = self.captured;
         self.demo
             .draw(&view, self.config.width, self.config.height)?;
         self.window.pre_present_notify();
@@ -166,108 +171,150 @@ impl Session {
                 self.demo.walk_to_sight();
             }
         } else if pressed {
+            // A press on a dock button is a click, not a look drag.
+            let over_dock = self.demo.opts.hud
+                && self.demo.overlay.actions.cursor.is_some_and(|p| {
+                    self.demo
+                        .overlay
+                        .dock
+                        .buttons
+                        .iter()
+                        .any(|(_, [x, y, w, h])| {
+                            p.x >= *x && p.y >= *y && p.x < x + w && p.y < y + h
+                        })
+                });
+            if over_dock {
+                return;
+            }
             self.drag_distance = Some(0.);
         } else if self.drag_distance.take().is_some_and(|d| d < 6.) {
             self.capture();
         }
     }
 
-    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) {
+    /// The single command path shared by keys and dock clicks.
+    pub fn apply(&mut self, command: Command) -> Result<()> {
         let d = &mut self.demo;
+        match command {
+            Command::Pause => d.paused = !d.paused,
+            Command::Orbit => d.opts.sun_move = !d.opts.sun_move,
+            Command::View => d.settings.debug_view = d.settings.debug_view.next(),
+            Command::Geometry => d.toggle_geometry()?,
+            Command::Clusters => {
+                use vela::lighting::DebugView;
+                d.settings.debug_view = if d.settings.debug_view == DebugView::GeometryClusters {
+                    DebugView::Lit
+                } else {
+                    DebugView::GeometryClusters
+                };
+            }
+            Command::Occlusion => {
+                d.opts.occlusion = !d.opts.occlusion;
+                d.set_occlusion(d.opts.occlusion);
+            }
+            Command::Shader => d.opts.shader_mode = d.opts.shader_mode.next(),
+            Command::Vsync => {
+                d.opts.vsync = !d.opts.vsync;
+                self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
+                d.present_label = format!("{:?}", self.config.present_mode);
+                self.surface.configure(&d.device, &self.config);
+            }
+            Command::Stats => {
+                d.detailed_hud = !d.detailed_hud;
+                d.opts.hud = true;
+            }
+            Command::Stage(1) => {
+                d.settings.toggle_stage(STAGE_CSM);
+            }
+            Command::Stage(2) => {
+                d.settings.toggle_stage(STAGE_SHADOW_CACHE);
+            }
+            Command::Stage(3) => {
+                d.settings.toggle_stage(STAGE_HDR);
+            }
+            Command::Stage(4) => {
+                let on = d.settings.toggle_stage(STAGE_GTAO);
+                d.settings.set_stage(STAGE_BENT_NORMAL, on);
+            }
+            Command::Stage(5) => {
+                d.settings.toggle_stage(STAGE_CONTACT_SHADOWS);
+            }
+            Command::Stage(6) => {
+                d.settings.toggle_stage(STAGE_CLUSTERED_LIGHTS);
+            }
+            Command::Stage(7) => {
+                d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
+            }
+            Command::Stage(8) => d.settings.hdr.edge_aa = !d.settings.hdr.edge_aa,
+            Command::Stage(_) => {}
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) {
+        let mut command = None;
         match key {
             Key::Named(NamedKey::Escape) if repeat => {}
             Key::Named(NamedKey::Escape) if self.captured => self.release(),
             Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::Tab) if !repeat => {
-                d.settings.debug_view = d.settings.debug_view.next();
-            }
-            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "p" if !repeat => d.paused = !d.paused,
-                "q" => d.rotate_sun(-0.08),
-                "e" => d.rotate_sun(0.08),
-                _ if repeat => {}
-                "1" => {
-                    d.settings.toggle_stage(STAGE_CSM);
-                }
-                "2" => {
-                    d.settings.toggle_stage(STAGE_SHADOW_CACHE);
-                }
-                "3" => {
-                    d.settings.toggle_stage(STAGE_HDR);
-                }
-                "4" => {
-                    let on = d.settings.toggle_stage(STAGE_GTAO);
-                    d.settings.set_stage(STAGE_BENT_NORMAL, on);
-                }
-                "5" => {
-                    d.settings.toggle_stage(STAGE_CONTACT_SHADOWS);
-                }
-                "6" => {
-                    d.settings.toggle_stage(STAGE_CLUSTERED_LIGHTS);
-                }
-                "7" => {
-                    d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
-                }
-                "8" => d.settings.hdr.edge_aa = !d.settings.hdr.edge_aa,
-                "i" => {
-                    d.detailed_hud = !d.detailed_hud;
-                    d.opts.hud = true;
-                }
-                "c" => {
-                    if let Err(err) = d.toggle_geometry() {
-                        eprintln!("Geometry switch failed: {err}");
+            Key::Named(NamedKey::Tab) if !repeat => command = Some(Command::View),
+            Key::Character(c) => {
+                let text = c.to_ascii_lowercase();
+                match text.as_str() {
+                    "q" => self.demo.rotate_sun(-0.08),
+                    "e" => self.demo.rotate_sun(0.08),
+                    _ if repeat => {}
+                    "p" => command = Some(Command::Pause),
+                    "t" => command = Some(Command::Orbit),
+                    "i" => command = Some(Command::Stats),
+                    "c" => command = Some(Command::Geometry),
+                    "o" => command = Some(Command::Occlusion),
+                    "g" => command = Some(Command::Clusters),
+                    "m" => command = Some(Command::Shader),
+                    "h" => self.demo.opts.hud = !self.demo.opts.hud,
+                    "b" => println!("{}", self.demo.status),
+                    "v" => command = Some(Command::Vsync),
+                    "1" => command = Some(Command::Stage(1)),
+                    "2" => command = Some(Command::Stage(2)),
+                    "3" => command = Some(Command::Stage(3)),
+                    "4" => command = Some(Command::Stage(4)),
+                    "5" => command = Some(Command::Stage(5)),
+                    "6" => command = Some(Command::Stage(6)),
+                    "7" => command = Some(Command::Stage(7)),
+                    "8" => command = Some(Command::Stage(8)),
+                    "[" => {
+                        let next = if self.demo.opts.lights > 64 {
+                            (self.demo.opts.lights / 2).max(64)
+                        } else {
+                            0
+                        };
+                        let _ = self.demo.rebuild_world(self.demo.opts.scale, next);
                     }
+                    "]" => {
+                        let next = if self.demo.opts.lights == 0 {
+                            0
+                        } else {
+                            (self.demo.opts.lights * 2).min(4096)
+                        };
+                        let _ = self.demo.rebuild_world(self.demo.opts.scale, next);
+                    }
+                    "-" => {
+                        let next = self.demo.opts.scale.saturating_sub(1);
+                        let _ = self.demo.rebuild_world(next, self.demo.opts.lights);
+                    }
+                    "=" => {
+                        let next = (self.demo.opts.scale + 1).min(2);
+                        let _ = self.demo.rebuild_world(next, self.demo.opts.lights);
+                    }
+                    _ => {}
                 }
-                "o" => {
-                    d.opts.occlusion = !d.opts.occlusion;
-                    d.set_occlusion(d.opts.occlusion);
-                }
-                "t" => d.opts.sun_move = !d.opts.sun_move,
-                "g" => {
-                    use vela::lighting::DebugView;
-                    d.settings.debug_view = if d.settings.debug_view == DebugView::GeometryClusters
-                    {
-                        DebugView::Lit
-                    } else {
-                        DebugView::GeometryClusters
-                    };
-                }
-                "m" => d.opts.shader_mode = d.opts.shader_mode.next(),
-                "h" => d.opts.hud = !d.opts.hud,
-                "b" => println!("{}", d.status),
-                "v" => {
-                    d.opts.vsync = !d.opts.vsync;
-                    self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
-                    d.present_label = format!("{:?}", self.config.present_mode);
-                    self.surface.configure(&d.device, &self.config);
-                }
-                "[" => {
-                    let next = if d.opts.lights > 64 {
-                        (d.opts.lights / 2).max(64)
-                    } else {
-                        0
-                    };
-                    let _ = d.rebuild_world(d.opts.scale, next);
-                }
-                "]" => {
-                    let next = if d.opts.lights == 0 {
-                        0
-                    } else {
-                        (d.opts.lights * 2).min(4096)
-                    };
-                    let _ = d.rebuild_world(d.opts.scale, next);
-                }
-                "-" => {
-                    let next = d.opts.scale.saturating_sub(1);
-                    let _ = d.rebuild_world(next, d.opts.lights);
-                }
-                "=" => {
-                    let next = (d.opts.scale + 1).min(2);
-                    let _ = d.rebuild_world(next, d.opts.lights);
-                }
-                _ => {}
-            },
+            }
             _ => {}
+        }
+        if let Some(command) = command
+            && let Err(err) = self.apply(command)
+        {
+            eprintln!("Command failed: {err}");
         }
     }
 }
@@ -307,6 +354,7 @@ impl ApplicationHandler for Host {
         let Some(s) = &mut self.session else {
             return;
         };
+        s.demo.overlay.actions.window_event(&event);
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),

@@ -1,5 +1,5 @@
 //! Interactive uncapped-FPS desktop window for `examples/atom.rs`.
-use super::{AtomDemo, HEIGHT, Options, WIDTH};
+use super::{AtomDemo, HEIGHT, Options, WIDTH, hud::Command};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
@@ -105,6 +105,9 @@ impl Session {
         let view = frame.texture.create_view(&Default::default());
         self.demo
             .draw(&view, self.config.width, self.config.height, false)?;
+        if let Some(command) = self.demo.overlay.command.take() {
+            apply(&mut self.demo, command);
+        }
         self.window.pre_present_notify();
         self.demo.queue.present(frame);
         self.rendered += 1;
@@ -142,12 +145,9 @@ impl Session {
                 d.zoom = (d.zoom * 1.11).min(440.0);
             }
             _ if repeat => {}
-            Key::Named(NamedKey::Space) => d.toggle_pause(),
+            Key::Named(NamedKey::Space) => apply(d, Command::Pause),
             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                "c" if d.opts.atoms > 1 => {
-                    d.opts.density_only = !d.opts.density_only;
-                    d.set_cloud(d.worker.current());
-                }
+                "c" => apply(d, Command::Cloud),
                 "h" => d.opts.hud = !d.opts.hud,
                 "v" => {
                     d.opts.vsync = !d.opts.vsync;
@@ -157,14 +157,27 @@ impl Session {
                 }
                 "[" => d.set_atom_count((d.opts.atoms / 2).max(1)),
                 "]" => d.set_atom_count(d.opts.atoms * 2),
-                "1" => d.set_atom_count(1),
-                "2" => d.set_atom_count(64),
-                "3" => d.set_atom_count(1024),
-                "4" => d.set_atom_count(4096),
+                "1" => apply(d, Command::Atoms(1)),
+                "2" => apply(d, Command::Atoms(64)),
+                "3" => apply(d, Command::Atoms(1024)),
+                "4" => apply(d, Command::Atoms(4096)),
                 _ => {}
             },
             _ => {}
         }
+    }
+}
+
+/// Shared by keyboard shortcuts and the HUD dock.
+pub fn apply(d: &mut AtomDemo, command: Command) {
+    match command {
+        Command::Pause => d.toggle_pause(),
+        Command::Cloud if d.opts.atoms > 1 => {
+            d.opts.density_only = !d.opts.density_only;
+            d.set_cloud(d.worker.current());
+        }
+        Command::Cloud => {}
+        Command::Atoms(n) => d.set_atom_count(n),
     }
 }
 
@@ -192,6 +205,7 @@ impl ApplicationHandler for Host {
         let Some(s) = &mut self.session else {
             return;
         };
+        s.demo.overlay.actions.window_event(&event);
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),

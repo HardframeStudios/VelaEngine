@@ -1,14 +1,19 @@
 //! cargo run --release --example gameplay --features gameplay,gamepad
 //! Walk to the gold relays with WASD (or left stick), use E or south button.
-//! Navigate the menu with arrows and Enter, D-pad and Start, or the mouse.
-//! `--benchmark --save` exercises the same view and simulation offscreen.
+//! Navigate the dock with arrows and Enter, D-pad and Start, or the mouse;
+//! P pauses, T toggles the scout trail, B remaps the use key.
+//! `--benchmark --save` exercises the same view and simulation offscreen;
+//! `--output /tmp/relay.ppm` captures the last headless frame.
+#[path = "gameplay_sim/hud.rs"]
+pub mod hud;
+#[path = "atom_sim/readback.rs"]
+mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 #[path = "afterlight/window.rs"]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fmt::Write,
     hint::black_box,
     time::{Duration, Instant},
 };
@@ -37,6 +42,7 @@ struct Options {
     headless: bool,
     benchmark: bool,
     save: bool,
+    output: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -48,9 +54,12 @@ enum Action {
     Previous,
     Accept,
     Exit,
+    Hold,
+    Trail,
+    Swap,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Message {
+pub enum Message {
     Pause,
     Route,
     Rebind,
@@ -72,7 +81,7 @@ impl Input {
         Ok(())
     }
 }
-struct Game {
+pub struct Game {
     grid: NavGrid,
     space: SpatialWorld,
     player: Character,
@@ -214,56 +223,6 @@ impl Game {
             }
         }
     }
-    fn board(&self, hud: &mut Hud, scene: &Scene, side: f32, show_route: bool) -> Result<()> {
-        let square = |x: f32, y: f32, s: f32| {
-            [
-                24. + (x - s * 0.5) * side,
-                24. + (y - s * 0.5) * side,
-                s * side,
-                s * side,
-            ]
-        };
-        for (i, &cost) in self.grid.costs.iter().enumerate() {
-            let x = (i % MAP[0] as usize) as f32;
-            let y = (i / MAP[0] as usize) as f32;
-            hud.rect(
-                square(x + 0.5, y + 0.5, 0.95),
-                if cost == 0 {
-                    [33, 51, 76, 255]
-                } else {
-                    [5, 11, 20, 255]
-                },
-            );
-        }
-        if show_route {
-            for &[x, y] in self.route.cells.iter().skip(self.route.next) {
-                hud.rect(
-                    square(x as f32 + 0.5, y as f32 + 0.5, 0.15),
-                    [90, 62, 120, 255],
-                );
-            }
-        }
-        for (i, &id) in self.relays.iter().enumerate() {
-            let p = scene.world_matrix(id).context("relay")?.translation;
-            hud.rect(
-                square(p.x, p.z, 0.7),
-                if self.active[i] {
-                    [19, 200, 95, 255]
-                } else {
-                    [255, 155, 32, 255]
-                },
-            );
-            hud.rect(square(p.x, p.z, 0.39), [8, 15, 27, 255]);
-        }
-        let p = scene.transform(self.npc)?.position;
-        hud.rect(
-            square(p.x, p.z, if self.pulse { 0.56 } else { 0.44 }),
-            [175, 78, 235, 255],
-        );
-        let p = self.player.body.center;
-        hud.rect(square(p.x, p.z, 0.6), [27, 220, 240, 255]);
-        Ok(())
-    }
 }
 struct Renderer {
     device: w::Device,
@@ -280,10 +239,9 @@ struct Chamber {
     inspector: Inspector,
     _server: Option<web::Server>,
     actions: Actions<Action>,
-    ui: Ui<Message>,
+    mfd: hud::Mfd,
     show_route: bool,
     rebound: bool,
-    stats: String,
     #[cfg(feature = "gamepad")]
     pad: Option<Gilrs>,
 }
@@ -326,7 +284,10 @@ impl Chamber {
             .bind(Exit, KeyCode::Escape)
             .bind(Next, KeyCode::ArrowDown)
             .bind(Previous, KeyCode::ArrowUp)
-            .bind(Accept, KeyCode::Enter);
+            .bind(Accept, KeyCode::Enter)
+            .bind(Hold, KeyCode::KeyP)
+            .bind(Trail, KeyCode::KeyT)
+            .bind(Swap, KeyCode::KeyB);
         #[cfg(feature = "gamepad")]
         actions
             .axis(Horizontal, (0, Axis::LeftStickX), 1., 0.15)
@@ -336,7 +297,7 @@ impl Chamber {
             .bind(Previous, (0, Button::DPadUp))
             .bind(Accept, (0, Button::Start));
         let mut hud = Hud::with_depth_format(&device, format, None);
-        hud.glyphs.reserve(512);
+        hud.glyphs.reserve(1024);
         #[cfg(feature = "gamepad")]
         let pad = if !opts.headless {
             Gilrs::new().ok()
@@ -354,8 +315,7 @@ impl Chamber {
             _server: server,
             clock: Time::default(),
             actions,
-            ui: Ui::default(),
-            stats: String::with_capacity(100),
+            mfd: hud::Mfd::default(),
             show_route: true,
             rebound: false,
             #[cfg(feature = "gamepad")]
@@ -385,70 +345,44 @@ impl Chamber {
         self.clock.frame += 1;
         let hud = &mut self.hud;
         hud.begin(w, h);
-        let side = ((w as f32 - 355.) / 17.)
-            .min((h as f32 - 48.) / 13.)
-            .max(1.);
+        self.mfd.frames.record(dt);
         let game = self.app.world.resources.get_mut::<Game>().context("game")?;
-        game.board(hud, &self.app.world.scene, side, self.show_route)?;
-        let input = a.ui_input(Click, Previous, Next, Accept);
-        self.stats.clear();
-        write!(
-            self.stats,
-            "{} FPS\nA* {} nodes\nRelays {}/2",
-            dt.as_secs_f32().recip().round(),
-            game.search.expanded,
-            game.active.iter().filter(|&&on| on).count()
-        )?;
-        use Message::*;
-        let message = self.ui.show(
+        let clicked = self.mfd.draw(
             hud,
-            [48. + 17. * side, 24.],
-            input,
-            menu(&[
-                text("RELAY STATION").color([32, 226, 250, 255]),
-                text("WASD to move"),
-                text(if self.rebound {
-                    "F to interact"
-                } else {
-                    "E to interact"
-                })
-                .color(if game.sensor.focus.is_some() {
-                    [255, 165, 42, 255]
-                } else {
-                    [110, 135, 160, 255]
-                }),
-                button(if game.paused { "Resume" } else { "Pause" }, Pause).width(232.),
-                button(
-                    if self.show_route {
-                        "Hide trail"
-                    } else {
-                        "Show trail"
-                    },
-                    Route,
-                )
-                .width(232.),
-                button(if self.rebound { "Use E" } else { "Use F" }, Rebind).width(232.),
-                text(&self.stats),
-            ])
-            .gap(18.),
-        );
-        match message {
-            Some(Pause) => game.paused = !game.paused,
-            Some(Route) => self.show_route = !self.show_route,
-            Some(Rebind) => {
-                self.rebound = !self.rebound;
-                a.remap(
-                    Use,
-                    if self.rebound {
-                        KeyCode::KeyF
-                    } else {
-                        KeyCode::KeyE
-                    },
-                );
-                #[cfg(feature = "gamepad")]
-                a.bind(Use, (0, Button::South));
+            &hud::Frame {
+                game,
+                scene: &self.app.world.scene,
+                screen: [w as f32, h as f32],
+                show_route: self.show_route,
+                rebound: self.rebound,
+            },
+            a.ui_input(Click, Previous, Next, Accept),
+        )?;
+        // Keys and dock clicks share one command path.
+        let keyed = [
+            (Hold, Message::Pause),
+            (Trail, Message::Route),
+            (Swap, Message::Rebind),
+        ]
+        .map(|(action, message)| a.state(action).pressed.then_some(message));
+        for message in keyed.into_iter().chain([clicked]).flatten() {
+            match message {
+                Message::Pause => game.paused = !game.paused,
+                Message::Route => self.show_route = !self.show_route,
+                Message::Rebind => {
+                    self.rebound = !self.rebound;
+                    a.remap(
+                        Use,
+                        if self.rebound {
+                            KeyCode::KeyF
+                        } else {
+                            KeyCode::KeyE
+                        },
+                    );
+                    #[cfg(feature = "gamepad")]
+                    a.bind(Use, (0, Button::South));
+                }
             }
-            None => (),
         }
         a.end_frame();
         let Renderer { device, queue } = &self.renderer;
@@ -461,9 +395,9 @@ impl Chamber {
                     depth_slice: None,
                     ops: w::Operations {
                         load: w::LoadOp::Clear(w::Color {
-                            r: 0.009,
-                            g: 0.018,
-                            b: 0.04,
+                            r: 0.002,
+                            g: 0.005,
+                            b: 0.006,
                             a: 1.,
                         }),
                         store: w::StoreOp::Store,
@@ -523,12 +457,13 @@ fn main() -> Result<()> {
             "--headless" => opts.headless = true,
             "--benchmark" => opts.benchmark = true,
             "--save" => opts.save = true,
+            "--output" => opts.output = Some(args.next().context("output")?),
             "--frames" => opts.frames = Some(args.next().context("frames")?.parse()?),
             _ => bail!("unknown argument {arg}"),
         }
     }
     ensure!(opts.frames != Some(0), "--frames must be positive");
-    opts.headless |= opts.benchmark;
+    opts.headless |= opts.benchmark || opts.output.is_some();
     if !opts.headless {
         return window::run(opts);
     }
@@ -547,7 +482,7 @@ fn main() -> Result<()> {
         dimension: w::TextureDimension::D2,
         mip_level_count: 1,
         sample_count: 1,
-        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -566,6 +501,9 @@ fn main() -> Result<()> {
     demo.renderer
         .device
         .poll(w::PollType::wait_indefinitely())?;
+    if let Some(path) = &demo.opts.output {
+        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+    }
     let game = demo.app.world.resources.get_mut::<Game>().context("game")?;
     if frames > 30 {
         ensure!(

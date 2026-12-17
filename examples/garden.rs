@@ -12,6 +12,8 @@ pub mod devtools;
 pub mod flora;
 #[path = "garden_sim/horizon.rs"]
 pub mod horizon;
+#[path = "garden_sim/hud.rs"]
+pub mod hud;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -41,9 +43,8 @@ use vela::{
     gpu::wgpu as w,
     hud::Hud,
     lighting::{
-        FogSettings, GodRayConfig, LightingPipeline, LightingSettings, PhaseModel,
-        STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GOD_RAYS, STAGE_GTAO,
-        STAGE_HDR, STAGE_HEIGHT_FOG, STAGE_SHADOW_CACHE, SceneLightingExtractor, gpu::Occlusion,
+        FogSettings, GodRayConfig, LightingPipeline, LightingSettings, PhaseModel, STAGE_CSM,
+        STAGE_GOD_RAYS, STAGE_HDR, STAGE_HEIGHT_FOG, SceneLightingExtractor, gpu::Occlusion,
     },
     prelude::*,
 };
@@ -266,7 +267,7 @@ pub struct GardenDemo {
     pub pitch: f32,
     pub paused: bool,
     pub detailed_hud: bool,
-    pub hud_summary: String,
+    pub overlay: hud::Overlay,
     pub keys: [bool; 10],
     pub altitude: f32,
     pub destination: Option<Vec3>,
@@ -342,7 +343,8 @@ impl GardenDemo {
                 };
         }
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
-        let hud = Hud::new(&device, format);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1536);
         let world = build_world_with(
             opts.scale,
             opts.lights,
@@ -392,7 +394,7 @@ impl GardenDemo {
             pitch: world::flight_pitch(altitude),
             paused,
             detailed_hud: false,
-            hud_summary: String::with_capacity(128),
+            overlay: hud::Overlay::default(),
             keys: [false; 10],
             altitude,
             destination: None,
@@ -651,7 +653,15 @@ impl GardenDemo {
         );
 
         if self.opts.hud {
-            self.build_hud(width, height, extract_ms);
+            self.build_hud(
+                width,
+                height,
+                hud::Readout {
+                    cpu_ms: extract_ms,
+                    gpu_ms: self.extractor.telemetry.timings.total_ms(),
+                    shader: None,
+                },
+            )?;
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela garden hud"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -667,6 +677,8 @@ impl GardenDemo {
             });
             self.hud
                 .draw_without_depth(&self.device, &self.queue, &mut pass);
+        } else {
+            self.overlay.idle();
         }
         self.queue.submit([encoder.finish()]);
 
@@ -772,119 +784,6 @@ impl GardenDemo {
                 let _ = write!(out, " {:.0}", slice.raw_far);
             }
         }
-    }
-
-    pub fn build_hud(&mut self, width: u32, height: u32, extract_ms: f64) {
-        self.hud.begin(width, height);
-        let sum = self.frames.summary();
-        let st = self.view.stats();
-        let t = self.extractor.telemetry;
-        let tm = t.timings;
-        if !self.detailed_hud {
-            self.hud_summary.clear();
-            let _ = write!(
-                self.hud_summary,
-                "GARDEN  /  {}    {:.0} FPS    GPU {}    {} crown LODs    {} visible    I stats   H hide",
-                PRESETS[self.world.preset_index].name,
-                sum.fps,
-                fmt_ms(tm.total_ms()),
-                self.world.crown_levels(&self.view),
-                st.considered - st.culled,
-            );
-            let text_width = self.hud_summary.len() as f32 * 8.;
-            let scale = (width.saturating_sub(52) as f32 / text_width).min(1.25);
-            self.hud
-                .rect([14., 14., text_width * scale + 24., 30.], [15, 19, 17, 174]);
-            self.hud
-                .text([26., 24.], scale, [255, 239, 205, 255], &self.hud_summary);
-            return;
-        }
-        let on = |flag: u32, tag: &str| -> String {
-            if self.settings.stage_enabled(flag) {
-                format!("[{tag}:ON]")
-            } else {
-                format!("[{tag}:off]")
-            }
-        };
-        let line1 = format!(
-            "VELA GARDEN ({})  {:5.1} FPS  mean {:4.2}ms  p95 {:4.2}ms  GPU {}  CPU {:4.2}ms",
-            PRESETS[self.world.preset_index].name,
-            sum.fps,
-            sum.mean_ms,
-            sum.p95_ms,
-            fmt_ms(tm.total_ms()),
-            extract_ms,
-        );
-        let line2 = format!(
-            "MESHES {}/{}  CULL {} sync {} up {}K  CPU TRIS {}  SHD {}s/{}m  CACHE {}/{}  LIGHTS {}/{}",
-            st.considered - st.culled,
-            st.considered,
-            vela::simd::level().name(),
-            st.refreshed,
-            self.pipeline.uploaded_bytes / 1024,
-            st.triangles,
-            t.static_shadow_instances,
-            t.movable_shadow_instances,
-            t.cache_hits_frame,
-            t.active_cascades,
-            t.visible_local_lights,
-            self.world.stats.local_lights,
-        );
-        let line3 = format!(
-            "PASS MS  Shd:{}  Geo:{}  Grid:{}  GTAO:{}  Cnt:{}  Rays:{}  Lit:{}  AA:{}",
-            fmt_ms(tm.shadows_ms),
-            fmt_ms(bench::geometry_ms(&tm)),
-            fmt_ms(tm.light_grid_ms),
-            fmt_ms(tm.gtao_ms),
-            fmt_ms(tm.contact_ms),
-            fmt_ms(tm.god_rays_ms),
-            fmt_ms(tm.lighting_ms),
-            fmt_ms(tm.tonemap_ms),
-        );
-        let line4 = format!(
-            "{} {} {} {} {} {} {} 8:AA:{}  VIEW: {}",
-            on(STAGE_CSM, "1:CSM"),
-            on(STAGE_SHADOW_CACHE, "2:CACHE"),
-            on(STAGE_HDR, "3:HDR"),
-            on(STAGE_GTAO, "4:GTAO"),
-            on(STAGE_CONTACT_SHADOWS, "5:CNT"),
-            on(STAGE_CLUSTERED_LIGHTS, "6:F+"),
-            on(STAGE_GOD_RAYS, "7:RAYS"),
-            if self.settings.hdr.edge_aa {
-                "ON"
-            } else {
-                "OFF"
-            },
-            self.settings.debug_view.label(),
-        );
-        let line5 = "C geometry | G clusters | O Hi-Z | M shader | Tab view | T sun orbit | Q/E sun | WASD move | H HUD";
-        let mut geometry = String::with_capacity(128);
-        self.geometry_status(&mut geometry);
-        let max_px = [
-            (1.25_f32, line1.as_str()),
-            (1.2, line2.as_str()),
-            (1.2, line3.as_str()),
-            (1.15, line4.as_str()),
-            (1.1, line5),
-            (1.1, geometry.as_str()),
-        ]
-        .into_iter()
-        .map(|(scale, text)| text.chars().count() as f32 * scale * 8.0)
-        .fold(0.0_f32, f32::max);
-        let box_w = (max_px + 20.0).min(width.saturating_sub(24) as f32);
-        self.hud.rect([12.0, 12.0, box_w, 140.0], [8, 12, 22, 200]);
-        self.hud
-            .text([22.0, 22.0], 1.25, [245, 250, 255, 255], &line1);
-        self.hud
-            .text([22.0, 42.0], 1.2, [190, 225, 255, 255], &line2);
-        self.hud
-            .text([22.0, 62.0], 1.2, [155, 245, 195, 255], &line3);
-        self.hud
-            .text([22.0, 82.0], 1.15, [255, 220, 145, 255], &line4);
-        self.hud
-            .text([22.0, 102.0], 1.1, [140, 234, 237, 255], &geometry);
-        self.hud
-            .text([22.0, 122.0], 1.1, [175, 190, 215, 255], line5);
     }
 }
 

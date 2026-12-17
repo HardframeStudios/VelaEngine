@@ -6,6 +6,7 @@
 //! --dive flies to a Titan; --track 0..5 selects one of each species. For a sequence add
 //! --output '/tmp/elytra-{frame}.ppm' --frames 660 --no-hud (60 ticks/second).
 pub mod colony;
+mod hud;
 pub mod planet;
 #[path = "../atom_sim/readback.rs"]
 mod readback;
@@ -16,12 +17,9 @@ pub mod report;
 mod window;
 
 use anyhow::{Context, Result, bail, ensure};
-use colony::{COLORS, Colony, NAMES, Stats};
+use colony::{Colony, NAMES, Stats};
 use render::{Renderer, View};
-use std::{
-    fmt::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use vela::{
     devtools::{Inspector, json, web},
     glam::Vec3A,
@@ -278,14 +276,12 @@ struct Chamber {
     list: RenderList,
     camera: Object,
     actions: Actions<Key>,
-    ui: Ui<Key>,
     hud: Hud,
+    overlay: hud::Mfd,
     view: View,
     orbit: bool,
     dive: Option<Dive>,
     visible: usize,
-    label: String,
-    fps: f32,
     ai_ms: f64,
 }
 impl Chamber {
@@ -297,7 +293,7 @@ impl Chamber {
     ) -> Result<Self> {
         let renderer = Renderer::new(adapter, format, opts.agents)?;
         let mut hud = Hud::with_depth_format(&renderer.device, format, None);
-        hud.glyphs.reserve(768);
+        hud.glyphs.reserve(1536);
         let mut app = App::new();
         app.schedule.max_steps = 2;
         let camera = app
@@ -367,17 +363,16 @@ impl Chamber {
             opts,
             clock: Time::default(),
             list: RenderList::new(),
-            ui: Ui::default(),
+            overlay: hud::Mfd::default(),
             visible: 0,
-            label: String::with_capacity(256),
-            fps: 60.,
             ai_ms: 0.,
         })
     }
     fn pointer_on_controls(&self) -> bool {
         self.opts.show_hud
             && self.actions.cursor.is_some_and(|p| {
-                self.ui
+                self.overlay
+                    .dock
                     .buttons
                     .iter()
                     .any(|(_, [x, y, w, h])| p.x >= *x && p.y >= *y && p.x < x + w && p.y < y + h)
@@ -393,7 +388,7 @@ impl Chamber {
         match key {
             Key::Hud => {
                 self.opts.show_hud = !self.opts.show_hud;
-                self.ui.capture = None;
+                self.overlay.dock.capture = None;
             }
             Key::Pause => colony.paused = !colony.paused,
             Key::Follow => {
@@ -524,159 +519,31 @@ impl Chamber {
         self.visible = self.renderer.prepare(&self.view, colony, follow);
         self.ai_ms = colony.elapsed.as_secs_f64() * 1000.;
         self.hud.begin(size.width, size.height);
-        if self.opts.show_hud {
-            self.fps = self.fps * 0.92 + 0.08 / dt.as_secs_f32().max(0.001);
-            let overlay = Overlay {
-                size: self.view.size,
+        let clicked = if self.opts.show_hud {
+            let frame = hud::Frame {
+                colony: &*colony,
+                opts: &self.opts,
+                size: self.view.size.to_array(),
                 zoom: self.view.zoom,
                 visible: self.visible,
                 selection,
-                fps: self.fps,
-                opts: &self.opts,
+                dt,
             };
             let input = self
                 .actions
                 .ui_input(Key::Click, Key::Previous, Key::Next, Key::Accept);
-            let msg = overlay.draw(&mut self.hud, &mut self.ui, &mut self.label, input, colony)?;
-            if let Some(key) = msg {
-                self.command(key)?;
-            }
+            self.overlay.draw(&mut self.hud, &frame, input)?;
+            self.overlay.command.take()
+        } else {
+            self.overlay.idle();
+            None
+        };
+        if let Some(key) = clicked {
+            self.command(key)?;
         }
         self.actions.end_frame();
         self.renderer.draw(target, &mut self.hud);
         Ok(())
-    }
-}
-
-struct Overlay<'a> {
-    selection: Option<(usize, colony::mind::Mind)>,
-    size: Vec2,
-    zoom: f32,
-    visible: usize,
-    fps: f32,
-    opts: &'a Options,
-}
-impl Overlay<'_> {
-    fn draw(
-        &self,
-        hud: &mut Hud,
-        ui: &mut Ui<Key>,
-        s: &mut String,
-        input: UiInput,
-        colony: &Colony,
-    ) -> Result<Option<Key>> {
-        let ice = [171, 222, 244, 255];
-        let dim = [61, 102, 136, 255];
-        let amber = COLORS[0];
-        let x = 32.;
-        let h = self.size.y;
-        let right = self.size.x - 298.;
-        if self.zoom > 1.25 || self.size.x < 1200. {
-            let shade = [1, 3, 9, 222];
-            hud.rect([x - 16., 16., 272., 420.], shade);
-            hud.rect([right - 12., 16., 294., 184.], shade);
-            hud.rect([x - 16., h - 148., 256., 132.], shade);
-        }
-        hud.rect([x, 32., 6., 34.], amber);
-        hud.text([x + 20., 34.], 4., ice, "ELYTRA");
-        hud.text([x, 84.], 2., dim, "PLANETARY SWARM");
-        s.clear();
-        write!(s, "{}", self.opts.agents)?;
-        hud.text([x, 148.], 4., [234, 247, 255, 255], s);
-        hud.text([x, 192.], 2., dim, "LIVE INSECTS");
-        for (i, name) in NAMES.into_iter().enumerate() {
-            let y = 229. + i as f32 * 34.;
-            let n = colony.counts[i];
-            hud.rect([x, y, 7., 15.], COLORS[i]);
-            s.clear();
-            write!(s, "{name:<6}{n:>7}")?;
-            let ink = if self.selection.is_some_and(|(k, _)| k == i) {
-                COLORS[i]
-            } else {
-                ice
-            };
-            hud.text([x + 16., y], 2., ink, s);
-            hud.rect([x + 16., y + 21., 206., 2.], [8, 16, 30, 255]);
-            hud.rect(
-                [
-                    x + 16.,
-                    y + 21.,
-                    206. * n as f32 / self.opts.agents as f32,
-                    2.,
-                ],
-                COLORS[i],
-            );
-        }
-        s.clear();
-        if self.opts.headless {
-            write!(s, "  {:>8} TICK", colony.ticks)?;
-        } else {
-            write!(s, "  {:>8.1} FPS", self.fps)?;
-        }
-        write!(
-            s,
-            "\n  {:>8.2} MS AI\n  {:>8.1} X\n\n{:>8} DRAWN\n{:>8} HAULS",
-            colony.elapsed.as_secs_f64() * 1000.,
-            self.zoom,
-            self.visible,
-            colony.stats.deliveries
-        )?;
-        hud.text([right, 36.], 2., ice, s);
-        if colony.rate < 1. {
-            s.clear();
-            write!(s, "TIME  {:>5.1}%", colony.rate * 100.)?;
-            hud.text([right, 170.], 2., amber, s);
-        }
-        if let Some((kind, mind)) = self.selection {
-            let color = COLORS[kind];
-            let y = 240.;
-            hud.rect([right - 12., y - 18., 294., 174.], [1, 3, 9, 222]);
-            s.clear();
-            write!(s, "{} {:06}", NAMES[kind], self.opts.tracked)?;
-            hud.text([right, y], 2., color, s);
-            hud.text([right, y + 30.], 2., ice, mind.activity.label());
-            hud.rect([right, y + 64., 256., 5.], [15, 23, 32, 255]);
-            hud.rect([right, y + 64., 256. * mind.energy, 5.], color);
-            s.clear();
-            write!(
-                s,
-                "ENERGY    {:>3.0}%\nTASKS  {:>7}\nCHOICES{:>7}",
-                mind.energy * 100.,
-                mind.missions,
-                mind.decisions
-            )?;
-            hud.text([right, y + 82.], 2., ice, s);
-        }
-        hud.text(
-            [x, h - 132.],
-            2.,
-            dim,
-            "CLICK TRACK\nDRAG  ORBIT\nWHEEL ZOOM\nRMB   LURE\nTAB   SPECIES",
-        );
-        let msg = ui.show(
-            hud,
-            [(self.size.x - 422.).max(12.), h - 80.],
-            input,
-            row(&[
-                button(if colony.paused { "Play" } else { "Hold" }, Key::Pause).width(108.),
-                button(
-                    if self.opts.follow { "Orbit" } else { "Track" },
-                    Key::Follow,
-                )
-                .width(116.),
-                button(
-                    if colony.map.sites[planet::LURE].is_empty() {
-                        "Lure"
-                    } else {
-                        "Clear"
-                    },
-                    Key::Beacon,
-                )
-                .width(116.),
-            ])
-            .gap(12.),
-        );
-        Ok(msg)
     }
 }
 

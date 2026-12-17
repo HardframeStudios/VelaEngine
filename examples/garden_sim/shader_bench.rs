@@ -5,6 +5,7 @@ use crate::{
     GardenDemo, HEIGHT, WIDTH,
     bench::{self, Stats, opt_round3, round3},
     fmt_ms,
+    hud::Readout,
     world::{PRESETS, step_world},
 };
 use anyhow::Result;
@@ -303,39 +304,37 @@ pub fn draw_shader_mode(
             lab.timer.as_ref().and_then(PassTimer::writes),
         );
         r.draw(&mut pass);
-        if demo.opts.hud {
-            demo.hud.begin(width, height);
-            let l1 = format!(
-                "VELA GARDEN ({preset}) | {lbl}  {:5.1} FPS  GPU {}  CPU {extract_ms:4.2}ms",
-                sum.fps,
-                fmt_ms(gpu_ms)
-            );
-            let l2 = format!(
-                "COMPILE {us:6.1} us  WGSL {bytes} B  VIS {vis}/{}  TRIS {}",
-                st.considered, st.triangles
-            );
-            let l3 = "Woodland Wind-Sway + Sun-Rim | M cycle shader (Lighting/GLSL/TSL) | H HUD";
-            let w_px = [(1.25_f32, l1.as_str()), (1.2, l2.as_str()), (1.1, l3)]
-                .into_iter()
-                .map(|(s, t)| t.chars().count() as f32 * s * 8.0)
-                .fold(0.0_f32, f32::max);
-            demo.hud.rect(
-                [
-                    12.0,
-                    12.0,
-                    (w_px + 20.0).min(width.saturating_sub(24) as f32),
-                    82.0,
-                ],
-                [8, 12, 22, 200],
-            );
-            demo.hud.text([22.0, 22.0], 1.25, [245, 250, 255, 255], &l1);
-            demo.hud.text([22.0, 42.0], 1.2, [155, 245, 195, 255], &l2);
-            demo.hud.text([22.0, 62.0], 1.1, [255, 220, 145, 255], l3);
-            demo.hud.draw(&demo.device, &demo.queue, &mut pass);
-        }
     }
     if let Some(t) = &mut lab.timer {
         t.resolve(&mut enc);
+    }
+    if demo.opts.hud {
+        demo.build_hud(
+            width,
+            height,
+            Readout {
+                cpu_ms: extract_ms,
+                gpu_ms,
+                shader: Some((us, bytes)),
+            },
+        )?;
+        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("vela garden shader hud"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        demo.hud
+            .draw_without_depth(&demo.device, &demo.queue, &mut pass);
+    } else {
+        demo.overlay.idle();
     }
     demo.queue.submit([enc.finish()]);
     demo.status.clear();

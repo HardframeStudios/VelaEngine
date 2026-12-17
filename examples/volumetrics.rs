@@ -19,6 +19,8 @@
 pub mod bench;
 #[path = "volumetrics_sim/devtools.rs"]
 pub mod devtools;
+#[path = "volumetrics_sim/hud.rs"]
+pub mod hud;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -38,7 +40,6 @@ use scene::{
     PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_post_camera, step_world,
 };
 use std::{
-    fmt::Write,
     fs::File,
     io::BufWriter,
     sync::Arc,
@@ -505,11 +506,47 @@ struct InteractiveApp {
     time: Time,
     last: Instant,
     dt_bridge: VolumetricsDevtools,
-    hud_text: String,
+    overlay: hud::Overlay,
+    show_hud: bool,
     /// CPU time of the previous `render_with`, shown by the next frame's HUD.
     cpu_ms: f64,
     cam_pos: Vec3,
     yaw: f32,
+}
+
+impl InteractiveApp {
+    /// The single command path shared by keys and dock clicks.
+    fn apply(&mut self, command: hud::Command) {
+        let mut changed = false;
+        match command {
+            hud::Command::Preset(i) => {
+                self.preset_idx = i.min(PRESET_COUNT - 1);
+                changed = true;
+            }
+            hud::Command::Droplet(step) => {
+                self.droplet_um = (self.droplet_um + f32::from(step) * 2.0).clamp(1.5, 50.0);
+                changed = true;
+            }
+            hud::Command::View => {
+                if let Some(p) = &mut self.pipeline {
+                    p.settings.debug_view = p.settings.debug_view.next();
+                }
+            }
+            hud::Command::Post => {
+                self.post = self.post.next();
+                if let Some(p) = &mut self.pipeline {
+                    self.post.apply(p);
+                }
+            }
+            hud::Command::Pause => self.paused = !self.paused,
+        }
+        if changed && let Some(p) = &mut self.pipeline {
+            let dv = p.settings.debug_view;
+            apply_preset(&mut p.settings, self.preset_idx, self.droplet_um);
+            p.settings.debug_view = dv;
+            self.post.apply(p);
+        }
+    }
 }
 
 impl ApplicationHandler for InteractiveApp {
@@ -573,7 +610,8 @@ impl ApplicationHandler for InteractiveApp {
         pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
         apply_preset(&mut pipeline.settings, self.preset_idx, self.droplet_um);
         self.post.apply(&mut pipeline);
-        let hud = Hud::new(&device, format);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1536);
         self.window = Some(window);
         self.surface = Some(surface);
         self.config = Some(config);
@@ -584,6 +622,7 @@ impl ApplicationHandler for InteractiveApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        self.overlay.actions.window_event(&event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(sz) => {
@@ -605,67 +644,32 @@ impl ApplicationHandler for InteractiveApp {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                let mut changed = false;
                 match code {
                     KeyCode::Escape => event_loop.exit(),
-                    KeyCode::Digit1 => {
-                        self.preset_idx = 0;
-                        changed = true;
-                    }
-                    KeyCode::Digit2 => {
-                        self.preset_idx = 1;
-                        changed = true;
-                    }
-                    KeyCode::Digit3 => {
-                        self.preset_idx = 2;
-                        changed = true;
-                    }
-                    KeyCode::Digit4 => {
-                        self.preset_idx = 3;
-                        changed = true;
-                    }
-                    KeyCode::Digit5 => {
-                        self.preset_idx = 4;
-                        changed = true;
-                    }
-                    KeyCode::Digit6 => {
-                        self.preset_idx = 5;
-                        changed = true;
-                    }
-                    KeyCode::BracketLeft => {
-                        self.droplet_um = (self.droplet_um - 2.0).max(1.5);
-                        changed = true;
-                    }
-                    KeyCode::BracketRight => {
-                        self.droplet_um = (self.droplet_um + 2.0).min(50.0);
-                        changed = true;
-                    }
-                    KeyCode::KeyV => {
-                        if let Some(p) = &mut self.pipeline {
-                            p.settings.debug_view = p.settings.debug_view.next();
-                        }
-                    }
-                    KeyCode::KeyO => {
-                        self.post = self.post.next();
-                        if let Some(p) = &mut self.pipeline {
-                            self.post.apply(p);
-                        }
-                    }
-                    KeyCode::KeyP => self.paused = !self.paused,
                     KeyCode::KeyW => self.cam_pos.z -= 2.0,
                     KeyCode::KeyS => self.cam_pos.z += 2.0,
                     KeyCode::KeyA => self.yaw += 0.1,
                     KeyCode::KeyD => self.yaw -= 0.1,
+                    KeyCode::BracketLeft => self.apply(hud::Command::Droplet(-1)),
+                    KeyCode::BracketRight => self.apply(hud::Command::Droplet(1)),
+                    _ if event.repeat => {}
+                    KeyCode::Digit1 => self.apply(hud::Command::Preset(0)),
+                    KeyCode::Digit2 => self.apply(hud::Command::Preset(1)),
+                    KeyCode::Digit3 => self.apply(hud::Command::Preset(2)),
+                    KeyCode::Digit4 => self.apply(hud::Command::Preset(3)),
+                    KeyCode::Digit5 => self.apply(hud::Command::Preset(4)),
+                    KeyCode::Digit6 => self.apply(hud::Command::Preset(5)),
+                    KeyCode::KeyV => self.apply(hud::Command::View),
+                    KeyCode::KeyO => self.apply(hud::Command::Post),
+                    KeyCode::KeyP => self.apply(hud::Command::Pause),
+                    KeyCode::KeyH => self.show_hud = !self.show_hud,
                     _ => {}
-                }
-                if changed && let Some(p) = &mut self.pipeline {
-                    let dv = p.settings.debug_view;
-                    apply_preset(&mut p.settings, self.preset_idx, self.droplet_um);
-                    p.settings.debug_view = dv;
-                    self.post.apply(p);
                 }
             }
             WindowEvent::RedrawRequested => {
+                if let Some(command) = self.overlay.command.take() {
+                    self.apply(command);
+                }
                 let now = Instant::now();
                 let dt = now.duration_since(self.last).as_secs_f32().clamp(0.0, 0.1);
                 self.last = now;
@@ -730,43 +734,43 @@ impl ApplicationHandler for InteractiveApp {
                     .as_ref()
                     .and_then(|post| post.resolution.last_ms)
                     .map_or(timing, |ms| ("feedback", f64::from(ms)));
-                self.hud_text.clear();
-                let _ = writeln!(
-                    self.hud_text,
-                    "{} | Post {} | {}x{} | {:.0} FPS | CPU {:.2}ms | SIMD {} | Motion {} rows",
-                    PRESETS[self.preset_idx].short_name,
-                    self.post.label(),
+                let debug = if pipeline.settings.debug_view == DebugView::Lit {
+                    "Lit"
+                } else {
+                    pipeline.settings.debug_view.label()
+                };
+                let render = [
                     pipeline.renderer.screen.width,
                     pipeline.renderer.screen.height,
-                    fps,
-                    cpu_ms,
-                    VolumetricSimdIsa::active().label(),
-                    pipeline.motion.transforms.len()
-                );
-                let _ = writeln!(
-                    self.hud_text,
-                    "GPU god_rays {:.2}ms | froxel {:.2}ms | lit {:.2}ms | {} {:.2}ms | Mie {:.1}um | LFV {} | {}",
-                    tm.god_rays_ms.unwrap_or(0.0),
-                    tm.froxel_fog_ms.unwrap_or(0.0),
-                    tm.lighting_ms.unwrap_or(0.0),
-                    timing.0,
-                    timing.1,
-                    self.droplet_um,
-                    pipeline.extractor.telemetry.visible_fog_volumes,
-                    if pipeline.settings.debug_view == DebugView::Lit {
-                        "Lit"
-                    } else {
-                        pipeline.settings.debug_view.label()
+                ];
+                let size = [cfg.width, cfg.height];
+                let simd = VolumetricSimdIsa::active().label();
+                let post = self.post.label();
+                let show_hud = self.show_hud;
+                if show_hud {
+                    let frame = hud::Frame {
+                        frames: &self.frames,
+                        fps,
+                        cpu_ms,
+                        timings: tm,
+                        preset: self.preset_idx,
+                        post,
+                        droplet_um: self.droplet_um,
+                        debug_view: debug,
+                        paused: self.paused,
+                        size,
+                        render,
+                        simd,
+                        motion_rows: pipeline.motion.transforms.len(),
+                        fog_volumes: pipeline.extractor.telemetry.visible_fog_volumes,
+                        timing,
+                    };
+                    if let Err(err) = self.overlay.show(hud, &frame) {
+                        eprintln!("HUD layout failed: {err}");
                     }
-                );
-                hud.begin(cfg.width, cfg.height);
-                let box_w = self
-                    .hud_text
-                    .lines()
-                    .map(|line| line.chars().count() as f32 * 8.0)
-                    .fold(0.0_f32, f32::max);
-                hud.rect([12.0, 12.0, box_w + 20.0, 44.0], [8, 12, 22, 200]);
-                hud.text([22.0, 22.0], 1.0, [235, 245, 255, 255], &self.hud_text);
+                } else {
+                    self.overlay.idle();
+                }
                 pipeline.post_delta_seconds = dt;
                 let t0 = Instant::now();
                 let rendered = pipeline.render_with(
@@ -775,20 +779,22 @@ impl ApplicationHandler for InteractiveApp {
                     self.world.camera,
                     &view,
                     |enc| {
-                        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
-                            label: Some("volumetrics hud"),
-                            color_attachments: &[Some(w::RenderPassColorAttachment {
-                                view: &view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: w::Operations {
-                                    load: w::LoadOp::Load,
-                                    store: w::StoreOp::Store,
-                                },
-                            })],
-                            ..Default::default()
-                        });
-                        hud.draw_without_depth(dev, queue, &mut pass);
+                        if show_hud {
+                            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                                label: Some("volumetrics hud"),
+                                color_attachments: &[Some(w::RenderPassColorAttachment {
+                                    view: &view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: w::Operations {
+                                        load: w::LoadOp::Load,
+                                        store: w::StoreOp::Store,
+                                    },
+                                })],
+                                ..Default::default()
+                            });
+                            hud.draw_without_depth(dev, queue, &mut pass);
+                        }
                     },
                 );
                 if rendered.is_ok() {
@@ -852,7 +858,8 @@ fn main() -> Result<()> {
         time: Time::default(),
         last: Instant::now(),
         dt_bridge,
-        hud_text: String::with_capacity(256),
+        overlay: hud::Overlay::default(),
+        show_hud: true,
         cpu_ms: 0.0,
         cam_pos: Vec3::new(0.0, 5.2, 28.0),
         yaw: 0.0,

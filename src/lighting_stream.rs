@@ -28,6 +28,7 @@ pub fn stream_ref<'a>(
         buffers,
         rows: stream.buffer.as_ref(),
         draws,
+        args: None,
         indirect: stream.multi_draw(),
         candidates: stream
             .candidates()

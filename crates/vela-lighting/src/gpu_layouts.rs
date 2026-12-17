@@ -69,6 +69,8 @@ pub struct MeshStreamRef<'a> {
     pub draws: &'a [IndexedDraw],
     /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
     /// index ranges of the shared buffers for single instances (clusters).
+    /// `draws` as `DrawIndexedIndirectArgs` at a byte offset: one call draws them all.
+    pub args: Option<(&'a w::Buffer, u64)>,
     pub indirect: Option<(&'a w::Buffer, u32)>,
     /// The draws of `indirect` with their world boxes, for [`crate::gpu::Occlusion`].
     pub candidates: Option<crate::gpu_occlusion::Candidates<'a>>,
@@ -79,6 +81,7 @@ impl<'a> MeshStreamRef<'a> {
         buffers: None,
         rows: None,
         draws: &[],
+        args: None,
         indirect: None,
         candidates: None,
     };

@@ -52,12 +52,18 @@ pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>
     pass.set_vertex_buffer(0, buffers.vertices.slice(..));
     pass.set_vertex_buffer(1, rows.slice(..));
     pass.set_index_buffer(buffers.indices.slice(..), w::IndexFormat::Uint32);
-    for d in stream.draws {
-        pass.draw_indexed(
-            d.first_index..d.first_index + d.index_count,
-            d.base_vertex,
-            d.instances.clone(),
-        );
+    if let Some((buffer, offset)) = stream.args
+        && !stream.draws.is_empty()
+    {
+        pass.multi_draw_indexed_indirect(buffer, offset, stream.draws.len() as u32);
+    } else {
+        for d in stream.draws {
+            pass.draw_indexed(
+                d.first_index..d.first_index + d.index_count,
+                d.base_vertex,
+                d.instances.clone(),
+            );
+        }
     }
     if let Some((buffer, count)) = stream.indirect {
         pass.multi_draw_indexed_indirect(buffer, 0, count);
@@ -90,6 +96,7 @@ pub fn draw_shadow_stream(
             pass,
             &MeshStreamRef {
                 draws: &stream.draws[split..],
+                args: stream.args.map(|(b, at)| (b, at + split as u64 * 20)),
                 indirect: None,
                 ..*stream
             },

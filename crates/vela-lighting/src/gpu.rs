@@ -22,6 +22,7 @@ use wgpu as w;
 
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
+    pub queue: w::Queue,
     pub device: w::Device,
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,
@@ -634,6 +635,7 @@ impl LitRenderer {
 
         Self {
             device: device.clone(),
+            queue: queue.clone(),
             surface_format,
             shadow_targets,
             screen,

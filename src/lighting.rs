@@ -83,6 +83,8 @@ pub struct LightingPipeline {
     pub draws: [Vec<gpu::IndexedDraw>; 13],
     /// Reusable scratch batches for whole-instance batched GPU Hi-Z occlusion.
     pub whole_batches: Vec<gpu::GpuWholeBatch>,
+    pub draw_args: Vec<[u32; 5]>,
+    pub draw_args_buffer: Option<w::Buffer>,
     pub order: order::FrontToBack,
     /// State of [`LightingPipeline::render`]: its retained view and extractor,
     /// the stages it runs and the angular size of the scene's sun.
@@ -181,6 +183,8 @@ impl LightingPipeline {
             static_idle_frames: [0; csm::MAX_CASCADES],
             draws: Default::default(),
             whole_batches: Vec::with_capacity(64),
+            draw_args: Vec::with_capacity(1024),
+            draw_args_buffer: None,
             order: Default::default(),
             list: RenderList {
                 lod_fade: crate::view::lod::DEFAULT_FADE,
@@ -921,6 +925,44 @@ impl LightingPipeline {
                         }
                     }
                 }
+                // One multi-draw per stream instead of a validated call per batch.
+                self.draw_args.clear();
+                let at: [u64; 13] = std::array::from_fn(|i| {
+                    let at = self.draw_args.len() as u64 * 20;
+                    if i > 0 {
+                        self.draw_args.extend(shadow_draws[i - 1].iter().map(|d| {
+                            [
+                                d.index_count,
+                                d.instances.len() as u32,
+                                d.first_index,
+                                d.base_vertex as u32,
+                                d.instances.start,
+                            ]
+                        }));
+                    }
+                    at
+                });
+                let bytes: &[u8] = bytemuck::cast_slice(&self.draw_args);
+                if !bytes.is_empty() {
+                    let size = bytes.len() as u64;
+                    if self
+                        .draw_args_buffer
+                        .as_ref()
+                        .is_none_or(|b| b.size() < size)
+                    {
+                        self.draw_args_buffer =
+                            Some(self.renderer.device.create_buffer(&w::BufferDescriptor {
+                                label: Some("vela shadow draws"),
+                                size: size.next_power_of_two().max(16_384),
+                                usage: w::BufferUsages::INDIRECT | w::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            }));
+                    }
+                    if let Some(buffer) = &self.draw_args_buffer {
+                        self.renderer.queue.write_buffer(buffer, 0, bytes);
+                    }
+                }
+                let args = |i: usize| self.draw_args_buffer.as_ref().map(|b| (b, at[i + 1]));
                 gpu::ShadowPassInputs {
                     cascade_count,
                     caching_active,
@@ -929,14 +971,17 @@ impl LightingPipeline {
                     hit_mask,
                     movable_update_mask: self.movable_update_mask,
                     receiver_rects: extracted.receiver_rects(),
-                    static_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
+                    static_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
+                        args: args(i),
+                        ..stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
                     }),
-                    movable_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.movable_streams[i], &shadow_draws[4 + i])
+                    movable_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
+                        args: args(4 + i),
+                        ..stream_ref(buffers, &self.movable_streams[i], &shadow_draws[4 + i])
                     }),
-                    combined_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.combined_streams[i], &shadow_draws[8 + i])
+                    combined_streams: std::array::from_fn(|i| gpu::MeshStreamRef {
+                        args: args(8 + i),
+                        ..stream_ref(buffers, &self.combined_streams[i], &shadow_draws[8 + i])
                     }),
                 }
             };

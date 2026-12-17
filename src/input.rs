@@ -1,0 +1,330 @@
+//! Per-player actions. Feed events as they arrive, read actions in the simulation,
+//! then call `end_frame` once after all consumers (not once per fixed substep).
+use glam::Vec2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Key(u32),
+    Mouse(u32),
+    MotionX,
+    MotionY,
+    WheelX,
+    WheelY,
+    PadButton(usize, u16),
+    PadAxis(usize, u16),
+}
+impl Control {
+    pub fn relative(self) -> bool {
+        matches!(
+            self,
+            Self::MotionX | Self::MotionY | Self::WheelX | Self::WheelY
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub control: Control,
+    pub scale: f32,
+    pub dead_zone: f32,
+    pub raw: f32,
+}
+impl Binding {
+    pub fn value(self) -> f32 {
+        if self.control.relative() {
+            return self.raw * self.scale;
+        }
+        let magnitude = (self.raw.abs().min(1.) - self.dead_zone).max(0.) / (1. - self.dead_zone);
+        magnitude.copysign(self.raw) * self.scale
+    }
+}
+#[derive(Default, Clone, Copy, Debug)]
+pub struct State {
+    pub value: f32,
+    /// Both edges may be true for a quick tap between simulation ticks.
+    pub pressed: bool,
+    pub released: bool,
+    /// Preserve pointer edges even when a full drag arrives between frames.
+    #[cfg(feature = "ui")]
+    pub pressed_at: Option<Vec2>,
+    #[cfg(feature = "ui")]
+    pub released_at: Option<Vec2>,
+}
+impl State {
+    pub fn down(self) -> bool {
+        self.value != 0.
+    }
+}
+
+pub struct Action<A> {
+    pub id: A,
+    pub bindings: Vec<Binding>,
+    pub state: State,
+}
+impl<A> Action<A> {
+    /// Strongest positive and negative sources cancel. Two equivalent
+    /// devices held together never double the requested speed.
+    pub fn refresh(&mut self) {
+        let (mut lo, mut hi) = (0_f32, 0_f32);
+        for b in &self.bindings {
+            let v = b.value();
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let was = self.state.down();
+        self.state.value = lo + hi;
+        self.state.pressed |= !was && self.state.down();
+        self.state.released |= was && !self.state.down();
+    }
+}
+
+pub struct Actions<A> {
+    pub actions: Vec<Action<A>>,
+    pub cursor: Option<Vec2>,
+    pub cancelled: bool,
+}
+impl<A> Default for Actions<A> {
+    fn default() -> Self {
+        Self {
+            actions: Vec::with_capacity(16),
+            cursor: None,
+            cancelled: false,
+        }
+    }
+}
+impl<A: Copy + Eq> Actions<A> {
+    pub fn bind(&mut self, id: A, control: impl Into<Control>) -> &mut Self {
+        self.axis(id, control, 1., 0.)
+    }
+    /// Use a negative scale to invert an axis or bind a negative direction.
+    pub fn axis(
+        &mut self,
+        id: A,
+        control: impl Into<Control>,
+        scale: f32,
+        dead_zone: f32,
+    ) -> &mut Self {
+        if !scale.is_finite() || !(0. ..1.).contains(&dead_zone) {
+            return self;
+        }
+        let control = control.into();
+        let action = match self.actions.iter_mut().find(|a| a.id == id) {
+            Some(a) => a,
+            None => self.actions.push_mut(Action {
+                id,
+                bindings: Vec::with_capacity(3),
+                state: State::default(),
+            }),
+        };
+        if let Some(b) = action.bindings.iter_mut().find(|b| b.control == control) {
+            b.scale = scale;
+            b.dead_zone = dead_zone;
+            action.refresh();
+        } else {
+            action.bindings.push(Binding {
+                control,
+                scale,
+                dead_zone,
+                raw: 0.,
+            });
+        }
+        self
+    }
+    pub fn unbind(&mut self, id: A, control: impl Into<Control>) -> &mut Self {
+        let control = control.into();
+        if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
+            a.bindings.retain(|b| b.control != control);
+            a.refresh();
+        }
+        self
+    }
+    /// Replace all sources. A newly mapped control waits for its next sample.
+    pub fn remap(&mut self, id: A, control: impl Into<Control>) -> &mut Self {
+        if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
+            a.bindings.clear();
+            a.refresh();
+        }
+        self.bind(id, control)
+    }
+    pub fn state(&self, id: A) -> State {
+        self.actions
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.state)
+            .unwrap_or_default()
+    }
+    pub fn direction(&self, x: A, y: A) -> Vec2 {
+        Vec2::new(self.state(x).value, self.state(y).value).clamp_length_max(1.)
+    }
+    /// Map the menu's four actions once per frame. Focus loss cancels capture.
+    #[cfg(feature = "ui")]
+    pub fn ui_input(&self, pointer: A, previous: A, next: A, accept: A) -> crate::ui::UiInput {
+        let click = self.state(pointer);
+        crate::ui::UiInput {
+            pointer: self.cursor.map(|p| p.to_array()),
+            pressed: click.pressed,
+            released: click.released,
+            pressed_at: click.pressed_at.map(|p| p.to_array()),
+            released_at: click.released_at.map(|p| p.to_array()),
+            navigate: i32::from(self.state(next).pressed) - i32::from(self.state(previous).pressed),
+            accept: self.state(accept).pressed,
+            cancel: self.cancelled,
+        }
+    }
+    pub fn feed(&mut self, control: impl Into<Control>, value: f32) {
+        let control = control.into();
+        if !value.is_finite() {
+            return;
+        }
+        for a in &mut self.actions {
+            if let Some(b) = a.bindings.iter_mut().find(|b| b.control == control) {
+                b.raw = if control.relative() {
+                    b.raw + value
+                } else {
+                    value
+                };
+                #[cfg(feature = "ui")]
+                let down = a.state.down();
+                a.refresh();
+                #[cfg(feature = "ui")]
+                if down != a.state.down() {
+                    if down {
+                        a.state.released_at = self.cursor;
+                    } else {
+                        a.state.pressed_at = self.cursor;
+                    }
+                }
+            }
+        }
+    }
+    pub fn disconnect(&mut self, pad: usize) {
+        for a in &mut self.actions {
+            for b in &mut a.bindings {
+                if matches!(b.control, Control::PadButton(p, _) | Control::PadAxis(p, _) if p == pad)
+                {
+                    b.raw = 0.;
+                }
+            }
+            a.refresh();
+        }
+    }
+    /// Focus loss cancels gestures; don't turn it into a click on release.
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+        self.cursor = None;
+        for a in &mut self.actions {
+            for b in &mut a.bindings {
+                b.raw = 0.;
+            }
+            a.state = State::default();
+        }
+    }
+    pub fn end_frame(&mut self) {
+        self.cancelled = false;
+        for a in &mut self.actions {
+            for b in &mut a.bindings {
+                if b.control.relative() {
+                    b.raw = 0.;
+                }
+            }
+            a.refresh();
+            a.state = State {
+                value: a.state.value,
+                ..State::default()
+            };
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub mod desktop {
+    use super::*;
+    use winit::{
+        event::{MouseButton, MouseScrollDelta, WindowEvent},
+        keyboard::{KeyCode, PhysicalKey},
+    };
+    impl From<KeyCode> for Control {
+        fn from(key: KeyCode) -> Self {
+            Self::Key(key as u32)
+        }
+    }
+    impl From<MouseButton> for Control {
+        fn from(button: MouseButton) -> Self {
+            Self::Mouse(match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+                MouseButton::Back => 3,
+                MouseButton::Forward => 4,
+                MouseButton::Other(id) => u32::from(id) + 5,
+            })
+        }
+    }
+    impl<A: Copy + Eq> Actions<A> {
+        pub fn window_event(&mut self, event: &WindowEvent) {
+            match event {
+                WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        self.feed(key, u8::from(event.state.is_pressed()) as f32);
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    self.feed(*button, u8::from(state.is_pressed()) as f32)
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let p = Vec2::new(position.x as f32, position.y as f32);
+                    if let Some(old) = self.cursor.replace(p) {
+                        self.feed(Control::MotionX, p.x - old.x);
+                        self.feed(Control::MotionY, p.y - old.y);
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (x, y) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (*x, *y),
+                        MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                    };
+                    self.feed(Control::WheelX, x);
+                    self.feed(Control::WheelY, y);
+                }
+                WindowEvent::CursorLeft { .. } => self.cursor = None,
+                WindowEvent::Focused(false) => self.cancel(),
+                _ => (),
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "gamepad",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub mod gamepad {
+    use super::*;
+    pub use gilrs::{Axis, Button, Event, EventType, Gilrs};
+    impl From<(usize, Button)> for Control {
+        fn from((id, button): (usize, Button)) -> Self {
+            Self::PadButton(id, button as u16)
+        }
+    }
+    impl From<(usize, Axis)> for Control {
+        fn from((id, axis): (usize, Axis)) -> Self {
+            Self::PadAxis(id, axis as u16)
+        }
+    }
+    impl<A: Copy + Eq> Actions<A> {
+        pub fn gamepad_event(&mut self, event: Event) {
+            let id = usize::from(event.id);
+            match event.event {
+                EventType::ButtonPressed(b, _) => self.feed((id, b), 1.),
+                EventType::ButtonReleased(b, _) => self.feed((id, b), 0.),
+                EventType::ButtonChanged(b, value, _) => self.feed((id, b), value),
+                EventType::AxisChanged(axis, value, _) => self.feed((id, axis), value),
+                EventType::Disconnected => self.disconnect(id),
+                _ => (),
+            }
+        }
+    }
+}

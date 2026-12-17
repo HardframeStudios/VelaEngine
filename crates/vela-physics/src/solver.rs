@@ -12,7 +12,15 @@ impl Distance {
             return;
         };
         let mass = a.inverse_mass + b.inverse_mass;
-        if mass <= 0. || dt <= 0. || !dt.is_finite() {
+        if mass <= 0.
+            || !mass.is_finite()
+            || dt <= 0.
+            || !dt.is_finite()
+            || !a.valid()
+            || !b.valid()
+            || !self.length.is_finite()
+            || self.length < 0.
+        {
             return;
         }
         let d = b.sphere.center - a.sphere.center;
@@ -23,7 +31,12 @@ impl Distance {
             }
             let delta = correction * (sign * body.inverse_mass);
             let travel = body.move_projected(world, delta, filter);
-            body.velocity += travel / dt;
+            // Large spawn errors are position fixes, not a launch impulse.
+            // Bound the feedback per projection before dividing by a tiny dt.
+            let velocity = body.velocity + travel.clamp_length_max(50. * dt) / dt;
+            if velocity.is_finite() {
+                body.velocity = velocity;
+            }
         }
     }
 }

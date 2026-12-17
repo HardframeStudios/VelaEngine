@@ -12,6 +12,8 @@ pub struct Character {
     /// Maximum climb angle in radians.
     pub slope_limit: f32,
     pub snap: f32,
+    /// Maximum grounded curb rise, in world units. Zero disables extra casts.
+    pub step_height: f32,
     pub skin: f32,
 }
 impl Character {
@@ -25,21 +27,87 @@ impl Character {
             jump_speed: 6.2,
             slope_limit: 45_f32.to_radians(),
             snap: 0.12,
+            step_height: 0.,
             skin: 0.001,
         }
     }
     pub fn feet(&self) -> Vec3 {
         self.body.center - Vec3::Y * (self.body.radius + self.body.half_segment)
     }
+    /// Try a swept up/forward/down detour. Never add horizontal distance. At
+    /// small tick sizes the foot may still be on the rounded lip: require a
+    /// walkable tread on that same collider within one radius ahead.
+    pub fn climb(&mut self, world: &SpatialWorld, delta: Vec3, threshold: f32) -> bool {
+        let forward = Vec3::new(delta.x, 0., delta.z);
+        let Some(dir) = forward.try_normalize() else {
+            return false;
+        };
+        let up = Vec3::Y * (self.step_height + self.skin);
+        let mut body = self.body;
+        if world.sweep_capsule(body, up, self.filter).is_some() {
+            return false;
+        }
+        body.center += up;
+        if world.sweep_capsule(body, forward, self.filter).is_some() {
+            return false;
+        }
+        body.center += forward;
+        let Some((id, hit)) = world.sweep_capsule(body, -up, self.filter) else {
+            return false;
+        };
+        let mut normal = hit.contact.normal;
+        if normal.y <= 0. || hit.contact.depth > 0. {
+            return false;
+        }
+        if normal.y < threshold {
+            let probe = self.feet() + forward + dir * self.body.radius + up;
+            let Some(tread) = world.raycast(probe, -Vec3::Y, up.y, self.filter) else {
+                return false;
+            };
+            if tread.id != id || tread.normal.y < threshold || tread.distance < self.skin {
+                return false;
+            }
+            normal = tread.normal;
+        }
+        body.center.y += self.skin - up.y * hit.fraction;
+        let rise = body.center.y - self.body.center.y;
+        if rise <= self.body.sweep_tolerance()
+            || rise > self.step_height + self.body.sweep_tolerance()
+        {
+            return false;
+        }
+        self.body = body;
+        self.ground = Some(normal);
+        self.vertical_speed = 0.;
+        true
+    }
     /// Consume world-space horizontal *displacement* (e.g. root motion) at a
     /// fixed tick. The controller owns gravity, slope projection and jumping.
     pub fn step(&mut self, world: &SpatialWorld, motion: Vec3, jump: bool, dt: f32) -> Vec3 {
-        if !dt.is_finite() || dt <= 0. || !motion.is_finite() || !self.body.valid() {
+        if !dt.is_finite()
+            || dt <= 0.
+            || !motion.is_finite()
+            || !self.body.valid()
+            || !self.vertical_speed.is_finite()
+            || ![
+                self.skin,
+                self.step_height,
+                self.snap,
+                self.gravity,
+                self.jump_speed,
+            ]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.)
+            || !(0. ..=std::f32::consts::FRAC_PI_2).contains(&self.slope_limit)
+        {
             return Vec3::ZERO;
         }
         let start = self.body.center;
         let threshold = self.slope_limit.cos();
-        let previous = self.ground.take();
+        let previous = self
+            .ground
+            .take()
+            .filter(|n| n.is_normalized() && n.y > 0. && n.y >= threshold);
         let launched = jump && previous.is_some();
         let mut delta = Vec3::new(motion.x, 0., motion.z);
         if launched {
@@ -47,7 +115,7 @@ impl Character {
         }
         // Only a supported displacement gets its height from horizontal travel.
         // A launch (and every subsequent airborne tick) owns its Y independently.
-        let mut slope = previous.filter(|n| !launched && n.y >= threshold && n.y > 0.);
+        let mut slope = previous.filter(|_| !launched);
         let rise = |n: Vec3, d: Vec3| -(n.x * d.x + n.z * d.z) / n.y;
         if let Some(n) = slope {
             delta.y = rise(n, delta);
@@ -55,6 +123,11 @@ impl Character {
         } else {
             self.vertical_speed -= self.gravity * dt;
             delta.y = self.vertical_speed * dt;
+        }
+        if !(start + delta).is_finite() {
+            self.vertical_speed = 0.;
+            self.ground = previous;
+            return Vec3::ZERO;
         }
         for _ in 0..6 {
             let Some((_, hit)) = world.sweep_capsule(self.body, delta, self.filter) else {
@@ -90,6 +163,14 @@ impl Character {
                 continue;
             }
             if n.y >= 0. {
+                if self.step_height > 0.
+                    && previous.is_some()
+                    && !launched
+                    && hit.contact.depth == 0.
+                    && self.climb(world, delta, threshold)
+                {
+                    return self.body.center - start;
+                }
                 // Clip against the horizontal wall first. Keep clearance
                 // horizontal too, so repeated pushes never add skin as lift.
                 let wall = Vec3::new(n.x, 0., n.z);
@@ -134,20 +215,25 @@ impl Character {
             // Still stop the snap at a genuinely earlier blocking surface.
             let mut first = 1_f32;
             let mut support = None;
-            world.sweep_capsule_hits(self.body, down, self.filter, |_, hit| {
+            world.sweep_capsule_hits(self.body, down, self.filter, |id, hit| {
                 first = first.min(hit.fraction);
                 let y = hit.contact.normal.y;
                 if y > 0.
                     && y >= threshold
-                    && support.is_none_or(|old: crate::SweepHit| {
-                        (hit.fraction, -y, -hit.contact.depth)
-                            < (old.fraction, -old.contact.normal.y, -old.contact.depth)
+                    && support.is_none_or(|(old_id, old): (u32, crate::SweepHit)| {
+                        (hit.fraction, -y, -hit.contact.depth, id)
+                            < (
+                                old.fraction,
+                                -old.contact.normal.y,
+                                -old.contact.depth,
+                                old_id,
+                            )
                     })
                 {
-                    support = Some(hit);
+                    support = Some((id, hit));
                 }
             });
-            if let Some(hit) = support
+            if let Some((_, hit)) = support
                 && (hit.fraction - first) * distance <= self.body.sweep_tolerance()
             {
                 let n = hit.contact.normal;
@@ -155,6 +241,11 @@ impl Character {
                 self.ground = Some(n);
                 self.vertical_speed = 0.;
             }
+        }
+        if !(self.body.center - start).is_finite() {
+            self.body.center = start;
+            self.vertical_speed = 0.;
+            self.ground = previous;
         }
         self.body.center - start
     }

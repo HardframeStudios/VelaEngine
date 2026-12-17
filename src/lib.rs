@@ -3,12 +3,22 @@
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
 pub use glam;
+#[cfg(feature = "events")]
+pub mod events;
+#[cfg(feature = "input")]
+pub mod input;
+#[cfg(feature = "prefab")]
+pub mod prefab;
 #[cfg(feature = "animation")]
 pub use vela_animation as animation;
+#[cfg(feature = "navigation")]
+pub use vela_navigation as navigation;
 #[cfg(feature = "transmission")]
 pub use vela_optics as optics;
 #[cfg(feature = "gpu-particles")]
 pub use vela_particles as particles;
+#[cfg(feature = "ui")]
+pub use vela_ui as ui;
 #[cfg(feature = "collision")]
 pub mod collision;
 #[cfg(feature = "collision")]
@@ -68,17 +78,27 @@ pub mod prelude {
     pub use crate::animation::Skin;
     #[cfg(feature = "animation")]
     pub use crate::animation::{AnimationClip, AnimationTrack, Pose, Skeleton};
+    #[cfg(feature = "events")]
+    pub use crate::events::{Events, GameplayEvent, Trigger};
+    #[cfg(feature = "input")]
+    pub use crate::input::{Actions, Control};
     #[cfg(any(feature = "csm", feature = "hdr"))]
     pub use crate::lighting::{
         FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,
         LocalFogVolume, PhaseModel, WeatherZone, WeatherZoneShape,
     };
+    #[cfg(feature = "navigation")]
+    pub use crate::navigation::{NavGrid, Pathfinder, Route};
     #[cfg(feature = "transmission")]
     pub use crate::optics::Dielectric;
+    #[cfg(feature = "prefab")]
+    pub use crate::prefab::Prefab;
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
     #[cfg(feature = "pbr")]
     pub use crate::texture::{AlphaMode, MaterialTable, PbrMaterial};
+    #[cfg(feature = "ui")]
+    pub use crate::ui::{Ui, UiInput, button, column, menu, row, text};
     pub use crate::{
         cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},

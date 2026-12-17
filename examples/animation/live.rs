@@ -8,6 +8,9 @@ use vela::{
 };
 #[path = "../afterlight/orbit.rs"]
 mod orbit;
+#[path = "../afterlight/orbit_input.rs"]
+mod orbit_input;
+use orbit_input::Input;
 #[path = "../afterlight/window.rs"]
 mod window;
 use anyhow::{Context, Result, bail, ensure};

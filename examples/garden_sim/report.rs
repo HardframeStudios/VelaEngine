@@ -649,6 +649,17 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
+    if let Some(r) = root.get("gameplay") {
+        let _ = writeln!(
+            out,
+            "\n## Gameplay\n\nA* route ({} expanded): {} ns. Nearest of {} targets: {} ns SIMD, {} ns scalar.",
+            r["expanded"],
+            opt_f(r.get("route_ns"), 2),
+            r["targets"],
+            opt_f(r.get("nearest_ns"), 2),
+            opt_f(r.get("scalar_ns"), 2)
+        );
+    }
     if let Some(r) = root.get("luna") {
         let (width, height) = resolution(r);
         let _ = writeln!(

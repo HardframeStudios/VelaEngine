@@ -1,0 +1,84 @@
+//! Select a pursuit target in XZ. Equal distances prefer the first candidate.
+use glam::Vec2;
+
+pub fn scalar(origin: Vec2, targets: &[[f32; 2]]) -> Option<usize> {
+    let mut best = f32::INFINITY;
+    let mut index = None;
+    for (i, &p) in targets.iter().enumerate() {
+        let d = origin.distance_squared(Vec2::from_array(p));
+        if d < best {
+            best = d;
+            index = Some(i);
+        }
+    }
+    index
+}
+
+/// Reject entire packets without branching per agent. Recheck winners in
+/// source order for exact tie handling; NaNs never pass the strict comparison.
+pub fn nearest(origin: Vec2, targets: &[[f32; 2]]) -> Option<usize> {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    ))]
+    {
+        let (packets, tail) = targets.as_chunks::<4>();
+        let mut best = f32::INFINITY;
+        let mut index = None;
+        for (packet, points) in packets.iter().enumerate() {
+            let ptr = points.as_flattened().as_ptr();
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON enabled at compile time. Each packet owns exactly
+            // eight initialized, contiguous f32s. vld2q accepts unaligned data.
+            let improve = unsafe {
+                use std::arch::aarch64::*;
+                let p = vld2q_f32(ptr);
+                let x = vsubq_f32(p.0, vdupq_n_f32(origin.x));
+                let y = vsubq_f32(p.1, vdupq_n_f32(origin.y));
+                vminnmvq_f32(vaddq_f32(vmulq_f32(x, x), vmulq_f32(y, y))) < best
+            };
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 enabled; the two unaligned loads partition the
+            // packet's eight initialized f32s into disjoint four-lane halves.
+            let improve = unsafe {
+                use std::arch::x86_64::*;
+                let a = _mm_loadu_ps(ptr);
+                let b = _mm_loadu_ps(ptr.add(4));
+                let x = _mm_sub_ps(_mm_shuffle_ps::<0x88>(a, b), _mm_set1_ps(origin.x));
+                let y = _mm_sub_ps(_mm_shuffle_ps::<0xdd>(a, b), _mm_set1_ps(origin.y));
+                let d = _mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y));
+                _mm_movemask_ps(_mm_cmplt_ps(d, _mm_set1_ps(best))) != 0
+            };
+            if improve {
+                for (lane, &p) in points.iter().enumerate() {
+                    let d = origin.distance_squared(Vec2::from_array(p));
+                    if d < best {
+                        best = d;
+                        index = Some(packet * 4 + lane);
+                    }
+                }
+            }
+        }
+        for (lane, &p) in tail.iter().enumerate() {
+            let d = origin.distance_squared(Vec2::from_array(p));
+            if d < best {
+                best = d;
+                index = Some(packets.len() * 4 + lane);
+            }
+        }
+        index
+    }
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )))]
+    {
+        scalar(origin, targets)
+    }
+}

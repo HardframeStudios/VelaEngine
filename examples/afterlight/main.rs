@@ -8,6 +8,8 @@
 //! --view <yaw> <pitch> <roll> (degrees) fixes the camera for headless captures.
 
 mod orbit;
+mod orbit_input;
+use orbit_input::Input;
 #[path = "../atom_sim/readback.rs"]
 pub mod readback;
 mod renderer;

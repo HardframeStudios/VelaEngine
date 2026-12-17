@@ -1,0 +1,289 @@
+//! Describe a view from current state; apply the returned message to change it.
+//! Elements borrow labels and children for one render, no retained widget tree.
+//! Use a distinct, stable message per button so focus survives reordering.
+//!
+//! ```
+//! use vela_ui::{Ui, UiInput, column, text, button};
+//! let mut ui = Ui::default();
+//! let action = ui.update([0.,0.], UiInput { accept: true, ..Default::default() },
+//!     column(&[text("Paused"), button("Continue", 1), button("Exit", 2)]));
+//! assert_eq!(action, Some(1));
+//! ```
+
+pub type Color = [u8; 4];
+pub type Point = [f32; 2];
+pub type Rect = [f32; 4];
+
+/// Bitmap metrics: 8×8 cells, 11-pixel line advance at scale 1.
+pub trait Painter {
+    fn rect(&mut self, rect: Rect, color: Color);
+    fn text(&mut self, origin: Point, scale: f32, color: Color, label: &str);
+}
+
+#[derive(Clone, Copy)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy)]
+pub enum Content<'a, M> {
+    Label(&'a str),
+    Button(&'a str, M),
+    Stack {
+        axis: Axis,
+        children: &'a [Element<'a, M>],
+    },
+}
+#[derive(Clone, Copy)]
+pub struct Element<'a, M> {
+    pub content: Content<'a, M>,
+    pub size: Point,
+    pub min_size: Point,
+    pub padding: f32,
+    pub gap: f32,
+    pub scale: f32,
+    pub color: Option<Color>,
+    pub background: Option<Color>,
+    pub disabled: bool,
+}
+pub fn text<M>(label: &str) -> Element<'_, M> {
+    Element::new(Content::Label(label))
+}
+pub fn button<M>(label: &str, message: M) -> Element<'_, M> {
+    Element::new(Content::Button(label, message)).padding(10.)
+}
+pub fn row<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
+    Element::new(Content::Stack {
+        axis: Axis::Horizontal,
+        children,
+    })
+}
+pub fn column<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
+    Element::new(Content::Stack {
+        axis: Axis::Vertical,
+        children,
+    })
+}
+pub fn menu<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
+    column(children).padding(16.).background([12, 22, 38, 245])
+}
+impl<'a, M> Element<'a, M> {
+    pub fn new(content: Content<'a, M>) -> Self {
+        Self {
+            content,
+            size: [0.; 2],
+            min_size: [0.; 2],
+            padding: 0.,
+            gap: 8.,
+            scale: 2.,
+            color: None,
+            background: None,
+            disabled: false,
+        }
+        .measure()
+    }
+    /// Intrinsic size is computed bottom up, not recursively at each parent.
+    pub fn measure(mut self) -> Self {
+        let mut size = [0_f32; 2];
+        match &self.content {
+            Content::Label(label) | Content::Button(label, _) => {
+                size[1] = 8. * self.scale;
+                for (i, line) in label.split('\n').enumerate() {
+                    size[0] = size[0].max(line.chars().count() as f32 * 8. * self.scale);
+                    if i > 0 {
+                        size[1] += 11. * self.scale;
+                    }
+                }
+            }
+            Content::Stack { axis, children } => {
+                let a = *axis as usize;
+                for child in *children {
+                    size[a] += child.size[a];
+                    size[1 - a] = size[1 - a].max(child.size[1 - a]);
+                }
+                size[a] += children.len().saturating_sub(1) as f32 * self.gap;
+            }
+        }
+        self.size = std::array::from_fn(|i| (size[i] + self.padding * 2.).max(self.min_size[i]));
+        self
+    }
+    pub fn padding(mut self, pixels: f32) -> Self {
+        self.padding = pixels.max(0.);
+        self.measure()
+    }
+    pub fn gap(mut self, pixels: f32) -> Self {
+        self.gap = pixels.max(0.);
+        self.measure()
+    }
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale.max(0.);
+        self.measure()
+    }
+    pub fn width(mut self, pixels: f32) -> Self {
+        self.min_size[0] = pixels.max(0.);
+        self.measure()
+    }
+    pub fn height(mut self, pixels: f32) -> Self {
+        self.min_size[1] = pixels.max(0.);
+        self.measure()
+    }
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+    pub fn background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    pub fn visit(&self, [x, y]: Point, disabled: bool, f: &mut impl FnMut(&Self, Rect, bool)) {
+        let disabled = disabled || self.disabled;
+        f(self, [x, y, self.size[0], self.size[1]], disabled);
+        if let Content::Stack { axis, children } = &self.content {
+            let mut p = [x + self.padding, y + self.padding];
+            for child in *children {
+                child.visit(p, disabled, f);
+                p[*axis as usize] += child.size[*axis as usize] + self.gap;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct UiInput {
+    pub pointer: Option<Point>,
+    pub pressed: bool,
+    pub released: bool,
+    /// Optional edge locations. If absent, the current pointer is used.
+    pub pressed_at: Option<Point>,
+    pub released_at: Option<Point>,
+    /// Signed traversal delta, e.g. down/tab = 1 and up/shift-tab = -1.
+    pub navigate: i32,
+    pub accept: bool,
+    pub cancel: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub text: Color,
+    pub button: Color,
+    pub focus: Color,
+    pub active: Color,
+    pub muted: Color,
+}
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            text: [237, 247, 255, 255],
+            button: [34, 52, 76, 255],
+            focus: [23, 111, 139, 255],
+            active: [12, 72, 97, 255],
+            muted: [125, 141, 158, 255],
+        }
+    }
+}
+pub struct Ui<M> {
+    pub focus: Option<M>,
+    pub capture: Option<M>,
+    pub hover: Option<M>,
+    pub buttons: Vec<(M, Rect)>,
+    pub theme: Theme,
+}
+impl<M> Default for Ui<M> {
+    fn default() -> Self {
+        Self {
+            focus: None,
+            capture: None,
+            hover: None,
+            buttons: Vec::with_capacity(8),
+            theme: Theme::default(),
+        }
+    }
+}
+impl<M: Copy + Eq> Ui<M> {
+    pub fn update(&mut self, origin: Point, input: UiInput, root: Element<'_, M>) -> Option<M> {
+        self.buttons.clear();
+        root.visit(origin, false, &mut |node, r, disabled| {
+            if !disabled && let Content::Button(_, id) = node.content {
+                self.buttons.push((id, r));
+            }
+        });
+        let hit = |point: Option<Point>| {
+            let [px, py] = point?;
+            self.buttons.iter().rev().find_map(|&(id, [x, y, w, h])| {
+                (px >= x && px < x + w && py >= y && py < y + h).then_some(id)
+            })
+        };
+        self.hover = hit(input.pointer);
+        if self.buttons.is_empty() {
+            self.focus = None;
+            self.capture = None;
+            return None;
+        }
+        let index = |key| self.buttons.iter().position(|&(id, _)| Some(id) == key);
+        if index(self.capture).is_none() || input.cancel {
+            self.capture = None;
+        }
+        let current = index(self.focus).unwrap_or(0);
+        let next =
+            (current as i64 + i64::from(input.navigate)).rem_euclid(self.buttons.len() as i64);
+        self.focus = Some(self.buttons[next as usize].0);
+        if input.cancel {
+            return None;
+        }
+        if input.pressed {
+            self.capture = hit(input.pressed_at.or(input.pointer));
+            self.focus = self.capture.or(self.focus);
+        }
+        if input.released {
+            let released = hit(input.released_at.or(input.pointer));
+            return self.capture.take().filter(|id| Some(*id) == released);
+        }
+        self.focus
+            .filter(|_| input.accept && self.capture.is_none())
+    }
+    pub fn show(
+        &mut self,
+        painter: &mut impl Painter,
+        origin: Point,
+        input: UiInput,
+        root: Element<'_, M>,
+    ) -> Option<M> {
+        let message = self.update(origin, input, root);
+        let theme = self.theme;
+        root.visit(origin, false, &mut |node, rect, disabled| {
+            let background = match node.content {
+                Content::Button(_, id) if !disabled && self.capture == Some(id) => {
+                    Some(theme.active)
+                }
+                Content::Button(_, id)
+                    if !disabled && (self.focus == Some(id) || self.hover == Some(id)) =>
+                {
+                    Some(theme.focus)
+                }
+                Content::Button(..) => Some(node.background.unwrap_or(theme.button)),
+                _ => node.background,
+            };
+            if let Some(color) = background {
+                painter.rect(rect, color);
+            }
+            if let Content::Label(s) | Content::Button(s, _) = node.content {
+                let color = if disabled {
+                    theme.muted
+                } else {
+                    node.color.unwrap_or(theme.text)
+                };
+                painter.text(
+                    [rect[0] + node.padding, rect[1] + node.padding],
+                    node.scale,
+                    color,
+                    s,
+                );
+            }
+        });
+        message
+    }
+}

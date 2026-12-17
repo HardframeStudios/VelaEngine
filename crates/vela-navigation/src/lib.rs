@@ -1,0 +1,221 @@
+//! Weighted, eight-way A* on the XZ plane. Zero is blocked; other bytes
+//! multiply entry cost. Bake obstacle clearance for the agent's radius.
+use glam::Vec2;
+use std::{cmp::Reverse, collections::BinaryHeap};
+pub mod target;
+pub use target::nearest;
+
+pub type Cell = [u32; 2];
+#[derive(Clone, Debug)]
+pub struct NavGrid {
+    pub size: Cell,
+    pub origin: Vec2,
+    pub spacing: f32,
+    pub costs: Vec<u8>,
+}
+impl NavGrid {
+    pub fn new(size: Cell, spacing: f32) -> Option<Self> {
+        let count = size[0].checked_mul(size[1])?;
+        if count == 0 || spacing <= 0. || !(size[0].max(size[1]) as f32 * spacing).is_finite() {
+            return None;
+        }
+        Some(Self {
+            size,
+            spacing,
+            origin: Vec2::ZERO,
+            costs: vec![1; count as usize],
+        })
+    }
+    pub fn index(&self, [x, y]: Cell) -> Option<usize> {
+        (x < self.size[0] && y < self.size[1]).then(|| (y * self.size[0] + x) as usize)
+    }
+    pub fn cell(&self, point: Vec2) -> Option<Cell> {
+        let p = (point - self.origin) / self.spacing;
+        if !p.is_finite() || p.min_element() < 0. {
+            return None;
+        }
+        let cell = [p.x as u32, p.y as u32];
+        self.index(cell).map(|_| cell)
+    }
+    pub fn center(&self, [x, y]: Cell) -> Vec2 {
+        self.origin + (Vec2::new(x as f32, y as f32) + Vec2::splat(0.5)) * self.spacing
+    }
+    pub fn set(&mut self, cell: Cell, cost: u8) -> bool {
+        let Some(i) = self.index(cell) else {
+            return false;
+        };
+        self.costs[i] = cost;
+        true
+    }
+    pub fn open(&self, cell: Cell) -> bool {
+        self.index(cell).is_some_and(|i| self.costs[i] != 0)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Visit {
+    pub epoch: u32,
+    pub cost: u64,
+    pub parent: u32,
+}
+/// Reuse one workspace for many agents. Epochs avoid clearing the map per query.
+pub struct Pathfinder {
+    pub frontier: BinaryHeap<Reverse<(u64, u64, u32)>>,
+    pub visited: Vec<Visit>,
+    pub epoch: u32,
+    pub expanded: usize,
+}
+impl Pathfinder {
+    pub fn new(grid: &NavGrid) -> Self {
+        Self {
+            frontier: BinaryHeap::with_capacity(grid.costs.len().min(1024)),
+            visited: vec![Visit::default(); grid.costs.len()],
+            epoch: 0,
+            expanded: 0,
+        }
+    }
+    /// Returns travel cost in tenths of a cell. Failure cancels the old route.
+    pub fn find(
+        &mut self,
+        grid: &NavGrid,
+        start: Cell,
+        goal: Cell,
+        route: &mut Route,
+    ) -> Option<u64> {
+        route.cells.clear();
+        route.next = 0;
+        self.expanded = 0;
+        self.frontier.clear();
+        if !grid.open(start) || !grid.open(goal) {
+            return None;
+        }
+        let source = grid.index(start)? as u32;
+        let dest = grid.index(goal)? as u32;
+        let width = grid.size[0];
+        let cell = |i: u32| [i % width, i / width];
+        let estimate = |[x, y]: Cell| {
+            let dx = u64::from(x.abs_diff(goal[0]));
+            let dy = u64::from(y.abs_diff(goal[1]));
+            10 * dx.max(dy) + 4 * dx.min(dy)
+        };
+        self.visited.resize(grid.costs.len(), Visit::default());
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited.fill(Visit::default());
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        self.visited[source as usize] = Visit {
+            epoch,
+            cost: 0,
+            parent: source,
+        };
+        let h = estimate(start);
+        self.frontier.push(Reverse((h, h, source)));
+        while let Some(Reverse((f, h, index))) = self.frontier.pop() {
+            let cost = f - h;
+            if self.visited[index as usize].cost != cost {
+                continue;
+            }
+            self.expanded += 1;
+            if index == dest {
+                let mut i = index;
+                while i != source {
+                    route.cells.push(cell(i));
+                    i = self.visited[i as usize].parent;
+                }
+                route.cells.push(start);
+                route.cells.reverse();
+                route.next = 1;
+                return Some(cost);
+            }
+            let [x, y] = cell(index);
+            for [dx, dy] in [
+                [1, 0],
+                [0, 1],
+                [-1, 0],
+                [0, -1],
+                [1, 1],
+                [1, -1],
+                [-1, 1],
+                [-1, -1],
+            ] {
+                let nx = x.wrapping_add_signed(dx);
+                let ny = y.wrapping_add_signed(dy);
+                let Some(i) = grid.index([nx, ny]) else {
+                    continue;
+                };
+                let weight = grid.costs[i];
+                let diagonal = dx != 0 && dy != 0;
+                if weight == 0 || (diagonal && (!grid.open([x, ny]) || !grid.open([nx, y]))) {
+                    continue;
+                }
+                let next = cost + u64::from(weight) * if diagonal { 14 } else { 10 };
+                let visit = &mut self.visited[i];
+                if visit.epoch == epoch && visit.cost <= next {
+                    continue;
+                }
+                *visit = Visit {
+                    epoch,
+                    cost: next,
+                    parent: index,
+                };
+                let h = estimate([nx, ny]);
+                self.frontier.push(Reverse((next + h, h, i as u32)));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub cells: Vec<Cell>,
+    pub next: usize,
+}
+impl Default for Route {
+    fn default() -> Self {
+        Self {
+            cells: Vec::with_capacity(32),
+            next: 0,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Steering {
+    Idle,
+    Arrived,
+    Blocked,
+    Move(Vec2),
+}
+impl Route {
+    /// Request at most one straight segment, not a shortcut through a corner.
+    /// Feed the actual post-collision position back on the next tick.
+    pub fn steer(&mut self, grid: &NavGrid, position: Vec2, distance: f32) -> Steering {
+        if self.cells.is_empty() {
+            return Steering::Idle;
+        }
+        if !position.is_finite() || !distance.is_finite() || distance < 0. {
+            return Steering::Blocked;
+        }
+        while let Some(&cell) = self.cells.get(self.next) {
+            let Some([x, y]) = self
+                .next
+                .checked_sub(1)
+                .and_then(|i| self.cells.get(i))
+                .copied()
+            else {
+                return Steering::Blocked;
+            };
+            if !grid.open(cell) || !grid.open([x, cell[1]]) || !grid.open([cell[0], y]) {
+                return Steering::Blocked;
+            }
+            let delta = grid.center(cell) - position;
+            if delta.length_squared() > (grid.spacing * 1e-5).powi(2) {
+                return Steering::Move(delta.clamp_length_max(distance));
+            }
+            self.next += 1;
+        }
+        Steering::Arrived
+    }
+}

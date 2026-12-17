@@ -2,14 +2,12 @@ use super::{Chamber, Options, SIZE};
 use anyhow::{Context, Result, bail};
 use std::{sync::Arc, time::Instant};
 use vela::{
-    glam::{Vec2, Vec3},
     gpu::{self, wgpu as w},
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
-        event::{MouseButton, MouseScrollDelta, WindowEvent},
+        event::WindowEvent,
         event_loop::{ActiveEventLoop, EventLoop},
-        keyboard::{KeyCode, PhysicalKey},
         window::{Window, WindowId},
     },
 };
@@ -20,8 +18,7 @@ struct Session {
     config: w::SurfaceConfiguration,
     demo: Chamber,
     last: Instant,
-    cursor: Option<Vec2>,
-    drag: Option<MouseButton>,
+    input: super::Input,
 }
 
 impl Session {
@@ -66,8 +63,7 @@ impl Session {
             config,
             demo,
             last: Instant::now(),
-            cursor: None,
-            drag: None,
+            input: Default::default(),
         })
     }
     fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
@@ -79,54 +75,6 @@ impl Session {
                 self.surface
                     .configure(&self.demo.renderer.device, &self.config);
                 self.window.request_redraw();
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: button @ (MouseButton::Left | MouseButton::Right),
-                ..
-            } => {
-                if state.is_pressed() {
-                    self.drag = Some(button);
-                } else if self.drag == Some(button) {
-                    self.drag = None;
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let pos = Vec2::new(position.x as f32, position.y as f32);
-                if let (Some(last), Some(button)) = (self.cursor.replace(pos), self.drag) {
-                    let angles = super::orbit::drag(pos - last, self.config.height, button);
-                    self.demo.orbit(angles, 0.)?;
-                }
-            }
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
-                self.cursor = None;
-                self.drag = None;
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let amount = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 0.1,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.002,
-                };
-                self.demo.orbit(Vec3::ZERO, -amount)?;
-            }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if code == KeyCode::Escape {
-                        events.exit();
-                    } else if !event.repeat
-                        || matches!(
-                            code,
-                            KeyCode::ArrowUp
-                                | KeyCode::ArrowDown
-                                | KeyCode::ArrowLeft
-                                | KeyCode::ArrowRight
-                                | KeyCode::Equal
-                                | KeyCode::Minus
-                        )
-                    {
-                        self.demo.key(code)?;
-                    }
-                }
             }
             WindowEvent::RedrawRequested => {
                 use w::CurrentSurfaceTexture::*;
@@ -156,7 +104,9 @@ impl Session {
                 }
                 self.window.request_redraw();
             }
-            _ => (),
+            _ => self
+                .input
+                .handle(&mut self.demo, events, event, self.config.height)?,
         }
         Ok(())
     }

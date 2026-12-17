@@ -46,6 +46,15 @@ impl fmt::Display for SceneError {
 }
 impl std::error::Error for SceneError {}
 
+/// World-axis half extents around the owner's world position. Keeping this
+/// data separate from sensors lets level tools edit it without running events.
+#[cfg(any(feature = "events", feature = "prefab"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trigger {
+    pub half: Vec3,
+    pub interactive: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub position: Vec3,

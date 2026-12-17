@@ -11,6 +11,87 @@ fn capsule() -> Capsule {
         radius: 0.35,
     }
 }
+#[cfg(feature = "character")]
+#[test]
+fn supported_steps_require_clearance_and_a_reachable_tread() {
+    for (height, roof, limit, pass) in [
+        (0.23, false, 0.3, true),
+        (0.23, true, 0.3, false),
+        (0.5, false, 0.3, false),
+        (0.23, false, 0., false),
+    ] {
+        let world = SpatialWorld::new(vec![
+            block(0, -Vec3::Y, Vec3::new(10., 1., 10.)),
+            block(1, Vec3::new(2., height - 1., 0.), Vec3::ONE),
+            block(
+                2,
+                Vec3::Y * if roof { 3.08 } else { 8. },
+                Vec3::new(10., 1., 10.),
+            ),
+        ]);
+        let mut walker = Character::new(capsule());
+        walker.step_height = limit;
+        walker.step(&world, Vec3::ZERO, false, 1. / 60.);
+        for _ in 0..90 {
+            let d = walker.step(&world, Vec3::X * 0.02, false, 1. / 60.);
+            assert!(d.x <= 0.02001, "{walker:?}");
+        }
+        let feet = walker.feet();
+        if pass {
+            assert!(
+                feet.x > 1.5 && (feet.y - height).abs() < 0.005,
+                "{walker:?}"
+            );
+        } else {
+            assert!(feet.x < 0.75 && feet.y < 0.005, "{walker:?}");
+        }
+        assert!(walker.ground.is_some());
+        walker.gravity = f32::NAN;
+        assert_eq!(walker.step(&world, Vec3::X, true, 0.01), Vec3::ZERO);
+        assert_eq!(walker.feet(), feet);
+    }
+}
+
+#[cfg(feature = "dynamics")]
+#[test]
+fn positional_links_do_not_bounce_or_amplify_spawn_errors() {
+    use vela_physics::{dynamics::Body, solver::Distance};
+    let world = SpatialWorld::new(vec![block(0, -Vec3::Y, Vec3::new(20., 1., 20.))]);
+    let mut ball = Body {
+        sphere: Sphere {
+            center: Vec3::Y,
+            radius: 0.2,
+        },
+        velocity: Vec3::X,
+        inverse_mass: 1.,
+        restitution: 1.,
+        friction: 1.,
+    };
+    let travel = ball.move_projected(&world, Vec3::new(1., -2., 0.), Filter::default());
+    assert!(travel.abs_diff_eq(Vec3::X, 1e-4));
+    assert_eq!(ball.velocity, Vec3::X);
+    ball.velocity = -Vec3::Y * 0.2;
+    ball.move_in(&world, -Vec3::Y * 0.01, Filter::default());
+    assert_eq!(ball.velocity, Vec3::ZERO);
+    let pin = Body {
+        inverse_mass: 0.,
+        sphere: Sphere {
+            center: Vec3::Y * 10.,
+            radius: 0.2,
+        },
+        ..ball
+    };
+    let mut bodies = [pin, ball];
+    Distance {
+        a: 0,
+        b: 1,
+        length: 1.,
+    }
+    .solve(&mut bodies, &world, Filter::default(), 1e-8);
+    assert_eq!(bodies[0].sphere.center, pin.sphere.center);
+    assert!(bodies[1].velocity.length() <= 50.001);
+}
+
 #[test]
 fn packets_and_queries_match_brute_force() {
     for count in [0, 1, 3, 5, 6, 7, 17, 71, 257] {

@@ -9,6 +9,9 @@ mod cosmos;
 mod horizon;
 #[path = "../afterlight/orbit.rs"]
 mod orbit;
+#[path = "../afterlight/orbit_input.rs"]
+mod orbit_input;
+use orbit_input::Input;
 #[path = "../atom_sim/readback.rs"]
 pub mod readback;
 #[path = "../garden_sim/report.rs"]

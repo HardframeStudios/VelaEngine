@@ -24,6 +24,15 @@ pub struct Hud {
     /// NDC size of one physical pixel; Y is negative.
     pub pixel: [f32; 2],
 }
+#[cfg(feature = "ui")]
+impl crate::ui::Painter for Hud {
+    fn rect(&mut self, rect: [f32; 4], color: [u8; 4]) {
+        Hud::rect(self, rect, color);
+    }
+    fn text(&mut self, origin: [f32; 2], scale: f32, color: [u8; 4], label: &str) {
+        Hud::text(self, origin, scale, color, label);
+    }
+}
 impl Hud {
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
         Self::with_depth_format(device, format, Some(DEPTH_FORMAT))

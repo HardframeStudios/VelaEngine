@@ -649,6 +649,26 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
+    if let Some(r) = root.get("swarm") {
+        let (width, height) = resolution(r);
+        let _ = writeln!(
+            out,
+            "\n## Elytra — planetary swarm ({width}x{height})\n\n{} beetles, {} navigation cells, {} frames, up to {} CPU workers. One fixed tick per frame. Wall samples include GPU completion.\n\n| Workload | Mean | p95 |\n| --- | ---: | ---: |\n| Simulation | {} ms | {} ms |\n| Full frame | {} ms | {} ms |\n\n{} million agent updates/s (simulation only). {} pickups, {} deliveries, {} pursuit decisions and {} route-field rebuilds.",
+            r["agents"],
+            r["cells"],
+            r["frames"],
+            r["workers"],
+            opt_f(r.get("ai_ms"), 3),
+            opt_f(r.get("ai_p95_ms"), 3),
+            opt_f(r.get("wall_ms"), 3),
+            opt_f(r.get("wall_p95_ms"), 3),
+            opt_f(r.get("million_updates_s"), 2),
+            r["pickups"],
+            r["deliveries"],
+            r["pursuits"],
+            r["rebuilds"]
+        );
+    }
     if let Some(r) = root.get("gameplay") {
         let _ = writeln!(
             out,

@@ -159,6 +159,10 @@ name = "gameplay"
 required-features = ["devtools", "gameplay"]
 
 [[example]]
+name = "swarm"
+required-features = ["devtools", "gameplay"]
+
+[[example]]
 name = "optics"
 required-features = ["devtools", "optics", "post"]
 

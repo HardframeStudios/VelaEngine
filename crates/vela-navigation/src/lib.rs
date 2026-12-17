@@ -36,7 +36,7 @@ impl NavGrid {
         if !point.cmpge(self.origin).all() {
             return None;
         }
-        let cell = if self.origin == Vec2::ZERO && self.spacing == 1. {
+        let cell = if self.spacing == 1. && self.origin == Vec2::ZERO {
             [point.x as u32, point.y as u32]
         } else {
             std::array::from_fn(|i| {
@@ -221,17 +221,20 @@ impl Route {
             {
                 return Steering::Blocked;
             }
-            let delta = grid.center(cell) - position;
-            // The rounded center may be in a different cell, or even coincide
-            // with the start. Check the actual f32 landing before advancing.
-            // Every shorter step lies in the same checked rectangle by monotonicity.
-            // Unit cells below 2^23 have exactly representable half-integer
-            // centers, with at most 1.5 units to travel on either axis.
-            let exact_center =
-                grid.origin == Vec2::ZERO && grid.spacing == 1. && tx.max(ty) < 1 << 23;
-            if !exact_center && grid.cell(position + delta) != Some(cell) {
-                return Steering::Blocked;
-            }
+            let delta = if grid.spacing == 1. && grid.origin == Vec2::ZERO && (tx | ty) < 1 << 23 {
+                // Half-integer centers are exact here, with at most 1.5
+                // units of travel per axis. No world-space conversion needed.
+                Vec2::new(tx as f32, ty as f32) + Vec2::splat(0.5) - position
+            } else {
+                // Rounding can place the waypoint in a different cell. Check
+                // the actual f32 landing; shorter steps remain in the same
+                // checked rectangle by monotonicity.
+                let delta = grid.center(cell) - position;
+                if grid.cell(position + delta) != Some(cell) {
+                    return Steering::Blocked;
+                }
+                delta
+            };
             let squared = delta.length_squared();
             if !squared.is_normal() {
                 // Finite world-space lengths can overflow or underflow when

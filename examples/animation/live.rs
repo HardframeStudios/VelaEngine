@@ -476,8 +476,8 @@ pub fn run() -> Result<()> {
     r.device.poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
     if demo.opts.benchmark {
-        let [scalar, simd, linear, bvh, ray, sweep] = measure();
-        let payload = json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep});
+        let [scalar, simd, linear, bvh, ray, sweep, character] = measure();
+        let payload = json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep,"character_ns":character});
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {
@@ -503,7 +503,7 @@ pub fn run() -> Result<()> {
     }
     Ok(())
 }
-fn measure() -> [f64; 6] {
+fn measure() -> [f64; 7] {
     use std::hint::black_box;
     let world = SpatialWorld::new(
         (0..4096)
@@ -587,5 +587,18 @@ fn measure() -> [f64; 6] {
         },
         16384,
     );
-    [scalar, simd, linear, bvh, ray, sweep]
+    let character = time(
+        &mut |q| {
+            let mut walker = vela::physics::Character::new(vela::physics::Capsule {
+                center: q.center + Vec3::Y * 1.231,
+                radius: 0.3,
+                half_segment: 0.6,
+            });
+            walker.ground = Some(Vec3::Y);
+            black_box(walker.step(&world, Vec3::X * 0.05, false, 1. / 60.));
+            black_box(walker);
+        },
+        32768,
+    );
+    [scalar, simd, linear, bvh, ray, sweep, character]
 }

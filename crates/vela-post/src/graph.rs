@@ -1,7 +1,9 @@
 //! Reusable GPU resources and two alternating binding plans. No texture copies,
 //! bind-group creation, pipeline compilation or host reads on a steady-state frame.
 use crate::{PostSettings, contracts::*, gpu::PostInputs};
-use vela_shader::{FAST_PIPELINE_OPTIONS, ShaderError, create_checked_shader_module};
+use vela_shader::{
+    CompiledShader, FAST_PIPELINE_OPTIONS, ShaderError, create_checked_shader_module,
+};
 use wgpu as w;
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
@@ -104,30 +106,9 @@ impl Pipelines {
         }
     }
 
-    /// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope.
+    /// Build the pass for [`custom_tonemap_shader`].
     pub fn custom_tonemap(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
-        let mut contract = post_contract();
-        contract.entry_points.clear();
-        let contract = contract
-            .vertex_entry("fullscreen_vs")
-            .fragment_entry("custom_fs");
-        let glsl = format!(
-            r#"#version 450
-#include "fullscreen.glsl"
-#ifdef STAGE_FRAGMENT
-#include "frame.glsl"
-vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
-void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
-#endif"#
-        );
-        let compiled = vela_shader::compile_glsl_str(
-            &glsl,
-            &[
-                ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
-                ("frame.glsl", include_str!("shaders/frame.glsl")),
-            ],
-            contract,
-        )?;
+        let compiled = custom_tonemap_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
         Ok(fullscreen(
             &self.device,
@@ -174,6 +155,32 @@ void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-6550
             ],
         })
     }
+}
+
+/// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no device.
+pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let mut contract = post_contract();
+    contract.entry_points.clear();
+    let contract = contract
+        .vertex_entry("fullscreen_vs")
+        .fragment_entry("custom_fs");
+    let glsl = format!(
+        r#"#version 450
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
+void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
+#endif"#
+    );
+    vela_shader::compile_glsl_str(
+        &glsl,
+        &[
+            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+            ("frame.glsl", include_str!("shaders/frame.glsl")),
+        ],
+        contract,
+    )
 }
 
 pub fn fullscreen(

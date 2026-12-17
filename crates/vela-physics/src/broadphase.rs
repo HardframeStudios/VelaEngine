@@ -191,13 +191,23 @@ impl SpatialWorld {
         (index, b)
     }
     pub fn query(&self, b: Aabb, filter: Filter, mut visit: impl FnMut(&Collider)) {
-        self.query_limits([b.center - b.half, b.center + b.half], filter, |c| {
-            if b.overlaps(c.shape.bounds()) {
+        if !self.nodes.is_empty() {
+            // Plain overlaps use the original closed intervals. Shift both
+            // operands of each packet comparison equally: next_up(min) <=
+            // next_up(child_max) iff min <= child_max (likewise next_down).
+            // This also works for point queries; do not reorder these limits.
+            let min = (b.center - b.half).map(f32::next_up);
+            let max = (b.center + b.half).map(f32::next_down);
+            self.traverse(0, min, max, filter, &mut visit);
+        }
+        for c in &self.dynamic {
+            if filter.accepts(c) && b.overlaps(c.shape.bounds()) {
                 visit(c);
             }
-        });
+        }
     }
-    /// Keep already rounded endpoints intact all the way to the SIMD packets.
+    /// Conservative candidates for casts. Keep outward-rounded endpoints
+    /// intact all the way to the SIMD packets; the narrow phase decides hits.
     pub fn query_limits(
         &self,
         [min, max]: [Vec3; 2],

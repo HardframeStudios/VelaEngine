@@ -260,6 +260,26 @@ fn distant_capsule_rays_keep_radius_and_reject_corner_misses() {
 }
 
 #[test]
+fn packet_padding_does_not_enlarge_plain_overlap_queries() {
+    let mut world = SpatialWorld::new(vec![block(1, Vec3::ZERO, Vec3::ONE)]);
+    world.dynamic = vec![block(2, Vec3::ZERO, Vec3::ONE)];
+    for (x, expected) in [
+        (-1_f32.next_up(), 0),
+        (-1., 2),
+        (0., 2),
+        (1., 2),
+        (1_f32.next_up(), 0),
+    ] {
+        let point = Aabb {
+            center: x * Vec3::X,
+            half: Vec3::ZERO,
+        };
+        let mut hits = 0;
+        world.query(point, Filter::default(), |_| hits += 1);
+        assert_eq!(hits, expected);
+    }
+}
+#[test]
 fn swept_packets_keep_contacts_after_world_space_rounding() {
     for axis in [
         Vec3::X,

@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "commit": "2983e6e795fdeba1feff1c89c4e571d78c3a37f10b605ca434815da8f3881948",
+    "commit_short": "2983e6e",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "optics": {
+    "baseline_ms": 1.452539925,
+    "frames": 120,
+    "lenses": 149,
+    "optics_ms": 3.3749305583333333,
+    "particles": 96000,
+    "photons": 32283,
+    "scalar_us": 2852.35625,
+    "simd_us": 1517.786875,
+    "sky": "Schwarzschild binary"
+  }
+}

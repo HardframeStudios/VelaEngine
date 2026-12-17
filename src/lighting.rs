@@ -560,11 +560,20 @@ impl LightingPipeline {
         }
         {
             let input = crate::gpu::StreamInput::from(view);
-            let rows = self.order.sort(view, &input);
-            let input = crate::gpu::StreamInput { rows, ..input };
-            self.color.upload(&device, queue, input, &mut gpu.pool)?;
-            let (draws, bounds) = (&mut self.color.draws, &mut self.color.draw_bounds);
-            self.order.sort_draws(view, draws, bounds);
+            // Blended draws address their instance by its place in the view.
+            #[cfg(feature = "hdr-transparency")]
+            let fixed = self.materials.has_blend;
+            #[cfg(not(feature = "hdr-transparency"))]
+            let fixed = false;
+            if fixed {
+                self.color.upload(&device, queue, input, &mut gpu.pool)?;
+            } else {
+                let rows = self.order.sort(view, &input);
+                let input = crate::gpu::StreamInput { rows, ..input };
+                self.color.upload(&device, queue, input, &mut gpu.pool)?;
+                let (draws, bounds) = (&mut self.color.draws, &mut self.color.draw_bounds);
+                self.order.sort_draws(view, draws, bounds);
+            }
         }
 
         #[cfg(feature = "csm")]

@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "commit": "65b8f516d5a660f3a5d999e2b9807ebaecaa141fb83ffd042709b89602896a55",
+    "commit_short": "65b8f51",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "swarm": {
+    "agents": 131072,
+    "ai_ms": 2.204965033333334,
+    "ai_p95_ms": 2.888333,
+    "cells": 4098,
+    "deliveries": 27606,
+    "follow": false,
+    "frames": 180,
+    "hud": true,
+    "million_updates_s": 59.44402655757911,
+    "pickups": 28418,
+    "pursuits": 4085331,
+    "rebuilds": 15,
+    "resolution": [
+      1600,
+      900
+    ],
+    "visible": 71531,
+    "wall_ms": 7.263110861111111,
+    "wall_p95_ms": 12.136667000000001,
+    "warmup": 12,
+    "workers": 8,
+    "zoom": 1.0
+  }
+}

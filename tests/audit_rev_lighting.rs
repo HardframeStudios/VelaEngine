@@ -688,7 +688,7 @@ mod skin {
             weights: [1., 0., 0., 0.],
         };
         let skinning = Arc::new(SkinningPipeline::new(&g.device));
-        for nudge in [false, true] {
+        for (nudge, unsettle) in [(false, false), (false, true), (true, false)] {
             let mut images = Vec::with_capacity(2);
             for fresh in [false, true] {
                 let mut skin = GpuSkin::new(
@@ -726,6 +726,11 @@ mod skin {
                         s.scene.transform_mut(s.blocker)?.position.y =
                             2.5 + 1e-5 * (frame % 2) as f32;
                     }
+                    if unsettle {
+                        for page in &mut pipe.extractor.settled_pages {
+                            page.fill(0);
+                        }
+                    }
                     pipe.capture_view(&mut s.scene, s.cam, &view)?;
                     pipe.render_captured_with(
                         &g.queue,
@@ -756,7 +761,7 @@ mod skin {
             dump(&format!("n2_live_{nudge}.ppm"), &images[0], SIZE, 1.6)?;
             dump(&format!("n2_fresh_{nudge}.ppm"), &images[1], SIZE, 1.6)?;
             println!(
-                "N2 root nudged={nudge}: pose moved the body 8 m, root fixed: {bad} wrong pixels of {} (max lit {top:.3})",
+                "N2 root nudged={nudge} settled bits cleared={unsettle}: pose moved the body 8 m, root fixed: {bad} wrong pixels of {} (max lit {top:.3})",
                 images[0].len()
             );
         }

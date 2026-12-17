@@ -2,10 +2,10 @@ use anyhow::Result;
 use std::f32::consts::{PI, TAU};
 use vela::{gpu::wgpu as w, prelude::*};
 
-pub const PIVOT: Vec3 = Vec3::new(0., 1.58, 0.);
-pub const DUST: usize = 96_000;
+pub const PIVOT: Vec3 = Vec3::new(0., 2.42, 0.);
+pub const FOV: f32 = 35.;
 
-fn hash(mut n: u32) -> f32 {
+pub fn hash(mut n: u32) -> f32 {
     n ^= n >> 16;
     n = n.wrapping_mul(0x7feb352d);
     n ^= n >> 15;
@@ -57,9 +57,9 @@ pub fn universe(device: &w::Device, queue: &w::Queue) -> w::TextureView {
                         blue.lerp(red, ((x * 3. + n * 3.).sin() * 0.65 + 0.28).clamp(0., 1.));
                     let mut c = Vec3::new(0.013, 0.023, 0.055) + dust * gas;
                     let star = hash(i ^ 23742);
-                    if star > 0.988 {
+                    if star > 0.994 {
                         c += Vec3::new(0.74, 0.85, 1.)
-                            * ((star - 0.988) / 0.012).powi(8)
+                            * ((star - 0.994) / 0.006).powi(8)
                             * (0.5 + band);
                     }
                     // Narrow bands of starlight behind the camera catch the rims.
@@ -139,19 +139,13 @@ impl Ribbons {
 }
 
 pub struct Orbit(pub f32);
-pub struct Stream(pub f32);
 pub struct Prism;
 
 pub fn advance(scene: &mut Scene, time: f32) {
     scene.animate::<Orbit>(|_, transform, phase| {
         let a = phase.0 + time * 0.16;
         let (s, c) = a.sin_cos();
-        transform.position = Vec3::new(3.88 * c, 1.75 + 0.73 * (a * 3.).sin(), 3.2 * s);
-    });
-    scene.animate::<Stream>(|_, transform, rate| {
-        transform.rotation = Quat::from_rotation_z(0.22)
-            * Quat::from_rotation_x(0.11)
-            * Quat::from_rotation_y(time * rate.0);
+        transform.position = Vec3::new(3.98 * c, 0.22 + 0.14 * (a * 3.).sin(), 3.2 * s);
     });
     scene.animate::<Prism>(|_, transform, _| {
         transform.rotation =
@@ -159,12 +153,12 @@ pub fn advance(scene: &mut Scene, time: f32) {
     });
 }
 
-pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
+pub fn build(scene: &mut Scene) -> Result<(Object, Object, Object)> {
     let camera = scene
         .add("Spectrometer")
-        .at(0., 3.34, 8.4)
+        .at(0., PIVOT.y + 1.76, 8.4)
         .look_at(PIVOT)
-        .with(Camera::perspective(35., 0.05, 120.))
+        .with(Camera::perspective(FOV, 0.05, 120.))
         .id();
     let sun = scene
         .add("White dwarf")
@@ -176,15 +170,16 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         Vec3::new(0.04, 0.02, 0.08),
         0.72,
     ));
+    let bench = scene.add("Optical bench").id();
     scene
-        .add("Photonic plate")
+        .child(bench, "Photonic plate")?
         .at(0., -0.09, 0.)
         .with(Mesh::new(
             Geometry::cylinder_geometry(4.72, 4.69, 0.18, 384)?,
             Material {
-                color: Vec3::new(0.019, 0.032, 0.063),
-                metalness: 0.46,
-                roughness: 0.64,
+                color: Vec3::new(0.005, 0.011, 0.024),
+                metalness: 0.87,
+                roughness: 0.28,
                 ..Default::default()
             },
         ));
@@ -211,71 +206,14 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         );
     }
     scene
-        .add("Radial graticule")
-        .with(dial.mesh(Vec3::new(0.12, 0.74, 1.4))?);
-    for (group, color) in [
-        Vec3::new(5., 1.38, 0.31),
-        Vec3::new(0.84, 0.23, 0.094),
-        Vec3::new(0.042, 0.22, 0.78),
-        Vec3::new(0.34, 0.62, 0.97),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut dust = Ribbons::new(DUST / 4);
-        for i in 0..DUST / 4 {
-            let seed = (group * DUST / 4 + i) as u32 * 13;
-            let u = hash(seed + 1);
-            let r = 1.15 + group as f32 * 0.84 + u * u * 3.72;
-            let angle = TAU * hash(seed + 2);
-            let (s, c) = angle.sin_cos();
-            let spiral = (angle * 4. + r * 3.9).sin();
-            let h =
-                (hash(seed + 3) + hash(seed + 4) - 1.) * (0.062 + u * u * 0.28) + 0.055 * spiral;
-            let p = Vec3::new(r * c, h, r * s);
-            let extent = (0.003 + hash(seed + 5).powi(4) * 0.008) * (1. - 0.62 * u);
-            dust.quad(
-                p,
-                Vec3::new(-s, 0., c) * extent * (3.8 + hash(seed + 6) * 7.),
-                Vec3::Y * extent,
-            );
-        }
-        scene
-            .add("Accretion stream")
-            .at(0., 1.03, -7.9)
-            .rotate(Quat::from_rotation_z(0.22) * Quat::from_rotation_x(0.11))
-            .with(dust.mesh(color)?)
-            .with(Stream(0.24 / (group + 1) as f32));
-    }
-    // Coherent cyclotron orbits behind the core make the inversion and RGB
-    // separation easy to follow even with the sun paused.
-    for (tilt, color) in [
-        (0.43, Vec3::new(0.14, 1.55, 2.6)),
-        (-0.52, Vec3::new(3.1, 0.68, 0.18)),
-    ] {
-        let mut orbit = Ribbons::new(2048);
-        for i in 0..2048 {
-            let (s, c) = (TAU * i as f32 / 2048.).sin_cos();
-            let p = Vec3::new(3.35 * c, 1.04 * s, 0.);
-            let tangent = Vec3::new(-3.35 * s, 1.04 * c, 0.);
-            orbit.quad(
-                p,
-                tangent * (PI / 2046.),
-                tangent.cross(Vec3::Z).normalize() * 0.005,
-            );
-        }
-        scene
-            .add("Flux loop")
-            .at(0., 1.66, -1.75)
-            .rotate(Quat::from_rotation_z(tilt))
-            .with(orbit.mesh(color)?);
-    }
+        .child(bench, "Radial graticule")?
+        .with(dial.mesh(Vec3::new(0.033, 0.17, 0.32))?);
     let clear = Dielectric::default();
     let materials = [
         (
             "Spectral core",
-            PIVOT,
-            Vec3::splat(1.26),
+            Vec3::new(0., 0.58, -0.55),
+            Vec3::splat(0.42),
             0.,
             Dielectric {
                 ior: 1.37,
@@ -289,8 +227,8 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         ),
         (
             "Solar amber",
-            Vec3::new(-2.32, 1.06, 0.64),
-            Vec3::splat(0.69),
+            Vec3::new(-1.88, 0.52, -0.69),
+            Vec3::splat(0.33),
             0.,
             Dielectric {
                 ior: 1.52,
@@ -302,8 +240,8 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         ),
         (
             "Cryogenic scattering",
-            Vec3::new(2.57, 0.95, 0.64),
-            Vec3::splat(0.61),
+            Vec3::new(1.88, 0.52, -0.69),
+            Vec3::splat(0.33),
             0.,
             Dielectric {
                 roughness: 0.76,
@@ -316,8 +254,8 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         ),
         (
             "Internal reflection",
-            Vec3::new(2.03, 2.36, -0.47),
-            Vec3::new(0.44, 1.03, 0.58),
+            Vec3::new(3.55, 0.72, -0.18),
+            Vec3::new(0.21, 0.48, 0.32),
             -0.78,
             Dielectric {
                 ior: 1.77,
@@ -331,8 +269,8 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
         ),
         (
             "Iridescent satellite",
-            Vec3::new(-1.96, 2.73, -0.7),
-            Vec3::splat(0.43),
+            Vec3::new(-3.55, 0.72, -0.18),
+            Vec3::splat(0.35),
             0.,
             Dielectric {
                 ior: 1.24,
@@ -345,7 +283,7 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
     ];
     for (name, p, r, tilt, material) in materials {
         let node = scene
-            .add(name)
+            .child(bench, name)?
             .at(p.x, p.y, p.z)
             .scale(r)
             .rotate(Quat::from_rotation_z(tilt))
@@ -363,9 +301,9 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
             0.024 + hash(i) * 0.025
         };
         scene
-            .add("Quantum bead")
+            .child(bench, "Quantum bead")?
             .with(Orbit(a))
-            .at(3.88 * c, 1.75 + 0.73 * (a * 3.).sin(), 3.2 * s)
+            .at(3.98 * c, 0.22 + 0.14 * (a * 3.).sin(), 3.2 * s)
             .scale(Vec3::splat(radius))
             .with(Dielectric {
                 casts_shadow: false,
@@ -374,5 +312,5 @@ pub fn build(scene: &mut Scene) -> Result<(Object, Object)> {
                 ..clear
             });
     }
-    Ok((camera, sun))
+    Ok((camera, sun, bench))
 }

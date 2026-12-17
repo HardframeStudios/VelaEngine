@@ -16,10 +16,18 @@ pub struct Frame {
     pub config: [f32; 4],
 }
 
+/// Custom HDR background, rendered at reverse-Z far depth before refraction.
+/// Use `pipeline` with `CompareFunction::Equal` and a four-vertex strip.
+pub struct SkyPass {
+    pub pipeline: w::RenderPipeline,
+    pub group: w::BindGroup,
+}
+
 pub struct Inputs<'a> {
     pub color: &'a w::TextureView,
     pub depth: &'a w::TextureView,
     pub panorama: Option<&'a w::TextureView>,
+    pub sky: Option<&'a SkyPass>,
     pub lenses: &'a [GpuLens],
     #[cfg(feature = "caustics")]
     pub photons: &'a [Photon],
@@ -280,7 +288,16 @@ impl Renderer {
                 ],
             })
         });
-        if input.panorama.is_some() {
+        if let Some(sky) = input.sky {
+            draw(
+                encoder,
+                input.color,
+                Some(input.depth),
+                &sky.pipeline,
+                &sky.group,
+                1,
+            );
+        } else if input.panorama.is_some() {
             draw(encoder, input.color, Some(input.depth), &self.sky, group, 1);
         }
         #[cfg(feature = "caustics")]

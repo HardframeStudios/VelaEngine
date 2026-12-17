@@ -18,6 +18,10 @@ use vela::{
     workers,
 };
 
+#[cfg(feature = "optics")]
+#[path = "../examples/optics/sky_shader.rs"]
+mod sky_shader;
+
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// A preprocessor symbol, whether the build script sets it now, and the symbol it depends on.
@@ -432,6 +436,8 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
     let extra = [
         ("node_material", NodeMaterial::standard().compile()?),
         ("argument_forms", argument_forms()?),
+        #[cfg(feature = "optics")]
+        ("binary_horizon", sky_shader::compile()?),
         (
             "user_material",
             compile_glsl_str(USER_MATERIAL, &[], shader::scene_contract())?,

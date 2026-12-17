@@ -1,15 +1,19 @@
-//! cargo run --release --example optics --features optics,post
+//! cargo run --release --example optics
+//! B hides the optical bench (`--sky-only`), R switches the exaggerated
+//! Hawking detector (`--no-hawking`), `--time 6` starts six seconds in.
 //! Drag to orbit, scroll to zoom. Tab toggles the dielectric pass; P toggles
 //! focused photons. Space freezes the orbits and sun. H toggles telemetry.
 //! Headless: `--output /tmp/orrery.ppm` or `--benchmark --save`.
 //! `--raw` selects the lighting resolve without the bloom/film post stack.
 mod cosmos;
+mod horizon;
 #[path = "../afterlight/orbit.rs"]
 mod orbit;
 #[path = "../atom_sim/readback.rs"]
 pub mod readback;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
+mod sky_shader;
 #[path = "../afterlight/window.rs"]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
@@ -28,7 +32,7 @@ use vela::{
     prelude::*,
     winit::keyboard::KeyCode,
 };
-const TITLE: &str = "Vela / Spectral Orrery   ·   Dielectric transport";
+const TITLE: &str = "Vela / Spectral Orrery   ·   Binary horizon";
 const SIZE: [u32; 2] = [1600, 900];
 const PLATE: Receiver = Receiver {
     y: 0.,
@@ -44,6 +48,9 @@ struct Options {
     output: Option<String>,
     hud: bool,
     raw: bool,
+    no_hawking: bool,
+    sky_only: bool,
+    time: Duration,
 }
 impl Options {
     fn parse() -> Result<Self> {
@@ -58,11 +65,22 @@ impl Options {
                 "--output" => opt.output = Some(args.next().context("path.ppm")?),
                 "--hud" => opt.hud = true,
                 "--raw" => opt.raw = true,
+                "--no-hawking" => opt.no_hawking = true,
+                "--sky-only" => opt.sky_only = true,
+                "--time" => {
+                    opt.time = Duration::try_from_secs_f64(
+                        args.next().context("simulation seconds")?.parse()?,
+                    )?
+                }
                 _ => bail!("unknown option {arg}"),
             }
         }
         opt.headless |= opt.output.is_some() || opt.benchmark;
-        opt.hud |= !opt.headless;
+        opt.hud |= !opt.headless && !opt.sky_only;
+        ensure!(
+            !opt.benchmark || !opt.sky_only,
+            "benchmark requires the optical bench"
+        );
         ensure!(opt.frames != Some(0), "positive frame count required");
         ensure!(!opt.save || opt.benchmark, "--save requires --benchmark");
         Ok(opt)
@@ -72,6 +90,7 @@ struct Renderer {
     device: w::Device,
     queue: w::Queue,
     pipe: LightingPipeline,
+    horizon: horizon::Horizon,
     hud: Hud,
 }
 struct Chamber {
@@ -80,6 +99,7 @@ struct Chamber {
     scene: Scene,
     camera: Object,
     sun: Object,
+    bench: Object,
     clock: Time,
     inspector: Inspector,
     server: Option<web::Server>,
@@ -98,7 +118,11 @@ impl Chamber {
         let mut pipe = LightingPipeline::new(&device, &queue, format, size[0], size[1], 256);
         pipe.settings.stages = STAGE_HDR;
         pipe.settings.hdr.enabled = true;
-        pipe.optics.panorama = Some(cosmos::universe(&device, &queue));
+        let panorama = cosmos::universe(&device, &queue);
+        let (mut horizon, sky) = horizon::Horizon::new(&device, &queue, &panorama)?;
+        horizon.hawking = !opts.no_hawking;
+        pipe.optics.panorama = Some(panorama);
+        pipe.optics.sky = Some(sky);
         pipe.optics.gain = 6.5;
         pipe.optics.receiver = Some(PLATE);
         pipe.optics.probe_distance = 5.6;
@@ -111,7 +135,8 @@ impl Chamber {
             pipe.enable_post(post);
         }
         let mut scene = Scene::new();
-        let (camera, sun) = cosmos::build(&mut scene)?;
+        let (camera, sun, bench) = cosmos::build(&mut scene)?;
+        scene.set_visible(bench, !opts.sky_only)?;
         let hud = Hud::with_depth_format(&device, format, None);
         let inspector = Inspector::new(32);
         let server = if opts.headless {
@@ -128,18 +153,24 @@ impl Chamber {
                 }
             }
         };
+        let clock = Time {
+            elapsed: opts.time,
+            ..Default::default()
+        };
         Ok(Self {
             opts,
             renderer: Renderer {
                 device,
                 queue,
                 pipe,
+                horizon,
                 hud,
             },
             scene,
             camera,
             sun,
-            clock: Time::default(),
+            bench,
+            clock,
             inspector,
             server,
             published: Instant::now(),
@@ -161,6 +192,11 @@ impl Chamber {
         match key {
             KeyCode::Space => self.inspector.set_paused(!self.inspector.paused),
             KeyCode::KeyH => self.opts.hud = !self.opts.hud,
+            KeyCode::KeyR => self.renderer.horizon.hawking = !self.renderer.horizon.hawking,
+            KeyCode::KeyB => {
+                self.opts.sky_only = !self.opts.sky_only;
+                self.scene.set_visible(self.bench, !self.opts.sky_only)?;
+            }
             KeyCode::Tab => optics.enabled = !optics.enabled,
             KeyCode::KeyP => optics.receiver = optics.receiver.is_none().then_some(PLATE),
             KeyCode::ArrowLeft => self.orbit(Vec3::Y * 0.055, 0.)?,
@@ -201,7 +237,9 @@ impl Chamber {
         self.clock.frame += 1;
         let time = self.clock.elapsed.as_secs_f32();
         if !self.inspector.paused || step {
-            cosmos::advance(&mut self.scene, time);
+            if !self.opts.sky_only {
+                cosmos::advance(&mut self.scene, time);
+            }
             self.scene.transform_mut(self.sun)?.position =
                 Quat::from_rotation_y(time * 0.24) * Vec3::new(-3.8, 8., -3.4);
         }
@@ -209,17 +247,35 @@ impl Chamber {
             device,
             queue,
             pipe,
+            horizon,
             hud,
         } = &mut self.renderer;
         let size = target.texture().size();
+        horizon.update(
+            queue,
+            self.scene.transform(self.camera)?,
+            size,
+            time,
+            self.opts.sky_only,
+        );
         if self.opts.hud {
             hud.begin(size.width, size.height);
             let s = (size.height as f32 / 800.).max(1.);
             let cyan = [121, 226, 255, 255];
             let white = [222, 235, 245, 255];
             let shade = [2, 6, 17, 186];
-            hud.rect([20., 20., 365. * s, 57. * s], shade);
-            hud.text([32., 30.], s * 1.6, white, "SPECTRAL ORRERY");
+            hud.rect([20., 20., 365. * s, 78. * s], shade);
+            hud.text([32., 30.], s * 1.6, white, "BINARY HORIZON");
+            hud.text(
+                [32., 30. + 46. * s],
+                s,
+                cyan,
+                if horizon.hawking {
+                    "R  HAWKING  6.17E-16 K   AMPLIFIED"
+                } else {
+                    "R  HAWKING DETECTOR OFF"
+                },
+            );
             self.caption.clear();
             write!(
                 self.caption,
@@ -229,12 +285,12 @@ impl Chamber {
             )?;
             hud.text([32., 30. + 25. * s], s, cyan, &self.caption);
             let y = size.height as f32 - 44. * s;
-            hud.rect([20., y - 10., 556. * s, 30. * s], shade);
+            hud.rect([20., y - 10., 624. * s, 30. * s], shade);
             hud.text(
                 [32., y],
                 s,
                 white,
-                "DRAG ORBIT   WHEEL ZOOM   TAB GLASS   P CAUSTICS   SPACE HOLD   H HUD",
+                "DRAG ORBIT  WHEEL ZOOM  B BENCH  TAB GLASS  P CAUSTICS  SPACE PAUSE  H HUD",
             );
         }
         pipe.post_delta_seconds = dt.as_secs_f32();
@@ -273,7 +329,9 @@ impl Chamber {
                 .metric("Application", "Spectral Orrery")
                 .metric("Lenses", pipe.optics.visible.len())
                 .metric("Photons", pipe.optics.photons.len())
-                .metric("Particles", cosmos::DUST)
+                .metric("Plasma knots", horizon::DUST)
+                .metric("Hawking temperature (K)", horizon::HAWKING_K)
+                .metric("Hawking detector", horizon.hawking)
                 .metric("FPS", fps);
             let seq = self
                 .inspector
@@ -340,7 +398,7 @@ fn main() -> Result<()> {
         let sun = demo.scene.transform(demo.sun)?.position.normalize();
         let scalar = measure::<f32>(&state.lenses, sun);
         let simd = measure::<Vec4>(&state.lenses, sun);
-        let payload = json!({"frames":frames,"lenses":state.lenses.len(),"photons":state.photons.len(),"particles":cosmos::DUST,"baseline_ms":baseline,"optics_ms":optics,"scalar_us":scalar,"simd_us":simd});
+        let payload = json!({"frames":frames,"lenses":state.lenses.len(),"photons":state.photons.len(),"particles":horizon::DUST,"baseline_ms":baseline,"optics_ms":optics,"scalar_us":scalar,"simd_us":simd,"sky":"Schwarzschild binary"});
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {

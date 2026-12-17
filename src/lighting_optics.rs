@@ -12,6 +12,9 @@ pub struct SceneOptics {
     pub enabled: bool,
     /// Optional linear equirectangular sky shared by background and reflection.
     pub panorama: Option<w::TextureView>,
+    /// Optional procedural background. The panorama still supplies reflections
+    /// and offscreen rays while the HDR snapshot captures this pass.
+    pub sky: Option<gpu::SkyPass>,
     pub gain: f32,
     /// World-space distance to sample along the refracted exit ray.
     pub probe_distance: f32,
@@ -30,6 +33,7 @@ impl Default for SceneOptics {
         Self {
             enabled: true,
             panorama: None,
+            sky: None,
             gain: 1.,
             probe_distance: 5.,
             #[cfg(feature = "caustics")]
@@ -94,7 +98,8 @@ impl LightingPipeline {
                 }
             }
         }
-        state.active = lit && (!state.lenses.is_empty() || state.panorama.is_some());
+        state.active =
+            lit && (!state.lenses.is_empty() || state.panorama.is_some() || state.sky.is_some());
         state.tonemap = state.active && !settings.hdr.linear_output;
         settings.hdr.linear_output |= state.active;
         settings
@@ -172,6 +177,7 @@ impl LightingPipeline {
                 color: &screen.hdr_view,
                 depth: &screen.depth_view,
                 panorama: state.panorama.as_ref(),
+                sky: state.sky.as_ref(),
                 lenses: &state.visible,
                 #[cfg(feature = "caustics")]
                 photons: &state.photons,

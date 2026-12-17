@@ -48,11 +48,18 @@ fn sources_compose_and_cancel_without_sticking() {
     actions.feed(Key(5), 1.);
     actions.feed(Key(5), 0.);
     assert!(actions.state(0).released && actions.state(0).pressed);
+    actions.bind(3, Key(3)).bind(3, MotionX);
+    actions.feed(Key(3), 2.);
+    assert_eq!(actions.state(3).value, 1.);
     actions.feed(MotionX, 15.);
     actions.feed(MotionX, -3.);
     assert_eq!(actions.state(1).value, 12.);
+    assert_eq!(actions.state(3).value, 12.);
     actions.end_frame();
     assert!(!actions.state(1).down());
+    assert_eq!(actions.state(3).value, 1.);
+    assert!(!actions.state(3).pressed && !actions.state(3).released);
+    assert!(actions.ui_input(1, 2, 3, 4).transitions.is_empty());
     actions.feed(Key(5), 1.);
     actions.cancel();
     assert!(!actions.state(0).down() && !actions.state(0).released);
@@ -341,6 +348,36 @@ fn steering_checks_post_collision_position() -> anyhow::Result<()> {
         route.steer(&grid, grid.center([1, 0]), 2.),
         Steering::Move(Vec2::ONE)
     );
+    Ok(())
+}
+
+#[test]
+fn steering_on_offset_grid_rejects_invalid_samples_and_stops_at_goal() -> anyhow::Result<()> {
+    let mut grid = NavGrid::new([3, 2], 0.75).ok_or(Error::Invalid)?;
+    grid.origin = Vec2::new(5., -8.);
+    let mut route = Route {
+        cells: vec![[0, 0], [1, 1]],
+        next: 1,
+    };
+    let start = grid.center([0, 0]);
+    let goal = grid.center([1, 1]);
+    assert_eq!(grid.cell(grid.origin), Some([0, 0]));
+    assert_eq!(grid.cell(grid.origin + Vec2::new(0.75, 1.5)), None);
+    for n in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.] {
+        assert_eq!(grid.cell(Vec2::new(n, start.y)), None);
+        assert_eq!(grid.cell(Vec2::new(start.x, n - 8.)), None);
+        assert_eq!(route.steer(&grid, start, n), Steering::Blocked);
+    }
+    let mut pos = start + Vec2::new(0.2, -0.1);
+    for _ in 0..12 {
+        let Steering::Move(step) = route.steer(&grid, pos, 0.1) else {
+            break;
+        };
+        assert!(step.length() <= 0.100001);
+        pos += step;
+    }
+    assert_eq!(pos, goal);
+    assert_eq!(route.steer(&grid, pos, 0.1), Steering::Arrived);
     Ok(())
 }
 

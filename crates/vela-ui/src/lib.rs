@@ -140,11 +140,13 @@ impl<'a, M> Element<'a, M> {
         self.disabled = disabled;
         self
     }
-    #[inline]
+    #[inline(always)]
     pub fn visit(&self, [x, y]: Point, disabled: bool, f: &mut impl FnMut(&Self, Rect, bool)) {
         let disabled = disabled || self.disabled;
         f(self, [x, y, self.size[0], self.size[1]], disabled);
-        self.visit_children([x, y], disabled, f);
+        if matches!(self.content, Content::Stack { .. }) {
+            self.visit_children([x, y], disabled, f);
+        }
     }
     pub fn visit_children(
         &self,
@@ -155,11 +157,7 @@ impl<'a, M> Element<'a, M> {
         if let Content::Stack { axis, children } = &self.content {
             let mut p = [x + self.padding, y + self.padding];
             for child in *children {
-                let muted = disabled || child.disabled;
-                f(child, [p[0], p[1], child.size[0], child.size[1]], muted);
-                if matches!(child.content, Content::Stack { .. }) {
-                    child.visit_children(p, muted, f);
-                }
+                child.visit(p, disabled, f);
                 p[*axis as usize] += child.size[*axis as usize] + self.gap;
             }
         }

@@ -13,7 +13,7 @@ use vela::{
     },
 };
 
-pub fn listen(music: Option<&str>, gates: [bool; 3]) -> Result<(Lab, cpal::Stream)> {
+pub fn listen(music: Option<&str>, gates: [bool; 3], walls: Walls) -> Result<(Lab, cpal::Stream)> {
     let output = Output::system()?;
     let rate = output.config.sample_rate();
     let (tx, pulse) = Music::channel(rate as usize / 2);
@@ -45,12 +45,70 @@ pub fn listen(music: Option<&str>, gates: [bool; 3]) -> Result<(Lab, cpal::Strea
         )))]
         anyhow::bail!("enable the audio codec feature for {path}");
     }
-    let lab = Lab::new(rate, Some(tx), gates)?;
+    let lab = Lab::new(rate, Some(tx), gates, walls)?;
     let stream = output.play(
         move |block| mixer.render(block),
         |err| eprintln!("audio: {err}"),
     )?;
     Ok((lab, stream))
+}
+impl Lab {
+    /// Return true only when an edit changes the acoustic scene.
+    pub fn click(&mut self, pointer: [usize; 2], right: bool) -> bool {
+        if let Some(id) = view::swatch(pointer) {
+            self.walls.brush = id;
+            return false;
+        }
+        let Some(p) = view::cell(pointer) else {
+            return false;
+        };
+        let [x, y] = maze::grid(p);
+        if Walls::editable([x, y]) && self.room.walls[p[1] * W + p[0]].is_some() {
+            let panel = &mut self.walls.panels[y][x];
+            if right {
+                self.walls.brush = *panel;
+                return false;
+            }
+            return std::mem::replace(panel, self.walls.brush) != self.walls.brush;
+        }
+        self.place(p, right)
+    }
+    pub fn edit_key(&mut self, key: KeyCode) -> bool {
+        let walls = &mut self.walls;
+        match key {
+            KeyCode::Digit1 => self.gates[0] ^= true,
+            KeyCode::Digit2 => self.gates[1] ^= true,
+            KeyCode::Digit3 => self.gates[2] ^= true,
+            KeyCode::KeyD => self.gates = [!self.gates.iter().all(|&g| g); 3],
+            KeyCode::KeyA => walls.absorb ^= true,
+            KeyCode::KeyT => walls.transmit ^= true,
+            KeyCode::KeyF => walls.hz = walls.hz % 585 + 195,
+            KeyCode::KeyU => walls.paint_all(Some(walls.brush)),
+            KeyCode::KeyM => *walls = Walls::default(),
+            KeyCode::BracketLeft | KeyCode::BracketRight => {
+                let mass = &mut walls.palette[walls.brush].mass;
+                let factor = if key == KeyCode::BracketLeft { 0.5 } else { 2. };
+                *mass = (*mass * factor).clamp(0.1, 500.);
+            }
+            KeyCode::Minus | KeyCode::Equal => {
+                let a = &mut walls.palette[walls.brush].absorption;
+                *a = if key == KeyCode::Minus {
+                    a.saturating_sub(5)
+                } else {
+                    (*a + 5).min(100)
+                };
+            }
+            KeyCode::Backspace => {
+                self.source = maze::SOURCE;
+                self.probe = maze::PROBE;
+                self.gates = [false; 3];
+                *walls = Walls::classic();
+                self.dry = false;
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 pub struct Host {
     pub lab: Lab,
@@ -103,15 +161,14 @@ impl Host {
                 self.pointer = [
                     position.x as usize * SIZE[0] / w,
                     position.y as usize * SIZE[1] / h,
-                ]
+                ];
+                self.lab.hover = view::cell(self.pointer)
+                    .map(maze::grid)
+                    .filter(|&p| Walls::editable(p));
             }
             WindowEvent::MouseInput { state, button, .. } if state.is_pressed() => {
-                let p = [
-                    self.pointer[0].wrapping_sub(view::LEFT) / view::SCALE,
-                    self.pointer[1].wrapping_sub(view::TOP) / view::SCALE,
-                ];
                 if !matches!(button, MouseButton::Left | MouseButton::Right)
-                    || !self.lab.place(p, button == MouseButton::Right)
+                    || !self.lab.click(self.pointer, button == MouseButton::Right)
                 {
                     return Ok(());
                 }
@@ -128,28 +185,9 @@ impl Host {
                 match key {
                     KeyCode::Escape => events.exit(),
                     KeyCode::Space => self.inspector.set_paused(!self.inspector.paused),
-                    KeyCode::Digit1
-                    | KeyCode::Digit2
-                    | KeyCode::Digit3
-                    | KeyCode::KeyD
-                    | KeyCode::KeyA
-                    | KeyCode::Backspace => {
-                        let lab = &mut self.lab;
-                        match key {
-                            KeyCode::Digit1 => lab.gates[0] ^= true,
-                            KeyCode::Digit2 => lab.gates[1] ^= true,
-                            KeyCode::Digit3 => lab.gates[2] ^= true,
-                            KeyCode::KeyD => lab.gates = [!lab.gates.iter().all(|&g| g); 3],
-                            KeyCode::KeyA => lab.soft ^= true,
-                            _ => {
-                                lab.source = maze::SOURCE;
-                                lab.probe = maze::PROBE;
-                                lab.gates = [false; 3];
-                                lab.soft = false;
-                                lab.dry = false;
-                            }
-                        }
-                        lab.simulate();
+                    KeyCode::KeyV => self.lab.show_flow ^= true,
+                    _ if self.lab.edit_key(key) => {
+                        self.lab.simulate();
                         self.phase = 0.;
                         self.clock = Instant::now();
                     }
@@ -224,6 +262,10 @@ impl Host {
                             self.lab.gates.iter().filter(|&&g| g).count() as u32,
                         )
                         .metric("Probe peak", self.lab.peak)
+                        .metric("Panel links", self.lab.room.panels.len() as u32)
+                        .metric("Pulse (Hz)", u32::from(self.lab.walls.hz))
+                        .metric("Transmission", self.lab.walls.transmit)
+                        .metric("Absorption", self.lab.walls.absorb)
                         .metric("Challenge solved", self.lab.solved())
                         .metric("Binaural", self.lab.dry);
                     let seq = self
@@ -264,12 +306,17 @@ impl ApplicationHandler for Host {
         }
     }
 }
-pub fn run(music: Option<String>, frames: Option<u64>, gates: [bool; 3]) -> Result<()> {
-    let (lab, _stream) = match listen(music.as_deref(), gates) {
+pub fn run(
+    music: Option<String>,
+    frames: Option<u64>,
+    gates: [bool; 3],
+    walls: Walls,
+) -> Result<()> {
+    let (lab, _stream) = match listen(music.as_deref(), gates, walls) {
         Ok((lab, s)) => (lab, Some(s)),
         Err(e) if music.is_none() => {
             eprintln!("audio unavailable: {e}");
-            (Lab::new(48000, None, gates)?, None)
+            (Lab::new(48000, None, gates, walls)?, None)
         }
         Err(e) => return Err(e),
     };

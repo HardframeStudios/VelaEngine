@@ -1,5 +1,49 @@
 #![cfg(feature = "room")]
-use vela_audio::room::{Room, pulse};
+use vela_audio::room::{Room, panel_energy, pulse};
+
+#[test]
+fn panel_transmission_matches_normal_incidence_and_is_reciprocal() -> Result<(), &'static str> {
+    // A single-cell-wide rigid duct gives a plane wave. Window the response
+    // before either end reflection returns, and compare to an empty duct.
+    let hz = 390.;
+    for vertical in [false, true] {
+        let coord = |n| if vertical { [1, n] } else { [n, 1] };
+        let [w, h] = if vertical { [3, 404] } else { [404, 3] };
+        let mut room = Room::new(w, h, 0.04, 343.).ok_or("room")?;
+        let mut power = |mass: Option<f32>, absorption: f32, reverse: bool| {
+            for n in 200..204 {
+                let [x, y] = coord(n);
+                room.walls[y * w + x] = mass.map(|_| absorption);
+            }
+            room.prepare_panels(4, |_| mass);
+            assert_eq!(room.panels.len(), usize::from(mass.is_some()));
+            let [source, mic] = if reverse { [263, 140] } else { [140, 263] };
+            let [x, y] = coord(mic);
+            let (mut re, mut im) = (0., 0.);
+            for n in 0..460 {
+                let t = n as f32 * room.dt;
+                room.step(coord(source), pulse(t, hz));
+                let (s, c) = (std::f32::consts::TAU * hz * t).sin_cos();
+                let p = room.pressure[y * w + x];
+                re += c * p;
+                im += s * p;
+            }
+            re * re + im * im
+        };
+        let reference = power(None, 0., false);
+        for (mass, alpha) in [(0.45, 0.38), (3., 0.12), (90., 0.)] {
+            let [r, a, t] = panel_energy(alpha, Some(mass), hz, 343.);
+            assert!((r + a + t - 1.).abs() < 1e-6);
+            let forward = power(Some(mass), alpha, false) / reference;
+            let reverse = power(Some(mass), alpha, true) / reference;
+            assert!((forward / reverse - 1.).abs() < 0.001);
+            assert!((forward / t - 1.).abs() < 0.06, "{forward} vs {t}");
+        }
+        room.prepare();
+        assert!(room.panels.is_empty());
+    }
+    Ok(())
+}
 #[test]
 fn sound_speed_symmetry_absorption_and_closed_partition() -> Result<(), &'static str> {
     let mut room = Room::new(105, 85, 0.04, 343.).ok_or("room")?;

@@ -25,7 +25,7 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(4);
+    let mut results = Vec::with_capacity(5);
     for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {
         mixer.voices.clear();
         for i in 0..count {
@@ -53,6 +53,13 @@ pub fn run(save: bool) -> Result<()> {
         black_box(&room.pressure);
     });
     results.push(("room step", W * H, p50, p95));
+    let mut lab = Lab::new(48000, None, [false; 3], Walls::default())?;
+    lab.layout();
+    let [p50, p95] = measure(|| {
+        lab.room.step(lab.source, 0.01);
+        black_box(&lab.room.pressure);
+    });
+    results.push(("mixed wall step", W * H, p50, p95));
     let date = report::utc_date_fallback();
     let cpu = report::probe_cpu();
     let commit = report::cmd_stdout("git", &["rev-parse", "HEAD"]).context("git")?;

@@ -1,5 +1,6 @@
 use super::*;
 use font8x8::legacy::BASIC_LEGACY;
+use std::fmt::{self, Write};
 pub const MINT: u32 = 0x55fade;
 pub const GOLD: u32 = 0xffbe65;
 pub const WHITE: u32 = 0xe0eef7;
@@ -7,23 +8,181 @@ pub const MUTED: u32 = 0x89a3ba;
 pub const LEFT: usize = 24;
 pub const TOP: usize = 80;
 pub const SCALE: usize = 4;
+pub const SIDE: usize = 1200;
+pub const CARD: usize = 86;
+pub const ENERGY: [u32; 3] = [0x86b7fa, GOLD, MINT];
 
-pub fn text(data: &mut [u32], x: usize, y: usize, s: usize, color: u32, label: &str) {
-    for (i, ch) in label.bytes().enumerate() {
-        for (j, &row) in BASIC_LEGACY[usize::from(ch.min(127))].iter().enumerate() {
-            for bit in 0..8 {
-                if row & (1 << bit) == 0 {
-                    continue;
-                }
-                let px = x + (i * 8 + bit) * s;
-                if px + s > SIZE[0] {
-                    return;
-                }
-                for line in y + j * s..y + (j + 1) * s {
-                    data[line * SIZE[0] + px..line * SIZE[0] + px + s].fill(color);
+pub fn cell([x, y]: [usize; 2]) -> Option<[usize; 2]> {
+    let p = [x.checked_sub(LEFT)? / SCALE, y.checked_sub(TOP)? / SCALE];
+    (p[0] < W && p[1] < H).then_some(p)
+}
+
+pub fn swatch([x, y]: [usize; 2]) -> Option<usize> {
+    let dy = y.checked_sub(TOP)?;
+    let id = dy / CARD;
+    ((SIDE..SIZE[0] - LEFT).contains(&x) && id < materials::PRESETS.len() && dy % CARD < CARD - 6)
+        .then_some(id)
+}
+
+pub fn rect(data: &mut [u32], x: usize, y: usize, width: usize, height: usize, color: u32) {
+    for row in &mut data.as_chunks_mut::<{ SIZE[0] }>().0[y..y + height] {
+        row[x..x + width].fill(color);
+    }
+}
+
+pub fn palette(data: &mut [u32], lab: &Lab) {
+    let walls = &lab.walls;
+    text(data, SIDE, 21, 2, WHITE, "WALL MATERIALS");
+    text(data, SIDE, 52, 1, MUTED, "THIN PANEL  /  NORMAL INCIDENCE");
+    for (id, m) in walls.palette.iter().enumerate() {
+        let y = TOP + id * CARD;
+        let selected = id == walls.brush;
+        let x = SIDE + 16;
+        rect(
+            data,
+            SIDE,
+            y,
+            288,
+            CARD - 6,
+            if selected { 0x25374b } else { 0x101e30 },
+        );
+        rect(data, SIDE, y, 6, CARD - 6, m.color);
+        text(data, x, y + 9, 2, m.color, m.name);
+        if selected {
+            text(data, x + 205, y + 11, 1, WHITE, "BRUSH");
+        }
+        let split = walls.energy(id);
+        if split[2] > 0. {
+            text(
+                data,
+                x + 184,
+                y + 33,
+                1,
+                WHITE,
+                format_args!("TL {:04.1} DB", -10. * split[2].log10()),
+            );
+        } else {
+            text(data, x + 184, y + 33, 1, WHITE, "SEALED");
+        }
+        text(
+            data,
+            x,
+            y + 33,
+            1,
+            WHITE,
+            format_args!("{:6.2} KG/M2  A0 {:3}%", m.mass, m.absorption),
+        );
+        let mut start = 0;
+        let mut sum = 0.;
+        for (i, energy) in split.into_iter().enumerate() {
+            sum += energy;
+            let end = (sum * 256.).round() as usize;
+            rect(data, x + start, y + 50, end - start, 5, ENERGY[i]);
+            let label = ["R", "A", "T"][i];
+            let pos = x + 88 * i;
+            if energy > 0. && energy < 0.0001 {
+                text(
+                    data,
+                    pos,
+                    y + 63,
+                    1,
+                    ENERGY[i],
+                    format_args!("{label} <0.01%"),
+                );
+            } else {
+                text(
+                    data,
+                    pos,
+                    y + 63,
+                    1,
+                    ENERGY[i],
+                    format_args!("{label} {:.2}%", 100. * energy),
+                );
+            }
+            start = end;
+        }
+    }
+    for (i, label) in ["R REFLECT", "A ABSORB", "T TRANSMIT"]
+        .into_iter()
+        .enumerate()
+    {
+        text(data, SIDE + i * 99, 605, 1, ENERGY[i], label);
+    }
+    text(
+        data,
+        SIDE,
+        624,
+        1,
+        MUTED,
+        "A0 BACKED ABS.  TL TRANSMISSION LOSS",
+    );
+    text(data, SIDE, 643, 1, MUTED, "SHELL AND POSTS: FIXED BACKING");
+    text(data, SIDE, 676, 1, WHITE, "PICK A BRUSH THEN CLICK A WALL");
+    text(data, SIDE, 696, 1, MUTED, "RIGHT CLICK WALL TO SAMPLE");
+    text(data, SIDE, 716, 1, MUTED, "U FILL PANELS    M RESET MIX");
+    text(
+        data,
+        SIDE,
+        736,
+        1,
+        MUTED,
+        "[ ] MASS X0.5 / X2   - + A0 +/-5%",
+    );
+    let id = lab.hover.map_or(walls.brush, |[x, y]| walls.panels[y][x]);
+    let label = if lab.hover.is_some() { "WALL" } else { "BRUSH" };
+    let m = walls.palette[id];
+    text(
+        data,
+        SIDE,
+        769,
+        2,
+        m.color,
+        format_args!("{label}: {}", m.name),
+    );
+}
+
+pub fn text(data: &mut [u32], x: usize, y: usize, s: usize, color: u32, label: impl fmt::Display) {
+    let _ = write!(
+        Glyphs {
+            data,
+            x,
+            y,
+            s,
+            color
+        },
+        "{label}"
+    );
+}
+
+/// Stream formatted labels straight to the framebuffer without temporary strings.
+pub struct Glyphs<'a> {
+    pub data: &'a mut [u32],
+    pub x: usize,
+    pub y: usize,
+    pub s: usize,
+    pub color: u32,
+}
+impl Write for Glyphs<'_> {
+    fn write_str(&mut self, label: &str) -> fmt::Result {
+        let (s, y) = (self.s, self.y);
+        for ch in label.bytes() {
+            if self.x + 8 * s > SIZE[0] {
+                return Ok(());
+            }
+            for (j, &row) in BASIC_LEGACY[usize::from(ch.min(127))].iter().enumerate() {
+                for bit in 0..8 {
+                    if row & (1 << bit) == 0 {
+                        continue;
+                    }
+                    let px = self.x + bit * s;
+                    for line in y + j * s..y + (j + 1) * s {
+                        self.data[line * SIZE[0] + px..line * SIZE[0] + px + s].fill(self.color);
+                    }
                 }
             }
+            self.x += 8 * s;
         }
+        Ok(())
     }
 }
 pub fn color(p: f32) -> u32 {
@@ -53,12 +212,8 @@ pub fn gates(data: &mut [u32], open: [bool; 3]) {
             let tint = if open[i] { MINT } else { GOLD };
             for dy in edge..2 * half - edge {
                 let start = (cy + dy - half) * SIZE[0] + cx - edge;
-                if !open[i] {
-                    data[start..start + 2 * edge].fill(if dy % 12 < 4 {
-                        0xd7863a
-                    } else {
-                        0x784521
-                    });
+                if !open[i] && dy % 12 < 3 {
+                    data[start..start + 2 * edge].fill(0x392e26);
                 }
                 if dy < edge + 5 || dy >= 2 * half - edge - 5 {
                     data[start..start + 2 * edge].fill(tint);
@@ -74,8 +229,46 @@ pub fn gates(data: &mut [u32], open: [bool; 3]) {
         }
     }
 }
+pub fn power_arrows(data: &mut [u32], lab: &Lab, tick: usize) {
+    for probe in &lab.flow {
+        let power = probe.history[tick / STRIDE];
+        if power.abs() < 1e-10 {
+            continue;
+        }
+        let strength = ((power.abs().log10() + 10.) / 8.).clamp(0., 1.);
+        let level = (123. + 132. * strength) as u32;
+        let tint = level * 0x010101;
+        let x = LEFT + probe.cell[0] * SCALE;
+        let y = TOP + probe.cell[1] * SCALE;
+        for (pad, color) in [(1, 0x071226), (0, tint)] {
+            for i in -10isize..=10 {
+                let r = if i < 3 { 1 } else { 10 - i };
+                let offset = if power > 0. { i } else { -i };
+                let (cx, cy) = if probe.horizontal {
+                    (x.saturating_add_signed(offset), y)
+                } else {
+                    (x, y.saturating_add_signed(offset))
+                };
+                let (rx, ry) = if probe.horizontal {
+                    (0, r as usize)
+                } else {
+                    (r as usize, 0)
+                };
+                rect(
+                    data,
+                    cx - rx - pad,
+                    cy - ry - pad,
+                    2 * (rx + pad) + 1,
+                    2 * (ry + pad) + 1,
+                    color,
+                );
+            }
+        }
+    }
+}
 pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     data.fill(0x080f1c);
+    palette(data, lab);
     let offset = tick / STRIDE * W * H;
     let field = &lab.history[offset..offset + W * H];
     let ms = (tick / STRIDE * STRIDE) as f32 * lab.room.dt * 1000.;
@@ -94,18 +287,32 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         21,
         2,
         WHITE,
-        &format!(
-            "{ms:06.2} MS    {FREQUENCY:.0} HZ    ABS {:02}%",
-            if lab.soft { 85 } else { 4 }
-        ),
+        format_args!("{ms:06.2} MS   {} HZ", lab.walls.hz),
     );
+    for (i, (on, label)) in [
+        (lab.walls.transmit, "[T] TRANSMISSION"),
+        (lab.walls.absorb, "[A] ABSORPTION"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = if on { "ON" } else { "OFF" };
+        text(
+            data,
+            790,
+            17 + i * 16,
+            1,
+            if on { MINT } else { GOLD },
+            format_args!("{label:<17} {state}"),
+        );
+    }
     text(
         data,
         460,
         52,
         1,
         MUTED,
-        &format!(
+        format_args!(
             "{W} X {H} CELLS    4 CM PITCH    CFL 0.70    SOLVE {:.1} MS",
             lab.elapsed_ms
         ),
@@ -130,7 +337,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         52,
         1,
         MUTED,
-        &format!(
+        format_args!(
             "{fps:3.0} FPS   /   {:.1} KHZ",
             lab.mixer.bus.rate as f32 * 0.001
         ),
@@ -143,7 +350,24 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
             let sx = x / SCALE;
             let i = sy * W + sx;
             *pixel = if lab.room.walls[i].is_some() {
-                if (x + y) % 10 < 2 { 0x62798d } else { 0x405267 }
+                let [gx, gy] = maze::grid([sx, sy]);
+                let id = lab.walls.panels[gy][gx];
+                let tint = lab.walls.palette[id].color;
+                let pattern = match id {
+                    1 => y % 8 == 0 || (x + (y / 8 % 2) * 9) % 18 == 0,
+                    2 => (x + y) % 16 < 3,
+                    3 => (y + x / 8) % 5 == 0,
+                    4 => x % 8 < 3,
+                    5 => (x ^ y) % 4 == 0,
+                    _ => (x + y) % 10 < 2,
+                };
+                if lab.hover == Some([gx, gy]) {
+                    WHITE
+                } else if pattern {
+                    tint
+                } else {
+                    (tint & 0xfefefe) >> 1
+                }
             } else {
                 let fx = (x % SCALE) as f32 / SCALE as f32;
                 let a = field[i] + (field[i + 1] - field[i]) * fx;
@@ -158,6 +382,9 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         }
     }
     gates(data, lab.gates);
+    if lab.show_flow {
+        power_arrows(data, lab, tick);
+    }
     for ([x, y], tint, label) in [(lab.source, GOLD, "TX"), (lab.probe, MINT, "LR")] {
         let (cx, cy) = (LEFT + x * SCALE, TOP + y * SCALE);
         for j in cy - 10..=cy + 10 {
@@ -174,9 +401,16 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         }
         text(data, cx.min(1150) + 13, cy - 4, 1, WHITE, label);
     }
-    let scale = 17. / lab.peak.max(maze::PICKUP);
+    let scale = 17. / lab.peak.max(1e-15);
+    text(
+        data,
+        465,
+        665,
+        1,
+        WHITE,
+        format_args!("PEAK {:+.1} DB RE DRIVE", 20. * lab.peak.log10()),
+    );
     text(data, 48, 665, 1, MUTED, "STEREO PROBE  /  AUTO SCALE");
-    text(data, 486, 665, 1, MUTED, "PICKUP AT 0.02% OF DRIVE");
     let goal_x = 48 + (710. * maze::GOAL_MS / (STEPS as f32 * lab.room.dt * 1000.)) as usize;
     if lab.challenge() {
         text(data, goal_x - 20, 665, 1, GOLD, "75 MS");
@@ -207,20 +441,20 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         }
     }
     let solved = lab.solved();
-    let pickup = lab.pickup_ms.map_or_else(
-        || "NO PICKUP".to_owned(),
-        |ms| format!("PICKUP  {ms:05.1} MS"),
-    );
-    text(
-        data,
-        796,
-        676,
-        2,
-        if solved { MINT } else { WHITE },
-        &pickup,
-    );
+    if let Some(ms) = lab.pickup_ms {
+        text(
+            data,
+            796,
+            676,
+            2,
+            if solved { MINT } else { WHITE },
+            format_args!("PICKUP  {ms:05.1} MS"),
+        );
+    } else {
+        text(data, 796, 676, 2, WHITE, "NO PICKUP");
+    }
     let (tint, label) = if !lab.challenge() {
-        (MUTED, "FREE PLACEMENT   /   BACKSPACE TO RESET")
+        (MUTED, "WALL LAB   /   BACKSPACE FOR TIMED CHALLENGE")
     } else if solved {
         (MINT, "SOLVED   /   UNDER 75 MS WITH AT MOST 2 GATES")
     } else {
@@ -246,10 +480,18 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     text(data, 930, 746, 1, 0xff7951, "- RAREFACTION");
     text(
         data,
+        1060,
+        746,
+        1,
+        if lab.show_flow { WHITE } else { MUTED },
+        "[V] WALL FLOW",
+    );
+    text(
+        data,
         LEFT,
         775,
         1,
         MUTED,
-        "1 2 3  GATES    D  ALL    A  ABSORPTION    LEFT / RIGHT  SOURCE / PROBE    H  DRY / ROOM    SPACE  PAUSE    R  REPLAY    BACKSPACE  RESET",
+        "1 2 3  GATES    D  ALL    F  FREQUENCY    LEFT / RIGHT  SOURCE / PROBE    H  DRY / ROOM    SPACE  PAUSE    R  REPLAY    PICKUP AT 0.02%",
     );
 }

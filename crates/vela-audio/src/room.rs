@@ -7,6 +7,38 @@
 //! interference, diffraction and multiple reflections follow from the PDE.
 
 pub const COURANT: f32 = 0.7; // below 1/sqrt(2)
+pub const AIR_DENSITY: f32 = 1.2; // kg/m³
+
+/// A thin partition between two air cells. Gains include the local time
+/// discretization and all absorbing faces adjoining each cell.
+pub struct PanelLink {
+    pub a: usize,
+    pub b: usize,
+    pub gain_a: f32,
+    pub gain_b: f32,
+}
+
+pub fn admittance(absorption: f32) -> f32 {
+    let r = (1. - absorption.clamp(0., 1.)).sqrt();
+    (1. - r) / (1. + r)
+}
+
+/// Normal-incidence [reflection, absorption, transmission] energy fractions
+/// for identical absorbing faces in parallel with a limp surface mass (kg/m²).
+/// A missing mass means an opaque backing. Not a structural resonance model.
+pub fn panel_energy(absorption: f32, mass: Option<f32>, hz: f32, speed: f32) -> [f32; 3] {
+    let y = admittance(absorption);
+    let rigid = (1. - y) / (1. + y);
+    // For unit incident pressure, r + t = rigid and the pressure difference
+    // drives the common panel velocity: j*omega*m*v = p_front - p_back.
+    let t = mass.map_or(0., |m| {
+        let x = std::f32::consts::TAU * hz * m / (AIR_DENSITY * speed);
+        (1. + y).powi(-2) / (1. + (0.5 * x * (1. + y)).powi(2))
+    });
+    let r = (rigid * rigid + (2. * y - 1.) * t).max(0.);
+    [r, (absorption.clamp(0., 1.) - 2. * y * t).max(0.), t]
+}
+
 pub struct Room {
     pub width: usize,
     pub height: usize,
@@ -19,6 +51,7 @@ pub struct Room {
     pub center: Vec<f32>,
     pub neighbor: Vec<f32>,
     pub memory: Vec<f32>,
+    pub panels: Vec<PanelLink>,
 }
 impl Room {
     pub fn new(width: usize, height: usize, spacing: f32, speed: f32) -> Option<Self> {
@@ -44,6 +77,7 @@ impl Room {
             center: vec![0.; n],
             neighbor: vec![0.; n],
             memory: vec![0.; n],
+            panels: Vec::default(),
         };
         room.prepare();
         Some(room)
@@ -57,6 +91,7 @@ impl Room {
         self.center.fill(0.);
         self.neighbor.fill(0.);
         self.memory.fill(0.);
+        self.panels.clear();
         for (i, wall) in self.walls.iter_mut().enumerate() {
             if i < w || i >= (self.height - 1) * w || i % w == 0 || i % w == w - 1 {
                 wall.get_or_insert(0.);
@@ -71,8 +106,7 @@ impl Room {
             let mut loss = 0.;
             for j in [i - 1, i + 1, i - w, i + w] {
                 if let Some(alpha) = self.walls[j] {
-                    let r = (1. - alpha.clamp(0., 1.)).sqrt();
-                    loss += 0.5 * COURANT * (1. - r) / (1. + r);
+                    loss += 0.5 * COURANT * admittance(alpha);
                 } else {
                     air += 1.;
                 }
@@ -80,6 +114,55 @@ impl Room {
             self.center[i] = (2. - air * lambda) / (1. + loss);
             self.neighbor[i] = lambda / (1. + loss);
             self.memory[i] = (loss - 1.) / (1. + loss);
+        }
+    }
+    /// Like `prepare`, but couple opposite air faces across straight runs of
+    /// exactly `thickness` solid cells of the same surface mass (kg/m²).
+    /// Return None for fixed walls. Thickness is geometric: panel motion is
+    /// lumped, without bending or propagation along the solid.
+    pub fn prepare_panels(&mut self, thickness: usize, mass_at: impl Fn(usize) -> Option<f32>) {
+        self.prepare();
+        let w = self.width;
+        if thickness == 0 || thickness >= w.max(self.height) {
+            return;
+        }
+        // Each wall cell participates in at most one run per axis.
+        let solids = self.walls.iter().filter(|v| v.is_some()).count();
+        self.panels.reserve(2 * (solids / thickness));
+        for (first, wall) in self.walls.iter().enumerate() {
+            if wall.is_none() {
+                continue;
+            }
+            let Some(mass) = mass_at(first).filter(|m| m.is_finite() && *m > 0.) else {
+                continue;
+            };
+            // The sheet is between air-cell centres: retain the two half
+            // cells of air inertia in series. Weight <= 1 also preserves
+            // the four-neighbour CFL bound at perpendicular junctions.
+            let air_mass = AIR_DENSITY * self.spacing;
+            let weight = air_mass / (air_mass + mass);
+            for (stride, pos, extent) in [(1, first % w, w), (w, first / w, self.height)] {
+                if pos == 0 || thickness >= extent - pos {
+                    continue;
+                }
+                let a = first - stride;
+                let b = first + thickness * stride;
+                if self.walls[a].is_some()
+                    || self.walls[b].is_some()
+                    || (1..thickness).any(|n| {
+                        let i = first + n * stride;
+                        self.walls[i].is_none() || mass_at(i) != Some(mass)
+                    })
+                {
+                    continue;
+                }
+                self.panels.push(PanelLink {
+                    a,
+                    b,
+                    gain_a: weight * self.neighbor[a],
+                    gain_b: weight * self.neighbor[b],
+                });
+            }
         }
     }
     pub fn index(&self, [x, y]: [usize; 2]) -> Option<usize> {
@@ -107,6 +190,13 @@ impl Room {
         for (i, value) in dst.iter_mut().enumerate() {
             let neighbors = (left[i] + right[i]) + (up[i] + down[i]);
             *value = center[i] * now[i] + neighbor[i] * neighbors + memory[i] * *value;
+        }
+        // Equal and opposite flux from the pressure-driven panel acceleration.
+        // Keep the sparse pass separate from the vectorized air stencil.
+        for link in &self.panels {
+            let delta = p[link.b] - p[link.a];
+            self.previous[link.a] += link.gain_a * delta;
+            self.previous[link.b] -= link.gain_b * delta;
         }
         if let Some(i) = self.index(source) {
             self.previous[i] += drive;

@@ -1,0 +1,34 @@
+{
+  "audio": [
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 80792,
+      "p95_ns": 104000
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 63375,
+      "p95_ns": 70917
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 159209,
+      "p95_ns": 175625
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 79958,
+      "p95_ns": 85125
+    }
+  ],
+  "block": 256,
+  "commit": "80626708462c7099245e22dbdba3fab791b8edde1f0c9b7956a96ec8d15e1b65",
+  "cpu": "Apple M3",
+  "date": "2026-12-17",
+  "rate": 48000,
+  "runs": 301
+}

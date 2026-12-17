@@ -1,4 +1,5 @@
-//! Every shader through every naga backend, on the CPU and without a video adapter.
+//! Every shader through every naga backend, on the CPU and without a video adapter. The last three
+//! tests also run the results on one, and skip themselves where there is none.
 //!
 //! A driver only ever runs one of these writers, so a shader that works on Metal says nothing about
 //! Vulkan. Run with `--all-features` to cover every variant the engine can ship.
@@ -9,8 +10,14 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
-use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
+use std::{
+    collections::HashSet,
+    panic::AssertUnwindSafe,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 use vela::{
+    gpu::{self, wgpu as w},
     prelude::*,
     shader::{self, BindingKind, CompiledShader, ShaderError, StageMask, compile_glsl_str},
     workers,
@@ -32,7 +39,7 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 ];
 
 /// Switches of `crates/vela-lighting/build.rs`.
-#[cfg(feature = "hdr")]
+#[cfg(any(feature = "csm", feature = "hdr"))]
 pub const LIGHTING_SWITCHES: &[Switch] = &[
     ("VELA_SSR", cfg!(feature = "ssr"), None),
     ("VELA_IBL", cfg!(feature = "ibl"), None),
@@ -288,7 +295,7 @@ pub type ShaderSet = (&'static str, Vec<ShaderContract>, &'static [Switch]);
 pub fn shader_sets() -> Vec<ShaderSet> {
     vec![
         ("src/shaders", shader::all_root_contracts(), ROOT_SWITCHES),
-        #[cfg(feature = "hdr")]
+        #[cfg(any(feature = "csm", feature = "hdr"))]
         (
             "crates/vela-lighting/src/shaders",
             vela::lighting::contracts::all_lighting_contracts(),
@@ -360,6 +367,7 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                 .iter()
                 .filter(|(symbol, on, _)| *on && tested.contains(symbol))
                 .collect();
+            let mut covered = HashSet::with_capacity(enabled.len());
             for mask in 0..1_u32 << enabled.len() {
                 let chosen: Vec<_> = enabled
                     .iter()
@@ -368,17 +376,24 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     .map(|(_, switch)| **switch)
                     .collect();
                 let has = |needed: &str| chosen.iter().any(|(symbol, ..)| *symbol == needed);
-                if !chosen.iter().all(|(.., needs)| needs.is_none_or(has)) {
+                // A dependency counts only where the shader can see it: tonemap.glsl tests
+                // VELA_BLEND and not VELA_MATERIALS.
+                let met = |needed: &str| !tested.contains(needed) || has(needed);
+                if !chosen.iter().all(|(.., needs)| needs.is_none_or(met)) {
                     continue;
                 }
                 let defines: String = chosen
                     .iter()
                     .map(|(symbol, ..)| format!("\n#define {symbol} 1"))
                     .collect();
+                covered.extend(chosen.iter().map(|(symbol, ..)| *symbol));
                 let mut variant = source.clone();
                 variant.source.insert_str("#version 450".len(), &defines);
                 let name = format!("{}{}", contract.name, defines.replace("\n#define", ""));
                 jobs.push((name, variant, contract.clone()));
+            }
+            if let Some((lost, ..)) = enabled.iter().find(|(s, ..)| !covered.contains(s)) {
+                return Err(format!("{}: no variant sets {lost}", path.display()).into());
             }
         }
     }
@@ -500,17 +515,221 @@ fn private_pointers_are_left_alone_and_get_their_own_remedy() -> TestResult {
     Ok(())
 }
 
-/// The only test here that needs an adapter: the copies must also give the right numbers.
+/// A material as a user writes it for `Renderer::with_glsl`, with parts of a struct as `inout`.
+pub const USER_MATERIAL: &str = r#"#version 450
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 clip; mat4 shadow; vec4 eye; vec4 parallel;
+    vec4 sun; vec4 radiance; vec4 sky; vec4 ground;
+} frame;
+struct Instance { vec4 a; vec4 b; vec4 c; vec4 base; vec4 glow; };
+layout(set = 0, binding = 1) uniform texture2D shadow_map;
+layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
+layout(std430, set = 0, binding = 3) readonly buffer InstancesBuf { Instance instances[]; };
+#ifdef STAGE_VERTEX
+layout(location = 0) in vec3 i_p; layout(location = 2) in uint i_row;
+vec4 world() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    vec4 p = vec4(i_p, 1.0);
+    return vec4(dot(inst.a, p), dot(inst.b, p), dot(inst.c, p), 1.0);
+}
+#endif
+#ifdef ENTRY_depth
+void main() { gl_Position = frame.shadow * world(); }
+#endif
+#ifdef ENTRY_vertex
+void main() { gl_Position = frame.clip * world(); }
+#endif
+#ifdef ENTRY_fragment
+layout(location = 0) out vec4 o_color;
+struct Paint { vec3 color; float level; };
+void twice(inout vec3 v) { v = v * 2.0; }
+void raise(inout float f) { f = f + 0.25; }
+void main() {
+    Paint paint = Paint(vec3(0.125, 0.25, 0.0), 0.5);
+    twice(paint.color);
+    raise(paint.level);
+    float lit = 1.0;                   // the renderer binds the shadow map, so it must be used
+    if (frame.radiance.w != 0.0) {
+        lit = texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(0.5));
+    }
+    o_color = vec4(paint.color.xy, paint.level, 1.0) * lit;
+}
+#endif
+"#;
+
+/// `PostProcessor::set_pre_tonemap` takes the body of `custom_tonemap`. This one closes it, adds
+/// helpers of its own and puts `graded` in its place.
+#[cfg(feature = "post")]
+pub const USER_TONEMAP: &str = "return radiance; }
+struct Grade { vec3 color; float gain; };
+void halve(inout vec3 v) { v = v * 0.5; }
+vec3 graded(vec3 radiance, vec2 uv) {
+    Grade grade = Grade(radiance, 1.0);
+    halve(grade.color);
+    return grade.color * grade.gain;
+}
+#define custom_tonemap graded
+vec3 rest() { return vec3(0.0);";
+
 #[test]
-fn inout_arguments_copy_in_and_out_on_the_gpu() -> TestResult {
-    use vela::gpu::{self, wgpu as w};
-    let compiled = argument_forms()?;
+fn user_shaders_with_partial_inout_arguments_translate_to_every_backend() -> TestResult {
+    let material = compile_glsl_str(USER_MATERIAL, &[], shader::scene_contract())?;
+    assert_eq!(translate("material", &material.wgsl), (3, Vec::new()));
+    #[cfg(feature = "post")]
+    {
+        let tonemap = vela::post::graph::custom_tonemap_shader(USER_TONEMAP)?;
+        assert!(tonemap.wgsl.contains("halve("), "{}", tonemap.wgsl);
+        assert_eq!(translate("tonemap", &tonemap.wgsl), (2, Vec::new()));
+    }
+    Ok(())
+}
+
+/// Vulkan loaders crash when several threads open devices at once, so the tests below take turns.
+pub static DEVICE_TURN: Mutex<()> = Mutex::new(());
+
+/// A device and the turn to use it, or `None` without an adapter.
+pub fn open_device() -> TestResult<Option<(MutexGuard<'static, ()>, w::Device, w::Queue)>> {
+    let turn = DEVICE_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let instance = w::Instance::default();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("skipped: no adapter");
-        return Ok(());
+        return Ok(None);
     };
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    Ok(Some((turn, device, queue)))
+}
+
+/// Submit `encoder`, then read all of `staging`.
+pub fn submit_and_read(
+    device: &w::Device,
+    queue: &w::Queue,
+    encoder: w::CommandEncoder,
+    staging: &w::Buffer,
+) -> TestResult<Vec<u8>> {
+    queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(staging.slice(..).get_mapped_range()?.to_vec())
+}
+
+pub const TARGET_SIZE: u32 = 64;
+
+pub fn render_target(device: &w::Device) -> w::Texture {
+    device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: TARGET_SIZE,
+            height: TARGET_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba8Unorm,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Fail unless the pixel in the middle of `target` is within one step of `expected`.
+pub fn expect_middle_pixel(
+    device: &w::Device,
+    queue: &w::Queue,
+    target: &w::Texture,
+    expected: [u8; 4],
+) -> TestResult {
+    let staging = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut source = target.as_image_copy();
+    source.origin = w::Origin3d {
+        x: TARGET_SIZE / 2,
+        y: TARGET_SIZE / 2,
+        z: 0,
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        source,
+        w::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: Default::default(),
+        },
+        w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let pixel = submit_and_read(device, queue, encoder, &staging)?;
+    assert!(
+        pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+        "{pixel:?} is not {expected:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn renderer_with_glsl_draws_a_partial_inout_material() -> TestResult {
+    let Some((_turn, device, queue)) = open_device()? else {
+        return Ok(());
+    };
+    let mut scene = Scene::new();
+    scene
+        .add("box")
+        .with(Mesh::new(Geometry::box_geometry(2., 2., 2.)?, 0xffffff));
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 5.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+    let target = render_target(&device);
+    let mut renderer = gpu::Renderer::with_glsl(&device, target.format(), 1, USER_MATERIAL, &[])?;
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, camera, &view)?;
+    expect_middle_pixel(&device, &queue, &target, [64, 128, 191, 255])
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn set_pre_tonemap_runs_a_partial_inout_body() -> TestResult {
+    use vela::{
+        lighting::{LightingPipeline, STAGE_HDR},
+        post::PostSettings,
+    };
+    let Some((_turn, device, queue)) = open_device()? else {
+        return Ok(());
+    };
+    let mut scene = Scene::new();
+    scene.background = Vec3::new(1., 0.5, 0.25);
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let target = render_target(&device);
+    let view = target.create_view(&Default::default());
+    let (width, height) = (target.width(), target.height());
+    let mut pipe = LightingPipeline::new(&device, &queue, target.format(), width, height, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 1.;
+    pipe.enable_post(PostSettings::linear());
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    expect_middle_pixel(&device, &queue, &target, [255, 128, 64, 255])?;
+    let post = pipe.post.as_mut().ok_or("no post processor")?;
+    post.set_pre_tonemap(Some(USER_TONEMAP))?;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    expect_middle_pixel(&device, &queue, &target, [128, 64, 32, 255])
+}
+
+/// The copies must also give the right numbers.
+#[test]
+fn inout_arguments_copy_in_and_out_on_the_gpu() -> TestResult {
+    let compiled = argument_forms()?;
+    let Some((_turn, device, queue)) = open_device()? else {
+        return Ok(());
+    };
     let size = size_of_val(&ARGUMENT_VALUES) as u64;
     let buffer = |usage| {
         device.create_buffer(&w::BufferDescriptor {
@@ -547,10 +766,7 @@ fn inout_arguments_copy_in_and_out_on_the_gpu() -> TestResult {
         pass.dispatch_workgroups(1, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&values, 0, &staging, 0, size);
-    queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(w::MapMode::Read, |_| ());
-    device.poll(w::PollType::wait_indefinitely())?;
-    let bytes = staging.slice(..).get_mapped_range()?.to_vec();
+    let bytes = submit_and_read(&device, &queue, encoder, &staging)?;
     let read: Vec<f32> = bytes
         .as_chunks::<4>()
         .0

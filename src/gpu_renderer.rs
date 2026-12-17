@@ -107,6 +107,8 @@ impl Renderer {
         Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
     }
     /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
+    /// The text is not validated first, so a mistake in it panics inside `wgpu`;
+    /// [`CompiledShader::from_wgsl`] with [`Self::with_compiled_shader`] returns an error instead.
     pub fn with_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -157,7 +159,8 @@ impl Renderer {
         let compiled = material.compile()?;
         Self::with_compiled_shader(device, format, shadow_size, &compiled)
     }
-    /// Supply both a custom WGSL shader and a shared [`SharedGpuScene`] (checked module).
+    /// Supply both a custom WGSL shader and a shared [`SharedGpuScene`] (checked module, text not
+    /// validated first, as in [`Self::with_shader`]).
     pub fn with_shader_and_scene(
         device: &w::Device,
         format: w::TextureFormat,

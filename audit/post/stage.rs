@@ -84,50 +84,65 @@ fn fog_scene() -> Result<(Scene, Object)> {
 pub fn fog_history(rig: &Rig) -> Result<()> {
     let size = [640, 360];
     let stages = STAGE_HDR | STAGE_CSM | STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG;
-    let render = |jitter: bool, slices: u32, frames: u32| -> Result<(u32, Vec<Vec3>)> {
-        let (mut scene, camera) = fog_scene()?;
-        let mut stage = Stage::new(rig, size, stages);
-        stage.pipe.settings.fog = FogSettings::dual_layer_valley(0.018, 1.8, 0.095, 10.);
-        stage.pipe.settings.froxel_fog.z_slices = slices;
-        stage.pipe.settings.froxel_fog.max_distance = 60.;
-        stage.pipe.enable_post(if jitter {
-            taa()
-        } else {
-            PostSettings::linear()
-        });
-        let mut kept = 0;
-        for _ in 0..frames {
-            let old = stage
-                .pipe
-                .renderer
-                .volumetric
-                .history_key
-                .as_ref()
-                .map(copy_key);
-            stage.render(&mut scene, camera)?;
-            let new = stage
-                .pipe
-                .renderer
-                .volumetric
-                .history_key
-                .as_ref()
-                .context("froxel key")?;
-            kept += u32::from(old.is_some_and(|old| old.compatible(new)));
+    // Returns accepted histories and the last 16 frames.
+    let render =
+        |jitter: bool, slices: u32, shift: u32, speed: f32| -> Result<(u32, Vec<Vec<Vec3>>)> {
+            let (mut scene, camera) = fog_scene()?;
+            let mut stage = Stage::new(rig, size, stages);
+            stage.pipe.settings.fog = FogSettings::dual_layer_valley(0.03, 1.8, 0.095, 10.);
+            stage.pipe.settings.froxel_fog.z_slices = slices;
+            stage.pipe.settings.froxel_fog.tile_pixel_shift = shift;
+            stage.pipe.settings.froxel_fog.max_distance = 60.;
+            stage.pipe.enable_post(if jitter {
+                taa()
+            } else {
+                PostSettings::linear()
+            });
+            let (mut kept, mut frames) = (0, Vec::with_capacity(16));
+            for i in 0..64 {
+                scene.transform_mut(camera)?.position.x = speed * i as f32;
+                let old = stage
+                    .pipe
+                    .renderer
+                    .volumetric
+                    .history_key
+                    .as_ref()
+                    .map(copy_key);
+                stage.render(&mut scene, camera)?;
+                let new = stage
+                    .pipe
+                    .renderer
+                    .volumetric
+                    .history_key
+                    .as_ref()
+                    .context("froxel key")?;
+                kept += u32::from(old.is_some_and(|old| old.compatible(new)));
+                if i >= 48 {
+                    frames.push(rig.read_half(&stage.target)?);
+                }
+            }
+            Ok((kept, frames))
+        };
+    println!(
+        "camera | post | froxel history accepted | PSNR vs 128 slices, 4 px tiles | unstable frame-to-frame change"
+    );
+    for speed in [0., 0.03] {
+        for (label, jitter) in [("linear", false), ("TAA", true)] {
+            let (kept, image) = render(jitter, 24, 4, speed)?;
+            let (_, reference) = render(jitter, 128, 2, speed)?;
+            let mut flicker = 0f64;
+            for t in 1..16 {
+                for i in 0..image[0].len() {
+                    let d = (image[t][i].y - image[t - 1][i].y)
+                        - (reference[t][i].y - reference[t - 1][i].y);
+                    flicker += f64::from(d.abs()) / (15 * image[0].len()) as f64;
+                }
+            }
+            println!(
+                "{speed} m/frame | {label} | {kept}/63 | {:.2} | {flicker:.6}",
+                psnr(&image[15], &reference[15], |_| true),
+            );
         }
-        Ok((kept, rig.read_half(&stage.target)?))
-    };
-    let frames = 64;
-    // Static camera, sun, fog: every frame after the first must reuse history.
-    for (label, jitter) in [("spatial (no TAA)", false), ("TAA", true)] {
-        let (kept, image) = render(jitter, 16, frames)?;
-        let (_, reference) = render(jitter, 128, 96)?;
-        let sky = |i: usize| i / 640 < 170;
-        println!(
-            "{label:>16}: froxel history accepted {kept}/{} static frames; 16 slices vs 128: PSNR {:.2} (upper half {:.2})",
-            frames - 1,
-            psnr(&image, &reference, |_| true),
-            psnr(&image, &reference, sky),
-        );
     }
     Ok(())
 }
@@ -218,7 +233,7 @@ pub fn real_silhouette(rig: &Rig) -> Result<()> {
 
 /// A card sliding in front of a wall: engine, no AA and the 3x3 depth test against 8x8 SSAA.
 pub fn real_motion(rig: &Rig) -> Result<()> {
-    use crate::resolve::{ANY_OF_NINE, KEEP_FILTERED};
+    use crate::resolve::{ANY_OF_NINE, FIX, KEEP_FILTERED};
     let n = 256u32;
     let k = 8u32;
     println!("px/frame | AA | edge PSNR | PSNR uncovered in the last 6 frames");
@@ -251,16 +266,20 @@ pub fn real_motion(rig: &Rig) -> Result<()> {
         };
         let before = fine(&mut scene, frames - 6)?;
         let reference = fine(&mut scene, frames)?;
-        for mode in ["off", "engine", "3x3 depth"] {
+        for mode in ["off", "engine", "3x3 depth", "dilated"] {
             let mut stage = Stage::new(rig, [n; 2], STAGE_HDR);
             stage.pipe.enable_post(if mode == "off" {
                 PostSettings::linear()
             } else {
                 taa()
             });
-            if let Some(post) = stage.pipe.post.as_mut().filter(|_| mode == "3x3 depth") {
-                post.pipelines.temporal =
-                    rig.resolve_variant(post, &[ANY_OF_NINE, KEEP_FILTERED])?;
+            let edits = match mode {
+                "3x3 depth" => &[ANY_OF_NINE, KEEP_FILTERED][..],
+                "dilated" => FIX,
+                _ => &[],
+            };
+            if let Some(post) = stage.pipe.post.as_mut().filter(|_| !edits.is_empty()) {
+                post.pipelines.temporal = rig.resolve_variant(post, edits)?;
             }
             for i in 0..=frames {
                 pose(&mut scene, i)?;
@@ -372,7 +391,13 @@ pub fn cadence(rig: &Rig) -> Result<()> {
 
 /// Auto exposure across an origin rebase in the middle of an adaptation.
 pub fn rebase_exposure(rig: &Rig) -> Result<()> {
-    for rebase in [false, true] {
+    for event in [
+        "none",
+        "rebase_origin",
+        "50 deg snap turn",
+        "0.5 s hitch",
+        "TAA toggled",
+    ] {
         let mut scene = Scene::new();
         scene.background = Vec3::splat(0.5);
         let camera = scene
@@ -389,8 +414,23 @@ pub fn rebase_exposure(rig: &Rig) -> Result<()> {
             if i == 4 {
                 scene.background = Vec3::splat(0.05);
             }
-            if i == 10 && rebase {
-                scene.rebase_origin([3000., 0., 0.], 256.);
+            stage.pipe.post_delta_seconds = 1. / 60.;
+            if i == 10 {
+                match event {
+                    "rebase_origin" => {
+                        scene.rebase_origin([3000., 0., 0.], 256.);
+                    }
+                    "50 deg snap turn" => {
+                        scene.transform_mut(camera)?.rotation = Quat::from_rotation_y(0.873);
+                    }
+                    "0.5 s hitch" => stage.pipe.post_delta_seconds = 0.5,
+                    "TAA toggled" => {
+                        if let Some(post) = &mut stage.pipe.post {
+                            post.settings.temporal.feedback = 0.;
+                        }
+                    }
+                    _ => {}
+                }
             }
             stage.render(&mut scene, camera)?;
             if i >= 8 {
@@ -398,7 +438,66 @@ pub fn rebase_exposure(rig: &Rig) -> Result<()> {
                 line += &format!(" {gain:.3}");
             }
         }
-        println!("rebase at frame 10: {rebase:>5}; gain, frames 8..13:{line}");
+        println!("{event:>16} at frame 10; gain, frames 8..13:{line} (target 3.6)");
+    }
+    Ok(())
+}
+
+/// Exported velocity at a pixel covered by a SphereCloud in front of a moving mesh.
+pub fn cloud_motion(rig: &Rig) -> Result<()> {
+    use vela::cloud::{CloudData, SphereCloud};
+    let n = 256u32;
+    let velocity = |cloud_step: f32, wall_step: f32| -> Result<[f32; 2]> {
+        let mut scene = Scene::new();
+        scene.background = Vec3::splat(0.1);
+        let camera = scene
+            .add("camera")
+            .with(Camera::orthographic(4., 0.1, 100.))
+            .id();
+        let data = std::sync::Arc::new(CloudData::new(vec![Sphere::new(
+            Vec3::ZERO,
+            0.8,
+            Vec3::ONE,
+        )]));
+        let cloud = scene
+            .add("cloud")
+            .at(0., 0., -4.)
+            .with(SphereCloud::from_data(data))
+            .id();
+        let wall = scene
+            .add("wall")
+            .at(0., 0., -10.)
+            .with(Mesh::new(
+                Geometry::box_geometry(20., 20., 0.1)?,
+                Vec3::splat(0.3),
+            ))
+            .id();
+        let mut stage = Stage::new(rig, [n; 2], STAGE_HDR);
+        let mut s = taa();
+        s.temporal.motion_vectors = true;
+        stage.pipe.enable_post(s);
+        for i in 0..6 {
+            scene.transform_mut(cloud)?.position.x = cloud_step * i as f32;
+            scene.transform_mut(wall)?.position.x = wall_step * i as f32;
+            stage.render(&mut scene, camera)?;
+        }
+        let post = stage.pipe.post.as_ref().context("post")?;
+        let motion = rig.read_half(post.motion_vectors().context("motion")?.texture())?;
+        let [center, corner] =
+            [(n / 2, n / 2), (4, 4)].map(|(x, y)| motion[(y * n + x) as usize].x * n as f32);
+        Ok([center, corner])
+    };
+    let px = |step: f32| step / 4. * n as f32;
+    for (label, cloud, wall) in [
+        ("static cloud, moving wall", 0f32, 0.05f32),
+        ("moving cloud, static wall", 0.05, 0.),
+    ] {
+        let [center, corner] = velocity(cloud, wall)?;
+        println!(
+            "{label}: cloud pixel {center:.2} px (expected {:.2}); wall pixel {corner:.2} px (expected {:.2})",
+            px(cloud),
+            px(wall)
+        );
     }
     Ok(())
 }
@@ -409,6 +508,9 @@ pub fn gtao_phase(rig: &Rig) -> Result<()> {
     let stages = STAGE_HDR | STAGE_GTAO | STAGE_BENT_NORMAL;
     let render = |jitter: bool, slices: u32, steps: u32| -> Result<Vec<Vec3>> {
         let (mut scene, camera) = fog_scene()?;
+        scene
+            .add("hemisphere")
+            .with(HemisphereLight::new(Vec3::ONE, Vec3::splat(0.3), 1.));
         let mut stage = Stage::new(rig, size, stages);
         stage.pipe.settings.gtao.slice_count = slices;
         stage.pipe.settings.gtao.steps_per_slice = steps;
@@ -520,7 +622,7 @@ pub fn reallocation(rig: &Rig) -> Result<()> {
 pub fn motion_cost() -> Result<()> {
     let count = 100_000usize;
     let g = Geometry::box_geometry(0.1, 0.1, 0.1)?;
-    for instanced in [false, true] {
+    for (instanced, camera_only) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut scene = Scene::new();
         let camera = scene
             .add("camera")
@@ -553,9 +655,15 @@ pub fn motion_cost() -> Result<()> {
         let frame = PostFrame::default();
         let mut us = Vec::with_capacity(64);
         let mut moved = 0;
+        let mut table_us = Vec::with_capacity(64);
         for i in 0..64 {
-            scene.transform_mut(mover)?.position.x = i as f32 * 0.01;
+            let moved_node = if camera_only { camera } else { mover };
+            scene.transform_mut(moved_node)?.position.x = i as f32 * 0.01;
+            let t = Instant::now();
             list.capture(&mut scene, camera, 1920, 1080)?;
+            if i >= 8 {
+                table_us.push(t.elapsed().as_secs_f64() * 1e6);
+            }
             let t = Instant::now();
             history.capture(&scene, &list.table, frame, Some(frame));
             if i >= 8 {
@@ -564,12 +672,22 @@ pub fn motion_cost() -> Result<()> {
             }
         }
         us.sort_by(f64::total_cmp);
+        table_us.sort_by(f64::total_cmp);
         println!(
-            "{count} static {}: capture median {:.2} us (p10 {:.2}, p90 {:.2}), {moved} transform(s)",
+            "  RenderList::capture median {:.0} us",
+            table_us[table_us.len() / 2]
+        );
+        println!(
+            "{count} static {}, {} moves: capture median {:.2} us (p10 {:.2}, p90 {:.2}), {moved} transform(s)",
             if instanced {
                 "InstancedMesh rows"
             } else {
                 "Mesh rows"
+            },
+            if camera_only {
+                "only the camera"
+            } else {
+                "one Mesh"
             },
             us[us.len() / 2],
             us[us.len() / 10],

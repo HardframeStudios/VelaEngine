@@ -137,8 +137,14 @@ pub fn invariants(rig: &Rig) -> Result<()> {
 }
 
 pub fn controller() {
+    for (every, late) in [(3u32, 2usize), (1, 2)] {
+        respond(every, late);
+    }
+}
+
+fn respond(every: u32, late: usize) {
     println!(
-        "load step 1x -> k x at 60 Hz budget 16.7 ms; cost = 2 ms + 12 ms * k * scale^2; one sample every 3 frames, 2 frames late"
+        "load step 1x -> k x at 60 Hz budget 16.7 ms; cost = 2 ms + 12 ms * k * scale^2; one sample every {every} frame(s), {late} frames late"
     );
     println!("k | frames until within budget*1.04 | scale | changes in the last 600 frames");
     for load in [1.5f32, 2., 3., 6.] {
@@ -147,11 +153,12 @@ pub fn controller() {
         c.update([1920, 1080], config, None);
         let cost = |s: f32, k: f32| 2. + 12. * k * s * s;
         let mut queue = [1f32; 3];
+        debug_assert_eq!(late + 1, queue.len());
         let (mut settled, mut changes) = (None, 0);
         for i in 0..1800 {
             let k = if i < 300 { 1. } else { load };
             let before = c.scale;
-            let sample = (i % 3 == 0).then(|| cost(queue[0], k));
+            let sample = (i % every == 0).then(|| cost(queue[0], k));
             c.update([1920, 1080], config, sample);
             queue = [queue[1], queue[2], c.scale];
             changes += u32::from(i >= 1200 && c.scale != before);
@@ -161,4 +168,90 @@ pub fn controller() {
         }
         println!("{load} | {settled:?} | {:.4} | {changes}", c.scale);
     }
+}
+
+/// Two movers at the ends of the row range: lookup words uploaded every frame.
+pub fn sparse_upload(rig: &Rig) -> Result<()> {
+    let post = PostProcessor::new(
+        &rig.device,
+        vela::gpu::wgpu::TextureFormat::Rgba32Float,
+        PostSettings::linear(),
+    );
+    let mut motion = post.pipelines.motion;
+    let visibility = rig
+        .texture(vela::gpu::wgpu::TextureFormat::R32Uint, [4, 4])
+        .create_view(&Default::default());
+    for last in [1u32, 100_000, 1_000_000] {
+        let transforms = [0, last].map(|row| MotionTransform {
+            row,
+            previous_from_current: Mat4::IDENTITY,
+        });
+        let mut us = Vec::with_capacity(64);
+        for i in 0..64 {
+            let t = std::time::Instant::now();
+            motion.upload(
+                &rig.device,
+                &rig.queue,
+                ObjectMotion {
+                    visibility: &visibility,
+                    transforms: &transforms,
+                },
+            );
+            let dt = t.elapsed().as_secs_f64() * 1e6;
+            rig.queue.submit([]);
+            rig.device
+                .poll(vela::gpu::wgpu::PollType::wait_indefinitely())?;
+            if i >= 8 {
+                us.push(dt);
+            }
+        }
+        us.sort_by(f64::total_cmp);
+        println!(
+            "movers at rows 0 and {last}: {} bytes/frame, upload median {:.1} us (p10 {:.1}, p90 {:.1})",
+            motion.words.len() * 16,
+            us[28],
+            us[5],
+            us[50]
+        );
+    }
+    Ok(())
+}
+
+/// A 180 degree shutter over v px/frame must integrate v/2 px: compare the second moment.
+pub fn shutter(rig: &Rig) -> Result<()> {
+    let n = 256u32;
+    let p = projection(0.1, 1000.)?;
+    let metre = p.x_axis.x / 4. * n as f32 * 0.5;
+    for speed in [4f32, 8., 16., 32.] {
+        let mut s = PostSettings::linear();
+        s.temporal.shutter_degrees = 180.;
+        let mut view = View::new(rig, [n; 2], [n; 2], s);
+        let mut color = vec![Vec3::ZERO; (n * n) as usize];
+        for y in 0..n {
+            color[(y * n + n / 2) as usize] = Vec3::ONE;
+        }
+        view.upload(&color, &vec![0.025; (n * n) as usize]);
+        for i in 0..3 {
+            let eye = Vec3::X * speed / metre * i as f32;
+            view.encode(PostFrame {
+                projection: p,
+                view: Mat4::from_translation(-eye),
+                ..Default::default()
+            });
+        }
+        let out = view.read()?;
+        let row = &out[(n / 2 * n) as usize..][..n as usize];
+        let (mut m0, mut m1, mut m2) = (0., 0., 0.);
+        for (x, c) in row.iter().enumerate() {
+            let d = x as f32 - (n / 2) as f32;
+            (m0, m1, m2) = (m0 + c[0], m1 + c[0] * d, m2 + c[0] * d * d);
+        }
+        println!(
+            "{speed} px/frame: energy {m0:.3}, centroid {:+.3} px, width {:.2} px (box of speed/2 = {:.1})",
+            m1 / m0,
+            (12. * (m2 / m0 - (m1 / m0) * (m1 / m0))).sqrt(),
+            speed / 2.
+        );
+    }
+    Ok(())
 }

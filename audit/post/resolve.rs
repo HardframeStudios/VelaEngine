@@ -153,7 +153,111 @@ pub const KEEP_FILTERED: (&str, &str) = (
     "    } else if (!near_edge && motion >= 0.5 && !depth_match(hist.a,prev.z,f.prior.zw)) {",
 );
 
+// Standard dilation: reproject with the closest surface of the current 3x3 neighbourhood.
+pub const DILATE: (&str, &str) = (
+    "    ivec2 pixel = r.pixel;
+    vec3 center = texelFetch(source_tex,pixel,0).rgb;",
+    "    ivec2 pixel = r.pixel;
+    vec3 center = texelFetch(source_tex,pixel,0).rgb;
+    ivec2 best = pixel;
+    float closest = z;
+    for (int k=0; k<9; ++k) {
+        ivec2 q = clamp(pixel+ivec2(k%3-1,k/3-1),ivec2(0),ivec2(r.size)-1);
+        float d = texelFetch(depth_tex,q,0).r;
+        if (d > closest*1.06) { closest = d; best = q; }
+    }
+    if (any(notEqual(best,pixel))) {
+        Raster s = r;
+        s.pixel = best;
+        s.uv = (vec2(best)+0.5)/r.size;
+        prev = reproject(uv,closest,s);
+    }",
+);
+pub const FIX: &[(&str, &str)] = &[DILATE, ANY_OF_NINE, KEEP_FILTERED];
+
+/// Wall time of 8 resolves at 2560x1440, engine and fixed shader interleaved.
+pub fn resolve_cost(rig: &Rig) -> Result<()> {
+    let size = [2560u32, 1440];
+    let n = (size[0] * size[1]) as usize;
+    let color = vec![Vec3::splat(0.5); n];
+    let mut depth = vec![0.025f32; n];
+    for (i, d) in depth.iter_mut().enumerate() {
+        *d = if (i % 2560 / 40 + i / 2560 / 40) % 2 == 0 {
+            0.025
+        } else {
+            0.01
+        };
+    }
+    let mut views = [
+        View::new(rig, size, size, taa()),
+        View::new(rig, size, size, taa()),
+    ];
+    views[1].post.pipelines.temporal = rig.resolve_variant(&views[1].post, FIX)?;
+    let projection = projection(0.1, 1000.)?;
+    let mut ms = [Vec::with_capacity(128), Vec::with_capacity(128)];
+    for v in &views {
+        v.upload(&color, &depth);
+    }
+    for i in 0..120 {
+        for (v, ms) in views.iter_mut().zip(&mut ms) {
+            rig.device
+                .poll(vela::gpu::wgpu::PollType::wait_indefinitely())?;
+            let t = std::time::Instant::now();
+            for _ in 0..8 {
+                let jitter_uv = v.post.jitter_uv(size);
+                v.encode(PostFrame {
+                    projection,
+                    jitter_uv,
+                    ..Default::default()
+                });
+            }
+            rig.device
+                .poll(vela::gpu::wgpu::PollType::wait_indefinitely())?;
+            if i >= 20 {
+                ms.push(t.elapsed().as_secs_f64() * 1e3 / 8.);
+            }
+        }
+    }
+    for (label, v) in ["engine", "fixed"].into_iter().zip(&mut ms) {
+        v.sort_by(f64::total_cmp);
+        println!(
+            "{label}: TAA + composite median {:.3} ms (p10 {:.3}, p90 {:.3}), n={}",
+            v[50],
+            v[10],
+            v[90],
+            v.len()
+        );
+    }
+    Ok(())
+}
+
+/// AUDIT_PPM=<path>: nearest-neighbour crops of engine | fixed | reference.
+fn crops(path: &str, images: [&[Vec3]; 3]) -> Result<()> {
+    let (crop, zoom, gap) = (56usize, 8usize, 8usize);
+    let width = 3 * crop * zoom + 2 * gap;
+    let mut out = format!("P6\n{width} {}\n255\n", crop * zoom).into_bytes();
+    for y in 0..crop * zoom {
+        for x in 0..width {
+            let (panel, local) = (x / (crop * zoom + gap), x % (crop * zoom + gap));
+            let value = if local >= crop * zoom {
+                1.
+            } else {
+                let i = (y / zoom + 20) * SIZE[0] as usize + local / zoom + 20;
+                images[panel][i].y.clamp(0., 1.).powf(1. / 2.2)
+            };
+            out.extend([(value * 255.) as u8; 3]);
+        }
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
 pub fn silhouette(rig: &Rig) -> Result<()> {
+    if let Ok(path) = std::env::var("AUDIT_PPM") {
+        let engine = run(rig, &card(6.), &Case::default(), None)?;
+        let fixed = run(rig, &card(6.), &Case::default(), Some(FIX))?;
+        crops(&path, [&engine.last, &fixed.last, &engine.reference])?;
+    }
     println!(
         "background | variant | edge PSNR last | edge PSNR 32-frame mean | edge flicker sd | px"
     );
@@ -166,6 +270,7 @@ pub fn silhouette(rig: &Rig) -> Result<()> {
         for (variant, edits) in [
             ("engine", None),
             ("3x3 depth", Some(&[ANY_OF_NINE, KEEP_FILTERED][..])),
+            ("dilated", Some(FIX)),
         ] {
             let o = run(rig, &card(back), &Case::default(), edits)?;
             let mask = edges(&o);
@@ -222,6 +327,7 @@ pub fn disocclusion(rig: &Rig) -> Result<()> {
         for (variant, edits) in [
             ("engine", None),
             ("3x3 depth", Some(&[ANY_OF_NINE, KEEP_FILTERED][..])),
+            ("dilated", Some(FIX)),
         ] {
             // Foreground and background differ by 80 % of the foreground speed.
             let step = Vec3::X * speed / (0.8 * metre);

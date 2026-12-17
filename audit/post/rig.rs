@@ -47,7 +47,11 @@ pub fn half_value(h: u16) -> f32 {
 
 impl Rig {
     pub fn new() -> Result<Self> {
-        let instance = w::Instance::default();
+        let mut descriptor = vela::gpu::instance_descriptor();
+        if std::env::var_os("AUDIT_VULKAN").is_some() {
+            descriptor.backends = w::Backends::VULKAN;
+        }
+        let instance = w::Instance::new(descriptor);
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             power_preference: w::PowerPreference::HighPerformance,
             ..Default::default()

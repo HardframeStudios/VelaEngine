@@ -147,11 +147,16 @@ fn one_bad_image_stops_all() -> Result<()> {
     let mut r = rig()?;
     let layers = r.device.limits().max_texture_array_layers;
     println!("device max_texture_array_layers {layers}");
-    for case in ["control", "file rewritten in place", "one layer too many"] {
+    for case in ["control", "file rewritten in place", "one layer too many", "codec not in this build"] {
         let bad = Temp::new("bad.vela", &file(256, 1, 3)?)?;
         let cache = ResourceCache::default();
         let a = if case == "one layer too many" {
             cache.decode(file(4, layers + 1, 3)?)?
+        } else if case == "codec not in this build" {
+            let mut astc = file(256, 1, 3)?;
+            astc[4..8].copy_from_slice(&PROFILE_VERSION.to_le_bytes());
+            astc[24..28].copy_from_slice(&256u32.to_le_bytes());
+            cache.decode(astc)?
         } else {
             Source::index(&bad.0, 4096)?
         };
@@ -192,6 +197,32 @@ fn one_bad_image_stops_all() -> Result<()> {
             assert!(errors > 500 && ready == 0);
         }
     }
+    Ok(())
+}
+
+/// R-2 sibling: a flat mesh above the frame allowance blocks the ones after it.
+#[test]
+fn one_big_mesh_stops_all() -> Result<()> {
+    use vela::prelude::*;
+    let mut r = rig()?;
+    let mut meshes = vec![Geometry::sphere_geometry(1., 700, 350)?];
+    for _ in 0..8 {
+        meshes.push(Geometry::box_geometry(1., 1., 1.)?);
+    }
+    let mut m = ResidencyManager::new(&r.device, &r.queue, ResourceBudget::default());
+    let mut errors = 0;
+    let mut text = String::new();
+    for _ in 0..100 {
+        m.begin_frame(&mut r.pool);
+        if let Err(e) = m.prepare_meshes(&mut r.pool, &meshes) {
+            errors += 1;
+            text = format!("{e:?}");
+        }
+        m.update(&mut r.pool)?;
+        r.queue.submit([]);
+    }
+    let ready = meshes[1..].iter().filter(|g| r.pool.slot(g.key()).is_some()).count();
+    println!("{} triangles first: {errors}/100 calls failed ({text}); {ready}/8 small meshes admitted", meshes[0].indices().len() / 3);
     Ok(())
 }
 

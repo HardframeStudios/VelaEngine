@@ -115,6 +115,20 @@ fn optional_extensions_are_dropped() -> Result<()> {
     let got = import(moved.as_bytes(), None)?.encode()?;
     println!("KHR_texture_transform scale 4 offset 0.5: baked, no error, identical to none: {}", got == plain);
     assert!(got == plain);
+    for ext in [
+        "KHR_materials_unlit",
+        "KHR_materials_transmission",
+        "KHR_materials_clearcoat",
+        "KHR_materials_specular",
+        "KHR_materials_ior",
+        "KHR_lights_punctual",
+        "KHR_texture_basisu",
+        "EXT_mesh_gpu_instancing",
+    ] {
+        let text = textured(s, "", &format!(r#""extensionsUsed":["{ext}"],"#))?;
+        let same = import(text.as_bytes(), None)?.encode()? == plain;
+        println!("extensionsUsed {ext}: no error or warning, output unchanged: {same}");
+    }
     let required = moved.replace("\"extensionsUsed\"", "\"extensionsRequired\"");
     println!("required: {:?}", import(required.as_bytes(), None).err().map(|e| e.to_string()));
     Ok(())

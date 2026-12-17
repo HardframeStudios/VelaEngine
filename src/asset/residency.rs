@@ -113,6 +113,9 @@ pub struct Resident {
     pub texture: Texture,
 }
 
+/// Windows of one texture requested beyond the one being uploaded.
+pub const READ_AHEAD: usize = 32;
+
 pub struct Upload {
     pub allocation: Resident,
     pub layout: TextureLayout,
@@ -166,6 +169,20 @@ impl Upload {
                     .checked_sub(first)
                     .and_then(|n| n.checked_add(self.offset))
                     .ok_or(TextureError::InvalidSize)?;
+                // Keep the next windows of this level in flight, so a texture is
+                // not limited to one 64 KiB read per frame.
+                let size = pages.budget.min(64 << 10) & !15;
+                if size != 0 {
+                    let ahead = (pages.budget / size / 4).min(READ_AHEAD);
+                    for start in (relative / size * size + size..range.end - first)
+                        .step_by(size)
+                        .take(ahead)
+                    {
+                        pages
+                            .window(file, first..end, start)
+                            .map_err(|e| TextureError::Read(e.kind()))?;
+                    }
+                }
                 let Some(data) = pages
                     .window(file, first..end, relative)
                     .map_err(|e| TextureError::Read(e.kind()))?
@@ -261,6 +278,26 @@ pub struct Retention {
     pub key: usize,
 }
 
+/// Keys are Arc addresses: one multiply spreads them, SipHash is not needed.
+#[derive(Default, Clone, Copy)]
+pub struct AddressHasher(pub u64);
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_usize(usize::from(b));
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0 ^ n as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(26);
+    }
+}
+pub type Entries = HashMap<usize, Entry, std::hash::BuildHasherDefault<AddressHasher>>;
+
 pub struct ResidencyManager {
     pub device: w::Device,
     pub queue: w::Queue,
@@ -276,7 +313,7 @@ pub struct ResidencyManager {
     /// Worst-ranked unfunded residents are popped first, only on actual admission.
     pub victims: Vec<usize>,
     pub stats: ResourceStats,
-    pub entries: HashMap<usize, Entry>,
+    pub entries: Entries,
     pub order: Vec<usize>,
     #[cfg(feature = "range-streaming")]
     pub refinements: Vec<usize>,
@@ -302,7 +339,7 @@ impl ResidencyManager {
             eviction_limit: 64,
             victims: Vec::with_capacity(64),
             stats: ResourceStats::default(),
-            entries: HashMap::with_capacity(32),
+            entries: Entries::with_capacity_and_hasher(32, Default::default()),
             order: Vec::with_capacity(32),
             #[cfg(feature = "range-streaming")]
             refinements: Vec::with_capacity(32),

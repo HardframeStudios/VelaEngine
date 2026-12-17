@@ -95,8 +95,25 @@ impl Character {
                 probe
             };
             let down = Vec3::NEG_Y * distance;
-            if let Some((_, hit)) = world.sweep_capsule(self.body, down, self.filter)
-                && hit.contact.normal.y >= threshold
+            // A simultaneous steep contact is not grounds to reject a floor.
+            // Still stop the snap at a genuinely earlier blocking surface.
+            let mut first = 1_f32;
+            let mut support = None;
+            world.sweep_capsule_hits(self.body, down, self.filter, |_, hit| {
+                first = first.min(hit.fraction);
+                let y = hit.contact.normal.y;
+                if y > 0.
+                    && y >= threshold
+                    && support.is_none_or(|old: crate::SweepHit| {
+                        (hit.fraction, -y, -hit.contact.depth)
+                            < (old.fraction, -old.contact.normal.y, -old.contact.depth)
+                    })
+                {
+                    support = Some(hit);
+                }
+            });
+            if let Some(hit) = support
+                && (hit.fraction - first) * distance <= self.body.sweep_tolerance()
             {
                 let n = hit.contact.normal;
                 self.body.center.y += down.y * hit.fraction + (self.skin + hit.contact.depth) / n.y;

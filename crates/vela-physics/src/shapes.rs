@@ -252,10 +252,10 @@ impl Aabb {
         let [min, max] = self.swept_limits(d);
         Self::from_min_max(min, max)
     }
+    /// Compare the same closed, rounded endpoints as static BVH packets.
     pub fn overlaps(self, b: Self) -> bool {
-        (self.center - b.center)
-            .abs()
-            .cmple(self.half + b.half)
-            .all()
+        ((self.center - self.half).cmple(b.center + b.half)
+            & (self.center + self.half).cmpge(b.center - b.half))
+        .all()
     }
 }

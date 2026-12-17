@@ -81,6 +81,123 @@ fn packets_and_queries_match_brute_force() {
     }
 }
 #[test]
+fn closed_endpoints_match_for_static_and_moving_boxes() {
+    for (center, half, x, radius, expected) in
+        [(1., 0.1, 1.2, 0.1, true), (1., 1., -1e-8, 0., false)]
+    {
+        let mut world = SpatialWorld::new(vec![block(0, Vec3::X * center, Vec3::splat(half))]);
+        world.dynamic = vec![block(1, Vec3::X * center, Vec3::splat(half))];
+        let q = Aabb {
+            center: Vec3::X * x,
+            half: Vec3::splat(radius),
+        };
+        let mut hits = [false; 2];
+        world.query(q, Filter::default(), |c| hits[c.id as usize] = true);
+        assert_eq!(hits, [expected; 2]);
+        assert_eq!(q.overlaps(world.dynamic[0].shape.bounds()), expected);
+    }
+}
+
+#[test]
+fn a_single_time_ulp_can_span_a_thin_wall() {
+    for (direction, range) in [(Vec3::X, 1e8), (-Vec3::X, 1e8), (Vec3::X, 1e20)] {
+        let body = Capsule {
+            center: Vec3::Y - direction * range,
+            ..capsule()
+        };
+        let wall = block(1, -direction * 2., Vec3::new(0.001, 2., 1.));
+        let world = SpatialWorld::new(vec![wall]);
+        let delta = direction * (2. * range);
+        let hit = world.sweep_capsule(body, delta, Filter::default());
+        assert!(
+            hit.is_some_and(|(_, h)| {
+                (h.fraction - 0.5).abs() <= f32::EPSILON
+                    && h.contact.normal == -direction
+                    && (body.center + delta * h.fraction).dot(direction) <= -2.
+            }),
+            "{hit:?}"
+        );
+        let miss = Capsule {
+            center: body.center + Vec3::new(0., 1.95, 1.3),
+            ..body
+        };
+        assert!(miss.sweep(wall.shape, delta).is_none());
+    }
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn simultaneous_steep_contact_does_not_hide_support() {
+    for floor_id in [0, 1] {
+        let world = SpatialWorld::new(vec![
+            block(floor_id, -Vec3::Y, Vec3::ONE),
+            Collider::new(
+                1 - floor_id,
+                Shape::Sphere(Sphere {
+                    center: Vec3::new(0.8, -0.1, 0.),
+                    radius: 0.5,
+                }),
+            ),
+        ]);
+        let mut player = Character::new(Capsule {
+            center: Vec3::Y,
+            half_segment: 0.5,
+            radius: 0.5,
+        });
+        player.skin = 0.;
+        player.gravity = 0.;
+        player.step(&world, Vec3::ZERO, false, 0.01);
+        assert_eq!(player.ground, Some(Vec3::Y));
+        assert!(player.step(&world, Vec3::ZERO, true, 0.01).y > 0.);
+
+        // The floor within snap distance is not support through a nearer blocker.
+        player.body.center = Vec3::Y * 1.05;
+        player.ground = Some(Vec3::Y);
+        player.vertical_speed = 0.;
+        let mut blocked = world;
+        blocked.colliders[0] = block(floor_id, -Vec3::Y * 1.05, Vec3::ONE);
+        blocked.rebuild();
+        player.step(&blocked, Vec3::ZERO, false, 0.01);
+        assert!(player.ground.is_none());
+    }
+}
+
+#[cfg(feature = "dynamics")]
+#[test]
+fn blocked_link_correction_keeps_only_free_velocity() {
+    use vela_physics::{dynamics::Body, solver::Distance};
+    let world = SpatialWorld::new(vec![block(0, -Vec3::Y, Vec3::splat(1.))]);
+    let ball = Body {
+        sphere: Sphere {
+            center: Vec3::Y * 0.7,
+            radius: 0.2,
+        },
+        velocity: Vec3::ZERO,
+        inverse_mass: 1.,
+        restitution: 0.,
+        friction: 0.,
+    };
+    let mut pin = Body {
+        inverse_mass: 0.,
+        ..ball
+    };
+    pin.sphere.center = Vec3::new(0.25, -1., 0.);
+    let mut bodies = [ball, pin];
+    let link = Distance {
+        a: 0,
+        b: 1,
+        length: 0.,
+    };
+    link.solve(&mut bodies, &world, Filter::default(), 0.01);
+    assert!(bodies[0].sphere.center.y >= 0.2);
+    assert!(
+        bodies[0].velocity.abs_diff_eq(Vec3::X * 25., 1e-4),
+        "{bodies:?}"
+    );
+    assert_eq!(bodies[1].velocity, Vec3::ZERO);
+}
+
+#[test]
 fn continuous_face_edge_corner_and_penetration() {
     let c = capsule();
     let wall = block(1, Vec3::X * 5., Vec3::new(0.005, 2., 1.)).shape;

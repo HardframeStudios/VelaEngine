@@ -12,7 +12,7 @@ impl Distance {
             return;
         };
         let mass = a.inverse_mass + b.inverse_mass;
-        if mass <= 0. || dt <= 0. {
+        if mass <= 0. || dt <= 0. || !dt.is_finite() {
             return;
         }
         let d = b.sphere.center - a.sphere.center;
@@ -21,9 +21,9 @@ impl Distance {
             if body.inverse_mass <= 0. {
                 continue;
             }
-            let start = body.sphere.center;
-            body.move_in(world, correction * (sign * body.inverse_mass), filter);
-            body.velocity += (body.sphere.center - start) / dt;
+            let delta = correction * (sign * body.inverse_mass);
+            let travel = body.move_projected(world, delta, filter);
+            body.velocity += travel / dt;
         }
     }
 }

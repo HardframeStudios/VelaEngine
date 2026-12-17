@@ -220,7 +220,10 @@ impl SpatialWorld {
         for c in &self.dynamic {
             if filter.accepts(c) {
                 let b = c.shape.bounds();
-                if (b.center - b.half).cmple(max).all() && (b.center + b.half).cmpge(min).all() {
+                // Match Packet::set's outward rounding for moving candidates too.
+                if (b.center - b.half).map(f32::next_down).cmple(max).all()
+                    && (b.center + b.half).map(f32::next_up).cmpge(min).all()
+                {
                     visit(c);
                 }
             }

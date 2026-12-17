@@ -15,14 +15,30 @@ impl Body {
     pub fn impulse(&mut self, impulse: Vec3) {
         self.velocity += impulse * self.inverse_mass;
     }
-    pub fn move_in(&mut self, world: &SpatialWorld, mut delta: Vec3, filter: Filter) {
+    pub fn move_in(&mut self, world: &SpatialWorld, delta: Vec3, filter: Filter) {
+        self.move_projected(world, delta, filter);
+    }
+    /// Return only travel that can contribute to a constraint velocity.
+    /// Skin and depenetration are positional, and travel into a contact
+    /// before impact must not reintroduce a blocked velocity afterwards.
+    pub fn move_projected(
+        &mut self,
+        world: &SpatialWorld,
+        mut delta: Vec3,
+        filter: Filter,
+    ) -> Vec3 {
+        let mut travel = Vec3::ZERO;
         for _ in 0..4 {
             let Some((_, hit)) = world.sweep_capsule(self.sphere.into(), delta, filter) else {
+                let before = self.sphere.center;
                 self.sphere.center += delta;
-                return;
+                return travel + (self.sphere.center - before);
             };
             let n = hit.contact.normal;
-            self.sphere.center += delta * hit.fraction + n * (hit.contact.depth + 1e-4);
+            let step = delta * hit.fraction;
+            self.sphere.center += step + n * (hit.contact.depth + 1e-4);
+            travel += step;
+            travel -= n * travel.dot(n).min(0.);
             let respond = |v: Vec3| {
                 let vn = v.dot(n);
                 if vn >= 0. {
@@ -36,6 +52,7 @@ impl Body {
             self.velocity = respond(self.velocity);
             delta = respond(delta) * (1. - hit.fraction);
         }
+        travel
     }
 }
 #[derive(Default)]

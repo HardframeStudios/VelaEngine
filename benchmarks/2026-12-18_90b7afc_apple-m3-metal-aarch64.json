@@ -1,0 +1,49 @@
+{
+  "gameplay": {
+    "expanded": 78,
+    "frames": 90,
+    "nearest_ns": 671.93603515625,
+    "route_ns": 2249.5880126953125,
+    "scalar_ns": 4421.0865478515625,
+    "targets": 4099
+  },
+  "luna": {
+    "bvh_ns": 95.78955078125,
+    "character_ns": 163.11135864257812,
+    "colliders": 4096,
+    "frames": 120,
+    "linear_ns": 6065.1044921875,
+    "particles": 768,
+    "ray_ns": 190.3660888671875,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 3.06729,
+    "simd_ns": 1.809585,
+    "sweep_ns": 128.3721923828125,
+    "wall_ms": 2.56136805
+  },
+  "metadata": {
+    "commit": "90b7afc35e37ae57be18e67218d047e946ee7c75adb74051e54d30edf9b263d4",
+    "commit_short": "90b7afc",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1100,
+        640
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  }
+}

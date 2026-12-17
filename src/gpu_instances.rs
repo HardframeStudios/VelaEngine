@@ -603,6 +603,9 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
     w::DeviceDescriptor {
         label: Some("vela device"),
         required_features: adapter.features() & OPTIONAL_FEATURES,
+        memory_hints: w::MemoryHints::Manual {
+            suballocated_device_memory_block_size: 16 << 20..64 << 20,
+        },
         required_limits: w::Limits {
             max_buffer_size: offered.max_buffer_size,
             #[cfg(all(feature = "texture-buckets", feature = "advanced-lighting"))]

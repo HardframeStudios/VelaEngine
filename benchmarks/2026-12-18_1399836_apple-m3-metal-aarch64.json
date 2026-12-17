@@ -1,0 +1,64 @@
+{
+  "animation_taa": {
+    "frames": 120,
+    "full_ns": 326.58750000000003,
+    "hidden_ns": 7.2834,
+    "joints": 12,
+    "lod_ns": 94.5667,
+    "resolution": [
+      960,
+      540
+    ],
+    "vertices": 4753,
+    "wall_ms": 0.8969857666666666
+  },
+  "luna": {
+    "bvh_ns": 99.8509521484375,
+    "colliders": 4096,
+    "frames": 120,
+    "linear_ns": 6314.1279296875,
+    "particles": 768,
+    "ray_ns": 194.8394775390625,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 2.87104,
+    "simd_ns": 2.0375,
+    "sweep_ns": 126.08843994140624,
+    "wall_ms": 2.773504166666667
+  },
+  "metadata": {
+    "commit": "1399836fee0aa302fb591ea7ce1d3a3f41d26c29b6e13362cfa4fef57c38631c",
+    "commit_short": "1399836",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "optics": {
+    "baseline_ms": 1.3576763916666665,
+    "frames": 120,
+    "lenses": 149,
+    "optics_ms": 2.35125625,
+    "particles": 96000,
+    "photons": 32283,
+    "scalar_us": 1305.4597949999998,
+    "simd_us": 930.933545,
+    "sky": "Schwarzschild binary"
+  }
+}

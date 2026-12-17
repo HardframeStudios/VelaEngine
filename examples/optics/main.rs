@@ -1,4 +1,4 @@
-//! cargo run --release --example optics --features optics
+//! cargo run --release --example optics
 //! B hides the optical bench (`--sky-only`), R switches the exaggerated
 //! Hawking detector (`--no-hawking`), `--time 6` starts six seconds in.
 //! Drag to orbit, scroll to zoom. Tab toggles the dielectric pass; P toggles

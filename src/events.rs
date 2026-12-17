@@ -59,14 +59,14 @@ impl Sensor {
     pub fn update(&mut self, scene: &Scene, interact: bool, events: &mut Events) {
         let actor = self.actor;
         let position = scene.world_matrix(actor).map(|m| Vec3::from(m.translation));
-        let distance = |target, trigger: Trigger| {
+        let inside = |target, trigger: Trigger| {
             let delta = Vec3::from(scene.world_matrix(target)?.translation) - position?;
-            (target != actor && trigger.contains(delta)).then(|| delta.length_squared())
+            (target != actor && trigger.contains(delta)).then_some(delta)
         };
         self.inside.retain(|&target| {
             let keep = scene
                 .get::<Trigger>(target)
-                .is_some_and(|&t| distance(target, t).is_some());
+                .is_some_and(|&t| inside(target, t).is_some());
             if !keep {
                 events.send(GameplayEvent::Exit { actor, target });
             }
@@ -76,18 +76,23 @@ impl Sensor {
         if position.is_none() {
             return;
         }
-        let mut best = (f32::INFINITY, u32::MAX);
+        let mut best = (f64::INFINITY, u32::MAX);
         for (target, &trigger) in scene.iter::<Trigger>() {
-            let Some(d) = distance(target, trigger) else {
+            let Some(delta) = inside(target, trigger) else {
                 continue;
             };
             if !self.inside.contains(&target) {
                 self.inside.push(target);
                 events.send(GameplayEvent::Enter { actor, target });
             }
-            if trigger.interactive && (d, target.slot) < best {
-                best = (d, target.slot);
-                self.focus = Some(target);
+            if trigger.interactive {
+                // Finite f32 offsets can overflow when squared in f32.
+                let [x, y, z] = delta.to_array().map(f64::from);
+                let rank = (x * x + y * y + z * z, target.slot);
+                if rank < best {
+                    best = rank;
+                    self.focus = Some(target);
+                }
             }
         }
         if interact && let Some(target) = self.focus {
@@ -125,39 +130,47 @@ impl Markers<'_> {
         {
             return false;
         }
-        if looping {
-            let span = end - start;
-            if (span / duration).abs() > 1024. {
-                return false;
-            }
-            start = start.rem_euclid(duration);
-            end = start + span;
-            if !end.is_finite() {
-                return false;
-            }
-        } else {
+        // Move markers into the playheads' time domain. Reconstructing the
+        // endpoint as start + (end - start) can skip an exact reverse hit.
+        let (first_cycle, extra_cycles) = if !looping {
             start = start.clamp(0., duration);
             end = end.clamp(0., duration);
-        }
-        let last = if looping {
-            (end / duration).floor() as i32
+            (0., 0)
+        } else if start.min(end) >= 0. && start.max(end) < duration {
+            (0., 0)
         } else {
-            0
+            if ((end - start) / duration).abs() > 1024. {
+                return false;
+            }
+            // A rounded seam can divide back to just below its cycle number.
+            // Compare with the same boundary used to place the markers.
+            let cycle = |time: f64| {
+                let nearest = (time / duration).round();
+                if nearest * duration > time {
+                    nearest - 1.
+                } else {
+                    nearest
+                }
+            };
+            let first = cycle(start.min(end));
+            let last = cycle(start.max(end));
+            (first, (last - first) as u32)
         };
+        let bases = (0..=extra_cycles).map(|offset| (first_cycle + f64::from(offset)) * duration);
         let mut send = |marker| events.send(GameplayEvent::Animation { actor, marker });
         if start < end {
-            for cycle in 0..=last {
+            for base in bases {
                 for &(t, id) in self.0 {
-                    let at = t + cycle as f64 * duration;
+                    let at = base + t;
                     if start < at && at <= end {
                         send(id);
                     }
                 }
             }
         } else if start > end {
-            for cycle in (last..=0).rev() {
+            for base in bases.rev() {
                 for &(t, id) in self.0.iter().rev() {
-                    let at = t + cycle as f64 * duration;
+                    let at = base + t;
                     if end <= at && at < start {
                         send(id);
                     }

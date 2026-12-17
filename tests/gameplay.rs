@@ -119,6 +119,85 @@ fn prefab_is_portable_and_rejects_invalid_data_before_spawning() -> anyhow::Resu
 }
 
 #[test]
+fn edited_anchor_survives_serialization_and_rebasing() -> anyhow::Result<()> {
+    let mut source = Scene::new();
+    source.origin = [100., 0., 0.];
+    let exact = 101. + 1e-9;
+    let root = source.spawn_at_world("anchor", [exact, 0., 0.]).id();
+    let mut doc = Prefab::capture(&source, Some(root))?;
+    assert_eq!(doc.nodes[0].local.position.x, 1.);
+    doc.nodes[0].local.position.x = 2.;
+    let mut destination = Scene::new();
+    destination.origin = [99., 0., 0.];
+    let instance = doc.instantiate(&mut destination, None)?[0];
+    assert_eq!(destination.node(instance)?.local.position.x, 3.);
+    assert_eq!(destination.world_pos(instance), Some([exact + 1., 0., 0.]));
+    let restored = Prefab::decode(&doc.encode()?)?.level()?;
+    let id = restored
+        .get_object_by_name("anchor")
+        .ok_or(Error::Invalid)?;
+    assert_eq!(restored.node(id)?.local.position.x, 2.);
+    assert_eq!(restored.world_pos(id), destination.world_pos(instance));
+    Ok(())
+}
+
+#[test]
+fn interaction_ranks_distances_beyond_f32_square_range() {
+    let mut scene = Scene::new();
+    let actor = scene.spawn("actor");
+    let volume = Trigger {
+        half: Vec3::splat(4e19),
+        interactive: true,
+    };
+    scene.add("far").at(3e19, 0., 0.).with(volume);
+    let target = scene.add("near").at(2e19, 0., 0.).with(volume).id();
+    scene.update_world();
+    let mut sensor = Sensor::new(actor);
+    let mut events = Events::default();
+    sensor.update(&scene, true, &mut events);
+    assert_eq!(sensor.focus, Some(target));
+    assert_eq!(
+        events.pending.last(),
+        Some(&GameplayEvent::Interact { actor, target })
+    );
+}
+
+#[test]
+fn looping_markers_include_exact_arrivals_only_once() {
+    let actor = Scene::new().spawn("actor");
+    let track = Markers(&[(0.2, 7)]);
+    let mut events = Events::default();
+    for (range, hit) in [
+        ([0.9, 0.2], true),
+        ([0.2, 0.], false),
+        ([0., 0.2], true),
+        ([0.2, 0.9], false),
+        ([0.9, 0.2_f64.next_up()], false),
+    ] {
+        assert!(track.emit(actor, range, 1., true, &mut events));
+        let expected = hit.then_some(GameplayEvent::Animation { actor, marker: 7 });
+        assert_eq!(events.pending, expected.as_slice(), "{range:?}");
+        events.pending.clear();
+    }
+    let track = Markers(&[(0., 0), (0.2, 7)]);
+    assert!(track.emit(actor, [1.2, -0.8], 1., true, &mut events));
+    assert_eq!(
+        events.pending,
+        [0, 7, 0, 7].map(|marker| GameplayEvent::Animation { actor, marker })
+    );
+    events.pending.clear();
+    let seam = 3. * 0.7;
+    let track = Markers(&[(0., 0)]);
+    for range in [[2., seam], [seam, 2.1], [2.1, seam], [seam, 2.]] {
+        assert!(track.emit(actor, range, 0.7, true, &mut events));
+    }
+    assert_eq!(
+        events.pending,
+        [GameplayEvent::Animation { actor, marker: 0 }; 2]
+    );
+}
+
+#[test]
 fn trigger_reuse_and_bidirectional_animation_edges() -> anyhow::Result<()> {
     let mut scene = Scene::new();
     let actor = scene.spawn("actor");
@@ -239,6 +318,69 @@ fn route_avoids_expensive_cells_and_closed_corners() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn steering_checks_post_collision_position() -> anyhow::Result<()> {
+    let mut grid = NavGrid::new([3, 2], 1.).ok_or(Error::Invalid)?;
+    grid.set([1, 1], 0);
+    let mut route = Route::default();
+    let mut search = Pathfinder::new(&grid);
+    assert_eq!(search.find(&grid, [2, 0], [2, 1], &mut route), Some(10));
+    for cell in [[0, 1], [1, 1], [1, 0]] {
+        assert_eq!(route.steer(&grid, grid.center(cell), 2.), Steering::Blocked);
+    }
+    assert_eq!(route.steer(&grid, Vec2::NEG_X, 2.), Steering::Blocked);
+    assert_eq!(route.next, 1);
+    assert_eq!(
+        route.steer(&grid, grid.center([2, 0]), 2.),
+        Steering::Move(Vec2::Y)
+    );
+    grid.set([1, 1], 1);
+    assert_eq!(
+        route.steer(&grid, grid.center([1, 0]), 2.),
+        Steering::Move(Vec2::ONE)
+    );
+    Ok(())
+}
+
+#[test]
+fn pointer_release_before_repress_preserves_capture() {
+    let mut ui = Ui::default();
+    let mut actions = Actions::default();
+    let click = Control::Mouse(0);
+    actions.bind(1, click);
+    let buttons = [button("A", 1), button("B", 2)];
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), row(&buttons))
+    };
+    actions.cursor = Some(Vec2::new(10., 10.));
+    actions.feed(click, 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(1));
+    actions.end_frame();
+    actions.cursor = Some(Vec2::new(60., 10.));
+    actions.feed(click, 0.);
+    actions.feed(click, 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(2));
+    actions.end_frame();
+    actions.feed(click, 0.);
+    assert_eq!(update(&mut ui, &actions), Some(2));
+    assert_eq!(ui.capture, None);
+    actions.end_frame();
+    // A complete click, then another press, all before one UI update.
+    actions.feed(click, 1.);
+    actions.feed(click, 0.);
+    actions.cursor = Some(Vec2::new(10., 10.));
+    actions.feed(click, 1.);
+    assert_eq!(update(&mut ui, &actions), Some(2));
+    assert_eq!(ui.capture, Some(1));
+    actions.cancel();
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, None);
+    actions.end_frame();
+    assert!(actions.ui_input(1, 2, 3, 4).transitions.is_empty());
 }
 
 #[test]

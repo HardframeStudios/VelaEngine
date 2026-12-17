@@ -30,6 +30,14 @@ pub struct Node {
     pub key: Option<MeshKey>,
     pub props: Option<Props>,
 }
+impl Node {
+    /// Local edits are relative to the prefab origin, not the destination scene.
+    /// Keep the anchor's sub-f32 remainder on each axis.
+    pub fn resolved_anchor(&self, origin: [f64; 3]) -> Option<WorldPos> {
+        self.anchor
+            .map(|wp| wp.with_local(self.local.position, origin))
+    }
+}
 #[derive(Clone, Default)]
 pub struct Prefab {
     pub background: Vec3,
@@ -120,8 +128,8 @@ impl Prefab {
                 || n.camera.is_some_and(|c| c.projection_matrix(1.).is_err())
                 || n.trigger
                     .is_some_and(|t| !t.half.is_finite() || t.half.min_element() < 0.)
-                || n.anchor.is_some_and(|wp| {
-                    n.parent.is_some() || !wp.relative_to(self.origin).is_finite()
+                || n.resolved_anchor(self.origin).is_some_and(|wp| {
+                    n.parent.is_some() || wp.relative_to(self.origin) != n.local.position
                 })
             {
                 return Err(Error::Invalid);
@@ -141,7 +149,7 @@ impl Prefab {
             scene.node(id)?;
         }
         for n in &self.nodes {
-            if let Some(wp) = n.anchor {
+            if let Some(wp) = n.resolved_anchor(self.origin) {
                 if parent.is_some() {
                     return Err(SceneError::ParentedAnchor.into());
                 }
@@ -168,7 +176,7 @@ impl Prefab {
             };
             *scene.transform_mut(id)? = n.local;
             scene.set_visible(id, n.visible)?;
-            if let Some(wp) = n.anchor {
+            if let Some(wp) = n.resolved_anchor(self.origin) {
                 scene.insert(id, wp)?;
             }
             if let Some(camera) = n.camera {
@@ -246,7 +254,7 @@ impl Prefab {
             {
                 out.extend(f.to_le_bytes());
             }
-            if let Some(wp) = n.anchor {
+            if let Some(wp) = n.resolved_anchor(self.origin) {
                 for f in wp.0 {
                     out.extend(f.to_le_bytes());
                 }

@@ -1,5 +1,7 @@
 //! Per-player actions. Feed events as they arrive, read actions in the simulation,
 //! then call `end_frame` once after all consumers (not once per fixed substep).
+#[cfg(feature = "ui")]
+use crate::ui::PointerTransition;
 use glam::Vec2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,11 +62,16 @@ pub struct Action<A> {
     pub id: A,
     pub bindings: Vec<Binding>,
     pub state: State,
+    #[cfg(feature = "ui")]
+    pub transitions: Vec<PointerTransition>,
 }
 impl<A> Action<A> {
     /// Strongest positive and negative sources cancel. Two equivalent
     /// devices held together never double the requested speed.
     pub fn refresh(&mut self) {
+        self.refresh_at(None);
+    }
+    pub fn refresh_at(&mut self, _cursor: Option<Vec2>) {
         let (mut lo, mut hi) = (0_f32, 0_f32);
         for b in &self.bindings {
             let v = b.value();
@@ -73,8 +80,22 @@ impl<A> Action<A> {
         }
         let was = self.state.down();
         self.state.value = lo + hi;
-        self.state.pressed |= !was && self.state.down();
-        self.state.released |= was && !self.state.down();
+        if was == self.state.down() {
+            return;
+        }
+        self.state.pressed |= !was;
+        self.state.released |= was;
+        #[cfg(feature = "ui")]
+        {
+            let point = _cursor.map(|p| p.to_array());
+            self.transitions.push(if was {
+                self.state.released_at = _cursor;
+                PointerTransition::Release(point)
+            } else {
+                self.state.pressed_at = _cursor;
+                PointerTransition::Press(point)
+            });
+        }
     }
 }
 
@@ -114,12 +135,14 @@ impl<A: Copy + Eq> Actions<A> {
                 id,
                 bindings: Vec::with_capacity(3),
                 state: State::default(),
+                #[cfg(feature = "ui")]
+                transitions: Vec::with_capacity(2),
             }),
         };
         if let Some(b) = action.bindings.iter_mut().find(|b| b.control == control) {
             b.scale = scale;
             b.dead_zone = dead_zone;
-            action.refresh();
+            action.refresh_at(self.cursor);
         } else {
             action.bindings.push(Binding {
                 control,
@@ -134,7 +157,7 @@ impl<A: Copy + Eq> Actions<A> {
         let control = control.into();
         if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
             a.bindings.retain(|b| b.control != control);
-            a.refresh();
+            a.refresh_at(self.cursor);
         }
         self
     }
@@ -142,7 +165,7 @@ impl<A: Copy + Eq> Actions<A> {
     pub fn remap(&mut self, id: A, control: impl Into<Control>) -> &mut Self {
         if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
             a.bindings.clear();
-            a.refresh();
+            a.refresh_at(self.cursor);
         }
         self.bind(id, control)
     }
@@ -158,10 +181,12 @@ impl<A: Copy + Eq> Actions<A> {
     }
     /// Map the menu's four actions once per frame. Focus loss cancels capture.
     #[cfg(feature = "ui")]
-    pub fn ui_input(&self, pointer: A, previous: A, next: A, accept: A) -> crate::ui::UiInput {
-        let click = self.state(pointer);
+    pub fn ui_input(&self, pointer: A, previous: A, next: A, accept: A) -> crate::ui::UiInput<'_> {
+        let action = self.actions.iter().find(|a| a.id == pointer);
+        let click = action.map(|a| a.state).unwrap_or_default();
         crate::ui::UiInput {
             pointer: self.cursor.map(|p| p.to_array()),
+            transitions: action.map_or(&[], |a| &a.transitions),
             pressed: click.pressed,
             released: click.released,
             pressed_at: click.pressed_at.map(|p| p.to_array()),
@@ -183,17 +208,7 @@ impl<A: Copy + Eq> Actions<A> {
                 } else {
                     value
                 };
-                #[cfg(feature = "ui")]
-                let down = a.state.down();
-                a.refresh();
-                #[cfg(feature = "ui")]
-                if down != a.state.down() {
-                    if down {
-                        a.state.released_at = self.cursor;
-                    } else {
-                        a.state.pressed_at = self.cursor;
-                    }
-                }
+                a.refresh_at(self.cursor);
             }
         }
     }
@@ -205,7 +220,7 @@ impl<A: Copy + Eq> Actions<A> {
                     b.raw = 0.;
                 }
             }
-            a.refresh();
+            a.refresh_at(self.cursor);
         }
     }
     /// Focus loss cancels gestures; don't turn it into a click on release.
@@ -217,6 +232,8 @@ impl<A: Copy + Eq> Actions<A> {
                 b.raw = 0.;
             }
             a.state = State::default();
+            #[cfg(feature = "ui")]
+            a.transitions.clear();
         }
     }
     pub fn end_frame(&mut self) {
@@ -228,6 +245,8 @@ impl<A: Copy + Eq> Actions<A> {
                 }
             }
             a.refresh();
+            #[cfg(feature = "ui")]
+            a.transitions.clear();
             a.state = State {
                 value: a.state.value,
                 ..State::default()

@@ -190,24 +190,27 @@ pub enum Steering {
 }
 impl Route {
     /// Request at most one straight segment, not a shortcut through a corner.
-    /// Feed the actual post-collision position back on the next tick.
+    /// Feed the actual post-collision position back on the next tick. Replan
+    /// if displacement puts the next waypoint more than one grid step away.
     pub fn steer(&mut self, grid: &NavGrid, position: Vec2, distance: f32) -> Steering {
         if self.cells.is_empty() {
             return Steering::Idle;
         }
-        if !position.is_finite() || !distance.is_finite() || distance < 0. {
+        let Some([x, y]) = grid.cell(position) else {
+            return Steering::Blocked;
+        };
+        if self.next == 0 || !distance.is_finite() || distance < 0. || !grid.open([x, y]) {
             return Steering::Blocked;
         }
         while let Some(&cell) = self.cells.get(self.next) {
-            let Some([x, y]) = self
-                .next
-                .checked_sub(1)
-                .and_then(|i| self.cells.get(i))
-                .copied()
-            else {
-                return Steering::Blocked;
-            };
-            if !grid.open(cell) || !grid.open([x, cell[1]]) || !grid.open([cell[0], y]) {
+            let [tx, ty] = cell;
+            // A one-step segment can touch only its endpoints and, for a
+            // diagonal, the two adjoining cells. Match A*'s corner rule.
+            if x.abs_diff(tx) > 1
+                || y.abs_diff(ty) > 1
+                || !grid.open(cell)
+                || (x != tx && y != ty && (!grid.open([x, ty]) || !grid.open([tx, y])))
+            {
                 return Steering::Blocked;
             }
             let delta = grid.center(cell) - position;

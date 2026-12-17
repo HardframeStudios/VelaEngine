@@ -153,9 +153,17 @@ impl<'a, M> Element<'a, M> {
     }
 }
 
+/// Cursor location at the time of each edge; `None` means outside the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointerTransition {
+    Press(Option<Point>),
+    Release(Option<Point>),
+}
 #[derive(Clone, Copy, Default, Debug)]
-pub struct UiInput {
+pub struct UiInput<'a> {
     pub pointer: Option<Point>,
+    /// Ordered edges take precedence over the single-tap fields below.
+    pub transitions: &'a [PointerTransition],
     pub pressed: bool,
     pub released: bool,
     /// Optional edge locations. If absent, the current pointer is used.
@@ -204,7 +212,8 @@ impl<M> Default for Ui<M> {
     }
 }
 impl<M: Copy + Eq> Ui<M> {
-    pub fn update(&mut self, origin: Point, input: UiInput, root: Element<'_, M>) -> Option<M> {
+    /// Return the first completed click, replaying later edges for focus and capture.
+    pub fn update(&mut self, origin: Point, input: UiInput<'_>, root: Element<'_, M>) -> Option<M> {
         self.buttons.clear();
         root.visit(origin, false, &mut |node, r, disabled| {
             if !disabled && let Content::Button(_, id) = node.content {
@@ -234,13 +243,34 @@ impl<M: Copy + Eq> Ui<M> {
         if input.cancel {
             return None;
         }
-        if input.pressed {
-            self.capture = hit(input.pressed_at.or(input.pointer));
-            self.focus = self.capture.or(self.focus);
+        let mut activated = None;
+        let mut released = false;
+        let mut replay = |edge| match edge {
+            PointerTransition::Press(point) => {
+                self.capture = hit(point);
+                self.focus = self.capture.or(self.focus);
+            }
+            PointerTransition::Release(point) => {
+                released = true;
+                let target = hit(point);
+                let click = self.capture.take().filter(|id| Some(*id) == target);
+                activated = activated.or(click);
+            }
+        };
+        if input.transitions.is_empty() {
+            if input.pressed {
+                replay(PointerTransition::Press(input.pressed_at.or(input.pointer)));
+            }
+            if input.released {
+                replay(PointerTransition::Release(
+                    input.released_at.or(input.pointer),
+                ));
+            }
+        } else {
+            input.transitions.iter().copied().for_each(replay);
         }
-        if input.released {
-            let released = hit(input.released_at.or(input.pointer));
-            return self.capture.take().filter(|id| Some(*id) == released);
+        if released {
+            return activated;
         }
         self.focus
             .filter(|_| input.accept && self.capture.is_none())
@@ -249,7 +279,7 @@ impl<M: Copy + Eq> Ui<M> {
         &mut self,
         painter: &mut impl Painter,
         origin: Point,
-        input: UiInput,
+        input: UiInput<'_>,
         root: Element<'_, M>,
     ) -> Option<M> {
         let message = self.update(origin, input, root);

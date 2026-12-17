@@ -74,6 +74,8 @@ impl Bounds {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum GeometryError {
     Empty,
+    /// Finish mesh preprocessing before binding a live GPU skin.
+    Deformable,
     InvalidVertex,
     IncompleteTriangle,
     IndexOutOfRange,
@@ -105,7 +107,7 @@ pub struct VertexAttributes {
 pub struct Data {
     /// Vertex positions and normals may change without a transform edit.
     #[cfg(feature = "gpu-skinning")]
-    pub deformable: bool,
+    pub pose_bounds: Option<Box<std::sync::RwLock<Bounds>>>,
     pub vertices: Arc<[Vertex]>,
     pub indices: Arc<[u32]>,
     pub bounds: Bounds,
@@ -121,7 +123,7 @@ impl Geometry {
     pub fn deformable(&self) -> bool {
         #[cfg(feature = "gpu-skinning")]
         {
-            self.0.deformable
+            self.0.pose_bounds.is_some()
         }
         #[cfg(not(feature = "gpu-skinning"))]
         {
@@ -176,7 +178,7 @@ impl Geometry {
         }
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
             bounds: Bounds::from_min_max(min, max),
@@ -185,6 +187,9 @@ impl Geometry {
         })))
     }
     pub fn with_uvs(&self, uvs: Vec<[f32; 2]>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
         if uvs.len() != self.0.vertices.len()
             || uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite())
         {
@@ -194,7 +199,7 @@ impl Geometry {
         attrs.uvs = Some(Arc::from(uvs));
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -203,6 +208,9 @@ impl Geometry {
         })))
     }
     pub fn with_colors(&self, colors: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
         if colors.len() != self.0.vertices.len()
             || colors.iter().any(|c| c.iter().any(|x| !x.is_finite()))
         {
@@ -212,7 +220,7 @@ impl Geometry {
         attrs.colors = Some(Arc::from(colors));
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -221,6 +229,9 @@ impl Geometry {
         })))
     }
     pub fn with_tangents(&self, tangents: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
         if tangents.len() != self.0.vertices.len()
             || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite()))
         {
@@ -230,7 +241,7 @@ impl Geometry {
         attrs.tangents = Some(Arc::from(tangents));
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -257,6 +268,10 @@ impl Geometry {
         &self.0.indices
     }
     pub fn bounds(&self) -> Bounds {
+        #[cfg(feature = "gpu-skinning")]
+        if let Some(b) = &self.0.pose_bounds {
+            return *b.read().unwrap_or_else(|e| e.into_inner());
+        }
         self.0.bounds
     }
     /// The clusters of a geometry built by [`Geometry::clustered`] or [`Geometry::virtualized`].
@@ -269,6 +284,10 @@ impl Geometry {
     }
     /// Tight EPOS-14 + Ritter object-space bounding sphere of this geometry.
     pub fn bounding_sphere(&self) -> crate::simd::BoundingSphere {
+        if self.deformable() {
+            let b = self.bounds();
+            return crate::simd::BoundingSphere::new(b.center, b.half_size.length());
+        }
         let mut pts = Vec::with_capacity(self.0.vertices.len().min(4096));
         let stride = (self.0.vertices.len() / 4096).max(1);
         for v in self.0.vertices.iter().step_by(stride) {

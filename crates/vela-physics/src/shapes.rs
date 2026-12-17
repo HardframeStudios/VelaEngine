@@ -1,5 +1,7 @@
 //! Allocation-free overlaps and continuous kinematic collision queries.
-use crate::Pose;
+pub trait JointTransforms {
+    fn joint_matrix(&self, joint: usize) -> Option<Mat4>;
+}
 use glam::{Mat4, Vec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -126,8 +128,8 @@ impl Aabb {
             half: extent.truncate(),
         }
     }
-    pub fn attached(self, pose: &Pose, joint: usize, model: Mat4) -> Option<Self> {
-        Some(self.transformed(model * *pose.world.get(joint)?))
+    pub fn attached(self, pose: &impl JointTransforms, joint: usize, model: Mat4) -> Option<Self> {
+        Some(self.transformed(model * pose.joint_matrix(joint)?))
     }
     pub fn contact(self, obstacle: Self) -> Option<Contact> {
         let delta = self.center - obstacle.center;
@@ -172,5 +174,75 @@ impl Sphere {
             center: obstacle.center + nearest,
             radius: 0.,
         })
+    }
+}
+
+/// Vertical line segment swept by a sphere; `half_segment` excludes both caps.
+#[derive(Clone, Copy, Debug)]
+pub struct Capsule {
+    pub center: Vec3,
+    pub half_segment: f32,
+    pub radius: f32,
+}
+impl Capsule {
+    pub fn valid(self) -> bool {
+        self.center.is_finite()
+            && self.half_segment.is_finite()
+            && self.half_segment >= 0.
+            && self.radius.is_finite()
+            && self.radius > 0.
+    }
+    pub fn bounds(self) -> Aabb {
+        Aabb {
+            center: self.center,
+            half: Vec3::splat(self.radius) + Vec3::Y * self.half_segment,
+        }
+    }
+}
+impl From<Sphere> for Capsule {
+    fn from(s: Sphere) -> Self {
+        Self {
+            center: s.center,
+            half_segment: 0.,
+            radius: s.radius,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    Box(Aabb),
+    Sphere(Sphere),
+    Capsule(Capsule),
+    Triangle([Vec3; 3]),
+}
+impl Shape {
+    pub fn bounds(self) -> Aabb {
+        match self {
+            Self::Box(b) => b,
+            Self::Sphere(s) => Capsule::from(s).bounds(),
+            Self::Capsule(c) => c.bounds(),
+            Self::Triangle([a, b, c]) => Aabb::from_min_max(a.min(b).min(c), a.max(b).max(c)),
+        }
+    }
+}
+impl Aabb {
+    pub fn from_min_max(min: Vec3, max: Vec3) -> Self {
+        let center = min * 0.5 + max * 0.5;
+        Self {
+            center,
+            half: (max - center).max(center - min),
+        }
+    }
+    pub fn swept(self, d: Vec3) -> Self {
+        Self {
+            center: self.center + d * 0.5,
+            half: self.half + d.abs() * 0.5,
+        }
+    }
+    pub fn overlaps(self, b: Self) -> bool {
+        (self.center - b.center)
+            .abs()
+            .cmple(self.half + b.half)
+            .all()
     }
 }

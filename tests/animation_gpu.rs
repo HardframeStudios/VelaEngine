@@ -111,3 +111,54 @@ fn compute_matches_cpu_across_pool_growth() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "morph-targets")]
+#[test]
+fn automatic_envelope_includes_signed_morphs_before_skinning() -> Result<()> {
+    let g = Geometry::box_geometry(1., 2., 3.)?;
+    let n = g.vertices().len();
+    let influences = vec![
+        Influence {
+            joints: [0, 1, 0, 0],
+            weights: [0.4, 0.6, 0., 0.]
+        };
+        n
+    ];
+    let morph = MorphTargets {
+        vertices: n,
+        deltas: g
+            .vertices()
+            .iter()
+            .map(|v| SurfacePoint {
+                position: Vec3::from(v.position) * 2.,
+                normal: Vec3::ZERO,
+            })
+            .collect(),
+    };
+    let b = SkinBounds::new(&SkinSource {
+        geometry: &g,
+        bounds: g.bounds(),
+        influences: &influences,
+        bones: 2,
+        morphs: Some(&morph),
+    })?;
+    let bones = [
+        Mat4::from_translation(Vec3::X * 12.),
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(-2., 1., 0.4),
+            Quat::from_rotation_z(1.3),
+            Vec3::Z * 6.,
+        ),
+    ];
+    assert!(b.evaluate(&[], &[0.]).is_err());
+    assert!(b.evaluate(&bones, &[f32::NAN]).is_err());
+    for w in [-1.5, 0., 2.] {
+        let bounds = b.evaluate(&bones, &[w])?;
+        for (v, d) in g.vertices().iter().zip(&morph.deltas) {
+            let p = Vec3::from(v.position) + d.position * w;
+            let actual = bones[0].transform_point3(p) * 0.4 + bones[1].transform_point3(p) * 0.6;
+            assert!((actual - bounds.center).abs().cmple(bounds.half_size).all());
+        }
+    }
+    Ok(())
+}

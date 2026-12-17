@@ -1,0 +1,66 @@
+#version 450
+#ifndef ENTRY_spark
+layout(std140,set=0,binding=0) uniform Frame {
+    mat4 clip;
+    vec4 origin_dt;
+    vec4 spread_life;
+    vec4 wind_speed;
+    vec4 color_radius;
+    vec4 settings; // gravity, width/height, capacity, emitting
+} frame;
+#endif
+#ifdef ENTRY_simulate
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+struct Particle { vec4 pos_age; vec4 velocity_seed; };
+layout(std430,set=0,binding=1) buffer Particles {Particle states[];};
+float random01(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du; x ^= x >> 15u; x *= 0x846ca68bu; x ^= x >> 16u;
+    return float(x >> 8u) / 16777216.0;
+}
+void main(){
+    uint i = gl_GlobalInvocationID.x;
+    if(i >= uint(frame.settings.z)) return;
+    Particle p = states[i];
+    float dt = frame.origin_dt.w;
+    float life = frame.spread_life.w;
+    bool fresh = p.velocity_seed.w == 0.0;
+    if(!fresh && dt == 0.0) return;
+    if(fresh || p.pos_age.w >= life){
+        uint seed = i * 13u + uint(p.velocity_seed.w) * 7919u;
+        vec3 r = 2.0 * vec3(random01(seed+1u),random01(seed+2u),random01(seed+3u))-1.0;
+        p.pos_age = vec4(frame.origin_dt.xyz + frame.spread_life.xyz*r, 0.0);
+        vec3 v = vec3(random01(seed+4u),random01(seed+5u),random01(seed+6u))*2.0-1.0;
+        p.velocity_seed = vec4(frame.wind_speed.xyz + v*frame.wind_speed.w, 1.0+mod(p.velocity_seed.w,65535.0));
+        if(fresh || p.velocity_seed.w == 1.0) dt = random01(seed+7u)*life;
+        if(frame.settings.w == 0.0){ p.pos_age.w = life; p.velocity_seed.w = 0.0; dt = 0.0; }
+    }
+    p.pos_age.xyz += p.velocity_seed.xyz*dt;
+    p.pos_age.y += 0.5*frame.settings.x*dt*dt;
+    p.velocity_seed.y += frame.settings.x*dt;
+    p.pos_age.w += dt;
+    states[i] = p;
+}
+#endif
+#ifdef ENTRY_billboard
+layout(location=0) in vec4 pos_age;
+layout(location=0) out vec2 uv;
+layout(location=1) out vec3 tint;
+void main(){
+    vec2 corner = vec2(float(gl_VertexIndex & 1),float((gl_VertexIndex >> 1) & 1))*2.0-1.0;
+    float age = clamp(pos_age.w/frame.spread_life.w,0.0,1.0);
+    float fade = (1.0-age)*smoothstep(0.0,0.06,age);
+    gl_Position = frame.clip*vec4(pos_age.xyz,1.0);
+    gl_Position.xy += corner*vec2(1.0/frame.settings.y,1.0)*frame.color_radius.w*(0.5+fade);
+    tint = frame.color_radius.rgb*fade;
+    uv = corner;
+}
+#endif
+#ifdef ENTRY_spark
+layout(location=0) in vec2 uv;
+layout(location=1) in vec3 tint;
+layout(location=0) out vec4 color;
+void main(){
+    float r2 = dot(uv,uv);
+    color = vec4(tint*(exp(-32.0*r2)+0.09*exp(-4.0*r2)),0.0);
+}
+#endif

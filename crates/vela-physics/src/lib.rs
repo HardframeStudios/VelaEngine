@@ -1,0 +1,23 @@
+//! Y-up, world-space queries. No renderer, animation, or global simulation clock.
+pub mod shapes;
+pub use shapes::*;
+#[cfg(feature = "spatial")]
+pub mod broadphase;
+#[cfg(feature = "spatial")]
+pub use broadphase::*;
+#[cfg(feature = "spatial")]
+pub mod narrowphase;
+#[cfg(feature = "spatial")]
+pub mod raycast;
+#[cfg(feature = "spatial")]
+pub use raycast::*;
+#[cfg(feature = "character")]
+pub mod character;
+#[cfg(feature = "spatial")]
+pub mod sweep;
+#[cfg(feature = "character")]
+pub use character::*;
+#[cfg(feature = "dynamics")]
+pub mod dynamics;
+#[cfg(feature = "dynamics")]
+pub mod solver;

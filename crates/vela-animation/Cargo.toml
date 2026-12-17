@@ -8,12 +8,15 @@ publish = false
 default = ["simd"]
 simd = []
 blending = []
+root-motion = ["blending"]
+state-machine = ["blending"]
 skinning = []
 morph-targets = []
-collision = []
+collision = ["dep:vela-physics"]
 archive = ["skinning", "morph-targets"]
 
 [dependencies]
+vela-physics = { path = "../vela-physics", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 
 [lints]

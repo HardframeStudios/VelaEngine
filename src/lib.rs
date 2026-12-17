@@ -7,8 +7,12 @@ pub use glam;
 pub use vela_animation as animation;
 #[cfg(feature = "transmission")]
 pub use vela_optics as optics;
+#[cfg(feature = "gpu-particles")]
+pub use vela_particles as particles;
 #[cfg(feature = "collision")]
 pub mod collision;
+#[cfg(feature = "collision")]
+pub use vela_physics as physics;
 pub use vela_shader;
 #[cfg(feature = "textures")]
 pub use vela_texture as texture;

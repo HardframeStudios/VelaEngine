@@ -2110,6 +2110,8 @@ dependencies = [
  "vela-devtools",
  "vela-lighting",
  "vela-optics",
+ "vela-particles",
+ "vela-physics",
  "vela-post",
  "vela-shader",
  "vela-texture",
@@ -2122,6 +2124,7 @@ name = "vela-animation"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "vela-physics",
 ]
 
 [[package]]
@@ -2178,6 +2181,22 @@ dependencies = [
  "glam",
  "vela-shader",
  "wgpu",
+]
+
+[[package]]
+name = "vela-particles"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "vela-shader",
+ "wgpu",
+]
+
+[[package]]
+name = "vela-physics"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]

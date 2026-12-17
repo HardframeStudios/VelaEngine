@@ -132,7 +132,7 @@ impl<'a> Reader<'a> {
         c.source_triangles = Some(source);
         Ok(Geometry(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices,
             indices,
             attributes,

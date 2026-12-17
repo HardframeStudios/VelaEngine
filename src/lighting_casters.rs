@@ -137,6 +137,7 @@ impl CasterList {
         // polarities whenever either cut can touch the scissor. Never crop
         // persistent pages or rely on source bounds for virtualized cuts.
         if let Some(volume) = lod.receivers
+            && !kind.deformable // the source box need not contain the current pose
             && draws.first.indices().len() >= 3 * 512
             && draws.first.dag().is_none()
         {

@@ -9,6 +9,14 @@ pub use track::*;
 pub mod mixer;
 #[cfg(feature = "blending")]
 pub use mixer::*;
+#[cfg(feature = "root-motion")]
+pub mod motion;
+#[cfg(feature = "root-motion")]
+pub use motion::*;
+#[cfg(feature = "state-machine")]
+pub mod state;
+#[cfg(feature = "state-machine")]
+pub use state::*;
 #[cfg(any(feature = "skinning", feature = "morph-targets"))]
 pub mod deform;
 #[cfg(any(feature = "skinning", feature = "morph-targets"))]
@@ -16,7 +24,13 @@ pub use deform::*;
 #[cfg(feature = "archive")]
 pub mod archive;
 #[cfg(feature = "collision")]
-pub mod collision;
+pub use vela_physics as collision;
+#[cfg(feature = "collision")]
+impl vela_physics::JointTransforms for Pose {
+    fn joint_matrix(&self, joint: usize) -> Option<Mat4> {
+        self.world.get(joint).copied()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimationError {
@@ -180,6 +194,19 @@ impl AnimationClip {
     pub fn sample(&self, seconds: f32, pose: &mut Pose) -> Result<()> {
         self.sample_local(seconds, pose)?;
         pose.compose();
+        Ok(())
+    }
+}
+
+/// External IK/ragdoll adapters read the composed pose and write local TRS.
+/// Bind joint indices once; the host owns simulation and actor transforms.
+pub trait PoseSolver {
+    fn solve(&mut self, pose: &mut Pose, actor_world: Mat4, dt: f32) -> Result<()>;
+}
+impl Pose {
+    pub fn solve(&mut self, solver: &mut dyn PoseSolver, actor_world: Mat4, dt: f32) -> Result<()> {
+        solver.solve(self, actor_world, dt)?;
+        self.compose();
         Ok(())
     }
 }

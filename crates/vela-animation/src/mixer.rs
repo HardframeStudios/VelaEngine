@@ -35,6 +35,8 @@ impl AnimationLod {
 /// Like VibeEngine's Apathy PoseAnimator, a fade starts at the last displayed
 /// pose. Interrupting a fade neither pops nor creates another player.
 pub struct AnimationMixer {
+    #[cfg(feature = "root-motion")]
+    pub root: Option<crate::RootMotion>,
     pub pose: Pose,
     pub clip: Arc<AnimationClip>,
     pub time: f64,
@@ -54,6 +56,8 @@ impl AnimationMixer {
         let mut pose = Pose::new(skeleton);
         clip.sample(0., &mut pose)?;
         Ok(Self {
+            #[cfg(feature = "root-motion")]
+            root: None,
             from: pose.local.clone(),
             #[cfg(feature = "morph-targets")]
             from_weights: pose.weights.clone(),
@@ -75,6 +79,11 @@ impl AnimationMixer {
         self.from_weights.copy_from_slice(&self.pose.weights);
         self.fade_duration = fade_seconds.max(0.);
         self.fade_elapsed = 0.;
+        #[cfg(feature = "root-motion")]
+        if let Some(root) = &mut self.root {
+            root.bind(&clip);
+            root.from_velocity = root.velocity;
+        }
         self.clip = clip;
         self.time = 0.;
         self.starting = true;
@@ -85,7 +94,15 @@ impl AnimationMixer {
         self.starting = false;
         self.time = f64::from(self.clip.time(time, self.looping));
         self.fade_elapsed = self.fade_duration;
-        self.clip.sample(self.time as f32, &mut self.pose)
+        self.clip.sample_local(self.time as f32, &mut self.pose)?;
+        #[cfg(feature = "root-motion")]
+        if let Some(root) = &mut self.root {
+            root.delta = Default::default();
+            root.velocity = Default::default();
+            root.strip(&mut self.pose)?;
+        }
+        self.pose.compose();
+        Ok(())
     }
     /// Advance even when culled. Returns whether a new pose was evaluated.
     /// For shared poses pass the most detailed LOD of all visible followers.
@@ -96,6 +113,8 @@ impl AnimationMixer {
             self.time = duration;
         }
         self.starting = false;
+        #[cfg(feature = "root-motion")]
+        let start = self.time;
         let time = self.time + f64::from(dt) * f64::from(self.speed);
         self.time = if !time.is_finite() || duration <= 0. {
             0.
@@ -104,6 +123,21 @@ impl AnimationMixer {
         } else {
             time.clamp(0., duration)
         };
+        #[cfg(feature = "root-motion")]
+        if let Some(root) = &mut self.root {
+            let loops = if self.looping && duration > 0. && time.is_finite() {
+                (time / duration).floor() as i64
+            } else {
+                0
+            };
+            root.advance(
+                &self.clip,
+                [start as f32, self.time as f32],
+                loops,
+                dt,
+                [self.fade_elapsed, self.fade_duration],
+            )?;
+        }
         self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);
         let due = !self.visible
             || self
@@ -116,6 +150,10 @@ impl AnimationMixer {
             return Ok(false);
         }
         self.clip.sample_local(self.time as f32, &mut self.pose)?;
+        #[cfg(feature = "root-motion")]
+        if let Some(root) = &self.root {
+            root.strip(&mut self.pose)?;
+        }
         if self.fade_elapsed < self.fade_duration {
             let t = self.fade_elapsed / self.fade_duration;
             for (p, a) in self.pose.local.iter_mut().zip(&self.from) {

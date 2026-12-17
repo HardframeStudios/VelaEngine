@@ -1,8 +1,15 @@
-//! cargo run --release --example animation --features animation-blending,gpu-skinning,morph-targets,collision -- --output reef.png
+//! cargo run --release --example animation --features animation-demo
+//! LUNA: a fictional Soviet cosmonaut expedition to Mare Imbrium.
+//! Drag to orbit, scroll to zoom, 1/2/3 idle/walk/run, Space jump, A auto, P pause, H HUD.
+//! --output luna.png captures the live scene. --reef selects the skin-sharing demo.
 //! With the additional `animation-asset` feature, --asset FILE.vanim previews
 //! the first primitive and transitions between the first two clips.
-//! Add --benchmark --save to record full-rate, throttled and hidden playback.
+//! --benchmark --save measures the live scene headlessly plus spatial queries.
+//! Use --reef --benchmark --save for full-rate, throttled and hidden playback.
 //! Use --taa to include lit rendering and deformation-aware temporal AA.
+#[cfg(feature = "animation-demo")]
+#[path = "animation/live.rs"]
+mod live;
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -223,6 +230,14 @@ pub fn preview(path: &str) -> Result<Rig> {
 }
 
 pub fn main() -> Result<()> {
+    #[cfg(feature = "animation-demo")]
+    if !std::env::args().any(|arg| matches!(arg.as_str(), "--asset" | "--reef" | "--taa")) {
+        return live::run();
+    }
+    #[cfg(not(feature = "animation-demo"))]
+    eprintln!(
+        "Headless reef mode. Launch the lunar EVA window with: cargo run --release --example animation --features animation-demo"
+    );
     let mut args = std::env::args().skip(1);
     let (mut benchmark, mut save) = (false, false);
     let mut output = None;
@@ -238,6 +253,7 @@ pub fn main() -> Result<()> {
             "--asset" => asset = Some(args.next().context("expected .vanim path")?),
             #[cfg(feature = "taa")]
             "--taa" => taa = true,
+            "--reef" => {}
             "--benchmark" => benchmark = true,
             "--save" => save = true,
             "--output" => output = Some(args.next().context("expected PNG path")?),
@@ -306,7 +322,7 @@ pub fn main() -> Result<()> {
     let joints = mixer.pose.local.len();
     let n = g.vertices().len();
     let weights = offset..offset + morphs.deltas.len() / n;
-    let mut old = vec![0.; weights.len()];
+    let mut followers = Vec::with_capacity(3);
     let mut gpu_skin = GpuSkin::new(
         &device,
         Arc::new(SkinningPipeline::new(&device)),
@@ -324,12 +340,15 @@ pub fn main() -> Result<()> {
         let x = i as f32 - 1.;
         let rotation = Quat::from_rotation_y(x * 0.77);
         let p = Vec3::new(x * 1.86, 1.375, -x.abs() * 0.5) - rotation * center * scale;
-        scene
-            .add("follower")
-            .at(p.x, p.y, p.z)
-            .scale(Vec3::splat(scale))
-            .rotate(rotation)
-            .with(Mesh::new(gpu_skin.geometry.clone(), tint));
+        followers.push(
+            scene
+                .add("follower")
+                .at(p.x, p.y, p.z)
+                .scale(Vec3::splat(scale))
+                .rotate(rotation)
+                .with(Mesh::new(gpu_skin.geometry.clone(), tint))
+                .id(),
+        );
     }
     scene
         .add("key")
@@ -375,14 +394,13 @@ pub fn main() -> Result<()> {
             contacts += 1;
         }
         let current = &mixer.pose.weights[weights.clone()];
+        gpu_skin.prepare(&mut scene, &followers, &palette, current)?;
         let mut dispatch = |shared: &gpu::SharedGpuScene, encoder: &mut w::CommandEncoder| {
-            gpu_skin.encode(
+            gpu_skin.dispatch(
                 &device,
                 &queue,
-                encoder,
+                &mut encoder.begin_compute_pass(&Default::default()),
                 &gpu::lock_scene(shared).pool,
-                &palette,
-                [current, if i == 0 { current } else { &old }],
             )
         };
         if let Some((renderer, depth)) = &mut basic {
@@ -410,7 +428,7 @@ pub fn main() -> Result<()> {
                 |_| {},
             )?;
         }
-        old.copy_from_slice(current);
+
         if i == 0 {
             device.poll(w::PollType::wait_indefinitely())?;
             start = Instant::now();

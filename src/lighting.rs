@@ -318,6 +318,30 @@ impl LightingPipeline {
         compute: impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
         overlay: impl FnOnce(&mut w::CommandEncoder),
     ) -> Result<(), RenderError> {
+        self.render_captured_with_effects(
+            queue,
+            scene,
+            camera,
+            target,
+            (compute, |_, _, _| {}),
+            overlay,
+        )
+    }
+    /// Encode custom work before opaque geometry and again after transparent
+    /// draws, before post. The effects hook sees the jittered render list and
+    /// current sized depth/HDR views (use linear HDR with post enabled).
+    pub fn render_captured_with_effects(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+        (compute, effects): (
+            impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
+            impl FnOnce(&Self, &RenderList, &mut w::CommandEncoder),
+        ),
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
         #[cfg(not(feature = "post"))]
         let _ = camera;
         let size = target.texture().size();
@@ -433,6 +457,7 @@ impl LightingPipeline {
                 self.draw_transparent(&mut encoder, target);
                 #[cfg(feature = "transmission")]
                 self.finish_optics(&mut encoder, target);
+                effects(self, &list, &mut encoder);
                 #[cfg(feature = "post")]
                 if let Some(frame) = post_frame {
                     self.encode_post(queue, &mut encoder, scene, &list, target, frame);
@@ -448,81 +473,6 @@ impl LightingPipeline {
         }
         (self.list, self.extractor) = (list, extractor);
         prepared.map(|_| ()).and(cloud_res)
-    }
-
-    /// Encode QAVR sphere-cloud compute passes when `view` contains [`crate::cloud::SphereCloud`]s.
-    /// Zero-cost no-op when `view.has_clouds()` is `false`.
-    pub fn encode_clouds(
-        &mut self,
-        queue: &w::Queue,
-        encoder: &mut w::CommandEncoder,
-        view: &RenderList,
-        light: Light,
-        extent: [u32; 2],
-    ) -> Result<(), BufferTooLarge> {
-        if !view.has_clouds() {
-            self.cloud_active = false;
-            return Ok(());
-        }
-        #[cfg(feature = "hdr")]
-        let linear = self.renderer.vis_resolve.linear_output;
-        #[cfg(not(feature = "hdr"))]
-        let linear = false;
-        if self
-            .cloud
-            .as_ref()
-            .is_some_and(|c| c.linear_output != linear)
-        {
-            #[cfg(feature = "pipeline-cache")]
-            std::mem::swap(&mut self.cloud, &mut self.alternate_cloud);
-            #[cfg(not(feature = "pipeline-cache"))]
-            {
-                self.cloud = None;
-            }
-        }
-        let cloud = self.cloud.get_or_insert_with(|| {
-            let format = if linear {
-                w::TextureFormat::Rgba16Float
-            } else {
-                self.renderer.surface_format
-            };
-            crate::gpu::CloudRenderer::with_output(&self.renderer.device, format, linear)
-        });
-        cloud.encode(
-            queue,
-            encoder,
-            crate::gpu::CloudEncode {
-                list: view,
-                light,
-                width: extent[0],
-                height: extent[1],
-            },
-        )?;
-        self.cloud_active = cloud.active_batches > 0;
-        Ok(())
-    }
-
-    /// Composite previously encoded sphere clouds over `target` using the pipeline's depth buffer.
-    pub fn draw_clouds(&self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
-        if !self.cloud_active {
-            return;
-        }
-        let Some(cloud) = &self.cloud else {
-            return;
-        };
-        #[cfg(feature = "hdr")]
-        let target = if cloud.linear_output {
-            &self.renderer.screen.hdr_view
-        } else {
-            target
-        };
-        #[cfg(feature = "post")]
-        let visibility = cloud
-            .linear_output
-            .then_some(&self.renderer.screen.vis_view);
-        #[cfg(not(feature = "post"))]
-        let visibility = None;
-        cloud.composite(encoder, target, self.renderer.depth_view(), visibility);
     }
 
     pub fn depth_view(&self) -> &w::TextureView {
@@ -993,3 +943,7 @@ impl LightingPipeline {
 pub mod stream;
 #[cfg(feature = "gpu")]
 pub use stream::*;
+
+#[cfg(feature = "gpu")]
+#[path = "lighting_clouds.rs"]
+pub mod clouds;

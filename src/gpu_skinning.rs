@@ -36,7 +36,8 @@ impl SkinningPipeline {
 
 pub struct SkinSource<'a> {
     pub geometry: &'a Geometry,
-    /// Conservative envelope over the whole animation, in mesh-local space.
+    /// Initial mesh-local envelope. Use `geometry.bounds()` with `GpuSkin::prepare`,
+    /// or supply a conservative whole-animation envelope for manual `encode`.
     pub bounds: Bounds,
     pub influences: &'a [Influence],
     pub bones: usize,
@@ -54,7 +55,14 @@ pub struct PreviousPositions {
     pub revision: std::sync::atomic::AtomicU64,
 }
 
+#[path = "skin_bounds.rs"]
+pub mod bounds;
+pub use bounds::SkinBounds;
+
 pub struct GpuSkin {
+    pub bounds: SkinBounds,
+    pub history: bool,
+    pub pending: bool,
     pub geometry: Geometry,
     pub source: w::Buffer,
     pub frame: w::Buffer,
@@ -76,7 +84,10 @@ impl GpuSkin {
         let g = input.geometry;
         let n = g.vertices().len();
         let bones = input.bones;
-        if n == 0
+        if !input.bounds.center.is_finite()
+            || !input.bounds.half_size.is_finite()
+            || input.bounds.half_size.min_element() < 0.
+            || n == 0
             || n.div_ceil(64) > device.limits().max_compute_workgroups_per_dimension as usize
             || bones > 65536
             || input.influences.len() != if bones > 0 { n } else { 0 }
@@ -137,7 +148,9 @@ impl GpuSkin {
         });
         let geometry = Geometry(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: true,
+            pose_bounds: Some(Box::new(std::sync::RwLock::new(
+                input.bounds.union(g.bounds()),
+            ))),
             vertices: g.0.vertices.clone(),
             indices: g.0.indices.clone(),
             attributes: g.0.attributes.clone(),
@@ -145,6 +158,9 @@ impl GpuSkin {
             bounds: input.bounds.union(g.bounds()),
         }));
         Ok(Self {
+            bounds: SkinBounds::new(&input)?,
+            history: false,
+            pending: false,
             geometry,
             source,
             frame,
@@ -182,22 +198,15 @@ impl GpuSkin {
         palette: &BonePalette,
         weights: [&[f32]; 2],
     ) -> Result<()> {
-        let slot = pool.slot(self.geometry.key()).ok_or(AnimationError::Mesh)?;
-        let n = self.geometry.vertices().len();
-        if slot.vertex_count as usize != n
-            || slot.base_vertex > 1 << 24
-            || palette.current.len() != self.bones
+        if pool.slot(self.geometry.key()).is_none() {
+            return Err(AnimationError::Mesh);
+        }
+        if palette.current.len() != self.bones
             || palette.previous.len() != self.bones
             || weights.iter().any(|w| w.len() != self.targets)
         {
             return Err(AnimationError::Skin);
         }
-        self.staging[0] = [
-            n as f32,
-            self.bones as f32,
-            self.targets as f32,
-            slot.base_vertex as f32,
-        ];
         let (bones, morphs) = self.staging[1..].split_at_mut(self.bones * 6);
         for ((dst, now), old) in bones
             .as_chunks_mut::<6>()
@@ -212,6 +221,32 @@ impl GpuSkin {
         for ((dst, &now), &old) in morphs.iter_mut().zip(weights[0]).zip(weights[1]) {
             *dst = [now, old, 0., 0.];
         }
+        self.dispatch(device, queue, pass, pool)
+    }
+    /// Dispatch a prepared pose. A fully culled skin may not have a slot yet.
+    pub fn dispatch(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pass: &mut w::ComputePass<'_>,
+        pool: &GeometryPool,
+    ) -> Result<()> {
+        self.pending = false;
+        let Some(slot) = pool.slot(self.geometry.key()) else {
+            self.history = false;
+            return Ok(());
+        };
+        let n = self.geometry.vertices().len();
+        if slot.vertex_count as usize != n || slot.base_vertex > 1 << 24 {
+            return Err(AnimationError::Skin);
+        }
+        self.staging[0] = [
+            n as f32,
+            self.bones as f32,
+            self.targets as f32,
+            slot.base_vertex as f32,
+        ];
+        self.history = true;
         queue.write_buffer(&self.frame, 0, bytemuck::cast_slice(&self.staging));
         if self
             .binding

@@ -1,7 +1,7 @@
 //! Kinematic queries on primitive colliders and CPU mesh surfaces.
 use crate::geometry::{Bounds, Geometry};
 use glam::{Affine3A, Vec3};
-pub use vela_animation::collision::*;
+pub use vela_physics::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MeshContact {
@@ -12,6 +12,19 @@ pub struct MeshContact {
 }
 
 impl Geometry {
+    /// Bake static triangles into world space once, before building a SpatialWorld.
+    /// The collider ID identifies the owning object; all its faces share a filter.
+    #[cfg(feature = "spatial")]
+    pub fn append_colliders(&self, world: Affine3A, id: u32, out: &mut Vec<Collider>) {
+        let triangles = self.indices().as_chunks::<3>().0;
+        out.reserve(triangles.len());
+        out.extend(triangles.iter().map(|indices| {
+            let points = indices
+                .map(|i| world.transform_point3(self.vertices()[i as usize].position.into()));
+            Collider::new(id, Shape::Triangle(points))
+        }));
+    }
+
     /// Deepest two-sided contact against the CPU surface. Use joint-attached
     /// colliders for GPU-deformed meshes. Test in world space so nonuniform
     /// scale and shear cannot turn a local sphere into an invalid proxy.

@@ -1,0 +1,77 @@
+use super::*;
+impl LightingPipeline {
+    /// Encode QAVR sphere-cloud compute passes when `view` contains [`crate::cloud::SphereCloud`]s.
+    /// Zero-cost no-op when `view.has_clouds()` is `false`.
+    pub fn encode_clouds(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        view: &RenderList,
+        light: Light,
+        extent: [u32; 2],
+    ) -> Result<(), BufferTooLarge> {
+        if !view.has_clouds() {
+            self.cloud_active = false;
+            return Ok(());
+        }
+        #[cfg(feature = "hdr")]
+        let linear = self.renderer.vis_resolve.linear_output;
+        #[cfg(not(feature = "hdr"))]
+        let linear = false;
+        if self
+            .cloud
+            .as_ref()
+            .is_some_and(|c| c.linear_output != linear)
+        {
+            #[cfg(feature = "pipeline-cache")]
+            std::mem::swap(&mut self.cloud, &mut self.alternate_cloud);
+            #[cfg(not(feature = "pipeline-cache"))]
+            {
+                self.cloud = None;
+            }
+        }
+        let cloud = self.cloud.get_or_insert_with(|| {
+            let format = if linear {
+                w::TextureFormat::Rgba16Float
+            } else {
+                self.renderer.surface_format
+            };
+            crate::gpu::CloudRenderer::with_output(&self.renderer.device, format, linear)
+        });
+        cloud.encode(
+            queue,
+            encoder,
+            crate::gpu::CloudEncode {
+                list: view,
+                light,
+                width: extent[0],
+                height: extent[1],
+            },
+        )?;
+        self.cloud_active = cloud.active_batches > 0;
+        Ok(())
+    }
+
+    /// Composite previously encoded sphere clouds over `target` using the pipeline's depth buffer.
+    pub fn draw_clouds(&self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        if !self.cloud_active {
+            return;
+        }
+        let Some(cloud) = &self.cloud else {
+            return;
+        };
+        #[cfg(feature = "hdr")]
+        let target = if cloud.linear_output {
+            &self.renderer.screen.hdr_view
+        } else {
+            target
+        };
+        #[cfg(feature = "post")]
+        let visibility = cloud
+            .linear_output
+            .then_some(&self.renderer.screen.vis_view);
+        #[cfg(not(feature = "post"))]
+        let visibility = None;
+        cloud.composite(encoder, target, self.renderer.depth_view(), visibility);
+    }
+}

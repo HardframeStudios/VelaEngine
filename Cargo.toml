@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics"]
+members = ["crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -21,11 +21,18 @@ default = ["texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", 
 software = ["vela-lighting?/software"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
 animation-blending = ["animation", "vela-animation/blending"]
+gpu-particles = ["gpu", "dep:vela-particles"]
+animation-demo = ["advanced-lighting", "texture-rgba8", "csm", "animation-state", "root-motion", "gpu-skinning", "morph-targets", "character", "gpu-particles", "taa", "motion-vectors", "devtools"]
+animation-state = ["animation-blending", "vela-animation/state-machine"]
+root-motion = ["animation-blending", "vela-animation/root-motion"]
 skinning = ["animation", "vela-animation/skinning"]
 morph-targets = ["animation", "vela-animation/morph-targets"]
 animation-asset = ["skinning", "morph-targets", "vela-animation/archive"]
 gpu-skinning = ["skinning", "gpu", "vela-post?/deformation"]
-collision = ["dep:vela-animation", "vela-animation/collision"]
+collision = ["dep:vela-physics", "vela-animation?/collision"]
+spatial = ["collision", "vela-physics/spatial", "vela-physics/simd"]
+character = ["spatial", "vela-physics/character"]
+dynamics = ["spatial", "vela-physics/dynamics"]
 obj = ["dep:tobj"]
 asset = ["dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-cache = ["asset"]
@@ -105,6 +112,8 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-particles = { path = "crates/vela-particles", optional = true }
+vela-physics = { path = "crates/vela-physics", optional = true, default-features = false }
 vela-optics = { path = "crates/vela-optics", optional = true }
 vela-animation = { path = "crates/vela-animation", optional = true, default-features = false }
 vela-texture = { path = "crates/vela-texture", optional = true }

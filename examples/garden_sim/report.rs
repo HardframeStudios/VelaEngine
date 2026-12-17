@@ -637,6 +637,27 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
+    if let Some(r) = root.get("luna") {
+        let _ = writeln!(
+            out,
+            "\n## Luna — Soviet lunar EVA\n\n{} frames, {} GPU particles: {} ms/frame. Spatial queries against {} boxes.\n",
+            r["frames"],
+            r["particles"],
+            opt_f(r.get("wall_ms"), 3),
+            r["colliders"]
+        );
+        let _ = writeln!(out, "| Workload | ns / query |\n| --- | ---: |");
+        for (label, key) in [
+            ("Scalar box packet", "scalar_ns"),
+            ("SIMD box packet", "simd_ns"),
+            ("Linear overlap", "linear_ns"),
+            ("BVH overlap", "bvh_ns"),
+            ("Nearest ray", "ray_ns"),
+            ("Capsule sweep", "sweep_ns"),
+        ] {
+            let _ = writeln!(out, "| {label} | {} |", opt_f(r.get(key), 2));
+        }
+    }
     if let Some(o) = root.get("optics") {
         let _ = writeln!(
             out,

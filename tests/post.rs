@@ -141,7 +141,6 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
         .with(Mesh::new(skin.geometry.clone(), Vec3::ONE))
         .id();
     let mut palette = BonePalette::new(1);
-    let mut last_weight = 0.;
     // Expected RGBA16F velocity = (bone + morph + model - camera) delta / 4.
     for (bone, weight, model, eye, expected, foreground) in [
         (0., 0., 0., 0., 0, 0),
@@ -152,8 +151,11 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
     ] {
         scene.transform_mut(camera)?.position.x = eye;
         scene.transform_mut(actor)?.position.x = model;
-        palette.previous[0] = palette.current[0];
         palette.current[0] = Mat4::from_translation(Vec3::X * bone);
+        // A superseded simulation pose must not become the velocity reference.
+        skin.prepare(&mut scene, &[actor], &palette, &[-1.])?;
+        let bounds = skin.prepare(&mut scene, &[actor], &palette, &[weight])?;
+        assert!((bounds.center.x - bone - weight).abs() < 1e-5);
         pipe.capture_view(&mut scene, camera, &target)?;
         pipe.render_captured_with(
             &queue,
@@ -162,19 +164,12 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
             &target,
             |pipe, encoder| {
                 let gpu = gpu::lock_scene(&pipe.scene_gpu);
-                skin.encode(
-                    &device,
-                    &queue,
-                    encoder,
-                    &gpu.pool,
-                    &palette,
-                    [&[weight], &[last_weight]],
-                )?;
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                skin.dispatch(&device, &queue, &mut pass, &gpu.pool)?;
                 Ok(())
             },
             |_| {},
         )?;
-        last_weight = weight;
         let texture = pipe
             .post
             .as_ref()
@@ -208,6 +203,7 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
         .settings
         .temporal
         .motion_vectors = false;
+    skin.prepare(&mut scene, &[actor], &palette, &[0.])?;
     pipe.capture_view(&mut scene, camera, &target)?;
     pipe.render_captured_with(
         &queue,
@@ -216,13 +212,11 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
         &target,
         |pipe, encoder| {
             let gpu = gpu::lock_scene(&pipe.scene_gpu);
-            skin.encode(
+            skin.dispatch(
                 &device,
                 &queue,
-                encoder,
+                &mut encoder.begin_compute_pass(&Default::default()),
                 &gpu.pool,
-                &palette,
-                [&[0.], &[last_weight]],
             )?;
             Ok(())
         },

@@ -127,7 +127,9 @@ pub fn bake(asset: &mut AnimationAsset) -> Result<()> {
                         let q = Quat::from_array(track.values.decode(k).to_array()).normalize();
                         (q == rest || q == -rest)
                             && track.tangents.as_ref().is_none_or(|d| {
-                                d.decode(2 * k) == vela::glam::Vec4::ZERO
+                                // Antipodal cubic endpoints can interpolate through zero.
+                                track.values.keys[k] == track.values.keys[0]
+                                    && d.decode(2 * k) == vela::glam::Vec4::ZERO
                                     && d.decode(2 * k + 1) == vela::glam::Vec4::ZERO
                             })
                     });

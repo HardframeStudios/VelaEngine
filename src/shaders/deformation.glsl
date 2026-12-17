@@ -1,4 +1,5 @@
 #version 450
+#include "lod.glsl"
 #ifdef ENTRY_deformation_vs
 layout(std140,set=0,binding=0) uniform PrepassUniform {
     mat4 clip;
@@ -12,8 +13,10 @@ layout(location=1) in vec4 previous;
 layout(location=2) in uint in_row;
 layout(location=0) out vec4 delta;
 layout(location=1) flat out uint id;
+layout(location=2) flat out uint fade;
 void main() {
-    uint row = in_row & 0x03ffffffu;
+    uint row = instance_row(in_row);
+    fade = lod_code(in_row, 0u);
     Instance inst = instances[row];
     vec4 p4 = vec4(in_p, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -27,10 +30,11 @@ void main() {
 layout(set=0,binding=2) uniform utexture2D visibility_tex;
 layout(location=0) in vec4 delta;
 layout(location=1) flat in uint id;
+layout(location=2) flat in uint fade;
 layout(location=0) out vec4 motion;
 void main() {
     uint visible = texelFetch(visibility_tex,ivec2(gl_FragCoord.xy),0).x;
-    if ((visible & 0x7fffffffu) != id) { discard; }
+    if ((visible & 0x7fffffffu) != id || !lod_visible(gl_FragCoord.xy, fade)) { discard; }
     // Perspective interpolation followed by 1/W matches the homogeneous
     // scale used by post's reconstruction from raster depth.
     motion = delta * gl_FragCoord.w;

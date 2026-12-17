@@ -240,6 +240,9 @@ impl Geometry {
     /// `max_triangles` (at least one) with tight boxes, spheres, normal cones,
     /// and GPU local vertex/triangle tables. Shares the vertex buffer zero-copy.
     pub fn clustered(&self, max_triangles: u32) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
         if max_triangles == 0 {
             return Err(GeometryError::InvalidDimension);
         }
@@ -303,7 +306,7 @@ impl Geometry {
         clusters.source_triangles = Some(Arc::from(source_tris));
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(indices),
             bounds: self.bounds(),
@@ -327,6 +330,9 @@ impl Geometry {
 
     /// Build a Stage 3 virtual geometry [`crate::dag::ClusterDag`] with explicit [`crate::dag::DagBuildConfig`].
     pub fn virtualized_with(&self, cfg: crate::dag::DagBuildConfig) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
         if cfg.max_triangles == 0 || cfg.max_vertices < 3 || cfg.group_size < 2 {
             return Err(GeometryError::InvalidDimension);
         }
@@ -341,7 +347,7 @@ impl Geometry {
         clusters.dag = Some(Arc::new(dag));
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            deformable: false,
+            pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(reordered),
             bounds: self.bounds(),

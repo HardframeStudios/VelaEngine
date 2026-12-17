@@ -305,6 +305,12 @@ pub type ShaderSet = (&'static str, Vec<ShaderContract>, &'static [Switch]);
 pub fn shader_sets() -> Vec<ShaderSet> {
     vec![
         ("src/shaders", shader::all_root_contracts(), ROOT_SWITCHES),
+        #[cfg(feature = "gpu-particles")]
+        (
+            "crates/vela-particles/src/shaders",
+            vec![vela::particles::contract::particles()],
+            &[],
+        ),
         #[cfg(feature = "transmission")]
         (
             "crates/vela-optics/src/shaders",

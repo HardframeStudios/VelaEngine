@@ -1,0 +1,18 @@
+[package]
+name = "vela-physics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+simd = []
+spatial = []
+character = ["spatial"]
+dynamics = ["spatial"]
+
+[dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

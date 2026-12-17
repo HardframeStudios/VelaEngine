@@ -44,12 +44,13 @@ impl View {
         let mut distance = f32::INFINITY;
         let mut found = None;
         for (id, b) in colony.beetles().enumerate() {
-            if b.position.dot(front) <= 0. {
+            let half = length * b.scale();
+            if Self::coverage(half, b.position.dot(front)) == 0. {
                 continue;
             }
             let xy = Vec2::new(b.position.dot(right), b.position.dot(up)) * self.radius();
             let d = xy.distance_squared(cursor);
-            if d < distance && d < (length * b.scale()).max(14.).powi(2) {
+            if d < distance && d < half.max(14.).powi(2) {
                 distance = d;
                 found = Some(id);
             }
@@ -57,9 +58,13 @@ impl View {
         found
     }
     pub fn half_length(&self, colony: &Colony) -> f32 {
-        // Exaggerate small orbital lights, then resolve the smaller physical shell.
-        let scale = 1. + 2.03 / self.zoom.max(1.);
-        (scale * colony.body_radius * self.radius()).max(1.15)
+        colony.body_radius * self.radius()
+    }
+    /// Fade unresolved shells and foreshortened silhouettes at the horizon.
+    /// Picking and rendering use the same cutoff, independent of AI updates.
+    pub fn coverage(half_pixels: f32, depth: f32) -> f32 {
+        let t = ((half_pixels - 0.75) * 0.4).clamp(0., 1.);
+        t * t * (3. - 2. * t) * (depth * 5.).clamp(0., 1.)
     }
     pub fn turn(&mut self, delta: Vec2) {
         let spin = Vec3::new(-delta.y, -delta.x, 0.) / self.radius();
@@ -175,7 +180,7 @@ impl Renderer {
             sprites: Vec::with_capacity(capacity),
         })
     }
-    /// Only rendering is horizon culled. AI, path costs and pheromone traffic
+    /// Only rendering is culled. AI, path costs and pheromone traffic
     /// are independent of the camera, including during microscope tracking.
     pub fn prepare(&mut self, view: &View, colony: &mut Colony, follow: Option<usize>) -> usize {
         self.sprites.clear();
@@ -203,11 +208,16 @@ impl Renderer {
             if z <= 0. {
                 continue;
             }
-            let xy = project(b.position) * radius;
             let scale = b.scale();
+            let half = length * scale;
+            let coverage = View::coverage(half, z);
+            if coverage == 0. {
+                continue;
+            }
+            let xy = project(b.position) * radius;
             if (xy + offset)
                 .abs()
-                .cmpgt(limit + Vec2::splat(2.2 * (length * scale).max(1.)))
+                .cmpgt(limit + Vec2::splat(2.2 * half))
                 .any()
             {
                 continue;
@@ -222,18 +232,29 @@ impl Renderer {
                     b.kind as u8 as f32 + (b.bias + 1.) * 0.20,
                     b.phase,
                     if b.cargo { scale } else { -scale },
-                    z,
+                    coverage,
                 ],
             ]);
         }
         let visible = self.sprites.len();
         for (kind, sites) in colony.map.sites.iter().enumerate() {
+            // Keep only a user-placed beacon visible from orbit.
+            let opacity = if kind == super::planet::LURE {
+                1.
+            } else {
+                ((view.zoom - 2.) / 3.).clamp(0., 1.)
+            };
+            if opacity == 0. {
+                continue;
+            }
             for &i in sites {
                 let p = colony.map.cells[i].p;
                 if front.dot(p) > 0. {
                     let xy = project(p) * radius;
-                    self.sprites
-                        .push([[xy.x, xy.y, 0., 1.], [6. + kind as f32, i as f32, 0., 1.]]);
+                    self.sprites.push([
+                        [xy.x, xy.y, 0., 1.],
+                        [6. + kind as f32, i as f32, 0., opacity],
+                    ]);
                 }
             }
         }

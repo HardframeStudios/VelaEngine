@@ -171,7 +171,7 @@ void main(){
     float len=frame.front.w;
     local=corner*1.52;
     // Magnitude is body scale; the sign marks a full crop or charged siege sac.
-    float scale=max(1.0,len*abs(data.z));
+    float scale=len*abs(data.z);
     if(data.x>5.5){scale=clamp(frame.east.w*0.038,10.0,74.0);}
     vec2 dir=s.pose.zw;
     vec2 sun=vec2(-0.65,0.76);
@@ -337,10 +337,8 @@ vec4 reaver(vec2 p,float aa,bool heavy){
     plate+=ember*(vents*pulse)+vec3(1.0,0.72,0.14)*pow(vents*0.44,3.0);
     return mix(result,vec4(plate,1.0),1.0-smoothstep(1.0-aa,1.0+aa,shell));
 }
-void main(){
-    vec2 p=local;
+vec4 shadeSprite(vec2 p){
     float k=data.x;
-    vec3 tint=k<0.5?vec3(1.0,0.44,0.028):(k<1.5?vec3(0.025,0.92,0.79):(k<2.5?vec3(1.0,0.034,0.085):vec3(0.53,0.21,1.0)));
     if(k>5.5){
         vec3 lamp=k<6.5?vec3(0.89,0.9,1.0):(k<7.5?vec3(1.0,0.54,0.08):(k<8.5?vec3(0.02,1.0,0.85):vec3(1.0,0.08,0.55)));
         float radial=length(p);
@@ -349,24 +347,15 @@ void main(){
         vec2 a=abs(p);
         float core=k<4.5?max(a.y,0.866*a.x+0.5*a.y):a.x+a.y;
         float mask=exp(-core*6.0)+smoothstep(0.25,0.29,core)*(1.0-smoothstep(0.31,0.36,core));
-        color=vec4(lamp*1.42,min(1.0,mask+ring+0.16*exp(-radial*radial*2.0)));
-        return;
+        return vec4(lamp*1.42,min(1.0,mask+ring+0.16*exp(-radial*radial*2.0)));
     }
-    if(k>3.5){tint=k<4.5?vec3(0.46,1.0,0.026):vec3(1.0,0.22,0.013);}
-    float len=max(1.0,frame.front.w*abs(data.z));
-    if(len<5.0 || frame.front.w<2.2){
-        // At orbital scale keep the heading and a faint bioluminescent wake.
-        float d=dot(p*p,vec2(2.7,1.15));
-        float core=exp(-d*1.7);
-        float tail=exp(-7.0*p.x*p.x-2.5*(p.y+0.72)*(p.y+0.72));
-        color=vec4(tint*(0.74+0.46*core+0.32*step(0.0,data.z)),min(1.0,core+0.24*tail)*smoothstep(0.0,0.42,data.w));
-        return;
-    }
+    float len=frame.front.w*abs(data.z);
     // Articulated femur, tibia and tarsus. The two alternating tripods
     // advance in antiphase, relative to this individual's distance travelled.
     float aa=0.78/len;
-    if(k>4.5 || (k>1.5 && k<2.5)){color=reaver(p,aa,k>4.5);return;}
-    if(k>3.5){color=spark(p,aa);return;}
+    if(k>4.5 || (k>1.5 && k<2.5)){return reaver(p,aa,k>4.5);}
+    if(k>3.5){return spark(p,aa);}
+    vec3 tint=k<0.5?vec3(1.0,0.44,0.028):(k<1.5?vec3(0.025,0.92,0.79):vec3(0.53,0.21,1.0));
     float gene=fract(k)*2.5;
     float side=sign(p.x);
     vec2 q=vec2(abs(p.x),p.y);
@@ -406,7 +395,7 @@ void main(){
     chitin+=vec3(0.16,0.24,0.23)*smoothstep(0.0,0.042,-joints);
     vec2 shadeP=(p+keyLight*0.18+vec2(0,0.16))*vec2(1.46,0.91);
     float shadow=0.88*(1.0-smoothstep(0.48,1.25,length(shadeP)));
-    color=vec4(chitin*edge,max(shadow,edge));
+    vec4 legs=vec4(chitin*edge,max(shadow,edge));
     // Analytic convex plates, each with its own normal. Ribbing follows the
     // wing contours; interference, reflected sky and sun move with the shell.
     float width=k<0.5?0.565:(k<1.5?0.39:0.508);
@@ -415,7 +404,7 @@ void main(){
     vec2 skull=(p-vec2(0,0.722))/vec2(0.304,0.229);
     vec2 eye=(q-vec2(0.245,0.755))/vec2(0.081,0.11);
     float shell=min(length(abdomen),min(length(thorax),length(skull)));
-    if(shell>1.045+aa && length(eye)>1.0+aa){return;}
+    if(shell>1.045+aa && length(eye)>1.0+aa){return legs;}
     bool head=length(skull)<1.0 && p.y>0.57;
     bool collar=length(thorax)<1.0 && p.y>0.14-0.62*q.x*q.x && !head;
     vec2 plate=head?skull:(collar?thorax:abdomen);
@@ -477,6 +466,10 @@ void main(){
         shellColor+=vec3(0.8,0.96,1.0)*exp(-22.0*dot(eye+vec2(0.28,-0.38),eye+vec2(0.28,-0.38)));
     }
     float silhouette=1.0-smoothstep(1.0-aa,1.025+aa,min(shell,length(eye)));
-    color=mix(color,vec4(shellColor,1.0),silhouette);
+    return mix(legs,vec4(shellColor,1.0),silhouette);
+}
+void main(){
+    color=shadeSprite(local);
+    color.a*=data.w;
 }
 #endif

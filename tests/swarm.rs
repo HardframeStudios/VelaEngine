@@ -35,6 +35,12 @@ fn macro_camera_keeps_a_moving_target_centered_and_selects_the_front_side()
     }
     view.zoom = 1.;
     assert!(view.surface(Vec2::ZERO).is_none());
+    // At orbital scale a subpixel subject must not become a clickable light.
+    view.size = Vec2::new(120., 80.);
+    assert_eq!(view.pick(view.center(), &mut sim), None);
+    assert_eq!(render::View::coverage(4., 1.), 1.);
+    assert_eq!(render::View::coverage(4., -1.), 0.);
+    assert!(render::View::coverage(1., 1.) < render::View::coverage(2., 1.));
     Ok(())
 }
 

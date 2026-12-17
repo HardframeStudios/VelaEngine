@@ -3,7 +3,11 @@
 #![cfg(feature = "async-asset")]
 use anyhow::{Context, Result};
 use std::{
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use vela::workers::{WorkerPool, admit, global_pool, parallel_for};
@@ -27,7 +31,9 @@ fn wakeup_hits_a_busy_helper() -> Result<()> {
             }));
             worst = worst.max(rx.recv_timeout(Duration::from_secs(2))?);
         }
-        println!("{helpers} helpers, one busy for 400 ms: worst start latency of an empty task {worst:?}");
+        println!(
+            "{helpers} helpers, one busy for 400 ms: worst start latency of an empty task {worst:?}"
+        );
     }
     Ok(())
 }
@@ -65,7 +71,9 @@ fn loads_starve_frame_jobs() -> Result<()> {
             }));
         }
         let t = Instant::now();
-        while busy.load(Ordering::Relaxed) < pool.helper_count && t.elapsed() < Duration::from_millis(200) {
+        while busy.load(Ordering::Relaxed) < pool.helper_count
+            && t.elapsed() < Duration::from_millis(200)
+        {
             std::thread::yield_now();
         }
         times[1].push(frame());
@@ -73,9 +81,15 @@ fn loads_starve_frame_jobs() -> Result<()> {
         std::thread::sleep(Duration::from_millis(3));
         let _ = admit();
     }
-    for (name, v) in ["idle pool", "loads on every helper"].into_iter().zip(&mut times) {
+    for (name, v) in ["idle pool", "loads on every helper"]
+        .into_iter()
+        .zip(&mut times)
+    {
         v.sort_by(f64::total_cmp);
-        println!("{name}: p10 {:.2} p50 {:.2} p90 {:.2} ms", v[4], v[20], v[36]);
+        println!(
+            "{name}: p10 {:.2} p50 {:.2} p90 {:.2} ms",
+            v[4], v[20], v[36]
+        );
     }
     times[0].first().context("samples")?;
     Ok(())

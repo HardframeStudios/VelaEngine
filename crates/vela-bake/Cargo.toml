@@ -31,6 +31,7 @@ urlencoding = { version = "2", optional = true }
 texture-compressor = { version = "0.2.4", optional = true }
 
 [dev-dependencies]
+vela = { path = "../..", default-features = false, features = ["range-streaming"] }
 bcdec_rs = "0.2"
 texture-compressor = { version = "0.2.4", features = ["parallel"] }
 

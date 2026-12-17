@@ -48,7 +48,10 @@ pub fn file(format: Format, side: u32, layers: u32, zstd: bool) -> Result<Vec<u8
         } * layers as usize;
         let raw: Vec<u8> = (0..n).map(|i| (i / 3 * 7) as u8).collect();
         let stored = if zstd {
-            ruzstd::encoding::compress_to_vec(raw.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)
+            ruzstd::encoding::compress_to_vec(
+                raw.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            )
         } else {
             raw.clone()
         };
@@ -95,7 +98,11 @@ fn mutations() -> Result<(), Box<dyn Error>> {
     static PLACE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     std::panic::set_hook(Box::new(|i| {
         if let (Ok(mut p), Some(l)) = (PLACE.lock(), i.location()) {
-            *p = format!("{}:{}", l.file().rsplit('/').take(3).collect::<Vec<_>>().join("<"), l.line());
+            *p = format!(
+                "{}:{}",
+                l.file().rsplit('/').take(3).collect::<Vec<_>>().join("<"),
+                l.line()
+            );
         }
     }));
     let mut first: Option<(usize, String)> = None;
@@ -126,7 +133,18 @@ fn mutations() -> Result<(), Box<dyn Error>> {
                     1 | 2 if b.len() > 4 => {
                         let front = if rnd(2) == 0 { 240 } else { usize::MAX };
                         let w = rnd(b.len().min(front) / 4) * 4;
-                        let v = [0, 1, 2, 4, 31, 255, 0x7fff_ffff, u32::MAX, u32::MAX - 15, 0x1_0000][rnd(10)];
+                        let v = [
+                            0,
+                            1,
+                            2,
+                            4,
+                            31,
+                            255,
+                            0x7fff_ffff,
+                            u32::MAX,
+                            u32::MAX - 15,
+                            0x1_0000,
+                        ][rnd(10)];
                         b[w..w + 4].copy_from_slice(&v.to_le_bytes());
                     }
                     _ if i < b.len() => b[i] ^= 1 << rnd(8),
@@ -136,21 +154,37 @@ fn mutations() -> Result<(), Box<dyn Error>> {
             let live = LIVE.load(Relaxed);
             PEAK.store(live, Relaxed);
             let r = catch_unwind(AssertUnwindSafe(|| {
-                Ktx2::parse(&b).and_then(|k| k.visit(1 << 20, |info, d| assert_eq!(info.bytes, d.len())))
+                Ktx2::parse(&b)
+                    .and_then(|k| k.visit(1 << 20, |info, d| assert_eq!(info.bytes, d.len())))
             }));
             worst = worst.max(PEAK.load(Relaxed).saturating_sub(live));
             if r.is_err() && first.is_none() {
-                let diff: Vec<_> = (0..b.len().min(base.len())).filter(|&i| b[i] != base[i]).map(|i| (i, b[i])).collect();
+                let diff: Vec<_> = (0..b.len().min(base.len()))
+                    .filter(|&i| b[i] != base[i])
+                    .map(|i| (i, b[i]))
+                    .collect();
                 first = Some((b.len(), format!("{diff:?} at {:?}", PLACE.lock())));
             }
             let key = match r {
-                Err(e) => format!("PANIC {:?}", e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).into()))),
+                Err(e) => format!(
+                    "PANIC {:?}",
+                    e.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).into()))
+                ),
                 Ok(Ok(())) => "decoded".into(),
-                Ok(Err(e)) => format!("{e:?}").split(['(', ' ', '{']).next().unwrap_or_default().into(),
+                Ok(Err(e)) => format!("{e:?}")
+                    .split(['(', ' ', '{'])
+                    .next()
+                    .unwrap_or_default()
+                    .into(),
             };
             *tally.entry(key).or_default() += 1;
         }
-        println!("{format:?} zstd {zstd}: {cases} cases, {} B file, {levels} B decoded, peak allocation {worst} B (budget 1 MiB)", base.len());
+        println!(
+            "{format:?} zstd {zstd}: {cases} cases, {} B file, {levels} B decoded, peak allocation {worst} B (budget 1 MiB)",
+            base.len()
+        );
         println!("  first panic: {first:?}");
         for (k, v) in tally {
             println!("  {v:>7} {k}");

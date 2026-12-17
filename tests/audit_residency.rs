@@ -40,7 +40,9 @@ pub fn file(side: u32, layers: u32, value: u8) -> Result<Vec<u8>> {
         height: side,
         layers,
     };
-    let size: usize = (0..image.mip_count()).filter_map(|m| image.level_bytes(m)).sum();
+    let size: usize = (0..image.mip_count())
+        .filter_map(|m| image.level_bytes(m))
+        .sum();
     let mut out = Vec::with_capacity(40 + size);
     out.extend_from_slice(bytemuck::bytes_of(&Header {
         magic: MAGIC,
@@ -61,8 +63,7 @@ pub struct Rig {
     pub pool: GeometryPool,
 }
 pub fn rig() -> Result<Rig> {
-    let adapter =
-        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
     println!("adapter {}", adapter.get_info().name);
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let pool = GeometryPool::new(&device);
@@ -147,7 +148,12 @@ fn one_bad_image_stops_all() -> Result<()> {
     let mut r = rig()?;
     let layers = r.device.limits().max_texture_array_layers;
     println!("device max_texture_array_layers {layers}");
-    for case in ["control", "file rewritten in place", "one layer too many", "codec not in this build"] {
+    for case in [
+        "control",
+        "file rewritten in place",
+        "one layer too many",
+        "codec not in this build",
+    ] {
         let bad = Temp::new("bad.vela", &file(256, 1, 3)?)?;
         let cache = ResourceCache::default();
         let a = if case == "one layer too many" {
@@ -190,7 +196,9 @@ fn one_bad_image_stops_all() -> Result<()> {
             .iter()
             .filter(|g| image(g).is_ok_and(|s| width(&m, s) == 64))
             .count();
-        println!("{case}: {errors}/600 updates failed ({first:?}); {ready}/32 healthy textures at full size");
+        println!(
+            "{case}: {errors}/600 updates failed ({first:?}); {ready}/32 healthy textures at full size"
+        );
         if case == "control" {
             assert_eq!((errors, ready), (0, 32));
         } else {
@@ -221,8 +229,14 @@ fn one_big_mesh_stops_all() -> Result<()> {
         m.update(&mut r.pool)?;
         r.queue.submit([]);
     }
-    let ready = meshes[1..].iter().filter(|g| r.pool.slot(g.key()).is_some()).count();
-    println!("{} triangles first: {errors}/100 calls failed ({text}); {ready}/8 small meshes admitted", meshes[0].indices().len() / 3);
+    let ready = meshes[1..]
+        .iter()
+        .filter(|g| r.pool.slot(g.key()).is_some())
+        .count();
+    println!(
+        "{} triangles first: {errors}/100 calls failed ({text}); {ready}/8 small meshes admitted",
+        meshes[0].indices().len() / 3
+    );
     Ok(())
 }
 
@@ -460,10 +474,15 @@ fn ledger_and_convergence() -> Result<()> {
         r.queue.submit([]);
         if moved != 0 {
             unsettled += 1;
-            println!("round {round}: still moving {moved} B+evictions in the last 50 of {frames_fixed} frames, {:?}", m.budget);
+            println!(
+                "round {round}: still moving {moved} B+evictions in the last 50 of {frames_fixed} frames, {:?}",
+                m.budget
+            );
         }
     }
-    println!("{frames} random frames + 400x300 fixed: ledger exact, over budget {over}, unsettled rounds {unsettled}");
+    println!(
+        "{frames} random frames + 400x300 fixed: ledger exact, over budget {over}, unsettled rounds {unsettled}"
+    );
     Ok(())
 }
 
@@ -473,7 +492,10 @@ fn ledger_and_convergence() -> Result<()> {
 fn demotion_waits_for_bandwidth_forever() -> Result<()> {
     let mut r = rig()?;
     let cache = ResourceCache::default();
-    let (a, b) = (cache.decode(file(1024, 1, 1)?)?, cache.decode(file(1024, 1, 2)?)?);
+    let (a, b) = (
+        cache.decode(file(1024, 1, 1)?)?,
+        cache.decode(file(1024, 1, 2)?)?,
+    );
     let (a, b) = (image(&a)?, image(&b)?);
     for upload in [512u64 << 10, 256 << 10] {
         let mut m = ResidencyManager::new(
@@ -541,12 +563,18 @@ fn creation_burst() -> Result<()> {
         let stats = m.update(&mut r.pool)?;
         runs.push(t.elapsed().as_secs_f64() * 1e3);
         assert_eq!(stats.resident, n);
-        println!("{} B uploaded of {}", stats.texture_uploaded, m.budget.upload_bytes_per_frame);
+        println!(
+            "{} B uploaded of {}",
+            stats.texture_uploaded, m.budget.upload_bytes_per_frame
+        );
         r.queue.submit([]);
         r.device.poll(w::PollType::wait_indefinitely())?;
     }
     runs.sort_by(f64::total_cmp);
-    println!("{n} first previews in one update: p10 {:.1} p50 {:.1} p90 {:.1} ms", runs[3], runs[15], runs[26]);
+    println!(
+        "{n} first previews in one update: p10 {:.1} p50 {:.1} p90 {:.1} ms",
+        runs[3], runs[15], runs[26]
+    );
     Ok(())
 }
 
@@ -556,11 +584,16 @@ fn geometry_trim_cost() -> Result<()> {
     use vela::{dag::DagBuildConfig, prelude::*};
     let mut r = rig()?;
     for side in [256, 512, 1024, 2048] {
-        let g = Geometry::sphere_geometry(1., side, side / 2)?.virtualized_with(DagBuildConfig::default())?;
+        let g = Geometry::sphere_geometry(1., side, side / 2)?
+            .virtualized_with(DagBuildConfig::default())?;
         let mut pool = GeometryPool::new(&r.device);
         pool.ensure(&r.device, &r.queue, &g)?;
         let groups = pool.streamer.latest_stats.total_groups.max(
-            pool.streamer.assets.iter().map(|a| a.groups.len() as u32).sum(),
+            pool.streamer
+                .assets
+                .iter()
+                .map(|a| a.groups.len() as u32)
+                .sum(),
         );
         let resident = pool.streamer.resident_bytes;
         let mut m = ResidencyManager::new(
@@ -615,9 +648,18 @@ fn index_syscalls() -> Result<()> {
         times[1].push(t.elapsed().as_secs_f64() * 1e3);
         assert_eq!(a.nodes.len(), b.nodes.len());
     }
-    for (name, v) in ["Source::index", "read + Asset::read"].into_iter().zip(&mut times) {
+    for (name, v) in ["Source::index", "read + Asset::read"]
+        .into_iter()
+        .zip(&mut times)
+    {
         v.sort_by(f64::total_cmp);
-        println!("{nodes} nodes, {} B, {name}: p10 {:.2} p50 {:.2} p90 {:.2} ms", bytes.len(), v[3], v[15], v[27]);
+        println!(
+            "{nodes} nodes, {} B, {name}: p10 {:.2} p50 {:.2} p90 {:.2} ms",
+            bytes.len(),
+            v[3],
+            v[15],
+            v[27]
+        );
     }
     Ok(())
 }

@@ -1,7 +1,11 @@
 //! Audit mutation fuzzer for every parser a baked or source file reaches.
-//! ulimit -v 16000000; cargo test --release -j 6 -p vela-bake --all-features \
-//!   --features vela/range-streaming --test audit_fuzz -- --nocapture --test-threads 1
-#![cfg(all(feature = "gltf", feature = "obj", feature = "hdr", feature = "async-asset"))]
+//! ulimit -v 16000000; cargo test --release -j 6 -p vela-bake --all-features --test audit_fuzz -- --nocapture --test-threads 1
+#![cfg(all(
+    feature = "gltf",
+    feature = "obj",
+    feature = "hdr",
+    feature = "async-asset"
+))]
 use anyhow::{Context, Result};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -49,8 +53,24 @@ impl Rng {
     }
 }
 pub const WORDS: [u32; 18] = [
-    0, 1, 2, 3, 4, 5, 127, 128, 255, 256, 511, 512, 0x7fff_ffff, 0x8000_0000, u32::MAX, u32::MAX - 3,
-    0x7fc0_0000, 0x7f7f_ffff,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    127,
+    128,
+    255,
+    256,
+    511,
+    512,
+    0x7fff_ffff,
+    0x8000_0000,
+    u32::MAX,
+    u32::MAX - 3,
+    0x7fc0_0000,
+    0x7f7f_ffff,
 ];
 
 pub fn mutate(rng: &mut Rng, base: &[u8], out: &mut Vec<u8>) {
@@ -65,12 +85,15 @@ pub fn mutate(rng: &mut Rng, base: &[u8], out: &mut Vec<u8>) {
         match rng.below(8) {
             0 => out[i] ^= 1 << rng.below(8),
             1 => out[i] = rng.next() as u8,
-            2 | 3 => out[word..word + 4].copy_from_slice(&WORDS[rng.below(WORDS.len())].to_le_bytes()),
+            2 | 3 => {
+                out[word..word + 4].copy_from_slice(&WORDS[rng.below(WORDS.len())].to_le_bytes())
+            }
             4 => {
                 let mut v = [0; 4];
                 v.copy_from_slice(&out[word..word + 4]);
                 let d = [1u32, u32::MAX, 4, 16, 0x100][rng.below(5)];
-                out[word..word + 4].copy_from_slice(&u32::from_le_bytes(v).wrapping_add(d).to_le_bytes());
+                out[word..word + 4]
+                    .copy_from_slice(&u32::from_le_bytes(v).wrapping_add(d).to_le_bytes());
             }
             5 => out.truncate(i),
             6 => {
@@ -96,7 +119,8 @@ pub fn png(side: u32, px: impl Fn(u32, u32) -> [u8; 4]) -> Result<Vec<u8>> {
 
 pub fn native() -> Result<Vec<u8>> {
     let mesh = Geometry::sphere_geometry(1., 12, 6)?;
-    let layer = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([x as u8 * 9, y as u8 * 7, 3, 255]));
+    let layer =
+        image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([x as u8 * 9, y as u8 * 7, 3, 255]));
     let mut bake = Bake {
         materials: vec![
             Surface::default(),
@@ -121,7 +145,12 @@ pub fn native() -> Result<Vec<u8>> {
         ..Bake::default()
     };
     bake.textures[0] = Some(vela_bake::maps::compress(Slot::Base, &[layer])?);
-    bake.textures[4] = Some(vela_bake::environment::compress(&[[4., 1., 0.5]], [1, 1], 4, 4)?);
+    bake.textures[4] = Some(vela_bake::environment::compress(
+        &[[4., 1., 0.5]],
+        [1, 1],
+        4,
+        4,
+    )?);
     bake.encode()
 }
 
@@ -137,7 +166,11 @@ pub static WHERE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 pub fn hook() {
     std::panic::set_hook(Box::new(|i| {
         if let (Ok(mut w), Some(l)) = (WHERE.lock(), i.location()) {
-            *w = format!("{}:{}", l.file().rsplit('/').take(3).collect::<Vec<_>>().join("<"), l.line());
+            *w = format!(
+                "{}:{}",
+                l.file().rsplit('/').take(3).collect::<Vec<_>>().join("<"),
+                l.line()
+            );
         }
     }));
 }
@@ -156,10 +189,12 @@ pub fn check(a: &Asset<'_>) -> Vec<&'static str> {
         let Some(c) = g.clusters() else { continue };
         let b = g.bounds();
         let slack = Vec3::splat(1e-3) + b.half_size * 1e-3;
-        if g.vertices()
-            .iter()
-            .any(|v| (Vec3::from(v.position) - b.center).abs().cmpgt(b.half_size + slack).any())
-        {
+        if g.vertices().iter().any(|v| {
+            (Vec3::from(v.position) - b.center)
+                .abs()
+                .cmpgt(b.half_size + slack)
+                .any()
+        }) {
             odd.push("vertex outside mesh bounds");
         }
         for d in &c.gpu_clusters {
@@ -167,14 +202,19 @@ pub fn check(a: &Asset<'_>) -> Vec<&'static str> {
             let (center, half) = (Vec3::from(d.center), Vec3::from(d.half));
             if verts.iter().any(|&i| {
                 let p = Vec3::from(g.vertices()[i as usize].position);
-                (p - center).abs().cmpgt(half + slack).any() || (p - center).length() > d.radius * 1.001 + 1e-3
+                (p - center).abs().cmpgt(half + slack).any()
+                    || (p - center).length() > d.radius * 1.001 + 1e-3
             }) {
                 odd.push("vertex outside cluster bounds");
             }
         }
     }
     if a.materials.iter().any(|s| {
-        s.roughness < 0. || s.roughness > 1. || s.metallic < 0. || s.metallic > 1. || s.base.iter().any(|c| *c < 0.)
+        s.roughness < 0.
+            || s.roughness > 1.
+            || s.metallic < 0.
+            || s.metallic > 1.
+            || s.base.iter().any(|c| *c < 0.)
     }) {
         odd.push("material factor outside 0..1");
     }
@@ -223,16 +263,23 @@ fn native_container() -> Result<()> {
             let whole = quiet(|| Asset::read(&bytes).is_ok());
             let index = quiet(|| ranges::Source::index(&path, 1 << 20).is_ok());
             if whole != index {
-                *tally.entry(format!("DIFFER read {whole:?} index {index:?} {}", place())).or_default() += 1;
+                *tally
+                    .entry(format!("DIFFER read {whole:?} index {index:?} {}", place()))
+                    .or_default() += 1;
             }
             let cache = cache::ResourceCache::default();
             if let Err(e) = quiet(|| cache.decode(bytes.clone()).is_ok()) {
-                *tally.entry(format!("PANIC decode {} {e}", place())).or_default() += 1;
+                *tally
+                    .entry(format!("PANIC decode {} {e}", place()))
+                    .or_default() += 1;
             }
         }
     }
     std::fs::remove_file(path)?;
-    println!("VELA: {cases} cases, base {} B, peak allocation {worst:.1}x file", base.len());
+    println!(
+        "VELA: {cases} cases, base {} B, peak allocation {worst:.1}x file",
+        base.len()
+    );
     for (k, v) in tally {
         println!("  {v:>7} {k}");
     }
@@ -292,10 +339,36 @@ pub fn mutate_json(rng: &mut Rng, json: &str) -> String {
     }
     let span = spans[rng.below(spans.len())].clone();
     let values = [
-        "0", "1", "2", "3", "4", "5", "6", "7", "255", "65535", "5120", "5121", "5122", "5123", "5125", "5126",
-        "1000000", "4294967295", "18446744073709551615", "-1", "0.5", "1e38", "1e-38",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "255",
+        "65535",
+        "5120",
+        "5121",
+        "5122",
+        "5123",
+        "5125",
+        "5126",
+        "1000000",
+        "4294967295",
+        "18446744073709551615",
+        "-1",
+        "0.5",
+        "1e38",
+        "1e-38",
     ];
-    format!("{}{}{}", &json[..span.start], values[rng.below(values.len())], &json[span.end..])
+    format!(
+        "{}{}{}",
+        &json[..span.start],
+        values[rng.below(values.len())],
+        &json[span.end..]
+    )
 }
 
 #[test]
@@ -304,7 +377,10 @@ fn gltf_and_glb() -> Result<()> {
     let (json, bin) = gltf_source()?;
     let base = glb(&json, &bin);
     let first = vela_bake::gltf::import(&base, None)?;
-    assert_eq!(first.encode()?, vela_bake::gltf::import(&base, None)?.encode()?);
+    assert_eq!(
+        first.encode()?,
+        vela_bake::gltf::import(&base, None)?.encode()?
+    );
     println!("glTF base bakes; two bakes byte-identical");
     let mut rng = Rng(11);
     let mut bytes = Vec::with_capacity(base.len());
@@ -338,7 +414,11 @@ fn gltf_and_glb() -> Result<()> {
         let e = tally.entry(key).or_insert((0, label));
         e.0 += 1;
     }
-    println!("glTF: {cases} cases, base {} B, peak allocation {} B", base.len(), worst.0);
+    println!(
+        "glTF: {cases} cases, base {} B, peak allocation {} B",
+        base.len(),
+        worst.0
+    );
     for (k, (n, example)) in tally {
         let diff: String = example
             .split(',')
@@ -361,7 +441,20 @@ fn obj_text() -> Result<()> {
     let mut rng = Rng(5);
     let mut tally: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let tokens: [&[u8]; 14] = [
-        b"0", b"-9", b"99999999999", b"4294967295", b"nan", b"inf", b"1e39", b"/", b"//", b"\n", b" ", b"f 1 1 1\n", b"-1", b"18446744073709551615",
+        b"0",
+        b"-9",
+        b"99999999999",
+        b"4294967295",
+        b"nan",
+        b"inf",
+        b"1e39",
+        b"/",
+        b"//",
+        b"\n",
+        b" ",
+        b"f 1 1 1\n",
+        b"-1",
+        b"18446744073709551615",
     ];
     let cases = 600_000;
     for _ in 0..cases {
@@ -386,10 +479,17 @@ fn obj_text() -> Result<()> {
         }
         let shown = String::from_utf8_lossy(&text).replace('\n', ";");
         for (name, r) in [
-            ("groups", quiet(|| Bake::obj(&text).map(|b| b.encode().map(|_| ())))),
+            (
+                "groups",
+                quiet(|| Bake::obj(&text).map(|b| b.encode().map(|_| ()))),
+            ),
             (
                 "merged",
-                quiet(|| vela::obj::decode(&text).map(|_| Ok(())).map_err(anyhow::Error::from)),
+                quiet(|| {
+                    vela::obj::decode(&text)
+                        .map(|_| Ok(()))
+                        .map_err(anyhow::Error::from)
+                }),
             ),
         ] {
             let key = match r {
@@ -403,7 +503,10 @@ fn obj_text() -> Result<()> {
     }
     println!("OBJ: {cases} cases");
     for (k, (n, example)) in tally {
-        println!("  {n:>7} {k}   e.g. {}", example.chars().take(260).collect::<String>());
+        println!(
+            "  {n:>7} {k}   e.g. {}",
+            example.chars().take(260).collect::<String>()
+        );
     }
     Ok(())
 }

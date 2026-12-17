@@ -4,7 +4,11 @@
 //!   --features streaming-demo --test audit_content -- --nocapture --test-threads 1
 #![cfg(all(feature = "resource-streaming", feature = "texture-bc7"))]
 use anyhow::{Context, Result};
-use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use vela::{
     asset::{
         cache::{ResourceCache, SharedImage},
@@ -33,7 +37,12 @@ impl Rng {
     }
 }
 
-pub fn read_buffer(device: &w::Device, queue: &w::Queue, size: u64, record: impl FnOnce(&mut w::CommandEncoder, &w::Buffer)) -> Result<Vec<u8>> {
+pub fn read_buffer(
+    device: &w::Device,
+    queue: &w::Queue,
+    size: u64,
+    record: impl FnOnce(&mut w::CommandEncoder, &w::Buffer),
+) -> Result<Vec<u8>> {
     let out = device.create_buffer(&w::BufferDescriptor {
         label: None,
         size,
@@ -50,7 +59,13 @@ pub fn read_buffer(device: &w::Device, queue: &w::Queue, size: u64, record: impl
 }
 
 /// Compare every mip and layer of the resident texture with the source bytes.
-pub fn verify(device: &w::Device, queue: &w::Queue, m: &ResidencyManager, s: &Arc<SharedImage>, truth: &[u8]) -> Result<usize> {
+pub fn verify(
+    device: &w::Device,
+    queue: &w::Queue,
+    m: &ResidencyManager,
+    s: &Arc<SharedImage>,
+    truth: &[u8],
+) -> Result<usize> {
     let Some(e) = m.entries.get(&Arc::as_ptr(s).addr()) else {
         return Ok(0);
     };
@@ -81,8 +96,15 @@ pub fn verify(device: &w::Device, queue: &w::Queue, m: &ResidencyManager, s: &Ar
             );
         })?;
         let want = &truth[s.levels[(active.tail.first + mip) as usize].clone()];
-        for (row, expect) in got.chunks(pitch as usize).zip(want.chunks(level.bytes_per_row as usize)) {
-            anyhow::ensure!(&row[..expect.len()] == expect, "mip {mip} of tail {} differs", active.tail.first);
+        for (row, expect) in got
+            .chunks(pitch as usize)
+            .zip(want.chunks(level.bytes_per_row as usize))
+        {
+            anyhow::ensure!(
+                &row[..expect.len()] == expect,
+                "mip {mip} of tail {} differs",
+                active.tail.first
+            );
             bytes += expect.len();
         }
     }
@@ -121,9 +143,15 @@ fn streamed_texels_match_the_file() -> Result<()> {
             file.extend_from_slice(&a.to_le_bytes());
             file.extend_from_slice(&(rng.below(u64::MAX >> 6)).to_le_bytes());
         }
-        let path = Temp(std::env::temp_dir().join(format!("vela-audit-tex-{}-{i}.vela", std::process::id())));
+        let path = Temp(
+            std::env::temp_dir().join(format!("vela-audit-tex-{}-{i}.vela", std::process::id())),
+        );
         std::fs::write(&path.0, &file)?;
-        let asset = if i % 2 == 0 { Source::index(&path.0, 4096)? } else { cache.decode(file.clone())? };
+        let asset = if i % 2 == 0 {
+            Source::index(&path.0, 4096)?
+        } else {
+            cache.decode(file.clone())?
+        };
         let image = asset.images[0].clone().context("image")?;
         sources.push((image, file, path));
     }
@@ -167,7 +195,8 @@ fn instance_slots_hold_their_page() -> Result<()> {
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let mut pool = GeometryPool::new(&device);
     let (pages, page) = (64usize, 4096usize);
-    let path = Temp(std::env::temp_dir().join(format!("vela-audit-inst-{}.bin", std::process::id())));
+    let path =
+        Temp(std::env::temp_dir().join(format!("vela-audit-inst-{}.bin", std::process::id())));
     let data: Vec<u8> = (0..pages * page).map(|i| (i / page) as u8 + 1).collect();
     std::fs::write(&path.0, &data)?;
     let source = Arc::new(Source {
@@ -178,7 +207,8 @@ fn instance_slots_hold_their_page() -> Result<()> {
     let mut rng = Rng(5);
     let (mut seen, mut wrong, mut unrequested) = (0, 0, 0);
     for _ in 0..8 {
-        let mut stream = InstanceStream::new(&device, source.clone(), page, 1 + rng.below(20) as u32)?;
+        let mut stream =
+            InstanceStream::new(&device, source.clone(), page, 1 + rng.below(20) as u32)?;
         stream.buffer = device.create_buffer(&w::BufferDescriptor {
             label: Some("readable instances"),
             size: stream.buffer.size(),
@@ -216,7 +246,9 @@ fn instance_slots_hold_their_page() -> Result<()> {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
-    println!("{seen} active slots read back: {wrong} torn or empty, {unrequested} not requested this frame");
+    println!(
+        "{seen} active slots read back: {wrong} torn or empty, {unrequested} not requested this frame"
+    );
     assert_eq!((wrong, unrequested), (0, 0));
     Ok(())
 }
@@ -239,7 +271,10 @@ fn rebase_border_and_children() -> Result<()> {
         times.push(t.elapsed().as_secs_f64() * 1e3);
     }
     times.sort_by(f64::total_cmp);
-    println!("+-10 cm at a cell border: {moved}/60 frames rebase 100000 nodes, p50 {:.2} ms, p90 {:.2} ms", times[30], times[54]);
+    println!(
+        "+-10 cm at a cell border: {moved}/60 frames rebase 100000 nodes, p50 {:.2} ms, p90 {:.2} ms",
+        times[30], times[54]
+    );
 
     let mut scene = Scene::new();
     let parent = scene.add("ship").at(10., 0., 0.).id();
@@ -263,7 +298,11 @@ fn precision_after_rebase() -> Result<()> {
     let mut ids = Vec::with_capacity(1000);
     let base = 1.5e11; // one astronomical unit, in metres
     for _ in 0..1000 {
-        let p = [base + rng.below(2000) as f64 + 0.125, rng.below(2000) as f64, -base + rng.below(2000) as f64];
+        let p = [
+            base + rng.below(2000) as f64 + 0.125,
+            rng.below(2000) as f64,
+            -base + rng.below(2000) as f64,
+        ];
         ids.push((scene.spawn_at_world("x", p).id(), p));
     }
     for step in 0..20 {

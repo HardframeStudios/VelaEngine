@@ -8,15 +8,24 @@ use vela::gpu::{self, wgpu as w};
 
 #[test]
 fn lit_pipeline_on_vulkan() -> Result<()> {
-    let adapter =
-        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
     let info = adapter.get_info();
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let ok = catch_unwind(AssertUnwindSafe(|| {
-        vela::lighting::LightingPipeline::new(&device, &queue, w::TextureFormat::Rgba8UnormSrgb, 64, 64, 256);
+        vela::lighting::LightingPipeline::new(
+            &device,
+            &queue,
+            w::TextureFormat::Rgba8UnormSrgb,
+            64,
+            64,
+            256,
+        );
     }))
     .is_ok();
-    println!("{} ({:?}): LightingPipeline::new ok = {ok}", info.name, info.backend);
+    println!(
+        "{} ({:?}): LightingPipeline::new ok = {ok}",
+        info.name, info.backend
+    );
     Ok(())
 }
 
@@ -29,13 +38,21 @@ fn wgsl_to_spirv() -> Result<()> {
     };
     let text = std::fs::read_to_string(path)?;
     let module = wgsl::parse_str(&text)?;
-    let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all()).validate(&module)?;
+    let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::all())
+        .validate(&module)?;
     if std::env::var("DUMP").is_ok() {
         for (_, f) in module.functions.iter() {
             let name = f.name.clone().unwrap_or_default();
             if let Some((h, x)) = f.expressions.iter().nth(36) {
                 let at = f.expressions.get_span(h).to_range().unwrap_or(0..0);
-                println!("{name} [36] {x:?} <= {}", text[at].chars().take(90).collect::<String>().replace('\n', " "));
+                println!(
+                    "{name} [36] {x:?} <= {}",
+                    text[at]
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                        .replace('\n', " ")
+                );
             }
         }
     }
@@ -73,7 +90,9 @@ fn wgsl_to_spirv() -> Result<()> {
                 bounds_check_policies: policies,
                 ..Default::default()
             };
-            let r = catch_unwind(AssertUnwindSafe(|| spv::write_vec(&module, &info, &options, Some(&pipe)).map(|v| v.len())));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                spv::write_vec(&module, &info, &options, Some(&pipe)).map(|v| v.len())
+            }));
             failed |= r.is_err();
             println!("{} {name}: {:?}", e.name, r.map_err(|_| "PANIC"));
         }
@@ -81,10 +100,20 @@ fn wgsl_to_spirv() -> Result<()> {
             continue;
         }
         for (h, x) in e.function.expressions.iter().take(40).skip(34) {
-            println!("   {h:?} {}", format!("{x:?}").chars().take(120).collect::<String>());
+            println!(
+                "   {h:?} {}",
+                format!("{x:?}").chars().take(120).collect::<String>()
+            );
             let span = e.function.expressions.get_span(h);
             if let Some(r) = span.to_range() {
-                println!("      {}", text[r].chars().take(120).collect::<String>().replace('\n', " "));
+                println!(
+                    "      {}",
+                    text[r]
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                        .replace('\n', " ")
+                );
             }
         }
     }

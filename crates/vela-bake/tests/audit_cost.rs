@@ -11,7 +11,12 @@ use vela_bake::{Bake, maps::compress};
 pub fn noise(side: u32) -> RgbaImage {
     RgbaImage::from_fn(side, side, |x, y| {
         let h = (x / 3 * 7919 + y / 5 * 104_729).wrapping_mul(2_654_435_761);
-        Rgba([(h >> 24) as u8 / 2 + 60, (x / 9) as u8, (h >> 16) as u8, 255])
+        Rgba([
+            (h >> 24) as u8 / 2 + 60,
+            (x / 9) as u8,
+            (h >> 16) as u8,
+            255,
+        ])
     })
 }
 
@@ -39,7 +44,10 @@ fn encoder_uses_one_thread() -> Result<()> {
     }
     for (name, v) in ["serial", "parallel"].into_iter().zip(&mut times) {
         v.sort_by(f64::total_cmp);
-        println!("BC7 {side}x{side} {name}: p10 {:.1} p50 {:.1} p90 {:.1} ms", v[3], v[15], v[27]);
+        println!(
+            "BC7 {side}x{side} {name}: p10 {:.1} p50 {:.1} p90 {:.1} ms",
+            v[3], v[15], v[27]
+        );
     }
     println!("compress() for the same map with mips: {whole:?}; outputs identical");
     Ok(())
@@ -47,8 +55,16 @@ fn encoder_uses_one_thread() -> Result<()> {
 
 pub fn rss() -> Result<i64> {
     let s = std::fs::read_to_string("/proc/self/status")?;
-    let line = s.lines().find(|l| l.starts_with("VmRSS")).context("VmRSS")?;
-    Ok(line.split_whitespace().nth(1).context("value")?.parse::<i64>()? / 1024)
+    let line = s
+        .lines()
+        .find(|l| l.starts_with("VmRSS"))
+        .context("VmRSS")?;
+    Ok(line
+        .split_whitespace()
+        .nth(1)
+        .context("value")?
+        .parse::<i64>()?
+        / 1024)
 }
 
 /// C-2: one small texture keeps the bytes of the whole file in memory.
@@ -77,7 +93,13 @@ fn images_pin_the_whole_file() -> Result<()> {
             .unwrap_or(0);
         println!(
             "file {size} MiB, texture payload {} B: image holds {held} B, RSS +{} MiB",
-            asset.images.iter().flatten().flat_map(|i| &i.levels).map(|r| r.len()).sum::<usize>(),
+            asset
+                .images
+                .iter()
+                .flatten()
+                .flat_map(|i| &i.levels)
+                .map(|r| r.len())
+                .sum::<usize>(),
             rss()? - before
         );
     }
@@ -88,7 +110,11 @@ fn images_pin_the_whole_file() -> Result<()> {
 #[test]
 fn version_errors() -> Result<()> {
     let good = Bake::default().encode()?;
-    for (name, at, value) in [("version 4 (future)", 4, 4u32), ("version 0", 4, 0), ("not a VELA file", 0, 0x46546c67)] {
+    for (name, at, value) in [
+        ("version 4 (future)", 4, 4u32),
+        ("version 0", 4, 0),
+        ("not a VELA file", 0, 0x46546c67),
+    ] {
         let mut b = good.clone();
         b[at..at + 4].copy_from_slice(&value.to_le_bytes());
         println!("{name}: {:?}", Asset::read(&b).err().map(|e| e.to_string()));
@@ -101,9 +127,13 @@ fn version_errors() -> Result<()> {
 fn deterministic() -> Result<()> {
     let make = || -> Result<Vec<u8>> {
         Bake {
-            geometries: vec![Geometry::sphere_geometry(1., 200, 100)?, Geometry::box_geometry(1., 2., 3.)?],
+            geometries: vec![
+                Geometry::sphere_geometry(1., 200, 100)?,
+                Geometry::box_geometry(1., 2., 3.)?,
+            ],
             textures: {
-                let mut t: [Option<vela_bake::TextureData>; IMAGE_SLOTS] = [const { None }; IMAGE_SLOTS];
+                let mut t: [Option<vela_bake::TextureData>; IMAGE_SLOTS] =
+                    [const { None }; IMAGE_SLOTS];
                 t[0] = Some(compress(Slot::Base, &[noise(64)])?);
                 t
             },

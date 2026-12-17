@@ -78,37 +78,6 @@ impl ResidencyManager {
         } else {
             end_mip
         };
-        // A smaller tail is a suffix of the resident one: copy it on the device
-        // instead of waiting for a page or for host bandwidth.
-        #[cfg(feature = "mip-reuse")]
-        if demote
-            && quota != 0
-            && let Some(active) = &e.active
-        {
-            let texture = Texture::allocate(&self.device, layout)?;
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            for mip in 0..layout.mip_count {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        mip_level: tail.first - active.tail.first + mip,
-                        ..active.texture.texture.as_image_copy()
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        mip_level: mip,
-                        ..texture.texture.as_image_copy()
-                    },
-                    layout.level(mip)?.physical,
-                );
-            }
-            self.queue.submit([encoder.finish()]);
-            self.evict_resident(key);
-            self.stats.texture_bytes += tail.bytes;
-            self.stats.texture_copied += tail.bytes;
-            if let Some(e) = self.entries.get_mut(&key) {
-                e.active = Some(Resident { texture, tail });
-            }
-            return Ok(false);
-        }
         if replace {
             if !e.source.can_replace(
                 tail,

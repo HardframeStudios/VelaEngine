@@ -46,6 +46,12 @@ pub struct RootVelocity {
     pub linear: Vec3,
     pub angular: Vec3,
 }
+impl RootVelocity {
+    /// Velocity of a point fixed to the actor, expressed in actor axes.
+    pub fn at(self, point: Vec3) -> Vec3 {
+        self.linear + self.angular.cross(point)
+    }
+}
 #[derive(Debug)]
 pub struct RootMotion {
     pub joint: u32,
@@ -143,14 +149,37 @@ impl RootMotion {
         b: f32,
         loops: i64,
     ) -> Result<RootDelta> {
-        let mut delta = self.sample(clip, a)?.inverse();
-        if loops != 0 {
-            let cycle = self
-                .sample(clip, clip.duration)?
-                .then(self.sample(clip, 0.)?.inverse());
-            delta = delta.then(cycle.repeat(loops));
+        let start = self.sample(clip, a)?;
+        let end = self.sample(clip, b)?;
+        if self.rotation.is_none() {
+            // The rest basis cancels exactly. Avoid exponentiating even a
+            // tiny spurious rotation over millions of straight strides.
+            let mut translation = end.translation - start.translation;
+            if loops != 0 && self.translation.is_some() {
+                let stride = self.sample(clip, clip.duration)?.translation
+                    - self.sample(clip, 0.)?.translation;
+                translation += stride * loops as f32;
+            }
+            return Ok(RootDelta {
+                translation,
+                rotation: Quat::IDENTITY,
+            });
         }
-        let step = delta.then(self.sample(clip, b)?);
+        // Subtract before rotating: a stationary offset pivot must stay fixed,
+        // including when raising a whole turning cycle to a large power.
+        let relative = |a: RootDelta, b: RootDelta| RootDelta {
+            translation: a.rotation.conjugate() * (b.translation - a.translation),
+            rotation: (a.rotation.conjugate() * b.rotation).normalize(),
+        };
+        let step = if loops == 0 {
+            relative(start, end)
+        } else {
+            let first = self.sample(clip, 0.)?;
+            let cycle = relative(first, self.sample(clip, clip.duration)?);
+            relative(start, first)
+                .then(cycle.repeat(loops))
+                .then(relative(first, end))
+        };
         let basis = self.rest.rotation;
         Ok(RootDelta {
             translation: basis * step.translation,
@@ -199,6 +228,69 @@ impl RootMotion {
         self.advance_at_rate(clip, [a.into(), b.into()], loops, dt, fade, rate)
     }
 
+    /// Batch complete fade cycles at their mean starting weight. Translation
+    /// with no turn is affine in that weight, so a single batch is exact.
+    /// For noncommuting turns use bounded midpoint quadrature across the fade,
+    /// preserving authored key order within each representative cycle.
+    pub fn fade_cycles(
+        &self,
+        clip: &AnimationClip,
+        clock: f64,
+        duration: f32,
+        rate: f64,
+        count: i64,
+    ) -> Result<RootDelta> {
+        let reverse = rate < 0.;
+        let length = f64::from(clip.duration);
+        let period = length / rate.abs();
+        let (start, end) = if reverse { (length, 0.) } else { (0., length) };
+        let cycle = |base: f64, seconds: f64, fade: f32| -> Result<RootDelta> {
+            let mut a = start;
+            let mut delta = RootDelta::default();
+            while a != end {
+                let [_, b] = self.interval(clip, a, reverse);
+                let span = (b - a) / (end - start);
+                if span <= 0. {
+                    return Err(AnimationError::Track);
+                }
+                let weight = (base + (a - start) / (end - start) * seconds) / f64::from(fade);
+                delta = delta.then(self.fade_prefix(
+                    clip,
+                    a as f32,
+                    b as f32,
+                    [weight as f32, (span * seconds) as f32],
+                    fade,
+                    reverse,
+                )?);
+                a = b;
+            }
+            Ok(delta)
+        };
+        if self.rotation.is_none() && self.from_velocity.angular == Vec3::ZERO {
+            // Separate constant and ramp terms. Adding a tiny period to a
+            // large f32 weight would erase the motion of an out-and-back cycle.
+            let stride = self.pivot_delta(clip, start as f32, end as f32, 0)?;
+            let ramp = cycle(0., 1., 1.)?;
+            let middle = clock + (count - 1) as f64 * 0.5 * period;
+            let factor = count as f64 / f64::from(duration);
+            return Ok(RootDelta {
+                translation: stride.translation * (middle * factor) as f32
+                    + ramp.translation * (period * factor) as f32,
+                rotation: Quat::IDENTITY,
+            });
+        }
+        let batches = count.min(64);
+        let mut out = RootDelta::default();
+        let mut done = 0;
+        for batch in 0..batches {
+            let n = (count - done) / (batches - batch);
+            let middle = clock + (done as f64 + (n - 1) as f64 * 0.5) * period;
+            out = out.then(cycle(middle, period, duration)?.repeat(n));
+            done += n;
+        }
+        Ok(out)
+    }
+
     pub fn advance_at_rate(
         &mut self,
         clip: &AnimationClip,
@@ -225,7 +317,8 @@ impl RootMotion {
         let mut tail = true;
         let mut incoming_frame = Quat::IDENTITY;
         let pivot = self.rest.translation;
-        let outgoing = self.from_velocity.linear + self.from_velocity.angular.cross(pivot);
+        let outgoing = self.from_velocity.at(pivot);
+        let mut angular_span = 0.;
         if elapsed < duration {
             let rate = f64::from(rate);
             let length = f64::from(clip.duration);
@@ -253,6 +346,21 @@ impl RootMotion {
                     };
                     delta = delta.then(prefix(clock).inverse().then(prefix(finish)));
                     break;
+                }
+                // Leave the endpoint interval to the normal path for its
+                // one-sided velocity. Never step once per microscopic loop.
+                const MAX_EXACT_CYCLES: i64 = 1024;
+                let boundary = if reverse { length } else { 0. };
+                if loops.saturating_abs() > MAX_EXACT_CYCLES && a == boundary {
+                    let period = length / rate.abs();
+                    let whole = ((finish - clock) / period) as i64;
+                    let count = whole.min(loops.saturating_abs()).saturating_sub(1);
+                    if count >= MAX_EXACT_CYCLES {
+                        delta = delta.then(self.fade_cycles(clip, clock, duration, rate, count)?);
+                        clock = (clock + period * count as f64).min(finish);
+                        loops -= loops.signum() * count;
+                        continue;
+                    }
                 }
                 let [start, limit] = self.interval(clip, a, reverse);
                 let end = if loops != 0 {
@@ -296,6 +404,7 @@ impl RootMotion {
                 let old = prefix(a)?;
                 let new = prefix(next)?;
                 delta = delta.then(old.inverse().then(new));
+                angular_span = ((next - origin) / rate) as f32;
                 if !tail && span >= finish - clock && self.translation.is_some() {
                     // The authored velocity is in endpoint axes, but the
                     // translation prefix moves in the interval anchor's axes.
@@ -339,10 +448,32 @@ impl RootMotion {
             incoming
         } else {
             let w = ((elapsed + dt) / duration).min(1.);
+            let spin = self.from_velocity.angular;
+            let mut angular = spin.lerp(incoming.angular, w);
+            if spin != Vec3::ZERO
+                && self
+                    .rotation
+                    .is_some_and(|i| clip.tracks[i].interpolation == Interpolation::Linear)
+            {
+                // The linear prefix is exp(axis), not a product of infinitesimal
+                // turns. Its body velocity is the SO(3) right Jacobian times
+                // axis', not simply axis' when the two spins are not parallel.
+                let mean = w - 0.5 * angular_span / duration;
+                let axis = spin.lerp(incoming.angular, mean) * angular_span;
+                let angle = axis.length();
+                let (a, b) = if angle < 0.01 {
+                    (0.5, 1. / 6.)
+                } else {
+                    let (s, c) = angle.sin_cos();
+                    ((1. - c) / angle.powi(2), (angle - s) / angle.powi(3))
+                };
+                let cross = axis.cross(angular);
+                angular += axis.cross(cross) * b - cross * a;
+            }
             RootVelocity {
                 linear: (self.fade_rotation.conjugate() * outgoing)
                     .lerp(incoming_frame * incoming.linear, w),
-                angular: self.from_velocity.angular.lerp(incoming.angular, w),
+                angular,
             }
         };
         self.velocity.linear -= self.velocity.angular.cross(pivot);
@@ -420,8 +551,14 @@ impl RootMotion {
     }
 
     pub fn shortest_axis(q: Quat) -> Vec3 {
-        if q.w < 0. {
-            (-q).to_scaled_axis()
+        Self::signed_axis(if q.w < 0. { -q } else { q })
+    }
+
+    pub fn signed_axis(q: Quat) -> Vec3 {
+        // glam treats a very small turn as zero. Its first-order logarithm
+        // still matters when the same cycle is repeated billions of times.
+        if q.w > 0. && q.xyz().length_squared() < 1e-8 {
+            q.xyz() * 2.
         } else {
             q.to_scaled_axis()
         }
@@ -473,7 +610,7 @@ impl RootMotion {
             for j in 1..=STEPS {
                 let u = j as f32 / STEPS as f32;
                 let q = sample(if j == STEPS { b } else { a + (b - a) * u });
-                let arc = self.rest.rotation * (previous.conjugate() * q).to_scaled_axis();
+                let arc = self.rest.rotation * Self::signed_axis(previous.conjugate() * q);
                 let w = weight + change * ((j as f32 - 0.5) / STEPS as f32);
                 turn *=
                     Quat::from_scaled_axis(arc * w + spin * ((1. - w) * seconds / STEPS as f32));

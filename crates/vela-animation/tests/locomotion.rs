@@ -117,6 +117,112 @@ fn turning_cycles_compose_and_reverse_in_actor_space() -> Result<()> {
 }
 
 #[test]
+fn billion_cycle_fades_batch_forward_reverse_and_unweighted_tail() -> Result<()> {
+    let period = 2_f32.powi(-30);
+    let stride = Arc::new(AnimationClip::new(
+        "tiny",
+        vec![AnimationTrack::compress(
+            Channel::Translation,
+            0,
+            Interpolation::Linear,
+            &[0., period],
+            &[Vec4::ZERO, Vec4::X * period],
+        )?],
+    ));
+    for speed in [-1., 1.] {
+        for fade in [0.5, 1.] {
+            let mut g = graph()?;
+            let m = &mut g.mixer;
+            m.speed = speed;
+            m.play(stride.clone(), fade);
+            m.update(1., AnimationLod::for_screen_height(0., 0))?;
+            let root = m.root.as_ref().ok_or(AnimationError::Target)?;
+            assert!((root.delta.translation.x - speed * (1. - fade * 0.5)).abs() < 1e-5);
+            assert!((root.velocity.linear.x - speed).abs() < 1e-5);
+        }
+    }
+    let mut g = graph()?;
+    let m = &mut g.mixer;
+    let back = AnimationTrack::compress(
+        Channel::Translation,
+        0,
+        Interpolation::Linear,
+        &[0., period * 0.5, period],
+        &[Vec4::ZERO, Vec4::X, Vec4::ZERO],
+    )?;
+    m.play(Arc::new(AnimationClip::new("return", vec![back])), 1.);
+    m.update(1., Default::default())?;
+    let root = m.root.as_ref().ok_or(AnimationError::Target)?;
+    assert!((root.delta.translation.x + 0.5).abs() < 1e-5);
+
+    let q = Quat::from_rotation_y(period);
+    let tiny_turn = AnimationTrack::compress(
+        Channel::Rotation,
+        0,
+        Interpolation::Linear,
+        &[0., period],
+        &[Vec4::W, Vec4::from_array(q.to_array())],
+    )?;
+    m.seek(0.)?;
+    m.play(Arc::new(AnimationClip::new("turn", vec![tiny_turn])), 1.);
+    m.update(1., Default::default())?;
+    let root = m.root.as_ref().ok_or(AnimationError::Target)?;
+    assert!((root.delta.rotation.to_scaled_axis().y - 0.5).abs() < 1e-4);
+    Ok(())
+}
+
+#[test]
+fn interrupting_mixed_axis_turns_preserves_spin_and_offset_pivot() -> Result<()> {
+    let pivot = Vec3::new(2., 3., -1.);
+    let skeleton = Skeleton::new(vec![Joint {
+        rest: Local {
+            translation: pivot,
+            ..Default::default()
+        },
+        ..Default::default()
+    }])?;
+    let turn = |axis| -> Result<_> {
+        let q = Quat::from_axis_angle(axis, 2.);
+        Ok(Arc::new(AnimationClip::new(
+            "turn",
+            vec![AnimationTrack::compress(
+                Channel::Rotation,
+                0,
+                Interpolation::Linear,
+                &[0., 1.],
+                &[Vec4::W, Vec4::from_array(q.to_array())],
+            )?],
+        )))
+    };
+    let mut m = AnimationMixer::new(skeleton.into(), turn(Vec3::Y)?)?;
+    m.extract_root(0)?;
+    m.update(0.25, Default::default())?;
+    m.play(turn(Vec3::X)?, 1.);
+    m.update(0.6, Default::default())?;
+    let spin = m
+        .root
+        .as_ref()
+        .ok_or(AnimationError::Target)?
+        .velocity
+        .angular;
+    m.update(0.0005, Default::default())?;
+    let step = m.root.as_ref().ok_or(AnimationError::Target)?.delta;
+    assert!((step.rotation.to_scaled_axis() / 0.0005).distance(spin) < 0.003);
+
+    // A stopped non-looping clip coasts during the fade. Interrupt it again.
+    m.looping = false;
+    m.play(Arc::new(AnimationClip::default()), 1.);
+    m.update(0.25, Default::default())?;
+    let coast = m.root.as_ref().ok_or(AnimationError::Target)?;
+    assert!(coast.velocity.at(pivot).length() < 1e-5);
+    m.play(turn(Vec3::Z)?, 0.5);
+    m.update(0.25, Default::default())?;
+    let d = m.root.as_ref().ok_or(AnimationError::Target)?.delta;
+    assert!((d.translation + d.rotation * pivot).distance(pivot) < 1e-5);
+    Ok(())
+}
+
+#[test]
 fn fade_integrates_authored_motion_independently_of_tick_rate() -> Result<()> {
     let track = |mode, times: &[f32], values: &[Vec4]| {
         AnimationTrack::compress(Channel::Translation, 0, mode, times, values)

@@ -145,9 +145,13 @@ impl AnimationMixer {
                 } else {
                     0.
                 };
-                root.velocity.linear =
-                    root.fade_rotation.conjugate() * root.from_velocity.linear * old;
+                // The clamped clip stops at the pivot, not at the actor
+                // origin. Coast in fade-start axes, then shift back to origin.
+                let pivot = root.rest.translation;
                 root.velocity.angular = root.from_velocity.angular * old;
+                root.velocity.linear =
+                    root.fade_rotation.conjugate() * root.from_velocity.at(pivot) * old
+                        - root.velocity.angular.cross(pivot);
             }
         }
         self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);

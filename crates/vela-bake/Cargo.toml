@@ -32,6 +32,7 @@ texture-compressor = { version = "0.2.4", optional = true }
 
 [dev-dependencies]
 bcdec_rs = "0.2"
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
 
 [lints]
 workspace = true

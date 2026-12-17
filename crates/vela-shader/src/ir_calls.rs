@@ -5,6 +5,7 @@
 //! *part* of it: a struct member, an array element, a matrix column or a vector component.
 //! Validation accepts such a call, yet `naga::back::spv` has no id for the pointer and panics
 //! (`Expression [N] is not cached!`), so the shader runs on Metal and stops the process on Vulkan.
+//! Later naga versions reject the call in the validator, on every backend (gfx-rs/wgpu#11091).
 
 use crate::error::ShaderError;
 use naga::{

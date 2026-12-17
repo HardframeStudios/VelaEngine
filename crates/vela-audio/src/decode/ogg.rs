@@ -17,6 +17,7 @@ pub struct Page {
     pub granule: u64,
     pub packets: usize,
     pub eos: bool,
+    pub valid: bool,
 }
 
 pub type Pages = Arc<Mutex<VecDeque<Page>>>;
@@ -24,7 +25,10 @@ pub type Pages = Arc<Mutex<VecDeque<Page>>>;
 #[derive(Default)]
 pub struct Clock {
     pub packets_left: usize,
-    pub granule: u64,
+    pub granule: Option<u64>,
+    pub delta: Option<u64>,
+    pub page_frames: u64,
+    pub eos: bool,
 }
 impl Clock {
     /// RFC 7845 §4.4: the final page has a budget of EOS minus the
@@ -34,16 +38,51 @@ impl Clock {
             self.packets_left -= 1;
             return Ok(None);
         }
+        if self.eos {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut queue = pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
         while let Some(page) = queue.pop_front() {
             if page.serial != serial {
                 continue;
             }
-            self.packets_left = page.packets.saturating_sub(1);
-            let previous = std::mem::replace(&mut self.granule, page.granule);
-            return Ok(page.eos.then(|| page.granule.saturating_sub(previous)));
+            if !page.valid || page.packets == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.packets_left = page.packets - 1;
+            self.delta = match self.granule {
+                Some(previous) => Some(
+                    page.granule
+                        .checked_sub(previous)
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                ),
+                None => None,
+            };
+            self.granule = Some(page.granule);
+            self.page_frames = 0;
+            self.eos = page.eos;
+            return Ok(page.eos.then_some(self.delta.unwrap_or(page.granule)));
         }
-        Ok(None)
+        // A packet without a matching page has no trustworthy trim budget.
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    /// Compare completed pages with actual packet lengths. Only the first
+    /// page can carry a positive initial offset (§4.5), and only EOS can trim.
+    pub fn account(&mut self, frames: usize) -> io::Result<()> {
+        self.page_frames += frames as u64;
+        if self.packets_left == 0 {
+            let valid = match (self.delta, self.eos) {
+                (Some(delta), true) => delta <= self.page_frames,
+                (Some(delta), false) => delta == self.page_frames,
+                (None, false) => self.granule.is_some_and(|g| g >= self.page_frames),
+                (None, true) => true,
+            };
+            if !valid {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -131,14 +170,15 @@ impl Observer {
         let eos = h[5] & 4 != 0;
         // OpusHead and OpusTags have granule zero. A segment shorter than
         // 255 completes one packet, including packets continued across pages.
-        if (granule == 0 && !eos)
-            || granule == u64::MAX
-            || self.crc.crc().to_le_bytes() != h[22..26]
-        {
+        let valid = self.crc.crc().to_le_bytes() == h[22..26];
+        if valid && granule == 0 && !eos {
             return Ok(());
         }
         let packets = h[27..self.used].iter().filter(|&&n| n < 255).count();
-        if packets != 0 {
+        // Preserve corruption in stream order. A damaged lacing table may
+        // have consumed the following capture pattern even if the demuxer
+        // recovered it. Reject that link instead of publishing untrimmed PCM.
+        if packets != 0 || !valid {
             let serial =
                 u32::from_le_bytes(*h[14..].first_chunk().ok_or(io::ErrorKind::InvalidData)?);
             let mut pages = self.pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
@@ -148,6 +188,7 @@ impl Observer {
                 pages.pop_front();
             }
             pages.push_back(Page {
+                valid: valid && granule <= i64::MAX as u64,
                 serial,
                 granule,
                 packets,

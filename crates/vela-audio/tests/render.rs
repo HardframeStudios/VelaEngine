@@ -51,6 +51,76 @@ fn render_neither_allocates_nor_frees() {
     assert!(!mix.voices[0].playing);
     assert!(output.iter().flatten().all(|s| (s - 0.1).abs() < 1e-5));
 }
+
+#[test]
+fn muted_resampling_advances_without_corrupting_other_voices() {
+    let mut mix = Mixer::new(48000, 2);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[0.25; 4])));
+    let mut muted = Voice::new(Clip::mono(24000, &[f32::MAX; 2]));
+    muted.gain = 0.;
+    mix.voices.push(muted);
+    let mut out = [[0.; 2]; 4];
+    mix.render(&mut out);
+    assert_eq!(out, [[0.25; 2]; 4]);
+    assert_eq!(mix.voices[1].cursor, 2.);
+    assert!(!mix.voices[1].playing);
+}
+
+#[test]
+fn invalid_mix_lanes_preserve_prior_audio_across_vector_and_tail() {
+    let mut source = [[f32::NAN, 0.25]; 11];
+    source[5][0] = f32::INFINITY;
+    source[8][0] = f32::MAX;
+    for add in [simd::add, simd::add_scalar] {
+        let mut out = [[0.25; 2]; 11];
+        add(&mut out, &source, [2., 1.]);
+        assert_eq!(out, [[0.25, 0.5]; 11]);
+        add(&mut out, &source, [0.; 2]);
+        assert_eq!(out, [[0.25, 0.5]; 11]);
+    }
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn invalid_stream_pcm_does_not_erase_resident_audio() {
+    let mut mix = Mixer::new(48000, 1);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[0.25; 11])));
+    let (mut tx, music) = vela_audio::stream::Music::channel(11);
+    for _ in 0..11 {
+        assert!(tx.push([f32::NAN, 0.]).is_ok());
+    }
+    mix.music.push(music);
+    let mut out = [[0.; 2]; 11];
+    mix.render(&mut out);
+    assert_eq!(out, [[0.25; 2]; 11]);
+    assert!(mix.music[0].reader.is_empty());
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn muted_impulses_still_reach_the_delay_line() -> Result<(), &'static str> {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural, Coverage};
+    let mix = Mixer::new(48000, 1);
+    let mut voice = Voice::new(Clip::mono(48000, &[1., 0.])).at(Vec3::X);
+    voice.binaural = Some(Binaural::new(std::sync::Arc::new(Bank {
+        rate: 48000,
+        taps: 2,
+        coverage: Coverage::FullSphere,
+        directions: vec![Vec3::X],
+        impulses: vec![[0.; 2], [1.; 2]],
+    })));
+    voice.gain = 0.;
+    let mut out = [[0.25; 2]];
+    voice.mix(&mut out, &mix.bus);
+    assert_eq!(out, [[0.25; 2]]);
+    let filter = voice.binaural.as_mut().ok_or("filter")?;
+    assert_eq!(filter.tail, 1);
+    assert_eq!(filter.process(f32::INFINITY), [1.; 2]);
+    assert_eq!(filter.process(0.), [0.; 2]);
+    Ok(())
+}
+
 #[cfg(feature = "output")]
 #[test]
 fn additive_device_render_starts_silent_on_every_chunk() {
@@ -58,6 +128,7 @@ fn additive_device_render_starts_silent_on_every_chunk() {
     let mut scratch = [[0.75; 2]; 3];
     let mut out = [0.; 14];
     let mut add = |frames: &mut [[f32; 2]]| {
+        assert!(!frames.is_empty());
         for frame in frames {
             frame[0] += 0.25;
             frame[1] -= 0.5;
@@ -68,6 +139,8 @@ fn additive_device_render_starts_silent_on_every_chunk() {
         Output::render_into(&mut out, 2, &mut scratch, &mut add);
         assert_eq!(out.as_chunks::<2>().0, &[[0.25, -0.5]; 7]);
     }
+    Output::render_into(&mut out[..7], 2, &mut scratch, &mut add);
+    assert_eq!(out[6], 0.);
     Output::render_into(&mut out[..3], 2, &mut scratch, &mut add);
     assert_eq!(out[..3], [0.25, -0.5, 0.]);
     Output::render_into(&mut out, 2, &mut [], &mut add);
@@ -545,6 +618,22 @@ fn bank_changes_rebuild_history_off_thread_or_bypass() -> std::io::Result<()> {
         impulses: vec![[0.; 2]],
     });
     assert!(filter.replace_bank(malformed).is_err());
+    for (dir, coefficient) in [
+        (Vec3::X, f32::NAN),
+        (Vec3::X, f32::INFINITY),
+        (Vec3::NAN, 0.),
+        (Vec3::ZERO, 0.),
+    ] {
+        let bad = std::sync::Arc::new(Bank {
+            rate: 48000,
+            taps: 1,
+            coverage: vela_audio::hrtf::Coverage::FullSphere,
+            directions: vec![dir],
+            impulses: vec![[coefficient, 0.]],
+        });
+        assert!(!Binaural::new(bad.clone()).ready());
+        assert!(filter.replace_bank(bad).is_err());
+    }
     assert!(filter.ready());
     assert!(std::sync::Arc::ptr_eq(&filter.bank, &next));
     assert_eq!(

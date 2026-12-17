@@ -60,12 +60,13 @@ impl Output {
                 0.
             })
         };
+        let (data, tail) = data.split_at_mut(data.len() - data.len() % channels);
+        tail.fill(T::from_sample(0.));
         for chunk in data.chunks_mut(chunk_size) {
             let frames = &mut scratch[..chunk.len() / channels];
             frames.fill([0.; 2]);
             render(frames);
-            let mut channels_out = chunk.chunks_exact_mut(channels);
-            for (dst, &[l, r]) in channels_out.by_ref().zip(frames.iter()) {
+            for (dst, &[l, r]) in chunk.chunks_exact_mut(channels).zip(frames.iter()) {
                 if channels == 1 {
                     dst[0] = sample(l.midpoint(r));
                 } else {
@@ -74,7 +75,6 @@ impl Output {
                     dst[2..].fill(T::from_sample(0.));
                 }
             }
-            channels_out.into_remainder().fill(T::from_sample(0.));
         }
     }
     pub fn start<T: SizedSample + FromSample<f32>>(

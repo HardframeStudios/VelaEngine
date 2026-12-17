@@ -32,6 +32,23 @@ pub struct Link {
     pub clock: Option<ogg::Clock>,
 }
 
+impl Link {
+    /// Both EOF and a new logical stream must settle the previous page.
+    pub fn finish(&self) -> io::Result<()> {
+        #[cfg(feature = "opus")]
+        if let Some(clock) = &self.clock
+            && (!clock.eos
+                || clock.packets_left != 0
+                || self.pre_skip != 0
+                // A single-page stream can start at a nonzero timestamp.
+                || (clock.delta.is_some() && self.remaining != Some(0)))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
 pub struct Decoder {
     pub format: Box<dyn FormatReader>,
     pub codec: Box<dyn AudioDecoder>,
@@ -119,8 +136,12 @@ impl Decoder {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    self.link.finish()?;
+                    return Ok(false);
+                }
                 Err(Error::ResetRequired) => {
+                    self.link.finish()?;
                     // The demuxer has already installed the next track list.
                     // Keep the output rate and the stream resampler continuous.
                     (self.track, self.codec, self.link) = Self::select_track(self.format.as_ref())?;
@@ -137,9 +158,17 @@ impl Decoder {
             {
                 // Consume this budget using actual decoded PCM lengths, not
                 // the demuxer's five-bit estimate of the six-bit frame count.
-                self.link.remaining = Some(budget.saturating_sub(self.link.pre_skip as u64));
+                self.link.remaining = Some(
+                    budget
+                        .checked_sub(self.link.pre_skip as u64)
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                );
             }
             let decoded = self.codec.decode(&packet).map_err(io::Error::other)?;
+            #[cfg(feature = "opus")]
+            if let Some(clock) = &mut self.link.clock {
+                clock.account(decoded.frames())?;
+            }
             if decoded.is_empty() {
                 continue;
             }

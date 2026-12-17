@@ -2,6 +2,24 @@
 use vela_audio::room::{Room, panel_energy, pulse};
 
 #[test]
+fn invalid_absorption_is_rigid_and_invalid_drives_are_silent() -> Result<(), &'static str> {
+    let mut room = Room::new(9, 9, 0.04, 343.).ok_or("room")?;
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        room.walls[20] = Some(invalid);
+        room.prepare();
+        assert_eq!(room.walls[20], Some(0.));
+        room.step([4, 4], invalid);
+        for _ in 0..12 {
+            room.step([4, 4], 0.);
+        }
+        assert!(room.pressure.iter().all(|&p| p == 0.));
+        room.step([4, 4], 1.);
+        assert!(room.pressure[40] > 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn uniform_pressure_is_stationary_with_wall_loss() -> Result<(), &'static str> {
     for alpha in [0., 0.00000012, 0.001, 0.01, 0.1, 0.2, 1.] {
         let mut room = Room::new(3, 3, 0.04, 343.).ok_or("room")?;

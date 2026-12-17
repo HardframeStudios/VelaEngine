@@ -247,6 +247,57 @@ fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()
 
 #[cfg(feature = "opus")]
 #[test]
+fn opus_rejects_damaged_pages_and_impossible_granules() -> std::io::Result<()> {
+    use std::io::Cursor;
+    use symphonia::core::{
+        checksum::Crc32,
+        io::{Monitor, ReadOnlySource},
+    };
+    use vela_audio::decode::Decoder;
+
+    let (headers, page) = include_bytes!("aggregate.opus").split_at(137);
+    let make = |seq: u32, flags, gp: u64| {
+        let mut data = page.to_vec();
+        data[5] = flags;
+        data[6..14].copy_from_slice(&gp.to_le_bytes());
+        data[18..22].copy_from_slice(&seq.to_le_bytes());
+        data[22..26].fill(0);
+        let mut crc = Crc32::new(0);
+        crc.process_buf_bytes(&data);
+        data[22..26].copy_from_slice(&crc.crc().to_le_bytes());
+        data
+    };
+    let first = make(2, 0, 5760);
+    let decode = |data| Decoder::new(Box::new(Cursor::new(data))).and_then(Decoder::clip);
+    let forward = |data| {
+        Decoder::new(Box::new(ReadOnlySource::new(Cursor::new(data)))).and_then(Decoder::clip)
+    };
+    let valid = [headers, &first, &make(3, 4, 10680)].concat();
+    assert_eq!(decode(valid.clone())?.frames.len(), 10560);
+    assert_eq!(forward(valid)?.frames.len(), 10560);
+
+    // Corrupt lacing swallows the next capture byte in the observer, while
+    // the demuxer can recover the final page. Never guess the trim length.
+    let mut damaged = make(3, 0, 11520);
+    damaged[28] += 1;
+    for bad in [
+        [headers, &first, &damaged, &make(4, 4, 10680)].concat(),
+        [headers, &first, &make(3, 4, 5000)].concat(),
+        [headers, &first, &make(3, 4, 13000)].concat(),
+        [headers, &first, &make(3, 0, 10680), &make(4, 4, 15600)].concat(),
+        [headers, &first].concat(),
+    ] {
+        for next in [b"".as_slice(), include_bytes!("tone.opus").as_slice()] {
+            let data = [bad.as_slice(), next].concat();
+            assert!(decode(data.clone()).is_err());
+            assert!(forward(data).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "opus")]
+#[test]
 fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()> {
     use std::io::{Cursor, Error};
     use vela_audio::decode::Decoder;

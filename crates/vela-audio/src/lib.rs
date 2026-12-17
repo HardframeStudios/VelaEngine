@@ -399,8 +399,9 @@ impl Voice {
             } else {
                 frame
             };
-            for channel in 0..2 {
-                dst[channel] += frame[channel] * gain[channel];
+            // Mute only the contribution, not the phase, ramps or delay line.
+            if gain != [0.; 2] {
+                simd::add_frame(dst, frame, gain);
             }
             if !self.looping && phase >= period {
                 #[cfg(feature = "hrtf")]

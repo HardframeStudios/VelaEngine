@@ -2,10 +2,23 @@
 //! instructions only; no feature detection or lazy initialization in render.
 use crate::Frame;
 
+/// Keep earlier voices intact if a source lane or its scaled sum overflows.
+#[inline]
+pub fn add_frame(dst: &mut Frame, src: Frame, gain: Frame) {
+    for ((d, s), g) in dst.iter_mut().zip(src).zip(gain) {
+        let sum = *d + s * g;
+        if sum.is_finite() {
+            *d = sum;
+        }
+    }
+}
+
 pub fn add_scalar(dst: &mut [Frame], src: &[Frame], gain: Frame) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        d[0] += s[0] * gain[0];
-        d[1] += s[1] * gain[1];
+    if gain == [0.; 2] {
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        add_frame(d, s, gain);
     }
 }
 pub fn dot_scalar(pairs: &[Frame], weights: &[f32]) -> Frame {
@@ -23,6 +36,9 @@ pub mod native {
     use std::arch::aarch64::*;
     #[inline]
     pub fn add(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        if gain == [0.; 2] {
+            return;
+        }
         let n = dst.len().min(src.len());
         let (out, tail) = dst[..n].as_chunks_mut::<2>();
         let (input, rest) = src[..n].as_chunks::<2>();
@@ -32,6 +48,10 @@ pub mod native {
         unsafe {
             let g = vld1_f32(gain.as_ptr());
             let g = vcombine_f32(g, g);
+            let mix = |a, v| {
+                let sum = vfmaq_f32(a, v, g);
+                vbslq_f32(vcaleq_f32(sum, vdupq_n_f32(f32::MAX)), sum, a)
+            };
             let (groups, leftover) = out.as_chunks_mut::<4>();
             let (sources, remaining) = input.as_chunks::<4>();
             // Four independent vectors per group; x4 loads/stores cover
@@ -42,18 +62,13 @@ pub mod native {
                 let a = vld1q_f32_x4(p);
                 vst1q_f32_x4(
                     p,
-                    float32x4x4_t(
-                        vfmaq_f32(a.0, v.0, g),
-                        vfmaq_f32(a.1, v.1, g),
-                        vfmaq_f32(a.2, v.2, g),
-                        vfmaq_f32(a.3, v.3, g),
-                    ),
+                    float32x4x4_t(mix(a.0, v.0), mix(a.1, v.1), mix(a.2, v.2), mix(a.3, v.3)),
                 );
             }
             for (d, s) in leftover.iter_mut().zip(remaining) {
                 let p = d.as_mut_ptr().cast();
                 let v = vld1q_f32(s.as_ptr().cast());
-                vst1q_f32(p, vfmaq_f32(vld1q_f32(p), v, g));
+                vst1q_f32(p, mix(vld1q_f32(p), v));
             }
         }
         add_scalar(tail, rest, gain);
@@ -140,6 +155,9 @@ pub mod native {
     use std::arch::x86_64::*;
     #[inline]
     pub fn add(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        if gain == [0.; 2] {
+            return;
+        }
         let n = dst.len().min(src.len());
         let (out, tail) = dst[..n].as_chunks_mut::<2>();
         let (input, rest) = src[..n].as_chunks::<2>();
@@ -150,7 +168,14 @@ pub mod native {
             for (d, s) in out.iter_mut().zip(input) {
                 let p = d.as_mut_ptr().cast();
                 let v = _mm_loadu_ps(s.as_ptr().cast());
-                _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p), _mm_mul_ps(v, g)));
+                let old = _mm_loadu_ps(p);
+                let sum = _mm_add_ps(old, _mm_mul_ps(v, g));
+                let abs = _mm_andnot_ps(_mm_set1_ps(-0.), sum);
+                let valid = _mm_cmple_ps(abs, _mm_set1_ps(f32::MAX));
+                _mm_storeu_ps(
+                    p,
+                    _mm_or_ps(_mm_and_ps(valid, sum), _mm_andnot_ps(valid, old)),
+                );
             }
         }
         add_scalar(tail, rest, gain);

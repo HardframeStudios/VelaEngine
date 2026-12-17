@@ -63,6 +63,11 @@ impl Bank {
             && self.taps > 0
             && !self.directions.is_empty()
             && self.directions.len().checked_mul(self.taps) == Some(self.impulses.len())
+            && self
+                .directions
+                .iter()
+                .all(|d| d.is_finite() && d.is_normalized())
+            && self.impulses.iter().flatten().all(|v| v.is_finite())
     }
     pub fn nearest(&self, dir: Vec3) -> Measurement {
         let mirrored = self.coverage == Coverage::MirroredRight && dir.x < 0.;
@@ -139,10 +144,11 @@ impl Binaural {
     /// Control thread only: allocate a fresh delay line, discarding any
     /// pending direction, crossfade and tail. Invalid banks leave us unchanged.
     pub fn replace_bank(&mut self, bank: Arc<Bank>) -> std::io::Result<()> {
-        if !bank.valid_layout() {
+        let next = Self::new(bank);
+        if !next.ready() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        *self = Self::new(bank);
+        *self = next;
         Ok(())
     }
     #[inline]
@@ -196,6 +202,7 @@ impl Binaural {
         }
         self.head -= 1;
         // Mirrored delay line keeps each FIR window contiguous even across wrap.
+        let sample = if sample.is_finite() { sample } else { 0. };
         self.history[self.head] = sample;
         self.history[self.head + n] = sample;
         let window = &self.history[self.head..self.head + n];

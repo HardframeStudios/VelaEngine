@@ -105,6 +105,14 @@ impl Room {
             if i < w || i >= (self.height - 1) * w || i % w == 0 || i % w == w - 1 {
                 wall.get_or_insert(0.);
             }
+            // Invalid absorption falls back to a rigid boundary, not an opening.
+            if let Some(alpha) = wall {
+                *alpha = if alpha.is_finite() {
+                    alpha.clamp(0., 1.)
+                } else {
+                    0.
+                };
+            }
         }
         let lambda = f64::from(COURANT).powi(2);
         for (i, wall) in self.walls.iter().enumerate() {
@@ -214,7 +222,9 @@ impl Room {
             self.previous[link.a] += link.gain_a * delta;
             self.previous[link.b] -= link.gain_b * delta;
         }
-        if let Some(i) = self.index(source) {
+        if drive.is_finite()
+            && let Some(i) = self.index(source)
+        {
             // The source shares the stencil's 1 / (1 + loss) factor.
             // Without it, exchanging a boundary source and a free mic changes gain.
             self.previous[i] += drive * (self.neighbor[i] / (COURANT * COURANT));

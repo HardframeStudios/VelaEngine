@@ -1,0 +1,127 @@
+//! Stereo accumulation and two-channel FIR. Native targets use baseline
+//! instructions only; no feature detection or lazy initialization in render.
+use crate::Frame;
+
+pub fn add_scalar(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        d[0] += s[0] * gain[0];
+        d[1] += s[1] * gain[1];
+    }
+}
+pub fn dot_scalar(pairs: &[Frame], weights: &[f32]) -> Frame {
+    let mut sum = [0.; 2];
+    for (p, &w) in pairs.iter().zip(weights) {
+        sum[0] += p[0] * w;
+        sum[1] += p[1] * w;
+    }
+    sum
+}
+
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+pub mod native {
+    use super::*;
+    use std::arch::aarch64::*;
+    #[inline]
+    pub fn add(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        let n = dst.len().min(src.len());
+        let (out, tail) = dst[..n].as_chunks_mut::<2>();
+        let (input, rest) = src[..n].as_chunks::<2>();
+        // SAFETY: NEON enabled at compile time. Each chunk is four contiguous
+        // floats, the gains are two floats. Unaligned loads/stores are supported;
+        // the exclusive destination borrow precludes aliasing either input.
+        unsafe {
+            let g = vld1_f32(gain.as_ptr());
+            let g = vcombine_f32(g, g);
+            for (d, s) in out.iter_mut().zip(input) {
+                let p = d.as_mut_ptr().cast();
+                let v = vld1q_f32(s.as_ptr().cast());
+                vst1q_f32(p, vfmaq_f32(vld1q_f32(p), v, g));
+            }
+        }
+        add_scalar(tail, rest, gain);
+    }
+    #[inline]
+    pub fn dot(pairs: &[Frame], weights: &[f32]) -> Frame {
+        let n = pairs.len().min(weights.len());
+        let (input, tail) = pairs[..n].as_chunks::<4>();
+        let (gains, rest) = weights[..n].as_chunks::<4>();
+        // SAFETY: vld2 reads exactly four stereo frames and vld1 exactly
+        // four coefficients. Both arrays are fixed-size chunks. NEON as above.
+        let mut sum = unsafe {
+            let mut l = vdupq_n_f32(0.);
+            let mut r = l;
+            for (p, w) in input.iter().zip(gains) {
+                let pair = vld2q_f32(p.as_ptr().cast());
+                let g = vld1q_f32(w.as_ptr());
+                l = vfmaq_f32(l, pair.0, g);
+                r = vfmaq_f32(r, pair.1, g);
+            }
+            [vaddvq_f32(l), vaddvq_f32(r)]
+        };
+        let extra = dot_scalar(tail, rest);
+        sum[0] += extra[0];
+        sum[1] += extra[1];
+        sum
+    }
+}
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+pub mod native {
+    use super::*;
+    use std::arch::x86_64::*;
+    #[inline]
+    pub fn add(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        let n = dst.len().min(src.len());
+        let (out, tail) = dst[..n].as_chunks_mut::<2>();
+        let (input, rest) = src[..n].as_chunks::<2>();
+        // SAFETY: SSE2 is enabled; paired frames hold exactly four adjacent
+        // floats. Unaligned intrinsics and distinct input/output borrows.
+        unsafe {
+            let g = _mm_setr_ps(gain[0], gain[1], gain[0], gain[1]);
+            for (d, s) in out.iter_mut().zip(input) {
+                let p = d.as_mut_ptr().cast();
+                let v = _mm_loadu_ps(s.as_ptr().cast());
+                _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p), _mm_mul_ps(v, g)));
+            }
+        }
+        add_scalar(tail, rest, gain);
+    }
+    #[inline]
+    pub fn dot(pairs: &[Frame], weights: &[f32]) -> Frame {
+        let n = pairs.len().min(weights.len());
+        let (input, tail) = pairs[..n].as_chunks::<4>();
+        let (gains, rest) = weights[..n].as_chunks::<4>();
+        let mut lanes = [0.; 4];
+        // SAFETY: SSE2 enabled. Two unaligned 4-float loads cover exactly
+        // the eight floats per chunk; w and lanes each hold four floats.
+        unsafe {
+            let mut a = _mm_setzero_ps();
+            let mut b = a;
+            for (p, w) in input.iter().zip(gains) {
+                let ptr = p.as_ptr().cast::<f32>();
+                let g = _mm_loadu_ps(w.as_ptr());
+                a = _mm_add_ps(a, _mm_mul_ps(_mm_loadu_ps(ptr), _mm_unpacklo_ps(g, g)));
+                b = _mm_add_ps(
+                    b,
+                    _mm_mul_ps(_mm_loadu_ps(ptr.add(4)), _mm_unpackhi_ps(g, g)),
+                );
+            }
+            _mm_storeu_ps(lanes.as_mut_ptr(), _mm_add_ps(a, b));
+        }
+        let extra = dot_scalar(tail, rest);
+        [
+            lanes[0] + lanes[2] + extra[0],
+            lanes[1] + lanes[3] + extra[1],
+        ]
+    }
+}
+#[cfg(not(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )
+)))]
+pub mod native {
+    pub use super::{add_scalar as add, dot_scalar as dot};
+}
+pub use native::{add, dot};

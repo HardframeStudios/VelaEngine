@@ -16,9 +16,11 @@ pub struct Bank {
 }
 impl Bank {
     /// Prepare once per output rate and share across emitters.
+    /// Panics for invalid device rates outside 1..=768000 Hz.
     pub fn measured(rate: u32, sinc: &Sinc) -> Arc<Self> {
+        assert!((1..=768000).contains(&rate), "invalid device sample rate");
         let bytes = include_bytes!("diffuse.bin");
-        let records = bytes.chunks_exact(514);
+        let records = bytes.as_chunks::<514>().0;
         let taps = (128 * rate as usize).div_ceil(44100);
         let mut directions = Vec::with_capacity(records.len());
         let mut impulses = Vec::with_capacity(records.len() * taps);
@@ -64,14 +66,7 @@ impl Bank {
         Measurement { offset, mirrored }
     }
     pub fn convolve(&self, key: Measurement, history: &[f32]) -> Frame {
-        let mut sum = [0.; 2];
-        for (tap, &x) in self.impulses[key.offset..key.offset + self.taps]
-            .iter()
-            .zip(history)
-        {
-            sum[0] += tap[0] * x;
-            sum[1] += tap[1] * x;
-        }
+        let mut sum = crate::simd::dot(&self.impulses[key.offset..key.offset + self.taps], history);
         if key.mirrored {
             sum.swap(0, 1);
         }

@@ -27,6 +27,7 @@ pub mod output;
 pub mod resample;
 #[cfg(feature = "room")]
 pub mod room;
+pub mod simd;
 #[cfg(feature = "spatial")]
 pub mod spatial;
 #[cfg(feature = "stream")]
@@ -143,6 +144,31 @@ impl Voice {
             .replace((target, step))
             .unwrap_or((target, step));
         let len = samples.len() as f64;
+        #[cfg(feature = "spatial")]
+        let stereo = field.is_none();
+        #[cfg(not(feature = "spatial"))]
+        let stereo = true;
+        // Preserve original stereo and bypass resampling at native rate. Split
+        // at every wrap, including loops shorter than a single device buffer.
+        if stereo && step == 1. && initial == 1. && start == target && self.cursor.fract() == 0. {
+            let mut remaining = output;
+            while !remaining.is_empty() {
+                if self.cursor >= len {
+                    if !self.looping {
+                        self.playing = false;
+                        break;
+                    }
+                    self.cursor %= len;
+                }
+                let source = &samples[self.cursor as usize..];
+                let n = remaining.len().min(source.len());
+                simd::add(&mut remaining[..n], &source[..n], target);
+                self.cursor += n as f64;
+                remaining = &mut remaining[n..];
+            }
+            self.playing = self.looping || self.cursor < len;
+            return;
+        }
         let ramp = output.len().min(128) as f64;
         for (i, dst) in output.iter_mut().enumerate() {
             let t = ((i + 1) as f64 / ramp).min(1.);
@@ -196,7 +222,7 @@ impl Voice {
 pub struct Bus {
     pub rate: u32,
     pub gain: f32,
-    pub sinc: resample::Sinc,
+    pub sinc: &'static resample::Sinc,
     #[cfg(feature = "spatial")]
     pub listener: spatial::Listener,
 }
@@ -212,7 +238,7 @@ impl Mixer {
             bus: Bus {
                 rate,
                 gain: 1.,
-                sinc: resample::Sinc::new(),
+                sinc: &resample::SHARED,
                 #[cfg(feature = "spatial")]
                 listener: Default::default(),
             },

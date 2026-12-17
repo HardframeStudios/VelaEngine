@@ -25,7 +25,7 @@ pub const W: usize = 288;
 pub const H: usize = 144;
 pub const DX: f32 = 0.04;
 pub const STEPS: usize = 1920;
-pub const STRIDE: usize = 10;
+pub const STRIDE: usize = 5;
 pub const FREQUENCY: f32 = 390.;
 pub const SIZE: [usize; 2] = [1200, 800];
 
@@ -48,7 +48,7 @@ impl Lab {
     pub fn new(rate: u32, tx: Option<Producer<[f32; 2]>>) -> Result<Self> {
         let room = Room::new(W, H, DX, 343.).context("invalid room")?;
         let mixer = Mixer::new(rate, 1);
-        let bank = Bank::measured(rate, &mixer.bus.sinc);
+        let bank = Bank::measured(rate, mixer.bus.sinc);
         let mut lab = Self {
             room,
             source: [61, 40],
@@ -102,9 +102,9 @@ impl Lab {
                 .push(ears.map(|ear| ear.map_or(0., |e| self.room.pressure[e])));
         }
         self.elapsed_ms = start.elapsed().as_secs_f32() * 1000.;
-        self.play();
+        self.monitor();
     }
-    pub fn play(&mut self) {
+    pub fn monitor(&mut self) {
         let rate = self.room.dt.recip().round() as u32;
         let mut voice = if self.dry {
             let delta = Vec3::new(
@@ -134,10 +134,25 @@ impl Lab {
                 .collect::<Vec<_>>();
             Voice::new(Clip::new(rate, frames))
         };
-        voice.gain *= 0.8;
+        // Fixed monitoring gain preserves relative room levels. Reduce only
+        // when close probes would clip, leaving headroom for music.
+        voice.gain *= 4.;
         self.mixer.voices.clear();
         self.mixer.voices.push(voice);
         self.mixer.render(&mut self.playback);
+        let peak = self
+            .playback
+            .as_flattened()
+            .iter()
+            .fold(0.0f32, |v, s| v.max(s.abs()));
+        if peak > 0.75 {
+            for s in self.playback.as_flattened_mut() {
+                *s *= 0.75 / peak;
+            }
+        }
+        self.play();
+    }
+    pub fn play(&mut self) {
         if let Some(tx) = &mut self.tx
             && tx.slots() >= self.playback.len()
         {
@@ -172,7 +187,8 @@ fn main() -> Result<()> {
             lab.playback.iter().flatten().any(|v| v.abs() > 1e-5),
             "silent receiver"
         );
-        let image = view::draw(&lab, tick, 0., false);
+        let mut image = vec![0; SIZE[0] * SIZE[1]];
+        view::draw(&lab, tick, 0., true, &mut image);
         let mut bytes = Vec::with_capacity(32 + image.len() * 3);
         bytes.extend_from_slice(format!("P6\n{} {}\n255\n", SIZE[0], SIZE[1]).as_bytes());
         for pixel in image {
@@ -181,5 +197,6 @@ fn main() -> Result<()> {
         std::fs::write(path, bytes)?;
         return Ok(());
     }
+    ensure!(frames != Some(0), "expected positive frame count");
     window::run(music, frames)
 }

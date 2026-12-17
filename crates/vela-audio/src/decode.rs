@@ -3,7 +3,7 @@
 //! worker handle to observe decode failures; drop Music to cancel a blocked writer.
 use crate::{
     Clip, Frame,
-    resample::{LEFT, Sinc, TAPS},
+    resample::{LEFT, SHARED, TAPS},
     stream::Music,
 };
 use std::{
@@ -24,6 +24,8 @@ pub struct Decoder {
     pub codec: Box<dyn AudioDecoder>,
     pub track: u32,
     pub rate: u32,
+    /// Remaining encoder delay not signalled as packet trims.
+    pub pre_skip: usize,
     pub scratch: Vec<f32>,
     pub packet: Vec<Frame>,
 }
@@ -53,6 +55,12 @@ impl Decoder {
             .map_err(io::Error::other)?;
         let mut decoder = Self {
             track: track.id,
+            // Ogg Opus carries pre-skip on the track, not on packets.
+            pre_skip: if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS {
+                track.delay.unwrap_or_default() as usize
+            } else {
+                0
+            },
             format,
             codec,
             rate: 0,
@@ -97,6 +105,31 @@ impl Decoder {
                 self.packet
                     .extend_from_slice(self.scratch.as_chunks::<2>().0);
             }
+            // Some decoders return the full block (notably Opus); others
+            // already honor Ogg pre-skip and end padding. Never trim twice.
+            if self.packet.len() as u64 == packet.block_dur().get()
+                && packet.dur != packet.block_dur()
+            {
+                let start = packet.trim_start.get() as usize;
+                let len = packet.dur.get() as usize;
+                if len == 0 {
+                    self.packet.clear();
+                    continue;
+                }
+                self.packet.copy_within(start..start + len, 0);
+                self.packet.truncate(len);
+            }
+            if self.pre_skip > 0 {
+                self.pre_skip = self
+                    .pre_skip
+                    .saturating_sub(packet.trim_start.get() as usize);
+                let skip = self.pre_skip.min(self.packet.len());
+                self.pre_skip -= skip;
+                self.packet.drain(..skip);
+                if self.packet.is_empty() {
+                    continue;
+                }
+            }
             return Ok(true);
         }
         Ok(false)
@@ -124,8 +157,11 @@ impl Decoder {
             .name("vela-music".into())
             .spawn(move || {
                 let step = f64::from(self.rate) / f64::from(output_rate);
-                let sinc = Sinc::new();
-                let mut pos = 0.;
+                let sinc = &*SHARED;
+                // Exact rational phase prevents a spurious final frame and
+                // accumulated clock drift across many packet boundaries.
+                let denominator = u64::from(output_rate);
+                let mut phase = 0u64;
                 let mut window = Vec::with_capacity(self.packet.len() + TAPS);
                 loop {
                     window.extend_from_slice(&self.packet);
@@ -136,7 +172,8 @@ impl Decoder {
                     } else {
                         window.len().saturating_sub(TAPS - LEFT)
                     };
-                    while pos < end as f64 {
+                    while phase < end as u64 * denominator {
+                        let pos = phase as f64 / f64::from(output_rate);
                         let frame = sinc.sample(&window, pos, step, false);
                         while tx.push(frame).is_err() {
                             if tx.is_abandoned() {
@@ -144,14 +181,16 @@ impl Decoder {
                             }
                             thread::park_timeout(Duration::from_millis(1));
                         }
-                        pos += step;
+                        phase += u64::from(self.rate);
                     }
                     if eof || tx.is_abandoned() {
                         return Ok(());
                     }
-                    let consumed = (pos as usize).saturating_sub(LEFT).min(window.len());
+                    let consumed = ((phase / denominator) as usize)
+                        .saturating_sub(LEFT)
+                        .min(window.len());
                     window.drain(..consumed);
-                    pos -= consumed as f64;
+                    phase -= consumed as u64 * denominator;
                 }
             })?;
         Ok((music, worker))

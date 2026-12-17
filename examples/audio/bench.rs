@@ -17,7 +17,7 @@ pub fn measure(mut f: impl FnMut()) -> [u64; 2] {
 }
 pub fn run(save: bool) -> Result<()> {
     let mut mixer = Mixer::new(48000, 64);
-    let bank = Bank::measured(48000, &mixer.bus.sinc);
+    let bank = Bank::measured(48000, mixer.bus.sinc);
     let clip = Clip::new(
         48000,
         (0..48000)

@@ -54,6 +54,7 @@ pub fn listen(music: Option<&str>) -> Result<(Lab, cpal::Stream)> {
 }
 pub struct Host {
     pub lab: Lab,
+    pub image: Vec<u32>,
     pub inspector: Inspector,
     pub surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     pub window: Option<Arc<Window>>,
@@ -150,8 +151,12 @@ impl Host {
                         self.clock = Instant::now();
                     }
                     KeyCode::KeyH | KeyCode::KeyR => {
-                        self.lab.dry ^= key == KeyCode::KeyH;
-                        self.lab.play();
+                        if key == KeyCode::KeyH {
+                            self.lab.dry = !self.lab.dry;
+                            self.lab.monitor();
+                        } else {
+                            self.lab.play();
+                        }
                         self.phase = 0.;
                     }
                     _ => {}
@@ -175,14 +180,15 @@ impl Host {
                 if step {
                     self.phase += STRIDE as f32;
                 } else if !self.inspector.paused {
-                    self.phase += dt.min(0.1) * 600.;
+                    self.phase += dt.min(0.1) * 300.;
                 }
                 if self.phase >= STEPS as f32 {
                     self.phase = 0.;
                     self.lab.play();
                 }
                 let tick = self.phase as usize;
-                let image = view::draw(&self.lab, tick, dt.recip(), self.lab.tx.is_none());
+                let image = &mut self.image;
+                view::draw(&self.lab, tick, dt.recip(), self.lab.tx.is_none(), image);
                 let surface = self.surface.as_mut().context("surface")?;
                 surface
                     .resize(
@@ -192,7 +198,7 @@ impl Host {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let mut buffer = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 if [w, h] == SIZE {
-                    buffer.copy_from_slice(&image);
+                    buffer.copy_from_slice(image);
                 } else {
                     for (y, row) in buffer.chunks_exact_mut(w).enumerate() {
                         for (x, c) in row.iter_mut().enumerate() {
@@ -264,6 +270,7 @@ pub fn run(music: Option<String>, frames: Option<u64>) -> Result<()> {
         .inspect(|s| eprintln!("DevTools: http://{}/", s.addr))
         .inspect_err(|e| eprintln!("DevTools: {e}"));
     let mut host = Host {
+        image: vec![0; SIZE[0] * SIZE[1]],
         lab,
         inspector,
         window: None,

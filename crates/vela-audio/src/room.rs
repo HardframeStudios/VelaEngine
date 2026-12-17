@@ -95,9 +95,18 @@ impl Room {
         let w = self.width;
         let p = &self.pressure;
         let end = p.len() - w;
-        for (i, dst) in self.previous.iter_mut().enumerate().take(end).skip(w) {
-            let neighbors = (p[i - 1] + p[i + 1]) + (p[i - w] + p[i + w]);
-            *dst = self.center[i] * p[i] + self.neighbor[i] * neighbors + self.memory[i] * *dst;
+        // Prove all stencil ranges once, outside the vectorized loop.
+        let n = end - w;
+        let dst = &mut self.previous[w..end];
+        let center = &self.center[w..end];
+        let neighbor = &self.neighbor[w..end];
+        let memory = &self.memory[w..end];
+        let (left, right) = (&p[w - 1..end - 1], &p[w + 1..end + 1]);
+        let (up, down) = (&p[..n], &p[2 * w..]);
+        let now = &p[w..end];
+        for (i, value) in dst.iter_mut().enumerate() {
+            let neighbors = (left[i] + right[i]) + (up[i] + down[i]);
+            *value = center[i] * now[i] + neighbor[i] * neighbors + memory[i] * *value;
         }
         if let Some(i) = self.index(source) {
             self.previous[i] += drive;

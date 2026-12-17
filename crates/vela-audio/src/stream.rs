@@ -28,16 +28,19 @@ impl Music {
         if self.paused {
             return;
         }
-        let gain = master * self.gain;
-        for dst in output {
-            let Ok([left, right]) = self.reader.pop() else {
-                if !self.reader.is_abandoned() {
-                    self.underruns = self.underruns.saturating_add(1);
-                }
-                break;
-            };
-            dst[0] += left * gain;
-            dst[1] += right * gain;
+        let gain = [master * self.gain; 2];
+        let available = self.reader.slots().min(output.len());
+        if available < output.len() && !self.reader.is_abandoned() {
+            self.underruns = self.underruns.saturating_add(1);
+        }
+        // One acquire/release per block, not per sample, even at wrap.
+        if available > 0
+            && let Ok(chunk) = self.reader.read_chunk(available)
+        {
+            let (a, b) = chunk.as_slices();
+            crate::simd::add(output, a, gain);
+            crate::simd::add(&mut output[a.len()..], b, gain);
+            chunk.commit_all();
         }
     }
 }

@@ -3,9 +3,11 @@
 use crate::Frame;
 use std::f64::consts::PI;
 pub const TAPS: usize = 24;
-pub const PHASES: usize = 128;
+pub const PHASES: usize = 64;
 pub const BANKS: usize = 16;
 pub const LEFT: usize = TAPS / 2 - 1;
+/// Forced during mixer construction, never from the audio callback.
+pub static SHARED: std::sync::LazyLock<Sinc> = std::sync::LazyLock::new(Sinc::new);
 pub struct Sinc {
     pub kernels: Box<[[f32; TAPS]]>,
 }
@@ -16,10 +18,10 @@ impl Default for Sinc {
 }
 impl Sinc {
     pub fn new() -> Self {
-        let kernels = (0..BANKS * PHASES)
+        let kernels = (0..BANKS * (PHASES + 1))
             .map(|index| {
-                let cutoff = (BANKS - index / PHASES) as f64 / BANKS as f64;
-                let phase = (index % PHASES) as f64 / PHASES as f64;
+                let cutoff = (BANKS - index / (PHASES + 1)) as f64 / BANKS as f64;
+                let phase = (index % (PHASES + 1)) as f64 / PHASES as f64;
                 let taps: [f32; TAPS] = std::array::from_fn(|i| {
                     let x = PI * (i as f64 - LEFT as f64 - phase);
                     let angle = x / (TAPS / 2) as f64;
@@ -43,18 +45,31 @@ impl Sinc {
         if step == 1. && pos.fract() == 0. {
             return frames[pos as usize];
         }
-        let index = (pos * PHASES as f64).round() as usize;
-        let bank = BANKS - (BANKS as f64 / step.max(1.)).floor().max(1.) as usize;
-        let kernel = &self.kernels[bank * PHASES + index % PHASES];
-        let center = index / PHASES;
+        // Interpolate adjacent phases *and* cutoffs so a moving source
+        // never snaps between fractional delays or low-pass responses.
+        let center = pos as usize;
+        let phase = (pos - center as f64) * PHASES as f64;
+        let level = (BANKS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
+        let base = level as usize * (PHASES + 1) + phase as usize;
+        let t = phase.fract() as f32;
+        let interpolate = |index: usize| -> [f32; TAPS] {
+            let a = &self.kernels[index];
+            let b = &self.kernels[index + 1];
+            std::array::from_fn(|i| a[i] + t * (b[i] - a[i]))
+        };
+        let mut kernel = interpolate(base);
+        let blend = level.fract() as f32;
+        if blend > 0. {
+            let next = interpolate(base + PHASES + 1);
+            for (k, b) in kernel.iter_mut().zip(next) {
+                *k += blend * (b - *k);
+            }
+        }
         let mut out = [0.; 2];
         if center >= LEFT
             && let Some(window) = frames.get(center - LEFT..center - LEFT + TAPS)
         {
-            for (&k, frame) in kernel.iter().zip(window) {
-                out[0] += k * frame[0];
-                out[1] += k * frame[1];
-            }
+            return crate::simd::dot(window, &kernel);
         } else {
             for (i, &k) in kernel.iter().enumerate() {
                 let p = (center + i) as isize - LEFT as isize;

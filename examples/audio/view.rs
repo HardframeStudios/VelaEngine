@@ -38,9 +38,8 @@ pub fn color(p: f32) -> u32 {
         std::array::from_fn(|i| ([7., 17., 32.][i] + t * tint[i] + glow * 108.).min(255.) as u32);
     r << 16 | g << 8 | b
 }
-pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool) -> Vec<u32> {
-    let mut pixels = vec![0x080f1c; SIZE[0] * SIZE[1]];
-    let data = &mut pixels[..];
+pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
+    data.fill(0x080f1c);
     let offset = tick / STRIDE * W * H;
     let field = &lab.history[offset..offset + W * H];
     let ms = (tick / STRIDE * STRIDE) as f32 * lab.room.dt * 1000.;
@@ -51,7 +50,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool) -> Vec<u32> {
         53,
         1,
         MINT,
-        "ACOUSTIC LAB  /  02-D PRESSURE FIELD  /  SLOW MOTION",
+        "ACOUSTIC LAB  /  2D PRESSURE FIELD  /  SLOW MOTION",
     );
     text(
         data,
@@ -125,7 +124,11 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool) -> Vec<u32> {
             for i in cx - 10..=cx + 10 {
                 let r = i.abs_diff(cx).pow(2) + j.abs_diff(cy).pow(2);
                 if r <= 100 {
-                    data[j * SIZE[0] + i] = if r > 66 || r < 16 { tint } else { 0x071226 };
+                    data[j * SIZE[0] + i] = if !(16..=66).contains(&r) {
+                        tint
+                    } else {
+                        0x071226
+                    };
                 }
             }
         }
@@ -187,5 +190,4 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool) -> Vec<u32> {
         MUTED,
         "LEFT CLICK  SOURCE     RIGHT CLICK  RECEIVER     H  DRY / ROOM     SPACE  PAUSE     R  REPLAY     ESC  EXIT",
     );
-    pixels
 }

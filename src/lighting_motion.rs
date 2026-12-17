@@ -84,9 +84,66 @@ pub struct MotionHistory {
     pub transforms: Vec<MotionTransform>,
     /// Only populated on structural changes, never on ordinary animation.
     pub displaced: HashMap<(Object, u32), Rows>,
+    pub clouds: HashMap<Object, crate::cloud::CloudInstance>,
+    pub prior_clouds: HashMap<Object, crate::cloud::CloudInstance>,
 }
 
 impl MotionHistory {
+    /// Match visible clouds by generation-checked object, not by draw order.
+    /// IDs above the 26-bit mesh range share the sparse motion lookup.
+    pub fn capture_clouds(
+        &mut self,
+        list: &crate::view::RenderList,
+        frame: PostFrame,
+        previous: Option<PostFrame>,
+    ) {
+        if self.clouds.is_empty() && list.cloud_instances().is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.prior_clouds, &mut self.clouds);
+        self.clouds.clear();
+        self.clouds.reserve(list.cloud_instances().len());
+        self.transforms
+            .reserve(list.cloud_instances().len().min(64));
+        let world = |pose: crate::cloud::CloudInstance| {
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(pose.abs_scale(), pose.abs_scale(), pose.scale()),
+                pose.quat(),
+                pose.position(),
+            )
+        };
+        let mut projection = None;
+        for (index, (&id, &pose)) in list
+            .cloud_objects()
+            .iter()
+            .zip(list.cloud_instances())
+            .enumerate()
+        {
+            self.clouds.insert(id, pose);
+            let Some(old_frame) = previous else { continue };
+            let previous_from_current = match self.prior_clouds.get(&id) {
+                Some(&old) if old == pose => continue,
+                Some(&old) if old.scale() != 0. && pose.scale() != 0. => {
+                    let &mut (clip, inverse) = projection.get_or_insert_with(|| {
+                        (
+                            old_frame.projection.as_dmat4() * old_frame.view.as_dmat4(),
+                            frame.view.as_dmat4().inverse() * frame.projection.as_dmat4().inverse(),
+                        )
+                    });
+                    let delta = world(old) * world(pose).inverse();
+                    (clip * Mat4::from(delta).as_dmat4() * inverse).as_mat4()
+                }
+                _ => Mat4::ZERO,
+            };
+            if previous_from_current.is_finite() {
+                self.transforms.push(MotionTransform {
+                    row: 0x4000_0000 + index as u32,
+                    previous_from_current,
+                });
+            }
+        }
+    }
+
     /// A streamed spawn or swap-removal must neither erase the other objects'
     /// history nor inherit a different generation's transform.
     pub fn capture(
@@ -276,6 +333,7 @@ impl super::LightingPipeline {
             if temporal.taa_enabled() || temporal.blur_enabled() || temporal.export_motion() {
                 self.motion
                     .capture(scene, &list.table, frame, post.previous);
+                self.motion.capture_clouds(list, frame, post.previous);
                 Some(crate::post::ObjectMotion {
                     visibility: &self.renderer.screen.vis_view,
                     transforms: &self.motion.transforms,
@@ -283,6 +341,7 @@ impl super::LightingPipeline {
             } else {
                 self.motion.transforms.clear();
                 self.motion.table_id = 0;
+                self.motion.clouds.clear();
                 None
             };
         #[cfg(feature = "gpu-skinning")]

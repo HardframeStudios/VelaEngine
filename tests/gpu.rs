@@ -958,6 +958,18 @@ fn shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers() -> Re
     );
     let gen_after_lit = gpu::lock_scene(&shared).pool.generation;
     assert_eq!(gen_after_lit, slot_after_forward);
+    let mut independent = RenderList::new();
+    independent.capture(&mut scene, camera, 128, 96)?;
+    assert_ne!(view.table.id, independent.table.id);
+    forward.prepare(&queue, &independent, light, None)?;
+    assert_eq!(forward.uploaded_bytes, 0);
+    scene
+        .add("second")
+        .at(0., 0., -10.)
+        .with(Mesh::new(box_geom, 0x112233));
+    view.capture(&mut scene, camera, 128, 96)?;
+    forward.prepare(&queue, &view, light, None)?;
+    assert!(forward.uploaded_bytes > 0);
     Ok(())
 }
 

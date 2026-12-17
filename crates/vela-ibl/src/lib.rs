@@ -59,6 +59,70 @@ pub fn accumulate(sum: &mut [f32; 4], rgb: Vec3, weight: f32) {
     }
 }
 
+/// Integrate the nine polynomial basis functions over each lat-long texel,
+/// treating radiance as constant inside its footprint. Separate longitude
+/// and latitude moments so trig and the second band cost O(width + height).
+/// This keeps sub-cubemap lights and preserves even a one-texel furnace.
+pub fn panorama_diffuse(rows: std::slice::ChunksExact<'_, [f32; 3]>) -> [[f32; 4]; 9] {
+    use std::f64::consts::{PI, TAU};
+    let mut sh = [DVec3::ZERO; 9];
+    let Some(first) = rows.clone().next() else {
+        return [[0.; 4]; 9];
+    };
+    let da = TAU / first.len() as f64;
+    let dt = PI / rows.len() as f64;
+    let longitude: Vec<_> = (0..first.len())
+        .map(|x| {
+            let a = (x as f64 + 0.5) * da - PI;
+            let (s, c) = a.sin_cos();
+            let first = 2. * (0.5 * da).sin();
+            let second = 0.5 * da.sin();
+            [
+                da,
+                first * s,
+                -first * c,
+                da * 0.5 - second * (c * c - s * s),
+                -2. * second * s * c,
+            ]
+        })
+        .collect();
+    for (row, pixels) in rows.enumerate() {
+        // Moments of 1, sin(a), -cos(a), sin²(a), -sin(a)cos(a).
+        let mut m = [DVec3::ZERO; 5];
+        for (&rgb, weights) in pixels.iter().zip(&longitude) {
+            let l = Vec3::from(rgb)
+                .clamp(Vec3::ZERO, Vec3::splat(65504.))
+                .as_dvec3();
+            for (sum, &w) in m.iter_mut().zip(weights) {
+                *sum += l * w;
+            }
+        }
+        let (s0, y0) = (row as f64 * dt).sin_cos();
+        let (s1, y1) = ((row + 1) as f64 * dt).sin_cos();
+        let area = y0 - y1;
+        let yy = (y0.powi(3) - y1.powi(3)) / 3.;
+        let radial = 0.5 * (dt + s0 * y0 - s1 * y1);
+        let cross = (s1.powi(3) - s0.powi(3)) / 3.;
+        sh[0] += m[0] * area;
+        sh[1] += m[1] * radial;
+        sh[2] += m[0] * (0.5 * (y0 * y0 - y1 * y1));
+        sh[3] += m[2] * radial;
+        sh[4] += m[1] * cross;
+        sh[5] += m[2] * cross;
+        sh[6] += m[4] * (area - yy);
+        sh[7] += m[3] * (area - yy) - m[0] * yy;
+        sh[8] += (m[0] - m[3]) * (3. * (area - yy)) - m[0] * area;
+    }
+    // Reciprocal mean square of each basis times cosine factors 1, 2/3, 1/4.
+    let scale = [1., 2., 2., 2., 3.75, 3.75, 3.75, 0.9375, 0.3125];
+    std::array::from_fn(|i| {
+        (sh[i] * (scale[i] / (4. * PI)))
+            .as_vec3()
+            .extend(0.)
+            .to_array()
+    })
+}
+
 impl Probe {
     pub fn irradiance_over_pi(&self, normal: Vec3) -> Vec3 {
         self.diffuse
@@ -95,8 +159,7 @@ impl Probe {
                 .lerp(row((v as usize + 1).min(h - 1)), v.fract())
                 .clamp(Vec3::ZERO, Vec3::splat(65504.))
         };
-        let mut sh = [DVec3::ZERO; 9];
-        let mut area = 0.;
+        let diffuse = panorama_diffuse(pixels.chunks_exact(w));
         let mut texels = Vec::with_capacity(8 * size as usize * size as usize - 2);
         let mut kernel = Vec::with_capacity(samples as usize);
         let last = size.ilog2();
@@ -124,14 +187,7 @@ impl Probe {
                         let (u, v) = (coord(x), coord(y));
                         let n = face_direction(face, u, v);
                         let rgb = if mip == 0 {
-                            let rgb = sample(n);
-                            let d = f64::from(1. + u * u + v * v);
-                            let weight = 1. / (d * d.sqrt());
-                            area += weight;
-                            for (c, b) in sh.iter_mut().zip(basis(n)) {
-                                *c += rgb.as_dvec3() * (weight * f64::from(b));
-                            }
-                            rgb
+                            sample(n)
                         } else {
                             let (a, b) = n.any_orthonormal_pair();
                             let mut sum = [0.; 4];
@@ -149,11 +205,6 @@ impl Probe {
                 }
             }
         }
-        // Reciprocal mean square of each basis times the cosine band factors
-        // 1, 2/3, 1/4. Symmetric cube quadrature preserves a constant furnace.
-        let scale = [1., 2., 2., 2., 3.75, 3.75, 3.75, 0.9375, 0.3125];
-        let diffuse =
-            std::array::from_fn(|i| (sh[i] * (scale[i] / area)).as_vec3().extend(0.).to_array());
         Some(Self {
             size,
             texels,

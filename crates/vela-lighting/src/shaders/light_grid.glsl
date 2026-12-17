@@ -134,8 +134,11 @@ void sift_down(uint start, uint size, uint root, uint item, vec3 center, vec3 ex
     uint pos = root;
     while (pos * 2u + 1u < size) {
         uint child = pos * 2u + 1u;
-        if (child + 1u < size && weaker(cell_indices[start + child + 1u], cell_indices[start + child], center, extent)) {
-            child += 1u;
+        // Do not depend on GLSL short-circuit lowering for a buffer bound.
+        if (child + 1u < size) {
+            if (weaker(cell_indices[start + child + 1u], cell_indices[start + child], center, extent)) {
+                child += 1u;
+            }
         }
         uint next = cell_indices[start + child];
         if (!weaker(next, item, center, extent)) {

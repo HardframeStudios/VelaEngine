@@ -618,7 +618,12 @@ impl CloudRenderer {
                     pass.list.near.max(1e-5),
                     pass.list.far.max(pass.list.near + 1e-4),
                 ],
-                sun_view: [sun_view.x, sun_view.y, sun_view.z, 0.0],
+                sun_view: [
+                    sun_view.x,
+                    sun_view.y,
+                    sun_view.z,
+                    f32::from(instances.len() == 1),
+                ],
                 radiance: pass.light.radiance.extend(0.0).to_array(),
                 sky: pass.light.sky.extend(0.0).to_array(),
                 ground: pass.light.ground.extend(0.0).to_array(),

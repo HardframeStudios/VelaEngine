@@ -26,6 +26,11 @@ fn constant_environment_preserves_energy_and_sky_is_directional() -> Result<()> 
                 .abs_diff_eq(Vec3::new(4., 1., 0.5), 0.0001)
         );
     }
+    let mut sky_pixels = vec![[0.; 3]; 128 * 64];
+    sky_pixels[32 * 128 + 1] = [4096.; 3];
+    let sun = Probe::bake(&sky_pixels, [128, 64], 2, 1).context("subtexel sun")?;
+    let expected = 4096. * (std::f32::consts::PI / 64.).sin() / 256.;
+    assert!((sun.diffuse[0][0] - expected).abs() < 1e-5);
     let sky = Probe::bake(&[[1.; 3], [0.; 3]], [1, 2], 16, 16).context("sky")?;
     assert!(sky.irradiance_over_pi(Vec3::Y).x > 0.8);
     assert!(sky.irradiance_over_pi(Vec3::NEG_Y).x < 0.2);

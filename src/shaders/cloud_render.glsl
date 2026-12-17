@@ -92,9 +92,6 @@ layout(location = 0) out vec4 o_color;
 layout(location = 1) out uvec2 o_visibility;
 #endif
 void main() {
-#ifdef ENTRY_macro_motion_fs
-    o_visibility = uvec2(0u);
-#endif
     vec2 shift = cloud_ndc_shift();
     float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0 - shift.x;
     float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0 - shift.y;
@@ -157,6 +154,9 @@ void main() {
     }
 
     Sphere sphere = macro_spheres[v_macro_idx];
+#ifdef ENTRY_macro_motion_fs
+    o_visibility = uvec2(sphere.orbital, 0u);
+#endif
     o_color = vec4(shade_sphere(sphere, n_view, v_view), 1.0);
     gl_FragDepth = rev_z;
 }
@@ -180,7 +180,9 @@ layout(location = 1) out uvec2 o_visibility;
 #endif
 void main() {
 #ifdef ENTRY_micro_motion_fs
-    o_visibility = uvec2(0u);
+    // Packed depth/RGB micro hits lack an instance index. Only assign an
+    // owner if unambiguous; never reuse visibility from behind the sphere.
+    o_visibility = uvec2(frame.sun_view.w > 0.0 ? 0x40000001u : 0u, 0u);
 #endif
     uint px = uint(gl_FragCoord.x);
     uint py = uint(gl_FragCoord.y);

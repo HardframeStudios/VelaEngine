@@ -118,7 +118,24 @@ pub fn bake(asset: &mut AnimationAsset) -> Result<()> {
         let i = track.index as usize;
         match track.channel {
             Channel::Translation => nodes[i].translation.curve(track),
-            Channel::Rotation => nodes[i].fixed_rotation = None,
+            Channel::Rotation => {
+                // A redundant rest track cannot enlarge the joint orbit. Keep
+                // the conservative sphere for nonzero cubic tangents, even if
+                // all endpoints match (the curve may overshoot between keys).
+                if let Some(rest) = nodes[i].fixed_rotation {
+                    let fixed = (0..track.times.len()).all(|k| {
+                        let q = Quat::from_array(track.values.decode(k).to_array()).normalize();
+                        (q == rest || q == -rest)
+                            && track.tangents.as_ref().is_none_or(|d| {
+                                d.decode(2 * k) == vela::glam::Vec4::ZERO
+                                    && d.decode(2 * k + 1) == vela::glam::Vec4::ZERO
+                            })
+                    });
+                    if !fixed {
+                        nodes[i].fixed_rotation = None;
+                    }
+                }
+            }
             Channel::Scale => nodes[i].scale.curve(track),
             Channel::Weight => weights[i].curve(track),
         }

@@ -487,7 +487,9 @@ void main() {
                                 s_local.albedo_roughness,
                                 s_local.emission_rg,
                                 s_local.emission_b_metallic,
-                                s_local.orbital
+                                // Orbitals have a separate draw buffer. Reuse this
+                                // word for a non-mesh visibility ID (row + 1).
+                                0x40000001u + tile.inst_idx
                             );
                         } else {
                             atomicMin(state[MACRO_INST], frame.config.w);

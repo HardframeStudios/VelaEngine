@@ -32,7 +32,7 @@ pub fn skylight(
             panorama.push(color.to_array());
         }
     }
-    let probe = Probe::bake(&panorama, [128, 64], 64, 64)
+    let probe = Probe::bake(&panorama, [128, 64], 64, 256)
         .ok_or_else(|| anyhow::anyhow!("invalid sky panorama"))?;
     anyhow::ensure!(
         pipe.renderer.set_environment(queue, Some(&probe)),

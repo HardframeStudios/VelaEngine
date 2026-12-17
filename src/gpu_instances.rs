@@ -142,6 +142,9 @@ pub struct InstanceBuffer {
     /// Identity and state of the table at the last upload.
     pub table_id: u32,
     pub scene_id: u32,
+    /// Scene snapshot shared by independently captured render lists.
+    pub scene_epochs: [u64; 3],
+    pub row_count: u64,
     pub version: u64,
     pub rebuilds: u64,
     /// Bytes written by the last upload.
@@ -165,6 +168,8 @@ impl InstanceBuffer {
             generation: 0,
             table_id: 0,
             scene_id: 0,
+            scene_epochs: [0; 3],
+            row_count: 0,
             version: 0,
             rebuilds: 0,
             uploaded_bytes: 0,
@@ -235,6 +240,23 @@ impl InstanceBuffer {
         allow_scatter: bool,
     ) -> Result<(), BufferTooLarge> {
         let rows = table.instances.len() as u64;
+        let epochs = [table.mesh_epoch, table.graph_epoch, table.instanced_epoch];
+        // Independently synced tables use the same column order. A match can
+        // switch the delta baseline, but never discharge a pending scatter.
+        if self.table_id != table.id
+            && table.scene_id != 0
+            && self.scene_id == table.scene_id
+            && self.scene_epochs == epochs
+            && self.row_count == rows
+            && !table.force_rebuild
+            && self.scatter.as_ref().is_none_or(|s| s.pending_count == 0)
+        {
+            self.table_id = table.id;
+            self.version = table.version;
+            self.rebuilds = table.rebuilds;
+            self.uploaded_bytes = 0;
+            return Ok(());
+        }
         let mut full = self.table_id != table.id
             || self.scene_id != table.scene_id
             || self.rebuilds != table.rebuilds
@@ -308,6 +330,8 @@ impl InstanceBuffer {
                 }
             }
         }
+        self.scene_epochs = epochs;
+        self.row_count = rows;
         (self.table_id, self.scene_id) = (table.id, table.scene_id);
         (self.version, self.rebuilds) = (table.version, table.rebuilds);
         Ok(())

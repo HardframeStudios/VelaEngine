@@ -495,20 +495,16 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (radius <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    // Decorrelate large footprints in light space, stable across camera
-    // motion. Preserve the cheaper deterministic pattern close to contact.
+    // Rotate the same eight taps in light space for large footprints.
+    // Sharing the comparison instructions keeps contact shadows cheap.
+    vec2 v = vec2(radius, 0.0);
     if (radius > 4.0) {
         float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center),vec2(0.06711,0.005837))));
-        vec2 v = vec2(cos(angle),sin(angle))*radius;
-        vec2 w = vec2(-v.y,v.x);
-        return (shadow_ring(plane,v*0.408248)
-              + shadow_ring(plane,v*0.612372+w*0.353553)
-              + shadow_ring(plane,v*0.456435+w*0.790569)) / 12.0;
+        v = vec2(cos(angle),sin(angle))*radius;
     }
-    // Bilinear comparison already filters a texel-wide footprint. Two
-    // equal-area annuli give eight stratified taps for larger penumbrae.
-    return (shadow_ring(plane, vec2(0.483, 0.129) * radius)
-          + shadow_ring(plane, vec2(0.433, 0.750) * radius)) * 0.125;
+    vec2 w = vec2(-v.y,v.x);
+    return (shadow_ring(plane, 0.483*v + 0.129*w)
+          + shadow_ring(plane, 0.433*v + 0.750*w)) * 0.125;
 }
 
 float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thin) {

@@ -81,6 +81,9 @@ fn invalid_mix_lanes_preserve_prior_audio_across_vector_and_tail() {
         out.fill([-f32::MAX; 2]);
         add(&mut out, &[[f32::MAX; 2]; 11], [2.; 2]);
         assert_eq!(out, [[-f32::MAX; 2]; 11]);
+        out.fill([f32::MAX, 0.25]);
+        add(&mut out, &source, [1.; 2]);
+        assert_eq!(out, [[f32::MAX, 0.5]; 11]);
     }
 }
 

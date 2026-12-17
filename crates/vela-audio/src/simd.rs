@@ -42,6 +42,7 @@ pub mod native {
         let n = dst.len().min(src.len());
         let (out, tail) = dst[..n].as_chunks_mut::<2>();
         let (input, rest) = src[..n].as_chunks::<2>();
+        let unity = gain == [1.; 2];
         // SAFETY: NEON enabled at compile time. Each chunk is four contiguous
         // floats, the gains are two floats. Unaligned loads/stores are supported;
         // the exclusive destination borrow precludes aliasing either input.
@@ -51,7 +52,7 @@ pub mod native {
             let mix = |a, v| {
                 // Match SSE2 and the scalar tail: an overflowing product
                 // must not be rescued by cancellation in a fused add.
-                let sum = vaddq_f32(a, vmulq_f32(v, g));
+                let sum = vaddq_f32(a, if unity { v } else { vmulq_f32(v, g) });
                 vbslq_f32(vcaleq_f32(sum, vdupq_n_f32(f32::MAX)), sum, a)
             };
             let (groups, leftover) = out.as_chunks_mut::<4>();

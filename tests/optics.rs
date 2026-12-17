@@ -80,7 +80,7 @@ fn closed_volume_transmits_hdr_and_respects_opaque_depth() -> anyhow::Result<()>
     let camera = scene
         .add("camera")
         .at(0., 0., 4.)
-        .with(Camera::orthographic(4., 0.1, 10.))
+        .with(Camera::orthographic(4., 0.1, 20000.))
         .id();
     let quad = Geometry::plane_geometry(3., 3.)?;
     scene
@@ -115,12 +115,15 @@ fn closed_volume_transmits_hdr_and_respects_opaque_depth() -> anyhow::Result<()>
         usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    for (step, expected) in [[0x3400, 0x3800, 0x3c00], [0x3c00; 3], [0, 0x3c00, 0]]
+    let filtered = [0x3400, 0x3800, 0x3c00];
+    for (step, expected) in [filtered, [0x3c00; 3], filtered, [0, 0x3c00, 0]]
         .into_iter()
         .enumerate()
     {
         scene.set_visible(id, step != 1)?;
-        if step == 2 {
+        // At 10,000 radii the old squared-range discriminant rounds to zero.
+        scene.transform_mut(camera)?.position.z = if step == 2 { 10000. } else { 4. };
+        if step == 3 {
             scene
                 .add("foreground")
                 .at(0., 0., 2.)

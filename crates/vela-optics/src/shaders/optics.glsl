@@ -93,8 +93,9 @@ vec3 behind(vec3 p,vec3 d,float rough){
     if(blend==1.0){return c;}
     return mix(environment(d),c,blend);
 }
-vec3 transport(Lens l,vec3 p,vec3 normal,vec3 ray,float n,bool inside,float initial){
+vec3 transport(Lens l,vec3 p,vec3 x,vec3 ray,float n,bool inside,float initial){
     mat3 local=mat3(l.local);
+    vec3 normal=normalize(transpose(local)*x);
     float rough=l.surface.z;
     vec3 d=ray;
     vec3 entry=vec3(0.0);
@@ -117,12 +118,12 @@ vec3 transport(Lens l,vec3 p,vec3 normal,vec3 ray,float n,bool inside,float init
     // An internal ray above the critical angle continues to the next boundary.
     for(int bounce=0;bounce<4;++bounce){
         if(!inside || bounce>0){
-            vec3 x=(l.local*vec4(p,1.0)).xyz;
             vec3 v=local*d;
             float t=max(-2.0*dot(x,v)/dot(v,v),0.0);
             length_in+=t;
             p+=d*t;
-            normal=normalize(transpose(local)*(x+v*t));
+            x+=v*t;
+            normal=normalize(transpose(local)*x);
         }
         vec3 out_ray=refract(d,-normal,n);
         if(dot(out_ray,out_ray)>0.0){
@@ -153,14 +154,18 @@ void main(){
     vec3 v=mat3(l.local)*ray;
     float a=dot(v,v);
     float b=dot(x,v);
-    float c=dot(x,x)-1.0;
-    float disc=b*b-a*c;
+    // Measure perpendicular distance instead of subtracting two squared
+    // ranges. Reconstruct the local surface point from the closest approach
+    // so the normal and exit chord also retain the unit radius at distance.
+    vec3 axis=cross(x,v);
+    float disc=a-dot(axis,axis);
     if(disc<=0.0){discard;}
-    bool inside=c<0.0;
-    float t=(-b+(inside?sqrt(disc):-sqrt(disc)))/a;
+    bool inside=dot(x,x)<1.0;
+    float chord=inside?sqrt(disc):-sqrt(disc);
+    float t=(-b+chord)/a;
     if(t<=0.0){discard;}
     vec3 p=origin+t*ray;
-    vec3 normal=normalize(transpose(mat3(l.local))*(x+t*v));
+    vec3 surface=(cross(v,axis)+chord*v)/a;
     vec4 hit=frame.clip*vec4(p,1.0);
     if(hit.z<=0.0){discard;}
     gl_FragDepth=hit.z/hit.w;
@@ -171,12 +176,12 @@ void main(){
 #endif
     float n=l.surface.x;
     float path=inside?t:0.0;
-    vec3 rgb=transport(l,p,normal,ray,n,inside,path);
+    vec3 rgb=transport(l,p,surface,ray,n,inside,path);
 #ifdef VELA_DISPERSION
     float delta=(n-1.0)*0.025*l.surface.w;
     if(delta>0.0){
-        rgb.r=transport(l,p,normal,ray,n-delta,inside,path).r;
-        rgb.b=transport(l,p,normal,ray,n+delta,inside,path).b;
+        rgb.r=transport(l,p,surface,ray,n-delta,inside,path).r;
+        rgb.b=transport(l,p,surface,ray,n+delta,inside,path).b;
     }
 #endif
     color=vec4(rgb,1.0);

@@ -122,6 +122,7 @@ struct Options {
     headless: bool,
     frames: Option<u32>,
     output: Option<String>,
+    vsync: bool,
 }
 
 impl Options {
@@ -138,6 +139,7 @@ impl Options {
             headless: false,
             frames: None,
             output: None,
+            vsync: false,
         };
         let mut hud = None;
         let mut args = std::env::args().skip(1);
@@ -171,6 +173,7 @@ impl Options {
                 "--no-hud" => hud = Some(false),
                 "--hud" => hud = Some(true),
                 "--headless" => opts.headless = true,
+                "--vsync" => opts.vsync = true,
                 "--frames" => opts.frames = Some(value()?.parse()?),
                 "--output" => {
                     opts.output = Some(value()?);

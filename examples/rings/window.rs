@@ -21,6 +21,7 @@ pub struct Session {
     pub demo: Survey,
     pub cursor: Option<PhysicalPosition<f64>>,
     pub dragging: bool,
+    pub pacer: vela::pacing::FramePacer,
 }
 
 impl Session {
@@ -53,7 +54,7 @@ impl Session {
             .copied()
             .find(w::TextureFormat::is_srgb)
             .context("sRGB surface needed")?;
-        config.present_mode = pick_present_mode(&caps.present_modes, true);
+        config.present_mode = pick_present_mode(&caps.present_modes, opts.vsync);
         let demo = Survey::new(opts, &adapter, config.format)?;
         surface.configure(&demo.manager.device, &config);
         window.request_redraw();
@@ -64,6 +65,7 @@ impl Session {
             demo,
             cursor: None,
             dragging: false,
+            pacer: vela::pacing::FramePacer::new(),
         })
     }
 
@@ -92,7 +94,7 @@ impl Session {
                 return Ok(());
             }
             Timeout | Occluded => {
-                self.window.request_redraw();
+                self.pacer.starved(&self.window);
                 return Ok(());
             }
             Validation => anyhow::bail!("surface validation failed"),
@@ -109,7 +111,7 @@ impl Session {
         if done {
             events.exit();
         } else {
-            self.window.request_redraw();
+            self.pacer.presented(&self.window, self.demo.opts.vsync);
         }
         Ok(())
     }
@@ -178,10 +180,22 @@ impl ApplicationHandler for Host {
         }
     }
 
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(s) = &mut self.session
+            && s.pacer.about_to_wait(events, s.demo.opts.vsync)
+            && let Err(e) = s.draw(events)
+        {
+            self.error = Some(e);
+            events.exit();
+        }
+    }
+
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(s) = &mut self.session else {
             return;
         };
+        s.pacer.window_event(&event);
         // The HUD bridge sees every event, with the cursor in HUD space.
         let hud_event = match event {
             WindowEvent::CursorMoved {

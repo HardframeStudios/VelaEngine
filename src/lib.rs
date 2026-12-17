@@ -57,6 +57,11 @@ pub mod lights;
 pub use vela_post as post;
 #[cfg(feature = "obj")]
 pub mod obj;
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+pub mod pacing;
 pub mod runtime;
 pub mod scene;
 pub mod shader;

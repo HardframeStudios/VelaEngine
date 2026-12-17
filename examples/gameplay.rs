@@ -43,6 +43,7 @@ struct Options {
     benchmark: bool,
     save: bool,
     output: Option<String>,
+    vsync: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -457,6 +458,7 @@ fn main() -> Result<()> {
             "--headless" => opts.headless = true,
             "--benchmark" => opts.benchmark = true,
             "--save" => opts.save = true,
+            "--vsync" => opts.vsync = true,
             "--output" => opts.output = Some(args.next().context("output")?),
             "--frames" => opts.frames = Some(args.next().context("frames")?.parse()?),
             _ => bail!("unknown argument {arg}"),

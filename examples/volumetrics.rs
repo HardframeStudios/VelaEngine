@@ -512,6 +512,7 @@ struct InteractiveApp {
     cpu_ms: f64,
     cam_pos: Vec3,
     yaw: f32,
+    pacer: vela::pacing::FramePacer,
 }
 
 impl InteractiveApp {
@@ -545,6 +546,163 @@ impl InteractiveApp {
             apply_preset(&mut p.settings, self.preset_idx, self.droplet_um);
             p.settings.debug_view = dv;
             self.post.apply(p);
+        }
+    }
+
+    /// One frame: step the world, render and present.
+    fn frame(&mut self) {
+        if let Some(command) = self.overlay.command.take() {
+            self.apply(command);
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f32().clamp(0.0, 0.1);
+        self.last = now;
+        let step_once = self
+            .dt_bridge
+            .poll_command(&mut self.world.scene, &mut self.paused);
+        if !self.paused || step_once {
+            step_world(&mut self.world, dt);
+        }
+        let look = self.cam_pos + Vec3::new(-self.yaw.sin(), -0.04, -self.yaw.cos()) * 20.0;
+        if let Ok(xf) = self.world.scene.transform_mut(self.world.camera) {
+            xf.position = self.cam_pos;
+            xf.look_at(look, Vec3::Y);
+        }
+        self.world.scene.update_world();
+        if self.post != PostMode::Off {
+            step_post_camera(&mut self.world, self.cam_pos.z - 28., self.yaw);
+        }
+
+        let (Some(surf), Some(dev), Some(queue), Some(pipeline), Some(hud), Some(cfg)) = (
+            &self.surface,
+            &self.device,
+            &self.queue,
+            &mut self.pipeline,
+            &mut self.hud,
+            &self.config,
+        ) else {
+            return;
+        };
+        let frame_tex = match surf.get_current_texture() {
+            w::CurrentSurfaceTexture::Success(frame)
+            | w::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            w::CurrentSurfaceTexture::Outdated | w::CurrentSurfaceTexture::Lost => {
+                surf.configure(dev, cfg);
+                return;
+            }
+            w::CurrentSurfaceTexture::Timeout
+            | w::CurrentSurfaceTexture::Occluded
+            | w::CurrentSurfaceTexture::Validation => {
+                if let Some(win) = &self.window {
+                    self.pacer.starved(win);
+                }
+                return;
+            }
+        };
+        let view = frame_tex
+            .texture
+            .create_view(&w::TextureViewDescriptor::default());
+        // The HUD reports the previous frame, so that it can be encoded
+        // into this frame's command buffer: one submission, not two.
+        let cpu_ms = self.cpu_ms;
+        self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
+        let fps = self.frames.summary().fps;
+        let tm = pipeline.renderer.poll_timings();
+        self.time.frame = self.time.frame.wrapping_add(1);
+        self.time.elapsed += Duration::from_secs_f32(dt);
+
+        let timing = ("pre-post", tm.total_ms().unwrap_or(0.0));
+        #[cfg(feature = "dynamic-resolution")]
+        let timing = pipeline
+            .post
+            .as_ref()
+            .and_then(|post| post.resolution.last_ms)
+            .map_or(timing, |ms| ("feedback", f64::from(ms)));
+        let debug = if pipeline.settings.debug_view == DebugView::Lit {
+            "Lit"
+        } else {
+            pipeline.settings.debug_view.label()
+        };
+        let render = [
+            pipeline.renderer.screen.width,
+            pipeline.renderer.screen.height,
+        ];
+        let size = [cfg.width, cfg.height];
+        let simd = VolumetricSimdIsa::active().label();
+        let post = self.post.label();
+        let show_hud = self.show_hud;
+        if show_hud {
+            let frame = hud::Frame {
+                frames: &self.frames,
+                fps,
+                cpu_ms,
+                timings: tm,
+                preset: self.preset_idx,
+                post,
+                droplet_um: self.droplet_um,
+                debug_view: debug,
+                paused: self.paused,
+                size,
+                render,
+                simd,
+                motion_rows: pipeline.motion.transforms.len(),
+                fog_volumes: pipeline.extractor.telemetry.visible_fog_volumes,
+                timing,
+            };
+            if let Err(err) = self.overlay.show(hud, &frame) {
+                eprintln!("HUD layout failed: {err}");
+            }
+        } else {
+            self.overlay.idle();
+        }
+        pipeline.post_delta_seconds = dt;
+        let t0 = Instant::now();
+        let rendered = pipeline.render_with(
+            queue,
+            &mut self.world.scene,
+            self.world.camera,
+            &view,
+            |enc| {
+                if show_hud {
+                    let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+                        label: Some("volumetrics hud"),
+                        color_attachments: &[Some(w::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: w::Operations {
+                                load: w::LoadOp::Load,
+                                store: w::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    hud.draw_without_depth(dev, queue, &mut pass);
+                }
+            },
+        );
+        if rendered.is_ok() {
+            self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.dt_bridge.maybe_publish(
+                self.paused,
+                &VolumetricDevtoolsSnapshot {
+                    scene: &self.world.scene,
+                    time: self.time,
+                    camera: self.world.camera,
+                    view: &pipeline.list,
+                    settings: &pipeline.settings,
+                    telemetry: pipeline.extractor.telemetry,
+                    preset_label: PRESETS[self.preset_idx].short_name,
+                    post_label: self.post.label(),
+                    droplet_um: self.droplet_um,
+                    fps,
+                    cpu_ms: self.cpu_ms,
+                },
+            );
+        }
+        queue.present(frame_tex);
+        if let Some(win) = &self.window {
+            self.pacer.presented(win, false);
         }
     }
 }
@@ -622,6 +780,7 @@ impl ApplicationHandler for InteractiveApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        self.pacer.window_event(&event);
         self.overlay.actions.window_event(&event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -666,165 +825,15 @@ impl ApplicationHandler for InteractiveApp {
                     _ => {}
                 }
             }
-            WindowEvent::RedrawRequested => {
-                if let Some(command) = self.overlay.command.take() {
-                    self.apply(command);
-                }
-                let now = Instant::now();
-                let dt = now.duration_since(self.last).as_secs_f32().clamp(0.0, 0.1);
-                self.last = now;
-                let step_once = self
-                    .dt_bridge
-                    .poll_command(&mut self.world.scene, &mut self.paused);
-                if !self.paused || step_once {
-                    step_world(&mut self.world, dt);
-                }
-                let look = self.cam_pos + Vec3::new(-self.yaw.sin(), -0.04, -self.yaw.cos()) * 20.0;
-                if let Ok(xf) = self.world.scene.transform_mut(self.world.camera) {
-                    xf.position = self.cam_pos;
-                    xf.look_at(look, Vec3::Y);
-                }
-                self.world.scene.update_world();
-                if self.post != PostMode::Off {
-                    step_post_camera(&mut self.world, self.cam_pos.z - 28., self.yaw);
-                }
-
-                let (Some(surf), Some(dev), Some(queue), Some(pipeline), Some(hud), Some(cfg)) = (
-                    &self.surface,
-                    &self.device,
-                    &self.queue,
-                    &mut self.pipeline,
-                    &mut self.hud,
-                    &self.config,
-                ) else {
-                    return;
-                };
-                let frame_tex = match surf.get_current_texture() {
-                    w::CurrentSurfaceTexture::Success(frame)
-                    | w::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    w::CurrentSurfaceTexture::Outdated | w::CurrentSurfaceTexture::Lost => {
-                        surf.configure(dev, cfg);
-                        return;
-                    }
-                    w::CurrentSurfaceTexture::Timeout
-                    | w::CurrentSurfaceTexture::Occluded
-                    | w::CurrentSurfaceTexture::Validation => {
-                        if let Some(win) = &self.window {
-                            win.request_redraw();
-                        }
-                        return;
-                    }
-                };
-                let view = frame_tex
-                    .texture
-                    .create_view(&w::TextureViewDescriptor::default());
-                // The HUD reports the previous frame, so that it can be encoded
-                // into this frame's command buffer: one submission, not two.
-                let cpu_ms = self.cpu_ms;
-                self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
-                let fps = self.frames.summary().fps;
-                let tm = pipeline.renderer.poll_timings();
-                self.time.frame = self.time.frame.wrapping_add(1);
-                self.time.elapsed += Duration::from_secs_f32(dt);
-
-                let timing = ("pre-post", tm.total_ms().unwrap_or(0.0));
-                #[cfg(feature = "dynamic-resolution")]
-                let timing = pipeline
-                    .post
-                    .as_ref()
-                    .and_then(|post| post.resolution.last_ms)
-                    .map_or(timing, |ms| ("feedback", f64::from(ms)));
-                let debug = if pipeline.settings.debug_view == DebugView::Lit {
-                    "Lit"
-                } else {
-                    pipeline.settings.debug_view.label()
-                };
-                let render = [
-                    pipeline.renderer.screen.width,
-                    pipeline.renderer.screen.height,
-                ];
-                let size = [cfg.width, cfg.height];
-                let simd = VolumetricSimdIsa::active().label();
-                let post = self.post.label();
-                let show_hud = self.show_hud;
-                if show_hud {
-                    let frame = hud::Frame {
-                        frames: &self.frames,
-                        fps,
-                        cpu_ms,
-                        timings: tm,
-                        preset: self.preset_idx,
-                        post,
-                        droplet_um: self.droplet_um,
-                        debug_view: debug,
-                        paused: self.paused,
-                        size,
-                        render,
-                        simd,
-                        motion_rows: pipeline.motion.transforms.len(),
-                        fog_volumes: pipeline.extractor.telemetry.visible_fog_volumes,
-                        timing,
-                    };
-                    if let Err(err) = self.overlay.show(hud, &frame) {
-                        eprintln!("HUD layout failed: {err}");
-                    }
-                } else {
-                    self.overlay.idle();
-                }
-                pipeline.post_delta_seconds = dt;
-                let t0 = Instant::now();
-                let rendered = pipeline.render_with(
-                    queue,
-                    &mut self.world.scene,
-                    self.world.camera,
-                    &view,
-                    |enc| {
-                        if show_hud {
-                            let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
-                                label: Some("volumetrics hud"),
-                                color_attachments: &[Some(w::RenderPassColorAttachment {
-                                    view: &view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: w::Operations {
-                                        load: w::LoadOp::Load,
-                                        store: w::StoreOp::Store,
-                                    },
-                                })],
-                                ..Default::default()
-                            });
-                            hud.draw_without_depth(dev, queue, &mut pass);
-                        }
-                    },
-                );
-                if rendered.is_ok() {
-                    self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    self.dt_bridge.maybe_publish(
-                        self.paused,
-                        &VolumetricDevtoolsSnapshot {
-                            scene: &self.world.scene,
-                            time: self.time,
-                            camera: self.world.camera,
-                            view: &pipeline.list,
-                            settings: &pipeline.settings,
-                            telemetry: pipeline.extractor.telemetry,
-                            preset_label: PRESETS[self.preset_idx].short_name,
-                            post_label: self.post.label(),
-                            droplet_um: self.droplet_um,
-                            fps,
-                            cpu_ms: self.cpu_ms,
-                        },
-                    );
-                }
-                queue.present(frame_tex);
-            }
+            WindowEvent::RedrawRequested => self.frame(),
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pacer.about_to_wait(event_loop, false) {
+            self.frame();
         }
     }
 }
@@ -863,6 +872,7 @@ fn main() -> Result<()> {
         cpu_ms: 0.0,
         cam_pos: Vec3::new(0.0, 5.2, 28.0),
         yaw: 0.0,
+        pacer: vela::pacing::FramePacer::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

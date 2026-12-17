@@ -23,6 +23,7 @@ pub struct Session {
     pub lab: ShaderLab,
     pub report: Instant,
     pub rendered: u32,
+    pub pacer: vela::pacing::FramePacer,
 }
 
 impl Session {
@@ -68,6 +69,7 @@ impl Session {
             lab,
             report: Instant::now(),
             rendered: 0,
+            pacer: vela::pacing::FramePacer::new(),
         })
     }
 
@@ -96,7 +98,7 @@ impl Session {
                 return Ok(());
             }
             Timeout | Occluded => {
-                self.window.request_redraw();
+                self.pacer.starved(&self.window);
                 return Ok(());
             }
             Validation => anyhow::bail!("surface validation failed"),
@@ -115,7 +117,7 @@ impl Session {
         if done {
             events.exit();
         } else {
-            self.window.request_redraw();
+            self.pacer.presented(&self.window, self.lab.opts.vsync);
         }
         Ok(())
     }
@@ -190,12 +192,24 @@ impl ApplicationHandler for Host {
         }
     }
 
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(s) = &mut self.session
+            && s.pacer.about_to_wait(events, s.lab.opts.vsync)
+            && let Err(e) = s.draw(events)
+        {
+            self.error = Some(e);
+            events.exit();
+        }
+    }
+
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(s) = &mut self.session else {
             return;
         };
         let redraw = matches!(event, WindowEvent::RedrawRequested);
         // Native winit → UI bridge; the HUD resolves dock clicks each frame.
+        s.pacer.window_event(&event);
         s.lab.controls.actions.window_event(&event);
         match event {
             WindowEvent::CursorMoved { position, .. } => {

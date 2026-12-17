@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use std::{sync::Arc, time::Instant};
 use vela::{
     gpu::{self, wgpu as w},
+    pacing::FramePacer,
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
@@ -19,6 +20,8 @@ struct Session {
     demo: Chamber,
     last: Instant,
     input: super::Input,
+    vsync: bool,
+    pacer: FramePacer,
 }
 
 impl Session {
@@ -43,12 +46,14 @@ impl Session {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("no surface configuration")?;
-        config.format = surface
-            .get_capabilities(&adapter)
+        let caps = surface.get_capabilities(&adapter);
+        config.format = caps
             .formats
             .into_iter()
             .find(w::TextureFormat::is_srgb)
             .context("sRGB surface needed")?;
+        let vsync = options.vsync;
+        config.present_mode = gpu::pick_present_mode(&caps.present_modes, vsync);
         let demo = Chamber::new(
             &adapter,
             config.format,
@@ -64,9 +69,43 @@ impl Session {
             demo,
             last: Instant::now(),
             input: Default::default(),
+            vsync,
+            pacer: FramePacer::new(),
         })
     }
+    fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        use w::CurrentSurfaceTexture::*;
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        match self.surface.get_current_texture() {
+            Success(frame) | Suboptimal(frame) => {
+                let now = Instant::now();
+                self.demo.draw(
+                    &frame.texture.create_view(&Default::default()),
+                    now - self.last,
+                )?;
+                self.last = now;
+                self.window.pre_present_notify();
+                self.demo.renderer.queue.present(frame);
+                if self.demo.opts.frames.map(u64::from) == Some(self.demo.clock.frame) {
+                    events.exit();
+                }
+                self.pacer.presented(&self.window, self.vsync);
+            }
+            Lost | Outdated => {
+                self.surface
+                    .configure(&self.demo.renderer.device, &self.config);
+                self.window.request_redraw();
+            }
+            Timeout | Occluded => self.pacer.starved(&self.window),
+            Validation => bail!("surface validation failed"),
+        }
+        Ok(())
+    }
     fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        self.pacer.window_event(&event);
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
@@ -76,34 +115,7 @@ impl Session {
                     .configure(&self.demo.renderer.device, &self.config);
                 self.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => {
-                use w::CurrentSurfaceTexture::*;
-                let size = self.window.inner_size();
-                if size.width == 0 || size.height == 0 {
-                    return Ok(());
-                }
-                match self.surface.get_current_texture() {
-                    Success(frame) | Suboptimal(frame) => {
-                        let now = Instant::now();
-                        self.demo.draw(
-                            &frame.texture.create_view(&Default::default()),
-                            now - self.last,
-                        )?;
-                        self.last = now;
-                        self.window.pre_present_notify();
-                        self.demo.renderer.queue.present(frame);
-                        if self.demo.opts.frames.map(u64::from) == Some(self.demo.clock.frame) {
-                            events.exit();
-                        }
-                    }
-                    Lost | Outdated => self
-                        .surface
-                        .configure(&self.demo.renderer.device, &self.config),
-                    Timeout | Occluded => (),
-                    Validation => bail!("surface validation failed"),
-                }
-                self.window.request_redraw();
-            }
+            WindowEvent::RedrawRequested => self.draw(events)?,
             _ => self
                 .input
                 .handle(&mut self.demo, events, event, self.config.height)?,
@@ -132,6 +144,16 @@ impl ApplicationHandler for Host {
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let Some(session) = &mut self.session
             && let Err(e) = session.event(events, event)
+        {
+            self.error = Some(e);
+            events.exit();
+        }
+    }
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(session) = &mut self.session
+            && session.pacer.about_to_wait(events, session.vsync)
+            && let Err(e) = session.draw(events)
         {
             self.error = Some(e);
             events.exit();

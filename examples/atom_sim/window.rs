@@ -22,6 +22,7 @@ pub struct Session {
     pub demo: AtomDemo,
     pub report: Instant,
     pub rendered: u32,
+    pub pacer: vela::pacing::FramePacer,
 }
 
 impl Session {
@@ -69,6 +70,7 @@ impl Session {
             demo,
             report: Instant::now(),
             rendered: 0,
+            pacer: vela::pacing::FramePacer::new(),
         })
     }
 
@@ -97,7 +99,7 @@ impl Session {
                 return Ok(());
             }
             Timeout | Occluded => {
-                self.window.request_redraw();
+                self.pacer.starved(&self.window);
                 return Ok(());
             }
             Validation => anyhow::bail!("surface validation failed"),
@@ -119,7 +121,7 @@ impl Session {
         if done {
             events.exit();
         } else {
-            self.window.request_redraw();
+            self.pacer.presented(&self.window, self.demo.opts.vsync);
         }
         Ok(())
     }
@@ -201,10 +203,22 @@ impl ApplicationHandler for Host {
         }
     }
 
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(s) = &mut self.session
+            && s.pacer.about_to_wait(events, s.demo.opts.vsync)
+            && let Err(e) = s.draw(events)
+        {
+            self.error = Some(e);
+            events.exit();
+        }
+    }
+
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(s) = &mut self.session else {
             return;
         };
+        s.pacer.window_event(&event);
         s.demo.overlay.actions.window_event(&event);
         match event {
             WindowEvent::CloseRequested => events.exit(),

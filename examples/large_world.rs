@@ -1,7 +1,8 @@
 //! Saturn ring survey. Run `cargo run --release --features streaming-demo --example large_world`.
 //! Drag: orbit and tilt, scroll: zoom, 1/2: cameras, A: reset tour, +/-: time scale,
 //! K: velocity map, Space: pause, H: engine stats, Esc: exit.
-//! `--frames N` runs headless unless `--window` is set. Use `--paused --no-hud`
+//! `--frames N` runs headless unless `--window` is set; `--vsync` paces the window to
+//! the display instead of rendering uncapped. Use `--paused --no-hud`
 //! for fixed-camera streaming comparisons and `--output view.ppm` to capture.
 //! `--cpu`, `--gpu` (texture cap including display), `--upload` take bytes.
 //! `--instances` caps GPU orbital storage in bytes (8 KiB per cell).
@@ -161,6 +162,7 @@ pub struct Options {
     pub slots: u32,
     pub frames: u64,
     pub window: bool,
+    pub vsync: bool,
     pub output: Option<String>,
     pub port: Option<u16>,
     pub cpu: usize,
@@ -171,6 +173,7 @@ pub struct Options {
 impl Options {
     pub fn parse() -> Result<Self> {
         let mut window = None;
+        let mut vsync = false;
         let mut output = None;
         let mut flight = Flight {
             seconds: 0.,
@@ -208,6 +211,10 @@ impl Options {
                 }
                 "--paused" => {
                     flight.paused = true;
+                    continue;
+                }
+                "--vsync" => {
+                    vsync = true;
                     continue;
                 }
                 "--velocity" => {
@@ -266,6 +273,7 @@ impl Options {
             frames,
             slots: slots as u32,
             window: window.unwrap_or(frames == u64::MAX),
+            vsync,
             output,
             port,
             cpu,

@@ -53,6 +53,7 @@ struct Options {
     no_hawking: bool,
     sky_only: bool,
     time: Duration,
+    vsync: bool,
 }
 impl Options {
     fn parse() -> Result<Self> {
@@ -69,6 +70,7 @@ impl Options {
                 "--raw" => opt.raw = true,
                 "--no-hawking" => opt.no_hawking = true,
                 "--sky-only" => opt.sky_only = true,
+                "--vsync" => opt.vsync = true,
                 "--time" => {
                     opt.time = Duration::try_from_secs_f64(
                         args.next().context("simulation seconds")?.parse()?,

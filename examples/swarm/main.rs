@@ -51,6 +51,7 @@ struct Options {
     follow: bool,
     cinematic: bool,
     tracked: usize,
+    vsync: bool,
 }
 impl Options {
     fn parse() -> Result<Self> {
@@ -68,6 +69,7 @@ impl Options {
             follow: false,
             cinematic: false,
             tracked: 0,
+            vsync: false,
         };
         let mut population = None;
         let mut tracked = None;
@@ -95,6 +97,7 @@ impl Options {
                     opts.follow = true;
                 }
                 "--no-hud" => opts.show_hud = false,
+                "--vsync" => opts.vsync = true,
                 _ => bail!("unknown argument {arg}"),
             }
         }

@@ -36,6 +36,7 @@ struct Options {
     frames: Option<u32>,
     output: Option<String>,
     hud: bool,
+    vsync: bool,
 }
 impl Options {
     fn parse() -> Result<Self> {
@@ -49,6 +50,7 @@ impl Options {
                 "--save" => opt.save = true,
                 "--output" => opt.output = Some(args.next().context("file.png")?),
                 "--hud" => opt.hud = true,
+                "--vsync" => opt.vsync = true,
                 _ => bail!("unknown option {arg}"),
             }
         }

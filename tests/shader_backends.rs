@@ -75,6 +75,7 @@ layout(std430, set = 0, binding = 0) buffer Values { float values[]; };
 struct Inner { vec3 normal; float weight; };
 struct Outer { Inner inner; float list[3]; mat3 basis; };
 Inner private_inner;
+float private_both;
 void twice(inout vec3 v) { v = v * 2.0; }
 void add_ten(inout float f) { f = f + 10.0; }
 void seven(out float f) { f = 7.0; }
@@ -83,6 +84,8 @@ void step_on(inout float f, inout int i) { f = f + 1.0; i = i + 1; }
 float pair(inout float a, inout float b) { a = a + 1.0; b = b + 2.0; return a + b; }
 void forwarded(inout Outer o, int i) { twice(o.inner.normal); add_ten(o.list[i]); }
 void next(inout int i) { i = i + 1; }
+void part_and_whole(inout float f, inout Inner i) { f = f + 1.0; i.weight = i.weight + 2.0; }
+void whole_and_part(inout Inner i, inout float f) { i.weight = i.weight + 2.0; f = f + 1.0; }
 void main() {
     Outer o;
     o.inner = Inner(vec3(1.0, 2.0, 3.0), 4.0);
@@ -123,12 +126,22 @@ void main() {
     vec4 wide = vec4(1.0, 2.0, 3.0, 4.0);
     twice(wide.zyx);                   // swizzle
     values[11] = wide.x + wide.y * 10.0 + wide.z * 100.0 + wide.w * 1000.0;
+    Inner mixed = Inner(vec3(0.0), 1.0);
+    part_and_whole(mixed.weight, mixed);     // a part, then the whole: the last one stays
+    values[12] = mixed.weight;
+    mixed.weight = 1.0;
+    whole_and_part(mixed, mixed.weight);
+    values[13] = mixed.weight;
+    private_both = 1.0;
+    float private_sum = pair(private_both, private_both);
+    values[14] = private_sum * 10.0 + private_both;
 }
 "#;
 
 /// `values` after [`ARGUMENT_FORMS`], by the copy-in/copy-out rule of GLSL 4.50 section 6.1.1.
-pub const ARGUMENT_VALUES: [f32; 12] = [
-    4.0, 14.0, 16.0, 2.0, 7.0, 22.0, 14.0, 941.0, 10.0, 53.0, 32.0, 4642.0,
+/// GLSL leaves the order of copying out open; `ir_calls` promises the order of the arguments.
+pub const ARGUMENT_VALUES: [f32; 15] = [
+    4.0, 14.0, 16.0, 2.0, 7.0, 22.0, 14.0, 941.0, 10.0, 53.0, 32.0, 4642.0, 3.0, 2.0, 53.0,
 ];
 
 pub fn argument_forms() -> Result<CompiledShader, ShaderError> {
@@ -455,6 +468,35 @@ fn calls_made_by_an_entry_point_are_lowered_too() -> TestResult {
     let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)?;
     let lowered = back::wgsl::write_string(&module, &info, back::wgsl::WriterFlags::empty())?;
     assert_eq!(translate("entry", &lowered), (1, Vec::new()), "{lowered}");
+    Ok(())
+}
+
+/// A `private` pointer cannot become a local copy: lowering leaves it, and the check names the
+/// right kind of variable.
+#[test]
+fn private_pointers_are_left_alone_and_get_their_own_remedy() -> TestResult {
+    let source = |call: &str| {
+        format!(
+            "var<private> list: array<f32, 2>;\nvar<private> one: f32;\n\
+             fn add(f: ptr<private, f32>) {{ *f = *f + 1.0; }}\n\
+             @compute @workgroup_size(1) fn main() {{ {call} }}\n"
+        )
+    };
+    let partial = source("add(&list[1]);");
+    let mut module = naga::front::wgsl::parse_str(&partial)?;
+    shader::ir_calls::lower_partial_pointer_arguments(&mut module);
+    Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)?;
+    let contract = || ShaderContract::new("raw").compute_entry("main", [1, 1, 1]);
+    match CompiledShader::from_wgsl(contract(), partial) {
+        Err(ShaderError::Validation(message)) => {
+            assert!(message.starts_with("line 4:"), "{message}");
+            assert!(message.contains("`var<private>`"), "{message}");
+            assert!(!message.contains("local `var`"), "{message}");
+        }
+        other => return Err(format!("not rejected: {other:?}").into()),
+    }
+    let whole = CompiledShader::from_wgsl(contract(), source("add(&one);"))?;
+    assert_eq!(translate("private", &whole.wgsl), (1, Vec::new()));
     Ok(())
 }
 

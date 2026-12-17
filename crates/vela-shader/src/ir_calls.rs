@@ -9,25 +9,35 @@
 
 use crate::error::ShaderError;
 use naga::{
-    Arena, Block, Expression, Function, Handle, LocalVariable, Module, Range, Span, Statement,
-    Type, TypeInner,
+    AddressSpace, Arena, Block, Expression, Function, GlobalVariable, Handle, LocalVariable,
+    Module, Range, Span, Statement, Type, TypeInner,
 };
 use std::collections::HashMap;
 
-/// For each function that takes pointers: the pointee type of every argument, `None` for values.
-pub type PointerParameters = HashMap<Handle<Function>, Vec<Option<Handle<Type>>>>;
+/// What a pointer parameter points to. Naga allows the `function` and `private` spaces here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerParameter {
+    pub pointee: Handle<Type>,
+    pub space: AddressSpace,
+}
+
+/// For each function that takes pointers: every parameter in order, `None` for values.
+pub type PointerParameters = HashMap<Handle<Function>, Vec<Option<PointerParameter>>>;
 
 /// Collect the functions of `module` that take at least one pointer.
 pub fn pointer_parameters(module: &Module) -> PointerParameters {
-    let pointee = |ty: Handle<Type>| match module.types[ty].inner {
-        TypeInner::Pointer { base, .. } => Some(base),
+    let pointer = |ty: Handle<Type>| match module.types[ty].inner {
+        TypeInner::Pointer { base, space } => Some(PointerParameter {
+            pointee: base,
+            space,
+        }),
         _ => None,
     };
     module
         .functions
         .iter()
         .filter_map(|(handle, function)| {
-            let parameters: Vec<_> = function.arguments.iter().map(|a| pointee(a.ty)).collect();
+            let parameters: Vec<_> = function.arguments.iter().map(|a| pointer(a.ty)).collect();
             parameters
                 .iter()
                 .any(Option::is_some)
@@ -44,24 +54,45 @@ pub fn is_partial_pointer(expressions: &Arena<Expression>, pointer: Handle<Expre
     )
 }
 
-/// Whether two pointers name the same whole variable.
-pub fn is_same_variable(
+/// The variable a pointer leads into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseVariable {
+    Local(Handle<LocalVariable>),
+    Argument(u32),
+    Global(Handle<GlobalVariable>),
+}
+
+/// Follow the accesses of `pointer` down to its variable, so `s.x` and `s` have the same base.
+pub fn base_variable(
     expressions: &Arena<Expression>,
-    a: Handle<Expression>,
-    b: Handle<Expression>,
-) -> bool {
-    match (&expressions[a], &expressions[b]) {
-        (Expression::LocalVariable(a), Expression::LocalVariable(b)) => a == b,
-        (Expression::FunctionArgument(a), Expression::FunctionArgument(b)) => a == b,
-        _ => false,
+    mut pointer: Handle<Expression>,
+) -> Option<BaseVariable> {
+    loop {
+        match expressions[pointer] {
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                pointer = base;
+            }
+            Expression::LocalVariable(variable) => return Some(BaseVariable::Local(variable)),
+            Expression::FunctionArgument(index) => return Some(BaseVariable::Argument(index)),
+            Expression::GlobalVariable(variable) => return Some(BaseVariable::Global(variable)),
+            _ => return None,
+        }
     }
 }
 
 /// Give every `out` / `inout` argument of a GLSL module a whole variable of its own.
 ///
-/// Arguments that address a part of a variable, or a variable already passed to the same call, go
-/// through a temporary: loaded before the call and stored back after it, in argument order.
-/// Whole variables keep their direct pointer, so shaders without such calls do not change.
+/// An argument goes through a temporary if it addresses a part of a variable, or if an earlier
+/// argument of the call leads into the same variable. All temporaries are loaded before the call
+/// and stored back after it in argument order, so for `f(s.x, s)` the value of `s` wins.
+/// Other whole variables keep their direct pointer, and shaders without such calls do not change.
+///
+/// Only `function` pointers are lowered, the one kind GLSL parameters become: the front end copies
+/// module variables into locals by itself. Calls that take `private` pointers exist in WGSL alone
+/// and stay as they are, since a local temporary would have the wrong type for them.
+///
+/// Not repaired here: the front end evaluates an `out` / `inout` argument twice before this pass
+/// sees it, so `f(a[i++])` advances `i` by two.
 pub fn lower_partial_pointer_arguments(module: &mut Module) {
     let parameters = pointer_parameters(module);
     if parameters.is_empty() {
@@ -91,8 +122,8 @@ pub fn lower_calls_in_block(
                 arguments,
                 ..
             } => {
-                if let Some(pointees) = parameters.get(callee) {
-                    copy_out = copy_arguments_in(arguments, pointees, function, &mut out, span);
+                if let Some(pointers) = parameters.get(callee) {
+                    copy_out = copy_arguments_in(arguments, pointers, function, &mut out, span);
                 }
             }
             Statement::Block(inner) => lower_calls_in_block(inner, function, parameters),
@@ -131,34 +162,40 @@ pub fn lower_calls_in_block(
 /// pointer pairs to copy back after the call.
 pub fn copy_arguments_in(
     arguments: &mut [Handle<Expression>],
-    pointees: &[Option<Handle<Type>>],
+    pointers: &[Option<PointerParameter>],
     function: &mut Function,
     out: &mut Block,
     span: Span,
 ) -> Vec<(Handle<Expression>, Handle<Expression>)> {
     let mut copies = Vec::with_capacity(arguments.len());
-    for (index, pointee) in pointees.iter().enumerate() {
-        let (Some(ty), Some(&original)) = (*pointee, arguments.get(index)) else {
+    let mut bases = Vec::with_capacity(arguments.len());
+    for (argument, pointer) in arguments.iter_mut().zip(pointers) {
+        let Some(PointerParameter {
+            pointee,
+            space: AddressSpace::Function,
+        }) = *pointer
+        else {
             continue;
         };
+        let original = *argument;
         let expressions = &mut function.expressions;
-        let shared = arguments[..index]
-            .iter()
-            .any(|&earlier| is_same_variable(expressions, earlier, original));
+        let base = base_variable(expressions, original);
+        let shared = bases.contains(&base);
+        bases.push(base);
         if !shared && !is_partial_pointer(expressions, original) {
             continue;
         }
         let variable = function.local_variables.append(
             LocalVariable {
                 name: None,
-                ty,
+                ty: pointee,
                 init: None,
             },
             span,
         );
         let temporary = expressions.append(Expression::LocalVariable(variable), span);
         push_copy(out, expressions, original, temporary, span);
-        arguments[index] = temporary;
+        *argument = temporary;
         copies.push((temporary, original));
     }
     copies
@@ -209,22 +246,26 @@ pub fn check_calls_in_block(
                 arguments,
                 ..
             } => {
-                let Some(pointees) = parameters.get(callee) else {
+                let Some(pointers) = parameters.get(callee) else {
                     continue;
                 };
-                let partial = pointees
-                    .iter()
-                    .zip(arguments)
-                    .position(|(pointee, &pointer)| {
-                        pointee.is_some() && is_partial_pointer(&function.expressions, pointer)
-                    });
-                if let Some(index) = partial {
+                let mut passed = pointers.iter().zip(arguments).enumerate();
+                let partial = passed.find_map(|(index, (parameter, &argument))| {
+                    parameter
+                        .filter(|_| is_partial_pointer(&function.expressions, argument))
+                        .map(|parameter| (index, parameter.space))
+                });
+                if let Some((index, space)) = partial {
                     let at = span.location(wgsl);
                     let name = module.functions[*callee].name.as_deref().unwrap_or("?");
+                    let temporary = match space {
+                        AddressSpace::Private => "`var<private>` of the module",
+                        _ => "local `var`",
+                    };
                     return Err(ShaderError::Validation(format!(
                         "line {}:{}: argument {} of `{name}` points to a part of a variable \
                          (struct member, array element or matrix column), which cannot be \
-                         translated for Vulkan. Copy the part to a local `var`, pass a pointer \
+                         translated for Vulkan. Copy the part to a {temporary}, pass a pointer \
                          to that variable, and assign it back after the call",
                         at.line_number,
                         at.line_position,

@@ -1,5 +1,6 @@
-Surface visible_surface(ivec2 px, uvec4 vis) {
-    vec2 pixel = vec2(px)+0.5;
+// `pixel` is the centre of `px`. The raster position passed as is keeps the
+// compiler from converting it to integers and back.
+Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     vec2 screen_uv = pixel*frame.viewport.zw;
     uint row = (vis.x & 0x7FFFFFFFu) - 1u;
     Instance inst = instances[row];

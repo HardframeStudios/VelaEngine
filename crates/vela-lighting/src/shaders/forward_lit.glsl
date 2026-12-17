@@ -973,7 +973,7 @@ void main() {
         o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
         return;
     }
-    Surface receiver = visible_surface(px,vis);
+    Surface receiver = visible_surface(px,gl_FragCoord.xy,vis);
 #ifdef VELA_SSR
     Lighting lit = shade_reflection(receiver);
 #else

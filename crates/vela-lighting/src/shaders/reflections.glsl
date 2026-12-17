@@ -85,7 +85,7 @@ Lighting shade_reflection(Surface receiver) {
         Surface surface = receiver;
         if (i+1 < count) {
             ivec2 px = ivec2(hit.xy);
-            surface = visible_surface(px,texelFetch(vis_tex,px,0));
+            surface = visible_surface(px,vec2(px)+0.5,texelFetch(vis_tex,px,0));
         }
         result = shade(surface,reflection);
         reflection = vec4(surface.glow.rgb+result.direct+result.indirect,hit.w);

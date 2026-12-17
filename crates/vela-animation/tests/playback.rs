@@ -1,6 +1,42 @@
 use glam::{Quat, Vec3, Vec4};
 use vela_animation::*;
 
+#[cfg(feature = "skinning")]
+#[test]
+fn invalid_binds_do_not_publish_partial_palettes() -> Result<()> {
+    use glam::Mat4;
+    let mut pose = Pose::new(Skeleton::new(vec![Joint::default(), Joint::default()])?.into());
+    let mut skin = Skin::bind(&pose, vec![0, 1], Mat4::IDENTITY)?;
+    let mut palette = BonePalette::new(2);
+    palette.update(&skin, Some(&pose), Mat4::IDENTITY)?;
+    pose.world[0] = Mat4::from_translation(Vec3::X);
+    palette.update(&skin, Some(&pose), Mat4::IDENTITY)?;
+    let before = palette.current.clone();
+    pose.world[0] = Mat4::from_translation(Vec3::Y);
+    for invalid in [
+        Mat4::NAN,
+        Mat4::ZERO,
+        Mat4::from_translation(Vec3::splat(f32::INFINITY)),
+    ] {
+        assert!(Skin::bind(&pose, vec![0], invalid).is_err());
+        skin.inverse_bind[1] = invalid;
+        assert_eq!(
+            palette.update(&skin, Some(&pose), Mat4::IDENTITY),
+            Err(AnimationError::Transform)
+        );
+        assert_eq!(palette.current, before);
+        assert_eq!(palette.previous, [Mat4::IDENTITY; 2]);
+        assert!(palette.initialized);
+    }
+    skin.inverse_bind[1] = Mat4::from_translation(Vec3::splat(f32::MAX));
+    pose.world[1] = Mat4::from_scale(Vec3::splat(2.));
+    assert!(palette.update(&skin, Some(&pose), Mat4::IDENTITY).is_err());
+    assert_eq!(palette.current, before);
+    pose.world[1] = Mat4::NAN;
+    assert!(Skin::bind(&pose, vec![1], Mat4::IDENTITY).is_err());
+    Ok(())
+}
+
 #[test]
 fn compressed_tracks_keep_boundaries_and_tangents() -> Result<()> {
     let t = |mode, keys: &[Vec4]| {

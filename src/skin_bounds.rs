@@ -81,25 +81,41 @@ impl SkinBounds {
             targets,
         })
     }
-    /// O(active joints + morph targets), no vertex readback or per-frame allocation.
+    /// O(bones + morph targets), no vertex readback or per-frame allocation.
     pub fn evaluate(&self, palette: &[Mat4], weights: &[f32]) -> Result<Bounds> {
         if palette.len() != self.bones || weights.len() != self.targets.len() {
             return Err(AnimationError::Skin);
         }
-        let (mut offset, mut extent) = (Vec3::ZERO, Vec3::ZERO);
+        // Even zero-weight lanes are fetched and multiplied by the shader.
+        if palette.iter().any(|m| !m.is_finite()) || weights.iter().any(|w| !w.is_finite()) {
+            return Err(AnimationError::Transform);
+        }
+        let (mut offset, mut extent, mut magnitude) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
         for (b, &w) in self.targets.iter().zip(weights) {
-            offset += b.center * w;
+            let term = b.center * w;
+            offset += term;
+            magnitude += term.abs();
             extent += b.half_size * w.abs();
         }
+        // Bound roundoff using absolute operands, not the potentially tiny
+        // result after cancellation. Budget two operations per morph plus
+        // box construction, weight normalization, four-way row blend and dot.
+        let roundoff = (16. + 2. * weights.len() as f32) * f32::EPSILON;
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
         for &(i, mut b) in &self.joints {
-            b.center += offset;
             b.half_size += extent;
+            let mut scale = b.center.abs() + magnitude + b.half_size;
+            b.center += offset;
             if !palette.is_empty() {
                 let m = *palette.get(i).ok_or(AnimationError::Skin)?;
+                scale = m.x_axis.truncate().abs() * scale.x
+                    + m.y_axis.truncate().abs() * scale.y
+                    + m.z_axis.truncate().abs() * scale.z
+                    + m.w_axis.truncate().abs();
                 b = b.transformed(Affine3A::from_mat4(m));
             }
+            b.half_size += scale * roundoff;
             if !b.center.is_finite() || !b.half_size.is_finite() {
                 return Err(AnimationError::Transform);
             }
@@ -110,7 +126,10 @@ impl SkinBounds {
             return Err(AnimationError::Mesh);
         }
         let mut bounds = Bounds::from_min_max(min, max);
-        bounds.half_size += min.abs().max(max.abs()).max(Vec3::ONE) * (8. * f32::EPSILON);
+        bounds.half_size += min.abs().max(max.abs()).max(Vec3::ONE) * (2. * f32::EPSILON);
+        if !bounds.center.is_finite() || !bounds.half_size.is_finite() {
+            return Err(AnimationError::Transform);
+        }
         Ok(bounds)
     }
 }
@@ -129,15 +148,20 @@ impl GpuSkin {
             return Err(AnimationError::Skin);
         }
         let bounds = self.bounds.evaluate(&palette.current, weights)?;
+        // Validate the entire batch before publishing any CPU or GPU bounds.
+        if followers.iter().any(|&id| {
+            scene
+                .get::<Mesh>(id)
+                .is_none_or(|m| m.geometry.key() != self.geometry.key())
+        }) {
+            return Err(AnimationError::Mesh);
+        }
         // Whole-draw GPU occlusion reads Geometry, CPU culling reads Mesh.
         if let Some(b) = &self.geometry.0.pose_bounds {
             *b.write().unwrap_or_else(|e| e.into_inner()) = bounds;
         }
         for &id in followers {
-            let mesh = scene
-                .get_mut::<Mesh>(id)
-                .filter(|m| m.geometry.key() == self.geometry.key())
-                .ok_or(AnimationError::Mesh)?;
+            let mesh = scene.get_mut::<Mesh>(id).ok_or(AnimationError::Mesh)?;
             let mut b = bounds;
             if let Some(levels) = &mesh.levels {
                 for l in levels.iter() {

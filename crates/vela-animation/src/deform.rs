@@ -112,18 +112,29 @@ pub struct Skin {
 impl Skin {
     /// Build inverse binds for a procedural rig in its rest pose.
     pub fn bind(rest: &Pose, joints: Vec<u32>, mesh_world: Mat4) -> Result<Self> {
+        if !Self::invertible(mesh_world) {
+            return Err(AnimationError::Transform);
+        }
         let mut inverse_bind = Vec::with_capacity(joints.len());
         for &j in &joints {
             let m = rest.world.get(j as usize).ok_or(AnimationError::Target)?;
-            if m.determinant() == 0. {
+            if !Self::invertible(*m) {
                 return Err(AnimationError::Transform);
             }
-            inverse_bind.push(m.inverse() * mesh_world);
+            let bind = m.inverse() * mesh_world;
+            if !Self::invertible(bind) {
+                return Err(AnimationError::Transform);
+            }
+            inverse_bind.push(bind);
         }
         Ok(Self {
             joints,
             inverse_bind,
         })
+    }
+    pub fn invertible(m: Mat4) -> bool {
+        let det = m.determinant();
+        det.is_finite() && det != 0. && m.is_finite()
     }
 }
 #[cfg(feature = "skinning")]
@@ -131,6 +142,8 @@ impl Skin {
 pub struct BonePalette {
     pub current: Vec<Mat4>,
     pub previous: Vec<Mat4>,
+    /// Reused so a failed update cannot corrupt either displayed frame.
+    pub staging: Vec<Mat4>,
     pub initialized: bool,
 }
 #[cfg(feature = "skinning")]
@@ -139,12 +152,16 @@ impl BonePalette {
         Self {
             current: vec![Mat4::IDENTITY; count],
             previous: vec![Mat4::IDENTITY; count],
+            staging: vec![Mat4::IDENTITY; count],
             initialized: false,
         }
     }
     /// Call once per displayed frame, not per view. Pass `None` on a held LOD
     /// frame; reset `initialized` on a cut or when returning from invisibility.
     pub fn update(&mut self, skin: &Skin, pose: Option<&Pose>, mesh_world: Mat4) -> Result<()> {
+        if self.previous.len() != self.current.len() || self.staging.len() != self.current.len() {
+            return Err(AnimationError::Skin);
+        }
         let Some(pose) = pose else {
             self.previous.copy_from_slice(&self.current);
             return Ok(());
@@ -155,19 +172,27 @@ impl BonePalette {
         {
             return Err(AnimationError::Skin);
         }
-        if mesh_world.determinant() == 0. || !mesh_world.is_finite() {
+        if !Skin::invertible(mesh_world) {
             return Err(AnimationError::Transform);
         }
         let inv = mesh_world.inverse();
-        std::mem::swap(&mut self.current, &mut self.previous);
-        for ((dst, &j), bind) in self
-            .current
+        for ((dst, &j), &bind) in self
+            .staging
             .iter_mut()
             .zip(&skin.joints)
             .zip(&skin.inverse_bind)
         {
-            *dst = inv * pose.world[j as usize] * *bind;
+            if !Skin::invertible(bind) {
+                return Err(AnimationError::Transform);
+            }
+            let bone = inv * pose.world[j as usize] * bind;
+            if !bone.is_finite() {
+                return Err(AnimationError::Transform);
+            }
+            *dst = bone;
         }
+        std::mem::swap(&mut self.current, &mut self.previous);
+        std::mem::swap(&mut self.current, &mut self.staging);
         if !self.initialized {
             self.previous.copy_from_slice(&self.current);
             self.initialized = true;

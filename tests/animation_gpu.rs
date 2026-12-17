@@ -76,6 +76,33 @@ fn compute_matches_cpu_across_pool_growth() -> Result<()> {
     };
     #[cfg(not(feature = "morph-targets"))]
     let (points, weights, previous_dx) = (&base, [&[][..], &[][..]], 0.75);
+    let mut scene = Scene::new();
+    let follower = scene
+        .add("follower")
+        .with(Mesh::new(skin.geometry.clone(), Vec3::ONE))
+        .id();
+    let other = scene
+        .add("other")
+        .with(Mesh::new(g.clone(), Vec3::ONE))
+        .id();
+    let good = skin.prepare(&mut scene, &[follower], &palette, weights[0])?;
+    let staged = skin.staging.clone();
+    let mut bad = BonePalette::new(2);
+    bad.current[0] = Mat4::from_translation(100. * Vec3::X);
+    assert!(
+        skin.prepare(&mut scene, &[follower, other], &bad, weights[0])
+            .is_err()
+    );
+    assert_eq!(skin.geometry.bounds().center, good.center);
+    assert_eq!(
+        scene
+            .get::<Mesh>(follower)
+            .context("follower")?
+            .bounds
+            .center,
+        good.center
+    );
+    assert!(skin.pending && skin.staging == staged);
     let large = Geometry::sphere_geometry(1., 48, 24)?;
     for extra in [&g, &large] {
         pool.ensure_base(&device, &queue, extra)?;
@@ -108,6 +135,69 @@ fn compute_matches_cpu_across_pool_growth() -> Result<()> {
         }
         drop(data);
         dst.unmap();
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_envelope_survives_large_bind_space_cancellation() -> Result<()> {
+    let origin = Vec3::X * 16_777_216.;
+    let points = [origin, origin + Vec3::X * 2., origin + Vec3::Y];
+    let g = Geometry::new(
+        points.map(|p| Vertex::new(p, Vec3::Z)).to_vec(),
+        vec![0, 1, 2],
+    )?;
+    let influences = [Influence {
+        joints: [0; 4],
+        weights: [1., 0., 0., 0.],
+    }; 3];
+    let envelope = SkinBounds::new(&SkinSource {
+        geometry: &g,
+        bounds: g.bounds(),
+        influences: &influences,
+        bones: 1,
+        #[cfg(feature = "morph-targets")]
+        morphs: None,
+    })?;
+    let bone = Mat4::from_translation(-origin);
+    let bounds = envelope.evaluate(&[bone], &[])?;
+    for p in points {
+        let actual = bone.transform_point3(p);
+        assert!((actual - bounds.center).abs().cmple(bounds.half_size).all());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "morph-targets")]
+#[test]
+fn cancelling_morphs_include_rounded_vertices() -> Result<()> {
+    let positions = [Vec3::X, Vec3::X + Vec3::Y, Vec3::X + Vec3::Z];
+    let g = Geometry::new(
+        positions.map(|p| Vertex::new(p, Vec3::X)).into(),
+        vec![0, 1, 2],
+    )?;
+    let offset = 1e8 * Vec3::X;
+    let morphs = MorphTargets {
+        vertices: 3,
+        deltas: vec![
+            SurfacePoint {
+                position: offset,
+                normal: Vec3::ZERO
+            };
+            6
+        ],
+    };
+    let envelope = SkinBounds::new(&SkinSource {
+        geometry: &g,
+        bounds: g.bounds(),
+        influences: &[],
+        bones: 0,
+        morphs: Some(&morphs),
+    })?;
+    let bounds = envelope.evaluate(&[], &[1., -1.])?;
+    for p in positions {
+        let actual = (p + offset) - offset;
+        assert!((actual - bounds.center).abs().cmple(bounds.half_size).all());
     }
     Ok(())
 }

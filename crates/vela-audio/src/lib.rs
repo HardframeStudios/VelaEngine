@@ -212,18 +212,18 @@ impl Voice {
         #[cfg(feature = "spatial")]
         let field = self.emitter.map(|emitter| bus.listener.field(emitter));
         #[cfg(feature = "hrtf")]
-        let mut filter = self.binaural.as_mut().and_then(|f| {
+        let binaural = self.binaural.as_mut().is_some_and(|f| {
             // Use ordinary speaker panning until the control thread prepares
             // a compatible bank; never resize or release FIR storage here.
             if let Some(source) = field.filter(|_| f.bank.rate == bus.rate && f.ready()) {
                 f.aim(source.direction);
-                Some(f)
+                true
             } else {
                 // Clear once on bypass, before the native stereo fast path.
                 if f.direction.is_some() {
                     f.reset();
                 }
-                None
+                false
             }
         });
         #[cfg(feature = "spatial")]
@@ -231,7 +231,7 @@ impl Voice {
             let gain = volume * source.attenuation;
             let pan = source.pan;
             #[cfg(feature = "hrtf")]
-            let pan = if filter.is_some() { [1.; 2] } else { pan };
+            let pan = if binaural { [1.; 2] } else { pan };
             (pan.map(|p| gain * p), ticks * f64::from(source.doppler))
         });
         #[cfg(not(feature = "spatial"))]
@@ -243,7 +243,6 @@ impl Voice {
         if let Some(previous) = self.previous.replace((target, ticks)) {
             self.ramps.retarget(previous, target, ticks);
         }
-        let len = samples.len() as f64;
         #[cfg(feature = "spatial")]
         let stereo = field.is_none();
         #[cfg(not(feature = "spatial"))]
@@ -286,6 +285,38 @@ impl Voice {
             self.rendered_cursor = self.cursor;
             return;
         }
+        self.mix_filtered(
+            output,
+            bus,
+            target,
+            ticks,
+            #[cfg(feature = "hrtf")]
+            binaural,
+        );
+    }
+    /// Render a prepared voice. Keep the resampler's 6 KiB stack buffer
+    /// and register spills out of native stereo callbacks.
+    #[inline(never)]
+    pub fn mix_filtered(
+        &mut self,
+        output: &mut [Frame],
+        bus: &Bus,
+        target: Frame,
+        ticks: f64,
+        #[cfg(feature = "hrtf")] binaural: bool,
+    ) {
+        let samples = &self.clip.frames;
+        let len = samples.len() as f64;
+        let rate = f64::from(bus.rate);
+        let step = ticks / rate;
+        if samples.is_empty() || !step.is_finite() || step <= 0. {
+            return;
+        }
+        #[cfg(feature = "hrtf")]
+        let mut filter = self
+            .binaural
+            .as_mut()
+            .filter(|f| binaural && f.bank.rate == bus.rate && f.ready());
         let mut scratch;
         let phases = if self.ramps.step_left == 0
             && step != 1.
@@ -327,7 +358,7 @@ impl Voice {
                 [0.; 2]
             };
             #[cfg(feature = "spatial")]
-            let frame = if field.is_some() {
+            let frame = if self.emitter.is_some() {
                 [(frame[0] + frame[1]) * 0.5; 2]
             } else {
                 frame

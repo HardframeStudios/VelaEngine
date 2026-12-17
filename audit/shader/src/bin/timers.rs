@@ -43,7 +43,7 @@ fn run(gpu: &Gpu, label: &str, first_render: bool, second: &str, loops: u32) -> 
     let module = d.create_shader_module(w::ShaderModuleDescriptor { label: None, source: w::ShaderSource::Wgsl(HEAVY.replace("LOOPS", &format!("{loops}u")).into()) });
     let comp = |entry| d.create_compute_pipeline(&w::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some(entry), compilation_options: w::PipelineCompilationOptions::default(), cache: None });
     let (heavy, light) = (comp("heavy"), comp("light"));
-    let n = 65_535u32.min(8192);
+    let n = 8192u32;
     let mk = |size, usage| d.create_buffer(&w::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
     let buf = mk(u64::from(n) * 256, w::BufferUsages::STORAGE);
     let bind = |layout: &w::BindGroupLayout, binding| d.create_bind_group(&w::BindGroupDescriptor { label: None, layout, entries: &[w::BindGroupEntry { binding, resource: buf.as_entire_binding() }] });

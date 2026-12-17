@@ -110,14 +110,14 @@ impl Gpu {
 #[derive(Clone, Copy)]
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    pub fn draw(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     pub fn below(&mut self, n: u32) -> u32 {
-        ((self.next() >> 33) as u32) % n.max(1)
+        ((self.draw() >> 33) as u32) % n.max(1)
     }
     pub fn chance(&mut self, percent: u32) -> bool {
         self.below(100) < percent

@@ -216,6 +216,8 @@ impl StorageRef {
     #[inline]
     pub fn atomic_op(&self, op: AtomicOp, index: Uint, value: Uint) -> Uint {
         let ptr = self.at_node(index);
+        // AUDIT fix sketch: one statement per builder call, so the operation runs exactly
+        // once whether its result is used zero, one or many times.
         Uint(with_arena(|a| {
             a.intern(
                 TslType::U32,
@@ -227,6 +229,8 @@ impl StorageRef {
                 false,
             )
         }))
+        .to_var_named("rmw")
+        .get()
     }
 
     #[inline]

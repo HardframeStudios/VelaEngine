@@ -686,7 +686,7 @@ fn main() -> Result<()> {
     const INV: usize = 64;
     let mut input = Vec::with_capacity(INV * 12);
     let mut r = Rng(77);
-    for _ in 0..INV * 3 { for _ in 0..4 { let v = r.next() as u32; input.push(match r.below(3) { 0 => v, 1 => v % 17, _ => (v % 41).wrapping_sub(20) }); } }
+    for _ in 0..INV * 3 { for _ in 0..4 { let v = r.draw() as u32; input.push(match r.below(3) { 0 => v, 1 => v % 17, _ => (v % 41).wrapping_sub(20) }); } }
     for i in 0..INV { for c in 0..4 { let x = &mut input[i * 12 + 8 + c]; *x = ((*x as i32) % 50) as u32; } }
     let (mut ok, mut skipped, mut bad, mut errors) = (0u32, 0u32, 0u32, BTreeMap::<String, (u32, u64)>::new());
     for seed in first..first + count {

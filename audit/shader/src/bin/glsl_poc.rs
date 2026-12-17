@@ -181,7 +181,7 @@ fn control_flow(gpu: &Gpu) {
     let a = |b: &str| format!("{HEAD}layout(set=0,binding=0,std430) buffer D {{ uint d[]; }};\n{o}{b}");
     let cases = [
         ("F1 continue inside do-while must still test the condition", "o=[2,1]",
-         a("void main() { uint i = 0u, n = 0u; do { i++; if (i == 2u) continue; n++; } while (i < 2u); o[0] = i; o[1] = n; }")),
+         a("void main() { uint i = d[1] - 1u, n = 0u; do { i++; if (i == 2u) continue; n++; } while (i < 2u); o[0] = i; o[1] = n; }")),
         ("F2 && with a side effect on the right", "o=[0,0]",
          a("uint hits; bool hit() { hits++; return true; } void main() { hits = 0u; bool t = d[1] == 999u; o[0] = uint(t && hit()); o[1] = hits; }")),
         ("F3 || with a side effect on the right", "o=[1,0]",

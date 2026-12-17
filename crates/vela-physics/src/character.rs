@@ -106,6 +106,11 @@ impl Character {
                     delta.y = rise(floor, delta);
                 }
                 if n.y == 0. {
+                    // A head-on stop needs only the support probe below.
+                    // Keep iterating for overlaps that need depenetration.
+                    if delta == Vec3::ZERO && hit.contact.depth == 0. {
+                        break;
+                    }
                     continue;
                 }
             } else {

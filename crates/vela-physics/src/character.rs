@@ -45,8 +45,12 @@ impl Character {
         if launched {
             self.vertical_speed = self.jump_speed;
         }
-        if let Some(n) = previous.filter(|n| !launched && n.y >= threshold && n.y > 0.) {
-            delta.y = -delta.dot(n) / n.y;
+        // Only a supported displacement gets its height from horizontal travel.
+        // A launch (and every subsequent airborne tick) owns its Y independently.
+        let mut slope = previous.filter(|n| !launched && n.y >= threshold && n.y > 0.);
+        let rise = |n: Vec3, d: Vec3| -(n.x * d.x + n.z * d.z) / n.y;
+        if let Some(n) = slope {
+            delta.y = rise(n, delta);
             self.vertical_speed = 0.;
         } else {
             self.vertical_speed -= self.gravity * dt;
@@ -60,29 +64,55 @@ impl Character {
             let n = hit.contact.normal;
             self.body.center += delta * hit.fraction + n * hit.contact.depth;
             delta *= 1. - hit.fraction;
-            if n.y >= threshold && self.vertical_speed <= 0. {
-                // Cancel the impact, but sliding can still carry us off this face.
-                self.vertical_speed = 0.;
+            if n.y > 0. && n.y >= threshold {
+                if self.vertical_speed > 0. {
+                    // A ramp can win a simultaneous hit with the wall. Clip
+                    // the approach horizontally without boosting the jump.
+                    let horizontal = Vec3::new(n.x, 0., n.z);
+                    let approach = delta.dot(n);
+                    let length_sq = horizontal.length_squared();
+                    if approach < 0. && length_sq > 0. {
+                        delta -= horizontal * (approach / length_sq);
+                    }
+                } else {
+                    // A landing can precede a wall hit in the same sweep loop.
+                    slope = Some(n);
+                    self.vertical_speed = 0.;
+                    self.body.center += n * self.skin;
+                    delta -= n * delta.dot(n).min(0.);
+                }
+                // At zero skin even a rounding error into the floor consumes
+                // another sweep at t=0. Round the tangent toward free space.
+                let residual = delta.dot(n);
+                if residual < 0. {
+                    delta.y = (delta.y - residual / n.y).next_up();
+                }
+                continue;
             }
-            if n.y < 0. && self.vertical_speed > 0. {
-                self.vertical_speed = 0.;
-            }
-            if n.y > 0. && n.y < threshold {
-                // Remove uphill input before projecting gravity. Gravity can
-                // slide down a steep face but forward intent cannot climb it.
-                // Maintain clearance horizontally: adding skin along the face
-                // normal would lift a character pushing against it every tick.
-                let horizontal = Vec3::new(n.x, 0., n.z);
-                let length = horizontal.length();
-                let wall = horizontal / length;
-                self.body.center += wall * (self.skin / length);
-                delta -= wall * delta.dot(wall).min(0.);
-                if delta.y > 0. && self.vertical_speed <= 0. {
-                    delta.y = 0.;
+            if n.y >= 0. {
+                // Clip against the horizontal wall first. Keep clearance
+                // horizontal too, so repeated pushes never add skin as lift.
+                let wall = Vec3::new(n.x, 0., n.z);
+                let scale = if n.y == 0. {
+                    1.
+                } else {
+                    wall.length_squared().recip()
+                };
+                self.body.center += wall * (self.skin * scale);
+                delta -= wall * (delta.dot(wall).min(0.) * scale);
+                if let Some(floor) = slope {
+                    // Keep the rise already traveled, plus only the rise due
+                    // to the remaining slide along the ramp/wall intersection.
+                    delta.y = rise(floor, delta);
+                }
+                if n.y == 0. {
+                    continue;
                 }
             } else {
+                self.vertical_speed = self.vertical_speed.min(0.);
                 self.body.center += n * self.skin;
             }
+            // Gravity can still slide down a steep face.
             delta -= n * delta.dot(n).min(0.);
         }
         if self.vertical_speed <= 0. && !launched {

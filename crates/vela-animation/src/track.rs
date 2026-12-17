@@ -163,6 +163,17 @@ impl AnimationTrack {
             },
         })
     }
+    /// Exact, constant-time proof from the packed ranges. Equal cubic keys
+    /// alone are insufficient: their tangents can still describe a turn.
+    pub fn is_constant(&self) -> bool {
+        self.times.len() == 1
+            || (self.values.step == Vec4::ZERO
+                && self
+                    .tangents
+                    .as_ref()
+                    .is_none_or(|d| d.min == Vec4::ZERO && d.step == Vec4::ZERO))
+    }
+
     #[inline]
     pub fn sample(&self, t: f32) -> Vec4 {
         self.sample_with_cursor(t, &mut 0)

@@ -477,6 +477,58 @@ fn swept_packets_keep_contacts_after_world_space_rounding() {
 
 #[cfg(feature = "character")]
 #[test]
+fn wall_clips_only_the_blocked_ramp_rise() {
+    let dt = 0.05;
+    for grade_z in [0., 0.25] {
+        let point = |x, z| Vec3::new(x, 0.5 * x + grade_z * z, z);
+        let normal = Vec3::new(-0.5, 1., -grade_z).normalize();
+        let world = SpatialWorld::new(vec![
+            Collider::new(
+                0,
+                Shape::Triangle([point(-8., -8.), point(8., -8.), point(0., 8.)]),
+            ),
+            block(1, Vec3::X * 1.5, Vec3::new(1., 8., 8.)),
+        ]);
+        for skin in [0., 0.001] {
+            let mut player = Character::new(Capsule {
+                center: point(-0.5, 0.) + Vec3::Y * (0.5 + (0.5 + skin) / normal.y),
+                half_segment: 0.5,
+                radius: 0.5,
+            });
+            player.skin = skin;
+            player.ground = Some(normal);
+
+            // Only the half stride before impact earns any height.
+            let d = player.step(&world, Vec3::X, false, dt);
+            assert!(
+                (d.x - (0.5 - skin)).abs() < 1e-5 && (d.y - 0.5 * d.x).abs() < 1e-5,
+                "{d:?}"
+            );
+            assert!(player.ground.is_some());
+            let blocked = player.body.center;
+            for _ in 0..16 {
+                player.step(&world, Vec3::X, false, dt);
+                assert!(
+                    player.ground.is_some() && player.vertical_speed == 0.,
+                    "{player:?}"
+                );
+            }
+            assert!(player.body.center.abs_diff_eq(blocked, 1e-5));
+
+            let d = player.step(&world, Vec3::X + Vec3::Z, false, dt);
+            assert!(d.abs_diff_eq(Vec3::new(0., grade_z, 1.), 1e-5), "{d:?}");
+            assert!(player.ground.is_some());
+            for (jump, speed) in [(true, 5.22), (false, 4.24)] {
+                let d = player.step(&world, Vec3::X, jump, dt);
+                assert!((d.y - speed * dt).abs() < 1e-5, "{d:?}");
+                assert!(player.ground.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "character")]
+#[test]
 fn steep_contacts_preserve_airborne_rise_but_cannot_lift_a_walker() {
     let ramp = SpatialWorld::new(vec![Collider::new(
         1,

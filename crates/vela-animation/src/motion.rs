@@ -244,17 +244,17 @@ impl RootMotion {
         let length = f64::from(clip.duration);
         let period = length / rate.abs();
         let (start, end) = if reverse { (length, 0.) } else { (0., length) };
-        let cycle = |base: f64, seconds: f64, fade: f32| -> Result<RootDelta> {
+        let cycle = |root: &Self, base: f64, seconds: f64, fade: f32| -> Result<RootDelta> {
             let mut a = start;
             let mut delta = RootDelta::default();
             while a != end {
-                let [_, b] = self.interval(clip, a, reverse);
+                let [_, b] = root.interval(clip, a, reverse);
                 let span = (b - a) / (end - start);
                 if span <= 0. {
                     return Err(AnimationError::Track);
                 }
                 let weight = (base + (a - start) / (end - start) * seconds) / f64::from(fade);
-                delta = delta.then(self.fade_prefix(
+                delta = delta.then(root.fade_prefix(
                     clip,
                     a as f32,
                     b as f32,
@@ -266,16 +266,29 @@ impl RootMotion {
             }
             Ok(delta)
         };
-        if self.rotation.is_none() && self.from_velocity.angular == Vec3::ZERO {
+        if self.from_velocity.angular == Vec3::ZERO
+            && self.rotation.is_none_or(|i| clip.tracks[i].is_constant())
+        {
             // Separate constant and ramp terms. Adding a tiny period to a
             // large f32 weight would erase the motion of an out-and-back cycle.
-            let stride = self.pivot_delta(clip, start as f32, end as f32, 0)?;
-            let ramp = cycle(0., 1., 1.)?;
+            let straight = Self {
+                rotation: None,
+                ..*self
+            };
+            let stride = straight.pivot_delta(clip, start as f32, end as f32, 0)?;
+            let ramp = cycle(&straight, 0., 1., 1.)?;
             let middle = clock + (count - 1) as f64 * 0.5 * period;
             let factor = count as f64 / f64::from(duration);
+            let mut translation = stride.translation * (middle * factor) as f32
+                + ramp.translation * (period * factor) as f32;
+            // A fixed orientation changes the translation basis, not the
+            // weights. Apply it once, after summing in authored coordinates.
+            if let Some(i) = self.rotation {
+                let fixed = Quat::from_array(clip.tracks[i].sample(0.).to_array());
+                translation = self.rest.rotation * (fixed.conjugate() * translation);
+            }
             return Ok(RootDelta {
-                translation: stride.translation * (middle * factor) as f32
-                    + ramp.translation * (period * factor) as f32,
+                translation,
                 rotation: Quat::IDENTITY,
             });
         }
@@ -285,7 +298,7 @@ impl RootMotion {
         for batch in 0..batches {
             let n = (count - done) / (batches - batch);
             let middle = clock + (done as f64 + (n - 1) as f64 * 0.5) * period;
-            out = out.then(cycle(middle, period, duration)?.repeat(n));
+            out = out.then(cycle(self, middle, period, duration)?.repeat(n));
             done += n;
         }
         Ok(out)

@@ -172,6 +172,59 @@ fn billion_cycle_fades_batch_forward_reverse_and_unweighted_tail() -> Result<()>
 }
 
 #[test]
+fn fixed_rotation_preserves_the_weighted_return_of_tiny_loops() -> Result<()> {
+    let period = 2_f32.powi(-30);
+    let z = Vec4::ZERO;
+    let w = Vec4::W;
+    let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    for (mode, keys, axis) in [
+        (Interpolation::Linear, &[w, w][..], Vec3::X),
+        (
+            Interpolation::Step,
+            &[Vec4::from_array(turn.to_array()); 2],
+            Vec3::Z,
+        ),
+        (Interpolation::Cubic, &[z, w, z, z, w, z], Vec3::X),
+    ] {
+        let clip = Arc::new(AnimationClip::new(
+            "return",
+            vec![
+                AnimationTrack::compress(
+                    Channel::Translation,
+                    0,
+                    Interpolation::Linear,
+                    &[0., period * 0.5, period],
+                    &[z, Vec4::X, z],
+                )?,
+                AnimationTrack::compress(Channel::Rotation, 0, mode, &[0., period], keys)?,
+            ],
+        ));
+        for speed in [-1., 1.] {
+            let mut g = graph()?;
+            let m = &mut g.mixer;
+            m.speed = speed;
+            m.play(clip.clone(), 1.);
+            m.update(1., Default::default())?;
+            let d = m.root.as_ref().ok_or(AnimationError::Target)?.delta;
+            assert!(
+                d.translation.abs_diff_eq(-0.5 * axis, 1e-5),
+                "{mode:?} {speed} {d:?}"
+            );
+            assert_eq!(d.rotation, Quat::IDENTITY);
+        }
+    }
+    let spin = AnimationTrack::compress(
+        Channel::Rotation,
+        0,
+        Interpolation::Cubic,
+        &[0., period],
+        &[z, w, Vec4::Y, Vec4::Y, w, z],
+    )?;
+    assert!(!spin.is_constant());
+    Ok(())
+}
+
+#[test]
 fn interrupting_mixed_axis_turns_preserves_spin_and_offset_pivot() -> Result<()> {
     let pivot = Vec3::new(2., 3., -1.);
     let skeleton = Skeleton::new(vec![Joint {

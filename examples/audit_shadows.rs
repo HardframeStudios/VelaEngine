@@ -26,6 +26,18 @@ fn garden_sun() -> Vec3 {
 
 /// Garden `LightingSettings.csm` (examples/garden.rs:314-325).
 fn garden_csm() -> CascadeConfig {
+    // AUDIT_PCF caps the PCSS radius (texels) that the page containment test reserves.
+    let pcf = std::env::var("AUDIT_PCF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(CascadeConfig::default().pcf_radius_texels);
+    CascadeConfig {
+        pcf_radius_texels: pcf,
+        ..garden_csm_base()
+    }
+}
+
+fn garden_csm_base() -> CascadeConfig {
     CascadeConfig {
         max_distance: 108.,
         caster_back_distance: 112.,

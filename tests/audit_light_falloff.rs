@@ -9,10 +9,9 @@ use vela::lighting::cluster::{LocalLight, evaluate_local_attenuation};
 use vela::lights::PointLight;
 
 fn engine_atten(pt: &PointLight, d: f32) -> f32 {
-    let mut ll = LocalLight::point(pt.color * pt.intensity.max(0.0), pt.effective_radius());
-    if (pt.decay - 2.0).abs() > 1e-4 {
-        ll = ll.with_falloff_exponent(pt.decay);
-    }
+    // Conversion of src/lighting_extract.rs:904-908 @2aecab7.
+    let ll = LocalLight::point(pt.color * pt.intensity.max(0.0), pt.effective_radius())
+        .with_decay(pt.decay);
     let (_, a) = evaluate_local_attenuation(&ll, Vec3::ZERO, Vec3::NEG_Y, Vec3::new(d, 0.0, 0.0));
     a
 }
@@ -53,9 +52,14 @@ fn falloff_table() {
 /// Prior L-12 re-check: z-slice parameters for N = 64, S = 0.5 (formerly 2^128 -> inf) and the default N = 32, S = 4.
 #[test]
 fn z_slices_prior_l12() {
-    use vela::lighting::cluster::{compute_z_params, z_slice_from_depth};
+    use vela::lighting::cluster::z_slice_from_depth;
     for (n, s) in [(64u32, 0.5f32), (32, 4.0)] {
-        let zp = compute_z_params(n, s, 800.0);
+        let zp = vela::lighting::cluster::LightGridConfig {
+            z_slices: n,
+            log_z_scale: s,
+            ..Default::default()
+        }
+        .z_params_for_camera(0.055, 2000.0);
         let near = z_slice_from_depth(zp, 0.055, n);
         let mut line = format!(
             "N {n} S {s}: params ({:.3e}, {}, {}) finite {} | slice(near 0.055 m) {near}",

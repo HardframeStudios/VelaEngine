@@ -14,6 +14,22 @@ use vela::{
     three::InstancedMesh,
 };
 
+/// Write an 8-bit PPM when AUDIT_OUT names a directory.
+fn dump(name: &str, img: &[[f32; 4]], [width, height]: [u32; 2], scale: f32) -> Result<()> {
+    let Some(dir) = std::env::var_os("AUDIT_OUT") else {
+        return Ok(());
+    };
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.reserve(img.len() * 3);
+    for p in img {
+        for c in &p[..3] {
+            out.push(((c * scale).clamp(0., 1.).powf(1. / 2.2) * 255.) as u8);
+        }
+    }
+    std::fs::write(std::path::Path::new(&dir).join(name), out)?;
+    Ok(())
+}
+
 struct Gpu {
     device: w::Device,
     queue: w::Queue,
@@ -31,12 +47,16 @@ fn half(h: u16) -> f32 {
 
 impl Gpu {
     fn new() -> Result<Self> {
-        let adapter = pollster::block_on(w::Instance::default().request_adapter(
-            &w::RequestAdapterOptions {
+        let adapter = pollster::block_on(
+            w::Instance::new(w::InstanceDescriptor {
+                backends: w::Backends::VULKAN,
+                ..vela::gpu::instance_descriptor()
+            })
+            .request_adapter(&w::RequestAdapterOptions {
                 power_preference: w::PowerPreference::HighPerformance,
                 ..Default::default()
-            },
-        ))?;
+            }),
+        )?;
         println!("adapter: {}", adapter.get_info().name);
         let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
         Ok(Self { device, queue })
@@ -204,12 +224,23 @@ fn n1_instanced_mesh_freezes_movable_shadows() -> Result<()> {
         fresh.settings.debug_view = DebugView::DirectOnly;
         let want = g.shot(&mut fresh, &mut s.scene, s.cam, SIZE, 3)?;
         let (n, top) = diff(&live, &want);
+        dump(&format!("n1_live_{instanced}.ppm"), &live, SIZE, 1.6)?;
+        dump(&format!("n1_fresh_{instanced}.ppm"), &want, SIZE, 1.6)?;
         println!(
             "N1 instanced={instanced}: caster moved 8 m, 60 frames later {n} wrong pixels of {} (max lit {top:.3}); incremental={} settled={} movable casters={}",
             live.len(),
             pipe.list.table.incremental_move_sync,
-            pipe.extractor.settled_pages.iter().flatten().map(|w| w.count_ones()).sum::<u32>(),
-            pipe.extractor.movable_lists.iter().map(|l| l.rows.len()).sum::<usize>(),
+            pipe.extractor
+                .settled_pages
+                .iter()
+                .flatten()
+                .map(|w| w.count_ones())
+                .sum::<u32>(),
+            pipe.extractor
+                .movable_lists
+                .iter()
+                .map(|l| l.rows.len())
+                .sum::<usize>(),
         );
     }
     Ok(())
@@ -291,6 +322,85 @@ fn n3_settled_casters_thrash_static_pages() -> Result<()> {
     Ok(())
 }
 
+/// N3b: GPU shadow time of the same crowd, with and without the settled bits, interleaved.
+#[test]
+fn n3b_settle_gpu_cost() -> Result<()> {
+    let g = Gpu::new()?;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("camera")
+        .at(0., 8., 30.)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(60., 0.1, 300.))
+        .id();
+    let rock = Mesh::new(Geometry::sphere_geometry(0.5, 64, 32)?, Vec3::ONE);
+    for i in 0..2000 {
+        scene
+            .add("static")
+            .at((i % 50) as f32 - 25., 0.5, (i / 50) as f32 - 20.)
+            .with(rock.clone().as_static());
+    }
+    let body = Mesh::new(Geometry::box_geometry(0.5, 1., 0.5)?, Vec3::ONE);
+    let ids: Vec<_> = (0..256)
+        .map(|i| {
+            scene
+                .add("npc")
+                .at((i % 32) as f32 - 16., 0.5, (i / 32) as f32)
+                .with(body.clone())
+                .id()
+        })
+        .collect();
+    let mut pipes = [g.pipeline(640, 360, 2048), g.pipeline(640, 360, 2048)];
+    let target = g.target(640, 360, w::TextureFormat::Rgba16Float);
+    let view = target.create_view(&Default::default());
+    let mut times = [Vec::with_capacity(600), Vec::with_capacity(600)];
+    let mut seed = 0x9e37_79b9u32;
+    let mut until = vec![0u32; ids.len()];
+    for frame in 1..=600u32 {
+        for (i, id) in ids.iter().enumerate() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if until[i] < frame && seed.is_multiple_of(240) {
+                until[i] = frame + 60;
+            }
+            if until[i] >= frame {
+                scene.transform_mut(*id)?.position.z += 0.01;
+            }
+        }
+        for (settle, (pipe, out)) in pipes.iter_mut().zip(&mut times).enumerate() {
+            if settle == 0 {
+                for page in &mut pipe.extractor.settled_pages {
+                    page.fill(0);
+                }
+            }
+            pipe.render(&g.queue, &mut scene, cam, &view)?;
+            g.device.poll(w::PollType::wait_indefinitely())?;
+            if frame > 30
+                && let Some(ms) = pipe.extractor.telemetry.timings.shadows_ms
+            {
+                out.push(ms);
+            }
+        }
+    }
+    for (name, t) in ["settle off", "settle on (shipped)"]
+        .into_iter()
+        .zip(&mut times)
+    {
+        t.sort_by(f64::total_cmp);
+        let n = t.len().max(1);
+        println!(
+            "N3b {name}: {} samples, shadow GPU ms mean {:.3}, p50 {:.3}, p90 {:.3}, p99 {:.3}",
+            t.len(),
+            t.iter().sum::<f64>() / n as f64,
+            t.get(n / 2).copied().unwrap_or(0.),
+            t.get(n * 9 / 10).copied().unwrap_or(0.),
+            t.get(n * 99 / 100).copied().unwrap_or(0.)
+        );
+    }
+    Ok(())
+}
+
 /// N6: default HDR path feeds the interpolated shading normal to the receiver plane.
 #[test]
 fn n6_smooth_normal_receiver_plane() -> Result<()> {
@@ -318,7 +428,11 @@ fn n6_smooth_normal_receiver_plane() -> Result<()> {
             let mut on = [Vec::new(), Vec::new()];
             for (shadows, out) in [false, true].into_iter().zip(&mut on) {
                 let mut pipe = g.pipeline(512, 512, 2048);
-                pipe.settings.stages = if shadows { STAGE_CSM | STAGE_SHADOW_CACHE } else { 0 };
+                pipe.settings.stages = if shadows {
+                    STAGE_CSM | STAGE_SHADOW_CACHE
+                } else {
+                    0
+                };
                 pipe.settings.debug_view = DebugView::DirectOnly;
                 *out = if hdr {
                     pipe.settings.stages |= STAGE_HDR;
@@ -329,7 +443,10 @@ fn n6_smooth_normal_receiver_plane() -> Result<()> {
                     for _ in 0..2 {
                         pipe.render(&g.queue, &mut scene, cam, &v)?;
                     }
-                    g.read(&t)?.into_iter().map(|p| p.map(invert_aces)).collect()
+                    g.read(&t)?
+                        .into_iter()
+                        .map(|p| p.map(invert_aces))
+                        .collect()
                 };
             }
             let v: Vec<f32> = on[0]
@@ -364,7 +481,12 @@ fn invert_aces(y: f32) -> f32 {
 fn n5_penumbra_steps() -> Result<()> {
     let g = Gpu::new()?;
     const W: u32 = 1536;
-    for (radius, gap) in [(0.00465f32, 20f32), (0.00465, 60.), (0.021, 10.), (0.021, 60.)] {
+    for (radius, gap) in [
+        (0.00465f32, 20f32),
+        (0.00465, 60.),
+        (0.021, 10.),
+        (0.021, 60.),
+    ] {
         let mut scene = Scene::new();
         let half_width = 1.7 * radius * gap;
         let cam = scene
@@ -396,6 +518,7 @@ fn n5_penumbra_steps() -> Result<()> {
                 print!("N5 c0 texel {:.2} mm: ", c.slices[0].texel_size * 1000.);
             }
         }
+        dump(&format!("n5_{radius}_{gap}.ppm"), &img[1], [W, 864], 1.6)?;
         // Centre row looks at (0, 0, -3): distance sqrt(1.7^2 + 3^2).
         let dist = (1.7f32 * 1.7 + 9.).sqrt();
         let metre = 2. * dist * (25f32.to_radians()).tan() * (W as f32 / 864.) / W as f32;
@@ -474,7 +597,11 @@ fn c1_nan_light_and_tiny_targets() -> Result<()> {
             scene
                 .add("nan colour")
                 .at(1., 1., 0.)
-                .with(vela::lights::PointLight::new(Vec3::new(f32::NAN, 1., 1.), 4., 6.));
+                .with(vela::lights::PointLight::new(
+                    Vec3::new(f32::NAN, 1., 1.),
+                    4.,
+                    6.,
+                ));
         }
         Ok((scene, cam))
     };
@@ -482,7 +609,10 @@ fn c1_nan_light_and_tiny_targets() -> Result<()> {
         let (mut scene, cam) = build(bad)?;
         let mut pipe = g.pipeline(320, 180, 1024);
         let img = g.shot(&mut pipe, &mut scene, cam, [320, 180], 2)?;
-        let nan = img.iter().filter(|p| p.iter().any(|c| !c.is_finite())).count();
+        let nan = img
+            .iter()
+            .filter(|p| p.iter().any(|c| !c.is_finite()))
+            .count();
         println!(
             "C1 bad lights={bad}: non-finite pixels {nan}, visible lights {}, centre {:?}",
             pipe.extractor.telemetry.visible_local_lights,
@@ -504,7 +634,11 @@ fn c2_steady_state_generations() -> Result<()> {
     let g = Gpu::new()?;
     let cube = Mesh::new(Geometry::box_geometry(2., 2., 2.)?, Vec3::splat(0.5));
     let mut s = shadow_stage(false, cube)?;
-    for (name, edge_aa, linear) in [("default", false, false), ("edge_aa", true, false), ("linear", false, true)] {
+    for (name, edge_aa, linear) in [
+        ("default", false, false),
+        ("edge_aa", true, false),
+        ("linear", false, true),
+    ] {
         let mut pipe = g.pipeline(SIZE[0], SIZE[1], 2048);
         pipe.settings.hdr.linear_output = linear;
         pipe.settings.hdr.edge_aa = edge_aa;
@@ -527,7 +661,9 @@ fn c2_steady_state_generations() -> Result<()> {
                 screen += u32::from(before.3 != pipe.renderer.screen.generation);
             }
         }
-        println!("C2 {name}: 30 steady frames: lit bind group rebuilt {lit}, instance group {rows}, shadow targets {shadow}, screen targets {screen}");
+        println!(
+            "C2 {name}: 30 steady frames: lit bind group rebuilt {lit}, instance group {rows}, shadow targets {shadow}, screen targets {screen}"
+        );
     }
     Ok(())
 }
@@ -578,12 +714,17 @@ mod skin {
                 let view = target.create_view(&Default::default());
                 let mut palette = BonePalette::new(1);
                 for frame in 0..40u32 {
-                    let x = if fresh { 8. } else { 8. * (frame as f32 / 30.).min(1.) };
+                    let x = if fresh {
+                        8.
+                    } else {
+                        8. * (frame as f32 / 30.).min(1.)
+                    };
                     palette.previous.copy_from_slice(&palette.current.clone());
                     palette.current[0] = Mat4::from_translation(Vec3::X * x);
                     if nudge {
                         // Workaround probe: dirty the row every frame.
-                        s.scene.transform_mut(s.blocker)?.position.y = 2.5 + 1e-5 * (frame % 2) as f32;
+                        s.scene.transform_mut(s.blocker)?.position.y =
+                            2.5 + 1e-5 * (frame % 2) as f32;
                     }
                     pipe.capture_view(&mut s.scene, s.cam, &view)?;
                     pipe.render_captured_with(
@@ -612,6 +753,8 @@ mod skin {
                 images.push(g.read(&pipe.renderer.screen.hdr_texture)?);
             }
             let (bad, top) = diff(&images[0], &images[1]);
+            dump(&format!("n2_live_{nudge}.ppm"), &images[0], SIZE, 1.6)?;
+            dump(&format!("n2_fresh_{nudge}.ppm"), &images[1], SIZE, 1.6)?;
             println!(
                 "N2 root nudged={nudge}: pose moved the body 8 m, root fixed: {bad} wrong pixels of {} (max lit {top:.3})",
                 images[0].len()
@@ -701,12 +844,12 @@ mod maps {
                                     .as_static(),
                             );
                         let mut pipe = g.pipeline(SIZE[0], SIZE[1], 2048);
-                        pipe.set_materials(table(
-                            &g,
-                            2,
-                            &[pair[0], pair[1], pair[1], pair[0]],
-                        )?)?;
-                        pipe.settings.stages = if on { STAGE_CSM | STAGE_SHADOW_CACHE } else { 0 };
+                        pipe.set_materials(table(&g, 2, &[pair[0], pair[1], pair[1], pair[0]])?)?;
+                        pipe.settings.stages = if on {
+                            STAGE_CSM | STAGE_SHADOW_CACHE
+                        } else {
+                            0
+                        };
                         pipe.settings.debug_view = DebugView::DirectOnly;
                         *dst = if hdr {
                             pipe.settings.stages |= STAGE_HDR;
@@ -717,7 +860,10 @@ mod maps {
                             for _ in 0..3 {
                                 pipe.render(&g.queue, &mut scene, cam, &v)?;
                             }
-                            g.read(&t)?.into_iter().map(|p| p.map(invert_aces)).collect()
+                            g.read(&t)?
+                                .into_iter()
+                                .map(|p| p.map(invert_aces))
+                                .collect()
                         };
                     }
                     let vis: Vec<f32> = img[0]
@@ -739,6 +885,100 @@ mod maps {
                     out[0][0], out[0][1], out[0][2], out[1][0], out[1][1], out[1][2]
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// N4b: the same plane error inside a real penumbra, against the forward path.
+    #[test]
+    fn n4b_normal_map_in_penumbra() -> Result<()> {
+        let g = Gpu::new()?;
+        for tilt in [0f32, 10., 20., 30.] {
+            let (s, c) = tilt.to_radians().sin_cos();
+            let pair = [encode(Vec3::new(s, 0., c)), encode(Vec3::new(-s, 0., c))];
+            let mut vis = Vec::with_capacity(2);
+            for hdr in [true, false] {
+                let mut img = [Vec::new(), Vec::new()];
+                for (on, dst) in [false, true].into_iter().zip(&mut img) {
+                    let mut scene = Scene::new();
+                    let cam = scene
+                        .add("camera")
+                        .at(0., 3., 6.)
+                        .look_at(Vec3::ZERO)
+                        .with(Camera::perspective(60., 0.055, 500.))
+                        .id();
+                    scene
+                        .add("sun")
+                        .at(0.8, 0.6, 0.)
+                        .with(DirectionalLight::new(Vec3::ONE, 1.).with_source_radius(0.02));
+                    let mut plane = Geometry::plane_geometry(60., 60.)?;
+                    let uv: Vec<[f32; 2]> = plane
+                        .vertices()
+                        .iter()
+                        .map(|v| [v.position[0] / 2., -v.position[1] / 2.])
+                        .collect();
+                    plane = plane.with_uvs(uv)?;
+                    scene
+                        .add("ground")
+                        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+                        .with(
+                            Mesh::new(plane, Vec3::splat(0.6))
+                                .with_material_id(0)
+                                .as_static(),
+                        );
+                    scene.add("beam").at(16., 12., 0.).with(
+                        Mesh::new(Geometry::box_geometry(2., 0.2, 40.)?, Vec3::ONE).as_static(),
+                    );
+                    let mut pipe = g.pipeline(SIZE[0], SIZE[1], 2048);
+                    pipe.set_materials(table(&g, 2, &[pair[0], pair[1], pair[1], pair[0]])?)?;
+                    pipe.settings.stages = if on {
+                        STAGE_CSM | STAGE_SHADOW_CACHE
+                    } else {
+                        0
+                    };
+                    pipe.settings.debug_view = DebugView::DirectOnly;
+                    *dst = if hdr {
+                        pipe.settings.stages |= STAGE_HDR;
+                        g.shot(&mut pipe, &mut scene, cam, SIZE, 3)?
+                    } else {
+                        let t = g.target(SIZE[0], SIZE[1], w::TextureFormat::Rgba16Float);
+                        let v = t.create_view(&Default::default());
+                        for _ in 0..3 {
+                            pipe.render(&g.queue, &mut scene, cam, &v)?;
+                        }
+                        g.read(&t)?
+                            .into_iter()
+                            .map(|p| p.map(invert_aces))
+                            .collect()
+                    };
+                }
+                vis.push(
+                    img[0]
+                        .iter()
+                        .zip(&img[1])
+                        .map(|(a, b)| {
+                            if a[0] > 0.01 {
+                                (b[0] / a[0]).min(1.)
+                            } else {
+                                -1.
+                            }
+                        })
+                        .collect::<Vec<f32>>(),
+                );
+            }
+            let pen: Vec<(f32, f32)> = vis[0]
+                .iter()
+                .zip(&vis[1])
+                .filter(|(h, f)| **h >= 0. && **f >= 0. && (**f < 0.98 || **h < 0.98))
+                .map(|(h, f)| (*h, *f))
+                .collect();
+            let err = pen.iter().map(|(h, f)| (h - f).abs()).sum::<f32>() / pen.len().max(1) as f32;
+            let big = pen.iter().filter(|(h, f)| (h - f).abs() > 0.2).count();
+            println!(
+                "N4b map tilt {tilt:2} deg: {} shadow px, mean |vis_hdr - vis_forward| {err:.3}, {big} px ({:.1} %) off by > 0.2",
+                pen.len(),
+                100. * big as f32 / pen.len().max(1) as f32
+            );
         }
         Ok(())
     }
@@ -828,9 +1068,18 @@ mod maps {
                 *value = (img[32 * 64 + 32][0] / 0.14 - 0.38) / 0.62;
             }
             let got = Vec3::new(axis[0] - axis[1], axis[2] - axis[3], axis[4] - axis[5]);
-            let t = m.transform_vector3(if mirror { Vec3::NEG_X } else { Vec3::X }).normalize();
-            let n = m.transform_vector3(Vec3::X).cross(m.transform_vector3(Vec3::Y)).normalize();
-            let n = if n.dot(m.matrix3.determinant().signum() * n) < 0. { -n } else { n };
+            let t = m
+                .transform_vector3(if mirror { Vec3::NEG_X } else { Vec3::X })
+                .normalize();
+            let n = m
+                .transform_vector3(Vec3::X)
+                .cross(m.transform_vector3(Vec3::Y))
+                .normalize();
+            let n = if n.dot(m.matrix3.determinant().signum() * n) < 0. {
+                -n
+            } else {
+                n
+            };
             let up = m.transform_vector3(Vec3::Y);
             let up = (up - n * n.dot(up) - t * t.dot(up)).normalize();
             let sign = if back { -1. } else { 1. };
@@ -838,8 +1087,16 @@ mod maps {
             println!(
                 "C3 {name:20}: shaded n {got:.3?} | +green = -dP/dv (glTF, up in the image) {:.3?} err {:.1} deg | +green = +dP/dv err {:.1} deg",
                 want(up),
-                got.normalize().dot(want(up)).clamp(-1., 1.).acos().to_degrees(),
-                got.normalize().dot(want(-up)).clamp(-1., 1.).acos().to_degrees(),
+                got.normalize()
+                    .dot(want(up))
+                    .clamp(-1., 1.)
+                    .acos()
+                    .to_degrees(),
+                got.normalize()
+                    .dot(want(-up))
+                    .clamp(-1., 1.)
+                    .acos()
+                    .to_degrees(),
             );
         }
         Ok(())
@@ -857,6 +1114,13 @@ mod ibl {
         let g = Gpu::new()?;
         let cube = Mesh::new(Geometry::box_geometry(2., 2., 2.)?, Vec3::splat(0.5));
         let mut s = shadow_stage(false, cube)?;
+        s.scene
+            .add("ambient")
+            .with(vela::lights::HemisphereLight::new(
+                Vec3::splat(0.5),
+                Vec3::splat(0.2),
+                1.,
+            ));
         for oriented in [false, true] {
             let mut pipe = g.pipeline(SIZE[0], SIZE[1], 256);
             pipe.settings.debug_view = DebugView::IndirectOnly;

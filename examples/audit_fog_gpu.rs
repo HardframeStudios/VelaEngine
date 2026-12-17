@@ -77,7 +77,14 @@ fn render(a: &[String]) -> Result<()> {
     let g = gpu()?;
     let (tex, view) = target(&g, wd, ht);
     let mut world = build_world()?;
-    let mut pipeline = LightingPipeline::new(&g.device, &g.queue, w::TextureFormat::Rgba8UnormSrgb, wd, ht, 2048);
+    let mut pipeline = LightingPipeline::new(
+        &g.device,
+        &g.queue,
+        w::TextureFormat::Rgba8UnormSrgb,
+        wd,
+        ht,
+        2048,
+    );
     apply_preset(&mut pipeline.settings, preset, 12.0);
     pipeline.settings.stages &= !off;
     pipeline.settings.debug_view = debug_of(debug);

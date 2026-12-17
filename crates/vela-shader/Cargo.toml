@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Vela GLSL and TSL shader compiler, common binding/layout contract, and WGSL emitter"
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [features]
 pipeline-cache = ["wgpu"]
 default = []

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
 half = { version = "2", default-features = false }

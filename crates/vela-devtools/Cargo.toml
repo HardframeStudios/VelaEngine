@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Vela frame recorder, browser debugger and MCP tools"
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [features]
 default = []
 web = []

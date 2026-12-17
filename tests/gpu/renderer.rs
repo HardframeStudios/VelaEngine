@@ -1,0 +1,1999 @@
+//! GPU contracts.
+#![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+use crate::support::{self, read_pixels};
+use anyhow::{Context, Result};
+use vela::{
+    gpu::{self, GeometryPool, InstanceBuffer, wgpu as w},
+    prelude::*,
+};
+
+#[cfg(feature = "lighting")]
+#[test]
+fn gpu_intervals_exclude_overlap_and_idle_gaps() {
+    use vela_lighting::gpu_timers::scene_intervals;
+    assert_eq!(scene_intervals(&mut []), None);
+    assert_eq!(
+        scene_intervals(&mut [(20, 30), (4, 8), (1, 7), (2, 3), (21, 25)]),
+        Some((17, 29))
+    );
+}
+
+/// Whether binding `buffer` as a read-only storage buffer of a compute stage is valid.
+pub fn binds_as_storage(device: &w::Device, buffer: &w::Buffer) -> bool {
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[w::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let _group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    pollster::block_on(scope.pop()).is_none()
+}
+pub fn creates_buffer(device: &w::Device, size: u64) -> bool {
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let _buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size,
+        usage: w::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    pollster::block_on(scope.pop()).is_none()
+}
+
+#[test]
+fn device_setup_lifts_the_default_buffer_limits() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let adapter = &lease.adapter;
+    let offered = adapter.limits();
+    let descriptor = gpu::device_descriptor(adapter);
+    assert!(adapter.features().contains(descriptor.required_features));
+    assert_eq!(
+        descriptor.required_limits.max_buffer_size,
+        offered.max_buffer_size
+    );
+    let (plain, ..) = lease.open_with(&Default::default())?;
+    let (device, ..) = lease.open()?;
+    assert_eq!(plain.limits().max_buffer_size, 256 << 20);
+    assert_eq!(device.limits().max_buffer_size, offered.max_buffer_size);
+    assert_eq!(
+        device.limits().max_storage_buffer_binding_size,
+        offered.max_storage_buffer_binding_size
+    );
+    // A pool just past the default limit: rejected by a default device, fine with Vela's.
+    let size = (256 << 20) + 4096;
+    assert!(!creates_buffer(&plain, size));
+    if offered.max_buffer_size >= size {
+        assert!(creates_buffer(&device, size));
+    }
+    Ok(())
+}
+
+#[test]
+fn geometry_pool_shares_two_shader_readable_buffers() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let mut pool = GeometryPool::with_capacity(&device, 64, 64);
+    let (cube, ball) = (
+        Geometry::box_geometry(1., 1., 1.)?,
+        Geometry::sphere_geometry(1., 8, 4)?,
+    );
+    pool.ensure(&device, &queue, &cube)?;
+    let first = pool.generation;
+    pool.ensure(&device, &queue, &cube)?;
+    let slot = pool.slot(cube.key()).context("cube slot")?.clone();
+    assert_eq!((slot.base_vertex, slot.first_index), (0, 0));
+    assert_eq!((slot.vertex_count, slot.index_count), (24, 36));
+    assert_eq!(
+        (pool.generation, pool.vertex_len, pool.index_len),
+        (first, 24, 36)
+    );
+    // The second geometry follows the first; both stay inside the capacity.
+    pool.ensure(&device, &queue, &ball)?;
+    let slot = pool.slot(ball.key()).context("sphere slot")?.clone();
+    assert_eq!((slot.base_vertex, slot.first_index), (24, 36));
+    assert!(pool.vertex_len <= pool.vertex_capacity && pool.index_len <= pool.index_capacity);
+    // Outgrowing the pool repacks it: dead geometry is dropped, live geometry moves down.
+    let key = cube.key();
+    drop(cube);
+    pool.release_dead();
+    assert!(pool.slot(key).is_none());
+    let big = Geometry::sphere_geometry(1., 64, 32)?;
+    pool.ensure(&device, &queue, &big)?;
+    assert!(pool.generation > first);
+    assert_eq!(pool.slot(ball.key()).context("moved")?.base_vertex, 0);
+    let slot = pool.slot(big.key()).context("big slot")?;
+    assert_eq!(slot.base_vertex as usize, ball.vertices().len());
+    assert_eq!(
+        pool.index_len as usize,
+        ball.indices().len() + big.indices().len()
+    );
+    // Both pool buffers bind as storage. A vertex-only buffer, as before the pool, does not.
+    assert!(binds_as_storage(&device, &pool.vertices));
+    assert!(binds_as_storage(&device, &pool.indices));
+    let vertex_only = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 1024,
+        usage: w::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    assert!(!binds_as_storage(&device, &vertex_only));
+    Ok(())
+}
+
+#[test]
+fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 50.)
+        .with(Camera::perspective(1.0_f32.to_degrees(), 0.1, 500.))
+        .id();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let ids: Vec<Object> = (0..200)
+        .map(|i| {
+            scene
+                .add("cube")
+                .at(i as f32 * 0.1, 0., 0.)
+                .with(Mesh::new(cube.clone(), Vec3::ONE))
+                .id()
+        })
+        .collect();
+    let mut list = RenderList::new();
+    let mut buffer = InstanceBuffer::new(&device);
+    let frame =
+        |scene: &mut Scene, list: &mut RenderList, buffer: &mut InstanceBuffer| -> Result<u64> {
+            list.capture(scene, camera, 64, 64)?;
+            buffer.upload(&device, &queue, &list.table)?;
+            Ok(buffer.uploaded_bytes / InstanceBuffer::BYTES)
+        };
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        200,
+        "first upload is complete"
+    );
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        0,
+        "an idle frame uploads nothing"
+    );
+    scene.transform_mut(ids[7])?.position.y = 1.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    for i in [0, 100, 199] {
+        scene.transform_mut(ids[i])?.position.y = 2.;
+    }
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        3,
+        "distant rows stay separate"
+    );
+    for i in [10, 12] {
+        scene.transform_mut(ids[i])?.position.y = 2.;
+    }
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        3,
+        "near rows merge into one run"
+    );
+    scene
+        .get_mut::<Mesh>(ids[50])
+        .context("mesh")?
+        .material
+        .roughness = 0.2;
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        1,
+        "a material edit is one row"
+    );
+    // A camera-only sync must preserve a pending instance delta and its version.
+    scene.transform_mut(ids[3])?.position.x = 2.;
+    list.capture(&mut scene, camera, 64, 64)?;
+    let version = list.table.version;
+    scene.transform_mut(camera)?.position.y += 0.1;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    assert_eq!(list.table.version, version);
+    scene
+        .get_mut::<Mesh>(ids[4])
+        .context("backdrop")?
+        .cast_shadows = false;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    let shadow_version = list.table.caster_version;
+    scene.transform_mut(ids[4])?.position.x += 1.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1);
+    assert_eq!(list.table.caster_version, shadow_version);
+    for &id in &ids[..120] {
+        scene.transform_mut(id)?.position.z += 0.25;
+    }
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
+    assert!(list.table.dirty.len() > 100);
+    buffer.upload(&device, &queue, &list.table)?;
+    assert_eq!(buffer.uploaded_bytes, 0);
+    scene.transform_mut(camera)?.position.x += 0.1;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 0);
+    // A reader that missed a table version starts over. So does one that sees a rebuild.
+    scene.transform_mut(ids[1])?.position.y = 3.;
+    list.capture(&mut scene, camera, 64, 64)?;
+    scene.transform_mut(ids[2])?.position.y = 3.;
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
+    assert_ne!(list.table.caster_version, shadow_version);
+    scene.add("late").with(Mesh::new(cube.clone(), Vec3::ONE));
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 201);
+    // Growing past the capacity replaces the buffer: holders must rebind.
+    let generation = buffer.generation;
+    for _ in 0..1024 {
+        scene.add("more").with(Mesh::new(cube.clone(), Vec3::ONE));
+    }
+    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1225);
+    assert!(buffer.generation > generation && buffer.capacity >= 1225);
+    assert_eq!(list.rows().len(), list.instances().len());
+    Ok(())
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn one_call_render_agrees_on_every_backend() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (width, height) = (128u32, 64u32);
+    let build = || -> Result<(Scene, Object)> {
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        scene.add("sky").with(HemisphereLight::new(
+            Color::hex(0x8fb4ff),
+            Color::hex(0x40301c),
+            1.,
+        ));
+        scene
+            .add("box")
+            .with(Mesh::new(Geometry::box_geometry(2., 2., 2.)?, 0xd0d0d0));
+        let camera = scene
+            .add("camera")
+            .at(0., 0., 6.)
+            .with(Camera::perspective(50., 0.1, 100.))
+            .id();
+        Ok((scene, camera))
+    };
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = || support::target(&device, format, [width, height]);
+    let (mut scene, camera) = build()?;
+    let mut canvas = Canvas::new(width, height)?;
+    canvas.render(&mut scene, camera)?;
+    let pixel = |bytes: &[u8], step: usize, x: u32, y: u32| -> [i32; 3] {
+        let i = (y * width + x) as usize * step;
+        [bytes[i], bytes[i + 1], bytes[i + 2]].map(i32::from)
+    };
+    let near = |a: [i32; 3], b: [i32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 3);
+    let (sw_box, sw_sky) = (
+        pixel(canvas.pixels(), 3, 64, 32),
+        pixel(canvas.pixels(), 3, 2, 2),
+    );
+    assert_eq!(sw_sky, [0x20, 0x40, 0x60]);
+
+    // renderer.render(scene, camera) on the forward renderer.
+    let texture = target();
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    renderer.render(
+        &queue,
+        &mut scene,
+        camera,
+        &texture.create_view(&Default::default()),
+    )?;
+    let bytes = read_pixels(&device, &queue, &texture)?;
+    let (box_px, sky_px) = (pixel(&bytes, 4, 64, 32), pixel(&bytes, 4, 2, 2));
+    assert!(
+        near(box_px, sw_box) && near(sky_px, sw_sky),
+        "forward {box_px:?} {sky_px:?} vs {sw_box:?}"
+    );
+
+    // The same call on the lighting pipeline, with every stage off for a like-for-like frame.
+    #[cfg(feature = "lighting")]
+    {
+        let (mut scene, camera) = build()?;
+        let texture = target();
+        let mut pipeline =
+            vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+        pipeline.settings.stages = 0;
+        let view = texture.create_view(&Default::default());
+        pipeline.render(&queue, &mut scene, camera, &view)?;
+        let bytes = read_pixels(&device, &queue, &texture)?;
+        let (box_px, sky_px) = (pixel(&bytes, 4, 64, 32), pixel(&bytes, 4, 2, 2));
+        assert!(
+            near(box_px, sw_box) && near(sky_px, sw_sky),
+            "lit {box_px:?} {sky_px:?} vs {sw_box:?}"
+        );
+        // With every stage on, the frame still renders the lit box over the background.
+        pipeline.settings.stages = vela::lighting::STAGE_ALL;
+        pipeline.render(&queue, &mut scene, camera, &view)?;
+        let bytes = read_pixels(&device, &queue, &texture)?;
+        assert!(pixel(&bytes, 4, 64, 32).iter().all(|&c| c > 0x40));
+    }
+    Ok(())
+}
+
+#[test]
+fn cluster_draws_render_the_same_frame_as_the_whole_mesh() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (width, height) = (128u32, 64u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let hills = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 60., (v - 0.5) * 60.);
+        let normal = Vec3::new(-(x * 0.4).cos() * 0.4, 1., (z * 0.3).sin() * 0.3).normalize();
+        Vertex::new(Vec3::new(x, (x * 0.4).sin() + (z * 0.3).cos(), z), normal)
+    })?;
+    // One multi-draw for all cluster runs, then one draw call per run without the feature.
+    let mut frames = Vec::new();
+    for (clustered, multi_draw) in [(false, true), (true, true), (true, false)] {
+        let mut descriptor = gpu::device_descriptor(&lease.adapter);
+        if !multi_draw {
+            descriptor
+                .required_features
+                .remove(w::Features::INDIRECT_FIRST_INSTANCE);
+        }
+        let (device, queue, _pipelines) = lease.open_with(&descriptor)?;
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        let mesh = Mesh::new(hills.clone(), 0x80a060);
+        let mesh = if clustered {
+            mesh.with_clusters(32)?
+        } else {
+            mesh
+        };
+        scene.add("ground").with(mesh);
+        let camera = scene
+            .add("camera")
+            .at(0., 5., 0.)
+            .with(Camera::perspective(50., 0.1, 200.))
+            .id();
+        let texture = support::target(&device, format, [width, height]);
+        let view = texture.create_view(&Default::default());
+        let mut forward = gpu::Renderer::new(&device, format, 1);
+        forward.render(&queue, &mut scene, camera, &view)?;
+        let runs = forward.list.clusters.len();
+        assert_eq!(runs > 0, clustered, "the camera sees part of the ground");
+        assert_eq!(
+            forward.color.multi_draw().is_some(),
+            clustered && multi_draw
+        );
+        frames.push(read_pixels(&device, &queue, &texture)?);
+        #[cfg(feature = "lighting")]
+        {
+            let mut pipeline =
+                vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+            pipeline.render(&queue, &mut scene, camera, &view)?;
+            frames.push(read_pixels(&device, &queue, &texture)?);
+        }
+    }
+    let per_device = frames.len() / 3;
+    for i in 0..per_device {
+        assert!(
+            frames[i].chunks(4).any(|px| px[1] > px[2]),
+            "the ground is in the frame"
+        );
+        assert!(
+            frames[i] == frames[per_device + i],
+            "multi-draw clusters, renderer {i}"
+        );
+        assert!(
+            frames[i] == frames[2 * per_device + i],
+            "per-run clusters, renderer {i}"
+        );
+    }
+    Ok(())
+}
+
+/// One level of an `R32Float` texture as floats, row by row.
+#[cfg(feature = "lighting")]
+pub fn read_level(
+    device: &w::Device,
+    queue: &w::Queue,
+    texture: &w::Texture,
+    level: u32,
+    [width, height]: [u32; 2],
+) -> Result<Vec<f32>> {
+    let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        w::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: w::Origin3d::ZERO,
+            aspect: w::TextureAspect::All,
+        },
+        w::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    let bytes = buffer.slice(..).get_mapped_range()?;
+    Ok(bytes
+        .chunks(stride as usize)
+        .flat_map(|row| row[..width as usize * 4].as_chunks::<4>().0)
+        .map(|texel| f32::from_le_bytes(*texel))
+        .collect())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn depth_pyramid_keeps_the_farthest_depth_of_every_footprint() -> Result<()> {
+    use vela::lighting::gpu::{DepthPyramid, halved};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    // A synthetic depth image with odd sizes, so three-texel footprints occur at every level.
+    let source = [37u32, 21];
+    let mut seed = 0x9E37_79B9_u32;
+    let depth: Vec<f32> = (0..source[0] * source[1])
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.
+        })
+        .collect();
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: source[0],
+            height: source[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::R32Float,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &depth
+            .iter()
+            .flat_map(|d| d.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(source[0] * 4),
+            rows_per_image: None,
+        },
+        texture.size(),
+    );
+    let mut pyramid = DepthPyramid::new(&device);
+    let clip = Mat4::from_scale(Vec3::splat(2.));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let view = texture.create_view(&Default::default());
+    pyramid.build(&device, &mut encoder, (&view, source), clip);
+    queue.submit([encoder.finish()]);
+    assert!(pyramid.valid && pyramid.clip == clip);
+    assert_eq!(pyramid.levels.len(), 5, "18x10, 9x5, 4x2, 2x1, 1x1");
+    let target = pyramid.texture.as_ref().context("pyramid texture")?;
+    let (mut below, mut below_size) = (depth, source);
+    for level in 0..pyramid.levels.len() {
+        let size = pyramid.level_size(level);
+        assert_eq!(size, halved(below_size));
+        let got = read_level(&device, &queue, target, level as u32, size)?;
+        let mut expected = Vec::with_capacity(got.len());
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                // The last texel of an odd row or column also covers the leftover one.
+                let reach = |i: u32, n: u32, m: u32| if n % 2 == 1 && i == m - 1 { 3 } else { 2 };
+                let mut far = 1f32;
+                for dy in 0..reach(y, below_size[1], size[1]) {
+                    for dx in 0..reach(x, below_size[0], size[0]) {
+                        let sx = (x * 2 + dx).min(below_size[0] - 1);
+                        let sy = (y * 2 + dy).min(below_size[1] - 1);
+                        far = far.min(below[(sy * below_size[0] + sx) as usize]);
+                    }
+                }
+                expected.push(far);
+            }
+        }
+        assert_eq!(got, expected, "level {level}");
+        (below, below_size) = (got, size);
+    }
+    assert_eq!(below_size, [1, 1]);
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // Steep ridges across the view: the valleys behind each one are hidden.
+    let ridge = |x: f32, z: f32| 9. * (z * 0.35).sin() + 1.5 * (x * 0.5).cos();
+    let ground = Geometry::surface(160, 160, |u, v| {
+        let (x, z) = ((u - 0.5) * 120., (v - 0.5) * 120.);
+        let slope = Vec3::new(0.75 * (x * 0.5).sin(), 1., -3.15 * (z * 0.35).cos());
+        Vertex::new(Vec3::new(x, ridge(x, z), z), slope.normalize())
+    })?
+    .clustered(32)?;
+    // A still camera, a small step, a cut to the far side, and a turn.
+    let poses = [
+        (Vec3::new(0., 12., 55.), 0.0f32),
+        (Vec3::new(0., 12., 55.), 0.0),
+        (Vec3::new(1.5, 12., 53.), 0.05),
+        (Vec3::new(-20., 13., -50.), 3.0),
+        (Vec3::new(-20., 13., -50.), 2.6),
+        (Vec3::new(-20., 13., -50.), 2.6),
+    ];
+    let mut frames: [Vec<Vec<u8>>; 2] = Default::default();
+    let mut skipped = Vec::new();
+    for (pass, shots) in frames.iter_mut().enumerate() {
+        let (device, queue, _pipelines) = lease.open()?;
+        let mut scene = Scene::new();
+        scene.background = Color::hex(0x204060);
+        scene
+            .add("sun")
+            .at(2., 4., 3.)
+            .with(DirectionalLight::new(Vec3::ONE, 3.));
+        scene
+            .add("ground")
+            .with(Mesh::new(ground.clone(), 0x80a060));
+        // A wall across the first view: most of the ground lies behind it.
+        scene
+            .add("wall")
+            .at(0., 10., 30.)
+            .with(Mesh::new(Geometry::box_geometry(90., 40., 1.)?, 0xb0b0b0));
+        let camera = scene
+            .add("camera")
+            .with(Camera::perspective(50., 0.2, 400.))
+            .id();
+        let texture = support::target(&device, format, [width, height]);
+        let view = texture.create_view(&Default::default());
+        let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 256);
+        if pass == 1 {
+            pipeline.renderer.occlusion = Some(Occlusion::new(&device));
+        }
+        for (position, yaw) in poses {
+            let transform = scene.transform_mut(camera)?;
+            transform.position = position;
+            transform.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-0.1);
+            pipeline.render(&queue, &mut scene, camera, &view)?;
+            shots.push(read_pixels(&device, &queue, &texture)?);
+            if pipeline.renderer.occlusion.is_none() {
+                continue;
+            }
+            device.poll(w::PollType::wait_indefinitely())?;
+            let stats = pipeline.renderer.poll_occlusion_stats();
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates,
+                "exact cluster/instance occlusion accounting"
+            );
+            skipped.push((stats.candidates as usize, stats.skipped as usize));
+        }
+    }
+    for (i, (plain, culled)) in frames[0].iter().zip(&frames[1]).enumerate() {
+        assert!(plain == culled, "pose {i} differs with occlusion culling");
+    }
+    assert!(frames[0][0] != frames[0][3], "the cut shows another view");
+    // The first frame has no pyramid to test against: everything is drawn early.
+    // Once the camera rests, the ranges behind the ridges are skipped.
+    assert_eq!(skipped[0].1, 0);
+    let (count, hidden) = skipped[1];
+    assert!(
+        count > 20 && hidden * 2 > count && hidden < count,
+        "behind the wall: {hidden} of {count}, all poses {skipped:?}"
+    );
+    assert!(skipped[5].1 > 0, "behind the ridges: {skipped:?}");
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+pub fn occlusion_test_scene() -> Result<(Scene, Object)> {
+    let ridge = |x: f32, z: f32| 9. * (z * 0.35).sin() + 1.5 * (x * 0.5).cos();
+    let ground = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120., (v - 0.5) * 120.);
+        let slope = Vec3::new(0.75 * (x * 0.5).sin(), 1., -3.15 * (z * 0.35).cos());
+        Vertex::new(Vec3::new(x, ridge(x, z), z), slope.normalize())
+    })?
+    .clustered(32)?;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x204060);
+    scene
+        .add("sun")
+        .at(2., 4., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    scene.add("ground").with(Mesh::new(ground, 0x80a060));
+    scene
+        .add("wall")
+        .at(0., 10., 30.)
+        .with(Mesh::new(Geometry::box_geometry(90., 40., 1.)?, 0xb0b0b0));
+    let camera = scene
+        .add("camera")
+        .at(0., 12., 55.)
+        .rotate(Quat::from_rotation_x(-0.1))
+        .with(Camera::perspective(50., 0.2, 400.))
+        .id();
+    Ok((scene, camera))
+}
+
+#[cfg(feature = "lighting")]
+pub fn offscreen_target(
+    device: &w::Device,
+    format: w::TextureFormat,
+    width: u32,
+    height: u32,
+) -> (w::Texture, w::TextureView) {
+    let texture = support::target(device, format, [width, height]);
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_HDR, gpu::Occlusion};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (mut scene, camera) = occlusion_test_scene()?;
+
+    // 1. Skipped-range GPU readback, occlusion PassTimings slots, and resize edge paths (including odd sizes).
+    {
+        let (device, queue, _pipelines) = lease.open()?;
+        let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        let mut culled = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        culled.renderer.occlusion = Some(Occlusion::new(&device));
+
+        let sizes = [
+            (192u32, 96u32),
+            (192, 96),
+            (240, 128),
+            (240, 128),
+            (193, 97),
+            (193, 97),
+        ];
+        let mut saw_skipped = false;
+        let mut saw_occ_timers = false;
+        for (idx, (width, height)) in sizes.into_iter().enumerate() {
+            let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+            let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+            plain.render(&queue, &mut scene, camera, &view_a)?;
+            culled.render(&queue, &mut scene, camera, &view_b)?;
+            device.poll(w::PollType::wait_indefinitely())?;
+            let stats = culled.renderer.poll_occlusion_stats();
+            let tm = culled.renderer.poll_timings();
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates,
+                "resize step {idx} ({width}x{height}): exact range accounting"
+            );
+            if idx % 2 == 1 {
+                assert!(
+                    stats.candidates > 10 && stats.skipped > 0,
+                    "step {idx} ({width}x{height}) should skip ranges behind wall: {stats:?}"
+                );
+                saw_skipped = true;
+            }
+            if device.features().contains(w::Features::TIMESTAMP_QUERY)
+                && tm.occlusion_early_ms.is_some()
+                && tm.pyramid_ms.is_some()
+                && tm.occlusion_late_ms.is_some()
+                && tm.prepass_late_ms.is_some()
+            {
+                saw_occ_timers = true;
+            }
+            let px_a = read_pixels(&device, &queue, &tex_a)?;
+            let px_b = read_pixels(&device, &queue, &tex_b)?;
+            assert!(
+                px_a == px_b,
+                "resize step {idx} ({width}x{height}) pixels differ with occlusion"
+            );
+        }
+        assert!(
+            saw_skipped,
+            "GPU occlusion readback reported skipped ranges"
+        );
+        if device.features().contains(w::Features::TIMESTAMP_QUERY) {
+            assert!(
+                saw_occ_timers,
+                "PassTimings recorded occlusion early/late, pyramid, and late prepass"
+            );
+        }
+
+        // 2. LDR edge path: STAGE_HDR disabled with Occlusion attached silently bypasses occlusion.
+        plain.settings.set_stage(STAGE_HDR, false);
+        culled.settings.set_stage(STAGE_HDR, false);
+        let (tex_a, view_a) = offscreen_target(&device, format, 192, 96);
+        let (tex_b, view_b) = offscreen_target(&device, format, 192, 96);
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "LDR validation clean"
+        );
+        let ldr_stats = culled.renderer.poll_occlusion_stats();
+        assert_eq!(ldr_stats.candidates, 0);
+        assert_eq!(ldr_stats.skipped, 0);
+        assert!(
+            read_pixels(&device, &queue, &tex_a)? == read_pixels(&device, &queue, &tex_b)?,
+            "LDR with occlusion attached matches LDR without occlusion"
+        );
+    }
+
+    // 3. Device without INDIRECT_FIRST_INSTANCE: Stream::candidates() is None, direct fallback draws cleanly.
+    {
+        let (device, queue, _pipelines) = lease.open_with(&w::DeviceDescriptor {
+            label: Some("vela no indirect first instance"),
+            required_features: w::Features::empty(),
+            required_limits: gpu::device_descriptor(&lease.adapter).required_limits,
+            ..Default::default()
+        })?;
+        let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        let mut with_occ = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        with_occ.renderer.occlusion = Some(Occlusion::new(&device));
+        let (tex_a, view_a) = offscreen_target(&device, format, 192, 96);
+        let (tex_b, view_b) = offscreen_target(&device, format, 192, 96);
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        with_occ.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "no-INDIRECT_FIRST_INSTANCE validation clean"
+        );
+        assert!(with_occ.color.candidates().is_none());
+        let stats = with_occ.renderer.poll_occlusion_stats();
+        assert_eq!(stats.candidates, 0);
+        assert!(
+            read_pixels(&device, &queue, &tex_a)? == read_pixels(&device, &queue, &tex_b)?,
+            "no-INDIRECT_FIRST_INSTANCE fallback matches reference"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers() -> Result<()> {
+    use vela::lighting::LightingPipeline;
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let shared = gpu::GpuScene::shared(&device);
+    let mut forward = gpu::Renderer::with_gpu_scene(&device, format, 128, shared.clone());
+    let mut lit =
+        LightingPipeline::with_gpu_scene(&device, &queue, format, 128, 96, 128, shared.clone());
+
+    let mut scene = Scene::new();
+    scene
+        .add("sun")
+        .at(1., 3., 2.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    let box_geom = Geometry::box_geometry(2., 2., 2.)?.clustered(8)?;
+    scene
+        .add("cube")
+        .at(0., 0., -6.)
+        .with(Mesh::new(box_geom.clone(), 0xcc8844));
+    let camera = scene
+        .add("camera")
+        .at(0., 1., 0.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+    let mut view = RenderList::new();
+    view.capture(&mut scene, camera, 128, 96)?;
+    let light = vela::view::Light::from_scene(&scene);
+    forward.prepare(&queue, &view, light, None)?;
+    let first_bytes = forward.uploaded_bytes;
+    assert!(first_bytes > 0);
+    let slot_after_forward = {
+        let gpu = gpu::lock_scene(&shared);
+        assert!(gpu.pool.slot(box_geom.key()).is_some());
+        gpu.pool.generation
+    };
+
+    let mut extractor = vela::lighting::SceneLightingExtractor::new();
+    let sun = vela::lighting::sun_from_light(light, lit.sun_radius);
+    let settings = lit.settings;
+    extractor.extract(&scene, &view, sun, &settings, 128, 96);
+    lit.prepare(&queue, &view, &mut extractor, sun, settings, [128, 96])?;
+    assert_eq!(
+        lit.uploaded_bytes, 0,
+        "shared InstanceBuffer skips re-upload on unchanged RenderList"
+    );
+    let gen_after_lit = gpu::lock_scene(&shared).pool.generation;
+    assert_eq!(gen_after_lit, slot_after_forward);
+    let mut independent = RenderList::new();
+    independent.capture(&mut scene, camera, 128, 96)?;
+    assert_ne!(view.table.id, independent.table.id);
+    forward.prepare(&queue, &independent, light, None)?;
+    assert_eq!(forward.uploaded_bytes, 0);
+    scene
+        .add("second")
+        .at(0., 0., -10.)
+        .with(Mesh::new(box_geom, 0x112233));
+    view.capture(&mut scene, camera, 128, 96)?;
+    forward.prepare(&queue, &view, light, None)?;
+    assert!(forward.uploaded_bytes > 0);
+    Ok(())
+}
+
+#[test]
+fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let mut pool = GeometryPool::with_capacity(&device, 1024, 4096);
+    let keep = Geometry::box_geometry(1., 1., 1.)?.clustered(8)?;
+    let temp = Geometry::sphere_geometry(1., 12, 8)?.clustered(16)?;
+    let tail = Geometry::box_geometry(2., 2., 2.)?.clustered(8)?;
+    pool.ensure(&device, &queue, &keep)?;
+    pool.ensure(&device, &queue, &temp)?;
+    let temp_slot = pool.slot(temp.key()).context("temp slot")?.clone();
+    pool.ensure(&device, &queue, &tail)?;
+    let gen_before = pool.generation;
+    let vlen_before = pool.vertex_len;
+    drop(temp);
+    pool.release_dead();
+    let replacement = Geometry::sphere_geometry(0.8, 12, 8)?.clustered(16)?;
+    pool.ensure(&device, &queue, &replacement)?;
+    let rep_slot = pool.slot(replacement.key()).context("rep slot")?.clone();
+    assert_eq!(
+        rep_slot.base_vertex, temp_slot.base_vertex,
+        "freed vertex hole reused in place"
+    );
+    assert_eq!(
+        rep_slot.first_index, temp_slot.first_index,
+        "freed index hole reused in place"
+    );
+    assert_eq!(
+        rep_slot.cluster_offset, temp_slot.cluster_offset,
+        "freed cluster hole reused in place"
+    );
+    assert_eq!(pool.vertex_len, vlen_before, "bump cursor did not grow");
+    assert_eq!(
+        pool.generation, gen_before,
+        "no pool repack or reallocation"
+    );
+    Ok(())
+}
+
+#[test]
+fn pool_repack_sizes_mixed_dag_and_flat_clusters_safely() -> Result<()> {
+    use vela::gpu::GeometryPool;
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let mut pool = GeometryPool::new(&device);
+    let dag_mesh = Geometry::sphere_geometry(2.0, 24, 16)?.virtualized(64)?;
+    let flat_mesh = Geometry::surface(44, 44, |u, v| {
+        Vertex::new(Vec3::new((u - 0.5) * 10.0, 0.0, (v - 0.5) * 10.0), Vec3::Y)
+    })?
+    .clustered(16)?;
+    pool.ensure(&device, &queue, &dag_mesh)?;
+    pool.ensure(&device, &queue, &flat_mesh)?;
+    assert!(pool.slot(dag_mesh.key()).is_some());
+    assert!(pool.slot(flat_mesh.key()).is_some());
+    assert!(pool.cluster_len <= pool.cluster_capacity);
+    assert!(pool.cluster_vert_len <= pool.cluster_vert_capacity);
+    assert!(pool.cluster_tri_len <= pool.cluster_tri_capacity);
+    queue.submit([]);
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x203040);
+    scene
+        .add("sun")
+        .at(2., 4., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    let wall = Geometry::box_geometry(60., 40., 1.)?;
+    scene
+        .add("wall")
+        .at(0., 0., -8.)
+        .with(Mesh::new(wall, 0xb0b0b0));
+    let cube = Geometry::box_geometry(1.5, 1.5, 1.5)?;
+    for i in 0..24 {
+        let x = ((i % 6) as f32 - 2.5) * 3.0;
+        let y = ((i / 6) as f32 - 1.5) * 3.0;
+        scene
+            .add("hidden")
+            .at(x, y, -25.0)
+            .with(Mesh::new(cube.clone(), 0xd06040));
+    }
+    scene
+        .add("visible_front")
+        .at(-1.0, 0.0, -4.0)
+        .with(Mesh::new(cube, 0x40c080));
+    // The union box touches the camera, but only the fine level is
+    // selected. It begins outside, then enters after an abrupt move.
+    let dense = Geometry::sphere_geometry(0.55, 24, 16)?;
+    let oversized = Geometry::box_geometry(80., 2., 2.)?;
+    let moving = scene
+        .add("wide LOD bounds")
+        .at(20., 0., -3.)
+        .with(Mesh::new(dense, 0xb08040).with_lod(oversized, 1.)?)
+        .id();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 2.)
+        .with(Camera::perspective(55., 0.2, 200.))
+        .id();
+
+    let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    culled.renderer.occlusion = Some(Occlusion::new(&device));
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+
+    for frame in 0..2 {
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let stats = culled.renderer.poll_occlusion_stats();
+        assert_eq!(
+            stats.early_drawn + stats.late_drawn + stats.skipped,
+            stats.candidates
+        );
+        let px_a = read_pixels(&device, &queue, &tex_a)?;
+        let px_b = read_pixels(&device, &queue, &tex_b)?;
+        assert!(
+            px_a == px_b,
+            "frame {frame}: whole-instance occlusion pixels match"
+        );
+        if frame == 0 {
+            if culled.supports_gpu_cull() {
+                assert!(
+                    stats.skipped >= 1,
+                    "reject the fine cut without previous depth"
+                );
+            }
+            scene.transform_mut(moving)?.position.x = 1.;
+        }
+        if frame == 1 && culled.supports_gpu_cull() {
+            assert!(
+                stats.candidates >= 24 && stats.skipped >= 20,
+                "expected hidden cubes behind wall to be skipped: {stats:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn clustered_csm_shadows_match_unclustered_shadows() -> Result<()> {
+    use vela::lighting::LightingPipeline;
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let ridge = Geometry::surface(48, 48, |u, v| {
+        let (x, z) = ((u - 0.5) * 40., (v - 0.5) * 40.);
+        let y = 3.0 * (x * 0.25).sin() * (z * 0.25).cos();
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?
+    .clustered(32)?;
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x305070);
+    scene
+        .add("sun")
+        .at(3., 5., 2.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    let ground_id = scene
+        .add("ground")
+        .with(Mesh::new(ridge, 0x709050).as_static())
+        .id();
+    let camera = scene
+        .add("camera")
+        .at(0., 12., 24.)
+        .with(Camera::perspective(50., 0.2, 200.))
+        .id();
+    scene.transform_mut(camera)?.rotation = Quat::from_rotation_x(-0.35);
+
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+    let mut clustered_pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    clustered_pipe.settings.clustered_shadows = true;
+    clustered_pipe.render(&queue, &mut scene, camera, &view_a)?;
+    let px_clustered = read_pixels(&device, &queue, &tex_a)?;
+
+    scene
+        .get_mut::<Mesh>(ground_id)
+        .context("mesh")?
+        .use_clusters = false;
+    let mut whole_pipe = LightingPipeline::new(&device, &queue, format, width, height, 512);
+    whole_pipe.settings.clustered_shadows = false;
+    whole_pipe.render(&queue, &mut scene, camera, &view_b)?;
+    let px_whole = read_pixels(&device, &queue, &tex_b)?;
+
+    assert!(
+        px_clustered == px_whole,
+        "clustered CSM shadow rendering matches unclustered whole-mesh shadows"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn shadow_only_lod_blends_on_the_receiver_and_survives_cache_hits() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_CSM, STAGE_HDR, STAGE_SHADOW_CACHE};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (tex, view) = offscreen_target(&device, format, 128, 64);
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 64, 256);
+    pipe.settings.csm.cascade_count = 1;
+    pipe.settings.csm.max_distance = 8.;
+    pipe.settings.csm.shadow_size = 256;
+    let mut scene = Scene::new();
+    let mut camera = Camera::orthographic(4., 0.1, 20.);
+    camera.layers = 1;
+    let cam = scene.add("camera").at(0., 0., 4.).with(camera).id();
+    scene
+        .add("sun")
+        .at(0., 0., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    scene
+        .add("receiver")
+        .with(Mesh::new(Geometry::box_geometry(10., 6., 0.1)?, Vec3::ONE).with_shadows(false));
+    let fine = Geometry::box_geometry(3., 3., 0.1)?.virtualized(64)?;
+    let coarse = Geometry::box_geometry(1., 1., 0.1)?;
+    let mut caster = Mesh::new(fine, Vec3::ONE).with_lod(coarse, 1.)?;
+    caster.layers = 2; // The camera sees only the receiver.
+    let id = scene.add("caster").at(0., 0., 1.).with(caster).id();
+    for (cached, fixed, clustered) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        pipe.settings.stages = STAGE_HDR | STAGE_CSM;
+        pipe.settings.set_stage(STAGE_SHADOW_CACHE, cached);
+        pipe.settings.clustered_shadows = clustered;
+        scene.get_mut::<Mesh>(id).context("caster")?.static_caster = fixed;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let grids = pipe.extractor.cascades.context("cascade")?;
+        let budget = if fixed {
+            grids.slices[0]
+        } else {
+            grids.movable_slices[0]
+        }
+        .lod_error(0);
+        let mut values = [0usize; 4];
+        for (i, factor) in [1.2, 1., 1., 0.8].into_iter().enumerate() {
+            if i != 2 {
+                let mesh = scene.get_mut::<Mesh>(id).context("caster")?;
+                std::sync::Arc::make_mut(mesh.levels.as_mut().context("levels")?)[0].error =
+                    factor * budget;
+            }
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            if cached && i == 2 {
+                assert_eq!(pipe.extractor.cache_plan.hit_mask, 1);
+                assert_eq!(pipe.movable_update_mask, 0, "reuse the settled depth layer");
+            }
+            let frame = read_pixels(&device, &queue, &tex)?;
+            let pixels = frame.as_chunks::<4>().0;
+            // A strip covered by the fine shadow but not the coarse one.
+            values[i] = (24..40)
+                .flat_map(|y| (76..84).map(move |x| usize::from(pixels[y * 128 + x][0])))
+                .sum();
+        }
+        let [dark, middle, held, light] = values;
+        assert!(dark < middle && middle < light, "{values:?}");
+        assert_eq!(middle, held);
+    }
+    // Even with a long far-layer cadence, turning the camera within the
+    // pinned page must refresh the newly exposed part of the movable map.
+    scene.get_mut::<Mesh>(id).context("caster")?.static_caster = false;
+    pipe.settings.cache.far_movable_start_cascade = 0;
+    pipe.settings.cache.far_movable_cadence = 64;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    scene.transform_mut(cam)?.rotation = Quat::from_rotation_z(1.0);
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.cache_plan.hit_mask, 1);
+    assert_eq!(pipe.movable_update_mask, 1);
+    let cropped = read_pixels(&device, &queue, &tex)?;
+    pipe.settings.csm.receiver_culling = false;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.movable_update_mask, 1);
+    assert!(cropped == read_pixels(&device, &queue, &tex)?);
+    pipe.settings.cache.far_movable_cadence = 1;
+    scene.transform_mut(id)?.position.x = 50.;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.movable_cascade_mask, 0);
+    assert!(cropped != read_pixels(&device, &queue, &tex)?);
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn lod_masks_partition_depth_and_reverse_without_history() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_HDR, gpu::Occlusion};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (tex, view) = offscreen_target(&device, format, 128, 64);
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 64, 256);
+    pipe.renderer.occlusion = Some(Occlusion::new(&device));
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x102838);
+    let cam = scene
+        .add("camera")
+        .at(0., 0., 4.)
+        .with(Camera::orthographic(4., 0.1, 10.))
+        .id();
+    // Two perpendicular bars: the middle must never reveal the background;
+    // each arm should be half-covered at the error threshold.
+    let fine = Geometry::box_geometry(3., 1., 0.2)?.virtualized(64)?;
+    let coarse = Geometry::box_geometry(1., 3., 0.2)?.clustered(64)?;
+    let mut im = InstancedMesh::new(fine, Vec3::ONE, 1);
+    im.mesh.add_level(coarse, 4. / 64.)?;
+    let cross = scene.add("cross").with(im).id();
+    for hdr in [true, false] {
+        pipe.settings.set_stage(STAGE_HDR, hdr);
+        let mut midpoint = None;
+        for error in [0.8, 1., 1.2, 1.] {
+            scene
+                .get_mut::<Camera>(cam)
+                .context("missing camera")?
+                .lod_pixels = error;
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            let frame = read_pixels(&device, &queue, &tex)?;
+            let pixels = frame.as_chunks::<4>().0;
+            let occupied = |x: usize, y: usize| pixels[y * 128 + x] != pixels[0];
+            let count = |x, y| {
+                (y..y + 12)
+                    .map(|j| (x..x + 12).filter(|&i| occupied(i, j)).count())
+                    .sum::<usize>()
+            };
+            assert_eq!(count(58, 26), 144);
+            let arms = [count(74, 26), count(58, 42)];
+            if error == 1. {
+                assert!(arms.iter().all(|n| (55..90).contains(n)), "{arms:?}");
+                assert_eq!(pipe.list.stats().fading, 1);
+                assert_eq!(pipe.list.rows(), &[0, 0]);
+                if let Some(previous) = &midpoint {
+                    assert!(previous == &frame);
+                }
+                midpoint = Some(frame);
+            } else {
+                assert_eq!(arms, if error < 1. { [144, 0] } else { [0, 144] });
+                assert!(pipe.list.lod_rows.is_empty());
+            }
+        }
+    }
+    if pipe.supports_gpu_cull() {
+        // Each stream fits separately, but their sum grows the shared
+        // visibility buffer. Both arms must render on that very first frame.
+        let cap = pipe.renderer.culler.main_clusters.vis_cap;
+        scene
+            .get_mut::<InstancedMesh>(cross)
+            .context("cross")?
+            .transforms
+            .resize((cap / 2 + 1) as usize, Affine3A::IDENTITY);
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let grown = read_pixels(&device, &queue, &tex)?;
+        assert!(pipe.renderer.culler.main_clusters.vis_cap > cap);
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        assert!(grown == read_pixels(&device, &queue, &tex)?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<()> {
+    use vela::lighting::{LightingPipeline, gpu::Occlusion};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    let ridge = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+        let y = 8.0 * (x * 0.08).sin() * (z * 0.08).cos() + 2.0 * (x * 0.2).cos();
+        let n = Vec3::new(
+            -0.64 * (x * 0.08).cos() * (z * 0.08).cos() + 0.4 * (x * 0.2).sin(),
+            1.0,
+            0.64 * (x * 0.08).sin() * (z * 0.08).sin(),
+        )
+        .normalize();
+        Vertex::new(Vec3::new(x, y, z), n)
+    })?
+    .virtualized(64)?;
+    let dag = ridge.dag().context("dag")?;
+    assert!(dag.leaf_clusters > 64);
+    let child = &dag.groups[dag.clusters[0].generating_group as usize];
+    let child_count = u32::from(child.cluster_count);
+    let transition = Vec3::new(0.0, 500.0, 2400.0);
+    let focal = height as f32 * 0.5 / 25_f32.to_radians().tan();
+    let projected = child.error * focal
+        / (transition.distance(child.sphere.center_vec()) - child.sphere.radius);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x203858);
+    scene
+        .add("sun")
+        .at(3.0, 6.0, 2.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.5));
+    scene.add("terrain").with(
+        Mesh::new(ridge, 0x709858)
+            .as_static()
+            .with_double_sided(false),
+    );
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(50.0, 0.2, 4000.0))
+        .id();
+
+    let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    culled.renderer.occlusion = Some(Occlusion::new(&device));
+    let (tex_a, view_a) = offscreen_target(&device, format, width, height);
+    let (tex_b, view_b) = offscreen_target(&device, format, width, height);
+
+    let poses = [
+        (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
+        (Vec3::new(0.0, 14.0, 48.0), -0.25_f32),
+        (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
+        (Vec3::new(0.0, 60.0, 220.0), -0.25_f32),
+        // At budget the parent is gone; at 1.1x budget both levels contribute.
+        (transition, -0.20_f32),
+        (transition, -0.20_f32),
+        (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
+        (Vec3::new(0.0, 700.0, 3400.0), -0.20_f32),
+    ];
+
+    let mut close_cands = 0u32;
+    let mut far_cands = u32::MAX;
+    for (idx, (pos, pitch)) in poses.into_iter().enumerate() {
+        if idx >= 4 {
+            scene
+                .get_mut::<Camera>(camera)
+                .context("camera")?
+                .lod_pixels = if idx == 4 { projected } else { projected * 1.1 };
+        }
+        let tr = scene.transform_mut(camera)?;
+        tr.position = pos;
+        tr.rotation = Quat::from_rotation_x(pitch);
+        plain.render(&queue, &mut scene, camera, &view_a)?;
+        culled.render(&queue, &mut scene, camera, &view_b)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let stats = culled.renderer.poll_occlusion_stats();
+        let px_a = read_pixels(&device, &queue, &tex_a)?;
+        let px_b = read_pixels(&device, &queue, &tex_b)?;
+        assert!(
+            px_a == px_b,
+            "DAG pose {idx}: occlusion culling must match plain DAG rendering bit-for-bit"
+        );
+        // Verify non-background pixels actually rendered.
+        let bg = [0x20u8, 0x38, 0x58, 0xff];
+        let lit_px = px_a.as_chunks::<4>().0.iter().filter(|p| **p != bg).count();
+        assert!(
+            lit_px > 20,
+            "DAG pose {idx}: expected lit geometry pixels (got {lit_px})"
+        );
+        if culled.supports_gpu_cull() {
+            assert_eq!(
+                stats.early_drawn + stats.late_drawn + stats.skipped,
+                stats.candidates
+            );
+            if idx == 1 {
+                close_cands = stats.candidates;
+            }
+            if idx == 4 {
+                assert_eq!(stats.candidates, child_count, "no coarse pixels at budget");
+            }
+            if idx == 5 {
+                assert_eq!(
+                    stats.candidates,
+                    child_count + 1,
+                    "the two cuts must overlap"
+                );
+            }
+            if idx == 7 {
+                far_cands = stats.candidates;
+            }
+        }
+    }
+    if culled.supports_gpu_cull() {
+        assert!(
+            far_cands == 1 && far_cands < close_cands,
+            "distant DAG view must collapse to root shortcut (close={close_cands}, far={far_cands})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn budgeted_lod_streaming_admits_top_down_evicts_leaves_and_never_cracks() -> Result<()> {
+    use vela::{lighting::LightingPipeline, streaming::StreamingPolicy};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (width, height) = (192u32, 96u32);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    let geo = Geometry::surface(96, 96, |u, v| {
+        let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+        let y = 7.0 * (x * 0.08).sin() * (z * 0.08).cos();
+        Vertex::new(Vec3::new(x, y, z), Vec3::Y)
+    })?
+    .virtualized(64)?;
+    let total_groups = geo.dag().context("dag")?.groups.len() as u32;
+    assert!(total_groups > 8);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x182838);
+    scene
+        .add("sun")
+        .at(3.0, 5.0, 2.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.0));
+    scene
+        .add("terrain")
+        .with(Mesh::new(geo, 0x608850).as_static());
+    let camera = scene
+        .add("camera")
+        .at(0.0, 12.0, 42.0)
+        .rotate(Quat::from_rotation_x(-0.25))
+        .with(Camera::perspective(50.0, 0.2, 2000.0))
+        .id();
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    // Keep the first render's cache valid instead of resizing to the default 2048.
+    pipe.settings.csm.shadow_size = 256;
+    // Keep the outer cascade coarser than even the first admitted pages.
+    pipe.settings.csm.max_distance = 900.;
+    {
+        let mut g = gpu::lock_scene(&pipe.scene_gpu);
+        g.pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: 16 * 1024,
+            max_resident_bytes: 96 * 1024,
+        };
+        g.pool.max_slab_bytes = 64 * 1024;
+    }
+    let (tex, view) = offscreen_target(&device, format, width, height);
+
+    // Frame 0: only the pinned 1-cluster root group is resident, yet frame renders cleanly!
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let px0 = read_pixels(&device, &queue, &tex)?;
+    let bg = [0x18u8, 0x28, 0x38, 0xff];
+    assert!(
+        px0.as_chunks::<4>().0.iter().filter(|p| **p != bg).count() > 20,
+        "frame 0 must render cleanly from pinned 1-cluster root"
+    );
+    {
+        let g = gpu::lock_scene(&pipe.scene_gpu);
+        assert_eq!(g.pool.streamer.latest_stats.resident_groups, 1);
+        assert!(g.pool.streamer.verify_top_down_invariant());
+    }
+
+    // Hold the initial pose through the first admission to exercise a hit
+    // on the cached root, then move during the multi-frame refinement.
+    let mut max_resident = 1u32;
+    let mut saw_eviction = false;
+    let mut saw_upload = false;
+    let mut refreshed_cached_cut = false;
+    let mut retained_coarse_cut = false;
+    let mut stable_under_pressure = false;
+    for f in 0..24 {
+        if f == 12 {
+            // Fly to a different asset so the old leaves really go cold.
+            // A full cache alone must no longer force a visible-page eviction.
+            let island = Geometry::surface(96, 96, |u, v| {
+                let (x, z) = ((u - 0.5) * 120.0, (v - 0.5) * 120.0);
+                Vertex::new(
+                    Vec3::new(x, 6. * (x * 0.09).cos() * (z * 0.08).sin(), z),
+                    Vec3::Y,
+                )
+            })?
+            .virtualized(64)?;
+            scene
+                .add("island")
+                .at(3000., 0., 0.)
+                .with(Mesh::new(island, 0x608850).as_static());
+        }
+        if f > 0 {
+            let tr = scene.transform_mut(camera)?;
+            let side = if f >= 12 {
+                3000.
+            } else if f <= 7 {
+                -25.0
+            } else {
+                25.0
+            };
+            tr.position = Vec3::new(side, 10.0, 35.0);
+            tr.rotation = Quat::from_rotation_x(-0.22);
+        }
+        pipe.render(&queue, &mut scene, camera, &view)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+
+        let g = gpu::lock_scene(&pipe.scene_gpu);
+        let st = g.pool.streamer.latest_stats;
+        assert!(st.resident_bytes <= 96 * 1024);
+        assert!(st.uploaded_bytes_frame <= 16 * 1024);
+        assert!(
+            g.pool.streamer.verify_top_down_invariant(),
+            "frame {f}: top-down parent-before-child residency invariant violated!"
+        );
+        max_resident = max_resident.max(st.resident_groups);
+        if st.uploaded_bytes_frame > 0 && f < 12 {
+            saw_upload = true;
+            // The one terrain instance has unit stretch. Only layers whose
+            // projected cut can reach an admitted group need another pass.
+            let slices = pipe.extractor.cascades.context("terrain cascades")?.slices;
+            let asset = g.pool.streamer.assets.first().context("terrain DAG")?;
+            let frame = g.pool.streamer.frame_counter;
+            let changes = asset.changes[(frame % vela::streaming::ADMISSION_FRAMES) as usize];
+            assert_eq!(changes.frame, frame);
+            for (i, entry) in pipe.extractor.shadow_cache.entries.iter().enumerate() {
+                if pipe.static_streams[i].total_dag_tiles == 0 {
+                    continue;
+                }
+                let hit = pipe.extractor.cache_plan.hit_mask & (1 << i) != 0;
+                let error = slices[i].lod_error(i);
+                if changes.admitted > error {
+                    assert!(!entry.static_valid, "never cache a partial page fade");
+                    refreshed_cached_cut |= hit;
+                } else if hit && changes.admitted.max(changes.evicted) < 0.97 * error {
+                    assert!(
+                        entry.static_valid,
+                        "sub-texel pages must not evict this layer"
+                    );
+                    retained_coarse_cut = true;
+                }
+            }
+        }
+        if (8..12).contains(&f) && st.requested_groups_frame > 0 && st.uploaded_bytes_frame == 0 {
+            assert_eq!(st.evicted_groups_frame, 0);
+            stable_under_pressure = true;
+        }
+        if f >= 13 && st.evicted_groups_frame > 0 {
+            saw_eviction = true;
+        }
+    }
+    if pipe.supports_gpu_cull() {
+        assert!(
+            saw_upload && max_resident > 1,
+            "expected GPU-demand streaming admission (max_resident={max_resident})"
+        );
+        assert!(
+            saw_eviction,
+            "expected LRU leaf-first eviction under 96 KiB cap (max_resident={max_resident})"
+        );
+        assert!(refreshed_cached_cut);
+        assert!(retained_coarse_cut);
+        assert!(
+            stable_under_pressure,
+            "visible pages should settle despite outstanding requests"
+        );
+        // Let the same view finish loading without eviction pressure.
+        gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: 4 * 1024 * 1024,
+            max_resident_bytes: 0,
+        };
+        for _ in 0..vela::streaming::ADMISSION_FRAMES + 3 {
+            pipe.render(&queue, &mut scene, camera, &view)?;
+            device.poll(w::PollType::wait_indefinitely())?;
+        }
+        assert_eq!(pipe.extractor.cache_plan.frame_hits, 4);
+        // Lazily discovering an ordinary mesh level must not discard the
+        // streamed terrain or its outstanding residency feedback.
+        let mut g = gpu::lock_scene(&pipe.scene_gpu);
+        let bytes = g.pool.streamer.resident_bytes;
+        let capacity = g.pool.vertex_capacity;
+        let next = Geometry::sphere_geometry(1., 128, 128)?;
+        g.pool.ensure(&device, &queue, &next)?;
+        assert!(g.pool.vertex_capacity > capacity);
+        assert_eq!(g.pool.streamer.resident_bytes, bytes);
+        assert!(g.pool.streamer.verify_top_down_invariant());
+
+        // Simulate overlapping updates to one cut without depending on the
+        // asynchronous GPU readback schedule. A finer admission must neither
+        // hide nor extend an earlier visible fade.
+        use vela::lighting::{ShadowPageState as State, shadow_page_state};
+        use vela::streaming::ADMISSION_FRAMES;
+        let asset = g
+            .pool
+            .streamer
+            .assets
+            .first_mut()
+            .context("resident terrain")?;
+        let stream = gpu::Stream {
+            dag_min_errors: vec![(asset.key, 3.), (asset.key, 1.)],
+            ..Default::default()
+        };
+        let start = 2 * ADMISSION_FRAMES;
+        asset.changes.fill(Default::default());
+        asset.changes[0].record(start, 2., true);
+        asset.changes[0].record(start, 0.1, true);
+        asset.changes[1].record(start + 1, 0.2, true);
+        asset.admitted_frame = Some(start + 1);
+        asset.changed_frame = start + 1;
+        g.pool.streamer.frame_counter = start + 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.), State::Stable);
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Fading);
+        g.pool.streamer.frame_counter = start + ADMISSION_FRAMES - 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Changed);
+        g.pool.streamer.frame_counter += 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Stable);
+        let now = g.pool.streamer.frame_counter;
+        let asset = g
+            .pool
+            .streamer
+            .assets
+            .first_mut()
+            .context("resident terrain")?;
+        asset.changes[0].record(now, 1.5, false);
+        asset.changed_frame = now;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.), State::Changed);
+        g.pool.streamer.frame_counter += 1;
+        assert_eq!(shadow_page_state(&g.pool, &stream, 0.1), State::Stable);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn scattered_instance_edits_use_gpu_scatter_and_render_identically() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (128, 96);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x101824);
+    scene.reserve(5005);
+    scene
+        .add("sun")
+        .at(3.0, 6.0, 4.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.0));
+    scene.add("sky").with(HemisphereLight::new(
+        Vec3::splat(0.4),
+        Vec3::splat(0.1),
+        1.0,
+    ));
+    let camera = scene
+        .add("camera")
+        .at(0.0, 2.0, 14.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(50.0, 0.1, 200.0))
+        .id();
+
+    let cube = Geometry::box_geometry(0.6, 0.6, 0.6)?;
+    let mut ids = Vec::with_capacity(5000);
+    for i in 0..5000usize {
+        // Place the 40 edited targets (stride 100) right in front of the camera in a neat grid.
+        let (x, y, z) = if i % 100 == 0 && i < 4000 {
+            let k = i / 100;
+            let gx = (k % 8) as f32 - 3.5;
+            let gy = (k / 8) as f32 - 2.0;
+            (gx * 1.1, gy * 1.1, 0.0)
+        } else {
+            (0.0, 0.0, 100.0 + (i as f32) * 0.01)
+        };
+        ids.push(
+            scene
+                .add("cube")
+                .at(x, y, z)
+                .with(Mesh::new(cube.clone(), Color::hex(0x305080)))
+                .id(),
+        );
+    }
+
+    let make_tex = || support::target(&device, format, [width, height]);
+
+    let tex_scatter = make_tex();
+    let view_scatter = tex_scatter.create_view(&Default::default());
+    let mut pipe =
+        vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+    pipe.settings.stages = vela::lighting::STAGE_HDR;
+    // Frame 0: initial full upload.
+    pipe.render(&queue, &mut scene, camera, &view_scatter)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+
+    // Frame 1: edit 40 spaced meshes at stride 100 (> MERGE_GAP = 64, > MAX_UPLOAD_RUNS = 24).
+    for k in 0..40usize {
+        let id = ids[k * 100];
+        let mesh = scene.get_mut::<Mesh>(id).context("edited mesh")?;
+        mesh.material.color = if k % 2 == 0 {
+            Color::hex(0xe84030)
+        } else {
+            Color::hex(0x30d860)
+        };
+    }
+    pipe.render(&queue, &mut scene, camera, &view_scatter)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    assert!(
+        pipe.uploaded_bytes > 0 && pipe.uploaded_bytes < 10_000,
+        "expected compact GPU scatter staging upload (< 10 KB), got {} B",
+        pipe.uploaded_bytes
+    );
+    let scatter_pixels = read_pixels(&device, &queue, &tex_scatter)?;
+
+    // Reference: fresh LightingPipeline doing a full-buffer upload on the exact same scene state.
+    let tex_ref = make_tex();
+    let view_ref = tex_ref.create_view(&Default::default());
+    let mut ref_pipe =
+        vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+    ref_pipe.settings.stages = vela::lighting::STAGE_HDR;
+    ref_pipe.render(&queue, &mut scene, camera, &view_ref)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let ref_pixels = read_pixels(&device, &queue, &tex_ref)?;
+
+    assert_eq!(
+        scatter_pixels, ref_pixels,
+        "GPU scatter upload must render bit-identically to a full instance buffer upload"
+    );
+    Ok(())
+}
+
+#[test]
+fn renderer_render_auto_shadows_and_sphere_cloud() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (128u32, 96u32);
+
+    let make_tex = || support::target(&device, format, [width, height]);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x050810);
+    let cam = scene
+        .add("cam")
+        .at(0.0, 5.0, 7.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45.0, 0.1, 80.0))
+        .id();
+    let floor = Geometry::plane_geometry(10.0, 10.0)?;
+    scene
+        .add("floor")
+        .with(Mesh::new(floor, Color::hex(0xe0e0e0)));
+    let blocker = Geometry::box_geometry(1.6, 1.6, 1.6)?;
+    scene
+        .add("blocker")
+        .at(0.0, 2.5, 0.0)
+        .with(Mesh::new(blocker, Color::hex(0xc04030)));
+    let sun_id = scene
+        .add("sun")
+        .at(0.0, 10.0, 0.2)
+        .with(DirectionalLight::new(Vec3::splat(3.5), 1.0).with_shadows(false))
+        .id();
+
+    let tex_no_shd = make_tex();
+    let view_no_shd = tex_no_shd.create_view(&Default::default());
+    let mut renderer = gpu::Renderer::new(&device, format, 512);
+    renderer.render(&queue, &mut scene, cam, &view_no_shd)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let px_no_shd = read_pixels(&device, &queue, &tex_no_shd)?;
+
+    // Enable shadows on the DirectionalLight — `Renderer::render` must darken the floor beneath the blocker.
+    scene
+        .get_mut::<DirectionalLight>(sun_id)
+        .context("sun")?
+        .cast_shadow = true;
+    let tex_shd = make_tex();
+    let view_shd = tex_shd.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view_shd)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    assert!(renderer.shadows, "expected automatic shadow pass to engage");
+    let px_shd = read_pixels(&device, &queue, &tex_shd)?;
+
+    let mut darker_pixels = 0usize;
+    for (a, b) in px_no_shd
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(px_shd.as_chunks::<4>().0)
+    {
+        let la = u32::from(a[0]) + u32::from(a[1]) + u32::from(a[2]);
+        let lb = u32::from(b[0]) + u32::from(b[1]) + u32::from(b[2]);
+        if lb + 40 < la {
+            darker_pixels += 1;
+        }
+    }
+    assert!(
+        darker_pixels >= 20,
+        "expected shadowed floor pixels to darken significantly, got {darker_pixels}"
+    );
+
+    // Add a bright cyan SphereCloud to the same scene — `Renderer::render` must draw it automatically.
+    let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
+        Vec3::ZERO,
+        0.9,
+        Material {
+            color: Vec3::new(0.1, 0.95, 0.95),
+            roughness: 0.35,
+            metalness: 0.0,
+            emissive: Vec3::new(0.2, 1.5, 1.5),
+        },
+    )]);
+    scene.add("cloud").at(2.5, 1.2, 0.5).with(cloud);
+    let tex_cloud = make_tex();
+    let view_cloud = tex_cloud.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view_cloud)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let px_cloud = read_pixels(&device, &queue, &tex_cloud)?;
+    let cyan_changed = px_shd
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(px_cloud.as_chunks::<4>().0)
+        .filter(|(before, after)| {
+            after[1].saturating_sub(before[1]) > 40 && after[2].saturating_sub(before[2]) > 40
+        })
+        .count();
+    assert!(
+        cyan_changed >= 20,
+        "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "lighting")]
+#[test]
+fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (128u32, 96u32);
+
+    let mut scene = Scene::new();
+    scene.background = Color::hex(0x04060c);
+    let cam = scene
+        .add("cam")
+        .at(0.0, 2.0, 9.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(50.0, 0.1, 100.0))
+        .id();
+    scene
+        .add("sun")
+        .at(3.0, 6.0, 4.0)
+        .with(DirectionalLight::new(Vec3::splat(2.5), 1.0));
+    scene.add("point").at(0.0, 1.5, 2.0).with(PointLight::new(
+        Vec3::new(1.0, 0.7, 0.4),
+        12.0,
+        10.0,
+    ));
+    scene.add("spot").at(-2.0, 3.0, 2.0).with(
+        SpotLight::new(Vec3::new(0.4, 0.7, 1.0), 15.0, 12.0, 0.5, 0.25).with_target(Vec3::ZERO),
+    );
+
+    let cube = Geometry::box_geometry(1.0, 1.0, 1.0)?;
+    let mut im = InstancedMesh::new(cube, Color::hex(0x4080c0), 2);
+    im.set_matrix_at(0, Affine3A::from_translation(Vec3::new(-1.8, 0.0, 0.0)));
+    im.set_matrix_at(1, Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+    im.set_color_at(0, Color::hex(0xe84030));
+    im.set_color_at(1, Color::hex(0x40e060));
+    scene.add("instanced").with(im);
+
+    let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
+        Vec3::ZERO,
+        0.9,
+        Material {
+            color: Vec3::new(0.15, 0.85, 1.0),
+            roughness: 0.3,
+            metalness: 0.0,
+            emissive: Vec3::new(0.2, 1.2, 1.8),
+        },
+    )]);
+    scene.add("cloud").at(2.2, 0.2, 0.0).with(cloud);
+
+    let tex = support::target(&device, format, [width, height]);
+    let view = tex.create_view(&Default::default());
+    let mut pipe =
+        vela::lighting::LightingPipeline::new(&device, &queue, format, width, height, 256);
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+
+    let pixels = read_pixels(&device, &queue, &tex)?;
+    let red_px = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 120 && p[0] > p[1].saturating_add(40))
+        .count();
+    let green_px = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[1] > 120 && p[1] > p[0].saturating_add(40))
+        .count();
+    let cyan_px = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[2] > 140 && p[1] > 100 && p[2] > p[0].saturating_add(40))
+        .count();
+    assert!(
+        red_px >= 20,
+        "expected red instanced cube pixels, got {red_px}"
+    );
+    assert!(
+        green_px >= 20,
+        "expected green instanced cube pixels, got {green_px}"
+    );
+    assert!(
+        cyan_px >= 20,
+        "expected cyan SphereCloud pixels, got {cyan_px}"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "software", feature = "hud"))]
+#[test]
+fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let (width, height) = (128u32, 128u32);
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 4.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45.0, 0.1, 40.0))
+        .id();
+    scene
+        .add("sun")
+        .at(2.0, 4.0, 3.0)
+        .with(DirectionalLight::new(Vec3::new(3.5, 3.2, 2.9), 1.0));
+    scene.add("sky").with(HemisphereLight::new(
+        Vec3::new(0.25, 0.35, 0.55),
+        Vec3::new(0.08, 0.06, 0.05),
+        1.0,
+    ));
+    let mat = Material {
+        color: Vec3::new(0.75, 0.42, 0.22),
+        roughness: 0.35,
+        metalness: 0.25,
+        emissive: Vec3::new(0.05, 0.02, 0.01),
+    };
+    scene
+        .add("sphere")
+        .with(SphereCloud::from_spheres(vec![CloudSphere::new(
+            Vec3::ZERO,
+            1.0,
+            mat,
+        )]));
+
+    let mut canvas = vela::software::Canvas::new(width, height)?;
+    canvas.render(&mut scene, cam)?;
+    let cpu_center = &canvas.pixels()[(64 * width as usize + 64) * 3..][..3];
+
+    let tex = support::target(&device, format, [width, height]);
+    let view = tex.create_view(&Default::default());
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    let gpu_px = read_pixels(&device, &queue, &tex)?;
+    let gpu_center = &gpu_px[(64 * width as usize + 64) * 4..][..3];
+
+    let max_diff = cpu_center
+        .iter()
+        .zip(gpu_center.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(255);
+    assert!(
+        max_diff <= 4,
+        "CPU software cloud {cpu_center:?} and GPU CloudRenderer {gpu_center:?} must match closely (max_diff={max_diff})"
+    );
+
+    // Verify `Hud::draw_without_depth` renders cleanly into a color-only pass (no depth attachment).
+    let mut hud = vela::hud::Hud::new(&device, format);
+    hud.begin(width, height);
+    hud.rect([16.0, 16.0, 48.0, 24.0], [20, 220, 60, 255]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("hud depthless test"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        hud.draw_without_depth(&device, &queue, &mut pass);
+    }
+    queue.submit([encoder.finish()]);
+    device.poll(w::PollType::wait_indefinitely())?;
+    let hud_px = read_pixels(&device, &queue, &tex)?;
+    let rect_px = &hud_px[(24 * width as usize + 32) * 4..][..3];
+    assert!(
+        rect_px[1] > 180 && rect_px[0] < 80,
+        "expected green HUD rectangle in depthless pass, got {rect_px:?}"
+    );
+    Ok(())
+}

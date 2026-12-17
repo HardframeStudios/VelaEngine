@@ -1,0 +1,951 @@
+//! Exercise the real shader graph, including temporal state changes and HDR ordering.
+#![cfg(all(feature = "post", not(target_arch = "wasm32")))]
+
+use crate::support::{self, read_texel};
+use anyhow::{Context, Result};
+use vela::{
+    gpu::wgpu as w,
+    lighting::{LightingPipeline, STAGE_HDR},
+    post::*,
+    prelude::*,
+};
+
+#[test]
+fn jitter_cycle_is_centered() {
+    assert!(JITTER.iter().copied().sum::<Vec2>().length() < 1e-6);
+}
+
+#[cfg(all(
+    feature = "motion-vectors",
+    feature = "taa",
+    any(
+        feature = "transmission",
+        all(feature = "gpu-skinning", feature = "morph-targets")
+    )
+))]
+fn motion_target(device: &w::Device, queue: &w::Queue) -> (LightingPipeline, w::TextureView) {
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = support::target(device, format, [64, 64]).create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(device, queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    let mut settings = PostSettings::linear();
+    settings.temporal.feedback = 0.9;
+    settings.temporal.motion_vectors = true;
+    pipe.enable_post(settings);
+    (pipe, target)
+}
+
+#[cfg(all(
+    feature = "motion-vectors",
+    feature = "gpu-skinning",
+    feature = "morph-targets",
+    feature = "taa"
+))]
+#[test]
+fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<()> {
+    use vela::{
+        animation::{BonePalette, Influence, SurfacePoint},
+        gpu::skinning::*,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (mut pipe, target) = motion_target(&device, &queue);
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+    let g = Geometry::box_geometry(2., 2., 1.)?;
+    // Reserve a nonzero base vertex and overlap a rigid occluder.
+    vela::gpu::lock_scene(&pipe.scene_gpu)
+        .pool
+        .ensure_base(&device, &queue, &g)?;
+    scene
+        .add("foreground")
+        .at(-1.5, 0., -2.)
+        .with(Mesh::new(g.clone(), Vec3::ONE));
+    let n = g.vertices().len();
+    let morph = MorphTargets {
+        vertices: n,
+        deltas: vec![
+            SurfacePoint {
+                position: Vec3::X,
+                normal: Vec3::ZERO
+            };
+            n
+        ],
+    };
+    let mut skin = GpuSkin::new(
+        &device,
+        SkinningPipeline::new(&device).into(),
+        SkinSource {
+            geometry: &g,
+            bounds: g.bounds(),
+            bones: 1,
+            morphs: Some(&morph),
+            influences: &vec![
+                Influence {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.]
+                };
+                n
+            ],
+        },
+    )?;
+    let actor = scene
+        .add("actor")
+        .at(0., 0., -4.)
+        .with(Mesh::new(skin.geometry.clone(), Vec3::ONE))
+        .id();
+    #[cfg(feature = "transmission")]
+    scene
+        .add("lens over animated mesh")
+        .at(0.5, 0., -2.)
+        .with(Dielectric::default())
+        .scale(Vec3::splat(0.25));
+    let mut palette = BonePalette::new(1);
+    // Expected RGBA16F velocity = (bone + morph + model - camera) delta / 4.
+    let revision = |pipe: &LightingPipeline, skin: &GpuSkin| {
+        let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+        gpu.pool
+            .slot(skin.geometry.key())?
+            .deformation
+            .get()
+            .map(|p| p.revision.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    for (pose, model, eye, expected, foreground) in [
+        (Some((0., 0.)), 0., 0., 0, 0),
+        (Some((0.25, 0.)), 0., 0., 0x2c00, 0),
+        (Some((0.25, 0.25)), 0., 0., 0x2c00, 0),
+        (Some((0., 0.25)), -0.25, 0., 0xb000, 0),
+        (Some((0.25, 0.25)), -0.25, -0.125, 0x2e00, 0x2800),
+        // LOD holds still invoke the render hook, including under rigid motion.
+        (None, -0.25, -0.125, 0, 0),
+        (None, 0., -0.125, 0x2c00, 0),
+        (Some((0., 0.25)), 0., -0.125, 0xac00, 0),
+    ] {
+        scene.transform_mut(camera)?.position.x = eye;
+        scene.transform_mut(actor)?.position.x = model;
+        let prior = revision(&pipe, &skin);
+        if let Some((bone, weight)) = pose {
+            palette.current[0] = Mat4::from_translation(Vec3::X * bone);
+            // A superseded simulation pose must not become the velocity reference.
+            skin.prepare(&mut scene, &[actor], &palette, &[-1.])?;
+            let bounds = skin.prepare(&mut scene, &[actor], &palette, &[weight])?;
+            assert!((bounds.center.x - bone - weight).abs() < 1e-5);
+        }
+        if prior.is_none() {
+            // Culled before the first capture: keep this same pose pending
+            // until the pool actually contains the mesh.
+            let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            skin.dispatch(&device, &queue, &mut pass, &gpu.pool)?;
+            assert!(skin.pending && !skin.history);
+        }
+        pipe.capture_view(&mut scene, camera, &target)?;
+        pipe.render_captured_with(
+            &queue,
+            &mut scene,
+            camera,
+            &target,
+            |pipe, encoder| {
+                let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                skin.dispatch(&device, &queue, &mut pass, &gpu.pool)?;
+                Ok(())
+            },
+            |_| {},
+        )?;
+        if pose.is_none() {
+            assert!(prior.is_some());
+            assert_eq!(revision(&pipe, &skin), prior);
+        }
+        let texture = pipe
+            .post
+            .as_ref()
+            .and_then(PostProcessor::motion_vectors)
+            .context("motion vectors")?
+            .texture();
+        for (x, expected) in [
+            (32, expected),
+            (22, foreground),
+            #[cfg(feature = "transmission")]
+            (40, foreground),
+        ] {
+            let bytes = read_texel::<8>(&device, &queue, texture, [x, 32])?;
+            let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert!(
+                half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
+                "pose {pose:?} model {model} x {x}: {half:#x} vs {expected:#x}"
+            );
+        }
+    }
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    let texture = pipe
+        .post
+        .as_ref()
+        .and_then(PostProcessor::motion_vectors)
+        .context("held frame")?
+        .texture();
+    let bytes = read_texel::<8>(&device, &queue, texture, [32, 32])?;
+    for &lane in bytes[..4].as_chunks::<2>().0 {
+        assert!(u16::from_le_bytes(lane) & 0x7fff <= 1);
+    }
+    // Also exercise the ordinary TAA path, without a velocity attachment.
+    pipe.post
+        .as_mut()
+        .context("post")?
+        .settings
+        .temporal
+        .motion_vectors = false;
+    skin.prepare(&mut scene, &[actor], &palette, &[0.])?;
+    pipe.capture_view(&mut scene, camera, &target)?;
+    pipe.render_captured_with(
+        &queue,
+        &mut scene,
+        camera,
+        &target,
+        |pipe, encoder| {
+            let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+            skin.dispatch(
+                &device,
+                &queue,
+                &mut encoder.begin_compute_pass(&Default::default()),
+                &gpu.pool,
+            )?;
+            Ok(())
+        },
+        |_| {},
+    )?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
+#[test]
+fn linear_chain_and_temporal_resets() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = |width, height, format| support::target(&device, format, [width, height]);
+    let mut scene = Scene::new();
+    scene.background = Vec3::new(4., 1., 0.5);
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 17, 11, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 0.5;
+    let out = target(17, 11, format);
+    let view = out.create_view(&Default::default());
+    pipe.enable_post(PostSettings::linear());
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [r, g, b, a] = read_texel::<4>(&device, &queue, &out, [0, 0])?;
+    assert!(
+        r == 255 && g.abs_diff(128) <= 1 && b.abs_diff(64) <= 1 && a == 255,
+        "linear: {r},{g},{b},{a}"
+    );
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;
+    assert!(post.set_pre_tonemap(Some("return ???;")).is_err());
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [r, g, b, _] = read_texel::<4>(&device, &queue, &out, [0, 0])?;
+    assert!(
+        r.abs_diff(102) <= 1 && g.abs_diff(64) <= 1 && b.abs_diff(43) <= 1,
+        "pre-exposure: {r},{g},{b}"
+    );
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.set_pre_tonemap(None)?;
+    post.settings.exposure.middle_grey = 0.18;
+    post.settings.exposure.min_gain = 0.001;
+    post.settings.temporal.feedback = 0.9;
+    pipe.settings.exposure = 1.;
+    scene.background = Vec3::splat(2.);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0].abs_diff(46) <= 2);
+    scene.background = Vec3::splat(0.2);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0] < 15);
+    // Downstream topology changes must not reset adaptation to the new
+    // scene's instant gain. Tightening a gain limit takes effect immediately.
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.settings.bloom.strength = 0.1;
+    post.settings.bloom.anamorphic = 1.;
+    post.settings.temporal.shutter_degrees = 180.;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0] < 15);
+    let post = pipe.post.as_mut().context("missing processor")?;
+    post.settings.exposure.min_gain = 0.6;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0].abs_diff(31) <= 2);
+    pipe.post
+        .as_mut()
+        .context("missing processor")?
+        .reset_history();
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0].abs_diff(46) <= 2);
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        let post = pipe.post.as_mut().context("post")?;
+        post.set_pre_tonemap(Some("return radiance;"))?;
+        #[cfg(feature = "motion-vectors")]
+        {
+            post.settings.temporal.motion_vectors = true;
+        }
+        let mut history = None;
+        for scale in [0.5, 0.75, 1.] {
+            pipe.post.as_mut().context("post")?.settings.render_scale = scale;
+            pipe.render(&queue, &mut scene, camera, &view)?;
+            let post = pipe.post.as_ref().context("post")?;
+            let targets = post.targets.as_ref().context("targets")?;
+            let raster = scaled_extent([17, 11], scale);
+            assert_eq!(
+                [pipe.renderer.screen.width, pipe.renderer.screen.height],
+                raster
+            );
+            assert_eq!(
+                targets.custom.as_ref().context("custom")?.texture().width(),
+                raster[0]
+            );
+            let buffer = &targets.history.as_ref().context("history")?[0];
+            assert_eq!(buffer.texture().size(), out.size());
+            assert_eq!(history.get_or_insert_with(|| buffer.clone()), buffer);
+            #[cfg(feature = "motion-vectors")]
+            assert_eq!(
+                post.motion_vectors().context("vectors")?.texture().size(),
+                out.size()
+            );
+            assert!(read_texel::<4>(&device, &queue, &out, [0, 0])?[0].abs_diff(46) <= 2);
+        }
+        let post = pipe.post.as_mut().context("post")?;
+        post.set_pre_tonemap(None)?;
+        post.settings.render_scale = 0.5;
+        post.settings.temporal.feedback = 0.;
+        assert_eq!(post.render_extent([17, 11]), [17, 11]);
+        #[cfg(feature = "dynamic-resolution")]
+        {
+            post.settings.temporal.feedback = 0.9;
+            post.settings.dynamic_resolution = Some(DynamicResolution {
+                target_ms: 0.0001,
+                ..Default::default()
+            });
+            for _ in 0..10 {
+                pipe.render(&queue, &mut scene, camera, &view)?;
+                device.poll(w::PollType::wait_indefinitely())?;
+            }
+            if pipe.renderer.timers.is_some() {
+                assert!(
+                    pipe.renderer.screen.width < 17,
+                    "GPU feedback must shrink raster"
+                );
+            }
+            let timers = pipe.renderer.timers.take();
+            let post = pipe.post.as_mut().context("post")?;
+            post.settings.dynamic_resolution = Some(DynamicResolution {
+                target_ms: 0.0001,
+                max_scale: 0.875,
+                ..Default::default()
+            });
+            let extent = scaled_extent([17, 11], 0.875);
+            pipe.post_delta_seconds = 0.5;
+            for _ in 0..32 {
+                assert_eq!(pipe.scene_extent([17, 11], true), extent);
+                assert_eq!(pipe.post.as_ref().context("post")?.resolution.count, 0);
+            }
+            pipe.post_delta_seconds = 1. / 60.;
+            pipe.renderer.timers = timers;
+        }
+    }
+    pipe.enable_post(PostSettings::rain());
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        pipe.post.as_mut().context("post")?.settings.render_scale = 0.5;
+    }
+    if lease
+        .adapter
+        .features()
+        .contains(w::Features::RG11B10UFLOAT_RENDERABLE)
+    {
+        assert_eq!(
+            graph::bloom_format(&device),
+            w::TextureFormat::Rg11b10Ufloat
+        );
+    }
+    for (width, height) in [(1, 1), (5, 3), (17, 11)] {
+        let resized = target(width, height, format);
+        let view = resized.create_view(&Default::default());
+        for _ in 0..2 {
+            pipe.render(&queue, &mut scene, camera, &view)?;
+        }
+        assert_eq!(read_texel::<4>(&device, &queue, &resized, [0, 0])?[3], 255);
+    }
+    // Rigid motion and camera motion are independent. The same instance must
+    // not retain a velocity when its transform stops changing.
+    let cube = scene
+        .add("moving")
+        .at(0., 0., -4.)
+        .with(Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE))
+        .id();
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    scene.transform_mut(cube)?.position.x = 0.5;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [item] = pipe.motion.transforms.as_slice() else {
+        anyhow::bail!("missing rigid motion")
+    };
+    assert_eq!(item.row, 0);
+    let projection = Camera::perspective(60., 0.1, 100.).projection_matrix(17. / 11.)?;
+    let before = projection * Vec3::new(0., 0., -4.).extend(1.);
+    let after = projection * Vec3::new(0.5, 0., -4.).extend(1.);
+    assert!((item.previous_from_current * after).abs_diff_eq(before, 0.0001));
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(pipe.motion.transforms.is_empty());
+    pipe.settings.hdr.enabled = false;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    assert!(!pipe.renderer.vis_resolve.linear_output);
+    assert!(pipe.post.as_ref().is_some_and(|p| p.previous.is_none()));
+
+    // Peak-driven filmic compression keeps a bright line's color ratios.
+    scene.background = Vec3::new(8., 2., 1.);
+    let mut chroma = PostSettings::linear();
+    chroma.color.filmic = true;
+    chroma.color.highlight_chroma = 1.;
+    pipe.settings.hdr.enabled = true;
+    pipe.enable_post(chroma);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let [r, g, b, _] = read_texel::<4>(&device, &queue, &out, [0, 0])?;
+    assert!(r == 255 && g.abs_diff(64) <= 1 && b.abs_diff(32) <= 1);
+    // Scene linear can exceed display white. The extended filmic shoulder must
+    // compress, not clip, a value that would overflow the half-float source.
+    let hdr = w::TextureFormat::Rgba16Float;
+    let float_out = target(17, 11, hdr);
+    let float_view = float_out.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, hdr, 17, 11, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 1.;
+    scene.background = Vec3::new(100_000., 4., 0.18);
+    let mut grade = PostSettings::linear();
+    grade.color.filmic = true;
+    grade.color.peak_white = 4.;
+    pipe.enable_post(grade);
+    pipe.render(&queue, &mut scene, camera, &float_view)?;
+    let bytes = read_texel::<8>(&device, &queue, &float_out, [0, 0])?;
+    let [r, g, b, a] =
+        std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+    assert!(
+        r <= 0x4400 && r > g && g > 0x3c00 && b < 0x3c00 && a == 0x3c00,
+        "HDR: {bytes:?}"
+    );
+    Ok(())
+}
+
+// A moving impulse on a black background isolates shutter integration, bloom
+// and the sky visibility test from any artistic choices in the demo scene.
+#[test]
+fn shutter_bloom_and_occluded_sun() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    // Standalone callers do not necessarily enable any optional device features.
+    let (device, queue, _pipelines) = lease.open_with(&Default::default())?;
+    assert_eq!(graph::bloom_format(&device), w::TextureFormat::Rgba16Float);
+    let format = w::TextureFormat::Rgba8Unorm;
+    let texture = |format, size| {
+        device.create_texture(&w::TextureDescriptor {
+            label: Some("post impulse"),
+            size: w::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT
+                | w::TextureUsages::COPY_SRC
+                | w::TextureUsages::COPY_DST
+                | w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    };
+    let color = texture(format, 9);
+    let depth = texture(format, 9);
+    let motion = texture(format, 9);
+    let out = texture(format, 9);
+    let inputs = PostInputs {
+        color: &color.create_view(&Default::default()),
+        depth: &depth.create_view(&Default::default()),
+        velocity: Some(&motion.create_view(&Default::default())),
+        target: &out.create_view(&Default::default()),
+    };
+    let write = |tex: &w::Texture, values: &[[u8; 4]; 81]| {
+        queue.write_texture(
+            tex.as_image_copy(),
+            values.as_flattened(),
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(36),
+                rows_per_image: None,
+            },
+            tex.size(),
+        )
+    };
+    let mut pixels = [[0; 4]; 81];
+    pixels[1] = [255; 4];
+    write(&color, &pixels);
+    write(&motion, &[[112, 0, 0, 0]; 81]);
+    let frame = PostFrame {
+        projection: Camera::perspective(60., 0.1, 100.).projection_matrix(1.)?,
+        sun_direction: Vec3::NEG_Z,
+        sun_radiance: Vec3::ONE,
+        ..Default::default()
+    };
+    let render = |post: &mut PostProcessor| -> Result<u8> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.encode(&queue, &mut encoder, inputs, frame);
+        queue.submit([encoder.finish()]);
+        Ok(read_texel::<4>(&device, &queue, &out, [0, 0])?[0])
+    };
+    let mut s = PostSettings::linear();
+    s.temporal.shutter_degrees = 180.;
+    let mut post = PostProcessor::new(&device, format, s);
+    assert_eq!(render(&mut post)?, 0);
+    assert!(render(&mut post)? > 100);
+    post.settings.temporal.shutter_degrees = 0.;
+    post.settings.bloom.strength = 1.;
+    post.settings.bloom.threshold = 0.;
+    post.settings.bloom.knee = 0.;
+    assert!(render(&mut post)? > 0);
+    post.settings = PostSettings::linear();
+    post.settings.lens.sun_flare = 2.;
+    assert!(render(&mut post)? > 0);
+    write(&depth, &[[128; 4]; 81]);
+    post.reset_history();
+    assert_eq!(render(&mut post)?, 0);
+
+    let visibility = texture(w::TextureFormat::R32Uint, 9);
+    let view = visibility.create_view(&Default::default());
+    let sparse = |post: &mut PostProcessor, transforms: &[MotionTransform]| -> Result<u8> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        post.encode_with_objects(
+            &queue,
+            &mut encoder,
+            PostInputs {
+                velocity: None,
+                ..inputs
+            },
+            frame,
+            Some(ObjectMotion {
+                visibility: &view,
+                transforms,
+            }),
+        );
+        queue.submit([encoder.finish()]);
+        Ok(read_texel::<4>(&device, &queue, &out, [0, 0])?[0])
+    };
+    post.settings = s;
+    post.reset_history();
+    let rows = [0, 5].map(|row| MotionTransform {
+        row,
+        previous_from_current: Mat4::from_translation(Vec3::new(-8. / 9., 0., 0.)),
+    });
+    write(&visibility, &[0x8000_0006_u32.to_ne_bytes(); 81]);
+    assert_eq!(sparse(&mut post, &rows)?, 0);
+    assert!(sparse(&mut post, &rows)? > 100);
+    write(&visibility, &[3_u32.to_ne_bytes(); 81]);
+    assert_eq!(
+        sparse(&mut post, &rows)?,
+        0,
+        "static gap between moving rows"
+    );
+    write(&visibility, &[6_u32.to_ne_bytes(); 81]);
+    assert_eq!(sparse(&mut post, &[])?, 0, "stopped");
+
+    #[cfg(feature = "motion-vectors")]
+    {
+        post.settings = PostSettings::linear();
+        sparse(&mut post, &[])?;
+        assert!(post.previous.is_some(), "spatial frame kept camera history");
+        post.settings.temporal.motion_vectors = true;
+        let sample = |post: &PostProcessor| -> Result<[u16; 4]> {
+            let texture = post.motion_vectors().context("motion target")?.texture();
+            let bytes = read_texel::<8>(&device, &queue, texture, [0, 0])?;
+            Ok(std::array::from_fn(|i| {
+                u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+            }))
+        };
+        let object = [MotionTransform {
+            row: 5,
+            previous_from_current: Mat4::from_translation(Vec3::new(-0.5, 0.25, 0.)),
+        }];
+        sparse(&mut post, &object)?;
+        assert_eq!(sample(&post)?, [0; 4], "no poses after spatial-only frame");
+        sparse(&mut post, &object)?;
+        let [x, y, z, w] = sample(&post)?;
+        // Metal can truncate the interpolated UV difference to the next lower half.
+        assert!(x.abs_diff(0x3400) <= 1 && y.abs_diff(0x3000) <= 1);
+        assert_eq!(w, 0x3c00);
+        assert!(z.abs_diff(0x3804) <= 1);
+        sparse(&mut post, &[])?;
+        let [x, y, _, w] = sample(&post)?;
+        assert_eq!([x & 0x7fff, y & 0x7fff, w], [0, 0, 0x3c00]);
+        // Orthographic camera motion alone; changing jitter adds no velocity.
+        for (step, expected) in [0, 0x3400, 0].into_iter().enumerate() {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let camera = PostFrame {
+                view: Mat4::from_translation(Vec3::X * if step == 0 { 0. } else { 0.5 }),
+                jitter_uv: JITTER[step] / 9.,
+                ..Default::default()
+            };
+            post.encode(
+                &queue,
+                &mut encoder,
+                PostInputs {
+                    velocity: None,
+                    ..inputs
+                },
+                camera,
+            );
+            queue.submit([encoder.finish()]);
+            let [x, y, _, w] = sample(&post)?;
+            assert!((x & 0x7fff).abs_diff(expected) <= 1);
+            assert_eq!([y & 0x7fff, w], [0, if step == 0 { 0 } else { 0x3c00 }]);
+        }
+        #[cfg(feature = "taa")]
+        {
+            post.settings.temporal.feedback = 0.9;
+            sparse(&mut post, &object)?;
+            assert_eq!(sample(&post)?, [0; 4], "new TAA history");
+            sparse(&mut post, &object)?;
+            let [x, y, _, w] = sample(&post)?;
+            assert!(x.abs_diff(0x3400) <= 1 && y.abs_diff(0x3000) <= 1);
+            assert_eq!(w, 0x3c00);
+            let targets = post.targets.as_ref().context("missing TAA targets")?;
+            for plan in targets.plans.iter().flatten().flatten() {
+                assert_eq!(plan.steps.len(), 2, "fused resolve and composite");
+            }
+            sparse(
+                &mut post,
+                &[MotionTransform {
+                    row: 5,
+                    previous_from_current: Mat4::ZERO,
+                }],
+            )?;
+            assert_eq!(sample(&post)?, [0; 4], "unmatched object in fused pass");
+        }
+        render(&mut post)?;
+        assert!(post.motion_vectors().is_none(), "external input wins");
+    }
+
+    #[cfg(feature = "taa")]
+    {
+        post.settings = PostSettings::linear();
+        post.settings.temporal.feedback = 0.9;
+        post.reset_history();
+        assert_ne!(post.jitter_uv([9, 9]), Vec2::ZERO);
+        pixels.fill([255; 4]);
+        write(&color, &pixels);
+        assert_eq!(sparse(&mut post, &[])?, 255);
+        pixels[0] = [0; 4];
+        write(&color, &pixels);
+        assert!(
+            sparse(&mut post, &[])? > 140,
+            "same-depth history contributes"
+        );
+        #[cfg(feature = "motion-vectors")]
+        {
+            post.settings.temporal.motion_vectors = true;
+        }
+        // Alternate subpixel coverage at an edge. Switching to the dense
+        // field must keep history and suppress the full black/white swing.
+        pixels[1] = [0; 4];
+        let mut last = None;
+        for coverage in [255, 0, 255, 0, 255, 0] {
+            pixels[0] = [coverage; 4];
+            write(&color, &pixels);
+            let resolved = sparse(&mut post, &[])?;
+            if let Some(previous) = last {
+                assert!(resolved.abs_diff(previous) < 128, "unstable coverage");
+            }
+            last = Some(resolved);
+        }
+        write(&depth, &[[64; 4]; 81]);
+        assert_eq!(sparse(&mut post, &[])?, 0, "zero-motion disocclusion");
+        write(&color, &[[255; 4]; 81]);
+        sparse(&mut post, &[])?;
+        write(&color, &pixels);
+        let new_surface = [MotionTransform {
+            row: 5,
+            previous_from_current: Mat4::ZERO,
+        }];
+        assert_eq!(
+            sparse(&mut post, &new_surface)?,
+            0,
+            "new object at same depth"
+        );
+        post.settings.temporal.feedback = 0.;
+        assert_eq!(post.jitter_uv([9, 9]), Vec2::ZERO);
+        sparse(&mut post, &[])?;
+        assert!(post.targets.as_ref().is_some_and(|t| t.history.is_none()));
+    }
+    #[cfg(feature = "temporal-upscaling")]
+    {
+        // The bottom right display pixel lies outside the 9x9 input grid.
+        // Exercise external motion, reconstruction, and depth rejection there.
+        let display = texture(format, 17);
+        let scaled = PostInputs {
+            target: &display.create_view(&Default::default()),
+            ..inputs
+        };
+        let sample = |post: &mut PostProcessor| -> Result<u8> {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            post.encode(&queue, &mut encoder, scaled, frame);
+            queue.submit([encoder.finish()]);
+            Ok(read_texel::<4>(&device, &queue, &display, [16, 16])?[0])
+        };
+        post.settings = PostSettings::linear();
+        post.settings.temporal.feedback = 0.9;
+        write(&motion, &[[0; 4]; 81]);
+        write(&color, &[[255; 4]; 81]);
+        assert_eq!(sample(&mut post)?, 255);
+        pixels.fill([255; 4]);
+        pixels[80] = [0; 4];
+        write(&color, &pixels);
+        assert!(sample(&mut post)? > 120, "scaled history contributes");
+        write(&depth, &[[128; 4]; 81]);
+        assert_eq!(sample(&mut post)?, 0, "scaled disocclusion");
+    }
+    // Meter a bright neutral field with a black bar. Excluding the bottom
+    // quarter of the histogram should recover the neutral target precisely.
+    pixels.fill([128; 4]);
+    pixels[63..].fill([0; 4]);
+    write(&color, &pixels);
+    post.settings = PostSettings::linear();
+    post.settings.exposure.middle_grey = 0.18;
+    post.settings.exposure.percentiles = [0.25, 0.9];
+    let trimmed = render(&mut post)?;
+    assert!(trimmed.abs_diff(46) <= 2, "trimmed: {trimmed}");
+    post.settings.exposure.percentiles = [0., 1.];
+    post.reset_history();
+    assert!(render(&mut post)? > trimmed + 10);
+    post.settings = PostSettings::linear();
+    post.settings.color.white_balance = Vec3::new(0.5, 1., 1.);
+    post.settings.color.gamma = 2.;
+    assert!(render(&mut post)?.abs_diff(128) <= 1);
+    post.settings = PostSettings::linear();
+    post.settings.underwater.amount = 1.;
+    post.settings.underwater.refraction_px = 0.;
+    write(&depth, &[[0; 4]; 81]);
+    assert!(render(&mut post)? < 6, "distant water absorbs red");
+
+    // Normalized bloom scatters the same energy across a uniform field even
+    // on an odd-sized pyramid with the widest horizontal kernel.
+    pixels.fill([64; 4]);
+    write(&color, &pixels);
+    post.settings = PostSettings::linear();
+    post.settings.bloom.strength = 1.;
+    post.settings.bloom.threshold = 0.;
+    post.settings.bloom.knee = 0.;
+    for wide in [0., 1.] {
+        post.settings.bloom.anamorphic = wide;
+        assert!(render(&mut post)?.abs_diff(128) <= 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn streamed_rows_preserve_rigid_motion() -> Result<()> {
+    use vela::lighting::motion::{Change, MotionHistory, classify};
+    let base = [[0.; 4]; 3];
+    for i in 0..3 {
+        for j in 0..4 {
+            let mut next = base;
+            next[i][j] = -0.;
+            assert_eq!(classify(&base, &next), Change::Stationary);
+            next[i][j] = f32::NAN;
+            assert_eq!(
+                classify(&base, &next),
+                if j == 3 {
+                    Change::Translation
+                } else {
+                    Change::Affine
+                }
+            );
+        }
+    }
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
+    let a = scene.add("leaves").at(0., 0., -4.).with(mesh.clone()).id();
+    let b = scene.add("stays").at(1., 0., -4.).with(mesh.clone()).id();
+    let mut list = RenderList::new();
+    let mut history = MotionHistory::default();
+    let frame = PostFrame::default();
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, None);
+    scene.remove(a)?;
+    scene.transform_mut(b)?.position.x = 1.5;
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, Some(frame));
+    assert_eq!(history.transforms.len(), 1);
+    assert_eq!(
+        history.transforms[0].previous_from_current,
+        Mat4::from_translation(-0.5 * Vec3::X)
+    );
+    scene.add("new generation").at(0., 0., -4.).with(mesh);
+    scene.transform_mut(b)?.position.x = 2.;
+    list.capture(&mut scene, camera, 32, 32)?;
+    history.capture(&scene, &list.table, frame, Some(frame));
+    assert_eq!(history.transforms.len(), 2);
+    // Slot-ordered compaction puts the new generation before the survivor.
+    assert_eq!(history.poses[1].object, b);
+    assert_eq!(history.transforms[0].previous_from_current, Mat4::ZERO);
+    assert_eq!(
+        history.transforms[1].previous_from_current,
+        Mat4::from_translation(-0.5 * Vec3::X)
+    );
+    Ok(())
+}
+
+#[test]
+fn daylight_and_channel_mixing() {
+    let grade = PostSettings::linear().color;
+    let d65 = grade.with_daylight(6504., 0.);
+    assert!((d65.mixer * Vec3::ONE).abs_diff_eq(Vec3::ONE, 0.002));
+    let warm = grade.with_daylight(4000., 0.).mixer * Vec3::ONE;
+    assert!(warm.z > warm.y && warm.y > warm.x);
+    let mut mono = grade;
+    mono.saturation = 0.;
+    let [r, g, b] = mono.rows();
+    assert_eq!(r, g);
+    assert_eq!(r, b);
+    assert_eq!(r, [0.2126, 0.7152, 0.0722, 0.]);
+}
+
+#[cfg(feature = "dynamic-resolution")]
+#[test]
+fn resolution_budget_feedback() {
+    let mut timings = [10.; 16];
+    timings[3] = 100.;
+    timings[10] = 1.;
+    assert_eq!(trimmed_ms(&timings), trimmed_scalar(&timings));
+    assert_eq!(trimmed_ms(&timings), 10.);
+    let budget = DynamicResolution {
+        target_ms: 10.,
+        min_scale: 0.6,
+        max_scale: 0.9,
+    };
+    let mut controller = ResolutionController::default();
+    let display = [1919, 1079];
+    assert_eq!(controller.update(display, budget, None), 0.9);
+    for sample in [f32::NAN, -2., f32::INFINITY, 0.] {
+        controller.update(display, budget, Some(sample));
+    }
+    assert_eq!(controller.count, 0);
+    for ms in timings {
+        controller.update(display, budget, Some(ms));
+    }
+    assert_eq!(controller.scale, 0.9);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(25.));
+    }
+    assert_eq!(controller.scale, 0.6);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(10.1));
+    }
+    assert_eq!(controller.scale, 0.6);
+    for _ in 0..16 {
+        controller.update(display, budget, Some(6.));
+    }
+    assert!(controller.scale > 0.6 && controller.scale < 0.7);
+    assert_eq!(controller.update([1, 1], budget, None), 0.9);
+    // A 4.1% overrun at 5/8 scale used to round straight back to 5/8.
+    controller.scale = 0.625;
+    for _ in 0..16 {
+        controller.update([1, 1], budget, Some(10.41));
+    }
+    assert_eq!(controller.scale, budget.min_scale);
+    let narrow = DynamicResolution {
+        min_scale: 0.5,
+        max_scale: 0.64,
+        ..budget
+    };
+    controller.update(display, narrow, None);
+    for _ in 0..32 {
+        controller.update(display, narrow, Some(10.41));
+    }
+    assert_eq!(controller.scale, 0.59375);
+    assert_eq!(scaled_extent([1, 1], 0.5), [1, 1]);
+    assert_eq!(scaled_extent(display, f32::NAN), display);
+}
+
+#[cfg(all(feature = "transmission", feature = "motion-vectors", feature = "taa"))]
+#[test]
+fn temporal_lens_pixels_follow_the_front_surface() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let (mut pipe, target) = motion_target(&device, &queue);
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+
+    let plane = scene
+        .add("moving background")
+        .at(0., 0., -5.)
+        .with(Mesh::new(
+            Geometry::plane_geometry(6., 6.)?,
+            Material::glow(Vec3::ONE),
+        ))
+        .id();
+    let other = scene
+        .add("culled before second frame")
+        .at(-1.75, 0., -2.)
+        .with(Dielectric::default())
+        .id();
+    let lens = scene
+        .add("lens")
+        .at(0., 0., -2.)
+        .with(Dielectric::default())
+        .id();
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    scene.transform_mut(other)?.position.x = -20.;
+    // Read the actual RGBA16F motion image inside and outside the silhouette.
+    // A 0.25 world-space move in a four-unit view is 0x2c00 in binary16.
+    for (background, glass, eye, inside, outside) in [
+        (0.25, 0., 0., 0, 0x2c00),
+        (0.25, 0.25, 0., 0x2c00, 0),
+        (0.25, 0.25, 0.25, 0xac00, 0xac00),
+    ] {
+        scene.transform_mut(plane)?.position.x = background;
+        scene.transform_mut(lens)?.position.x = glass;
+        scene.transform_mut(camera)?.position.x = eye;
+        pipe.render(&queue, &mut scene, camera, &target)?;
+        let texture = pipe
+            .post
+            .as_ref()
+            .and_then(PostProcessor::motion_vectors)
+            .context("lens motion")?
+            .texture();
+        for (x, expected) in [(32, inside), (55, outside)] {
+            let bytes = read_texel::<8>(&device, &queue, texture, [x, 32])?;
+            let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert!(
+                half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
+                "x {x}: {half:#x} vs {expected:#x}"
+            );
+        }
+    }
+    Ok(())
+}

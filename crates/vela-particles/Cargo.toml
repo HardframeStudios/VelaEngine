@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [dependencies]
 wgpu = "30.0.2"
 bytemuck = "1.25.2"

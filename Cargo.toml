@@ -16,6 +16,10 @@ description = "Vector Engine for Live Agents — a scene and simulation core wit
 publish = false
 include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [features]
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
@@ -231,3 +235,7 @@ debug = 1
 
 [profile.dev.build-override]
 debug = 0
+
+# Nobody steps through third-party code; its line tables only slow the linker.
+[profile.dev.package."*"]
+debug = false

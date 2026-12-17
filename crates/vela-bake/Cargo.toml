@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
+[[bin]]
+name = "vela-bake"
+path = "src/main.rs"
+test = false
+
 [features]
 profile-astc = ["png"]
 profile-etc2 = ["png"]

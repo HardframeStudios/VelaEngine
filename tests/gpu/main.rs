@@ -1,0 +1,20 @@
+//! Every test of the GPU path. One binary, because each one links the engine, wgpu and naga.
+pub mod advanced_lighting;
+pub mod animation_gpu;
+pub mod dag_residency;
+pub mod fog_gpu_intervals;
+pub mod light_grid;
+pub mod optics;
+pub mod particles;
+pub mod post;
+pub mod renderer;
+pub mod shader_backends;
+pub mod shaders;
+pub mod shadow_projection;
+pub mod ssr;
+pub mod volumetrics;
+
+/// Device setup and read-back.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+#[path = "../shared/gpu.rs"]
+pub mod support;

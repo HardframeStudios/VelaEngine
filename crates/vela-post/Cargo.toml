@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Temporal HDR, photographic optics and GPU post-processing for Vela"
 
+[lib]
+# Tests live in tests/. Without this every `cargo test` compiles the crate twice.
+test = false
+
 [features]
 default = []
 taa = ["gpu"]

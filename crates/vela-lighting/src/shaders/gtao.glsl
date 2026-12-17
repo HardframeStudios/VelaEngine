@@ -181,59 +181,76 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 4) uniform texture2D raw_gtao;
 
+// One invocation filters the block of pixels around one traced sample. All of
+// them read the same 3x3 samples, and neighbouring blocks share most of those.
+const int TILE = 10;
+shared vec4 tile_geometry[100]; // normal, view depth (negative = no surface)
+shared vec4 tile_trace[100];
+
 void main() {
-    uvec3 gid = gl_GlobalInvocationID;
     ivec2 full_size = ivec2(int(u.viewport.x), int(u.viewport.y));
-    ivec2 center_px = ivec2(gid.xy);
-    if (center_px.x >= full_size.x || center_px.y >= full_size.y) {
-        return;
-    }
-    float center_z = texelFetch(depth_tex, center_px, 0).r;
-    if (center_z <= 0.0) {
-        imageStore(out_tex, center_px, vec4(0.5, 1.0, 0.5, 1.0));
-        return;
-    }
     ivec2 raw_size = ivec2(int(u.viewport.z), int(u.viewport.w));
     int ds = max(int(u.counts.z), 1);
     bool is_ortho = u.tuning.w > 0.5;
-    float center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
-    vec3 center_n = unpack_oct_normal(texelFetch(vis_tex, center_px, 0).y);
-    float depth_scale = 1.44269504 / max(center_d * 0.06, 0.03);
-    ivec2 base_p = clamp(center_px / ds, ivec2(0), raw_size - ivec2(1));
-    float inv_sigma2 = 0.72134752 / max(float(ds) * float(ds) * 2.25, 1.0);
-
-    vec3 sum_bn = vec3(0.0);
-    float sum_ao = 0.0;
-    float w_sum = 0.0;
-
-    for (int dy = -1; dy <= 1; dy = dy + 1) {
-        for (int dx = -1; dx <= 1; dx = dx + 1) {
-            ivec2 p = clamp(base_p + ivec2(dx, dy), ivec2(0), raw_size - ivec2(1));
-            ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
-            float sz = texelFetch(depth_tex, fpx, 0).r;
-            if (sz <= 0.0) {
-                continue;
-            }
-            float sd = view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho);
-            vec3 sn = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
-            float nd = max(dot(center_n, sn), 0.0);
-            float nd2 = nd * nd;
-            float nd4 = nd2 * nd2;
-            float w_n = nd4 * nd4;
-            vec2 dxy = vec2(fpx - center_px);
-            // Depth and distance falloff share one exponential.
-            float w = w_n * exp2(-(abs(sd - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
-            vec4 raw_sample = texelFetch(raw_gtao, p, 0);
-            sum_bn = sum_bn + (raw_sample.rgb * 2.0 - vec3(1.0)) * w;
-            sum_ao = sum_ao + raw_sample.a * w;
-            w_sum = w_sum + w;
-        }
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    for (int i = int(gl_LocalInvocationIndex); i < TILE * TILE; i = i + 64) {
+        ivec2 p = clamp(corner + ivec2(i % TILE, i / TILE), ivec2(0), raw_size - ivec2(1));
+        ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
+        float sz = texelFetch(depth_tex, fpx, 0).r;
+        float sd = (sz > 0.0) ? view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho) : -1.0;
+        tile_geometry[i] = vec4(unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y), sd);
+        tile_trace[i] = texelFetch(raw_gtao, p, 0);
     }
+    barrier();
 
-    bool valid = w_sum > 1e-4;
-    float final_ao = valid ? clamp(sum_ao / max(w_sum, 1e-4), 0.04, 1.0) : 1.0;
-    float bn_len = length(sum_bn);
-    vec3 final_bn = (valid && bn_len > 1e-4) ? (sum_bn / max(bn_len, 1e-5)) : center_n;
-    imageStore(out_tex, center_px, vec4(final_bn * 0.5 + vec3(0.5), final_ao));
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    float inv_sigma2 = 0.72134752 / max(float(ds) * float(ds) * 2.25, 1.0);
+    for (int k = 0; k < ds * ds; k = k + 1) {
+        ivec2 center_px = block * ds + ivec2(k % ds, k / ds);
+        if (center_px.x >= full_size.x || center_px.y >= full_size.y) {
+            continue;
+        }
+        float center_z = texelFetch(depth_tex, center_px, 0).r;
+        if (center_z <= 0.0) {
+            imageStore(out_tex, center_px, vec4(0.5, 1.0, 0.5, 1.0));
+            continue;
+        }
+        float center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
+        vec3 center_n = unpack_oct_normal(texelFetch(vis_tex, center_px, 0).y);
+        float depth_scale = 1.44269504 / max(center_d * 0.06, 0.03);
+
+        vec3 sum_bn = vec3(0.0);
+        float sum_ao = 0.0;
+        float w_sum = 0.0;
+        for (int dy = 0; dy < 3; dy = dy + 1) {
+            for (int dx = 0; dx < 3; dx = dx + 1) {
+                int i = (local.y + dy) * TILE + local.x + dx;
+                vec4 geometry = tile_geometry[i];
+                if (geometry.w < 0.0) {
+                    continue;
+                }
+                ivec2 p = clamp(block + ivec2(dx, dy) - ivec2(1), ivec2(0), raw_size - ivec2(1));
+                ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
+                float nd = max(dot(center_n, geometry.xyz), 0.0);
+                float nd2 = nd * nd;
+                float nd4 = nd2 * nd2;
+                float w_n = nd4 * nd4;
+                vec2 dxy = vec2(fpx - center_px);
+                // Depth and distance falloff share one exponential.
+                float w = w_n * exp2(-(abs(geometry.w - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
+                vec4 raw_sample = tile_trace[i];
+                sum_bn = sum_bn + (raw_sample.rgb * 2.0 - vec3(1.0)) * w;
+                sum_ao = sum_ao + raw_sample.a * w;
+                w_sum = w_sum + w;
+            }
+        }
+
+        bool valid = w_sum > 1e-4;
+        float final_ao = valid ? clamp(sum_ao / max(w_sum, 1e-4), 0.04, 1.0) : 1.0;
+        float bn_len = length(sum_bn);
+        vec3 final_bn = (valid && bn_len > 1e-4) ? (sum_bn / max(bn_len, 1e-5)) : center_n;
+        imageStore(out_tex, center_px, vec4(final_bn * 0.5 + vec3(0.5), final_ao));
+    }
 }
 #endif

@@ -637,9 +637,15 @@ impl LitRenderer {
         if self.gtao_spatial_filter {
             pass.set_pipeline(&self.gtao_filter_pipeline);
             pass.set_bind_group(0, &self.gtao_filter_bg, &[]);
+            // A group covers 8x8 traced samples, not 8x8 pixels.
+            let pixels = 8 * self
+                .screen
+                .width
+                .div_ceil(self.screen.gtao_width.max(1))
+                .max(1);
             pass.dispatch_workgroups(
-                self.screen.width.div_ceil(8),
-                self.screen.height.div_ceil(8),
+                self.screen.width.div_ceil(pixels),
+                self.screen.height.div_ceil(pixels),
                 1,
             );
         }

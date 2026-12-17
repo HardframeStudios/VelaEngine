@@ -256,6 +256,54 @@ fn instance_upload_bytes_when_only_the_camera_moves() -> Result<()> {
     Ok(())
 }
 
+/// Two cameras on one shared GPU scene, each renderer keeping its own view.
+#[test]
+fn shared_scene_two_renderers_upload() -> Result<()> {
+    let g = open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let shared = gpu::GpuScene::shared(&g.device);
+    let mut scene = Scene::new();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    for i in 0..100_000u32 {
+        scene
+            .add("o")
+            .at((i % 300) as f32 * 2., 0., (i / 300) as f32 * -2.)
+            .with(Mesh::new(cube.clone(), 0x808080));
+    }
+    let cams = [0., 100.].map(|x| scene.add("cam").at(x, 5., 10.).with(Camera::default()).id());
+    let mut two = [
+        gpu::Renderer::with_gpu_scene(&g.device, format, 1, shared.clone()),
+        gpu::Renderer::with_gpu_scene(&g.device, format, 1, shared),
+    ];
+    let texture = g.device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    for frame in 0..4 {
+        let mut bytes = Vec::with_capacity(2);
+        for (r, cam) in two.iter_mut().zip(cams) {
+            r.render(&g.queue, &mut scene, cam, &view)?;
+            bytes.push(r.uploaded_bytes);
+        }
+        println!(
+            "shared GpuScene, nothing moves, frame {frame}: bytes uploaded by each renderer {bytes:?}"
+        );
+        g.device.poll(w::PollType::wait_indefinitely())?;
+    }
+    Ok(())
+}
+
 /// The same lit scene on both back ends: how many pixels differ and by how much.
 #[test]
 fn software_vs_gpu_image_difference() -> Result<()> {

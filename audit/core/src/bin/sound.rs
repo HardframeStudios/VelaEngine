@@ -16,7 +16,14 @@ use vela::{
 /// `ray_boxes_x4` is a safe fn whose bound is only in the doc comment.
 fn raybox() {
     let s = vec![1.0f32; 4];
-    let boxes = Boxes { cx: &s, cy: &s, cz: &s, hx: &s, hy: &s, hz: &s };
+    let boxes = Boxes {
+        cx: &s,
+        cy: &s,
+        cz: &s,
+        hx: &s,
+        hy: &s,
+        hz: &s,
+    };
     let m = ray_boxes_x4(Vec3::ZERO, [1.; 3], 1., boxes, 4);
     println!("raybox: read floats 4..8 of six 4-float slices, mask {m}");
 }
@@ -25,7 +32,10 @@ fn raybox() {
 /// indexing paths would panic, the SIMD path reads out of bounds.
 fn geometry() -> Res {
     let g = Geometry::box_geometry(1., 1., 1.)?;
-    let clusters = Clusters { ranges: vec![[0, 36]; 8], ..Default::default() };
+    let clusters = Clusters {
+        ranges: vec![[0, 36]; 8],
+        ..Default::default()
+    };
     let g = Geometry(Arc::new(Data {
         vertices: g.0.vertices.clone(),
         indices: g.0.indices.clone(),

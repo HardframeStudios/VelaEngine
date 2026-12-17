@@ -7,9 +7,9 @@
 | GPU / Backend | Apple M3 (Metal) |
 | CPU / OS | Apple M3 (8 cores, `aarch64-macos`) |
 | SIMD Kernel | `NEON x4` |
-| Resolution | `1440x810` headless offscreen |
+| Resolution | Per workload (headless offscreen) |
 
-## Animation + lit TAA (12 joints, 4753 vertices)
+## Animation + lit TAA (12 joints, 4753 vertices, 960x540)
 
 | CPU workload | ns / update |
 | --- | ---: |
@@ -19,7 +19,7 @@
 
 GPU skinning + render (wall, 120 frames): 0.662 ms/frame
 
-## Luna — Soviet lunar EVA
+## Luna — Soviet lunar EVA (1440x810)
 
 120 frames, 768 GPU particles: 2.475 ms/frame. Spatial queries against 4096 boxes.
 

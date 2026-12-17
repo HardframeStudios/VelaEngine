@@ -567,12 +567,16 @@ pub fn render_markdown(root: &Value) -> String {
     let arch = hw.get("arch").and_then(Value::as_str).unwrap_or("unknown");
     let os = hw.get("os").and_then(Value::as_str).unwrap_or("unknown");
     let simd = hw.get("simd").and_then(Value::as_str).unwrap_or("unknown");
-    let res = hw
-        .get("resolution")
-        .and_then(Value::as_array)
-        .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
-        .unwrap_or((1280, 720));
+    let resolution = |section: &Value| {
+        section
+            .get("resolution")
+            .or_else(|| hw.get("resolution"))
+            .and_then(Value::as_array)
+            .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
+            .unwrap_or((1280, 720))
+    };
 
+    let res = resolution(hw);
     let _ = writeln!(out, "# Vela Benchmark Results ({date} · `{commit}`)\n");
     let _ = writeln!(out, "| Field | Value |");
     let _ = writeln!(out, "| --- | --- |");
@@ -585,11 +589,18 @@ pub fn render_markdown(root: &Value) -> String {
     let _ = writeln!(out, "| GPU / Backend | {adapter} ({backend}) |");
     let _ = writeln!(out, "| CPU / OS | {cpu} ({cores} cores, `{arch}-{os}`) |");
     let _ = writeln!(out, "| SIMD Kernel | `{simd}` |");
-    let _ = writeln!(
-        out,
-        "| Resolution | `{}x{}` headless offscreen |",
-        res.0, res.1
-    );
+    if root
+        .as_object()
+        .is_some_and(|sections| sections.values().any(|v| resolution(v) != res))
+    {
+        let _ = writeln!(out, "| Resolution | Per workload (headless offscreen) |");
+    } else {
+        let _ = writeln!(
+            out,
+            "| Resolution | `{}x{}` headless offscreen |",
+            res.0, res.1
+        );
+    }
 
     if let Some(rows) = root["shaders"]["rows"].as_array() {
         let section = &root["shaders"];
@@ -617,9 +628,10 @@ pub fn render_markdown(root: &Value) -> String {
         let Some(animation) = root.get(key) else {
             continue;
         };
+        let (width, height) = resolution(animation);
         let _ = writeln!(
             out,
-            "\n## {label} ({} joints, {} vertices)\n",
+            "\n## {label} ({} joints, {} vertices, {width}x{height})\n",
             animation["joints"], animation["vertices"]
         );
         let _ = writeln!(out, "| CPU workload | ns / update |\n| --- | ---: |");
@@ -638,9 +650,10 @@ pub fn render_markdown(root: &Value) -> String {
         );
     }
     if let Some(r) = root.get("luna") {
+        let (width, height) = resolution(r);
         let _ = writeln!(
             out,
-            "\n## Luna — Soviet lunar EVA\n\n{} frames, {} GPU particles: {} ms/frame. Spatial queries against {} boxes.\n",
+            "\n## Luna — Soviet lunar EVA ({width}x{height})\n\n{} frames, {} GPU particles: {} ms/frame. Spatial queries against {} boxes.\n",
             r["frames"],
             r["particles"],
             opt_f(r.get("wall_ms"), 3),

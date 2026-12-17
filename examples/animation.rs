@@ -486,7 +486,7 @@ pub fn main() -> Result<()> {
             info: &adapter.get_info(),
             resolution: SIZE,
             key: if taa { "animation_taa" } else { "animation" },
-            payload: json!({"frames":frames,"wall_ms":wall_ms,"full_ns":full,"lod_ns":lod,"hidden_ns":hidden,"joints":joints,"vertices":n}),
+            payload: json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"full_ns":full,"lod_ns":lod,"hidden_ns":hidden,"joints":joints,"vertices":n}),
             explicit_path: None,
             save_auto: save,
         })?;

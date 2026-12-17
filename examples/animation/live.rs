@@ -477,7 +477,7 @@ pub fn run() -> Result<()> {
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
     if demo.opts.benchmark {
         let [scalar, simd, linear, bvh, ray, sweep] = measure();
-        let payload = json!({"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep});
+        let payload = json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep});
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {

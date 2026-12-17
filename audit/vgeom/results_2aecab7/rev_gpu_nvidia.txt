@@ -1,0 +1,47 @@
+
+running 3 tests
+test ga_budget_truncation ... adapter NVIDIA GeForce RTX 4060 Ti (Vulkan)
+mesh 2000000 tris, 15625 leaf clusters
+1920x1080, 4x4 tiles x 1 storeys, occlusion true, lod 1 px: 0 of 2073600 pixels differ, background 0 -> 0
+    reserve true: cut bound 42372 clusters / 4509836 tris, capacity 65536 clusters / 5592405 tris, stats 13780 candidates 13780 early
+    reserve false: cut bound 42372 clusters / 4509836 tris, capacity 65536 clusters / 2796202 tris, stats 13780 candidates 13780 early
+3840x2160, 4x4 tiles x 1 storeys, occlusion true, lod 1 px: 0 of 8294400 pixels differ, background 0 -> 0
+    reserve true: cut bound 68340 clusters / 7024996 tris, capacity 131072 clusters / 11184810 tris, stats 22894 candidates 22894 early
+    reserve false: cut bound 68340 clusters / 7024996 tris, capacity 65536 clusters / 2796202 tris, stats 22894 candidates 22894 early
+1920x1080, 4x4 tiles x 6 storeys, occlusion true, lod 1 px: 1057290 of 2073600 pixels differ, background 0 -> 0
+    reserve true: cut bound 212052 clusters / 22930556 tris, capacity 262144 clusters / 44739242 tris, stats 82118 candidates 41180 early
+    reserve false: cut bound 212052 clusters / 22930556 tris, capacity 65536 clusters / 2796202 tris, stats 82118 candidates 67165 early
+1920x1080, 4x4 tiles x 6 storeys, occlusion false, lod 1 px: 995086 of 2073600 pixels differ, background 0 -> 0
+    reserve true: cut bound 212052 clusters / 22930556 tris, capacity 262144 clusters / 44739242 tris, stats 0 candidates 0 early
+    reserve false: cut bound 212052 clusters / 22930556 tris, capacity 65536 clusters / 2796202 tris, stats 0 candidates 0 early
+3840x2160, 4x4 tiles x 2 storeys, occlusion false, lod 1 px: 2479722 of 8294400 pixels differ, background 0 -> 0
+    reserve true: cut bound 136680 clusters / 14049992 tris, capacity 262144 clusters / 22369621 tris, stats 0 candidates 0 early
+    reserve false: cut bound 136680 clusters / 14049992 tris, capacity 65536 clusters / 2796202 tris, stats 0 candidates 0 early
+3840x2160, 4x4 tiles x 4 storeys, occlusion true, lod 1 px: 4994406 of 8294400 pixels differ, background 0 -> 0
+    reserve true: cut bound 271116 clusters / 27880860 tris, capacity 524288 clusters / 44739242 tris, stats 91639 candidates 60813 early
+    reserve false: cut bound 271116 clusters / 27880860 tris, capacity 65536 clusters / 2796202 tris, stats 91639 candidates 86779 early
+3840x2160, 4x4 tiles x 4 storeys, occlusion false, lod 1 px: 4591116 of 8294400 pixels differ, background 0 -> 0
+    reserve true: cut bound 271116 clusters / 27880860 tris, capacity 524288 clusters / 44739242 tris, stats 0 candidates 0 early
+    reserve false: cut bound 271116 clusters / 27880860 tris, capacity 65536 clusters / 2796202 tris, stats 0 candidates 0 early
+ok
+test gc_pool_limit ... adapter NVIDIA GeForce RTX 4060 Ti (Vulkan)
+binding limit 4096 KiB; DAG 879 groups: meta 327 KiB, vertex words 7107 KiB, triangles 3147 KiB
+frame 0: resident 1/879 groups, requested 0, overflow slabs 0, cluster slots used 1 live 1 leaked 0, pinned invariant true
+frame 5: resident 426/879 groups, requested 520, overflow slabs 0, cluster slots used 3580 live 3580 leaked 0, pinned invariant true
+frame 10: resident 504/879 groups, requested 349, overflow slabs 1745, cluster slots used 17352 live 4137 leaked 13215, pinned invariant true
+frame 20: resident 504/879 groups, requested 1, overflow slabs 3147, cluster slots used 27966 live 4137 leaked 23829, pinned invariant true
+frame 40: resident 504/879 groups, requested 1, overflow slabs 3167, cluster slots used 28106 live 4137 leaked 23969, pinned invariant true
+frame 80: resident 504/879 groups, requested 1, overflow slabs 3207, cluster slots used 28386 live 4137 leaked 24249, pinned invariant true
+frame 150: resident 504/879 groups, requested 1, overflow slabs 3277, cluster slots used 28876 live 4137 leaked 24739, pinned invariant true
+frame 300: resident 504/879 groups, requested 1, overflow slabs 3427, cluster slots used 29926 live 4137 leaked 25789, pinned invariant true
+immediate retry 0: 4200140 bytes exceed GPU buffer limit 4194304, hierarchy vec4s 1870, cluster slots 4154, slabs 1
+immediate retry 1: 4197120 bytes exceed GPU buffer limit 4194304, hierarchy vec4s 3740, cluster slots 4160, slabs 2
+immediate retry 2: 4194808 bytes exceed GPU buffer limit 4194304, hierarchy vec4s 5610, cluster slots 4161, slabs 3
+immediate retry 3: 4194808 bytes exceed GPU buffer limit 4194304, hierarchy vec4s 7480, cluster slots 4162, slabs 4
+ok
+test gd_resident_bytes ... adapter NVIDIA GeForce RTX 4060 Ti (Vulkan)
+4500000 tris: base vertices 0 indices 0; DAG payload 93.80 MiB
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 12.52s
+

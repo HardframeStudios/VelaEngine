@@ -180,3 +180,7 @@ path = "audit/vgeom/gpu_model.rs"
 [[test]]
 name = "audit_vgeom_rev"
 path = "audit/vgeom/rev_new.rs"
+
+[[test]]
+name = "audit_vgeom_rev_gpu"
+path = "audit/vgeom/rev_gpu.rs"

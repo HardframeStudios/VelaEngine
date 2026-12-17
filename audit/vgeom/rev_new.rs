@@ -134,7 +134,8 @@ fn raw_mesh(path: &std::path::Path) -> Result<(Geometry, Vec<[f32; 2]>)> {
     Ok((Geometry::new(v, i)?, uv))
 }
 
-/// Undirected edge -> the one opposite corner seen so far, or `None` for more than one.
+/// Undirected edge -> the one opposite corner seen so far, or `None` once a second face uses
+/// it: another corner, or the reversed twin of a piece collapsed flat.
 type EdgeOpp = std::collections::HashMap<(BitPos, BitPos), Option<BitPos>>;
 
 fn add_edges(m: &mut EdgeOpp, p: [Vec3; 3]) {
@@ -145,7 +146,7 @@ fn add_edges(m: &mut EdgeOpp, p: [Vec3; 3]) {
     for e in 0..3 {
         let (a, b, c) = (p[e], p[(e + 1) % 3], p[(e + 2) % 3]);
         m.entry((a.min(b), a.max(b)))
-            .and_modify(|o| *o = o.filter(|&q| q == c))
+            .and_modify(|o| *o = None)
             .or_insert(Some(c));
     }
 }
@@ -615,4 +616,97 @@ fn classify(ws: &vela::dag::SimplifyWorkspace, why: &mut [usize; 6]) {
         };
         why[k] += 1;
     }
+}
+
+/// Texture shift a simplified level shows, against the geometric error it claims. A cluster is
+/// drawn once the error of the group that made it projects to one pixel, so a shift of `k` times
+/// that error is `k` pixels of texture swim at the switch.
+#[cfg(feature = "textured-geometry")]
+#[test]
+fn af_uv_error() -> Result<()> {
+    use vela::dag::DagBuildConfig;
+    let warp = |x: f32, k: f32, a: f32| x + a * (std::f32::consts::TAU * k * x).sin();
+    let plane = |f: &dyn Fn(f32, f32) -> [f32; 2]| -> Result<Geometry> {
+        let g = grid(128, |x, y| Vec3::new(x * 10.0, 0.0, y * 10.0))?;
+        let uv = g.vertices().iter().map(|v| f(v.position[0] / 10.0, v.position[2] / 10.0)).collect();
+        Ok(g.with_uvs(uv)?)
+    };
+    let mut todo: Vec<(String, Geometry)> = Vec::with_capacity(8);
+    todo.push(("flat plane, linear uv".into(), plane(&|x, y| [x, y])?));
+    todo.push(("flat plane, uv bent by 2%".into(), plane(&|x, y| [0.02 + 0.95 * warp(x, 4.0, 0.02), y])?));
+    let s = Geometry::sphere_geometry(2.5, 96, 64)?;
+    let uv = s.vertices().iter().map(|v| {
+        let p = Vec3::from(v.position) / 2.5;
+        [p.z.atan2(p.x) / std::f32::consts::TAU + 0.5, p.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI]
+    }).collect();
+    todo.push(("sphere, lat-long uv".into(), s.with_uvs(uv)?));
+    if let Ok(dir) = std::env::var("AUDIT_RAW_DIR") {
+        for n in ["akm_view", "ref_cc0_akm54"] {
+            let p = std::path::Path::new(&dir).join(format!("{n}.raw"));
+            if p.exists() {
+                let (g, uv) = raw_mesh(&p)?;
+                todo.push((n.into(), g.with_uvs(uv)?));
+            }
+        }
+    }
+    for (name, geo) in todo {
+        let src_uv = geo.uvs().context("uv")?;
+        let tris: Vec<([Vec3; 3], [[f32; 2]; 3], f32)> = geo
+            .indices()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter_map(|t| {
+                let p = t.map(|i| Vec3::from(geo.vertices()[i as usize].position));
+                let u = t.map(|i| src_uv[i as usize]);
+                let wa = (p[1] - p[0]).cross(p[2] - p[0]).length();
+                let ua = ((u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[2][0] - u[0][0]) * (u[1][1] - u[0][1])).abs();
+                (wa > 0.0 && ua > 0.0).then(|| (p, u, (wa / ua).sqrt()))
+            })
+            .collect();
+        let vg = geo.virtualized_with(DagBuildConfig::default())?;
+        let dag = vg.dag().context("dag")?;
+        for level in 1..=dag.max_lod {
+            let (mut ratio, mut shift, mut err) = (Vec::new(), 0.0f32, 0.0f32);
+            for (ci, c) in dag.clusters.iter().enumerate().filter(|(_, c)| c.lod_level == level) {
+                let e = dag.groups[c.generating_group as usize].error;
+                err = err.max(e);
+                let v = dag.decode_cluster_vertices(ci, geo.vertices());
+                let uv: Vec<[f32; 2]> = dag.cluster_uvs(ci).context("cluster uv")?.collect();
+                for &t in &dag.local_tris[c.tri_offset as usize..][..usize::from(c.tri_count)] {
+                    let k = [t & 511, t >> 9 & 511, t >> 18 & 511].map(|i| i as usize);
+                    let p = k.map(|i| Vec3::from(v[i].position));
+                    for b in [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.34, 0.33, 0.33]] {
+                        let q = p[0] * b[0] + p[1] * b[1] + p[2] * b[2];
+                        let u = [0, 1].map(|a| uv[k[0]][a] * b[0] + uv[k[1]][a] * b[1] + uv[k[2]][a] * b[2]);
+                        // The smallest shift to any source face within the claimed error: charts may overlap.
+                        let mut best = f32::INFINITY;
+                        for (tp, tu, density) in &tris {
+                            let (c, l) = closest_point_on_triangle(q, tp[0], tp[1], tp[2]);
+                            if c.distance(q) > e * 1.01 + 1e-5 {
+                                continue;
+                            }
+                            let l: [f32; 3] = l.into();
+                            let s = [0, 1].map(|a| tu[0][a] * l[0] + tu[1][a] * l[1] + tu[2][a] * l[2] - u[a]);
+                            best = best.min(s[0].hypot(s[1]) * density);
+                        }
+                        if best.is_finite() {
+                            shift = shift.max(best);
+                            ratio.push(f64::from(best / e));
+                        }
+                    }
+                }
+            }
+            if !ratio.is_empty() {
+                println!(
+                    "{name} L{level}: {} samples, max claimed error {err:.2e}, max texture shift {shift:.2e} (world); shift / error median {:.2} p90 {:.2} max {:.1}",
+                    ratio.len(),
+                    pct(&mut ratio, 0.5),
+                    pct(&mut ratio, 0.9),
+                    pct(&mut ratio, 1.0)
+                );
+            }
+        }
+    }
+    Ok(())
 }

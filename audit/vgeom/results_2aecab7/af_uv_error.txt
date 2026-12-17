@@ -1,0 +1,37 @@
+
+running 1 test
+flat plane, linear uv L1: 37284 samples, max claimed error 1.05e-4, max texture shift 1.07e-4 (world); shift / error median 0.57 p90 0.82 max 1.0
+flat plane, linear uv L2: 14124 samples, max claimed error 3.43e-4, max texture shift 1.05e-4 (world); shift / error median 0.14 p90 0.24 max 0.3
+flat plane, linear uv L3: 5349 samples, max claimed error 9.17e-4, max texture shift 1.01e-4 (world); shift / error median 0.06 p90 0.11 max 0.1
+flat plane, linear uv L4: 2031 samples, max claimed error 1.51e-3, max texture shift 9.20e-5 (world); shift / error median 0.03 p90 0.05 max 0.1
+flat plane, linear uv L5: 1017 samples, max claimed error 2.19e-3, max texture shift 9.55e-5 (world); shift / error median 0.02 p90 0.03 max 0.0
+flat plane, linear uv L6: 510 samples, max claimed error 3.16e-3, max texture shift 8.15e-5 (world); shift / error median 0.01 p90 0.02 max 0.0
+flat plane, linear uv L7: 384 samples, max claimed error 4.28e-3, max texture shift 8.73e-5 (world); shift / error median 0.01 p90 0.01 max 0.0
+flat plane, uv bent by 2% L1: 37284 samples, max claimed error 1.05e-4, max texture shift 7.64e-3 (world); shift / error median 4.24 p90 24.44 max 89.8
+flat plane, uv bent by 2% L2: 14124 samples, max claimed error 3.43e-4, max texture shift 3.26e-2 (world); shift / error median 7.00 p90 25.14 max 112.4
+flat plane, uv bent by 2% L3: 5349 samples, max claimed error 9.54e-4, max texture shift 1.46e-1 (world); shift / error median 9.71 p90 33.34 max 228.8
+flat plane, uv bent by 2% L4: 2031 samples, max claimed error 1.55e-3, max texture shift 1.90e-1 (world); shift / error median 12.58 p90 40.95 max 162.6
+flat plane, uv bent by 2% L5: 1017 samples, max claimed error 2.26e-3, max texture shift 2.50e-1 (world); shift / error median 15.64 p90 40.93 max 110.7
+flat plane, uv bent by 2% L6: 507 samples, max claimed error 3.24e-3, max texture shift 3.40e-1 (world); shift / error median 17.02 p90 48.22 max 105.1
+flat plane, uv bent by 2% L7: 384 samples, max claimed error 4.30e-3, max texture shift 3.40e-1 (world); shift / error median 16.61 p90 44.07 max 79.1
+sphere, lat-long uv L1: 13740 samples, max claimed error 1.01e-2, max texture shift 3.63e0 (world); shift / error median 0.21 p90 1.58 max 1588.3
+sphere, lat-long uv L2: 5202 samples, max claimed error 4.80e-2, max texture shift 5.33e0 (world); shift / error median 0.25 p90 0.98 max 212.2
+sphere, lat-long uv L3: 1974 samples, max claimed error 7.41e-2, max texture shift 3.61e0 (world); shift / error median 0.18 p90 0.53 max 66.8
+sphere, lat-long uv L4: 984 samples, max claimed error 1.16e-1, max texture shift 2.46e0 (world); shift / error median 0.17 p90 0.47 max 21.3
+sphere, lat-long uv L5: 492 samples, max claimed error 1.93e-1, max texture shift 5.34e0 (world); shift / error median 0.15 p90 0.48 max 27.7
+sphere, lat-long uv L6: 384 samples, max claimed error 2.83e-1, max texture shift 1.59e0 (world); shift / error median 0.10 p90 0.29 max 5.6
+akm_view L1: 19242 samples, max claimed error 4.16e-2, max texture shift 5.46e-1 (world); shift / error median 0.09 p90 0.62 max 231.2
+akm_view L2: 7449 samples, max claimed error 2.12e-1, max texture shift 3.37e-1 (world); shift / error median 0.01 p90 0.12 max 15.7
+akm_view L3: 3012 samples, max claimed error 2.40e-1, max texture shift 2.80e-2 (world); shift / error median 0.00 p90 0.01 max 0.1
+akm_view L4: 1305 samples, max claimed error 3.24e-1, max texture shift 1.18e-2 (world); shift / error median 0.00 p90 0.01 max 0.0
+akm_view L5: 639 samples, max claimed error 6.52e-1, max texture shift 5.63e-3 (world); shift / error median 0.00 p90 0.00 max 0.0
+akm_view L6: 315 samples, max claimed error 8.75e-1, max texture shift 5.63e-3 (world); shift / error median 0.00 p90 0.00 max 0.0
+ref_cc0_akm54 L1: 6108 samples, max claimed error 1.15e-2, max texture shift 7.30e-1 (world); shift / error median 0.03 p90 0.26 max 279.6
+ref_cc0_akm54 L2: 1956 samples, max claimed error 6.16e-2, max texture shift 3.04e-2 (world); shift / error median 0.00 p90 0.05 max 0.6
+ref_cc0_akm54 L3: 897 samples, max claimed error 9.81e-2, max texture shift 3.09e-2 (world); shift / error median 0.01 p90 0.05 max 0.3
+ref_cc0_akm54 L4: 441 samples, max claimed error 3.01e-1, max texture shift 2.13e-2 (world); shift / error median 0.00 p90 0.02 max 0.1
+ref_cc0_akm54 L5: 288 samples, max claimed error 4.86e-1, max texture shift 1.17e-2 (world); shift / error median 0.00 p90 0.01 max 0.0
+test af_uv_error ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 30.54s
+

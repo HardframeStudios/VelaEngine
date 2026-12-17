@@ -1,0 +1,7 @@
+L0 weld_positions: 30 samples median 11.7 ms (p10 10.2 p90 13.5); allocs/reallocs/bytes None
+L0 detect_open_border_verts: 30 samples median 14.6 ms (p10 12.7 p90 17.2); allocs/reallocs/bytes None
+L0 group_level_clusters: 30 samples median 60.3 ms (p10 46.8 p90 82.6); allocs/reallocs/bytes Some((5295, 1, 31232284))
+L0 lock_group_boundaries: 30 samples median 12.5 ms (p10 10.6 p90 21.1); allocs/reallocs/bytes Some((2, 0, 11265005))
+L0 simplify_level_groups: workers 8 median 691.4 ms (p10 668.0 p90 730.7); workers 32 median 327.8 ms (p10 310.6 p90 348.3); x2.11; per-group outputs identical true
+L0 static chunks, 8 workers: makespan 4620.1 ms vs ideal 3963.0 ms (1.17x); per-group cost p50 6.273 p99 16.345 ms
+L0 static chunks, 16 workers: makespan 2920.0 ms vs ideal 1981.5 ms (1.47x); per-group cost p50 6.273 p99 16.345 ms

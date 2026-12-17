@@ -203,12 +203,8 @@ impl Voice {
         if !self.playing || output.is_empty() || bus.rate == 0 {
             return;
         }
-        if self.cursor != self.rendered_cursor {
-            self.seek(self.cursor);
-        }
         let rate = f64::from(bus.rate);
-        let samples = &self.clip.frames;
-        if samples.is_empty() || self.clip.rate == 0 {
+        if self.clip.frames.is_empty() || self.clip.rate == 0 {
             self.playing = false;
             return;
         }
@@ -220,22 +216,22 @@ impl Voice {
         }
         let ticks = f64::from(self.pitch) * f64::from(self.clip.rate);
         #[cfg(feature = "spatial")]
-        let field = self.emitter.map(|emitter| bus.listener.field(emitter));
+        let field = if let Some(emitter) = self.emitter {
+            let Some(field) = bus.listener.try_field(emitter) else {
+                return;
+            };
+            Some(field)
+        } else {
+            None
+        };
+        // Use speaker panning until the control thread prepares a compatible
+        // bank. Do not retarget or reset the filter until all controls pass.
         #[cfg(feature = "hrtf")]
-        let binaural = self.binaural.as_mut().is_some_and(|f| {
-            // Use ordinary speaker panning until the control thread prepares
-            // a compatible bank; never resize or release FIR storage here.
-            if let Some(source) = field.filter(|_| f.bank.rate == bus.rate && f.ready()) {
-                f.aim(source.direction);
-                true
-            } else {
-                // Clear once on bypass, before the native stereo fast path.
-                if f.direction.is_some() {
-                    f.reset();
-                }
-                false
-            }
-        });
+        let binaural = field.is_some()
+            && self
+                .binaural
+                .as_ref()
+                .is_some_and(|f| f.bank.rate == bus.rate && f.ready());
         #[cfg(feature = "spatial")]
         let (target, ticks) = field.map_or(([volume; 2], ticks), |source| {
             let gain = volume * source.attenuation;
@@ -255,6 +251,19 @@ impl Voice {
         {
             return;
         }
+        if self.cursor != self.rendered_cursor {
+            self.seek(self.cursor);
+        }
+        #[cfg(feature = "hrtf")]
+        if let Some(filter) = &mut self.binaural {
+            if let Some(source) = field.filter(|_| binaural) {
+                filter.aim(source.direction);
+            } else if filter.direction.is_some() {
+                // Clear once on valid bypass, including the stereo fast path.
+                filter.reset();
+            }
+        }
+        let samples = &self.clip.frames;
         if let Some(previous) = self.previous.replace((target, ticks)) {
             self.ramps.retarget(previous, target, ticks);
         }

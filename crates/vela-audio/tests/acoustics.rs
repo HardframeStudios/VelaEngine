@@ -45,11 +45,18 @@ fn pulse_has_finite_support() {
 }
 
 #[test]
-fn near_rigid_admittance_preserves_small_loss() {
+fn near_rigid_admittance_preserves_small_loss() -> Result<(), &'static str> {
     use vela_audio::room::admittance;
     assert_eq!(admittance(1e-12), 2.5e-13);
     assert_eq!(admittance(0.), 0.);
     assert_eq!(admittance(1.), 1.);
+    let mut room = Room::new(3, 3, 1., 343.).ok_or("room")?;
+    for wall in room.walls.iter_mut().flatten() {
+        *wall = 8e-8;
+    }
+    room.prepare();
+    assert_eq!(room.memory[4], 1_f32.next_down());
+    Ok(())
 }
 
 #[test]

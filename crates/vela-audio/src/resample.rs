@@ -7,7 +7,7 @@ pub const PHASES: usize = 32;
 /// The wide filter takes over by 1.75:1. Cover reciprocal rates down
 /// to 18/32, including both sides of the last interpolated interval.
 pub const CUTOFF_STEPS: usize = 32;
-pub const BANKS: usize = 15;
+pub const BANKS: usize = 16;
 pub const LEFT: usize = TAPS / 2 - 1;
 pub type Kernel = [f32; TAPS];
 pub type Phases = [Kernel; PHASES + 1];
@@ -91,17 +91,28 @@ impl Default for Sinc {
     }
 }
 impl Sinc {
+    /// Bank zero is full bandwidth. Never blend it into a reduction,
+    /// even when input and output rates differ by just one Hz.
+    #[inline]
+    pub fn cutoff_level(step: f64) -> f64 {
+        if step > 1. {
+            (1. + CUTOFF_STEPS as f64 * (1. - step.recip())).min((BANKS - 1) as f64)
+        } else {
+            0.
+        }
+    }
+
     pub fn new() -> Self {
         let kernels = (0..BANKS * (PHASES + 1))
             .map(|index| {
                 let bank = index / (PHASES + 1);
                 // A sinc's cutoff is its half-amplitude point, not the
-                // stopband. Leave 3.2 Blackman bins before output Nyquist.
-                // Blend from the unfiltered unity bank for small pitch bends.
+                // stopband. Leave 3.1 Blackman bins before output Nyquist
+                // even in the first downsampling bank (reciprocal rate 1).
                 let cutoff = if bank == 0 {
                     1.
                 } else {
-                    1. - bank as f64 / CUTOFF_STEPS as f64 - 6.4 / TAPS as f64
+                    1. - (bank - 1) as f64 / CUTOFF_STEPS as f64 - 6.2 / TAPS as f64
                 };
                 let phase = (index % (PHASES + 1)) as f64 / PHASES as f64;
                 let taps: [f32; TAPS] = std::array::from_fn(|i| {
@@ -150,7 +161,7 @@ impl Sinc {
                 integral,
             };
         }
-        let level = (CUTOFF_STEPS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
+        let level = Self::cutoff_level(step);
         let tables = self.kernels.as_chunks::<{ PHASES + 1 }>().0;
         let base = &tables[level as usize];
         let mix = level.fract() as f32;
@@ -225,7 +236,7 @@ impl Sinc {
         // never snaps between fractional delays or low-pass responses.
         let center = pos as usize;
         let phase = (pos - center as f64) * PHASES as f64;
-        let level = (CUTOFF_STEPS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
+        let level = Self::cutoff_level(step);
         let base = level as usize * (PHASES + 1) + phase as usize;
         let t = phase.fract() as f32;
         // Match prepare()'s order of operations even when a short callback

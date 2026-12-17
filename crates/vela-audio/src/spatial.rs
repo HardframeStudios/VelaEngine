@@ -46,6 +46,29 @@ pub struct Field {
 }
 impl Listener {
     pub fn field(&self, source: Emitter) -> Field {
+        self.try_field(source).unwrap_or(Field {
+            direction: Vec3::ZERO,
+            pan: [0.; 2],
+            attenuation: 0.,
+            doppler: 1.,
+        })
+    }
+
+    /// Invalid spatial controls pause a voice, unlike a valid but distant
+    /// source whose attenuation rounds to zero and whose clock keeps running.
+    pub fn try_field(&self, source: Emitter) -> Option<Field> {
+        if !source.position.is_finite()
+            || !self.position.is_finite()
+            || !self.rotation.is_normalized()
+            || !source.velocity.is_finite()
+            || !self.velocity.is_finite()
+            || !self.sound_speed.is_finite()
+            || !source.reference_distance.is_finite()
+            || !source.rolloff.is_finite()
+            || !source.doppler_factor.is_finite()
+        {
+            return None;
+        }
         // Widen before subtracting: even two finite f32 positions can be
         // farther apart than f32::MAX. Only the unit direction goes back to f32.
         let delta: [f64; 3] =
@@ -81,11 +104,11 @@ impl Listener {
         } else {
             1.
         };
-        Field {
+        Some(Field {
             direction,
             pan,
             attenuation,
             doppler,
-        }
+        })
     }
 }

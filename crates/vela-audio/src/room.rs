@@ -106,7 +106,7 @@ impl Room {
                 wall.get_or_insert(0.);
             }
         }
-        let lambda = COURANT * COURANT;
+        let lambda = f64::from(COURANT).powi(2);
         for (i, wall) in self.walls.iter().enumerate() {
             if wall.is_some() {
                 continue;
@@ -115,14 +115,16 @@ impl Room {
             let mut loss = 0.;
             for j in [i - 1, i + 1, i - w, i + w] {
                 if let Some(alpha) = self.walls[j] {
-                    loss += 0.5 * COURANT * admittance(alpha);
+                    loss += 0.5 * f64::from(COURANT) * f64::from(admittance(alpha));
                 } else {
                     air += 1.;
                 }
             }
             self.center[i] = air;
-            self.neighbor[i] = lambda / (1. + loss);
-            self.memory[i] = (1. - loss) / (1. + loss);
+            // Round once: both 1 ± loss can individually round to 1 in
+            // f32 even when the memory ratio is distinguishable from 1.
+            self.neighbor[i] = (lambda / (1. + loss)) as f32;
+            self.memory[i] = ((1. - loss) / (1. + loss)) as f32;
         }
     }
     /// Like `prepare`, but couple opposite air faces across straight runs of

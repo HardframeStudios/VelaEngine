@@ -165,6 +165,52 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
     }
 }
 #[test]
+fn near_unity_downsampling_rejects_the_entire_foldover_band() {
+    use vela_audio::resample::{PHASES, SHARED, Sinc, TAPS};
+
+    let mut mix = Mixer::new(47250, 1);
+    let nyquist: [_; 128] = std::array::from_fn(|i| if i % 2 == 0 { 1. } else { -1. });
+    mix.voices
+        .push(Voice::new(Clip::mono(48000, &nyquist)).repeat());
+    let mut out = [[0.; 2]; 126];
+    mix.render(&mut out);
+    let peak = out.iter().map(|x| x[0].abs()).fold(0., f32::max);
+    let rms = (out.iter().map(|x| x[0] * x[0]).sum::<f32>() / out.len() as f32).sqrt();
+    eprintln!("48 kHz → 47.25 kHz alternating loop: peak {peak}, RMS {rms}");
+
+    let mut scratch = [[0.; TAPS]; PHASES + 1];
+    let mut stop = 0_f32;
+    let mut ripple = 0_f32;
+    for rate in [47999, 47812, 47625, 47250, 46875, 46500, 46000, 44100] {
+        let step = 48000. / f64::from(rate);
+        let table = SHARED.prepare(step, &mut scratch);
+        let edge = f64::from(rate) / 2.;
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.;
+            for hz in [18000. * t, edge + t * (24000. - edge)] {
+                // Quadrature inputs measure magnitude without phase-dependent nulls.
+                let wave: [_; TAPS + 2] = std::array::from_fn(|j| {
+                    let (s, c) = (std::f64::consts::TAU * hz * j as f64 / 48000.).sin_cos();
+                    [s as f32, c as f32]
+                });
+                for phase in 0..=PHASES {
+                    let pos = (TAPS / 2) as f64 + phase as f64 / PHASES as f64;
+                    let [s, c] = Sinc::sample_prepared(table, &wave, pos, false);
+                    assert_eq!([s, c], SHARED.sample(&wave, pos, step, false));
+                    let gain = s.hypot(c);
+                    if hz >= edge {
+                        stop = stop.max(gain);
+                    } else {
+                        ripple = ripple.max((gain - 1.).abs());
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("maximum stopband gain {stop}, passband error {ripple}");
+    assert!(peak < 0.001 && rms < 0.001 && stop < 0.001 && ripple < 0.01);
+}
+#[test]
 fn decimation_rejects_aliases_and_preserves_passband() -> std::io::Result<()> {
     for (source, rate, tone) in [
         (192000, 8000, 8000),
@@ -616,6 +662,112 @@ fn pending_direction_starts_at_fade_boundary() -> Result<(), &'static str> {
     };
     assert_eq!(render(512)?, render(32)?);
     Ok(())
+}
+
+#[cfg(feature = "spatial")]
+#[test]
+fn invalid_spatial_inputs_pause_only_positioned_voices() {
+    use glam::Vec3;
+    use vela_audio::spatial::Emitter;
+
+    let mut mix = Mixer::new(48000, 2);
+    let clip = Clip::mono(48000, &[1., 0.]);
+    mix.voices.push(Voice::new(clip.clone()).at(Vec3::X));
+    mix.voices.push(Voice::new(clip).repeat());
+    let mut output = [[0.; 2]; 2];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for listener in [false, true] {
+            mix.bus.listener.position = if listener {
+                Vec3::splat(bad)
+            } else {
+                Vec3::ZERO
+            };
+            let emitter = Emitter {
+                position: if listener { Vec3::X } else { Vec3::splat(bad) },
+                ..Default::default()
+            };
+            assert_eq!(mix.bus.listener.field(emitter).attenuation, 0.);
+            mix.voices[0].emitter = Some(emitter);
+            mix.render(&mut output);
+            assert_eq!(output, [[1.; 2], [0.; 2]]);
+            assert_eq!(mix.voices[0].cursor, 0.);
+        }
+    }
+    mix.bus.listener.position = Vec3::ZERO;
+    mix.render(&mut output);
+    assert_eq!(output, [[1., 2.], [0., 0.]]);
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn invalid_controls_preserve_the_pending_binaural_impulse() -> Result<(), &'static str> {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural};
+
+    let mix = Mixer::new(44100, 1);
+    let mut voice = Voice::new(Clip::mono(44100, &[1., 0.])).at(Vec3::X);
+    voice.binaural = Some(Binaural::new(Bank::measured(44100, mix.bus.sinc)));
+    let emitter = voice.emitter.ok_or("source")?;
+    let mut reference = [[0.; 2]; 129];
+    voice.mix(&mut reference, &mix.bus);
+    voice.restart();
+    voice.mix(&mut [[0.; 2]], &mix.bus);
+
+    let mut paused = [[0.; 2]; 128];
+    voice.emitter = None;
+    for pitch in [f32::NAN, f32::INFINITY, 0., -1.] {
+        voice.pitch = pitch;
+        voice.mix(&mut paused, &mix.bus);
+    }
+    voice.emitter = Some(vela_audio::spatial::Emitter {
+        position: Vec3::NEG_X,
+        ..emitter
+    });
+    voice.mix(&mut paused, &mix.bus);
+    voice.pitch = 1.;
+    voice.gain = f32::NAN;
+    voice.mix(&mut paused, &mix.bus);
+    voice.gain = 1.;
+    voice.emitter.as_mut().ok_or("source")?.doppler_factor = f32::NAN;
+    voice.mix(&mut paused, &mix.bus);
+    assert_eq!(paused, [[0.; 2]; 128]);
+    assert_eq!(voice.cursor, 1.);
+    let filter = voice.binaural.as_ref().ok_or("filter")?;
+    assert_eq!(filter.tail, 127);
+    assert_eq!(filter.direction, Some(Vec3::X));
+    assert_eq!(filter.fade, 0);
+
+    voice.emitter = Some(emitter);
+    voice.mix(&mut paused, &mix.bus);
+    assert_eq!(paused, reference[1..]);
+    Ok(())
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn binaural_crossfade_handles_opposite_full_range_endpoints() {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural, Coverage};
+
+    let mut filter = Binaural::new(std::sync::Arc::new(Bank {
+        rate: 48000,
+        taps: 1,
+        coverage: Coverage::FullSphere,
+        directions: vec![Vec3::X, Vec3::NEG_X],
+        impulses: vec![[1.; 2], [-1.; 2]],
+    }));
+    filter.aim(Vec3::X);
+    filter.aim(Vec3::NEG_X);
+    for i in 0..=240 {
+        let sample = filter.process(f32::MAX);
+        assert!(sample.into_iter().all(f32::is_finite));
+        match i {
+            0 => assert_eq!(sample, [f32::MAX; 2]),
+            120 => assert_eq!(sample, [0.; 2]),
+            240 => assert_eq!(sample, [-f32::MAX; 2]),
+            _ => (),
+        }
+    }
 }
 
 #[cfg(feature = "hrtf")]

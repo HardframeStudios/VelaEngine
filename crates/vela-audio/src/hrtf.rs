@@ -204,13 +204,17 @@ impl Binaural {
             return next;
         }
         let old = self.bank.convolve(self.previous, window);
-        let t = self.fade as f32 / (self.bank.rate / 200) as f32;
+        let t = self.fade as f64 / f64::from(self.bank.rate / 200);
         self.fade -= 1;
         if self.fade == 0
             && let Some(direction) = self.pending.take()
         {
             self.aim(direction);
         }
-        std::array::from_fn(|i| next[i] + (old[i] - next[i]) * t)
+        // Opposite finite endpoints can differ by more than f32::MAX.
+        std::array::from_fn(|i| {
+            let end = f64::from(next[i]);
+            (end + (f64::from(old[i]) - end) * t) as f32
+        })
     }
 }

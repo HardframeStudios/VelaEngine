@@ -27,8 +27,10 @@ impl Output {
         match self.config.sample_format() {
             SampleFormat::F32 => self.start::<f32>(render, on_error),
             SampleFormat::I16 => self.start::<i16>(render, on_error),
+            SampleFormat::I24 => self.start::<cpal::I24>(render, on_error),
             SampleFormat::I32 => self.start::<i32>(render, on_error),
             SampleFormat::U16 => self.start::<u16>(render, on_error),
+            SampleFormat::U24 => self.start::<cpal::U24>(render, on_error),
             _ => Err(ErrorKind::UnsupportedConfig.into()),
         }
     }

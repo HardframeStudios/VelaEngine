@@ -1,0 +1,46 @@
+{
+  "audio": [
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 5334,
+      "p95_ns": 8000
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 97834,
+      "p95_ns": 133625
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 46708,
+      "p95_ns": 51125
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 39750,
+      "p95_ns": 41292
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 12875,
+      "p95_ns": 13541
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 15542,
+      "p95_ns": 16125
+    }
+  ],
+  "block": 256,
+  "commit": "49078efe3ad11af28ff7ef6f464f0ccf153883361f435564c47a0c0efed080ce",
+  "cpu": "Apple M3",
+  "date": "2026-12-17",
+  "rate": 48000,
+  "runs": 301
+}

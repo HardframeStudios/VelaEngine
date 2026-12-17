@@ -68,6 +68,10 @@ fn additive_device_render_starts_silent_on_every_chunk() {
         Output::render_into(&mut out, 2, &mut scratch, &mut add);
         assert_eq!(out.as_chunks::<2>().0, &[[0.25, -0.5]; 7]);
     }
+    Output::render_into(&mut out[..3], 2, &mut scratch, &mut add);
+    assert_eq!(out[..3], [0.25, -0.5, 0.]);
+    Output::render_into(&mut out, 2, &mut [], &mut add);
+    assert_eq!(out, [0.; 14]);
     assert_eq!(before, CALLS.get());
 }
 
@@ -356,6 +360,15 @@ fn bank_changes_rebuild_history_off_thread_or_bypass() -> std::io::Result<()> {
     filter.replace_bank(next.clone())?;
     assert!(filter.ready());
     assert_eq!(filter.history.len(), 280);
+    let malformed = std::sync::Arc::new(Bank {
+        rate: 48000,
+        taps: usize::MAX,
+        directions: vec![Vec3::X],
+        impulses: vec![[0.; 2]],
+    });
+    assert!(filter.replace_bank(malformed).is_err());
+    assert!(filter.ready());
+    assert!(std::sync::Arc::ptr_eq(&filter.bank, &next));
     assert_eq!(
         (filter.direction, filter.pending, filter.fade, filter.tail),
         (None, None, 0, 0)

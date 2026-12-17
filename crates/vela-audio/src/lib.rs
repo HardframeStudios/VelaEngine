@@ -106,6 +106,7 @@ impl Ramps {
         }
     }
 
+    #[inline]
     pub fn retarget(&mut self, (gain, step): (Frame, f64), target: Frame, next: f64) {
         if gain != target {
             self.gain_from = self.gain(gain);
@@ -253,29 +254,36 @@ impl Voice {
             && step == 1.
             && self.ramps.step_left == 0
             && self.ramps.gain_left == 0
-            && self.cursor.fract() == 0.
+            && self.cursor == self.cursor.trunc()
         {
+            // Work in whole frames until the block is complete. A clip can
+            // also have been replaced by a shorter one between callbacks.
+            let mut pos = self.cursor as usize;
+            if pos >= samples.len() {
+                pos = if self.looping {
+                    pos % samples.len()
+                } else {
+                    samples.len()
+                };
+            }
             let mut remaining = output;
             while !remaining.is_empty() {
-                if self.cursor >= len {
+                let source = &samples[pos..];
+                let n = remaining.len().min(source.len());
+                simd::add(&mut remaining[..n], &source[..n], target);
+                pos += n;
+                if pos == samples.len() {
                     if !self.looping {
                         self.playing = false;
                         break;
                     }
-                    self.cursor %= len;
+                    pos = 0;
                 }
-                let source = &samples[self.cursor as usize..];
-                let n = remaining.len().min(source.len());
-                simd::add(&mut remaining[..n], &source[..n], target);
-                self.cursor += n as f64;
                 remaining = &mut remaining[n..];
             }
-            if self.looping && self.cursor == len {
-                self.cursor = 0.;
-            }
+            self.cursor = pos as f64;
             self.phase_ticks = self.cursor * rate;
             self.rendered_cursor = self.cursor;
-            self.playing = self.looping || self.cursor < len;
             return;
         }
         let mut scratch;

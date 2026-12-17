@@ -174,9 +174,7 @@ impl Binaural {
     #[inline]
     pub fn process(&mut self, sample: f32) -> Frame {
         if !self.ready() {
-            if self.direction.is_some() {
-                self.reset();
-            }
+            self.reset();
             return [0.; 2];
         }
         let n = self.bank.taps;

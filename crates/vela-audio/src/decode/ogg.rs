@@ -39,7 +39,7 @@ impl Clock {
             if page.serial != serial {
                 continue;
             }
-            self.packets_left = page.packets - 1;
+            self.packets_left = page.packets.saturating_sub(1);
             let previous = std::mem::replace(&mut self.granule, page.granule);
             return Ok(page.eos.then(|| page.granule.saturating_sub(previous)));
         }

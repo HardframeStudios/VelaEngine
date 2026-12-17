@@ -51,6 +51,26 @@ fn render_neither_allocates_nor_frees() {
     assert!(!mix.voices[0].playing);
     assert!(output.iter().flatten().all(|s| (s - 0.1).abs() < 1e-5));
 }
+#[cfg(feature = "output")]
+#[test]
+fn additive_device_render_starts_silent_on_every_chunk() {
+    use vela_audio::output::Output;
+    let mut scratch = [[0.75; 2]; 3];
+    let mut out = [0.; 14];
+    let mut add = |frames: &mut [[f32; 2]]| {
+        for frame in frames {
+            frame[0] += 0.25;
+            frame[1] -= 0.5;
+        }
+    };
+    let before = CALLS.get();
+    for _ in 0..2 {
+        Output::render_into(&mut out, 2, &mut scratch, &mut add);
+        assert_eq!(out.as_chunks::<2>().0, &[[0.25, -0.5]; 7]);
+    }
+    assert_eq!(before, CALLS.get());
+}
+
 #[test]
 fn native_matches_scalar_on_unaligned_and_partial_blocks() {
     let src: [_; 71] = std::array::from_fn(|i| [(i as f32).cos(), (i as f32).sin()]);
@@ -83,7 +103,8 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
             1.,
         ]
     });
-    for step in [0.81, 1.025, 1.27, 1.625, 2., 3.42] {
+    assert_eq!(SHARED.lookahead(1.), TAPS / 2);
+    for step in [0.81, 1., 1.025, 1.27, 1.625, 2., 3.42] {
         let phases = SHARED.prepare(step, &mut scratch);
         for i in 0..128 {
             let pos = i as f64 + 0.37;
@@ -176,6 +197,12 @@ fn loop_finish_and_restart() {
     mix.voices[1].restart();
     mix.render(&mut out);
     assert_eq!(out, [[1.25, 0.25], [0., 1.], [1., 0.]]);
+    mix.voices[1].pitch = 2.;
+    mix.voices[1].restart();
+    mix.render(&mut out);
+    assert!(!mix.voices[1].playing);
+    assert_eq!(mix.voices[1].cursor, 1.);
+    assert_eq!(mix.voices[1].phase_ticks, 48000.);
 }
 
 #[test]
@@ -285,6 +312,82 @@ fn listener_orientation_falloff_and_relative_speed() {
     assert!((out[42][1] - 0.25).abs() < 1e-5);
     assert_eq!(out[42][0], 0.);
 }
+#[cfg(feature = "spatial")]
+#[test]
+fn finite_extreme_positions_preserve_direction_and_mix() {
+    use glam::Vec3;
+    use vela_audio::spatial::Emitter;
+    let mut mix = Mixer::new(48000, 1);
+    let mut emitter = Emitter {
+        position: Vec3::X * 1e20,
+        rolloff: 0.,
+        ..Default::default()
+    };
+    let field = mix.bus.listener.field(emitter);
+    assert_eq!(field.direction, Vec3::X);
+    assert_eq!(field.attenuation, 1.);
+    assert_eq!(field.doppler, 1.);
+    let mut voice = Voice::new(Clip::mono(48000, &[1.; 4]));
+    voice.emitter = Some(emitter);
+    mix.voices.push(voice);
+    let mut out = [[0.; 2]; 4];
+    mix.render(&mut out);
+    assert_eq!(out, [[0., 1.]; 4]);
+    emitter.position = Vec3::splat(f32::MAX);
+    emitter.rolloff = 1.;
+    mix.bus.listener.position = -emitter.position;
+    let field = mix.bus.listener.field(emitter);
+    assert!(field.direction.is_normalized());
+    assert!(field.attenuation.is_finite());
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn bank_changes_rebuild_history_off_thread_or_bypass() -> std::io::Result<()> {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural};
+    let mut mix = Mixer::new(48000, 1);
+    let next = Bank::measured(48000, mix.bus.sinc);
+    let mut filter = Binaural::new(Bank::measured(44100, mix.bus.sinc));
+    filter.aim(Vec3::X);
+    filter.process(1.);
+    filter.aim(Vec3::NEG_X);
+    filter.aim(Vec3::Y);
+    filter.replace_bank(next.clone())?;
+    assert!(filter.ready());
+    assert_eq!(filter.history.len(), 280);
+    assert_eq!(
+        (filter.direction, filter.pending, filter.fade, filter.tail),
+        (None, None, 0, 0)
+    );
+    filter.aim(Vec3::X);
+    assert!((0..140).all(|_| filter.process(0.) == [0.; 2]));
+
+    // Public field assignment must not reinterpret old history or offsets.
+    filter.replace_bank(Bank::measured(44100, mix.bus.sinc))?;
+    filter.aim(Vec3::X);
+    filter.process(1.);
+    filter.bank = next.clone();
+    assert!(!filter.ready());
+    assert_eq!(filter.process(0.), [0.; 2]);
+    let mut voice = Voice::new(Clip::mono(48000, &[1.; 256])).at(Vec3::X);
+    voice.binaural = Some(filter);
+    mix.voices.push(voice);
+    let mut out = [[0.; 2]; 128];
+    let before = CALLS.get();
+    mix.render(&mut out);
+    assert_eq!(before, CALLS.get());
+    assert_eq!(out, [[0., 1.]; 128]);
+    let filter = mix.voices[0]
+        .binaural
+        .as_mut()
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    filter.replace_bank(next)?;
+    mix.render(&mut out);
+    assert!(out.iter().flatten().any(|x| x.abs() > 0.01));
+    Ok(())
+}
+
 #[cfg(feature = "hrtf")]
 #[test]
 fn measured_ear_delay_mirrors_and_tail_survives_blocks() {

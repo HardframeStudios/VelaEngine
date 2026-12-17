@@ -32,6 +32,29 @@ impl Output {
             _ => Err(ErrorKind::UnsupportedConfig.into()),
         }
     }
+    /// Device adapter. Both additive and overwriting renderers receive
+    /// silence on every chunk, including short tails of a device buffer.
+    pub fn render_into<T: SizedSample + FromSample<f32>>(
+        data: &mut [T],
+        channels: usize,
+        scratch: &mut [Frame],
+        render: &mut impl FnMut(&mut [Frame]),
+    ) {
+        for chunk in data.chunks_mut(channels * scratch.len()) {
+            let frames = &mut scratch[..chunk.len() / channels];
+            frames.fill([0.; 2]);
+            render(frames);
+            for (dst, &[l, r]) in chunk.chunks_exact_mut(channels).zip(frames.iter()) {
+                if channels == 1 {
+                    dst[0] = T::from_sample(((l + r) * 0.5).clamp(-1., 1.));
+                } else {
+                    dst[0] = T::from_sample(l.clamp(-1., 1.));
+                    dst[1] = T::from_sample(r.clamp(-1., 1.));
+                    dst[2..].fill(T::from_sample(0.));
+                }
+            }
+        }
+    }
     pub fn start<T: SizedSample + FromSample<f32>>(
         &self,
         mut render: impl FnMut(&mut [Frame]) + Send + 'static,
@@ -41,21 +64,7 @@ impl Output {
         let mut scratch = [[0.; 2]; 512];
         let stream = self.device.build_output_stream(
             self.config.config(),
-            move |data: &mut [T], _| {
-                for chunk in data.chunks_mut(channels * scratch.len()) {
-                    let frames = &mut scratch[..chunk.len() / channels];
-                    render(frames);
-                    for (dst, &[l, r]) in chunk.chunks_exact_mut(channels).zip(frames.iter()) {
-                        if channels == 1 {
-                            dst[0] = T::from_sample(((l + r) * 0.5).clamp(-1., 1.));
-                        } else {
-                            dst[0] = T::from_sample(l.clamp(-1., 1.));
-                            dst[1] = T::from_sample(r.clamp(-1., 1.));
-                            dst[2..].fill(T::from_sample(0.));
-                        }
-                    }
-                }
-            },
+            move |data: &mut [T], _| Self::render_into(data, channels, &mut scratch, &mut render),
             on_error,
             None,
         )?;

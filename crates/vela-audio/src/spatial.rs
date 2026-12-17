@@ -46,13 +46,26 @@ pub struct Field {
 }
 impl Listener {
     pub fn field(&self, source: Emitter) -> Field {
-        let delta = source.position - self.position;
-        let axis = delta.normalize_or_zero();
+        // Widen before subtracting: even two finite f32 positions can be
+        // farther apart than f32::MAX. Only the unit direction goes back to f32.
+        let delta: [f64; 3] =
+            std::array::from_fn(|i| f64::from(source.position[i]) - f64::from(self.position[i]));
+        let distance = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let axis = if distance > 0. {
+            let inverse = distance.recip();
+            Vec3::from_array(delta.map(|x| (x * inverse) as f32))
+        } else {
+            Vec3::ZERO
+        };
         let direction = self.rotation.conjugate() * axis;
         let x = direction.x.clamp(-1., 1.);
         let pan = [((1. - x) * 0.5).sqrt(), ((1. + x) * 0.5).sqrt()];
-        let near = source.reference_distance.max(0.001);
-        let attenuation = near / (near + source.rolloff.max(0.) * (delta.length() - near).max(0.));
+        let near = f64::from(source.reference_distance.max(0.001));
+        let attenuation = if source.rolloff > 0. && distance > near {
+            (near / (near + f64::from(source.rolloff) * (distance - near))) as f32
+        } else {
+            1.
+        };
         let c = self.sound_speed.max(1.);
         let radial =
             |v: Vec3| (axis.dot(v) * source.doppler_factor.max(0.)).clamp(-0.95 * c, 0.95 * c);

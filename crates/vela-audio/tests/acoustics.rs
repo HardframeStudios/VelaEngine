@@ -2,6 +2,14 @@
 use vela_audio::room::{Room, panel_energy, pulse};
 
 #[test]
+fn near_rigid_admittance_preserves_small_loss() {
+    use vela_audio::room::admittance;
+    assert_eq!(admittance(1e-12), 2.5e-13);
+    assert_eq!(admittance(0.), 0.);
+    assert_eq!(admittance(1.), 1.);
+}
+
+#[test]
 fn impossible_grid_layout_is_rejected() {
     assert!(Room::new(usize::MAX / 3, 3, 0.04, 343.).is_none());
     assert!(Room::new(usize::MAX, 3, 0.04, 343.).is_none());

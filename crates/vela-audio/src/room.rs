@@ -19,8 +19,11 @@ pub struct PanelLink {
 }
 
 pub fn admittance(absorption: f32) -> f32 {
-    let r = (1. - absorption.clamp(0., 1.)).sqrt();
-    (1. - r) / (1. + r)
+    let a = absorption.clamp(0., 1.);
+    // Rationalize (1 - r)/(1 + r) so near-rigid faces do not lose
+    // the entire numerator when sqrt(1 - a) rounds to one.
+    let r = (1. - a).sqrt();
+    a / ((1. + r) * (1. + r))
 }
 
 /// Normal-incidence [reflection, absorption, transmission] energy fractions

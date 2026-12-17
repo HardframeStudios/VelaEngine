@@ -212,7 +212,9 @@ impl Voice {
         let field = self.emitter.map(|emitter| bus.listener.field(emitter));
         #[cfg(feature = "hrtf")]
         let mut filter = self.binaural.as_mut().and_then(|f| {
-            if let Some(source) = field.filter(|_| f.bank.rate == bus.rate) {
+            // Use ordinary speaker panning until the control thread prepares
+            // a compatible bank; never resize or release FIR storage here.
+            if let Some(source) = field.filter(|_| f.bank.rate == bus.rate && f.ready()) {
                 f.aim(source.direction);
                 Some(f)
             } else {
@@ -345,6 +347,9 @@ impl Voice {
                 self.playing = false;
                 break;
             }
+        }
+        if !self.looping {
+            phase = phase.min(period);
         }
         self.phase_ticks = phase;
         self.cursor = phase / rate;

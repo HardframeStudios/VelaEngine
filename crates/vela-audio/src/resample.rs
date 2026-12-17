@@ -112,11 +112,9 @@ impl Sinc {
             wide: Prototype::new(WIDE_RADIUS, 0.89, RESOLUTION),
         }
     }
-    /// Number of samples on the right of the interpolation point.
+    /// Right-hand support for arbitrary fractional phase, even at unity rate.
     pub fn lookahead(&self, step: f64) -> usize {
-        if step == 1. {
-            0
-        } else if step > 1.5 {
+        if step > 1.5 {
             self.wide.taps(step) / 2
         } else {
             TAPS / 2

@@ -20,11 +20,16 @@ use symphonia::core::{
     io::{MediaSource, MediaSourceStream},
 };
 
+#[cfg(feature = "opus")]
+pub mod ogg;
+
 #[derive(Default)]
 pub struct Link {
     pub pre_skip: usize,
     /// Remaining playable frames when the Ogg end granule is known.
     pub remaining: Option<u64>,
+    #[cfg(feature = "opus")]
+    pub clock: Option<ogg::Clock>,
 }
 
 pub struct Decoder {
@@ -33,6 +38,8 @@ pub struct Decoder {
     pub track: u32,
     pub rate: u32,
     pub link: Link,
+    #[cfg(feature = "opus")]
+    pub pages: Option<ogg::Pages>,
     pub scratch: Vec<f32>,
     pub packet: Vec<Frame>,
 }
@@ -41,6 +48,8 @@ impl Decoder {
         Self::new(Box::new(File::open(path)?))
     }
     pub fn new(source: Box<dyn MediaSource>) -> io::Result<Self> {
+        #[cfg(feature = "opus")]
+        let (source, pages) = ogg::Observer::attach(source);
         let input = MediaSourceStream::new(source, Default::default());
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), input, Default::default(), Default::default())
@@ -49,6 +58,8 @@ impl Decoder {
         let mut decoder = Self {
             track,
             link,
+            #[cfg(feature = "opus")]
+            pages,
             format,
             codec,
             rate: 0,
@@ -87,6 +98,8 @@ impl Decoder {
             let pre_skip = track.delay.unwrap_or_default() as usize;
             Link {
                 pre_skip,
+                #[cfg(feature = "opus")]
+                clock: Some(ogg::Clock::default()),
                 remaining: track
                     .num_frames
                     .map(|end| end.saturating_sub(pre_skip as u64)),
@@ -113,6 +126,14 @@ impl Decoder {
             };
             if packet.track_id != self.track {
                 continue;
+            }
+            #[cfg(feature = "opus")]
+            if let (Some(clock), Some(pages)) = (&mut self.link.clock, &self.pages)
+                && let Some(budget) = clock.next_packet(pages, self.track)?
+            {
+                // Consume this budget using actual decoded PCM lengths, not
+                // the demuxer's five-bit estimate of the six-bit frame count.
+                self.link.remaining = Some(budget.saturating_sub(self.link.pre_skip as u64));
             }
             let decoded = self.codec.decode(&packet).map_err(io::Error::other)?;
             if decoded.is_empty() {
@@ -205,7 +226,13 @@ impl Decoder {
                 // accumulated clock drift across many packet boundaries.
                 let denominator = u64::from(output_rate);
                 let mut phase = 0u64;
-                let right = SHARED.lookahead(step);
+                // Native-rate streams start on an integer frame and use
+                // direct copies, not the fractional unity-rate interpolator.
+                let right = if step == 1. {
+                    0
+                } else {
+                    SHARED.lookahead(step)
+                };
                 let left = right.saturating_sub(1);
                 let mut window = Vec::with_capacity(self.packet.len() + left + right);
                 let mut eof = false;

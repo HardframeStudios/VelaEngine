@@ -13,6 +13,15 @@ fn archive_roundtrip_and_reject_truncated_or_nonfinite() -> std::io::Result<()> 
     }
     data[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Clip::from_archive(&data).is_err());
+    let hot = Clip::mono(24000, &[f32::MAX; 2]);
+    assert_eq!(
+        hot.resampled(48000).err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::InvalidData)
+    );
+    assert!(Clip::mono(48000, &[f32::NAN]).resampled(48000).is_err());
+    assert!(Clip::mono(1, &[0.; 6000]).resampled(768000).is_err());
+    #[cfg(target_pointer_width = "32")]
+    assert!(Clip::mono(1, &[0.; 350]).resampled(768000).is_err());
     Ok(())
 }
 #[cfg(feature = "stream")]
@@ -100,6 +109,71 @@ fn opus_pre_skip_and_padding() -> std::io::Result<()> {
         .clip()?;
     assert_eq!((clip.rate, clip.frames.len()), (48000, 2400));
     assert!(clip.frames[..32].iter().any(|pair| pair[0].abs() > 0.03));
+    Ok(())
+}
+
+#[cfg(feature = "opus")]
+#[test]
+fn forward_opus_uses_completed_page_granules() -> std::io::Result<()> {
+    use std::io::{Cursor, Error, Read};
+    use symphonia::core::{
+        checksum::Crc32,
+        io::{Monitor, ReadOnlySource},
+    };
+    use vela_audio::decode::Decoder;
+
+    struct Fragments(Cursor<Vec<u8>>);
+    impl Read for Fragments {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(7);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let forward = |data| Decoder::new(Box::new(ReadOnlySource::new(Fragments(Cursor::new(data)))));
+    let aggregate = include_bytes!("aggregate.opus");
+    let expected = Decoder::new(Box::new(Cursor::new(aggregate.as_slice())))?.clip()?;
+    assert_eq!(forward(aggregate.to_vec())?.clip()?.frames, expected.frames);
+    let chain = [aggregate.as_slice(), include_bytes!("tone.opus")].concat();
+    let (music, worker) = forward(chain)?.stream(48000, 10000)?;
+    worker.join().map_err(|_| Error::other("worker"))??;
+    assert_eq!(music.reader.slots(), 4800 + 2400);
+
+    // Repeat the same aggregate three times. The second packet straddles
+    // pages, and the last page completes two packets. The initial timestamp
+    // is nonzero, so the absolute final granule alone is not a length.
+    let (headers, page) = aggregate.split_at(137);
+    let packet = &page[29..];
+    let mut data = Vec::with_capacity(1600);
+    data.extend_from_slice(headers);
+    let mut append = |seq: u32, flags, gp: u64, lacing: &[u8], payload: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(&page[..26]);
+        data[start + 5] = flags;
+        data[start + 6..start + 14].copy_from_slice(&gp.to_le_bytes());
+        data[start + 18..start + 22].copy_from_slice(&seq.to_le_bytes());
+        data[start + 22..start + 26].fill(0);
+        data.push(lacing.len() as u8);
+        data.extend_from_slice(lacing);
+        data.extend_from_slice(payload);
+        let mut crc = Crc32::new(0);
+        crc.process_buf_bytes(&data[start..]);
+        data[start + 22..start + 26].copy_from_slice(&crc.crc().to_le_bytes());
+    };
+    append(
+        2,
+        0,
+        9760,
+        &[255, 179, 255],
+        &[packet, &packet[..255]].concat(),
+    );
+    append(
+        3,
+        5,
+        9760 + 5760 + 4920,
+        &[179, 255, 179],
+        &[&packet[255..], packet].concat(),
+    );
+    assert_eq!(forward(data)?.clip()?.frames.len(), 3 * 5760 - 120 - 840);
     Ok(())
 }
 

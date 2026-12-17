@@ -1,7 +1,7 @@
 //! VAUD v1: 16 byte header (magic/version, Hz, frame count), little-endian
 //! stereo float32 payload. Made for resident effects; no decoder at runtime.
 use crate::{
-    Clip,
+    Clip, Frame,
     resample::{Prototype, Sinc},
 };
 use std::io::{self, ErrorKind, Write};
@@ -15,11 +15,21 @@ impl Clip {
         if self.rate == 0 || !(1..=768000).contains(&rate) || self.frames.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
+        if !self.frames.as_flattened().iter().all(|x| x.is_finite()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         if self.rate == rate {
             return Ok(self.clone());
         }
         let count = (self.frames.len() as u128 * u128::from(rate)).div_ceil(u128::from(self.rate));
         let count = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
+        // Check both the temporary Vec and the final Arc slice, including
+        // its strong and weak counters. A VAUD u32 length may not fit on 32-bit.
+        let payload = std::alloc::Layout::array::<Frame>(count as usize)
+            .map_err(|_| ErrorKind::InvalidInput)?;
+        std::alloc::Layout::new::<[usize; 2]>()
+            .extend(payload)
+            .map_err(|_| ErrorKind::InvalidInput)?;
         let filter = Prototype::new(64, 0.955, 1024);
         let mut frames = std::borrow::Cow::Borrowed(&*self.frames);
         let mut denominator = u64::from(rate);
@@ -48,6 +58,9 @@ impl Clip {
                 Sinc::apply(weights, &frames, (phase / denominator) as usize, false)
             })
             .collect::<Vec<_>>();
+        if !output.as_flattened().iter().all(|x| x.is_finite()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         Ok(Self::new(rate, output))
     }
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {

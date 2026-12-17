@@ -6,7 +6,7 @@
 //! PCM16 stereo, prefixed by signed elevation and unsigned azimuth in degrees).
 use crate::{Frame, resample::Sinc};
 use glam::Vec3;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub struct Bank {
     pub rate: u32,
@@ -47,6 +47,12 @@ impl Bank {
             impulses,
         })
     }
+    pub fn valid_layout(&self) -> bool {
+        self.rate > 0
+            && self.taps > 0
+            && !self.directions.is_empty()
+            && self.directions.len().checked_mul(self.taps) == Some(self.impulses.len())
+    }
     pub fn nearest(&self, dir: Vec3) -> Measurement {
         let mirrored = dir.x < 0.;
         let axis = if dir == Vec3::ZERO {
@@ -66,7 +72,13 @@ impl Bank {
         Measurement { offset, mirrored }
     }
     pub fn convolve(&self, key: Measurement, history: &[f32]) -> Frame {
-        let mut sum = crate::simd::dot(&self.impulses[key.offset..key.offset + self.taps], history);
+        let Some(impulse) = self
+            .impulses
+            .get(key.offset..key.offset.saturating_add(self.taps))
+        else {
+            return [0.; 2];
+        };
+        let mut sum = crate::simd::dot(impulse, history);
         if key.mirrored {
             sum.swap(0, 1);
         }
@@ -80,6 +92,9 @@ pub struct Measurement {
 }
 pub struct Binaural {
     pub bank: Arc<Bank>,
+    /// Keeps the prepared bank's allocation identity distinct even if `bank`
+    /// is overwritten directly. No reference counting on the render path.
+    pub prepared_bank: Weak<Bank>,
     pub history: Box<[f32]>,
     pub head: usize,
     pub direction: Option<Vec3>,
@@ -92,7 +107,12 @@ pub struct Binaural {
 impl Binaural {
     pub fn new(bank: Arc<Bank>) -> Self {
         Self {
-            history: vec![0.; bank.taps * 2].into_boxed_slice(),
+            history: if bank.valid_layout() {
+                vec![0.; bank.taps * 2].into_boxed_slice()
+            } else {
+                Box::default()
+            },
+            prepared_bank: Arc::downgrade(&bank),
             bank,
             head: 0,
             direction: None,
@@ -103,8 +123,28 @@ impl Binaural {
             tail: 0,
         }
     }
+    /// Control thread only: allocate a fresh delay line, discarding any
+    /// pending direction, crossfade and tail. Invalid banks leave us unchanged.
+    pub fn replace_bank(&mut self, bank: Arc<Bank>) -> std::io::Result<()> {
+        if !bank.valid_layout() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        *self = Self::new(bank);
+        Ok(())
+    }
+    #[inline]
+    pub fn ready(&self) -> bool {
+        let taps = self.bank.taps;
+        self.prepared_bank.as_ptr() == Arc::as_ptr(&self.bank)
+            && taps > 0
+            && taps.checked_mul(2) == Some(self.history.len())
+            && self.head < taps
+    }
     pub fn reset(&mut self) {
         self.history.fill(0.);
+        self.head = 0;
+        self.current = Measurement::default();
+        self.previous = Measurement::default();
         self.direction = None;
         self.pending = None;
         self.fade = 0;
@@ -112,6 +152,10 @@ impl Binaural {
     }
     /// Finish the current 5 ms crossfade before retargeting the FIR pair.
     pub fn aim(&mut self, direction: Vec3) {
+        if !self.ready() {
+            self.reset();
+            return;
+        }
         if self.fade > 0 {
             self.pending = (self.direction != Some(direction)).then_some(direction);
             return;
@@ -129,6 +173,12 @@ impl Binaural {
     }
     #[inline]
     pub fn process(&mut self, sample: f32) -> Frame {
+        if !self.ready() {
+            if self.direction.is_some() {
+                self.reset();
+            }
+            return [0.; 2];
+        }
         let n = self.bank.taps;
         if self.head == 0 {
             self.head = n;

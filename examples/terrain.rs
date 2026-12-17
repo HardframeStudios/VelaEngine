@@ -889,9 +889,11 @@ impl ApplicationHandler for Host {
                 session.resize();
                 Ok(())
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                session.key(events, event.logical_key, event.repeat)
-            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => session.key(events, event.logical_key, event.repeat),
             WindowEvent::RedrawRequested => session.draw(events),
             _ => Ok(()),
         };

@@ -31,16 +31,18 @@ impl NavGrid {
     }
     #[inline]
     pub fn cell(&self, point: Vec2) -> Option<Cell> {
-        let mut p = point - self.origin;
-        if self.spacing != 1. {
-            p /= self.spacing;
-        }
-        // Ordered comparisons reject NaNs. Positive overflow saturates to
-        // u32::MAX, which is outside even the largest legal grid.
-        if !p.cmpge(Vec2::ZERO).all() {
+        // Widen before subtracting an offset or dividing by a non-unit
+        // spacing: f32 can round the last point inside a cell into its neighbor.
+        if !point.cmpge(self.origin).all() {
             return None;
         }
-        let cell = [p.x as u32, p.y as u32];
+        let cell = if self.origin == Vec2::ZERO && self.spacing == 1. {
+            [point.x as u32, point.y as u32]
+        } else {
+            std::array::from_fn(|i| {
+                ((f64::from(point[i]) - f64::from(self.origin[i])) / f64::from(self.spacing)) as u32
+            })
+        };
         self.index(cell).map(|_| cell)
     }
     pub fn center(&self, [x, y]: Cell) -> Vec2 {
@@ -220,6 +222,16 @@ impl Route {
                 return Steering::Blocked;
             }
             let delta = grid.center(cell) - position;
+            // The rounded center may be in a different cell, or even coincide
+            // with the start. Check the actual f32 landing before advancing.
+            // Every shorter step lies in the same checked rectangle by monotonicity.
+            // Unit cells below 2^23 have exactly representable half-integer
+            // centers, with at most 1.5 units to travel on either axis.
+            let exact_center =
+                grid.origin == Vec2::ZERO && grid.spacing == 1. && tx.max(ty) < 1 << 23;
+            if !exact_center && grid.cell(position + delta) != Some(cell) {
+                return Steering::Blocked;
+            }
             let squared = delta.length_squared();
             if !squared.is_normal() {
                 // Finite world-space lengths can overflow or underflow when

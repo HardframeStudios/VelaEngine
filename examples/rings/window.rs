@@ -200,9 +200,11 @@ impl ApplicationHandler for Host {
                 };
                 s.demo.opts.flight.navigate(0., 0., amount);
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                s.key(events, event.logical_key, event.repeat)
-            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => s.key(events, event.logical_key, event.repeat),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = s.draw(events) {
                     self.error = Some(e);

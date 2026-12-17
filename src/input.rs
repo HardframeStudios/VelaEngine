@@ -302,7 +302,7 @@ impl<A: Copy + Eq> Actions<A> {
 pub mod desktop {
     use super::*;
     use winit::{
-        event::{MouseButton, MouseScrollDelta, WindowEvent},
+        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     };
     impl From<KeyCode> for Control {
@@ -323,12 +323,36 @@ pub mod desktop {
         }
     }
     impl<A: Copy + Eq> Actions<A> {
+        /// Focus restoration replays held keys on some platforms. Neither
+        /// those presses nor synthetic focus-loss releases are user gestures.
+        pub fn keyboard_input(
+            &mut self,
+            key: PhysicalKey,
+            state: ElementState,
+            repeat: bool,
+            is_synthetic: bool,
+        ) {
+            if !is_synthetic
+                && !repeat
+                && let PhysicalKey::Code(code) = key
+            {
+                self.feed(code, u8::from(state.is_pressed()) as f32);
+            }
+        }
+
         pub fn window_event(&mut self, event: &WindowEvent) {
             match event {
-                WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                    if let PhysicalKey::Code(key) = event.physical_key {
-                        self.feed(key, u8::from(event.state.is_pressed()) as f32);
-                    }
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } => {
+                    self.keyboard_input(
+                        event.physical_key,
+                        event.state,
+                        event.repeat,
+                        *is_synthetic,
+                    );
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     self.feed(*button, u8::from(state.is_pressed()) as f32)

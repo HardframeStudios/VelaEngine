@@ -1,6 +1,10 @@
 //! Ordered gameplay messages. Keep `Events<T>` in `World::resources`, inspect
 //! `pending` from multiple systems and drain once after the last consumer.
-use crate::scene::{Object, Scene};
+use crate::{
+    large_world::WorldPos,
+    scene::{Object, Scene},
+    store::Column,
+};
 use glam::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,44 +58,97 @@ impl Sensor {
             focus: None,
         }
     }
+    /// Keep the root anchor separate from the hierarchy offset. A child's
+    /// translation may already have rounded away in the render matrix.
+    pub fn anchored_position(
+        scene: &Scene,
+        anchors: &Column<WorldPos>,
+        mut id: Object,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let mut node = scene.node(id).ok()?;
+        if node.dirty {
+            return None;
+        }
+        let mut offset = [0.; 3];
+        while let Some(parent) = node.parent {
+            let world = scene.world_matrix(parent)?;
+            let step = world.transform_vector3(node.local.position);
+            offset = std::array::from_fn(|i| offset[i] + f64::from(step[i]));
+            id = parent;
+            node = scene.node(id).ok()?;
+        }
+        let local = node.local.position;
+        Some(if let Some(anchor) = anchors.get(id) {
+            let base = anchor.with_local(local, scene.origin);
+            (base.0, offset)
+        } else {
+            (
+                scene.origin,
+                std::array::from_fn(|i| f64::from(local[i]) + offset[i]),
+            )
+        })
+    }
+
     /// Call after `update_world`. Exits (including despawns) precede entries.
     /// The closest interactive volume receives a single use edge.
     pub fn update(&mut self, scene: &Scene, interact: bool, events: &mut Events) {
         let actor = self.actor;
-        let position = scene.world_matrix(actor).map(|m| Vec3::from(m.translation));
-        let inside = |target, trigger: Trigger| {
-            let delta = Vec3::from(scene.world_matrix(target)?.translation) - position?;
-            (target != actor && trigger.contains(delta)).then_some(delta)
+        let triggers = scene.components.get::<Trigger>();
+        let anchors = scene.components.get::<WorldPos>();
+        let position = |id| match anchors {
+            Some(column) => Self::anchored_position(scene, column, id),
+            None => Some((
+                [0.; 3],
+                scene
+                    .world_matrix(id)?
+                    .translation
+                    .to_array()
+                    .map(f64::from),
+            )),
+        };
+        self.focus = None;
+        let (Some(triggers), Some((base, offset))) = (triggers, position(actor)) else {
+            for target in self.inside.drain(..) {
+                events.send(GameplayEvent::Exit { actor, target });
+            }
+            return;
+        };
+        let mut best = (f64::INFINITY, u32::MAX);
+        let mut inside = |target, trigger: Trigger| {
+            let Some((root, relative)) = position(target) else {
+                return false;
+            };
+            let delta = std::array::from_fn(|i| (root[i] - base[i]) + (relative[i] - offset[i]));
+            if target == actor
+                || !delta
+                    .iter()
+                    .zip(trigger.half.to_array())
+                    .all(|(d, h)| d.abs() <= f64::from(h))
+            {
+                return false;
+            }
+            if trigger.interactive {
+                let [x, y, z] = delta;
+                let rank = (x * x + y * y + z * z, target.slot);
+                if rank < best {
+                    best = rank;
+                    self.focus = Some(target);
+                }
+            }
+            true
         };
         self.inside.retain(|&target| {
-            let keep = scene
-                .get::<Trigger>(target)
-                .is_some_and(|&t| inside(target, t).is_some());
+            let keep = triggers.get(target).is_some_and(|&t| inside(target, t));
             if !keep {
                 events.send(GameplayEvent::Exit { actor, target });
             }
             keep
         });
-        self.focus = None;
-        if position.is_none() {
-            return;
-        }
-        let mut best = (f64::INFINITY, u32::MAX);
-        for (target, &trigger) in scene.iter::<Trigger>() {
-            let Some(delta) = inside(target, trigger) else {
-                continue;
-            };
-            if !self.inside.contains(&target) {
-                self.inside.push(target);
-                events.send(GameplayEvent::Enter { actor, target });
-            }
-            if trigger.interactive {
-                // Finite f32 offsets can overflow when squared in f32.
-                let [x, y, z] = delta.to_array().map(f64::from);
-                let rank = (x * x + y * y + z * z, target.slot);
-                if rank < best {
-                    best = rank;
-                    self.focus = Some(target);
+        if self.inside.len() < triggers.ids.len() {
+            for (&target, &trigger) in triggers.ids.iter().zip(&triggers.values) {
+                if inside(target, trigger) && !self.inside.contains(&target) {
+                    self.inside.push(target);
+                    events.send(GameplayEvent::Enter { actor, target });
                 }
             }
         }

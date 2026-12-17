@@ -195,9 +195,11 @@ impl ApplicationHandler for Host {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(_) => s.resize(),
-            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                s.key(events, event.logical_key, event.repeat)
-            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => s.key(events, event.logical_key, event.repeat),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = s.draw(events) {
                     self.error = Some(e);

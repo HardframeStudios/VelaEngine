@@ -30,6 +30,20 @@ pub struct Node {
     pub key: Option<MeshKey>,
     pub props: Option<Props>,
 }
+impl WorldPos {
+    /// Check the edit before replacing its local baseline with the rounded
+    /// projection. Afterwards a lost edit is indistinguishable from no edit.
+    pub fn prefab_anchor(self, local: Vec3, origin: [f64; 3]) -> Result<Self, Error> {
+        let previous = self.relative_to(origin);
+        let resolved = self.with_local(local, origin);
+        if !resolved.relative_to(origin).is_finite()
+            || (0..3).any(|i| local[i] != previous[i] && resolved.0[i] == self.0[i])
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(resolved)
+    }
+}
 impl Node {
     /// Local edits are relative to the prefab origin, not the destination scene.
     /// Keep the anchor's sub-f32 remainder on each axis.
@@ -91,13 +105,15 @@ impl Prefab {
                     .map(|&child| (child, Some(index))),
             );
             let mut local = node.local;
-            let anchor = scene.get::<WorldPos>(id).map(|wp| {
-                let resolved = wp.with_local(local.position, scene.origin);
+            let anchor = if let Some(wp) = scene.get::<WorldPos>(id) {
+                let resolved = wp.prefab_anchor(local.position, scene.origin)?;
                 // A large edit can make the old rounding remainder visible
                 // in f32. Store the new baseline so it isn't an edit again.
                 local.position = resolved.relative_to(scene.origin);
-                resolved
-            });
+                Some(resolved)
+            } else {
+                None
+            };
             nodes.push(Node {
                 parent,
                 name: scene.graph.meta[id.index()].name.to_string(),
@@ -134,17 +150,12 @@ impl Prefab {
                 || n.camera.is_some_and(|c| c.projection_matrix(1.).is_err())
                 || n.trigger
                     .is_some_and(|t| !t.half.is_finite() || t.half.min_element() < 0.)
-                || n.anchor.is_some_and(|anchor| {
-                    let local = n.local.position;
-                    let resolved = anchor.with_local(local, self.origin);
-                    let previous = anchor.relative_to(self.origin);
-                    n.parent.is_some()
-                        || !resolved.relative_to(self.origin).is_finite()
-                        // Reject edits below the precision of the world coordinate.
-                        || (0..3).any(|i| local[i] != previous[i] && resolved.0[i] == anchor.0[i])
-                })
+                || (n.anchor.is_some() && n.parent.is_some())
             {
                 return Err(Error::Invalid);
+            }
+            if let Some(anchor) = n.anchor {
+                anchor.prefab_anchor(n.local.position, self.origin)?;
             }
         }
         Ok(())

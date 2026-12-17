@@ -200,6 +200,93 @@ fn prefab_edits_can_expose_anchor_remainders() -> anyhow::Result<()> {
 }
 
 #[test]
+fn capture_rejects_a_lost_edit_before_canonicalizing_the_anchor() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    scene.origin = [1e30, 0., 0.];
+    let root = scene.spawn_at_world("root", scene.origin).id();
+    scene.transform_mut(root)?.position = Vec3::new(1., 2., 0.);
+    for selection in [Some(root), None] {
+        assert!(matches!(
+            Prefab::capture(&scene, selection),
+            Err(Error::Invalid)
+        ));
+    }
+    assert_eq!(scene.node(root)?.local.position, Vec3::new(1., 2., 0.));
+    scene.transform_mut(root)?.position.x = 0.;
+    let doc = Prefab::capture(&scene, None)?;
+    assert_eq!(doc.nodes[0].anchor.map(|p| p.0), Some([1e30, 2., 0.]));
+    Ok(())
+}
+
+#[test]
+fn rebasing_changes_neither_trigger_membership_nor_focus() -> anyhow::Result<()> {
+    use GameplayEvent::*;
+    let mut scene = Scene::new();
+    let far = 1e12;
+    let actor = scene.spawn_at_world("actor", [far, 0., 0.]).id();
+    let trigger = Trigger {
+        half: Vec3::splat(0.5),
+        interactive: true,
+    };
+    let target = scene
+        .spawn_at_world("target", [far + 1., 0., 0.])
+        .with(trigger)
+        .id();
+    let mut sensor = Sensor::new(actor);
+    let mut events = Events::default();
+    for origin in [0., far, 0.] {
+        scene.rebase_origin([origin, 0., 0.], 1.);
+        scene.update_world();
+        sensor.update(&scene, true, &mut events);
+        assert!(events.pending.is_empty());
+        assert!(sensor.inside.is_empty());
+        assert_eq!(sensor.focus, None);
+    }
+
+    scene.set_world_pos(target, [far + 0.5, 0., 0.])?;
+    let root = scene.spawn_at_world("rig", [far, 0., 0.]).id();
+    scene.transform_mut(root)?.scale = Vec3::splat(2.);
+    let child = scene
+        .child(root, "near")?
+        .at(0.125, 0., 0.)
+        .with(trigger)
+        .id();
+    scene.child(root, "outside")?.at(0.5, 0., 0.).with(trigger);
+    scene.update_world();
+    sensor.update(&scene, false, &mut events);
+    assert_eq!(
+        events.pending,
+        [
+            Enter { actor, target },
+            Enter {
+                actor,
+                target: child
+            }
+        ]
+    );
+    for origin in [far, 0., far] {
+        events.pending.clear();
+        assert!(scene.rebase_origin([origin, 0., 0.], 1.));
+        scene.update_world();
+        sensor.update(&scene, true, &mut events);
+        assert_eq!(sensor.focus, Some(child));
+        assert_eq!(
+            events.pending,
+            [Interact {
+                actor,
+                target: child
+            }]
+        );
+    }
+    events.pending.clear();
+    scene.transform_mut(actor)?.position.x = -0.125;
+    scene.update_world();
+    sensor.update(&scene, false, &mut events);
+    assert_eq!(events.pending, [Exit { actor, target }]);
+    Ok(())
+}
+
+#[test]
 fn interaction_ranks_distances_beyond_f32_square_range() {
     let mut scene = Scene::new();
     let actor = scene.spawn("actor");
@@ -443,6 +530,40 @@ fn steering_checks_post_collision_position() -> anyhow::Result<()> {
 }
 
 #[test]
+fn steering_rejects_waypoints_that_round_into_other_cells() -> anyhow::Result<()> {
+    for base in [8_388_608., 16_777_216., 33_554_432.] {
+        let mut grid = NavGrid::new([3, 2], 1.).ok_or(Error::Invalid)?;
+        grid.origin.x = base;
+        grid.set([2, 0], 0);
+        grid.set([2, 1], 0);
+        let start = grid.center([0, 0]);
+        for goal in [[1, 0], [1, 1]] {
+            let mut route = Route {
+                cells: vec![[0, 0], goal],
+                next: 1,
+            };
+            assert_ne!(grid.cell(grid.center(goal)), Some(goal));
+            for budget in [0.25, 1.5, 4.] {
+                assert_eq!(route.steer(&grid, start, budget), Steering::Blocked);
+                assert_eq!(route.next, 1);
+            }
+        }
+    }
+    let mut grid = NavGrid::new([3, 1], 1.).ok_or(Error::Invalid)?;
+    grid.origin.x = -1.;
+    // Subtraction in f32 rounds this position up to the next cell.
+    let start = Vec2::new(-f32::EPSILON / 4., 0.5);
+    assert_eq!(grid.cell(start), Some([0, 0]));
+    grid.set([0, 0], 0);
+    let mut route = Route {
+        cells: vec![[1, 0], [2, 0]],
+        next: 1,
+    };
+    assert_eq!(route.steer(&grid, start, 2.), Steering::Blocked);
+    Ok(())
+}
+
+#[test]
 fn steering_on_offset_grid_rejects_invalid_samples_and_stops_at_goal() -> anyhow::Result<()> {
     let mut grid = NavGrid::new([3, 2], 0.75).ok_or(Error::Invalid)?;
     grid.origin = Vec2::new(5., -8.);
@@ -582,6 +703,48 @@ fn relative_controls_never_capture_or_release_a_pointer() {
     actions.feed(Control::Mouse(0), 0.);
     assert_eq!(update(&mut ui, &actions), Some(7));
     assert_eq!(ui.capture, None);
+}
+
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+#[test]
+fn focus_replay_is_not_a_keyboard_gesture() {
+    use vela::winit::{
+        event::{
+            ElementState::{Pressed, Released},
+            WindowEvent,
+        },
+        keyboard::{
+            KeyCode::{Enter, Escape},
+            PhysicalKey::Code,
+        },
+    };
+    let mut actions = Actions::default();
+    actions.bind(4, Enter).bind(5, Escape);
+    let mut ui = Ui::default();
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), button("Confirm", 7))
+    };
+    actions.keyboard_input(Code(Enter), Pressed, false, false);
+    actions.window_event(&WindowEvent::Focused(false));
+    actions.end_frame();
+    actions.window_event(&WindowEvent::Focused(true));
+    for key in [Enter, Escape] {
+        actions.keyboard_input(Code(key), Pressed, false, true);
+        actions.keyboard_input(Code(key), Pressed, true, false);
+    }
+    assert_eq!(update(&mut ui, &actions), None);
+    for id in [4, 5] {
+        assert!(!actions.state(id).pressed && !actions.state(id).down());
+    }
+    actions.keyboard_input(Code(Enter), Released, false, false);
+    assert!(!actions.state(4).released);
+    actions.keyboard_input(Code(Enter), Pressed, false, false);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+    actions.keyboard_input(Code(Enter), Released, false, false);
+    assert!(actions.state(4).released);
 }
 
 #[test]

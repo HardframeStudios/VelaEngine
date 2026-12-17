@@ -328,7 +328,11 @@ impl ApplicationHandler for Host {
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
                 use vela::winit::keyboard::{KeyCode::*, PhysicalKey};
                 if let PhysicalKey::Code(code) = event.physical_key
                     && let Some(i) = [

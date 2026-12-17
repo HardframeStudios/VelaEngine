@@ -597,7 +597,11 @@ impl ApplicationHandler for InteractiveApp {
                     surf.configure(dev, cfg);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };

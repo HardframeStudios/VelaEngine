@@ -42,14 +42,14 @@ pub static METER: Meter = Meter;
 
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    pub fn step(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
     pub fn below(&mut self, n: usize) -> usize {
-        (self.next() >> 8) as usize % n.max(1)
+        (self.step() >> 8) as usize % n.max(1)
     }
 }
 pub const WORDS: [u32; 18] = [
@@ -84,7 +84,7 @@ pub fn mutate(rng: &mut Rng, base: &[u8], out: &mut Vec<u8>) {
         let word = rng.below(out.len() / 4) * 4;
         match rng.below(8) {
             0 => out[i] ^= 1 << rng.below(8),
-            1 => out[i] = rng.next() as u8,
+            1 => out[i] = rng.step() as u8,
             2 | 3 => {
                 out[word..word + 4].copy_from_slice(&WORDS[rng.below(WORDS.len())].to_le_bytes())
             }
@@ -462,7 +462,7 @@ fn obj_text() -> Result<()> {
         for _ in 0..1 + rng.below(4) {
             let i = rng.below(text.len());
             match rng.below(4) {
-                0 => text[i] = rng.next() as u8,
+                0 => text[i] = rng.step() as u8,
                 1 => {
                     let end = (i + rng.below(12)).min(text.len());
                     text.drain(i..end);

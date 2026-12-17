@@ -430,6 +430,7 @@ pub fn shadow_run(
     cache: bool,
     mover: Mover,
     frames: u32,
+    drift: f32,
 ) -> Result<Vec<u8>> {
     let t = target(device);
     let mut pipe = LightingPipeline::new(
@@ -467,6 +468,9 @@ pub fn shadow_run(
     let mut palette = BonePalette::new(1);
     for i in 0..8 + frames {
         let moved = if i >= 8 { 1.5 } else { 0. };
+        if drift != 0. {
+            scene.transform_mut(camera)?.position.x += drift;
+        }
         let bone = if mover == Mover::Skinned { moved } else { 0. };
         if mover == Mover::Transform && i == 8 {
             scene.transform_mut(actor)?.position.x = -1. + moved;
@@ -492,15 +496,17 @@ pub fn shadow_run(
 #[test]
 fn p3_shadow_of_a_skinned_mesh_freezes() -> Result<()> {
     let (device, queue) = device()?;
-    for (mover, frames) in [
-        (Mover::Transform, 1),
-        (Mover::Transform, 60),
-        (Mover::Skinned, 1),
-        (Mover::Skinned, 60),
-        (Mover::Skinned, 600),
+    for (mover, frames, drift) in [
+        (Mover::Transform, 1, 0.),
+        (Mover::Transform, 60, 0.),
+        (Mover::Skinned, 1, 0.),
+        (Mover::Skinned, 60, 0.),
+        (Mover::Skinned, 600, 0.),
+        (Mover::Transform, 60, 0.01),
+        (Mover::Skinned, 60, 0.01),
     ] {
-        let want = shadow_run(&device, &queue, false, mover, frames)?;
-        let got = shadow_run(&device, &queue, true, mover, frames)?;
+        let want = shadow_run(&device, &queue, false, mover, frames, drift)?;
+        let got = shadow_run(&device, &queue, true, mover, frames, drift)?;
         let bad = want
             .as_chunks::<4>()
             .0
@@ -509,7 +515,7 @@ fn p3_shadow_of_a_skinned_mesh_freezes() -> Result<()> {
             .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(x, y)| x.abs_diff(*y) > 24))
             .count();
         println!(
-            "P3 {mover:?}, {frames} frames after the move: {bad} of {} pixels differ from the uncached shadow",
+            "P3 {mover:?}, camera {drift} m/frame, {frames} frames after the move: {bad} of {} pixels differ from the uncached shadow",
             SIZE * SIZE
         );
         save(&format!("shadow_{mover:?}_{frames}_cached"), &got)?;

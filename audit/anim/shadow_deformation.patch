@@ -1,0 +1,89 @@
+diff --git a/src/lighting.rs b/src/lighting.rs
+index 06c01b0..3ebee7d 100644
+--- a/src/lighting.rs
++++ b/src/lighting.rs
+@@ -362,6 +362,17 @@ impl LightingPipeline {
+                 },
+             );
+             let sun = sun_from_light(light, radius);
++            #[cfg(all(feature = "gpu-skinning", feature = "post"))]
++            {
++                extractor.deforming.clear();
++                let gpu = lock_scene(&self.scene_gpu);
++                let slots = gpu.pool.slots.iter();
++                extractor.deforming.extend(
++                    slots
++                        .filter(|(_, s)| s.deformation.get().is_some())
++                        .map(|(&key, _)| key),
++                );
++            }
+             extractor.extract(scene, &list, sun, &settings, width, height);
+             #[cfg(feature = "post")]
+             if post_active && let Some(post) = &self.post {
+diff --git a/src/lighting_extract.rs b/src/lighting_extract.rs
+index ef65ee5..81ea7fb 100644
+--- a/src/lighting_extract.rs
++++ b/src/lighting_extract.rs
+@@ -141,6 +141,8 @@ pub struct SceneLightingExtractor {
+     pub settled_pages: [Vec<u64>; 4],
+     /// Scratch bitset of `InstanceTable::dirty` rows for [`Self::sync_settled_shadows`].
+     pub dirty_caster_bits: Vec<u64>,
++    /// Keys of geometries whose pooled vertices are written by compute skinning.
++    pub deforming: Vec<usize>,
+     /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
+     pub row_caster_meta: Vec<RowCasterMeta>,
+     /// Used only when the view passed to `extract` does not mirror the scene.
+@@ -459,7 +461,31 @@ impl SceneLightingExtractor {
+         // A settle miss rebuilds the page so a caster that started moving cannot
+         // leave its old pose behind. Dirty rows stay on the movable pass;
+         // stationary rows are captured by whatever rebuild is already running.
+-        let settle_miss = self.sync_settled_shadows(table);
++        let mut settle_miss = self.sync_settled_shadows(table);
++        // Vertices skinned on the GPU move while their transform rests: never bake them.
++        if !self.deforming.is_empty()
++            && let Some(meshes) = scene.components.get::<Mesh>()
++        {
++            for &row in &self.movable_rows {
++                let (word, bit) = (row as usize >> 6, 1u64 << (row & 63));
++                let deforms = meshes
++                    .values
++                    .get(row as usize)
++                    .is_some_and(|m| self.deforming.contains(&m.geometry.key()));
++                if !deforms || word >= self.dirty_caster_bits.len() {
++                    continue;
++                }
++                self.dirty_caster_bits[word] |= bit;
++                for page in &mut self.settled_pages {
++                    if let Some(bits) = page.get_mut(word)
++                        && (*bits & bit) != 0
++                    {
++                        *bits &= !bit;
++                        settle_miss = true;
++                    }
++                }
++            }
++        }
+         let static_rev = if settle_miss {
+             self.static_revision = self.static_revision.wrapping_add(1);
+             self.static_revision
+diff --git a/src/lighting_shadows.rs b/src/lighting_shadows.rs
+index d5c45dc..ca94de4 100644
+--- a/src/lighting_shadows.rs
++++ b/src/lighting_shadows.rs
+@@ -130,7 +130,15 @@ impl LightingPipeline {
+                     clustered: settings.clustered_shadows,
+                 };
+                 let previous = &self.movable_layers[i];
+-                let changed = next.content.0 == 0 || next.content != previous.content;
++                // Compute skinning moves vertices without touching the instance table.
++                #[cfg(all(feature = "gpu-skinning", feature = "post"))]
++                let deforming = extracted.movable_lists[i].batches.iter().any(|b| {
++                    pool.slot(b.geometry.key())
++                        .is_some_and(|s| s.deformation.get().is_some())
++                });
++                #[cfg(not(all(feature = "gpu-skinning", feature = "post")))]
++                let deforming = false;
++                let changed = deforming || next.content.0 == 0 || next.content != previous.content;
+                 let scheduled = cadence <= 1
+                     || i < start_c
+                     || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);

@@ -146,6 +146,14 @@ pub struct LitRenderer {
     pub timers: Option<StageTimers>,
 }
 
+/// The value of a start-up thread; its panic continues on the caller.
+pub fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 impl LitRenderer {
     pub fn new(
         device: &w::Device,
@@ -342,18 +350,38 @@ impl LitRenderer {
             (buf, bgl, bg, pipe)
         };
 
-        let culler = GpuClusterCuller::new(
-            device,
-            VirtualPipelineLayouts {
+        // Driver compilation dominates start-up. These three groups share no state.
+        let (culler, volumetric, vis_resolve) = std::thread::scope(|scope| {
+            let culler = scope.spawn(|| {
+                GpuClusterCuller::new(
+                    device,
+                    VirtualPipelineLayouts {
+                        surface_format,
+                        lit_bgl: &lit_bgl,
+                        instances_bgl: &instances_bgl,
+                        #[cfg(feature = "hdr")]
+                        prepass_bgl: &prepass_bgl,
+                        #[cfg(feature = "csm")]
+                        shadow_bgl: &shadow_bgl,
+                    },
+                )
+            });
+            let volumetric = scope.spawn(|| VolumetricGpuState::new(device));
+            #[cfg(feature = "hdr")]
+            let vis_resolve = VisResolveState::new(
+                device,
+                &lit_bgl,
+                &row_bgl,
+                &lit_mod,
                 surface_format,
-                lit_bgl: &lit_bgl,
-                instances_bgl: &instances_bgl,
-                #[cfg(feature = "hdr")]
-                prepass_bgl: &prepass_bgl,
-                #[cfg(feature = "csm")]
-                shadow_bgl: &shadow_bgl,
-            },
-        );
+                &screen,
+            );
+            #[cfg(not(feature = "hdr"))]
+            let vis_resolve = ();
+            (joined(culler), joined(volumetric), vis_resolve)
+        });
+        #[cfg(not(feature = "hdr"))]
+        let () = vis_resolve;
         let supports_gpu_cull = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
@@ -382,15 +410,6 @@ impl LitRenderer {
             let pipe = create_resolve_pipeline(device, &pl, &sm, surface_format);
             (buf, bgl, pipe)
         };
-        #[cfg(feature = "hdr")]
-        let vis_resolve = VisResolveState::new(
-            device,
-            &lit_bgl,
-            &row_bgl,
-            &lit_mod,
-            surface_format,
-            &screen,
-        );
 
         #[cfg(feature = "gtao")]
         let (gtao_uniform, gtao_bgl, gtao_filter_bgl, gtao_pipeline, gtao_filter_pipeline) = {
@@ -545,8 +564,6 @@ impl LitRenderer {
             &cell_indices,
             &grid_allocator,
         );
-
-        let volumetric = VolumetricGpuState::new(device);
 
         let lit_bg = {
             #[cfg(feature = "gtao")]

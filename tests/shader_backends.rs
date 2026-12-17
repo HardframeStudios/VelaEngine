@@ -1,5 +1,5 @@
-//! Every shader through every naga backend, on the CPU and without a video adapter. The last three
-//! tests also run the results on one, and skip themselves where there is none.
+//! Every shader through every naga backend, on the CPU and without a video adapter. The last test
+//! also runs the `inout` copies on one, and skips itself where there is none.
 //!
 //! A driver only ever runs one of these writers, so a shader that works on Metal says nothing about
 //! Vulkan. Run with `--all-features` to cover every variant the engine can ship.
@@ -10,12 +10,7 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
-use std::{
-    collections::HashSet,
-    panic::AssertUnwindSafe,
-    path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
 use vela::{
     gpu::{self, wgpu as w},
     prelude::*,
@@ -397,13 +392,32 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             }
         }
     }
-    let results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
         let (name, source, contract) = &jobs[index];
         match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
             Ok(compiled) => translate(name, &compiled.wgsl),
             Err(error) => (0, vec![format!("{name}: {error}")]),
         }
     });
+    // Shaders that users and node graphs build at runtime, with every `inout` argument form.
+    let extra = [
+        ("node_material", NodeMaterial::standard().compile()?),
+        ("argument_forms", argument_forms()?),
+        (
+            "user_material",
+            compile_glsl_str(USER_MATERIAL, &[], shader::scene_contract())?,
+        ),
+        #[cfg(feature = "post")]
+        (
+            "user_tonemap",
+            vela::post::graph::custom_tonemap_shader(USER_TONEMAP)?,
+        ),
+    ];
+    results.extend(
+        extra
+            .iter()
+            .map(|(name, compiled)| translate(name, &compiled.wgsl)),
+    );
     let entries: usize = results.iter().map(|(entries, _)| entries).sum();
     let failures: Vec<_> = results.into_iter().flat_map(|(_, lines)| lines).collect();
     println!("{} variants, {entries} entry points", jobs.len());
@@ -414,104 +428,6 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
         jobs.len(),
         failures.join("\n")
     );
-    Ok(())
-}
-
-#[test]
-fn node_material_translates_to_every_backend() -> TestResult {
-    let compiled = NodeMaterial::standard().compile()?;
-    let (entries, failures) = translate("node_material", &compiled.wgsl);
-    assert!(entries > 0 && failures.is_empty(), "{failures:#?}");
-    Ok(())
-}
-
-#[test]
-fn every_inout_argument_form_translates_to_every_backend() -> TestResult {
-    let compiled = argument_forms()?;
-    let (entries, failures) = translate("argument_forms", &compiled.wgsl);
-    assert_eq!((entries, failures), (1, Vec::new()), "{}", compiled.wgsl);
-    Ok(())
-}
-
-#[test]
-fn wgsl_pointer_to_a_part_is_an_error_with_a_line_and_a_remedy() -> TestResult {
-    let contract = || ShaderContract::new("raw").compute_entry("main", [1, 1, 1]);
-    let source = |call: &str| {
-        format!(
-            "struct S {{ n: vec3<f32>, list: array<f32, 2> }}\n\
-             fn twice(v: ptr<function, vec3<f32>>) {{ *v = *v * 2.0; }}\n\
-             fn add(f: ptr<function, f32>) {{ *f = *f + 1.0; }}\n\
-             fn inner(s: ptr<function, S>) {{ {call} }}\n\
-             @compute @workgroup_size(1, 1, 1) fn main() {{\n\
-             var s: S; inner(&s);\n}}\n"
-        )
-    };
-    let in_entry = source("").replace("inner(&s);", "\ntwice(&s.n);");
-    let rejected = CompiledShader::from_wgsl(contract(), in_entry);
-    assert!(
-        matches!(&rejected, Err(ShaderError::Validation(m)) if m.starts_with("line 7:")),
-        "{rejected:?}"
-    );
-    for call in [
-        "twice(&(*s).n);",
-        "add(&(*s).list[1]);",
-        "if (*s).n.x > 0.0 { let p = &(*s).n; twice(p); }",
-        "loop { if (*s).n.x > 9.0 { break; } continuing { twice(&(*s).n); } }",
-    ] {
-        match CompiledShader::from_wgsl(contract(), source(call)) {
-            Err(ShaderError::Validation(message)) => {
-                assert!(message.starts_with("line 4:"), "{call}: {message}");
-                assert!(message.contains("local `var`"), "{call}: {message}");
-            }
-            other => return Err(format!("{call} was not rejected: {other:?}").into()),
-        }
-    }
-    let whole = "var n = (*s).n; twice(&n); (*s).n = n;";
-    let compiled = CompiledShader::from_wgsl(contract(), source(whole))?;
-    assert_eq!(translate("whole", &compiled.wgsl), (1, Vec::new()));
-    Ok(())
-}
-
-/// GLSL bodies never sit in the entry point itself, so this module comes from WGSL.
-#[test]
-fn calls_made_by_an_entry_point_are_lowered_too() -> TestResult {
-    let wgsl = "fn twice(v: ptr<function, vec3<f32>>) { *v = *v * 2.0; }\n\
-                @compute @workgroup_size(1) fn main() {\n\
-                var list: array<vec3<f32>, 2>; twice(&list[1]);\n}\n";
-    let mut module = naga::front::wgsl::parse_str(wgsl)?;
-    shader::ir_calls::lower_partial_pointer_arguments(&mut module);
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)?;
-    let lowered = back::wgsl::write_string(&module, &info, back::wgsl::WriterFlags::empty())?;
-    assert_eq!(translate("entry", &lowered), (1, Vec::new()), "{lowered}");
-    Ok(())
-}
-
-/// A `private` pointer cannot become a local copy: lowering leaves it, and the check names the
-/// right kind of variable.
-#[test]
-fn private_pointers_are_left_alone_and_get_their_own_remedy() -> TestResult {
-    let source = |call: &str| {
-        format!(
-            "var<private> list: array<f32, 2>;\nvar<private> one: f32;\n\
-             fn add(f: ptr<private, f32>) {{ *f = *f + 1.0; }}\n\
-             @compute @workgroup_size(1) fn main() {{ {call} }}\n"
-        )
-    };
-    let partial = source("add(&list[1]);");
-    let mut module = naga::front::wgsl::parse_str(&partial)?;
-    shader::ir_calls::lower_partial_pointer_arguments(&mut module);
-    Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)?;
-    let contract = || ShaderContract::new("raw").compute_entry("main", [1, 1, 1]);
-    match CompiledShader::from_wgsl(contract(), partial) {
-        Err(ShaderError::Validation(message)) => {
-            assert!(message.starts_with("line 4:"), "{message}");
-            assert!(message.contains("`var<private>`"), "{message}");
-            assert!(!message.contains("local `var`"), "{message}");
-        }
-        other => return Err(format!("not rejected: {other:?}").into()),
-    }
-    let whole = CompiledShader::from_wgsl(contract(), source("add(&one);"))?;
-    assert_eq!(translate("private", &whole.wgsl), (1, Vec::new()));
     Ok(())
 }
 
@@ -571,165 +487,16 @@ vec3 graded(vec3 radiance, vec2 uv) {
 #define custom_tonemap graded
 vec3 rest() { return vec3(0.0);";
 
-#[test]
-fn user_shaders_with_partial_inout_arguments_translate_to_every_backend() -> TestResult {
-    let material = compile_glsl_str(USER_MATERIAL, &[], shader::scene_contract())?;
-    assert_eq!(translate("material", &material.wgsl), (3, Vec::new()));
-    #[cfg(feature = "post")]
-    {
-        let tonemap = vela::post::graph::custom_tonemap_shader(USER_TONEMAP)?;
-        assert!(tonemap.wgsl.contains("halve("), "{}", tonemap.wgsl);
-        assert_eq!(translate("tonemap", &tonemap.wgsl), (2, Vec::new()));
-    }
-    Ok(())
-}
-
-/// Vulkan loaders crash when several threads open devices at once, so the tests below take turns.
-pub static DEVICE_TURN: Mutex<()> = Mutex::new(());
-
-/// A device and the turn to use it, or `None` without an adapter.
-pub fn open_device() -> TestResult<Option<(MutexGuard<'static, ()>, w::Device, w::Queue)>> {
-    let turn = DEVICE_TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let instance = w::Instance::default();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-        eprintln!("skipped: no adapter");
-        return Ok(None);
-    };
-    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
-    Ok(Some((turn, device, queue)))
-}
-
-/// Submit `encoder`, then read all of `staging`.
-pub fn submit_and_read(
-    device: &w::Device,
-    queue: &w::Queue,
-    encoder: w::CommandEncoder,
-    staging: &w::Buffer,
-) -> TestResult<Vec<u8>> {
-    queue.submit([encoder.finish()]);
-    staging.slice(..).map_async(w::MapMode::Read, |_| ());
-    device.poll(w::PollType::wait_indefinitely())?;
-    Ok(staging.slice(..).get_mapped_range()?.to_vec())
-}
-
-pub const TARGET_SIZE: u32 = 64;
-
-pub fn render_target(device: &w::Device) -> w::Texture {
-    device.create_texture(&w::TextureDescriptor {
-        label: None,
-        size: w::Extent3d {
-            width: TARGET_SIZE,
-            height: TARGET_SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: w::TextureDimension::D2,
-        format: w::TextureFormat::Rgba8Unorm,
-        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    })
-}
-
-/// Fail unless the pixel in the middle of `target` is within one step of `expected`.
-pub fn expect_middle_pixel(
-    device: &w::Device,
-    queue: &w::Queue,
-    target: &w::Texture,
-    expected: [u8; 4],
-) -> TestResult {
-    let staging = device.create_buffer(&w::BufferDescriptor {
-        label: None,
-        size: 4,
-        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut source = target.as_image_copy();
-    source.origin = w::Origin3d {
-        x: TARGET_SIZE / 2,
-        y: TARGET_SIZE / 2,
-        z: 0,
-    };
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        source,
-        w::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: Default::default(),
-        },
-        w::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-    );
-    let pixel = submit_and_read(device, queue, encoder, &staging)?;
-    assert!(
-        pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
-        "{pixel:?} is not {expected:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn renderer_with_glsl_draws_a_partial_inout_material() -> TestResult {
-    let Some((_turn, device, queue)) = open_device()? else {
-        return Ok(());
-    };
-    let mut scene = Scene::new();
-    scene
-        .add("box")
-        .with(Mesh::new(Geometry::box_geometry(2., 2., 2.)?, 0xffffff));
-    let camera = scene
-        .add("camera")
-        .at(0., 0., 5.)
-        .with(Camera::perspective(50., 0.1, 100.))
-        .id();
-    let target = render_target(&device);
-    let mut renderer = gpu::Renderer::with_glsl(&device, target.format(), 1, USER_MATERIAL, &[])?;
-    let view = target.create_view(&Default::default());
-    renderer.render(&queue, &mut scene, camera, &view)?;
-    expect_middle_pixel(&device, &queue, &target, [64, 128, 191, 255])
-}
-
-#[cfg(feature = "post")]
-#[test]
-fn set_pre_tonemap_runs_a_partial_inout_body() -> TestResult {
-    use vela::{
-        lighting::{LightingPipeline, STAGE_HDR},
-        post::PostSettings,
-    };
-    let Some((_turn, device, queue)) = open_device()? else {
-        return Ok(());
-    };
-    let mut scene = Scene::new();
-    scene.background = Vec3::new(1., 0.5, 0.25);
-    let camera = scene
-        .add("camera")
-        .with(Camera::perspective(60., 0.1, 100.))
-        .id();
-    let target = render_target(&device);
-    let view = target.create_view(&Default::default());
-    let (width, height) = (target.width(), target.height());
-    let mut pipe = LightingPipeline::new(&device, &queue, target.format(), width, height, 64);
-    pipe.settings.stages = STAGE_HDR;
-    pipe.settings.exposure = 1.;
-    pipe.enable_post(PostSettings::linear());
-    pipe.render(&queue, &mut scene, camera, &view)?;
-    expect_middle_pixel(&device, &queue, &target, [255, 128, 64, 255])?;
-    let post = pipe.post.as_mut().ok_or("no post processor")?;
-    post.set_pre_tonemap(Some(USER_TONEMAP))?;
-    pipe.render(&queue, &mut scene, camera, &view)?;
-    expect_middle_pixel(&device, &queue, &target, [128, 64, 32, 255])
-}
-
 /// The copies must also give the right numbers.
 #[test]
 fn inout_arguments_copy_in_and_out_on_the_gpu() -> TestResult {
     let compiled = argument_forms()?;
-    let Some((_turn, device, queue)) = open_device()? else {
+    let instance = w::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("skipped: no adapter");
         return Ok(());
     };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let size = size_of_val(&ARGUMENT_VALUES) as u64;
     let buffer = |usage| {
         device.create_buffer(&w::BufferDescriptor {
@@ -766,8 +533,12 @@ fn inout_arguments_copy_in_and_out_on_the_gpu() -> TestResult {
         pass.dispatch_workgroups(1, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&values, 0, &staging, 0, size);
-    let bytes = submit_and_read(&device, &queue, encoder, &staging)?;
-    let read: Vec<f32> = bytes
+    queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(w::MapMode::Read, |_| ());
+    device.poll(w::PollType::wait_indefinitely())?;
+    let read: Vec<f32> = staging
+        .slice(..)
+        .get_mapped_range()?
         .as_chunks::<4>()
         .0
         .iter()

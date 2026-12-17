@@ -1,0 +1,9 @@
+
+running 1 test
+test w_meshlet_quality ... garden_ground(0,0) 56x56: 49 meshlets, 128.0 tris/meshlet, 89.3 verts/meshlet, 0.698 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.437, build median 1.4 ms
+terrain 1500x1500: 35157 meshlets, 128.0 tris/meshlet, 90.0 verts/meshlet, 0.703 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.658, build median 105.6 ms
+sphere r2.5 48x32: 24 meshlets, 124.0 tris/meshlet, 88.0 verts/meshlet, 0.709 verts/tri, 4.2% < 64 tris, sphere r / disk r 1.450, build median 0.7 ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.11s
+

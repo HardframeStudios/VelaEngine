@@ -1,0 +1,26 @@
+
+running 1 test
+test c_error_honesty ... == garden_ground(0,0) 56x56: 14 groups sampled; H(members->outputs)/error median 0.85 p90 1.00 max 1.00; H(outputs->members)/error median 0.89 p90 1.00 max 1.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 9 (lod 0): H(m->o) 2.3748e-3 H(o->m) 2.7844e-3 claimed error 2.7882e-3 ratio 1.00
+== garden_ground(12,12) 56x56: 13 groups sampled; H(members->outputs)/error median 0.98 p90 1.00 max 1.00; H(outputs->members)/error median 0.92 p90 0.99 max 1.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 12 (lod 0): H(m->o) 4.3937e-3 H(o->m) 4.3467e-3 claimed error 4.3976e-3 ratio 1.00
+== garden_outcrop(seed 0) 40x40: 8 groups sampled; H(members->outputs)/error median 0.62 p90 0.84 max 1.00; H(outputs->members)/error median 0.62 p90 0.72 max 0.74; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 5 (lod 0): H(m->o) 3.0766e-2 H(o->m) 2.2274e-2 claimed error 3.0767e-2 ratio 1.00
+== garden_outcrop(seed 41.1) 40x40: 8 groups sampled; H(members->outputs)/error median 0.61 p90 0.76 max 0.82; H(outputs->members)/error median 0.48 p90 0.67 max 0.75; H/local-error median 0.77 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 5 (lod 0): H(m->o) 2.6268e-2 H(o->m) 2.1302e-2 claimed error 3.2193e-2 ratio 0.82
+== terrain 300x300: 317 groups sampled; H(members->outputs)/error median 0.92 p90 1.00 max 1.00; H(outputs->members)/error median 0.92 p90 1.00 max 1.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 158 (lod 0): H(m->o) 1.2110e0 H(o->m) 1.0665e0 claimed error 1.2114e0 ratio 1.00
+== sphere r2.5 48x32: 7 groups sampled; H(members->outputs)/error median 0.79 p90 1.00 max 1.00; H(outputs->members)/error median 0.76 p90 0.91 max 1.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 5 (lod 0): H(m->o) 1.7153e-2 H(o->m) 1.4947e-2 claimed error 1.7155e-2 ratio 1.00
+== flat-shaded outcrop(seed 0): 11 groups sampled; H(members->outputs)/error median 0.65 p90 0.97 max 1.00; H(outputs->members)/error median 0.78 p90 0.88 max 0.90; H/local-error median 0.87 p90 0.97; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 11 (lod 0): H(m->o) 3.2009e-2 H(o->m) 2.4863e-2 claimed error 3.2010e-2 ratio 1.00
+== flat-shaded sphere 32x24: 6 groups sampled; H(members->outputs)/error median 0.99 p90 1.00 max 1.00; H(outputs->members)/error median 0.87 p90 1.00 max 1.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 6 (lod 0): H(m->o) 1.5535e-2 H(o->m) 1.3663e-2 claimed error 1.5535e-2 ratio 1.00
+== hard-edged box 24x24/face: 15 groups sampled; H(members->outputs)/error median 0.00 p90 0.00 max 0.01; H(outputs->members)/error median 0.00 p90 0.00 max 0.00; H/local-error median 0.00 p90 0.01; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 7 (lod 1): H(m->o) 1.9073e-6 H(o->m) 5.9605e-7 claimed error 3.3353e-4 ratio 0.01
+== cards 64x64: 20 groups sampled; H(members->outputs)/error median 0.68 p90 1.00 max 1.00; H(outputs->members)/error median 0.00 p90 0.00 max 0.00; H/local-error median 1.00 p90 1.00; groups with H>error 0 (0.0%), H>2*error 0
+   worst group 18 (lod 0): H(m->o) 3.2868e0 H(o->m) 7.8651e-6 claimed error 3.2868e0 ratio 1.00
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 4.27s
+

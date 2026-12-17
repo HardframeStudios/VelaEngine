@@ -1,0 +1,20 @@
+
+running 1 test
+test d_scale_invariance ... == garden_outcrop(seed 0)
+  s= 0.0001: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 128] error/s median 8.972e-2 max 2.707e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+  s=  0.001: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 128] error/s median 8.548e-2 max 2.744e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+  s=   0.01: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 127] error/s median 8.549e-2 max 2.404e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+  s=      1: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 127] error/s median 8.841e-2 max 2.400e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+  s=    100: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 128] error/s median 8.548e-2 max 2.803e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+  s=   1000: groups     9 levels  5 tris/level [3200, 1212, 460, 229, 127] error/s median 8.548e-2 max 2.865e-1; cut tris at 0.5R/2R/8R [3200, 3200, 3200]
+== terrain 120x120
+  s= 0.0001: groups    53 levels  8 tris/level [28800, 10913, 4131, 1568, 784, 392, 196, 128] error/s median 4.516e0 max 1.868e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+  s=  0.001: groups    55 levels  8 tris/level [28800, 10913, 4135, 1567, 783, 392, 196, 128] error/s median 4.516e0 max 2.237e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+  s=   0.01: groups    53 levels  8 tris/level [28800, 10913, 4131, 1567, 784, 392, 196, 128] error/s median 4.439e0 max 2.037e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+  s=      1: groups    53 levels  8 tris/level [28800, 10913, 4131, 1567, 784, 391, 195, 128] error/s median 4.516e0 max 1.985e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+  s=    100: groups    53 levels  8 tris/level [28800, 10913, 4130, 1568, 784, 392, 196, 128] error/s median 4.438e0 max 1.937e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+  s=   1000: groups    53 levels  8 tris/level [28800, 10913, 4131, 1567, 784, 392, 196, 127] error/s median 4.439e0 max 1.994e2; cut tris at 0.5R/2R/8R [28800, 28800, 10913]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.20s
+

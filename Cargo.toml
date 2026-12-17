@@ -168,3 +168,15 @@ debug = 1
 
 [profile.dev.build-override]
 debug = 0
+
+[[test]]
+name = "audit_vgeom"
+path = "audit/vgeom/audit_vgeom.rs"
+
+[[test]]
+name = "audit_vgeom_gpu"
+path = "audit/vgeom/gpu_model.rs"
+
+[[test]]
+name = "audit_vgeom_rev"
+path = "audit/vgeom/rev_new.rs"

@@ -1,0 +1,9 @@
+/tmp/vela-audit/dump/v_gardenground0056x56.bin: 6272 tris
+  buildMeshlets(0.25)          49 meshlets, 128.0 tris/meshlet, 83.3 verts/meshlet, 0.651 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.547, 3.3 ms
+  buildMeshletsSpatial         64 meshlets, 98.0 tris/meshlet, 64.7 verts/meshlet, 0.660 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.370, 1.0 ms
+/tmp/vela-audit/dump/terrain1500.bin: 4500000 tris
+  buildMeshlets(0.25)       35157 meshlets, 128.0 tris/meshlet, 82.8 verts/meshlet, 0.647 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.389, 2326.9 ms
+  buildMeshletsSpatial      50422 meshlets, 89.2 tris/meshlet, 59.9 verts/meshlet, 0.671 verts/tri, 5.8% < 64 tris, sphere r / disk r 1.469, 1969.5 ms
+/tmp/vela-audit/dump/v_spherer2548x32.bin: 2976 tris
+  buildMeshlets(0.25)          24 meshlets, 124.0 tris/meshlet, 86.5 verts/meshlet, 0.697 verts/tri, 4.2% < 64 tris, sphere r / disk r 1.401, 0.8 ms
+  buildMeshletsSpatial         32 meshlets, 93.0 tris/meshlet, 63.8 verts/meshlet, 0.685 verts/tri, 0.0% < 64 tris, sphere r / disk r 1.415, 0.2 ms

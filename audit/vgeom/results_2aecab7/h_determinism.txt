@@ -1,0 +1,8 @@
+
+running 1 test
+test h_determinism ... cpus 32: terrain 512: leaf clusters 4096 groups 919 levels 11 hash 108392497cd8475e
+cpus 32: terrain 1500: leaf clusters 35157 groups 7901 levels 13 hash 089df8372954da05
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.38s
+

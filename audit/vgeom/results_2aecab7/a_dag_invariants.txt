@@ -1,0 +1,136 @@
+
+running 1 test
+test a_dag_invariants ... 
+== garden_ground(0,0) 56x56: 6272 tris, build 13.0 ms, 15 groups, 91 clusters, 6 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:3 2:1 4:1 8:9 10:1
+  L0: groups     7 clusters     49 tris     6272 tris/cluster  128.0 verts/cluster   89.3 clusters<64 tris   0.0%
+  L1: groups     4 clusters     25 tris     2379 tris/cluster   95.2 verts/cluster   73.9 clusters<64 tris   4.0%
+  L2: groups     1 clusters     10 tris      899 tris/cluster   89.9 verts/cluster   71.7 clusters<64 tris  10.0%
+  L3: groups     1 clusters      4 tris      449 tris/cluster  112.2 verts/cluster   77.0 clusters<64 tris   0.0%
+  L4: groups     1 clusters      2 tris      225 tris/cluster  112.5 verts/cluster   79.5 clusters<64 tris   0.0%
+  L5: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   90.0 clusters<64 tris   0.0%
+
+== garden_ground(12,12) 56x56: 6272 tris, build 8.8 ms, 14 groups, 89 clusters, 6 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 3:1 4:1 7:2 8:7 9:1
+  L0: groups     7 clusters     49 tris     6272 tris/cluster  128.0 verts/cluster   88.8 clusters<64 tris   0.0%
+  L1: groups     3 clusters     24 tris     2377 tris/cluster   99.0 verts/cluster   74.9 clusters<64 tris   0.0%
+  L2: groups     1 clusters      9 tris      900 tris/cluster  100.0 verts/cluster   76.0 clusters<64 tris   0.0%
+  L3: groups     1 clusters      4 tris      449 tris/cluster  112.2 verts/cluster   77.2 clusters<64 tris   0.0%
+  L4: groups     1 clusters      2 tris      225 tris/cluster  112.5 verts/cluster   79.0 clusters<64 tris   0.0%
+  L5: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   87.0 clusters<64 tris   0.0%
+
+== garden_outcrop(seed 0) 40x40: 3200 tris, build 6.0 ms, 9 groups, 46 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 3:1 5:2 6:1 8:3
+  L0: groups     4 clusters     25 tris     3200 tris/cluster  128.0 verts/cluster   89.9 clusters<64 tris   0.0%
+  L1: groups     2 clusters     13 tris     1212 tris/cluster   93.2 verts/cluster   67.8 clusters<64 tris   0.0%
+  L2: groups     1 clusters      5 tris      460 tris/cluster   92.0 verts/cluster   65.4 clusters<64 tris   0.0%
+  L3: groups     1 clusters      2 tris      229 tris/cluster  114.5 verts/cluster   73.5 clusters<64 tris   0.0%
+  L4: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   76.0 clusters<64 tris   0.0%
+
+== garden_outcrop(seed 41.1) 40x40: 3200 tris, build 6.2 ms, 9 groups, 46 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:2 2:1 5:1 6:1 7:1 8:3
+  L0: groups     4 clusters     25 tris     3200 tris/cluster  128.0 verts/cluster   90.1 clusters<64 tris   0.0%
+  L1: groups     2 clusters     13 tris     1214 tris/cluster   93.4 verts/cluster   69.2 clusters<64 tris   7.7%
+  L2: groups     1 clusters      5 tris      460 tris/cluster   92.0 verts/cluster   68.2 clusters<64 tris   0.0%
+  L3: groups     1 clusters      2 tris      230 tris/cluster  115.0 verts/cluster   72.0 clusters<64 tris   0.0%
+  L4: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   77.0 clusters<64 tris   0.0%
+
+== terrain 300x300: 180000 tris, build 85.1 ms, 318 groups, 2509 clusters, 10 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 4; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:14 3:7 4:8 5:6 6:8 7:23 8:227 9:1 12:1 15:1 16:21
+  L0: groups   192 clusters   1407 tris   180000 tris/cluster  127.9 verts/cluster   89.5 clusters<64 tris   0.1%
+  L1: groups    94 clusters    696 tris    68219 tris/cluster   98.0 verts/cluster   77.2 clusters<64 tris   0.0%
+  L2: groups    19 clusters    266 tris    25835 tris/cluster   97.1 verts/cluster   82.8 clusters<64 tris   0.0%
+  L3: groups     6 clusters     84 tris     9818 tris/cluster  116.9 verts/cluster   98.3 clusters<64 tris   0.0%
+  L4: groups     2 clusters     32 tris     3724 tris/cluster  116.4 verts/cluster   99.3 clusters<64 tris   0.0%
+  L5: groups     1 clusters     12 tris     1413 tris/cluster  117.8 verts/cluster   96.9 clusters<64 tris   0.0%
+  L6: groups     1 clusters      6 tris      706 tris/cluster  117.7 verts/cluster   83.8 clusters<64 tris   0.0%
+  L7: groups     1 clusters      3 tris      353 tris/cluster  117.7 verts/cluster   83.3 clusters<64 tris   0.0%
+  L8: groups     1 clusters      2 tris      176 tris/cluster   88.0 verts/cluster   66.5 clusters<64 tris   0.0%
+  L9: groups     1 clusters      1 tris      127 tris/cluster  127.0 verts/cluster   95.0 clusters<64 tris   0.0%
+
+== sphere r2.5 48x32: 2976 tris, build 4.3 ms, 8 groups, 43 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 4:1 5:1 7:1 8:3
+  L0: groups     3 clusters     24 tris     2976 tris/cluster  124.0 verts/cluster   88.0 clusters<64 tris   4.2%
+  L1: groups     2 clusters     11 tris     1128 tris/cluster  102.5 verts/cluster   77.5 clusters<64 tris   0.0%
+  L2: groups     1 clusters      5 tris      426 tris/cluster   85.2 verts/cluster   67.4 clusters<64 tris   0.0%
+  L3: groups     1 clusters      2 tris      212 tris/cluster  106.0 verts/cluster   65.0 clusters<64 tris   0.0%
+  L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
+
+== flat-shaded outcrop(seed 0): 3200 tris, build 5.6 ms, 12 groups, 71 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 2; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 4:1 5:2 6:1 8:6
+  L0: groups     7 clusters     50 tris     3200 tris/cluster   64.0 verts/cluster  192.0 clusters<64 tris  50.0%
+  L1: groups     2 clusters     13 tris     1208 tris/cluster   92.9 verts/cluster  157.8 clusters<64 tris   0.0%
+  L2: groups     1 clusters      5 tris      457 tris/cluster   91.4 verts/cluster  161.2 clusters<64 tris   0.0%
+  L3: groups     1 clusters      2 tris      229 tris/cluster  114.5 verts/cluster  198.5 clusters<64 tris   0.0%
+  L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  217.0 clusters<64 tris   0.0%
+
+== flat-shaded sphere 32x24: 1472 tris, build 3.5 ms, 7 groups, 35 clusters, 5 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 1; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 3:1 6:1 7:1 8:2
+  L0: groups     3 clusters     23 tris     1472 tris/cluster   64.0 verts/cluster  192.0 clusters<64 tris  47.8%
+  L1: groups     1 clusters      6 tris      558 tris/cluster   93.0 verts/cluster   71.5 clusters<64 tris   0.0%
+  L2: groups     1 clusters      3 tris      278 tris/cluster   92.7 verts/cluster   59.0 clusters<64 tris   0.0%
+  L3: groups     1 clusters      2 tris      138 tris/cluster   69.0 verts/cluster   46.0 clusters<64 tris   0.0%
+  L4: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster   66.0 clusters<64 tris   0.0%
+
+== hard-edged box 24x24/face: 6912 tris, build 9.5 ms, 16 groups, 97 clusters, 6 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 4; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:2 3:1 4:1 5:1 7:2 8:7 10:1
+  L0: groups     8 clusters     54 tris     6912 tris/cluster  128.0 verts/cluster   95.2 clusters<64 tris   0.0%
+  L1: groups     4 clusters     26 tris     2618 tris/cluster  100.7 verts/cluster   83.9 clusters<64 tris   0.0%
+  L2: groups     1 clusters     10 tris      992 tris/cluster   99.2 verts/cluster   88.8 clusters<64 tris   0.0%
+  L3: groups     1 clusters      4 tris      496 tris/cluster  124.0 verts/cluster   98.2 clusters<64 tris   0.0%
+  L4: groups     1 clusters      2 tris      248 tris/cluster  124.0 verts/cluster  104.5 clusters<64 tris   0.0%
+  L5: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  107.0 clusters<64 tris   0.0%
+
+== cards 64x64: 8192 tris, build 15.2 ms, 21 groups, 123 clusters, 7 levels, root clusters 1
+  monotone: parent.error<=child.error 0; parent sphere !⊇ child 0 (max excess 0.00e0 r); root sphere excess 0.000e0; error>max_child_error 0
+  parents: max distinct 1; groups >16 parents (truncated) 0; missing parent links 0; non-root groups with 0 outputs 0
+  tiles: sphere !⊇ group 0; tile err < group err 0
+  verts outside cluster sphere 0 (max 0.00e0 r); outside group sphere 0 (max 0.00e0); outside cluster box 0
+  group size histogram 1:1 2:1 3:1 4:8 5:1 8:8 16:1
+  L0: groups     8 clusters     64 tris     8192 tris/cluster  128.0 verts/cluster  256.0 clusters<64 tris   0.0%
+  L1: groups     8 clusters     32 tris     3104 tris/cluster   97.0 verts/cluster  198.5 clusters<64 tris   0.0%
+  L2: groups     1 clusters     16 tris     1168 tris/cluster   73.0 verts/cluster  148.0 clusters<64 tris   0.0%
+  L3: groups     1 clusters      5 tris      584 tris/cluster  116.8 verts/cluster  236.4 clusters<64 tris   0.0%
+  L4: groups     1 clusters      3 tris      292 tris/cluster   97.3 verts/cluster  197.3 clusters<64 tris   0.0%
+  L5: groups     1 clusters      2 tris      146 tris/cluster   73.0 verts/cluster  147.0 clusters<64 tris   0.0%
+  L6: groups     1 clusters      1 tris      128 tris/cluster  128.0 verts/cluster  256.0 clusters<64 tris   0.0%
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.18s
+

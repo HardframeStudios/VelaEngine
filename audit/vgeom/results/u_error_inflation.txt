@@ -1,0 +1,9 @@
+
+running 1 test
+test u_error_inflation ... == terrain 300x300: monotone violations 0; max error inflation 1.069x; cut tris (dir 1) 0.25R 118181->118181, 0.5R 97939->97939, 1R 65745->65745, 2R 34029->33835, 4R 27376->27376, 8R 19866->19866, 16R 15033->15033; 14 views total 763316 -> 762558 (-0.1%)
+== terrain 1500x1500: monotone violations 0; max error inflation 1.105x; cut tris (dir 1) 0.25R 640938->639342, 0.5R 530416->529904, 1R 387950->386764, 2R 293928->293552, 4R 218178->217776, 8R 131504->130983, 16R 75132->74503; 14 views total 4597560 -> 4584561 (-0.3%)
+== garden_ground(0,0) 56x56: monotone violations 0; max error inflation 1.031x; cut tris (dir 1) 0.25R 4667->4667, 0.5R 4107->4107, 1R 1901->1901, 2R 902->902, 4R 352->352, 8R 128->128, 16R 128->128; 14 views total 23360 -> 23360 (+0.0%)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 4.70s
+

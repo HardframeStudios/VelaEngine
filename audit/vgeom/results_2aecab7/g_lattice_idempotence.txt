@@ -1,0 +1,10 @@
+
+running 1 test
+test g_lattice_idempotence ... origin, 12 m: quantum 7.629e-6 (exp -17), f32 ulp at offset 1.431e-6; snap not idempotent 0/200000; max |p - snap(p)| 5.395e-6 (quantum/2 = 3.815e-6)
++1 km, 12 m: quantum 7.629e-6 (exp -17), f32 ulp at offset 1.192e-4; snap not idempotent 0/200000; max |p - snap(p)| 0.000e0 (quantum/2 = 3.815e-6)
++10 km, 12 m: quantum 7.629e-6 (exp -17), f32 ulp at offset 1.192e-3; snap not idempotent 0/200000; max |p - snap(p)| 0.000e0 (quantum/2 = 3.815e-6)
++10 km, 1.6 km: quantum 9.766e-4 (exp -10), f32 ulp at offset 1.192e-3; snap not idempotent 0/200000; max |p - snap(p)| 0.000e0 (quantum/2 = 4.883e-4)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.03s
+

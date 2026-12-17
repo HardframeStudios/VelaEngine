@@ -1,0 +1,26 @@
+
+running 1 test
+test m_level_uniform_cracks ... == garden_ground(0,0) 56x56: fallback per level [0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9955A L2:0cr/0dup/145.9973A L3:0cr/0dup/145.9984A L4:0cr/0dup/146.0023A L5:0cr/0dup/146.0142A
+== garden_ground(12,12) 56x56: fallback per level [0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9956A L2:0cr/0dup/145.9967A L3:0cr/0dup/145.9982A L4:0cr/0dup/146.0018A L5:0cr/0dup/146.0079A
+== garden_outcrop(seed 0) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:0cr/0dup/17.7157A L2:0cr/0dup/17.3767A L3:0cr/0dup/17.1835A L4:0cr/0dup/17.0418A
+== garden_outcrop(seed 41.1) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.9164A L1:0cr/0dup/17.8758A L2:0cr/0dup/17.4716A L3:0cr/0dup/17.3633A L4:0cr/0dup/17.2907A
+== terrain 300x300: fallback per level [0, 0, 0, 0, 0, 0]
+   L0:0cr/0dup/3354311.6133A L1:0cr/0dup/3356337.8346A L2:0cr/0dup/3364439.6823A L3:0cr/0dup/3375707.9893A L4:0cr/0dup/3336781.7893A L5:0cr/0dup/3309109.4331A L6:0cr/0dup/3279191.7411A L7:0cr/0dup/3228310.6656A L8:0cr/0dup/2958179.1542A L9:0cr/0dup/2888968.2917A
+== sphere r2.5 48x32: fallback per level [0, 0, 0]
+   L0:0cr/0dup/78.3333A L1:0cr/0dup/78.2616A L2:0cr/0dup/78.0571A L3:0cr/0dup/77.8982A L4:0cr/0dup/77.7469A
+== flat-shaded outcrop(seed 0): fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:0cr/0dup/17.7196A L2:0cr/0dup/17.3983A L3:0cr/0dup/17.2705A L4:0cr/0dup/17.1630A
+== flat-shaded sphere 32x24: fallback per level [0, 0]
+   L0:0cr/0dup/12.4992A L1:0cr/0dup/12.4717A L2:0cr/0dup/12.4535A L3:0cr/0dup/12.4140A L4:0cr/0dup/12.4077A
+== hard-edged box 24x24/face: fallback per level [0, 0, 0]
+   L0:0cr/0dup/24.0000A L1:0cr/0dup/24.0000A L2:0cr/0dup/24.0000A L3:0cr/0dup/24.0000A L4:0cr/0dup/24.0000A L5:0cr/0dup/24.0000A
+== cards 64x64: fallback per level [0, 0, 0]
+   L0:0cr/0dup/3317.7605A L1:0cr/0dup/1257.1427A L2:0cr/0dup/473.0552A L3:0cr/0dup/236.5291A L4:0cr/0dup/118.2650A L5:0cr/0dup/59.1327A L6:0cr/0dup/51.8424A
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.95s
+

@@ -1,0 +1,12 @@
+
+running 1 test
+test o_stuck_vs_scale ... terrain 1000 x1: levels 10 root clusters 1 sum tris over levels 3221104
+   L0:x0.38/0%stuck/15%locked L1:x0.38/0%stuck/15%locked L2:x0.38/1%stuck/12%locked L3:x0.38/0%stuck/13%locked L4:x0.38/0%stuck/14%locked L5:x0.38/0%stuck/19%locked L6:x0.38/0%stuck/10%locked L7:x0.38/0%stuck/7%locked L8:x0.15/0%stuck/0%locked
+terrain 1000 x0.01: levels 10 root clusters 1 sum tris over levels 3221390
+   L0:x0.38/0%stuck/15%locked L1:x0.38/0%stuck/15%locked L2:x0.38/0%stuck/13%locked L3:x0.38/2%stuck/13%locked L4:x0.38/0%stuck/13%locked L5:x0.38/0%stuck/19%locked L6:x0.38/0%stuck/12%locked L7:x0.38/0%stuck/4%locked L8:x0.15/0%stuck/0%locked
+terrain 1000 x0.001: levels 10 root clusters 1 sum tris over levels 3221538
+   L0:x0.38/0%stuck/15%locked L1:x0.38/0%stuck/15%locked L2:x0.38/1%stuck/13%locked L3:x0.38/3%stuck/13%locked L4:x0.38/3%stuck/14%locked L5:x0.38/0%stuck/18%locked L6:x0.38/0%stuck/12%locked L7:x0.38/0%stuck/4%locked L8:x0.15/0%stuck/0%locked
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.99s
+

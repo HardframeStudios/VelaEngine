@@ -1,0 +1,47 @@
+
+running 1 test
+test s_duplicated_faces ...    groups@L0 error/R 3.27e-7..3.27e-7 -> L1 visible from 0.0 R
+   groups@L1 error/R 6.61e-7..6.61e-7 -> L2 visible from 0.0 R
+   groups@L2 error/R 7.79e-5..8.48e-2 -> L3 visible from 0.1 R
+   groups@L3 error/R 1.33e-1..1.42e-1 -> L4 visible from 124.7 R
+   groups@L4 error/R 1.94e-1..1.94e-1 -> L5 visible from 181.1 R
+   cuts: 0.5R: 12448 tris, holes 48 half-edges, area -0.4% | 1R: 12448 tris, holes 48 half-edges, area -0.4% | 2R: 12448 tris, holes 48 half-edges, area -0.4% | 4R: 12448 tris, holes 48 half-edges, area -0.4% | 8R: 12448 tris, holes 48 half-edges, area -0.4% | 16R: 12448 tris, holes 48 half-edges, area -0.4% | 32R: 11526 tris, holes 215 half-edges, area -7.4% | 64R: 4177 tris, holes 688 half-edges, area -59.4% | 128R: 277 tris, holes 67 half-edges, area -88.8%
+== garden_ground(0,0) 56x56 x2 reversed: 12544 tris, build 25.4 ms, 6 levels, 49 groups
+   L0: 12544 tris front A 291.990 back A 0.000 front cracks 0
+   L1: 12544 tris front A 291.990 back A 0.000 front cracks 0
+   L2: 12544 tris front A 291.990 back A 0.000 front cracks 0
+   L3: 239 tris front A 24.060 back A 20.955 front cracks 433
+   L4: 80 tris front A 11.736 back A 11.169 front cracks 138
+   L5: 65 tris front A 10.973 back A 10.471 front cracks 113
+   groups@L0 error/R 2.88e-7..2.88e-7 -> L1 visible from 0.0 R
+   groups@L1 error/R 5.81e-7..5.81e-7 -> L2 visible from 0.0 R
+   groups@L2 error/R 8.80e-7..8.80e-7 -> L3 visible from 0.0 R
+   groups@L3 error/R 1.19e-6..1.19e-6 -> L4 visible from 0.0 R
+   groups@L4 error/R 8.71e-3..3.58e-2 -> L5 visible from 8.1 R
+   groups@L5 error/R 3.33e-2..6.40e-2 -> L6 visible from 31.1 R
+   groups@L6 error/R 9.10e-2..9.88e-2 -> L7 visible from 85.1 R
+   groups@L7 error/R 1.44e-1..1.44e-1 -> L8 visible from 134.6 R
+   cuts: 0.5R: 57600 tris, holes 0 half-edges, area +0.0% | 1R: 57600 tris, holes 0 half-edges, area +0.0% | 2R: 57600 tris, holes 0 half-edges, area +0.0% | 4R: 57600 tris, holes 0 half-edges, area +0.0% | 8R: 57600 tris, holes 0 half-edges, area +0.0% | 16R: 41294 tris, holes 1166 half-edges, area -26.5% | 32R: 4768 tris, holes 722 half-edges, area -84.1% | 64R: 741 tris, holes 39 half-edges, area -94.0% | 128R: 242 tris, holes 12 half-edges, area -97.7%
+== terrain 120x120 x2 reversed: 57600 tris, build 76.6 ms, 9 levels, 367 groups
+   L0: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L1: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L2: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L3: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L4: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L5: 1065 tris front A 398494.646 back A 403713.603 front cracks 2385
+   L6: 365 tris front A 194305.297 back A 203639.779 front cracks 739
+   L7: 119 tris front A 75401.791 back A 78758.643 front cracks 241
+   L8: 52 tris front A 34045.865 back A 35715.256 front cracks 120
+   groups@L0 error/R 3.44e-7..3.44e-7 -> L1 visible from 0.0 R
+   groups@L1 error/R 4.42e-2..1.50e-1 -> L2 visible from 41.3 R
+   groups@L2 error/R 2.37e-1..2.37e-1 -> L3 visible from 221.8 R
+   cuts: 0.5R: 5952 tris, holes 0 half-edges, area +0.0% | 1R: 5952 tris, holes 0 half-edges, area +0.0% | 2R: 5952 tris, holes 0 half-edges, area +0.0% | 4R: 5952 tris, holes 0 half-edges, area +0.0% | 8R: 5952 tris, holes 0 half-edges, area +0.0% | 16R: 5952 tris, holes 0 half-edges, area +0.0% | 32R: 5952 tris, holes 0 half-edges, area +0.0% | 64R: 5077 tris, holes 65 half-edges, area -10.8% | 128R: 1091 tris, holes 103 half-edges, area -71.5%
+== sphere r2.5 48x32 x2 reversed: 5952 tris, build 7.5 ms, 4 levels, 16 groups
+   L0: 5952 tris front A 156.667 back A 0.000 front cracks 0
+   L1: 5952 tris front A 156.667 back A 0.000 front cracks 0
+   L2: 110 tris front A 10.925 back A 10.824 front cracks 218
+   L3: 55 tris front A 7.399 back A 7.523 front cracks 97
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.28s
+

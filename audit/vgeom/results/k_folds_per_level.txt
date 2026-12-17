@@ -1,0 +1,32 @@
+
+running 1 test
+test k_folds_per_level ... terrain 300 L0: tris   180000 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L1: tris    68163 folded (n.y>0)    13 (0.019% of tris, 0.0017% of area)
+terrain 300 L2: tris    25935 folded (n.y>0)    25 (0.096% of tris, 0.0072% of area)
+terrain 300 L3: tris    10527 folded (n.y>0)    32 (0.304% of tris, 0.1128% of area)
+terrain 300 L4: tris     4327 folded (n.y>0)    27 (0.624% of tris, 0.2102% of area)
+terrain 300 L5: tris     1738 folded (n.y>0)    16 (0.921% of tris, 0.6667% of area)
+terrain 300 L6: tris      659 folded (n.y>0)     7 (1.062% of tris, 0.5409% of area)
+terrain 300 L7: tris      329 folded (n.y>0)     3 (0.912% of tris, 0.4752% of area)
+terrain 300 L8: tris      165 folded (n.y>0)     2 (1.212% of tris, 0.1515% of area)
+terrain 300 L9: tris      127 folded (n.y>0)     2 (1.575% of tris, 0.2334% of area)
+terrain 1500 L0: tris  4500000 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L1: tris  1704775 folded (n.y>0)   236 (0.014% of tris, 0.0002% of area)
+terrain 1500 L2: tris   649605 folded (n.y>0)   638 (0.098% of tris, 0.0018% of area)
+terrain 1500 L3: tris   260189 folded (n.y>0)   657 (0.253% of tris, 0.0158% of area)
+terrain 1500 L4: tris   120737 folded (n.y>0)   497 (0.412% of tris, 0.0886% of area)
+terrain 1500 L5: tris    63249 folded (n.y>0)   339 (0.536% of tris, 0.1469% of area)
+terrain 1500 L6: tris    35159 folded (n.y>0)   291 (0.828% of tris, 0.4481% of area)
+terrain 1500 L7: tris    20795 folded (n.y>0)   217 (1.044% of tris, 0.7913% of area)
+terrain 1500 L8: tris    12098 folded (n.y>0)   146 (1.207% of tris, 0.8535% of area)
+terrain 1500 L9: tris     7666 folded (n.y>0)   116 (1.513% of tris, 0.8982% of area)
+terrain 1500 L10: tris     4281 folded (n.y>0)    75 (1.752% of tris, 1.0521% of area)
+terrain 1500 L11: tris     2219 folded (n.y>0)    47 (2.118% of tris, 1.5433% of area)
+terrain 1500 L12: tris     1041 folded (n.y>0)    27 (2.594% of tris, 1.2631% of area)
+terrain 1500 L13: tris      473 folded (n.y>0)    13 (2.748% of tris, 1.1879% of area)
+terrain 1500 L14: tris      237 folded (n.y>0)     6 (2.532% of tris, 0.9585% of area)
+terrain 1500 L15: tris      127 folded (n.y>0)     3 (2.362% of tris, 0.4854% of area)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 2.16s
+

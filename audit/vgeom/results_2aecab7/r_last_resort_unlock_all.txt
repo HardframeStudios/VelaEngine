@@ -1,0 +1,12 @@
+
+running 1 test
+test r_last_resort_unlock_all ... garden_ground(0,0) 56x56: 7 groups, unlock_all=false: out tris 1128, crack half-edges 0, area 145.9950 -> 146.0304 (+0.02%)
+garden_ground(0,0) 56x56: 7 groups, unlock_all=true: out tris 1128, crack half-edges 0, area 145.9950 -> 146.0304 (+0.02%)
+terrain 300x300: 186 groups, unlock_all=false: out tris 25476, crack half-edges 0, area 3354311.6133 -> 3351144.1447 (-0.09%)
+terrain 300x300: 186 groups, unlock_all=true: out tris 25476, crack half-edges 0, area 3354311.6133 -> 3351144.1447 (-0.09%)
+sphere r2.5 48x32: 3 groups, unlock_all=false: out tris 470, crack half-edges 0, area 78.3333 -> 77.2025 (-1.44%)
+sphere r2.5 48x32: 3 groups, unlock_all=true: out tris 470, crack half-edges 0, area 78.3333 -> 77.2025 (-1.44%)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.46s
+

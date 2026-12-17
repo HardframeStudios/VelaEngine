@@ -1,0 +1,12 @@
+
+running 1 test
+test o_stuck_vs_scale ... terrain 1000 x1: levels 13 root clusters 1 sum tris over levels 3281940
+   L0:x0.38/0%stuck/15%locked L1:x0.38/1%stuck/24%locked L2:x0.40/9%stuck/35%locked L3:x0.47/29%stuck/45%locked L4:x0.53/52%stuck/51%locked L5:x0.55/68%stuck/54%locked L6:x0.57/90%stuck/56%locked L7:x0.57/63%stuck/56%locked L8:x0.55/83%stuck/54%locked L9:x0.47/50%stuck/44%locked L10:x0.38/0%stuck/27%locked L11:x0.25/0%stuck/0%locked
+terrain 1000 x0.01: levels 13 root clusters 1 sum tris over levels 3281276
+   L0:x0.38/0%stuck/15%locked L1:x0.38/2%stuck/24%locked L2:x0.40/9%stuck/35%locked L3:x0.46/28%stuck/44%locked L4:x0.52/47%stuck/50%locked L5:x0.57/73%stuck/56%locked L6:x0.59/73%stuck/58%locked L7:x0.58/90%stuck/56%locked L8:x0.61/85%stuck/59%locked L9:x0.50/50%stuck/47%locked L10:x0.38/0%stuck/27%locked L11:x0.20/0%stuck/0%locked
+terrain 1000 x0.001: levels 13 root clusters 1 sum tris over levels 3279301
+   L0:x0.38/0%stuck/15%locked L1:x0.38/2%stuck/24%locked L2:x0.40/9%stuck/34%locked L3:x0.46/30%stuck/44%locked L4:x0.53/61%stuck/52%locked L5:x0.57/71%stuck/55%locked L6:x0.56/75%stuck/55%locked L7:x0.58/75%stuck/57%locked L8:x0.53/71%stuck/51%locked L9:x0.45/50%stuck/39%locked L10:x0.39/0%stuck/21%locked L11:x0.26/0%stuck/0%locked
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 2.96s
+

@@ -1,0 +1,18 @@
+
+running 1 test
+test y_cluster_limits ... garden_ground(0,0) 56x56: max tris 128, max verts 95, clusters over limits 0
+garden_ground(12,12) 56x56: max tris 128, max verts 96, clusters over limits 0
+garden_outcrop(seed 0) 40x40: max tris 128, max verts 103, clusters over limits 0
+garden_outcrop(seed 41.1) 40x40: max tris 128, max verts 99, clusters over limits 0
+terrain 300x300: max tris 128, max verts 188, clusters over limits 0
+sphere r2.5 48x32: max tris 128, max verts 100, clusters over limits 0
+flat-shaded outcrop(seed 0): max tris 128, max verts 255, clusters over limits 0
+flat-shaded sphere 32x24: max tris 128, max verts 255, clusters over limits 0
+hard-edged box 24x24/face: max tris 128, max verts 133, clusters over limits 0
+cards 64x64: max tris 128, max verts 256, clusters over limits 0
+garden x2 reversed: max tris 128, max verts 123, clusters over limits 0
+terrain 300: max tris 128, max verts 188, clusters over limits 0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.36s
+

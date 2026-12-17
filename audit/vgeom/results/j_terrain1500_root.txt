@@ -1,0 +1,8 @@
+
+running 1 test
+test j_terrain1500_root ... groups 9454: max distinct parents 6, groups with >16 parents 0
+root cluster 0: 127 tris from group 1 (2 clusters, 237 tris): H(m->o) 40.509 H(o->m) 26.179 claimed 732.458; area 2.8352e6 -> 2.7343e6 (-3.56%)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 1.89s
+

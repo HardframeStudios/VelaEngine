@@ -1,0 +1,15 @@
+ 21:39:54 up 9 days,  2:03,  1 user,  load average: 46.68, 50.92, 39.30
+
+running 1 test
+test n_perf_phases ... L0 weld_positions: 30 samples median 41.1 ms (p10 24.5 p90 76.8); allocs/reallocs/bytes None
+L0 detect_open_border_verts: 30 samples median 99.6 ms (p10 63.7 p90 202.3); allocs/reallocs/bytes None
+L0 group_level_clusters: 30 samples median 369.4 ms (p10 214.3 p90 553.8); allocs/reallocs/bytes Some((6986, 2, 64557228))
+L0 lock_group_boundaries: 30 samples median 121.5 ms (p10 71.8 p90 174.5); allocs/reallocs/bytes Some((2, 0, 11265005))
+L0 simplify_level_groups: workers 8 median 916.3 ms (p10 726.9 p90 1300.5); workers 32 median 572.6 ms (p10 419.9 p90 662.3); x1.60; per-group outputs identical true
+L0 static chunks, 8 workers: makespan 985.2 ms vs ideal 856.8 ms (1.15x); per-group cost p50 1.265 p99 1.694 ms
+L0 static chunks, 16 workers: makespan 493.4 ms vs ideal 428.4 ms (1.15x); per-group cost p50 1.265 p99 1.694 ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 52.36s
+
+ 21:40:47 up 9 days,  2:04,  1 user,  load average: 57.35, 52.66, 40.53

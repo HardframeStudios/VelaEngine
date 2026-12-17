@@ -1,0 +1,9 @@
+
+running 1 test
+test p_parallel_parity ... radix_sort_morton 1M keys == stable sort: true
+weld_positions (sharded, 160801 verts) partition == serial: true (160801 vs 160801 classes)
+detect_open_border_verts (sharded) == serial: true (1600 open verts)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.20s
+

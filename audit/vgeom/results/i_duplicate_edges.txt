@@ -1,0 +1,25 @@
+
+running 1 test
+test i_duplicate_edges ... dir Vec3(1.0, 0.4, 0.2) k 30: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(-0.50060093, -0.85733205, -0.119918615) area 2.185e2
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.0, -0.0, 1.0) area 3.231e0
+dir Vec3(1.0, 0.4, 0.2) k 30: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(0.0, 0.0, -1.0) area 3.231e0
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.50354874, -0.8623805, 0.052329406) area 2.740e2
+dir Vec3(1.0, 0.4, 0.2) k 80: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(0.0, 0.0, -1.0) area 3.231e0
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.50354874, -0.8623805, 0.052329406) area 2.740e2
+dir Vec3(1.0, 0.4, 0.2) k 80: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(-0.50060093, -0.85733205, -0.119918615) area 2.185e2
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.0, -0.0, 1.0) area 3.231e0
+dir Vec3(-0.3, 0.6, 1.0) k 30: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(-0.50060093, -0.85733205, -0.119918615) area 2.185e2
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.0, -0.0, 1.0) area 3.231e0
+dir Vec3(-0.3, 0.6, 1.0) k 30: directed edge emitted 2 times:
+   cluster 93 lod 3 storage group 15 gen group 31 tri normal Vec3(0.0, 0.0, -1.0) area 3.231e0
+   cluster 94 lod 3 storage group 15 gen group 36 tri normal Vec3(-0.50354874, -0.8623805, 0.052329406) area 2.740e2
+shown 6
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 3.33s
+

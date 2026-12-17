@@ -1,0 +1,9 @@
+
+running 1 test
+test v2_where_is_the_error ... L2: 1174 tris; worst orig->level 26.13 m at (-800.0, 34.5, 500.0), 0.0 m from the xz border; max claimed error of L1 groups 25.66 m; open edges > 1 m inside the border 0, max inset 0.0 m
+L3: 445 tris; worst orig->level 116.09 m at (800.0, -58.5, -275.0), 0.0 m from the xz border; max claimed error of L2 groups 128.33 m; open edges > 1 m inside the border 2, max inset 50.0 m
+L4: 223 tris; worst orig->level 116.27 m at (725.0, -79.4, -400.0), 75.0 m from the xz border; max claimed error of L3 groups 173.07 m; open edges > 1 m inside the border 2, max inset 50.0 m
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.90s
+

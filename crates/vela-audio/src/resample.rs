@@ -72,6 +72,8 @@ impl Prototype {
 
 #[derive(Clone, Copy)]
 pub enum Prepared<'a> {
+    /// Copy integer positions exactly; fractional seeks still need the FIR.
+    Unity(&'a Phases),
     Fast(&'a Phases),
     Wide {
         sinc: &'a Sinc,
@@ -164,6 +166,9 @@ impl Sinc {
         let level = Self::cutoff_level(step);
         let tables = self.kernels.as_chunks::<{ PHASES + 1 }>().0;
         let base = &tables[level as usize];
+        if step == 1. {
+            return Prepared::Unity(base);
+        }
         let mix = level.fract() as f32;
         if mix == 0. {
             return Prepared::Fast(base);
@@ -191,7 +196,8 @@ impl Sinc {
             return [0.; 2];
         }
         let phases = match prepared {
-            Prepared::Fast(phases) => phases,
+            Prepared::Unity(_) if pos.fract() == 0. => return frames[pos as usize],
+            Prepared::Unity(phases) | Prepared::Fast(phases) => phases,
             Prepared::Wide {
                 sinc,
                 step,

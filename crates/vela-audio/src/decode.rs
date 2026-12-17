@@ -20,8 +20,14 @@ use symphonia::core::{
     io::{MediaSource, MediaSourceStream},
 };
 
-#[cfg(feature = "opus")]
+#[cfg(any(feature = "opus", feature = "vorbis"))]
 pub mod ogg;
+
+#[cfg(feature = "flac")]
+pub struct FlacClock {
+    pub frames: u64,
+    pub total: Option<u64>,
+}
 
 #[derive(Default)]
 pub struct Link {
@@ -30,11 +36,19 @@ pub struct Link {
     pub remaining: Option<u64>,
     #[cfg(feature = "opus")]
     pub clock: Option<ogg::Clock>,
+    #[cfg(feature = "flac")]
+    pub flac: Option<FlacClock>,
 }
 
 impl Link {
     /// Both EOF and a new logical stream must settle the previous page.
     pub fn finish(&self) -> io::Result<()> {
+        #[cfg(feature = "flac")]
+        if let Some(clock) = &self.flac
+            && clock.total.is_some_and(|total| clock.frames != total)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         #[cfg(feature = "opus")]
         if let Some(clock) = &self.clock
             && (!clock.eos
@@ -55,7 +69,7 @@ pub struct Decoder {
     pub track: u32,
     pub rate: u32,
     pub link: Link,
-    #[cfg(feature = "opus")]
+    #[cfg(any(feature = "opus", feature = "vorbis"))]
     pub pages: Option<ogg::Pages>,
     pub scratch: Vec<f32>,
     pub packet: Vec<Frame>,
@@ -65,21 +79,21 @@ impl Decoder {
         Self::new(Box::new(File::open(path)?))
     }
     pub fn new(source: Box<dyn MediaSource>) -> io::Result<Self> {
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus", feature = "vorbis"))]
         let (source, pages) = ogg::Observer::attach(source);
         let input = MediaSourceStream::new(source, Default::default());
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), input, Default::default(), Default::default())
             .map_err(io::Error::other)?;
         let (track, codec, link) = Self::select_track(format.as_ref())?;
-        #[cfg(feature = "opus")]
+        #[cfg(any(feature = "opus", feature = "vorbis"))]
         let pages = (format.format_info().format
             == symphonia::core::formats::well_known::FORMAT_ID_OGG)
             .then_some(pages);
         let mut decoder = Self {
             track,
             link,
-            #[cfg(feature = "opus")]
+            #[cfg(any(feature = "opus", feature = "vorbis"))]
             pages,
             format,
             codec,
@@ -115,19 +129,21 @@ impl Decoder {
         // RFC 7845 §4.4: the EOS granule bounds playable Opus audio. Do not
         // rely solely on packet durations: 32–48 frame code-3 aggregates can
         // be undercounted by the Ogg mapper, hiding the final padding.
-        let link = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS {
-            let pre_skip = track.delay.unwrap_or_default() as usize;
-            Link {
-                pre_skip,
-                #[cfg(feature = "opus")]
-                clock: Some(ogg::Clock::default()),
-                // A nonzero initial granule offset is not playable PCM.
-                // Only the final page delta supplies a length (§4.5).
-                remaining: None,
+        let mut link = Link::default();
+        if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS {
+            link.pre_skip = track.delay.unwrap_or_default() as usize;
+            #[cfg(feature = "opus")]
+            {
+                link.clock = Some(ogg::Clock::default());
             }
-        } else {
-            Link::default()
-        };
+        }
+        #[cfg(feature = "flac")]
+        if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_FLAC {
+            link.flac = Some(FlacClock {
+                frames: 0,
+                total: track.num_frames,
+            });
+        }
         Ok((track.id, codec, link))
     }
     /// The first packet is ready immediately after opening.
@@ -138,6 +154,15 @@ impl Decoder {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
                     self.link.finish()?;
+                    // Read-ahead may already include another link at a reset.
+                    // Only physical EOF requires every observed BOS to be closed.
+                    #[cfg(any(feature = "opus", feature = "vorbis"))]
+                    if let Some(pages) = &self.pages {
+                        pages
+                            .lock()
+                            .map_err(|_| io::ErrorKind::InvalidData)?
+                            .finish()?;
+                    }
                     return Ok(false);
                 }
                 Err(Error::ResetRequired) => {
@@ -165,6 +190,23 @@ impl Decoder {
                 );
             }
             let decoded = self.codec.decode(&packet).map_err(io::Error::other)?;
+            #[cfg(feature = "flac")]
+            if let Some(clock) = &mut self.link.flac {
+                // The demuxer can silently skip a damaged block. Check the
+                // sample timeline even when STREAMINFO omits the total.
+                if u64::try_from(packet.pts.get()).ok() != Some(clock.frames)
+                    || packet.dur.get() != decoded.frames() as u64
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                clock.frames = clock
+                    .frames
+                    .checked_add(packet.dur.get())
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                if clock.total.is_some_and(|total| clock.frames > total) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
             #[cfg(feature = "opus")]
             if let Some(clock) = &mut self.link.clock {
                 clock.account(decoded.frames())?;

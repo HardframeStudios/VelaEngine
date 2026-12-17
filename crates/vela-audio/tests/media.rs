@@ -156,6 +156,30 @@ fn resampled_stream_matches_clip_across_packets() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "flac")]
+#[test]
+fn flac_requires_contiguous_blocks_and_the_declared_total() -> std::io::Result<()> {
+    use std::io::Cursor;
+    use vela_audio::decode::Decoder;
+
+    // Four 1024-sample silent blocks, 11 bytes each, following STREAMINFO.
+    let good = *include_bytes!("blocks.flac");
+    let decode = |data| Decoder::new(Box::new(Cursor::new(data))).and_then(Decoder::clip);
+    let mut unknown = good;
+    unknown[22..26].fill(0);
+    for mut data in [good, unknown] {
+        assert_eq!(decode(data)?.frames.len(), 4096);
+        data[63] ^= 1; // CRC of the second block; the demuxer skips to block three.
+        assert!(decode(data).is_err());
+    }
+    for total in [4095_u32, 4097] {
+        let mut data = good;
+        data[22..26].copy_from_slice(&total.to_be_bytes());
+        assert!(decode(data).is_err());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "opus")]
 #[test]
 fn opus_pre_skip_and_padding() -> std::io::Result<()> {
@@ -211,7 +235,7 @@ fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()
     let packet = &page[29..];
     let mut data = Vec::with_capacity(1600);
     data.extend_from_slice(headers);
-    let mut append = |seq: u32, flags, gp: u64, lacing: &[u8], payload: &[u8]| {
+    let append = |data: &mut Vec<u8>, seq: u32, flags, gp: u64, lacing: &[u8], payload: &[u8]| {
         let start = data.len();
         data.extend_from_slice(&page[..26]);
         data[start + 5] = flags;
@@ -226,6 +250,7 @@ fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()
         data[start + 22..start + 26].copy_from_slice(&crc.crc().to_le_bytes());
     };
     append(
+        &mut data,
         2,
         0,
         9760,
@@ -233,6 +258,7 @@ fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()
         &[packet, &packet[..255]].concat(),
     );
     append(
+        &mut data,
         3,
         5,
         9760 + 5760 + 4920,
@@ -242,6 +268,13 @@ fn seekable_and_forward_opus_use_completed_page_granules() -> std::io::Result<()
     let seekable = Decoder::new(Box::new(Cursor::new(data.clone())))?.clip()?;
     assert_eq!(seekable.frames.len(), 3 * 5760 - 120 - 840);
     assert_eq!(forward(data)?.clip()?.frames, seekable.frames);
+
+    // Even a page with no completed packet consumes a sequence number.
+    let mut split = Vec::with_capacity(640);
+    split.extend_from_slice(headers);
+    append(&mut split, 2, 0, u64::MAX, &[255], &packet[..255]);
+    append(&mut split, 3, 5, 4920, &[179], &packet[255..]);
+    assert_eq!(forward(split)?.clip()?.frames, expected.frames);
     Ok(())
 }
 
@@ -282,6 +315,9 @@ fn opus_rejects_damaged_pages_and_impossible_granules() -> std::io::Result<()> {
     damaged[28] += 1;
     for bad in [
         [headers, &first, &damaged, &make(4, 4, 10680)].concat(),
+        [headers, &first, &make(4, 4, 10680)].concat(),
+        [headers, &first, &make(2, 4, 10680)].concat(),
+        [headers, &make(3, 4, 4920)].concat(),
         [headers, &first, &make(3, 4, 5000)].concat(),
         [headers, &first, &make(3, 4, 13000)].concat(),
         [headers, &first, &make(3, 0, 10680), &make(4, 4, 15600)].concat(),
@@ -312,6 +348,21 @@ fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()>
         let clip = Decoder::new(Box::new(Cursor::new(link)))?.clip()?;
         assert_eq!(clip.frames.len(), 2400);
         expected.extend_from_slice(&clip.frames);
+    }
+    for end in [20, 47, 60, links[1].len() - 1] {
+        let partial = [links[0], &links[1][..end]].concat();
+        let seekable = Cursor::new(partial.clone());
+        let forward = symphonia::core::io::ReadOnlySource::new(Cursor::new(partial));
+        assert!(
+            Decoder::new(Box::new(seekable))
+                .and_then(Decoder::clip)
+                .is_err()
+        );
+        assert!(
+            Decoder::new(Box::new(forward))
+                .and_then(Decoder::clip)
+                .is_err()
+        );
     }
     let chain = || Decoder::new(Box::new(Cursor::new(links.concat())));
     assert_eq!(&*chain()?.clip()?.frames, expected);

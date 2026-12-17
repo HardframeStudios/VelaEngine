@@ -3,7 +3,7 @@
 //! table and granule on the existing read, without buffering audio or seeking.
 //! Both ends run on the decoder thread, never in the render callback.
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, Read},
     sync::{Arc, Mutex},
 };
@@ -20,7 +20,27 @@ pub struct Page {
     pub valid: bool,
 }
 
-pub type Pages = Arc<Mutex<VecDeque<Page>>>;
+pub type Pages = Arc<Mutex<PageLog>>;
+
+/// Physical pages and completed audio packets advance independently. A
+/// header-only link never reaches the codec, but still needs an EOS page.
+pub struct PageLog {
+    pub audio: VecDeque<Page>,
+    pub next: HashMap<u32, u32>,
+    pub invalid: bool,
+}
+
+impl PageLog {
+    pub fn finish(&self) -> io::Result<()> {
+        if self.invalid {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !self.next.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub struct Clock {
@@ -42,7 +62,7 @@ impl Clock {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut queue = pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
-        while let Some(page) = queue.pop_front() {
+        while let Some(page) = queue.audio.pop_front() {
             if page.serial != serial {
                 continue;
             }
@@ -97,7 +117,11 @@ pub struct Observer {
 }
 impl Observer {
     pub fn attach(source: Box<dyn MediaSource>) -> (Box<dyn MediaSource>, Pages) {
-        let pages = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+        let pages = Arc::new(Mutex::new(PageLog {
+            audio: VecDeque::with_capacity(16),
+            next: HashMap::with_capacity(1),
+            invalid: false,
+        }));
         let reader = Self {
             source,
             pages: pages.clone(),
@@ -167,10 +191,29 @@ impl Observer {
     pub fn finish_page(&self) -> io::Result<()> {
         let h = &self.header;
         let granule = u64::from_le_bytes(*h[6..].first_chunk().ok_or(io::ErrorKind::InvalidData)?);
+        let serial = u32::from_le_bytes(*h[14..].first_chunk().ok_or(io::ErrorKind::InvalidData)?);
+        let sequence =
+            u32::from_le_bytes(*h[18..].first_chunk().ok_or(io::ErrorKind::InvalidData)?);
+        let bos = h[5] & 2 != 0;
         let eos = h[5] & 4 != 0;
+        let mut log = self.pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
+        // Include headers and pages without completed packets. Serial numbers
+        // may be interleaved; each sequence wraps independently at 2^32.
+        let consecutive = if bos {
+            !log.next.contains_key(&serial) && log.next.len() < 4096
+        } else {
+            log.next.get(&serial) == Some(&sequence)
+        };
+        let valid = consecutive && self.crc.crc().to_le_bytes() == h[22..26];
+        if !valid {
+            log.invalid = true;
+        } else if eos {
+            log.next.remove(&serial);
+        } else {
+            log.next.insert(serial, sequence.wrapping_add(1));
+        }
         // OpusHead and OpusTags have granule zero. A segment shorter than
         // 255 completes one packet, including packets continued across pages.
-        let valid = self.crc.crc().to_le_bytes() == h[22..26];
         if valid && granule == 0 && !eos {
             return Ok(());
         }
@@ -179,9 +222,7 @@ impl Observer {
         // have consumed the following capture pattern even if the demuxer
         // recovered it. Reject that link instead of publishing untrimmed PCM.
         if packets != 0 || !valid {
-            let serial =
-                u32::from_le_bytes(*h[14..].first_chunk().ok_or(io::ErrorKind::InvalidData)?);
-            let mut pages = self.pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
+            let pages = &mut log.audio;
             // Bound metadata even for unselected tracks. More than a full
             // 64 KiB demuxer read-ahead window of minimum-size Ogg pages.
             if pages.len() == 4096 {
@@ -204,6 +245,12 @@ impl Read for Observer {
         // Non-Ogg decoders drop their queue after probing.
         if Arc::strong_count(&self.pages) > 1 {
             self.observe(&buf[..n])?;
+            if n == 0 && !buf.is_empty() && self.used >= 4 {
+                self.pages
+                    .lock()
+                    .map_err(|_| io::ErrorKind::InvalidData)?
+                    .invalid = true;
+            }
         }
         Ok(n)
     }
@@ -213,10 +260,10 @@ impl io::Seek for Observer {
         let offset = self.source.seek(pos)?;
         self.used = 0;
         self.body_left = 0;
-        self.pages
-            .lock()
-            .map_err(|_| io::ErrorKind::InvalidData)?
-            .clear();
+        let mut log = self.pages.lock().map_err(|_| io::ErrorKind::InvalidData)?;
+        log.audio.clear();
+        log.next.clear();
+        log.invalid = false;
         Ok(offset)
     }
 }

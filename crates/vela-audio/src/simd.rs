@@ -49,7 +49,9 @@ pub mod native {
             let g = vld1_f32(gain.as_ptr());
             let g = vcombine_f32(g, g);
             let mix = |a, v| {
-                let sum = vfmaq_f32(a, v, g);
+                // Match SSE2 and the scalar tail: an overflowing product
+                // must not be rescued by cancellation in a fused add.
+                let sum = vaddq_f32(a, vmulq_f32(v, g));
                 vbslq_f32(vcaleq_f32(sum, vdupq_n_f32(f32::MAX)), sum, a)
             };
             let (groups, leftover) = out.as_chunks_mut::<4>();

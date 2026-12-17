@@ -77,6 +77,10 @@ fn invalid_mix_lanes_preserve_prior_audio_across_vector_and_tail() {
         assert_eq!(out, [[0.25, 0.5]; 11]);
         add(&mut out, &source, [0.; 2]);
         assert_eq!(out, [[0.25, 0.5]; 11]);
+        // A fused add would cancel the overflowing product in SIMD lanes.
+        out.fill([-f32::MAX; 2]);
+        add(&mut out, &[[f32::MAX; 2]; 11], [2.; 2]);
+        assert_eq!(out, [[-f32::MAX; 2]; 11]);
     }
 }
 
@@ -220,6 +224,12 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
     for wrap in [false, true] {
         assert_eq!(SHARED.wide.sample(&[], 0., 2., wrap), [0.; 2]);
         assert_eq!(SHARED.wide.sample(&wave, f64::NAN, 2., wrap), [0.; 2]);
+        let unity = SHARED.prepare(1., &mut scratch);
+        let impulse = [[0.; 2], [1.; 2]];
+        assert_eq!(Sinc::sample_prepared(unity, &impulse, 0., wrap), impulse[0]);
+        for (i, &frame) in wave.iter().enumerate() {
+            assert_eq!(Sinc::sample_prepared(unity, &wave, i as f64, wrap), frame);
+        }
         let wide = SHARED.prepare(2., &mut scratch);
         assert_eq!(Sinc::sample_prepared(wide, &[], 0., wrap), [0.; 2]);
     }
@@ -352,6 +362,22 @@ fn rate_changes_rescale_phase_not_pitch() {
         0.75 + 16. + 528. / 512. + 1. + 33. / 256.
     );
     assert_eq!(mix.voices[0].ramps.step_left, 95);
+}
+
+#[test]
+fn oversized_pitch_preserves_loop_phase_across_callbacks() {
+    for rate in [1, 48000] {
+        let mix = Mixer::new(rate, 1);
+        let mut voice = Voice::new(Clip::mono(rate, &[1.; 3])).repeat();
+        voice.pitch = 2_f32.powi(54); // One frame modulo three.
+        for start in [1., 1.5] {
+            voice.seek(start);
+            for expected in [start + 1., start - 1., start] {
+                voice.mix(&mut [[0.; 2]], &mix.bus);
+                assert_eq!(voice.cursor, expected);
+            }
+        }
+    }
 }
 
 #[test]

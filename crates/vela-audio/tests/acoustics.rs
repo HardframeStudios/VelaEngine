@@ -20,6 +20,21 @@ fn invalid_absorption_is_rigid_and_invalid_drives_are_silent() -> Result<(), &'s
 }
 
 #[test]
+fn extreme_finite_drives_do_not_overflow_the_next_stencil() -> Result<(), &'static str> {
+    let mut room = Room::new(5, 5, 0.04, 343.).ok_or("room")?;
+    for drive in [1e38, -1e38, f32::MAX] {
+        room.step([2, 2], drive);
+        room.step([2, 2], 0.);
+        assert!(room.pressure.iter().all(|&p| p == 0.));
+    }
+    room.step([2, 2], vela_audio::room::MAX_DRIVE);
+    assert!(room.pressure[12] > 0.);
+    room.step([2, 2], 0.);
+    assert!(room.pressure.iter().all(|p| p.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn uniform_pressure_is_stationary_with_wall_loss() -> Result<(), &'static str> {
     for alpha in [0., 0.00000012, 0.001, 0.01, 0.1, 0.2, 1.] {
         let mut room = Room::new(3, 3, 0.04, 343.).ok_or("room")?;

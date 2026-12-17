@@ -8,6 +8,9 @@
 
 pub const COURANT: f32 = 0.7; // below 1/sqrt(2)
 pub const AIR_DENSITY: f32 = 1.2; // kg/m³
+/// Leave roughly half the f32 exponent range for accumulated pressure
+/// and the unweighted four-neighbour stencil in a resonant room.
+pub const MAX_DRIVE: f32 = 1e18;
 
 /// A thin partition between two air cells. Gains include the local time
 /// discretization and all absorbing faces adjoining each cell.
@@ -194,6 +197,7 @@ impl Room {
     }
     /// One fixed time step with a soft pressure source. Read any receivers
     /// from `pressure` after the step. Solid cells stay exactly zero.
+    /// Nonfinite drives and magnitudes above [`MAX_DRIVE`] inject silence.
     pub fn step(&mut self, source: [usize; 2], drive: f32) {
         let w = self.width;
         let p = &self.pressure;
@@ -222,7 +226,7 @@ impl Room {
             self.previous[link.a] += link.gain_a * delta;
             self.previous[link.b] -= link.gain_b * delta;
         }
-        if drive.is_finite()
+        if drive.abs() <= MAX_DRIVE
             && let Some(i) = self.index(source)
         {
             // The source shares the stencil's 1 / (1 + loss) factor.

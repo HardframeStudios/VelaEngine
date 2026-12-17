@@ -373,9 +373,19 @@ impl Voice {
                 } else {
                     bus.sinc.sample(samples, pos, increment, self.looping)
                 };
-                phase += delta;
-                if self.looping && phase >= period {
-                    phase %= period;
+                // Reduce whole loops before adding: a huge pitch can have
+                // a tick spacing larger than the entire current phase.
+                if self.looping {
+                    phase += if delta >= period {
+                        delta % period
+                    } else {
+                        delta
+                    };
+                    if phase >= period {
+                        phase -= period;
+                    }
+                } else {
+                    phase += delta;
                 }
                 sample
             } else {

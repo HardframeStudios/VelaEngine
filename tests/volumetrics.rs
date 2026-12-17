@@ -292,7 +292,7 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
         }
     }
 
-    // 3. Filament 3-stage Z->Y->X SIMD tile culler vs scalar bit-exact parity.
+    // 3. Check bit-exact parity between SIMD and scalar Z -> Y -> X tile culling.
     let proj = Camera::perspective(55.0, 0.1, 400.0).projection_matrix(16.0 / 9.0)?;
     let cam =
         CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);

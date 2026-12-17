@@ -1,4 +1,4 @@
-//! Filament-inspired 3-stage `Z -> Y -> X-span` SIMD Local-Fog-Volume tile culler with 2D
+//! Three-stage `Z -> Y -> X-span` SIMD local fog volume tile culler with 2D
 //! RLE + Y-neighbor record deduplication, plus SIMD CPU 3D Froxel Scattering Grid (`SoftwareFroxelGrid`).
 
 use crate::{
@@ -67,7 +67,7 @@ impl ExtractedFogVolume {
     }
 }
 
-/// Preallocated Filament-style 3-stage (`Z/Frustum -> Y -> X-span`) SIMD Local Fog Volume culler.
+/// Preallocated SIMD local fog volume culler (`Z/frustum -> Y -> X-span`).
 ///
 /// Packs all tile headers `(offset << 16) | count` followed by packed `u16` volume indices
 /// into a single `packed_tiles: Vec<u32>` storage buffer with horizontal RLE and vertical
@@ -170,7 +170,7 @@ impl FogVolumeTileCuller {
         count
     }
 
-    /// Filament 3-stage `Z -> Y -> X-span` analytical sphere-plane slicing (scalar reference).
+    /// Scalar sphere-plane slicing in three stages: `Z -> Y -> X-span`.
     pub fn cull_tiles_scalar(
         &mut self,
         camera: &CameraSliceInput,
@@ -313,7 +313,7 @@ impl FogVolumeTileCuller {
         self.pack_with_2d_dedup();
     }
 
-    /// Filament-style 2D horizontal RLE + vertical Y-neighbor (`i - tiles_x`) record deduplication.
+    /// Deduplicate tile records across horizontal runs and adjacent rows.
     /// Packs `headers[0..total_tiles]` (`(word_offset << 16) | count`) + `u16` pairs into `packed_tiles`.
     pub fn pack_with_2d_dedup(&mut self) {
         let nx = self.tiles_x as usize;
@@ -339,7 +339,7 @@ impl FogVolumeTileCuller {
                 self.dedup_hits = self.dedup_hits.saturating_add(1);
                 continue;
             }
-            // Vertical Y-neighbor reuse (Filament `records[i - froxelCountX]`).
+            // Reuse the tile directly above when its mask matches.
             if tile_idx >= nx && mask == self.tile_masks[tile_idx - nx] {
                 let header = self.packed_tiles[tile_idx - nx];
                 self.packed_tiles[tile_idx] = header;

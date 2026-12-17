@@ -737,8 +737,8 @@ pub fn extract_cloud_neon_identity(
     }
 }
 
-/// Mitsuba 3 origin-shifted + Citardauq analytical ray-sphere intersection without
-/// catastrophic cancellation. Works for both unit rays and non-unit segments
+/// Shift the ray origin and select the numerically stable quadratic root to
+/// avoid cancellation. Works for both unit rays and non-unit segments
 /// `origin + t * dir`, returning earliest `t` in `[0, max_t)`.
 #[inline]
 pub fn intersect_sphere(

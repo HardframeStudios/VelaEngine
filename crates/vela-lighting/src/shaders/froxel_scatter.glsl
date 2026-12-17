@@ -1,6 +1,5 @@
 #version 450
-// Implementation 5 (Pass 1/2): Unified 3D Froxel Volumetric Scattering Injection
-// (Unreal Engine VolumetricFog + Frostbite Hillaire SIGGRAPH 2015 + Wrenninge Oz Multi-Scattering).
+// Pass 1 of 2: Inject volumetric scattering into the 3D froxel grid.
 //
 // Features:
 // - HZB conservative-depth early-exit via DepthPyramid (skips occluded froxels behind walls)

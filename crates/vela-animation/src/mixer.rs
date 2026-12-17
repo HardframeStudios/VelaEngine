@@ -32,8 +32,8 @@ impl AnimationLod {
     }
 }
 
-/// Like VibeEngine's Apathy PoseAnimator, a fade starts at the last displayed
-/// pose. Interrupting a fade neither pops nor creates another player.
+/// Each fade starts from the last displayed pose, so interrupting a fade
+/// preserves continuity without creating another player.
 pub struct AnimationMixer {
     #[cfg(feature = "root-motion")]
     pub root: Option<crate::RootMotion>,

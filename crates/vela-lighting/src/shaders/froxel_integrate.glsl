@@ -1,7 +1,6 @@
 #version 450
-// Implementation 5 (Pass 2/2): Energy-Conserving Front-to-Back Froxel Ray Integration
-// (Hillaire, Frostbite SIGGRAPH 2015) using removable-singularity phi1(-u) and corner-FOV
-// Euclidean step lengths ds_k = dz_k / |v_z|.
+// Pass 2 of 2: Integrate froxels front to back using phi1(-u) for stability
+// near zero and Euclidean step lengths ds_k = dz_k / |v_z| for off-axis rays.
 
 #include "fog_common.glsl"
 

@@ -504,7 +504,7 @@ pub struct VolumetricSimdBench {
 }
 
 /// Run repeatable scalar-vs-SIMD micro-benchmarks for transcendentals, dual-layer height+Mie fog,
-/// Filament-style 3-stage `Z->Y->X` LFV tile culling, and Hillaire 3D froxel integration.
+/// three-stage `Z -> Y -> X` local fog volume tile culling, and 3D froxel integration.
 pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     let isa = VolumetricSimdIsa::active().label();
 
@@ -584,7 +584,7 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     black_box((&out_l, &out_t));
     let hf_simd_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. 256 Local Fog Volumes across 1280x720 (40x23 tiles) Filament 3-stage Z->Y->X culling (20 iters).
+    // 3. Cull 256 local fog volumes across 1280x720 (40x23 tiles) in 20 iterations.
     let proj = Camera::perspective(55.0, 0.1, 400.0)
         .projection_matrix(16.0 / 9.0)
         .unwrap_or(Mat4::IDENTITY);

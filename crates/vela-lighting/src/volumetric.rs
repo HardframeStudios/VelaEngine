@@ -413,7 +413,7 @@ impl FogSettings {
     }
 
     /// Precompute observer-height-clamped origin extinction `sigma_0 * exp(-b * (y_obs - h_0))`
-    /// in `f64` for both layers (Filament + Unreal hybrid).
+    /// in `f64` for both layers.
     pub fn collapsed_origin_densities(&self, eye_y: f32) -> ([f32; 2], f32) {
         let mut max_obs_y = f32::INFINITY;
         for layer in &self.layers {
@@ -450,7 +450,7 @@ impl FogSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum LocalFogShape {
-    /// Quilez / Unreal 5.4 quadratic unit-sphere radial + axial exponential height coverage.
+    /// Quadratic radial falloff inside a unit sphere with exponential height attenuation.
     #[default]
     SphereQuadratic = 0,
     /// Analytical 3D Gaussian sphere integrated via closed-form error function `erf`.

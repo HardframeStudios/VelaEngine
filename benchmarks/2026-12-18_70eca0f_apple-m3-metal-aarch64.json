@@ -1,0 +1,32 @@
+{
+  "gameplay": {
+    "expanded": 78,
+    "frames": 90,
+    "nearest_ns": 673.0804443359375,
+    "route_ns": 2233.1746826171875,
+    "scalar_ns": 4733.7493896484375,
+    "targets": 4099
+  },
+  "metadata": {
+    "commit": "70eca0f130f8becea93fc89fc7f8a41749cb523dd2d07a0fa9c54f606656ae4e",
+    "commit_short": "70eca0f",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1100,
+        640
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  }
+}

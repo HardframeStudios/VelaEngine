@@ -10,16 +10,28 @@ impl LightingPipeline {
             .scatter
             .get_or_insert_with(|| InstanceScatterState::new(device));
         #[cfg(feature = "hdr")]
-        r.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
-            crate::lighting::gpu_vis::create_vis_resolve_pipeline(
-                device,
-                &r.lit_bgl,
-                &r.instances_bgl,
-                &r.vis_resolve.bgl,
-                &r.vis_resolve.shader,
-                crate::lighting::gpu_targets::HDR_FORMAT,
-            )
-        });
+        {
+            // The stages of the first frame, unless its scene switches one off.
+            let stages =
+                self.settings.stages & crate::lighting::LightingSettings::compiled_stage_mask();
+            let key = crate::lighting::gpu_vis::ResolveKey {
+                format: crate::lighting::gpu_targets::HDR_FORMAT,
+                debug_view: self.settings.debug_view.as_u32(),
+                stages,
+                volume_stages: stages & crate::lighting::STAGE_VOLUMETRICS,
+            };
+            if !r.vis_resolve.variants.iter().any(|(k, _)| *k == key) {
+                let pipeline = crate::lighting::gpu_vis::create_vis_resolve_pipeline(
+                    device,
+                    &r.lit_bgl,
+                    &r.instances_bgl,
+                    &r.vis_resolve.bgl,
+                    &r.vis_resolve.shader,
+                    key,
+                );
+                r.vis_resolve.variants.push((key, pipeline));
+            }
+        }
         if clouds {
             // Prewarming is idempotent even after rendering to a linear target.
             if self.cloud.as_ref().is_some_and(|c| c.linear_output) {

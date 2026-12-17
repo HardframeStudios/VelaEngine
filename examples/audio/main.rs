@@ -46,7 +46,7 @@ pub struct Lab {
     pub pickup_ms: Option<f32>,
     pub peak: f32,
     pub walls: Walls,
-    pub hover: Option<[usize; 2]>,
+    pub pointer: Option<[usize; 2]>,
     pub flow: Vec<flow::Flow>,
     pub show_flow: bool,
     pub dry: bool,
@@ -57,6 +57,8 @@ pub struct Lab {
     pub bank: Arc<Bank>,
     pub playback: Vec<[f32; 2]>,
     pub tx: Option<Producer<[f32; 2]>>,
+    pub pending_play: bool,
+    pub limited: bool,
 }
 impl Lab {
     pub fn new(
@@ -76,7 +78,7 @@ impl Lab {
             pickup_ms: None,
             peak: 0.,
             walls,
-            hover: None,
+            pointer: None,
             flow: Vec::with_capacity(maze::PLAN.len() * maze::PLAN[0].len() / 2),
             show_flow: true,
             dry: false,
@@ -87,6 +89,8 @@ impl Lab {
             bank,
             playback: vec![[0.; 2]; rate as usize / 5],
             tx,
+            pending_play: false,
+            limited: false,
         };
         lab.simulate();
         Ok(lab)
@@ -161,31 +165,35 @@ impl Lab {
             // The long path through the maze is many dB quieter than a
             // direct source. Keep fixed gain across gate combinations.
             let mut v = Voice::new(Clip::new(rate, frames));
-            v.gain = 256.;
+            v.gain = 128.;
             v
         };
         self.mixer.voices.clear();
         self.mixer.voices.push(voice);
         self.mixer.render(&mut self.playback);
-        let peak = self
-            .playback
-            .as_flattened()
-            .iter()
-            .fold(0.0f32, |v, s| v.max(s.abs()));
-        if peak > 0.75 {
-            for s in self.playback.as_flattened_mut() {
-                *s *= 0.75 / peak;
+        // Fixed calibration across scenes. Only limit loud near-field peaks,
+        // linking ears so the interaural level difference survives overload.
+        self.limited = false;
+        for pair in &mut self.playback {
+            let peak = pair[0].abs().max(pair[1].abs());
+            if peak > 0.6 {
+                self.limited = true;
+                let gain = (0.6 + 0.15 * ((peak - 0.6) / 0.15).tanh()) / peak;
+                *pair = pair.map(|s| s * gain);
             }
         }
         self.play();
     }
     pub fn play(&mut self) {
-        if let Some(tx) = &mut self.tx
-            && tx.slots() >= self.playback.len()
+        self.pending_play = self.tx.is_some();
+        self.flush_playback();
+    }
+    /// Coalesce rapid edits into the latest response while a pulse is playing.
+    pub fn flush_playback(&mut self) {
+        if self.pending_play
+            && let Some(tx) = &mut self.tx
         {
-            for &p in &self.playback {
-                let _ = tx.push(p);
-            }
+            self.pending_play = tx.push_entire_slice(&self.playback).is_err();
         }
     }
 }

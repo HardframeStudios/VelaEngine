@@ -2,6 +2,12 @@
 use vela_audio::room::{Room, panel_energy, pulse};
 
 #[test]
+fn impossible_grid_layout_is_rejected() {
+    assert!(Room::new(usize::MAX / 3, 3, 0.04, 343.).is_none());
+    assert!(Room::new(usize::MAX, 3, 0.04, 343.).is_none());
+}
+
+#[test]
 fn panel_transmission_matches_normal_incidence_and_is_reciprocal() -> Result<(), &'static str> {
     // A single-cell-wide rigid duct gives a plane wave. Window the response
     // before either end reflection returns, and compare to an empty duct.

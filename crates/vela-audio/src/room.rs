@@ -66,6 +66,8 @@ impl Room {
             return None;
         }
         let n = width.checked_mul(height)?;
+        // The wall plane has the largest element size of the dense grids.
+        std::alloc::Layout::array::<Option<f32>>(n).ok()?;
         let mut room = Self {
             width,
             height,

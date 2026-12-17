@@ -25,7 +25,7 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(5);
+    let mut results = Vec::with_capacity(6);
     for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {
         mixer.voices.clear();
         for i in 0..count {
@@ -47,6 +47,15 @@ pub fn run(save: bool) -> Result<()> {
         });
         results.push((name, count, p50, p95));
     }
+    mixer.voices.clear();
+    let mut decimated = Voice::new(clip).repeat();
+    decimated.pitch = 24.;
+    mixer.voices.push(decimated);
+    let [p50, p95] = measure(|| {
+        mixer.render(black_box(&mut block));
+        black_box(&block);
+    });
+    results.push(("24:1 decimation", 1, p50, p95));
     let mut room = Room::new(W, H, DX, 343.).context("room")?;
     let [p50, p95] = measure(|| {
         room.step([42, 42], 0.01);

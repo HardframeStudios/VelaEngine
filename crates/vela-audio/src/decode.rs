@@ -3,7 +3,7 @@
 //! worker handle to observe decode failures; drop Music to cancel a blocked writer.
 use crate::{
     Clip, Frame,
-    resample::{LEFT, PHASES, SHARED, Sinc, TAPS},
+    resample::{PHASES, SHARED, Sinc, TAPS},
     stream::Music,
 };
 use std::{
@@ -20,13 +20,19 @@ use symphonia::core::{
     io::{MediaSource, MediaSourceStream},
 };
 
+#[derive(Default)]
+pub struct Link {
+    pub pre_skip: usize,
+    /// Remaining playable frames when the Ogg end granule is known.
+    pub remaining: Option<u64>,
+}
+
 pub struct Decoder {
     pub format: Box<dyn FormatReader>,
     pub codec: Box<dyn AudioDecoder>,
     pub track: u32,
     pub rate: u32,
-    /// Remaining encoder delay not signalled as packet trims.
-    pub pre_skip: usize,
+    pub link: Link,
     pub scratch: Vec<f32>,
     pub packet: Vec<Frame>,
 }
@@ -39,10 +45,10 @@ impl Decoder {
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), input, Default::default(), Default::default())
             .map_err(io::Error::other)?;
-        let (track, codec, pre_skip) = Self::select_track(format.as_ref())?;
+        let (track, codec, link) = Self::select_track(format.as_ref())?;
         let mut decoder = Self {
             track,
-            pre_skip,
+            link,
             format,
             codec,
             rate: 0,
@@ -58,7 +64,7 @@ impl Decoder {
     /// Each Ogg link has independent headers, codec state and encoder delay.
     pub fn select_track(
         format: &dyn FormatReader,
-    ) -> io::Result<(u32, Box<dyn AudioDecoder>, usize)> {
+    ) -> io::Result<(u32, Box<dyn AudioDecoder>, Link)> {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(io::ErrorKind::InvalidData)?;
@@ -74,14 +80,21 @@ impl Decoder {
         let codec = registry
             .make_audio_decoder(params, &Default::default())
             .map_err(io::Error::other)?;
-        // Ogg Opus carries pre-skip on the track, not on packets.
-        let pre_skip = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS
-        {
-            track.delay.unwrap_or_default() as usize
+        // RFC 7845 §4.4: the EOS granule bounds playable Opus audio. Do not
+        // rely solely on packet durations: 32–48 frame code-3 aggregates can
+        // be undercounted by the Ogg mapper, hiding the final padding.
+        let link = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS {
+            let pre_skip = track.delay.unwrap_or_default() as usize;
+            Link {
+                pre_skip,
+                remaining: track
+                    .num_frames
+                    .map(|end| end.saturating_sub(pre_skip as u64)),
+            }
         } else {
-            0
+            Link::default()
         };
-        Ok((track.id, codec, pre_skip))
+        Ok((track.id, codec, link))
     }
     /// The first packet is ready immediately after opening.
     pub fn advance(&mut self) -> io::Result<bool> {
@@ -93,8 +106,7 @@ impl Decoder {
                 Err(Error::ResetRequired) => {
                     // The demuxer has already installed the next track list.
                     // Keep the output rate and the stream resampler continuous.
-                    (self.track, self.codec, self.pre_skip) =
-                        Self::select_track(self.format.as_ref())?;
+                    (self.track, self.codec, self.link) = Self::select_track(self.format.as_ref())?;
                     continue;
                 }
                 Err(err) => return Err(io::Error::other(err)),
@@ -142,18 +154,23 @@ impl Decoder {
                 self.packet.copy_within(start..start + len, 0);
                 self.packet.truncate(len);
             }
-            if self.pre_skip > 0 {
-                self.pre_skip = self
+            if self.link.pre_skip > 0 {
+                let delay = self
+                    .link
                     .pre_skip
                     .saturating_sub(packet.trim_start.get() as usize);
-                let skip = self.pre_skip.min(self.packet.len());
-                self.pre_skip -= skip;
+                let skip = delay.min(self.packet.len());
+                self.link.pre_skip = delay - skip;
                 self.packet.drain(..skip);
-                if self.packet.is_empty() {
-                    continue;
-                }
             }
-            return Ok(true);
+            if let Some(left) = &mut self.link.remaining {
+                let count = (*left).min(self.packet.len() as u64);
+                self.packet.truncate(count as usize);
+                *left -= count;
+            }
+            if !self.packet.is_empty() {
+                return Ok(true);
+            }
         }
     }
     pub fn clip(mut self) -> io::Result<Clip> {
@@ -171,7 +188,10 @@ impl Decoder {
         output_rate: u32,
         capacity: usize,
     ) -> io::Result<(Music, JoinHandle<io::Result<()>>)> {
-        if output_rate == 0 || capacity == 0 {
+        if output_rate == 0
+            || capacity == 0
+            || std::alloc::Layout::array::<Frame>(capacity).is_err()
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let (mut tx, music) = Music::channel(capacity);
@@ -185,15 +205,17 @@ impl Decoder {
                 // accumulated clock drift across many packet boundaries.
                 let denominator = u64::from(output_rate);
                 let mut phase = 0u64;
-                let mut window = Vec::with_capacity(self.packet.len() + TAPS);
+                let right = SHARED.lookahead(step);
+                let left = right.saturating_sub(1);
+                let mut window = Vec::with_capacity(self.packet.len() + left + right);
+                let mut eof = false;
                 loop {
                     window.extend_from_slice(&self.packet);
-                    let eof = !self.advance()?;
                     // Preserve history and lookahead across packet boundaries.
                     let end = if eof {
                         window.len()
                     } else {
-                        window.len().saturating_sub(TAPS - LEFT)
+                        window.len().saturating_sub(right)
                     };
                     while phase < end as u64 * denominator {
                         let pos = phase as f64 / f64::from(output_rate);
@@ -214,10 +236,13 @@ impl Decoder {
                         return Ok(());
                     }
                     let consumed = ((phase / denominator) as usize)
-                        .saturating_sub(LEFT)
+                        .saturating_sub(left)
                         .min(window.len());
                     window.drain(..consumed);
                     phase -= consumed as u64 * denominator;
+                    // A network read may block. Publish everything that has
+                    // sufficient lookahead first, then flush the tail at EOF.
+                    eof = !self.advance()?;
                 }
             })?;
         Ok((music, worker))

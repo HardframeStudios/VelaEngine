@@ -30,7 +30,7 @@ pub fn rect(data: &mut [u32], x: usize, y: usize, width: usize, height: usize, c
     }
 }
 
-pub fn palette(data: &mut [u32], lab: &Lab) {
+pub fn palette(data: &mut [u32], lab: &Lab, hover: Option<[usize; 2]>) {
     let walls = &lab.walls;
     text(data, SIDE, 21, 2, WHITE, "WALL MATERIALS");
     text(data, SIDE, 52, 1, MUTED, "THIN PANEL  /  NORMAL INCIDENCE");
@@ -128,8 +128,8 @@ pub fn palette(data: &mut [u32], lab: &Lab) {
         MUTED,
         "[ ] MASS X0.5 / X2   - + A0 +/-5%",
     );
-    let id = lab.hover.map_or(walls.brush, |[x, y]| walls.panels[y][x]);
-    let label = if lab.hover.is_some() { "WALL" } else { "BRUSH" };
+    let id = hover.map_or(walls.brush, |[x, y]| walls.panels[y][x]);
+    let label = if hover.is_some() { "WALL" } else { "BRUSH" };
     let m = walls.palette[id];
     text(
         data,
@@ -268,7 +268,8 @@ pub fn power_arrows(data: &mut [u32], lab: &Lab, tick: usize) {
 }
 pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     data.fill(0x080f1c);
-    palette(data, lab);
+    let hover = lab.pointer.and_then(|p| lab.panel_at(p));
+    palette(data, lab, hover);
     let offset = tick / STRIDE * W * H;
     let field = &lab.history[offset..offset + W * H];
     let ms = (tick / STRIDE * STRIDE) as f32 * lab.room.dt * 1000.;
@@ -361,7 +362,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
                     5 => (x ^ y) % 4 == 0,
                     _ => (x + y) % 10 < 2,
                 };
-                if lab.hover == Some([gx, gy]) {
+                if hover == Some([gx, gy]) {
                     WHITE
                 } else if pattern {
                     tint
@@ -401,7 +402,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         }
         text(data, cx.min(1150) + 13, cy - 4, 1, WHITE, label);
     }
-    let scale = 17. / lab.peak.max(1e-15);
+    let scale = 17. * 256.;
     text(
         data,
         465,
@@ -410,7 +411,10 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         WHITE,
         format_args!("PEAK {:+.1} DB RE DRIVE", 20. * lab.peak.log10()),
     );
-    text(data, 48, 665, 1, MUTED, "STEREO PROBE  /  AUTO SCALE");
+    text(data, 48, 665, 1, MUTED, "STEREO PROBE  /  FIXED -48 DB FS");
+    if lab.limited {
+        text(data, 355, 665, 1, GOLD, "LIMITER");
+    }
     let goal_x = 48 + (710. * maze::GOAL_MS / (STEPS as f32 * lab.room.dt * 1000.)) as usize;
     if lab.challenge() {
         text(data, goal_x - 20, 665, 1, GOLD, "75 MS");

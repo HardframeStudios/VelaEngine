@@ -83,6 +83,7 @@ pub struct Binaural {
     pub history: Box<[f32]>,
     pub head: usize,
     pub direction: Option<Vec3>,
+    pub pending: Option<Vec3>,
     pub current: Measurement,
     pub previous: Measurement,
     pub fade: usize,
@@ -95,6 +96,7 @@ impl Binaural {
             bank,
             head: 0,
             direction: None,
+            pending: None,
             current: Default::default(),
             previous: Default::default(),
             fade: 0,
@@ -104,12 +106,17 @@ impl Binaural {
     pub fn reset(&mut self) {
         self.history.fill(0.);
         self.direction = None;
+        self.pending = None;
         self.fade = 0;
         self.tail = 0;
     }
     /// Finish the current 5 ms crossfade before retargeting the FIR pair.
     pub fn aim(&mut self, direction: Vec3) {
-        if self.direction == Some(direction) || self.fade > 0 {
+        if self.fade > 0 {
+            self.pending = (self.direction != Some(direction)).then_some(direction);
+            return;
+        }
+        if self.direction == Some(direction) {
             return;
         }
         let next = self.bank.nearest(direction);
@@ -137,6 +144,11 @@ impl Binaural {
         let old = self.bank.convolve(self.previous, window);
         let t = self.fade as f32 / (self.bank.rate / 200) as f32;
         self.fade -= 1;
+        if self.fade == 0
+            && let Some(direction) = self.pending.take()
+        {
+            self.aim(direction);
+        }
         std::array::from_fn(|i| next[i] + (old[i] - next[i]) * t)
     }
 }

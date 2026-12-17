@@ -16,7 +16,7 @@ use vela::{
 pub fn listen(music: Option<&str>, gates: [bool; 3], walls: Walls) -> Result<(Lab, cpal::Stream)> {
     let output = Output::system()?;
     let rate = output.config.sample_rate();
-    let (tx, pulse) = Music::channel(rate as usize / 2);
+    let (tx, pulse) = Music::channel(rate as usize / 5);
     let mut mixer = Mixer::new(rate, 0);
     mixer.music.push(pulse);
     if let Some(path) = music {
@@ -53,6 +53,12 @@ pub fn listen(music: Option<&str>, gates: [bool; 3], walls: Walls) -> Result<(La
     Ok((lab, stream))
 }
 impl Lab {
+    pub fn panel_at(&self, pointer: [usize; 2]) -> Option<[usize; 2]> {
+        let p = view::cell(pointer)?;
+        self.room.walls[p[1] * W + p[0]]?;
+        let panel = maze::grid(p);
+        Walls::editable(panel).then_some(panel)
+    }
     /// Return true only when an edit changes the acoustic scene.
     pub fn click(&mut self, pointer: [usize; 2], right: bool) -> bool {
         if let Some(id) = view::swatch(pointer) {
@@ -62,8 +68,7 @@ impl Lab {
         let Some(p) = view::cell(pointer) else {
             return false;
         };
-        let [x, y] = maze::grid(p);
-        if Walls::editable([x, y]) && self.room.walls[p[1] * W + p[0]].is_some() {
+        if let Some([x, y]) = self.panel_at(pointer) {
             let panel = &mut self.walls.panels[y][x];
             if right {
                 self.walls.brush = *panel;
@@ -116,7 +121,6 @@ pub struct Host {
     pub inspector: Inspector,
     pub surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     pub window: Option<Arc<Window>>,
-    pub pointer: [usize; 2],
     pub clock: Instant,
     pub phase: f32,
     pub frames: Option<u64>,
@@ -158,17 +162,18 @@ impl Host {
         }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = [
+                self.lab.pointer = Some([
                     position.x as usize * SIZE[0] / w,
                     position.y as usize * SIZE[1] / h,
-                ];
-                self.lab.hover = view::cell(self.pointer)
-                    .map(maze::grid)
-                    .filter(|&p| Walls::editable(p));
+                ]);
             }
+            WindowEvent::CursorLeft { .. } => self.lab.pointer = None,
             WindowEvent::MouseInput { state, button, .. } if state.is_pressed() => {
+                let Some(pointer) = self.lab.pointer else {
+                    return Ok(());
+                };
                 if !matches!(button, MouseButton::Left | MouseButton::Right)
-                    || !self.lab.click(self.pointer, button == MouseButton::Right)
+                    || !self.lab.click(pointer, button == MouseButton::Right)
                 {
                     return Ok(());
                 }
@@ -204,6 +209,7 @@ impl Host {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.lab.flush_playback();
                 let dt = self
                     .clock
                     .elapsed()
@@ -330,7 +336,6 @@ pub fn run(
         inspector,
         window: None,
         surface: None,
-        pointer: [0; 2],
         clock: Instant::now(),
         phase: 0.,
         frames,

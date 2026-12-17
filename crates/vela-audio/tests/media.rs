@@ -47,24 +47,53 @@ fn resampled_stream_matches_clip_across_packets() -> std::io::Result<()> {
     for i in 0..count {
         bytes.extend_from_slice(&((i as f32 * 0.3).sin().mul_add(16000., 0.) as i16).to_le_bytes());
     }
-    let clip = Decoder::new(Box::new(Cursor::new(bytes.clone())))?.clip()?;
-    let mut mix = Mixer::new(48000, 1);
-    mix.voices.push(Voice::new(clip));
-    let mut expected = vec![[0.; 2]; count as usize * 2];
-    mix.render(&mut expected);
-    let (mut track, worker) =
-        Decoder::new(Box::new(Cursor::new(bytes)))?.stream(48000, expected.len() + 1)?;
-    worker.join().map_err(|_| Error::other("worker"))??;
-    let mut actual = vec![[0.; 2]; expected.len()];
-    track.mix(&mut actual, 1.);
-    assert!(track.finished());
-    assert_eq!(actual, expected);
+    let open = || Decoder::new(Box::new(Cursor::new(bytes.clone())));
+    for capacity in [0, usize::MAX, isize::MAX as usize / 8 + 1] {
+        assert!(
+            matches!(open()?.stream(48000, capacity), Err(e) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+    // Force a format error on the next read. The complete native-rate first
+    // packet must already be visible, even though advance() failed.
+    let mut interrupted = open()?;
+    let ready = interrupted.packet.len();
+    interrupted.rate = 48000;
+    let (track, worker) = interrupted.stream(48000, ready)?;
+    assert!(worker.join().map_err(|_| Error::other("worker"))?.is_err());
+    assert_eq!(track.reader.slots(), ready);
+
+    let clip = open()?.clip()?;
+    for rate in [48000, 24000, 11025, 8000, 1000] {
+        let mut mix = Mixer::new(rate, 1);
+        mix.voices.push(Voice::new(clip.clone()));
+        let mut expected = vec![[0.; 2]; (count * rate).div_ceil(24000) as usize];
+        mix.render(&mut expected);
+        let (mut track, worker) = open()?.stream(rate, expected.len() + 1)?;
+        worker.join().map_err(|_| Error::other("worker"))??;
+        assert_eq!(track.reader.slots(), expected.len());
+        let mut actual = vec![[0.; 2]; expected.len()];
+        track.mix(&mut actual, 1.);
+        assert!(track.finished());
+        assert!(
+            actual
+                .iter()
+                .flatten()
+                .zip(expected.iter().flatten())
+                .all(|(x, y)| (x - y).abs() < 1e-6)
+        );
+    }
     Ok(())
 }
 
 #[cfg(feature = "opus")]
 #[test]
 fn opus_pre_skip_and_padding() -> std::io::Result<()> {
+    // One code-3 aggregate: 48 CBR CELT frames of 2.5 ms, pre-skip
+    // 120, EOS granule 4920. The final 840 samples are padding.
+    let long = include_bytes!("aggregate.opus");
+    let clip = vela_audio::decode::Decoder::new(Box::new(std::io::Cursor::new(long.as_slice())))?
+        .clip()?;
+    assert_eq!(clip.frames.len(), 4800);
     // 50 ms of 650 Hz generated at 48 kHz, encoded with 20 ms Opus packets.
     let tone = include_bytes!("tone.opus");
     let clip = vela_audio::decode::Decoder::new(Box::new(std::io::Cursor::new(tone.as_slice())))?

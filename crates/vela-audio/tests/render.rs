@@ -76,20 +76,94 @@ fn native_matches_scalar_on_unaligned_and_partial_blocks() {
 fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
     use vela_audio::resample::{PHASES, SHARED, Sinc, TAPS};
     let mut scratch = [[0.; TAPS]; PHASES + 1];
-    let wave: [_; 128] = std::array::from_fn(|i| [(i as f32 * 2.4).sin(), 1.]);
-    for step in [0.81, 1.025, 1.27, 2., 3.42] {
+    // Use a periodic tone: the wide filters also see across the loop seam.
+    let wave: [_; 128] = std::array::from_fn(|i| {
+        [
+            (i as f64 * std::f64::consts::TAU * 49. / 128.).sin() as f32,
+            1.,
+        ]
+    });
+    for step in [0.81, 1.025, 1.27, 1.625, 2., 3.42] {
         let phases = SHARED.prepare(step, &mut scratch);
         for i in 0..128 {
             let pos = i as f64 + 0.37;
             let [l, r] = Sinc::sample_prepared(phases, &wave, pos, true);
             let reference = SHARED.sample(&wave, pos, step, true);
             assert!((l - reference[0]).abs() < 1e-5 && (r - 1.).abs() < 1e-5);
-            if step >= 2. && (12..116).contains(&i) {
+            if step >= 2. {
                 assert!(l.abs() < 0.002);
             }
         }
     }
 }
+#[test]
+fn decimation_rejects_aliases_and_preserves_passband() -> std::io::Result<()> {
+    for (source, rate, tone) in [
+        (192000, 8000, 8000),
+        (96000, 16000, 10000),
+        (48000, 16000, 10000),
+    ] {
+        let input = (0..source / 10)
+            .map(|i| {
+                [tone, 1000].map(|hz| {
+                    (std::f64::consts::TAU * f64::from(i) * f64::from(hz) / f64::from(source)).cos()
+                        as f32
+                })
+            })
+            .collect::<Vec<_>>();
+        let clip = Clip::new(source, input);
+        let mut mix = Mixer::new(rate, 1);
+        mix.voices.push(Voice::new(clip.clone()).repeat());
+        let mut out = vec![[0.; 2]; (rate / 10) as usize];
+        let before = CALLS.get();
+        for block in out.chunks_mut(131) {
+            mix.render(block);
+        }
+        assert_eq!(before, CALLS.get());
+        let check = |frames: &[[f32; 2]]| {
+            let peak = frames.iter().map(|p| p[0].abs()).fold(0f32, f32::max);
+            println!("{source} -> {rate} Hz, {tone} Hz residual {peak:.8}");
+            assert!(peak < 0.0001);
+            let rms =
+                (frames.iter().map(|p| p[1] * p[1]).sum::<f32>() / frames.len() as f32).sqrt();
+            assert!((rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.001);
+        };
+        check(&out);
+        #[cfg(feature = "archive")]
+        {
+            let baked = clip.resampled(rate)?;
+            assert_eq!(baked.frames.len(), out.len());
+            // Non-looping assets are zero-padded. Exclude the start/end
+            // transients of the abrupt cosine cut from the spectral check.
+            check(&baked.frames[160..out.len() - 160]);
+            assert!(clip.resampled(0).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rate_changes_rescale_phase_not_pitch() {
+    let mut mix = Mixer::new(48000, 1);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[1.; 96])));
+    mix.render(&mut [[0.; 2]]);
+    mix.bus.rate = 96000;
+    mix.render(&mut [[0.; 2]; 128]);
+    assert_eq!(mix.voices[0].cursor, 65.);
+    assert!(mix.voices[0].playing);
+    mix.voices[0].seek(0.25);
+    mix.render(&mut [[0.; 2]]);
+    mix.voices[0].pitch = 1.5;
+    mix.render(&mut [[0.; 2]; 32]);
+    mix.bus.rate = 48000;
+    mix.render(&mut [[0.; 2]]);
+    assert_eq!(
+        mix.voices[0].cursor,
+        0.75 + 16. + 528. / 512. + 1. + 33. / 256.
+    );
+    assert_eq!(mix.voices[0].ramps.step_left, 95);
+}
+
 #[test]
 fn loop_finish_and_restart() {
     let mut mix = Mixer::new(48000, 2);
@@ -240,6 +314,60 @@ fn measured_ear_delay_mirrors_and_tail_survives_blocks() {
     }
     let arrival = |ear: usize| right.iter().position(|x| x[ear].abs() > 0.01);
     assert!(arrival(0).is_some() && arrival(1).is_some() && arrival(1) < arrival(0));
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn explicit_and_external_seeks_discard_binaural_history() {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural};
+    let mut mix = Mixer::new(44100, 1);
+    let mut input = [0.; 512];
+    input[0] = 1.;
+    let mut voice = Voice::new(Clip::mono(44100, &input)).at(Vec3::X);
+    voice.binaural = Some(Binaural::new(Bank::measured(44100, mix.bus.sinc)));
+    mix.voices.push(voice);
+    for seek in [Some(256.), None, Some(1.)] {
+        mix.voices[0].restart();
+        mix.render(&mut [[0.; 2]]);
+        if let Some(frame) = seek {
+            mix.voices[0].seek(frame);
+        } else {
+            mix.voices[0].cursor = 256.;
+        }
+        let mut output = [[0.; 2]; 128];
+        mix.render(&mut output);
+        assert_eq!(output, [[0.; 2]; 128]);
+    }
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn pending_direction_starts_at_fade_boundary() -> Result<(), &'static str> {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural};
+    let mut mix = Mixer::new(44100, 1);
+    let mut voice = Voice::new(Clip::mono(44100, &[1.; 1024])).at(Vec3::X);
+    voice.binaural = Some(Binaural::new(Bank::measured(44100, mix.bus.sinc)));
+    mix.voices.push(voice);
+    let mut render = |size| -> Result<_, &'static str> {
+        mix.voices[0].restart();
+        for dir in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z] {
+            mix.voices[0].emitter.as_mut().ok_or("source")?.position = dir;
+            mix.render(&mut [[0.; 2]; 16]);
+        }
+        let mut out = [[0.; 2]; 512];
+        for block in out.chunks_mut(size) {
+            mix.render(block);
+        }
+        let filter = mix.voices[0].binaural.as_ref().ok_or("filter")?;
+        assert_eq!(filter.direction, Some(Vec3::NEG_Z));
+        assert_eq!(filter.pending, None);
+        assert_eq!(filter.fade, 0);
+        Ok(out)
+    };
+    assert_eq!(render(512)?, render(32)?);
+    Ok(())
 }
 
 #[cfg(feature = "hrtf")]

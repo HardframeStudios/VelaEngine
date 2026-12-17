@@ -8,10 +8,76 @@ pub const BANKS: usize = 16;
 pub const LEFT: usize = TAPS / 2 - 1;
 pub type Kernel = [f32; TAPS];
 pub type Phases = [Kernel; PHASES + 1];
+
+/// For large reductions, keep the filter width constant in *output* time.
+/// The same scratch space fits 32:1 at full quality. Beyond that the work
+/// stays bounded and the transition band widens.
+pub const WIDE_RADIUS: usize = 24;
+pub const MAX_TAPS: usize = TAPS * (PHASES + 1);
+pub const RESOLUTION: usize = 128;
+pub struct Prototype {
+    pub half: Box<[f32]>,
+    pub radius: usize,
+}
+impl Prototype {
+    pub fn new(radius: usize, cutoff: f64) -> Self {
+        let half = (0..=radius * RESOLUTION)
+            .map(|i| {
+                if i == 0 {
+                    return cutoff as f32;
+                }
+                let x = PI * i as f64 / RESOLUTION as f64;
+                let angle = x / radius as f64;
+                let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
+                (window * (x * cutoff).sin() / x) as f32
+            })
+            .collect();
+        Self { half, radius }
+    }
+    pub fn taps(&self, step: f64) -> usize {
+        2 * ((self.radius as f64 * step.max(1.)).ceil() as usize).min(MAX_TAPS / 2)
+    }
+    pub fn fill(&self, kernel: &mut [f32], step: f64, fraction: f64) {
+        let center = (kernel.len() / 2 - 1) as f64 + fraction;
+        let scale = RESOLUTION as f64 / step.max(1.);
+        let mut sum = 0.;
+        for (i, k) in kernel.iter_mut().enumerate() {
+            let x = (i as f64 - center).abs() * scale;
+            let j = x as usize;
+            *k = if j + 1 < self.half.len() {
+                self.half[j] + (self.half[j + 1] - self.half[j]) * x.fract() as f32
+            } else {
+                0.
+            };
+            sum += *k;
+        }
+        let gain = 1. / sum;
+        for k in kernel {
+            *k *= gain;
+        }
+    }
+    pub fn sample(&self, frames: &[Frame], pos: f64, step: f64, wrap: bool) -> Frame {
+        let mut scratch = [0.; MAX_TAPS];
+        let kernel = &mut scratch[..self.taps(step)];
+        self.fill(kernel, step, pos.fract());
+        Sinc::apply(kernel, frames, pos as usize, wrap)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Prepared<'a> {
+    Fast(&'a Phases),
+    Wide {
+        sinc: &'a Sinc,
+        step: f64,
+        integral: Option<&'a [f32]>,
+    },
+}
 /// Forced during mixer construction, never from the audio callback.
 pub static SHARED: std::sync::LazyLock<Sinc> = std::sync::LazyLock::new(Sinc::new);
 pub struct Sinc {
     pub kernels: Box<[[f32; TAPS]]>,
+    pub wide: Prototype,
 }
 impl Default for Sinc {
     fn default() -> Self {
@@ -38,17 +104,46 @@ impl Sinc {
                 taps.map(|x| x / sum)
             })
             .collect();
-        Self { kernels }
+        Self {
+            kernels,
+            wide: Prototype::new(WIDE_RADIUS, 0.89),
+        }
+    }
+    /// Number of samples on the right of the interpolation point.
+    pub fn lookahead(&self, step: f64) -> usize {
+        if step == 1. {
+            0
+        } else if step > 1.5 {
+            self.wide.taps(step) / 2
+        } else {
+            TAPS / 2
+        }
     }
     /// For constant pitch, resolve the low-pass cutoff once per block.
     /// The caller supplies 6 KiB of scratch, reused across all output frames.
-    pub fn prepare<'a>(&'a self, step: f64, scratch: &'a mut Phases) -> &'a Phases {
+    pub fn prepare<'a>(&'a self, step: f64, scratch: &'a mut Phases) -> Prepared<'a> {
+        if step > 1.5 {
+            // Integer decimation visits a single phase. Compute only retained
+            // outputs, with one SIMD dot per frame and no intermediate buffer.
+            let integral = if step.fract() == 0. {
+                let kernel = &mut scratch.as_flattened_mut()[..self.wide.taps(step)];
+                self.wide.fill(kernel, step, 0.);
+                Some(&*kernel)
+            } else {
+                None
+            };
+            return Prepared::Wide {
+                sinc: self,
+                step,
+                integral,
+            };
+        }
         let level = (BANKS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
         let tables = self.kernels.as_chunks::<{ PHASES + 1 }>().0;
         let base = &tables[level as usize];
         let mix = level.fract() as f32;
         if mix == 0. {
-            return base;
+            return Prepared::Fast(base);
         }
         let next = &tables[level as usize + 1];
         for ((k, a), b) in scratch
@@ -59,11 +154,31 @@ impl Sinc {
         {
             *k = a + (b - a) * mix;
         }
-        scratch
+        Prepared::Fast(scratch)
     }
     /// `pos` must be inside the source clip.
     #[inline]
-    pub fn sample_prepared(phases: &Phases, frames: &[Frame], pos: f64, wrap: bool) -> Frame {
+    pub fn sample_prepared(
+        prepared: Prepared<'_>,
+        frames: &[Frame],
+        pos: f64,
+        wrap: bool,
+    ) -> Frame {
+        let phases = match prepared {
+            Prepared::Fast(phases) => phases,
+            Prepared::Wide {
+                sinc,
+                step,
+                integral,
+            } => {
+                if let Some(kernel) = integral
+                    && pos.fract() == 0.
+                {
+                    return Self::apply(kernel, frames, pos as usize, wrap);
+                }
+                return sinc.sample(frames, pos, step, wrap);
+            }
+        };
         let phase = pos.fract() * PHASES as f64;
         let i = phase as usize;
         let kernel = Self::interpolate(&phases[i], &phases[i + 1], phase.fract() as f32);
@@ -79,6 +194,9 @@ impl Sinc {
         }
         if step == 1. && pos.fract() == 0. {
             return frames[pos as usize];
+        }
+        if step >= 1.75 {
+            return self.wide.sample(frames, pos, step, wrap);
         }
         // Interpolate adjacent phases *and* cutoffs so a moving source
         // never snaps between fractional delays or low-pass responses.
@@ -98,22 +216,29 @@ impl Sinc {
         } else {
             Self::interpolate(&self.kernels[base], &self.kernels[base + 1], t)
         };
-        Self::apply(&kernel, frames, center, wrap)
+        let fast = Self::apply(&kernel, frames, center, wrap);
+        if step <= 1.5 {
+            return fast;
+        }
+        // Crossfade the filter families for continuous pitch and Doppler sweeps.
+        let wide = self.wide.sample(frames, pos, step, wrap);
+        std::array::from_fn(|i| fast[i] + (wide[i] - fast[i]) * ((step - 1.5) * 4.) as f32)
     }
     #[inline]
-    pub fn apply(kernel: &Kernel, frames: &[Frame], center: usize, wrap: bool) -> Frame {
-        if center >= LEFT
-            && let Some(window) = frames.get(center - LEFT..center - LEFT + TAPS)
+    pub fn apply(kernel: &[f32], frames: &[Frame], center: usize, wrap: bool) -> Frame {
+        let left = kernel.len() / 2 - 1;
+        if center >= left
+            && let Some(window) = frames.get(center - left..center - left + kernel.len())
         {
             return crate::simd::dot(window, kernel);
         }
         Self::edge(kernel, frames, center, wrap)
     }
     #[cold]
-    pub fn edge(kernel: &Kernel, frames: &[Frame], center: usize, wrap: bool) -> Frame {
+    pub fn edge(kernel: &[f32], frames: &[Frame], center: usize, wrap: bool) -> Frame {
         let mut out = [0.; 2];
         for (i, &k) in kernel.iter().enumerate() {
-            let p = (center + i) as isize - LEFT as isize;
+            let p = (center + i) as isize - (kernel.len() / 2 - 1) as isize;
             let j = if wrap {
                 p.rem_euclid(frames.len() as isize)
             } else {

@@ -100,8 +100,9 @@ impl Ramps {
         if self.step_left == 0 {
             (gain, step, ticks)
         } else {
-            let increment = self.step(step);
-            (gain, increment, increment * rate)
+            // Smooth source frames per second, never the device clock.
+            let delta = self.step(ticks);
+            (gain, delta / rate, delta)
         }
     }
 
@@ -123,10 +124,13 @@ pub struct Voice {
     /// Source position in units of 1 / bus.rate frames. At unity pitch,
     /// both the increment and loop period are exact integers.
     pub phase_ticks: f64,
+    /// Denominator of phase_ticks from the most recent render.
+    pub phase_rate: u32,
     pub gain: f32,
     pub pitch: f32,
     pub looping: bool,
     pub playing: bool,
+    /// Last target gain and source frames per second (pitch and Doppler).
     pub previous: Option<(Frame, f64)>,
     pub ramps: Ramps,
     #[cfg(feature = "spatial")]
@@ -140,6 +144,7 @@ impl Voice {
             clip,
             cursor: 0.,
             phase_ticks: 0.,
+            phase_rate: 0,
             gain: 1.,
             pitch: 1.,
             looping: false,
@@ -165,21 +170,42 @@ impl Voice {
         self
     }
     pub fn restart(&mut self) {
-        self.cursor = 0.;
+        self.seek(0.);
+        self.playing = true;
+    }
+    /// Jump to a fractional source frame without changing the play/pause state.
+    /// Unlike editing `cursor`, even a seek to the same frame clears FIR tails.
+    pub fn seek(&mut self, frame: f64) {
+        let len = self.clip.frames.len() as f64;
+        self.cursor = if !frame.is_finite() || frame <= 0. || len == 0. {
+            0.
+        } else if self.looping {
+            frame % len
+        } else {
+            frame.min(len)
+        };
+        self.phase_rate = 0;
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
-        self.playing = true;
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
             filter.reset();
         }
     }
     pub fn mix(&mut self, output: &mut [Frame], bus: &Bus) {
-        let samples = &self.clip.frames;
-        if !self.playing || output.is_empty() {
+        if !self.playing || output.is_empty() || bus.rate == 0 {
             return;
         }
+        if self.phase_rate != 0 && self.cursor != self.phase_ticks / f64::from(self.phase_rate) {
+            self.seek(self.cursor);
+        }
+        let rate = f64::from(bus.rate);
+        if self.phase_rate != bus.rate {
+            self.phase_ticks = self.cursor * rate;
+            self.phase_rate = bus.rate;
+        }
+        let samples = &self.clip.frames;
         if samples.is_empty() || self.clip.rate == 0 {
             self.playing = false;
             return;
@@ -211,13 +237,12 @@ impl Voice {
         });
         #[cfg(not(feature = "spatial"))]
         let target = [volume; 2];
-        let rate = f64::from(bus.rate);
         let step = ticks / rate;
         if !step.is_finite() || step <= 0. || !self.cursor.is_finite() || self.cursor < 0. {
             return;
         }
-        if let Some(previous) = self.previous.replace((target, step)) {
-            self.ramps.retarget(previous, target, step);
+        if let Some(previous) = self.previous.replace((target, ticks)) {
+            self.ramps.retarget(previous, target, ticks);
         }
         let len = samples.len() as f64;
         #[cfg(feature = "spatial")]
@@ -266,9 +291,6 @@ impl Voice {
         // external seek or rate change, not after rounding cursor to f64.
         let period = len * rate;
         let mut phase = self.phase_ticks;
-        if phase / rate != self.cursor {
-            phase = self.cursor * rate;
-        }
         if self.looping && phase >= period {
             phase %= period;
         }

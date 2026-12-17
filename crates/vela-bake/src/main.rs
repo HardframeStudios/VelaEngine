@@ -26,6 +26,8 @@ pub fn main() -> Result<()> {
     let (mut input, mut output) = (None, None);
     let (mut size, mut samples) = (128, 128);
     let mut benchmark = false;
+    #[cfg(feature = "audio")]
+    let mut audio_rate = None;
     use vela::asset::Profile;
     let mut profile = Profile::Bc;
     #[cfg(feature = "png")]
@@ -43,7 +45,9 @@ pub fn main() -> Result<()> {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 #[cfg(feature = "audio")]
-                println!("vela-bake INPUT.wav OUTPUT.vaud (also accepts enabled music codecs)");
+                println!(
+                    "vela-bake INPUT.wav OUTPUT.vaud [--audio-rate HZ] (also accepts enabled music codecs)"
+                );
                 return Ok(());
             }
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
@@ -58,6 +62,8 @@ pub fn main() -> Result<()> {
             "--size" => size = value()?.parse()?,
             "--samples" => samples = value()?.parse()?,
             "--benchmark" => benchmark = true,
+            #[cfg(feature = "audio")]
+            "--audio-rate" => audio_rate = Some(value()?.parse::<u32>()?),
             #[cfg(feature = "png")]
             "--base-color" => base = Some(PathBuf::from(value()?)),
             #[cfg(feature = "hdr")]
@@ -78,6 +84,10 @@ pub fn main() -> Result<()> {
         .is_some_and(|e| e.eq_ignore_ascii_case("vaud"))
     {
         let clip = vela::audio::decode::Decoder::open(&input)?.clip()?;
+        let clip = match audio_rate {
+            Some(rate) => clip.resampled(rate)?,
+            None => clip,
+        };
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
         clip.write(&mut writer)?;
         std::io::Write::flush(&mut writer)?;
@@ -89,6 +99,8 @@ pub fn main() -> Result<()> {
         );
         return Ok(());
     }
+    #[cfg(feature = "audio")]
+    ensure!(audio_rate.is_none(), "--audio-rate requires .vaud output");
     #[cfg(feature = "animation")]
     if output
         .extension()

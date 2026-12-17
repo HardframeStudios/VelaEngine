@@ -11,6 +11,37 @@ pub fn scalar(origin: Vec2, targets: &[[f32; 2]]) -> Option<usize> {
             index = Some(i);
         }
     }
+    finish(origin, targets, best, index)
+}
+
+/// Re-rank only when no finite squared distance survived, or the best
+/// distance underflowed. Widen before subtracting opposite extreme positions.
+#[inline]
+pub fn finish(
+    origin: Vec2,
+    targets: &[[f32; 2]],
+    best: f32,
+    index: Option<usize>,
+) -> Option<usize> {
+    if best.is_normal() || index.is_some_and(|i| targets.get(i) == Some(&origin.to_array())) {
+        return index;
+    }
+    nearest_wide(origin, targets)
+}
+
+#[cold]
+pub fn nearest_wide(origin: Vec2, targets: &[[f32; 2]]) -> Option<usize> {
+    let mut best = f64::INFINITY;
+    let mut index = None;
+    for (i, &[x, y]) in targets.iter().enumerate() {
+        let dx = f64::from(origin.x) - f64::from(x);
+        let dy = f64::from(origin.y) - f64::from(y);
+        let d = dx * dx + dy * dy;
+        if d < best {
+            best = d;
+            index = Some(i);
+        }
+    }
     index
 }
 
@@ -69,7 +100,7 @@ pub fn nearest(origin: Vec2, targets: &[[f32; 2]]) -> Option<usize> {
                 index = Some(packets.len() * 4 + lane);
             }
         }
-        index
+        finish(origin, targets, best, index)
     }
     #[cfg(not(all(
         feature = "simd",

@@ -134,8 +134,14 @@ impl Prefab {
                 || n.camera.is_some_and(|c| c.projection_matrix(1.).is_err())
                 || n.trigger
                     .is_some_and(|t| !t.half.is_finite() || t.half.min_element() < 0.)
-                || n.resolved_anchor(self.origin).is_some_and(|wp| {
-                    n.parent.is_some() || wp.relative_to(self.origin) != n.local.position
+                || n.anchor.is_some_and(|anchor| {
+                    let local = n.local.position;
+                    let resolved = anchor.with_local(local, self.origin);
+                    let previous = anchor.relative_to(self.origin);
+                    n.parent.is_some()
+                        || !resolved.relative_to(self.origin).is_finite()
+                        // Reject edits below the precision of the world coordinate.
+                        || (0..3).any(|i| local[i] != previous[i] && resolved.0[i] == anchor.0[i])
                 })
             {
                 return Err(Error::Invalid);
@@ -250,9 +256,11 @@ impl Prefab {
                     | (u8::from(n.trigger.is_some()) << 4)
                     | (u8::from(n.camera.is_some()) << 5),
             );
-            for f in n
-                .local
-                .position
+            // Serialize the edited anchor and its matching baseline together.
+            // The old anchor's remainder can change the nearest f32 position.
+            let anchor = n.resolved_anchor(self.origin);
+            let position = anchor.map_or(n.local.position, |wp| wp.relative_to(self.origin));
+            for f in position
                 .to_array()
                 .into_iter()
                 .chain(n.local.rotation.to_array())
@@ -260,7 +268,7 @@ impl Prefab {
             {
                 out.extend(f.to_le_bytes());
             }
-            if let Some(wp) = n.resolved_anchor(self.origin) {
+            if let Some(wp) = anchor {
                 for f in wp.0 {
                     out.extend(f.to_le_bytes());
                 }

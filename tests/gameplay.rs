@@ -171,6 +171,35 @@ fn capturing_an_edited_world_anchor_applies_its_remainder_once() -> anyhow::Resu
 }
 
 #[test]
+fn prefab_edits_can_expose_anchor_remainders() -> anyhow::Result<()> {
+    let mut source = Scene::new();
+    let root = source
+        .spawn_at_world("far", [16_777_216.25, -16_777_216.5, 2_f64.powi(60)])
+        .id();
+    let mut doc = Prefab::capture(&source, Some(root))?;
+    doc.nodes[0].local.position = Vec3::new(0., 2., 1.);
+    let expected = [0.25, 1.5, 1.];
+    let mut destination = Scene::new();
+    destination.origin = [100., 200., 300.];
+    let id = doc.instantiate(&mut destination, None)?[0];
+    assert_eq!(destination.world_pos(id), Some(expected));
+    let bytes = doc.encode()?;
+    let decoded = Prefab::decode(&bytes)?;
+    assert_eq!(decoded.nodes[0].local.position, Vec3::new(0.25, 1.5, 1.));
+    assert_eq!(decoded.encode()?, bytes);
+    let restored = decoded.level()?;
+    let id = restored.get_object_by_name("far").ok_or(Error::Invalid)?;
+    assert_eq!(restored.world_pos(id), Some(expected));
+
+    source.origin = [1e30, 0., 0.];
+    let id = source.spawn_at_world("distant", source.origin).id();
+    let mut doc = Prefab::capture(&source, Some(id))?;
+    doc.nodes[0].local.position.x = 1.;
+    assert_eq!(doc.encode(), Err(Error::Invalid));
+    Ok(())
+}
+
+#[test]
 fn interaction_ranks_distances_beyond_f32_square_range() {
     let mut scene = Scene::new();
     let actor = scene.spawn("actor");
@@ -224,6 +253,29 @@ fn looping_markers_include_exact_arrivals_only_once() {
         events.pending,
         [GameplayEvent::Animation { actor, marker: 0 }; 2]
     );
+}
+
+#[test]
+fn reverse_playback_keeps_interior_markers_on_their_side_of_the_seam() {
+    let actor = Scene::new().spawn("actor");
+    let mut events = Events::default();
+    let track = Markers(&[(0., 0), (f64::EPSILON / 4., 1), (1_f64.next_down(), 2)]);
+    let event = |marker| GameplayEvent::Animation { actor, marker };
+    for (range, expected) in [
+        ([2., 1.], [2, 1, 0]),
+        ([1., 2.], [1, 2, 0]),
+        ([0., -1.], [2, 1, 0]),
+    ] {
+        assert!(track.emit(actor, range, 1., true, &mut events));
+        assert_eq!(events.pending, expected.map(event), "{range:?}");
+        events.pending.clear();
+    }
+    let track = Markers(&[(0.7, 3)]);
+    assert!(track.emit(actor, [0., -0.3], 1., true, &mut events));
+    assert_eq!(events.pending, [event(3)]);
+    events.pending.clear();
+    assert!(track.emit(actor, [-0.3, -0.4], 1., true, &mut events));
+    assert!(events.pending.is_empty());
 }
 
 #[test]
@@ -309,6 +361,23 @@ fn marker_edges_follow_a_culled_reverse_mixer() -> anyhow::Result<()> {
         [1, 0].map(|marker| GameplayEvent::Animation { actor, marker })
     );
     Ok(())
+}
+
+#[test]
+fn nearest_targets_survive_distance_overflow_and_underflow() {
+    let invalid = [f32::NAN, 0.];
+    let far = [-f32::MAX, 0.];
+    let near = [-f32::MAX * 0.5, 0.];
+    let origin = Vec2::new(f32::MAX, 0.);
+    for search in [target::scalar, target::nearest] {
+        assert_eq!(search(origin, &[invalid, far, near, near, far]), Some(2));
+        assert_eq!(search(origin, &[invalid, far, invalid, far, near]), Some(4));
+        assert_eq!(search(Vec2::ZERO, &[[3e19, 0.], [2e19, 0.]]), Some(1));
+        assert_eq!(search(Vec2::ZERO, &[[2e-30, 0.], [1e-30, 0.]]), Some(1));
+        assert_eq!(search(Vec2::ZERO, &[[1e-30, 0.], [0., 0.]]), Some(1));
+        assert_eq!(search(origin, &[invalid; 5]), None);
+        assert_eq!(search(Vec2::NAN, &[far; 4]), None);
+    }
 }
 
 #[test]
@@ -513,6 +582,39 @@ fn relative_controls_never_capture_or_release_a_pointer() {
     actions.feed(Control::Mouse(0), 0.);
     assert_eq!(update(&mut ui, &actions), Some(7));
     assert_eq!(ui.capture, None);
+}
+
+#[test]
+fn focus_reset_discards_old_capture_but_not_a_new_click() {
+    let mut ui = Ui::default();
+    let mut actions = Actions::default();
+    let mouse = Control::Mouse(0);
+    actions.bind(1, mouse);
+    let buttons = [button("A", 1), button("B", 2)];
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), row(&buttons))
+    };
+    actions.cursor = Some(Vec2::ONE);
+    actions.feed(mouse, 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(1));
+    actions.end_frame();
+    actions.feed(mouse, 0.);
+    actions.cancel();
+    actions.cursor = Some(Vec2::new(60., 10.));
+    actions.feed(mouse, 1.);
+    actions.feed(mouse, 0.);
+    assert_eq!(update(&mut ui, &actions), Some(2));
+    assert_eq!(ui.capture, None);
+    actions.end_frame();
+    actions.cancel();
+    actions.cursor = Some(Vec2::ONE);
+    actions.feed(mouse, 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(1));
+    actions.end_frame();
+    actions.feed(mouse, 0.);
+    assert_eq!(update(&mut ui, &actions), Some(1));
 }
 
 #[test]

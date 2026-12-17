@@ -185,6 +185,7 @@ pub struct UiInput<'a> {
     /// Signed traversal delta, e.g. down/tab = 1 and up/shift-tab = -1.
     pub navigate: i32,
     pub accept: bool,
+    /// Clear prior capture before replaying any post-reset transitions.
     pub cancel: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -257,7 +258,9 @@ impl<M: Copy + Eq> Ui<M> {
                 as usize
         };
         self.focus = Some(self.buttons[next].0);
-        if input.cancel {
+        // Focus loss clears the old capture above. Ordered edges retained
+        // after that reset belong to a new gesture, even in the same frame.
+        if input.cancel && input.transitions.is_empty() {
             return None;
         }
         // Most taps stay at the current pointer. Only re-test the layout

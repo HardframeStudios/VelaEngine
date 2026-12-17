@@ -20,7 +20,15 @@ impl WorldPos {
     pub fn with_local(self, local: Vec3, origin: [f64; 3]) -> Self {
         let previous = self.relative_to(origin);
         Self(std::array::from_fn(|i| {
-            self.0[i] + (f64::from(local[i]) - f64::from(previous[i]))
+            let old = f64::from(previous[i]);
+            let new = f64::from(local[i]);
+            // When moving from far away to near the origin, subtract the
+            // large old offset first so the small new offset isn't rounded out.
+            if new.abs() < old.abs() * 0.5 {
+                (self.0[i] - old) + new
+            } else {
+                self.0[i] + (new - old)
+            }
         }))
     }
 

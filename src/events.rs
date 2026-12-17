@@ -130,51 +130,71 @@ impl Markers<'_> {
         {
             return false;
         }
-        // Move markers into the playheads' time domain. Reconstructing the
-        // endpoint as start + (end - start) can skip an exact reverse hit.
-        let (first_cycle, extra_cycles) = if !looping {
+        if !looping {
             start = start.clamp(0., duration);
             end = end.clamp(0., duration);
-            (0., 0)
-        } else if start.min(end) >= 0. && start.max(end) < duration {
-            (0., 0)
-        } else {
-            if ((end - start) / duration).abs() > 1024. {
-                return false;
-            }
-            // A rounded seam can divide back to just below its cycle number.
-            // Compare with the same boundary used to place the markers.
-            let cycle = |time: f64| {
-                let nearest = (time / duration).round();
-                if nearest * duration > time {
-                    nearest - 1.
-                } else {
-                    nearest
-                }
-            };
-            let first = cycle(start.min(end));
-            let last = cycle(start.max(end));
-            (first, (last - first) as u32)
+        }
+        if start == end {
+            return true;
+        }
+        let forward = start < end;
+        let (low, high) = if forward { (start, end) } else { (end, start) };
+        let mut send = |&(_, marker): &(f64, u32)| {
+            events.send(GameplayEvent::Animation { actor, marker });
         };
-        let bases = (0..=extra_cycles).map(|offset| (first_cycle + f64::from(offset)) * duration);
-        let mut send = |marker| events.send(GameplayEvent::Animation { actor, marker });
-        if start < end {
-            for base in bases {
-                for &(t, id) in self.0 {
-                    let at = base + t;
-                    if start < at && at <= end {
-                        send(id);
+        if !looping || (low >= 0. && high < duration) {
+            if forward {
+                for m in self.0 {
+                    if low < m.0 && m.0 <= high {
+                        send(m);
+                    }
+                }
+            } else {
+                for m in self.0.iter().rev() {
+                    if low <= m.0 && m.0 < high {
+                        send(m);
                     }
                 }
             }
-        } else if start > end {
-            for base in bases.rev() {
-                for &(t, id) in self.0.iter().rev() {
-                    let at = base + t;
-                    if end <= at && at < start {
-                        send(id);
-                    }
+            return true;
+        }
+        if (high - low) / duration > 1024. {
+            return false;
+        }
+        // Keep the cycle separate: adding a marker just below duration to
+        // its base can round it onto the next seam, losing it on reverse.
+        let split = |time: f64| {
+            let nearest = (time / duration).round();
+            let cycle = if nearest * duration > time {
+                nearest - 1.
+            } else {
+                nearest
+            };
+            let base = cycle * duration;
+            let local = time - base;
+            let cut = self.0.partition_point(|&(t, _)| {
+                // Match endpoints expressed in either local or absolute time.
+                // At an exact seam only a zero marker belongs to this instant.
+                if t == local || (local > 0. && t > 0. && base + t == time) {
+                    forward
+                } else {
+                    t < local
                 }
+            });
+            (cycle, cut)
+        };
+        let (first, from) = split(low);
+        let (last, to) = split(high);
+        let loops = (last - first) as u32;
+        for i in 0..=loops {
+            let cycle = if forward { i } else { loops - i };
+            let begin = if cycle == 0 { from } else { 0 };
+            let end = if cycle == loops { to } else { self.0.len() };
+            let crossed = &self.0[begin..end];
+            if forward {
+                crossed.iter().for_each(&mut send);
+            } else {
+                crossed.iter().rev().for_each(&mut send);
             }
         }
         true

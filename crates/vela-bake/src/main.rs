@@ -42,6 +42,8 @@ pub fn main() -> Result<()> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
+                #[cfg(feature = "audio")]
+                println!("vela-bake INPUT.wav OUTPUT.vaud (also accepts enabled music codecs)");
                 return Ok(());
             }
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
@@ -70,6 +72,23 @@ pub fn main() -> Result<()> {
     }
     let input = input.context(USAGE)?;
     let output = output.unwrap_or_else(|| input.with_extension("vela"));
+    #[cfg(feature = "audio")]
+    if output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vaud"))
+    {
+        let clip = vela::audio::decode::Decoder::open(&input)?.clip()?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
+        clip.write(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+        println!(
+            "{}: {} stereo frames at {} Hz",
+            output.display(),
+            clip.frames.len(),
+            clip.rate
+        );
+        return Ok(());
+    }
     #[cfg(feature = "animation")]
     if output
         .extension()

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui"]
+members = ["crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -23,6 +23,18 @@ default = [
     "lighting", "taa", "optics",
 ]
 software = ["vela-lighting?/software"]
+audio = ["dep:vela-audio", "vela-audio/simd"]
+audio-output = ["audio", "vela-audio/output"]
+audio-spatial = ["audio", "vela-audio/spatial"]
+audio-hrtf = ["audio-spatial", "vela-audio/hrtf"]
+audio-room = ["audio", "vela-audio/room"]
+audio-stream = ["audio", "vela-audio/stream"]
+audio-vorbis = ["audio-stream", "vela-audio/vorbis"]
+audio-opus = ["audio-stream", "vela-audio/opus"]
+audio-flac = ["audio-stream", "vela-audio/flac"]
+audio-wav = ["audio-stream", "vela-audio/wav"]
+audio-asset = ["audio", "vela-audio/archive"]
+audio-demo = ["devtools", "audio-room", "audio-output", "audio-hrtf", "audio-stream"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
 animation-blending = ["animation", "vela-animation/blending"]
 gpu-particles = ["gpu", "dep:vela-particles"]
@@ -123,6 +135,7 @@ lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-
 vela-shader = { path = "crates/vela-shader", default-features = false }
 
 [dependencies]
+vela-audio = { path = "crates/vela-audio", optional = true, default-features = false }
 vela-navigation = { path = "crates/vela-navigation", optional = true }
 vela-ui = { path = "crates/vela-ui", optional = true }
 vela-particles = { path = "crates/vela-particles", optional = true }
@@ -157,6 +170,10 @@ naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "w
 winit = { version = "0.30.13", optional = true }
 gilrs = { version = "0.11.2", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[[example]]
+name = "audio"
+required-features = ["devtools", "audio-demo"]
 
 [[example]]
 name = "gameplay"

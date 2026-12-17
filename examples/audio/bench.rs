@@ -1,0 +1,85 @@
+use super::*;
+use std::hint::black_box;
+use vela::devtools::{json, serde_json};
+
+pub fn measure(mut f: impl FnMut()) -> [u64; 2] {
+    for _ in 0..16 {
+        f();
+    }
+    let mut samples = [0; 301];
+    for ns in &mut samples {
+        let start = Instant::now();
+        f();
+        *ns = start.elapsed().as_nanos() as u64;
+    }
+    samples.sort_unstable();
+    [samples[150], samples[285]]
+}
+pub fn run(save: bool) -> Result<()> {
+    let mut mixer = Mixer::new(48000, 64);
+    let bank = Bank::measured(48000, &mixer.bus.sinc);
+    let clip = Clip::new(
+        48000,
+        (0..48000)
+            .map(|i| [(i as f32 * 0.03).sin() * 0.01; 2])
+            .collect::<Vec<_>>(),
+    );
+    let mut block = [[0.; 2]; 256];
+    let mut results = Vec::with_capacity(4);
+    for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {
+        mixer.voices.clear();
+        for i in 0..count {
+            let mut v = Voice::new(clip.clone()).repeat();
+            v.cursor = (i * 651) as f64;
+            if name != "resident" {
+                v = v.at(Vec3::new(i as f32 - 4., 1., -2.));
+            }
+            if name == "hrtf" {
+                v.binaural = Some(Binaural::new(bank.clone()));
+            } else if let Some(e) = &mut v.emitter {
+                e.velocity = Vec3::Z * 30.;
+            }
+            mixer.voices.push(v);
+        }
+        let [p50, p95] = measure(|| {
+            mixer.render(black_box(&mut block));
+            black_box(&block);
+        });
+        results.push((name, count, p50, p95));
+    }
+    let mut room = Room::new(W, H, DX, 343.).context("room")?;
+    let [p50, p95] = measure(|| {
+        room.step([42, 42], 0.01);
+        black_box(&room.pressure);
+    });
+    results.push(("room step", W * H, p50, p95));
+    let date = report::utc_date_fallback();
+    let cpu = report::probe_cpu();
+    let commit = report::cmd_stdout("git", &["rev-parse", "HEAD"]).context("git")?;
+    let mut md = format!(
+        "# Audio / {cpu}\n\n{date} · {commit} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step.\n\n| Work | Voices or cells | p50 ns | p95 ns |\n|---|---:|---:|---:|\n"
+    );
+    for (name, n, p50, p95) in &results {
+        md.push_str(&format!("| {name} | {n} | {p50} | {p95} |\n"));
+    }
+    println!("{md}");
+    if save {
+        let stem = format!(
+            "benchmarks/{date}_{}_{}-audio",
+            &commit[..7],
+            report::slugify(&cpu)
+        );
+        let rows = results
+            .iter()
+            .map(|&(name, n, p50, p95)| json!({"name":name,"count":n,"p50_ns":p50,"p95_ns":p95}))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            format!("{stem}.json"),
+            serde_json::to_vec_pretty(
+                &json!({"cpu":cpu,"date":date,"commit":commit,"rate":48000,"block":256,"runs":301,"audio":rows}),
+            )?,
+        )?;
+        std::fs::write(format!("{stem}.md"), md)?;
+    }
+    Ok(())
+}

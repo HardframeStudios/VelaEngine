@@ -3,6 +3,8 @@
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
 pub use glam;
+#[cfg(feature = "audio")]
+pub use vela_audio as audio;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "input")]
@@ -80,6 +82,10 @@ pub mod prelude {
     pub use crate::animation::Skin;
     #[cfg(feature = "animation")]
     pub use crate::animation::{AnimationClip, AnimationTrack, Pose, Skeleton};
+    #[cfg(feature = "audio-spatial")]
+    pub use crate::audio::spatial::{Emitter, Listener};
+    #[cfg(feature = "audio")]
+    pub use crate::audio::{Clip, Mixer, Voice};
     #[cfg(feature = "events")]
     pub use crate::events::{Events, GameplayEvent, Trigger};
     #[cfg(feature = "input")]

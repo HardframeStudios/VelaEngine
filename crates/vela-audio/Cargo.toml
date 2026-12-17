@@ -1,0 +1,29 @@
+[package]
+name = "vela-audio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["simd"]
+simd = []
+output = ["dep:cpal"]
+spatial = ["dep:glam"]
+hrtf = ["spatial"]
+room = []
+archive = []
+stream = ["dep:rtrb"]
+vorbis = ["stream", "dep:symphonia", "symphonia/ogg", "symphonia/vorbis"]
+opus = ["stream", "dep:symphonia", "symphonia/ogg", "dep:symphonia-opus"]
+flac = ["stream", "dep:symphonia", "symphonia/flac"]
+wav = ["stream", "dep:symphonia", "symphonia/wav", "symphonia/pcm"]
+
+[dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std"], optional = true }
+cpal = { version = "0.18.2", optional = true }
+rtrb = { version = "0.4.1", optional = true }
+symphonia = { version = "0.6.1", default-features = false, optional = true }
+symphonia-opus = { version = "0.1.3", optional = true }
+
+[lints]
+workspace = true

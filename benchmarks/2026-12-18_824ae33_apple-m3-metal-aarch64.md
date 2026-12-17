@@ -31,7 +31,7 @@ GPU skinning + render (wall, 120 frames): 0.602 ms/frame
 | BVH overlap | 115.50 |
 | Nearest ray | 226.24 |
 | Capsule sweep | 148.00 |
+
 ## Optics — spectral orrery
 
 149 lenses, 32283 photons. Mean frame time (ms): 1.314 without optics, 2.337 with optics. Photon generation (µs): 1389.12 scalar, 1021.95 SIMD.
-

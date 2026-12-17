@@ -1,5 +1,5 @@
 diff --git a/src/lighting_extract.rs b/src/lighting_extract.rs
-index ef65ee5..5c9f9ff 100644
+index ef65ee5..feaf8f9 100644
 --- a/src/lighting_extract.rs
 +++ b/src/lighting_extract.rs
 @@ -740,7 +740,11 @@ impl SceneLightingExtractor {
@@ -9,22 +9,21 @@ index ef65ee5..5c9f9ff 100644
 -                    let baked = kind.static_caster || (static_pass && row < base_rows && !moving);
 +                    let baked = kind.static_caster
 +                        || (static_pass
-+                            && table.incremental_move_sync
++                            && table.instanced_meta.is_empty()
 +                            && row < base_rows
 +                            && !moving);
                      let already = caching_active
                          && !static_pass
                          && self
 diff --git a/src/lighting_shadow_settle.rs b/src/lighting_shadow_settle.rs
-index 40b64dd..250315e 100644
+index 40b64dd..efbf729 100644
 --- a/src/lighting_shadow_settle.rs
 +++ b/src/lighting_shadow_settle.rs
-@@ -29,6 +29,10 @@ macro_rules! lighting_shadow_settle_methods {
+@@ -29,6 +29,9 @@ macro_rules! lighting_shadow_settle_methods {
          /// remain as a ghost. Stationary casters are baked only while a page is
          /// already rebuilding; this never invalidates a page just to capture them.
          pub fn sync_settled_shadows(&mut self, table: &InstanceTable) -> bool {
-+            // AUDIT fix L2-2: without per-row deltas a baked pose cannot be tracked.
-+            if !table.incremental_move_sync {
++            if !table.instanced_meta.is_empty() {
 +                self.drop_settled_shadows();
 +            }
              let rows = table.len();

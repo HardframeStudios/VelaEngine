@@ -34,6 +34,16 @@ impl Character {
     pub fn feet(&self) -> Vec3 {
         self.body.center - Vec3::Y * (self.body.radius + self.body.half_segment)
     }
+    /// Clearance is optional: a second surface can be closer than the skin.
+    pub fn clear_contact(&mut self, world: &SpatialWorld, offset: Vec3) {
+        if offset == Vec3::ZERO {
+            return;
+        }
+        let fraction = world
+            .sweep_capsule(self.body, offset, self.filter)
+            .map_or(1., |(_, hit)| hit.fraction);
+        self.body.center += offset * fraction;
+    }
     /// Try a swept up/forward/down detour. Never add horizontal distance. At
     /// small tick sizes the foot may still be on the rounded lip: require a
     /// walkable tread on that same collider within one radius ahead.
@@ -69,7 +79,8 @@ impl Character {
             }
             normal = tread.normal;
         }
-        body.center.y += self.skin - up.y * hit.fraction;
+        // Stay within the vertical interval already swept clear.
+        body.center.y += (self.skin - up.y * hit.fraction).min(0.);
         let rise = body.center.y - self.body.center.y;
         if rise <= self.body.sweep_tolerance()
             || rise > self.step_height + self.body.sweep_tolerance()
@@ -135,7 +146,8 @@ impl Character {
                 break;
             };
             let n = hit.contact.normal;
-            self.body.center += delta * hit.fraction + n * hit.contact.depth;
+            let travel = delta * hit.fraction;
+            self.body.center += travel + n * hit.contact.depth;
             delta *= 1. - hit.fraction;
             if n.y > 0. && n.y >= threshold {
                 if self.vertical_speed > 0. {
@@ -151,7 +163,7 @@ impl Character {
                     // A landing can precede a wall hit in the same sweep loop.
                     slope = Some(n);
                     self.vertical_speed = 0.;
-                    self.body.center += n * self.skin;
+                    self.clear_contact(world, n * self.skin);
                     delta -= n * delta.dot(n).min(0.);
                 }
                 // At zero skin even a rounding error into the floor consumes
@@ -179,7 +191,14 @@ impl Character {
                 } else {
                     wall.length_squared().recip()
                 };
-                self.body.center += wall * (self.skin * scale);
+                let clearance = wall * (self.skin * scale);
+                // On a head-on hit the return path is already clear.
+                let approach = -travel.dot(wall);
+                if n.y == 0. && approach >= self.skin && travel == -wall * approach {
+                    self.body.center += clearance;
+                } else {
+                    self.clear_contact(world, clearance);
+                }
                 delta -= wall * (delta.dot(wall).min(0.) * scale);
                 if let Some(floor) = slope {
                     // Keep the rise already traveled, plus only the rise due
@@ -196,7 +215,7 @@ impl Character {
                 }
             } else {
                 self.vertical_speed = self.vertical_speed.min(0.);
-                self.body.center += n * self.skin;
+                self.clear_contact(world, n * self.skin);
             }
             // Gravity can still slide down a steep face.
             delta -= n * delta.dot(n).min(0.);
@@ -237,7 +256,12 @@ impl Character {
                 && (hit.fraction - first) * distance <= self.body.sweep_tolerance()
             {
                 let n = hit.contact.normal;
-                self.body.center.y += down.y * hit.fraction + (self.skin + hit.contact.depth) / n.y;
+                let shift = down.y * hit.fraction + (self.skin + hit.contact.depth) / n.y;
+                if shift <= 0. {
+                    self.body.center.y += shift;
+                } else if shift > self.body.sweep_tolerance() || hit.contact.depth > 0. {
+                    self.clear_contact(world, Vec3::Y * shift);
+                }
                 self.ground = Some(n);
                 self.vertical_speed = 0.;
             }

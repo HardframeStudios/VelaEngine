@@ -54,6 +54,67 @@ fn supported_steps_require_clearance_and_a_reachable_tread() {
 
 #[cfg(feature = "dynamics")]
 #[test]
+fn gravity_alone_cannot_launch_a_resting_elastic_sphere() {
+    use vela_physics::dynamics::{Body, Dynamics};
+    let world = SpatialWorld::new(vec![block(0, -Vec3::Y, Vec3::ONE)]);
+    let rest = Vec3::Y * 0.5;
+    let mut sim = Dynamics {
+        bodies: vec![Body {
+            sphere: Sphere {
+                center: rest,
+                radius: 0.5,
+            },
+            velocity: Vec3::ZERO,
+            inverse_mass: 1.,
+            restitution: 1.,
+            friction: 0.,
+        }],
+        ..Default::default()
+    };
+    for hz in [30., 15., 60., 120.] {
+        let dt = 1. / hz;
+        for _ in 0..90 {
+            sim.step(&world, Vec3::NEG_Y * 19.6, dt, 0);
+            assert_eq!(sim.bodies[0].velocity, Vec3::ZERO);
+            assert_eq!(sim.bodies[0].sphere.center, rest);
+        }
+    }
+    sim.bodies[0].velocity = Vec3::NEG_Y * 3.;
+    sim.step(&world, Vec3::NEG_Y * 19.6, 1. / 30., 0);
+    assert!((sim.bodies[0].velocity.y - 3.).abs() < 1e-5);
+    assert!(sim.bodies[0].sphere.center.y > rest.y);
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn clearance_cannot_push_a_capsule_through_a_narrow_gap() {
+    for gap in [0., 0.00025, 0.002] {
+        let side = Vec3::X * (1.5 + gap);
+        let world = SpatialWorld::new(vec![
+            block(0, -Vec3::Y, Vec3::new(4., 1., 8.)),
+            block(1, Vec3::Y * (3. + gap), Vec3::new(4., 1., 8.)),
+            block(2, side, Vec3::new(1., 4., 8.)),
+            block(3, -side, Vec3::new(1., 4., 8.)),
+        ]);
+        let mut player = Character::new(Capsule {
+            center: Vec3::Y,
+            half_segment: 0.5,
+            radius: 0.5,
+        });
+        for x in [1., -1., 1.] {
+            for slide in [0., 0.5] {
+                let motion = player.step(&world, Vec3::new(x, 0., slide), false, 1. / 30.);
+                assert!((motion.z - slide).abs() < 1e-5, "{motion:?}");
+                assert!(player.ground.is_some());
+                assert!(player.body.center.x.abs() <= gap + 1e-6, "{player:?}");
+                assert!((1. - 1e-6..=1. + gap + 1e-6).contains(&player.body.center.y));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dynamics")]
+#[test]
 fn positional_links_do_not_bounce_or_amplify_spawn_errors() {
     use vela_physics::{dynamics::Body, solver::Distance};
     let world = SpatialWorld::new(vec![block(0, -Vec3::Y, Vec3::new(20., 1., 20.))]);

@@ -40,10 +40,23 @@ impl Body {
     pub fn sweep_motion(
         &mut self,
         world: &SpatialWorld,
-        mut delta: Vec3,
+        delta: Vec3,
         filter: Filter,
         physical: bool,
     ) -> Vec3 {
+        self.sweep_integrated(world, delta, filter, physical.then_some(Vec3::ZERO))
+    }
+    /// `acceleration_step` is the velocity added by forces during this tick.
+    /// `None` denotes a positional constraint rather than physical motion.
+    pub fn sweep_integrated(
+        &mut self,
+        world: &SpatialWorld,
+        mut delta: Vec3,
+        filter: Filter,
+        acceleration_step: Option<Vec3>,
+    ) -> Vec3 {
+        let physical = acceleration_step.is_some();
+        let mut force_step = acceleration_step.unwrap_or_default();
         if !self.valid() || !(self.sphere.center + delta).is_finite() {
             return Vec3::ZERO;
         }
@@ -56,12 +69,17 @@ impl Body {
             };
             let n = hit.contact.normal;
             let step = delta * hit.fraction;
-            self.sphere.center += step + n * (hit.contact.depth + 1e-4);
             travel += step;
             travel -= n * travel.dot(n).min(0.);
-            // Gravity-sized impacts at rest should settle instead of bouncing.
-            let bounce = if physical && self.velocity.dot(n) < -0.5 {
-                self.restitution.clamp(0., 1.)
+            // Only acceleration up to impact contributes to restitution. The
+            // entire inward velocity still participates in contact and friction.
+            force_step *= 1. - hit.fraction;
+            let closing = -self.velocity.dot(n);
+            let inward = force_step.dot(n).min(0.);
+            let impact = closing + inward;
+            force_step -= n * inward;
+            let bounce = if physical && impact > 0.5 {
+                self.restitution.clamp(0., 1.) * (impact / closing)
             } else {
                 0.
             };
@@ -79,6 +97,11 @@ impl Body {
             };
             self.velocity = respond(self.velocity);
             delta = respond(delta) * (1. - hit.fraction);
+            if delta == Vec3::ZERO && hit.contact.depth == 0. {
+                self.sphere.center += step;
+                break;
+            }
+            self.sphere.center += step + n * (hit.contact.depth + 1e-4);
         }
         travel
     }
@@ -94,12 +117,18 @@ impl Dynamics {
         if dt <= 0. || !dt.is_finite() || !gravity.is_finite() {
             return;
         }
+        let acceleration_step = gravity * dt;
         for body in &mut self.bodies {
             if body.inverse_mass > 0. && body.valid() {
-                let velocity = body.velocity + gravity * dt;
+                let velocity = body.velocity + acceleration_step;
                 if (velocity * dt).is_finite() {
                     body.velocity = velocity;
-                    body.move_in(world, body.velocity * dt, self.filter);
+                    body.sweep_integrated(
+                        world,
+                        velocity * dt,
+                        self.filter,
+                        Some(acceleration_step),
+                    );
                 }
             }
         }

@@ -49,8 +49,15 @@ use vela::{
 };
 use world::{GardenWorld, PRESETS, build_world_with, step_world, sun_from_angles};
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+pub const DEFAULT_SIZE: [u32; 2] = [1280, 720];
+#[path = "shared/frame_size.rs"]
+pub mod frame_size;
+pub fn frame_width() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[0]
+}
+pub fn frame_height() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[1]
+}
 pub const ATMOSPHERE: u32 = STAGE_GOD_RAYS | STAGE_HEIGHT_FOG;
 
 #[derive(Clone, Debug)]
@@ -287,6 +294,7 @@ impl GardenDemo {
         height: u32,
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
+        vela::audit::mark("start:device");
         let mut settings = LightingSettings {
             surface_grain: 0.94,
             fog: FogSettings {
@@ -343,11 +351,13 @@ impl GardenDemo {
         }
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
         let hud = Hud::new(&device, format);
+        vela::audit::mark("start:pipeline");
         let world = build_world_with(
             opts.scale,
             opts.lights,
             opts.clustered.then_some(opts.cluster_triangles),
         )?;
+        vela::audit::mark("start:world");
         #[cfg(feature = "ibl")]
         outdoors::skylight(
             &mut pipeline,
@@ -530,6 +540,8 @@ impl GardenDemo {
             1.0 / 60.0
         } else if self.paused {
             0.0
+        } else if vela::audit::mode().on {
+            1.0 / 60.0
         } else {
             wall.as_secs_f32().clamp(0.0, 0.05)
         };
@@ -585,6 +597,7 @@ impl GardenDemo {
             world::SHAFT_INTENSITY * (-0.125 * (self.cam_pos.y - 2.).max(0.)).exp();
 
         let cpu_start = Instant::now();
+        vela::audit::mark("cpu:sim");
         self.world.scene.update_world();
         let scene_light = Light::from_scene(&self.world.scene);
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
@@ -623,6 +636,7 @@ impl GardenDemo {
             };
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
+        vela::audit::mark("cpu:view");
         self.pipeline.sync_shadow_cache(&mut self.extractor);
         self.extractor.extract(
             &self.world.scene,
@@ -632,6 +646,7 @@ impl GardenDemo {
             width,
             height,
         );
+        vela::audit::mark("cpu:light");
         self.pipeline.prepare(
             &self.queue,
             &self.view,
@@ -641,6 +656,7 @@ impl GardenDemo {
             [width, height],
         )?;
         let extract_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
+        vela::audit::mark("cpu:prepare");
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline.encode(
@@ -668,7 +684,11 @@ impl GardenDemo {
             self.hud
                 .draw_without_depth(&self.device, &self.queue, &mut pass);
         }
-        self.queue.submit([encoder.finish()]);
+        vela::audit::mark("cpu:record");
+        let commands = encoder.finish();
+        vela::audit::mark("wgpu:finish");
+        self.queue.submit([commands]);
+        vela::audit::mark("wgpu:submit");
 
         self.format_status(extract_ms);
         self.dt_bridge.publish(
@@ -904,12 +924,18 @@ pub fn run_headless(opts: Options) -> Result<()> {
     let info = adapter.get_info();
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let color = {
-        let mut demo = GardenDemo::new(opts.clone(), &adapter, format, WIDTH, HEIGHT)?;
+        let mut demo = GardenDemo::new(
+            opts.clone(),
+            &adapter,
+            format,
+            frame_width(),
+            frame_height(),
+        )?;
         let tex = demo.device.create_texture(&w::TextureDescriptor {
             label: Some("vela garden offscreen"),
             size: w::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
+                width: frame_width(),
+                height: frame_height(),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -926,14 +952,17 @@ pub fn run_headless(opts: Options) -> Result<()> {
             bench::run(&mut demo, &info, &view)?;
         } else {
             for _ in 0..frames {
-                demo.draw(&view, WIDTH, HEIGHT)?;
-                let _ = demo.device.poll(w::PollType::Poll);
+                demo.draw(&view, frame_width(), frame_height())?;
+                vela::audit::mark("cpu:after");
+                vela::audit::pace(&demo.device, &demo.queue)?;
+                vela::audit::mark("wait");
             }
+            vela::audit::report(60);
             println!("{}", demo.status);
         }
 
         if let Some(path) = &opts.output {
-            demo.draw(&view, WIDTH, HEIGHT)?;
+            demo.draw(&view, frame_width(), frame_height())?;
             readback::save(&demo.device, &demo.queue, &tex, path)?;
         }
         tex
@@ -956,7 +985,9 @@ pub fn run_software(opts: Options) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let opts = parse_args()?;
+    vela::audit::mark("start:main");
+    let mut opts = parse_args()?;
+    opts.camera_move |= vela::audit::mode().moving;
     if opts.software {
         return run_software(opts);
     }

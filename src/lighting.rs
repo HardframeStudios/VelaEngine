@@ -258,6 +258,7 @@ impl LightingPipeline {
             target.texture().width(),
             target.texture().height(),
         )?;
+        crate::audit::mark("cpu:view");
         Ok(())
     }
     /// Draw the scene into `target` through every stage enabled in `settings` and
@@ -363,6 +364,7 @@ impl LightingPipeline {
             );
             let sun = sun_from_light(light, radius);
             extractor.extract(scene, &list, sun, &settings, width, height);
+            crate::audit::mark("cpu:light");
             #[cfg(feature = "post")]
             if post_active && let Some(post) = &self.post {
                 let frame = crate::post::PostFrame {
@@ -381,6 +383,7 @@ impl LightingPipeline {
                 post_frame = Some(frame);
             }
             self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
+            crate::audit::mark("cpu:prepare");
             Ok(light)
         })();
         let mut cloud_res = Ok(());
@@ -411,7 +414,11 @@ impl LightingPipeline {
                     self.encode_post(queue, &mut encoder, scene, &list, target, frame);
                 }
                 overlay(&mut encoder);
-                queue.submit([encoder.finish()]);
+                crate::audit::mark("cpu:record");
+                let commands = encoder.finish();
+                crate::audit::mark("wgpu:finish");
+                queue.submit([commands]);
+                crate::audit::mark("wgpu:submit");
             }
         }
         #[cfg(feature = "post")]

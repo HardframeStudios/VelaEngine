@@ -1,7 +1,7 @@
 //! Headless A/B frame benchmark, cluster CPU/SIMD micro-benchmarks, JSON persistence,
 //! and baseline `--compare` reporting for `examples/terrain.rs`.
 
-use crate::{HEIGHT, TerrainDemo, WIDTH, report};
+use crate::{TerrainDemo, frame_height, frame_width, report};
 use anyhow::{Context, Result};
 use std::{fs, hint::black_box, time::Instant};
 use vela::{
@@ -187,7 +187,7 @@ pub fn measure_mode(
         demo.walk(0.0, 0.0);
 
         let start = Instant::now();
-        let cpu_ms = demo.draw(view, WIDTH, HEIGHT)?;
+        let cpu_ms = demo.draw(view, frame_width(), frame_height())?;
         demo.device.poll(w::PollType::wait_indefinitely())?;
         let frame_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -567,9 +567,11 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
     let warmup = demo.opts.warmup;
     let frames = demo.opts.frames.unwrap_or(120).max(20);
     println!(
-        "Vela Terrain Benchmark | {} ({:?}) | {WIDTH}x{HEIGHT} | Warmup: {warmup} | Frames: {frames} | {} tris, {} clusters of <= {} | Shadows: {} | SIMD: {}",
+        "Vela Terrain Benchmark | {} ({:?}) | {}x{} | Warmup: {warmup} | Frames: {frames} | {} tris, {} clusters of <= {} | Shadows: {} | SIMD: {}",
         info.name,
         info.backend,
+        frame_width(),
+        frame_height(),
         demo.geometry.indices().len() / 3,
         demo.geometry.clusters().map_or(0, |c| c.len()),
         demo.opts.cluster_triangles,
@@ -627,7 +629,7 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         print_table(&mode_rows);
     } else {
         // Ensure `demo.pipeline.list` has a valid projection matrix for `--micro` only.
-        demo.draw(view, WIDTH, HEIGHT)?;
+        demo.draw(view, frame_width(), frame_height())?;
         demo.device.poll(w::PollType::wait_indefinitely())?;
     }
 
@@ -653,7 +655,7 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         let payload = terrain_payload(demo, &mode_rows, &micro_rows);
         report::save_section(report::SaveRequest {
             info,
-            resolution: [WIDTH, HEIGHT],
+            resolution: [frame_width(), frame_height()],
             key,
             payload,
             explicit_path: demo.opts.json.as_deref(),

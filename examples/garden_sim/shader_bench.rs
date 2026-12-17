@@ -2,9 +2,9 @@
 //! woodland shader pipeline benchmark for `examples/garden.rs`.
 
 use crate::{
-    GardenDemo, HEIGHT, WIDTH,
+    GardenDemo,
     bench::{self, Stats, opt_round3, round3},
-    fmt_ms,
+    fmt_ms, frame_height, frame_width,
     world::{PRESETS, step_world},
 };
 use anyhow::Result;
@@ -464,7 +464,7 @@ pub fn measure_shader_row(
             ctx.shadow_list,
             &ctx.demo.world.scene,
             ctx.demo.world.camera,
-            [WIDTH, HEIGHT],
+            [frame_width(), frame_height()],
             ctx.demo.opts.shadows.then_some(r.shadow_size),
         )?;
         r.time_seconds = ctx.demo.world.time;
@@ -639,7 +639,7 @@ pub fn run_shader_bench(
     let mut glsl_r = shared_compiled(&demo.device, fmt, dim, &glsl_c, Arc::clone(&shared))?;
     let mut tsl_r = shared_compiled(&demo.device, fmt, dim, &tsl_c, shared)?;
 
-    let depth = depth_texture(&demo.device, WIDTH, HEIGHT);
+    let depth = depth_texture(&demo.device, frame_width(), frame_height());
     let mut sh_list = RenderList::new().with_skip_cpu_instances(true);
     let mut timer = PassTimer::new(&demo.device, &demo.queue);
     let mut rows = Vec::with_capacity(3);
@@ -687,14 +687,14 @@ pub fn run_shader_bench(
         &mut sh_list,
         &demo.world.scene,
         demo.world.camera,
-        [WIDTH, HEIGHT],
+        [frame_width(), frame_height()],
         demo.opts.shadows.then_some(glsl_r.shadow_size),
     )?;
     let tex = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("vela shader parity target"),
         size: w::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width: frame_width(),
+            height: frame_height(),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -738,8 +738,8 @@ pub fn print_shader_bench(res: &ShaderBenchResults) {
         res.all_contracts_validate_us,
         res.mesh_count,
         res.visible_meshes,
-        WIDTH,
-        HEIGHT,
+        frame_width(),
+        frame_height(),
     );
     println!(
         "{:<34} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}",

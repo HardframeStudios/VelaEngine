@@ -218,6 +218,7 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&camera));
+        vela::audit::mark("cpu:prepare");
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let attachment = |view, load| {
             Some(w::RenderPassColorAttachment {
@@ -290,6 +291,10 @@ impl Renderer {
                     .draw_without_depth(&self.device, &self.queue, &mut pass);
             }
         }
-        self.queue.submit([encoder.finish()]);
+        vela::audit::mark("cpu:record");
+        let commands = encoder.finish();
+        vela::audit::mark("wgpu:finish");
+        self.queue.submit([commands]);
+        vela::audit::mark("wgpu:submit");
     }
 }

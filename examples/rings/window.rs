@@ -1,5 +1,5 @@
 //! Desktop presentation and controls for the ring observatory.
-use super::{HEIGHT, Options, Survey, WIDTH};
+use super::{Options, Survey, frame_height, frame_width};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use vela::{
@@ -28,7 +28,7 @@ impl Session {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
-                    .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+                    .with_inner_size(PhysicalSize::new(frame_width(), frame_height()))
                     .with_title("Vela / Saturn   |   Drag Orbit   Scroll Zoom   1 2 Cameras   A Tour   +/- Rate   K Velocity   Space Pause   H HUD"),
             )?,
         );

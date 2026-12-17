@@ -40,8 +40,15 @@ use vela::{
     },
 };
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+pub const DEFAULT_SIZE: [u32; 2] = [1280, 720];
+#[path = "shared/frame_size.rs"]
+pub mod frame_size;
+pub fn frame_width() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[0]
+}
+pub fn frame_height() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[1]
+}
 /// Side of the square terrain in meters.
 pub const EXTENT: f32 = 1600.0;
 
@@ -380,6 +387,7 @@ impl TerrainDemo {
         (width, height): (u32, u32),
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        vela::audit::mark("start:device");
         let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
         if let Some(budget_kb) = opts.stream_budget_kb {
             let cap_mb = opts.stream_cap_mb.unwrap_or(256);
@@ -390,7 +398,9 @@ impl TerrainDemo {
             };
         }
         let hud = Hud::new(&device, format);
+        vela::audit::mark("start:pipeline");
         let base_geo = build_terrain(opts.size)?;
+        vela::audit::mark("start:mesh");
         let build_t0 = Instant::now();
         let geometry = if opts.flat_clusters {
             base_geo.clustered(opts.cluster_triangles)?
@@ -398,6 +408,7 @@ impl TerrainDemo {
             base_geo.virtualized(opts.cluster_triangles)?
         };
         let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
+        vela::audit::mark("start:dag");
         if let Some(dag) = geometry.dag() {
             eprintln!(
                 "Built virtualized terrain DAG in {build_ms:.2}ms: {} leaves, {} groups, {} tiles, {} LODs",
@@ -539,6 +550,7 @@ impl TerrainDemo {
 
         // The explicit form of `pipeline.render`, so the HUD shares the frame's encoder.
         let cpu_start = Instant::now();
+        vela::audit::mark("cpu:sim");
         let (mut view, mut extractor) = (
             std::mem::take(&mut self.pipeline.list),
             std::mem::take(&mut self.pipeline.extractor),
@@ -551,10 +563,12 @@ impl TerrainDemo {
             0
         };
         view.capture(&mut self.scene, self.camera, width, height)?;
+        vela::audit::mark("cpu:view");
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
         let settings = self.pipeline.settings;
         self.pipeline.sync_shadow_cache(&mut extractor);
         extractor.extract(&self.scene, &view, sun, &settings, width, height);
+        vela::audit::mark("cpu:light");
         self.pipeline.prepare(
             &self.queue,
             &view,
@@ -564,6 +578,7 @@ impl TerrainDemo {
             [width, height],
         )?;
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
+        vela::audit::mark("cpu:prepare");
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
             .encode(&mut encoder, target, &mut extractor, self.scene.background);
@@ -680,7 +695,11 @@ impl TerrainDemo {
             self.hud
                 .draw_without_depth(&self.device, &self.queue, &mut pass);
         }
-        self.queue.submit([encoder.finish()]);
+        vela::audit::mark("cpu:record");
+        let commands = encoder.finish();
+        vela::audit::mark("wgpu:finish");
+        self.queue.submit([commands]);
+        vela::audit::mark("wgpu:submit");
         self.devtools.publish(&stats);
         (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
         Ok(cpu_ms)
@@ -700,12 +719,17 @@ pub fn run_headless(opts: Options) -> Result<()> {
         ),
     )?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
+    let mut demo = TerrainDemo::new(
+        opts.clone(),
+        &adapter,
+        format,
+        (frame_width(), frame_height()),
+    )?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("vela terrain offscreen"),
         size: w::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width: frame_width(),
+            height: frame_height(),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -720,14 +744,24 @@ pub fn run_headless(opts: Options) -> Result<()> {
     if opts.benchmark || opts.micro {
         bench::run(&mut demo, &adapter.get_info(), &view)?;
     } else {
-        for _ in 0..frames {
-            demo.draw(&view, WIDTH, HEIGHT)?;
-            let _ = demo.device.poll(w::PollType::Poll);
+        for frame in 0..frames {
+            if vela::audit::mode().moving {
+                // The walk of `--benchmark`.
+                let step = frame as f32;
+                demo.yaw = 0.4 + step * 0.01;
+                demo.cam_pos = Vec3::new(step * 1.5, 0.0, step * -1.1);
+                demo.walk(0.0, 0.0);
+            }
+            demo.draw(&view, frame_width(), frame_height())?;
+            vela::audit::mark("cpu:after");
+            vela::audit::pace(&demo.device, &demo.queue)?;
+            vela::audit::mark("wait");
         }
+        vela::audit::report(60);
         println!("{}", demo.status);
     }
     if let Some(path) = &opts.output {
-        demo.draw(&view, WIDTH, HEIGHT)?;
+        demo.draw(&view, frame_width(), frame_height())?;
         readback::save(&demo.device, &demo.queue, &texture, path)?;
     }
     Ok(())
@@ -747,7 +781,7 @@ pub struct Session {
 impl Session {
     pub fn new(events: &ActiveEventLoop, opts: Options) -> Result<Self> {
         let attributes = Window::default_attributes()
-            .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+            .with_inner_size(PhysicalSize::new(frame_width(), frame_height()))
             .with_title(
                 "Vela · Terrain clusters | C: clusters/whole | O: occlusion | WASD | Arrows",
             );
@@ -903,6 +937,7 @@ impl ApplicationHandler for Host {
 }
 
 fn main() -> Result<()> {
+    vela::audit::mark("start:main");
     let opts = parse_args()?;
     if opts.headless {
         return run_headless(opts);

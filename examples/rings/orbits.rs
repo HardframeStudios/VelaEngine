@@ -197,7 +197,9 @@ impl Flight {
                 let projection = scene
                     .get::<Camera>(id)
                     .ok_or(vela::view::ViewError::MissingCamera)?
-                    .projection_matrix(super::WIDTH as f32 / super::HEIGHT as f32)?;
+                    .projection_matrix(
+                        super::frame_width() as f32 / super::frame_height() as f32,
+                    )?;
                 let x = Vec3::X * projection.x_axis.x / 0.92;
                 let y = Vec3::Y * projection.y_axis.y / 0.92;
                 let fit = [x, -x, y, -y]

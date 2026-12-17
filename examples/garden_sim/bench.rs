@@ -2,7 +2,7 @@
 //! and baseline `--compare` reporting for `examples/garden.rs`.
 
 use crate::{
-    GardenDemo, HEIGHT, WIDTH, report, shader_bench,
+    GardenDemo, frame_height, frame_width, report, shader_bench,
     world::{build_world_with, step_world},
 };
 use anyhow::{Context, Result};
@@ -229,7 +229,7 @@ pub fn measure_row(
         if !edit_targets.is_empty() {
             apply_mesh_edits(&mut demo.world.scene, &edit_targets, step);
         }
-        demo.draw(view, WIDTH, HEIGHT)?;
+        demo.draw(view, frame_width(), frame_height())?;
         demo.device.poll(w::PollType::wait_indefinitely())?;
         let _ = demo.pipeline.renderer.poll_timings();
         let _ = demo.pipeline.renderer.poll_occlusion_stats();
@@ -259,7 +259,7 @@ pub fn measure_row(
             apply_mesh_edits(&mut demo.world.scene, &edit_targets, warmup + frame);
         }
         let start = Instant::now();
-        let cpu_ms = demo.draw(view, WIDTH, HEIGHT)?;
+        let cpu_ms = demo.draw(view, frame_width(), frame_height())?;
         demo.device.poll(w::PollType::wait_indefinitely())?;
         let frame_ms = start.elapsed().as_secs_f64() * 1000.0;
         cpu_samples.push(cpu_ms);
@@ -387,7 +387,12 @@ pub fn measure_row(
 pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
     let mut world = build_world_with(scale, lights, None)?;
     let mut view = RenderList::new();
-    view.capture(&mut world.scene, world.camera, WIDTH, HEIGHT)?;
+    view.capture(
+        &mut world.scene,
+        world.camera,
+        frame_width(),
+        frame_height(),
+    )?;
     let mesh_count = view.table.len();
 
     // 1. Scene::get_mut::<Mesh> ns/op
@@ -485,7 +490,7 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
         step_world(&mut world, 1.0 / 60.0, false);
         world.scene.update_world();
         let t = Instant::now();
-        view.extract(&world.scene, world.camera, WIDTH, HEIGHT)?;
+        view.extract(&world.scene, world.camera, frame_width(), frame_height())?;
         extract_kin.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     let mut extract_edit = Vec::with_capacity(40);
@@ -494,7 +499,7 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
         apply_mesh_edits(&mut world.scene, &edit_512, step);
         world.scene.update_world();
         let t = Instant::now();
-        view.extract(&world.scene, world.camera, WIDTH, HEIGHT)?;
+        view.extract(&world.scene, world.camera, frame_width(), frame_height())?;
         extract_edit.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
@@ -763,8 +768,8 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
         "Vela Garden Benchmark | Adapter: {} ({:?}) | {}x{} | Warmup: {} | Frames: {} | Meshes: {} ({} static, {} movable) | Lights: {} | Shadow: {}x{}x{} | SIMD: {}",
         info.name,
         info.backend,
-        WIDTH,
-        HEIGHT,
+        frame_width(),
+        frame_height(),
         warmup,
         frames,
         demo.world.stats.static_meshes + demo.world.stats.movable_meshes,
@@ -912,7 +917,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
         );
         report::save_section(report::SaveRequest {
             info,
-            resolution: [WIDTH, HEIGHT],
+            resolution: [frame_width(), frame_height()],
             key: "garden",
             payload,
             explicit_path: demo.opts.json.as_deref(),

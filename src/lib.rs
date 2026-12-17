@@ -17,6 +17,7 @@ pub use vela_texture as texture;
 pub use winit;
 #[cfg(feature = "asset")]
 pub mod asset;
+pub mod audit;
 pub mod cloud;
 pub mod clusters;
 pub mod dag;

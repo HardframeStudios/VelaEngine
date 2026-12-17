@@ -63,8 +63,15 @@ use vela::{
     },
 };
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+pub const DEFAULT_SIZE: [u32; 2] = [1280, 720];
+#[path = "shared/frame_size.rs"]
+pub mod frame_size;
+pub fn frame_width() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[0]
+}
+pub fn frame_height() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[1]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostMode {
@@ -311,7 +318,7 @@ fn run_software(opts: &Options) -> Result<()> {
     let mut world = build_world()?;
     let mut settings = LightingSettings::default();
     apply_preset(&mut settings, opts.preset, opts.droplet_um);
-    let mut canvas = Canvas::new(WIDTH, HEIGHT)?;
+    let mut canvas = Canvas::new(frame_width(), frame_height())?;
     let mut shadow = ShadowMap::new(512)?;
     let mut scratch = SoftwareVolumetricScratch::new();
 
@@ -400,12 +407,13 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     .context("request GPU adapter")?;
     let info = adapter.get_info();
     let (device, queue) = pollster::block_on(vela::gpu::request_device(&adapter))?;
+    vela::audit::mark("start:device");
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let target = device.create_texture(&w::TextureDescriptor {
         label: Some("volumetrics headless target"),
         size: w::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width: frame_width(),
+            height: frame_height(),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -418,7 +426,10 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     let target_view = target.create_view(&w::TextureViewDescriptor::default());
 
     let mut world = build_world()?;
-    let mut pipeline = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 2048);
+    vela::audit::mark("start:world");
+    let mut pipeline =
+        LightingPipeline::new(&device, &queue, format, frame_width(), frame_height(), 2048);
+    vela::audit::mark("start:pipeline");
     #[cfg(any(
         feature = "ibl",
         all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -451,14 +462,20 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     let frames = opts.frames.max(1);
     for _ in 0..frames {
         step_world(&mut world, 1.0 / 60.0);
-        if opts.post != PostMode::Off {
+        if vela::audit::mode().moving || (opts.post != PostMode::Off && !vela::audit::mode().on) {
             step_post_camera(&mut world, 0., 0.);
+        }
+        vela::audit::mark("cpu:sim");
+        if opts.post != PostMode::Off {
             pipeline.post_delta_seconds = 1.0 / 60.0;
         }
         pipeline.render(&queue, &mut world.scene, world.camera, &target_view)?;
-        device.poll(w::PollType::wait_indefinitely())?;
+        vela::audit::mark("cpu:after");
+        vela::audit::pace(&device, &queue)?;
+        vela::audit::mark("wait");
         let _ = pipeline.renderer.poll_timings();
     }
+    vela::audit::report(60);
     let tm = pipeline.renderer.poll_timings();
     println!(
         "Headless GPU ({}) — {} | Post {} | god_rays={:.2}ms froxel={:.2}ms lighting={:.2}ms lighting_chain={:.2}ms",
@@ -472,7 +489,10 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
     );
     println!(
         "Scene {}x{} -> {}x{}",
-        pipeline.renderer.screen.width, pipeline.renderer.screen.height, WIDTH, HEIGHT
+        pipeline.renderer.screen.width,
+        pipeline.renderer.screen.height,
+        frame_width(),
+        frame_height()
     );
     #[cfg(feature = "dynamic-resolution")]
     if let Some(ms) = pipeline
@@ -521,7 +541,7 @@ impl ApplicationHandler for InteractiveApp {
             .with_title(
                 "Vela — Volumetric & Fog Showcase (1-6 presets, [/] Mie um, V debug, O post)",
             )
-            .with_inner_size(LogicalSize::new(WIDTH, HEIGHT));
+            .with_inner_size(LogicalSize::new(frame_width(), frame_height()));
         let Ok(win) = event_loop.create_window(attrs) else {
             event_loop.exit();
             return;
@@ -820,6 +840,7 @@ impl ApplicationHandler for InteractiveApp {
 }
 
 fn main() -> Result<()> {
+    vela::audit::mark("start:main");
     let opts = parse_args()?;
     if opts.software {
         anyhow::ensure!(opts.post == PostMode::Off, "--post needs the GPU renderer");

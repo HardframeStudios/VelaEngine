@@ -145,6 +145,10 @@ name = "garden"
 required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 
 [[example]]
+name = "audit_floor"
+required-features = ["gpu", "devtools"]
+
+[[example]]
 name = "terrain"
 required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 

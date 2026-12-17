@@ -1,6 +1,6 @@
 //! Interactive uncapped-FPS desktop window for `examples/garden.rs`.
 
-use super::{GardenDemo, HEIGHT, Options, WIDTH};
+use super::{GardenDemo, Options, frame_height, frame_width};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
 use vela::{
@@ -37,7 +37,7 @@ impl Session {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
-                    .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
+                    .with_inner_size(PhysicalSize::new(frame_width(), frame_height()))
                     .with_title(
                         "Vela · Garden · Wildwood | WASD move | Space fly | Click to capture mouse | Esc release | Q/E sun | H HUD",
                     ),

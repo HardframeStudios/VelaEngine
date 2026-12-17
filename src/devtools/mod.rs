@@ -70,7 +70,10 @@ impl Inspector {
 
     /// Call instead of `App::step`, including while paused. One queued operation per
     /// invocation, so an acknowledgement always identifies its own resulting pose.
-    /// The closure extracts/renders the host's view and builds a frame via `Probe`.
+    /// The closure extracts/renders the host's view and builds a frame via `Probe`. It
+    /// runs for the first frame, for every command, and while a client is watching
+    /// ([`Audience::watched`]); otherwise the application steps without a capture.
+    /// Returns whether a frame was published.
     pub fn update<E: std::fmt::Display>(
         &mut self,
         app: &mut App,
@@ -98,8 +101,21 @@ impl Inspector {
             }
             reply = Some(request.reply);
         }
-        let published = advance || edited || self.recorder.sequence == 0;
         let start = Instant::now();
+        // An idle inspector costs the frame nothing: with no client inside the audience
+        // window, no command to acknowledge and a first capture already published, the
+        // application only steps. `Hub::await_fresh` holds a late request for the capture
+        // of the frame after it.
+        if advance
+            && reply.is_none()
+            && self.recorder.sequence != 0
+            && !self.recorder.hub.watch.watched()
+        {
+            app.step(dt);
+            self.previous = Some(start);
+            return Ok(false);
+        }
+        let published = advance || edited || self.recorder.sequence == 0;
         if published {
             let stats = if advance {
                 app.profile = Some(Vec::new());

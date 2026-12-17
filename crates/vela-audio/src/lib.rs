@@ -169,6 +169,13 @@ impl Voice {
             self.playing = self.looping || self.cursor < len;
             return;
         }
+        let mut scratch;
+        let phases = if initial == step && step != 1. && output.len() >= resample::PHASES {
+            scratch = [[0.; resample::TAPS]; resample::PHASES + 1];
+            Some(bus.sinc.prepare(step, &mut scratch))
+        } else {
+            None
+        };
         let ramp = output.len().min(128) as f64;
         for (i, dst) in output.iter_mut().enumerate() {
             let t = ((i + 1) as f64 / ramp).min(1.);
@@ -178,9 +185,14 @@ impl Voice {
             }
             let active = self.cursor < len;
             let frame = if active {
-                let sample = bus
-                    .sinc
-                    .sample(samples, self.cursor, increment, self.looping);
+                let sample = if let Some(table) = phases {
+                    resample::Sinc::sample_prepared(table, samples, self.cursor, self.looping)
+                } else if increment == 1. && self.cursor.fract() == 0. {
+                    samples[self.cursor as usize]
+                } else {
+                    bus.sinc
+                        .sample(samples, self.cursor, increment, self.looping)
+                };
                 self.cursor += increment;
                 sample
             } else {

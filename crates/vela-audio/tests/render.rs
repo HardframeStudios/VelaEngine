@@ -73,6 +73,24 @@ fn native_matches_scalar_on_unaligned_and_partial_blocks() {
     }
 }
 #[test]
+fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
+    use vela_audio::resample::{PHASES, SHARED, Sinc, TAPS};
+    let mut scratch = [[0.; TAPS]; PHASES + 1];
+    let wave: [_; 128] = std::array::from_fn(|i| [(i as f32 * 2.4).sin(), 1.]);
+    for step in [0.81, 1.025, 1.27, 2., 3.42] {
+        let phases = SHARED.prepare(step, &mut scratch);
+        for i in 0..128 {
+            let pos = i as f64 + 0.37;
+            let [l, r] = Sinc::sample_prepared(phases, &wave, pos, true);
+            let reference = SHARED.sample(&wave, pos, step, true);
+            assert!((l - reference[0]).abs() < 1e-5 && (r - 1.).abs() < 1e-5);
+            if step >= 2. && (12..116).contains(&i) {
+                assert!(l.abs() < 0.002);
+            }
+        }
+    }
+}
+#[test]
 fn loop_finish_and_restart() {
     let mut mix = Mixer::new(48000, 2);
     mix.voices

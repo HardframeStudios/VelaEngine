@@ -3,7 +3,7 @@
 //! worker handle to observe decode failures; drop Music to cancel a blocked writer.
 use crate::{
     Clip, Frame,
-    resample::{LEFT, SHARED, TAPS},
+    resample::{LEFT, PHASES, SHARED, Sinc, TAPS},
     stream::Music,
 };
 use std::{
@@ -157,7 +157,8 @@ impl Decoder {
             .name("vela-music".into())
             .spawn(move || {
                 let step = f64::from(self.rate) / f64::from(output_rate);
-                let sinc = &*SHARED;
+                let mut scratch = [[0.; TAPS]; PHASES + 1];
+                let phases = SHARED.prepare(step, &mut scratch);
                 // Exact rational phase prevents a spurious final frame and
                 // accumulated clock drift across many packet boundaries.
                 let denominator = u64::from(output_rate);
@@ -174,7 +175,11 @@ impl Decoder {
                     };
                     while phase < end as u64 * denominator {
                         let pos = phase as f64 / f64::from(output_rate);
-                        let frame = sinc.sample(&window, pos, step, false);
+                        let frame = if step == 1. {
+                            window[pos as usize]
+                        } else {
+                            Sinc::sample_prepared(phases, &window, pos, false)
+                        };
                         while tx.push(frame).is_err() {
                             if tx.is_abandoned() {
                                 return Ok(());

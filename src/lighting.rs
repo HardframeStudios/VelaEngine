@@ -83,6 +83,7 @@ pub struct LightingPipeline {
     pub draws: [Vec<gpu::IndexedDraw>; 13],
     /// Reusable scratch batches for whole-instance batched GPU Hi-Z occlusion.
     pub whole_batches: Vec<gpu::GpuWholeBatch>,
+    pub order: order::FrontToBack,
     /// State of [`LightingPipeline::render`]: its retained view and extractor,
     /// the stages it runs and the angular size of the scene's sun.
     pub list: RenderList,
@@ -180,6 +181,7 @@ impl LightingPipeline {
             static_idle_frames: [0; csm::MAX_CASCADES],
             draws: Default::default(),
             whole_batches: Vec::with_capacity(64),
+            order: Default::default(),
             list: RenderList {
                 lod_fade: crate::view::lod::DEFAULT_FADE,
                 ..RenderList::new()
@@ -552,8 +554,14 @@ impl LightingPipeline {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
             self.bound_instances = gpu.instances.generation;
         }
-        self.color
-            .upload(&device, queue, view.into(), &mut gpu.pool)?;
+        {
+            let input = crate::gpu::StreamInput::from(view);
+            let rows = self.order.sort(view, &input);
+            let input = crate::gpu::StreamInput { rows, ..input };
+            self.color.upload(&device, queue, input, &mut gpu.pool)?;
+            let (draws, bounds) = (&mut self.color.draws, &mut self.color.draw_bounds);
+            self.order.sort_draws(view, draws, bounds);
+        }
 
         #[cfg(feature = "csm")]
         let csm_state =
@@ -979,6 +987,9 @@ impl LightingPipeline {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[path = "lighting_order.rs"]
+pub mod order;
 #[cfg(feature = "gpu")]
 #[path = "lighting_stream.rs"]
 pub mod stream;

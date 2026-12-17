@@ -24,6 +24,43 @@ impl View {
         let z2 = 1. - uv.length_squared();
         (z2 >= 0.).then(|| (self.rotation * uv.extend(z2.sqrt())).into())
     }
+    /// Unlike a near-parallel arc shortcut, keep sub-pixel rotations at 720x.
+    pub fn align(&mut self, from: Vec3, to: Vec3) {
+        let axis = from.cross(to);
+        let w = 1. + from.dot(to);
+        let turn = if w < 1e-5 {
+            Quat::from_rotation_arc(from, to)
+        } else {
+            Quat::from_xyzw(axis.x, axis.y, axis.z, w).normalize()
+        };
+        self.rotation = (turn * self.rotation).normalize();
+    }
+    pub fn pick(&self, cursor: Vec2, colony: &mut Colony) -> Option<usize> {
+        let front = Vec3A::from(self.rotation * Vec3::Z);
+        let right = Vec3A::from(self.rotation * Vec3::X);
+        let up = Vec3A::from(self.rotation * Vec3::Y);
+        let cursor = (cursor - self.center()) * Vec2::new(1., -1.);
+        let length = self.half_length(colony);
+        let mut distance = f32::INFINITY;
+        let mut found = None;
+        for (id, b) in colony.beetles().enumerate() {
+            if b.position.dot(front) <= 0. {
+                continue;
+            }
+            let xy = Vec2::new(b.position.dot(right), b.position.dot(up)) * self.radius();
+            let d = xy.distance_squared(cursor);
+            if d < distance && d < (length * b.scale()).max(14.).powi(2) {
+                distance = d;
+                found = Some(id);
+            }
+        }
+        found
+    }
+    pub fn half_length(&self, colony: &Colony) -> f32 {
+        // Exaggerate small orbital lights, then resolve the smaller physical shell.
+        let scale = 1. + 2.03 / self.zoom.max(1.);
+        (scale * colony.body_radius * self.radius()).max(1.15)
+    }
     pub fn turn(&mut self, delta: Vec2) {
         let spin = Vec3::new(-delta.y, -delta.x, 0.) / self.radius();
         self.rotation = (self.rotation * Quat::from_scaled_axis(spin)).normalize();
@@ -140,16 +177,15 @@ impl Renderer {
     }
     /// Only rendering is horizon culled. AI, path costs and pheromone traffic
     /// are independent of the camera, including during microscope tracking.
-    pub fn prepare(&mut self, view: &View, colony: &mut Colony) -> usize {
+    pub fn prepare(&mut self, view: &View, colony: &mut Colony, follow: Option<usize>) -> usize {
         self.sprites.clear();
         let right = Vec3A::from(view.rotation * Vec3::X);
         let up = Vec3A::from(view.rotation * Vec3::Y);
         let front = Vec3A::from(view.rotation * Vec3::Z);
         let radius = view.radius();
         let center = view.center();
-        let time = colony.ticks as f32 / 60.;
-        let population = colony.counts.iter().sum::<usize>() as f32;
-        let length = (0.005 * (65536. / population).sqrt().clamp(0.42, 1.65) * radius).max(1.15);
+        let time = colony.seconds;
+        let length = view.half_length(colony);
         let frame = [
             right.extend(radius).to_array(),
             up.extend(time).to_array(),
@@ -159,20 +195,35 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::cast_slice(&frame));
         let project = |p: Vec3A| Vec2::new(right.dot(p), up.dot(p));
-        let limit = view.size * 0.53 + Vec2::splat(length * 3.);
-        for b in colony.beetles() {
+        let limit = view.size * 0.5;
+        let offset = center - view.size * 0.5;
+        let mut tracked = None;
+        for (id, b) in colony.beetles().enumerate() {
             let z = front.dot(b.position);
             if z <= 0. {
                 continue;
             }
             let xy = project(b.position) * radius;
-            if xy.abs().cmpgt(limit).any() {
+            let scale = b.scale();
+            if (xy + offset)
+                .abs()
+                .cmpgt(limit + Vec2::splat(2.2 * (length * scale).max(1.)))
+                .any()
+            {
                 continue;
             }
             let dir = project(b.heading).normalize_or(Vec2::Y);
+            if Some(id) == follow {
+                tracked = Some(self.sprites.len());
+            }
             self.sprites.push([
                 [xy.x, xy.y, dir.x, dir.y],
-                [b.kind as u8 as f32, b.phase, f32::from(b.cargo), z],
+                [
+                    b.kind as u8 as f32 + (b.bias + 1.) * 0.20,
+                    b.phase,
+                    if b.cargo { scale } else { -scale },
+                    z,
+                ],
             ]);
         }
         let visible = self.sprites.len();
@@ -182,9 +233,14 @@ impl Renderer {
                 if front.dot(p) > 0. {
                     let xy = project(p) * radius;
                     self.sprites
-                        .push([[xy.x, xy.y, 0., 1.], [4. + kind as f32, i as f32, 0., 1.]]);
+                        .push([[xy.x, xy.y, 0., 1.], [6. + kind as f32, i as f32, 0., 1.]]);
                 }
             }
+        }
+        if let Some(index) = tracked {
+            // Draw the selected beetle above the crowd, including at a busy hive.
+            let last = self.sprites.len() - 1;
+            self.sprites.swap(index, last);
         }
         if !self.sprites.is_empty() {
             self.queue

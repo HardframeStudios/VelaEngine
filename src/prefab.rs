@@ -90,14 +90,20 @@ impl Prefab {
                     .rev()
                     .map(|&child| (child, Some(index))),
             );
+            let mut local = node.local;
+            let anchor = scene.get::<WorldPos>(id).map(|wp| {
+                let resolved = wp.with_local(local.position, scene.origin);
+                // A large edit can make the old rounding remainder visible
+                // in f32. Store the new baseline so it isn't an edit again.
+                local.position = resolved.relative_to(scene.origin);
+                resolved
+            });
             nodes.push(Node {
                 parent,
                 name: scene.graph.meta[id.index()].name.to_string(),
-                local: node.local,
+                local,
                 visible: node.visible,
-                anchor: scene
-                    .get::<WorldPos>(id)
-                    .map(|p| p.with_local(node.local.position, scene.origin)),
+                anchor,
                 camera: scene.get::<Camera>(id).copied(),
                 trigger: scene.get::<Trigger>(id).copied(),
                 mesh: scene.get::<Mesh>(id).cloned(),

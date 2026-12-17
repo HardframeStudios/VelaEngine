@@ -169,6 +169,8 @@ impl<'a, M> Element<'a, M> {
 pub enum PointerTransition {
     Press(Option<Point>),
     Release(Option<Point>),
+    /// A device or binding changed. Drop capture without completing a click.
+    Cancel,
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub struct UiInput<'a> {
@@ -270,6 +272,7 @@ impl<M: Copy + Eq> Ui<M> {
         let mut activated = None;
         let mut released = false;
         let mut replay = |edge| match edge {
+            PointerTransition::Cancel => self.capture = None,
             PointerTransition::Press(point) => {
                 self.capture = edge_hit(point);
                 self.focus = self.capture.or(self.focus);

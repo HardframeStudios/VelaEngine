@@ -221,7 +221,19 @@ impl Route {
             }
             let delta = grid.center(cell) - position;
             let squared = delta.length_squared();
-            if squared > (grid.spacing * 1e-5).powi(2) {
+            if !squared.is_normal() {
+                // Finite world-space lengths can overflow or underflow when
+                // squared. Widen both the arrival and travel comparisons.
+                if !delta.is_finite() {
+                    return Steering::Blocked;
+                }
+                let [dx, dy] = delta.to_array().map(f64::from);
+                let length = (dx * dx + dy * dy).sqrt();
+                if length > f64::from(grid.spacing) * 1e-5 {
+                    let scale = (f64::from(distance) / length).min(1.);
+                    return Steering::Move(Vec2::new((dx * scale) as f32, (dy * scale) as f32));
+                }
+            } else if squared > (grid.spacing * 1e-5).powi(2) {
                 // Divide once for both axes, and land exactly on short steps.
                 return Steering::Move(if squared > distance * distance {
                     delta * (distance / squared.sqrt())

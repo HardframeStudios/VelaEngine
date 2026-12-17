@@ -149,6 +149,28 @@ fn edited_anchor_survives_serialization_and_rebasing() -> anyhow::Result<()> {
 }
 
 #[test]
+fn capturing_an_edited_world_anchor_applies_its_remainder_once() -> anyhow::Result<()> {
+    let mut source = Scene::new();
+    let root = source.spawn_at_world("far", [16_777_216.25, 0., 0.]).id();
+    source.transform_mut(root)?.position.x = 0.;
+    let expected = Some([0.25, 0., 0.]);
+    assert_eq!(source.world_pos(root), expected);
+    let doc = Prefab::capture(&source, Some(root))?;
+    assert_eq!(doc.nodes[0].local.position.x, 0.25);
+    assert_eq!(source.node(root)?.local.position.x, 0.);
+    let mut scene = Scene::new();
+    scene.origin = [100., 0., 0.];
+    let id = doc.instantiate(&mut scene, None)?[0];
+    assert_eq!(scene.world_pos(id), expected);
+    let bytes = doc.encode()?;
+    let restored = Prefab::decode(&bytes)?.level()?;
+    let id = restored.get_object_by_name("far").ok_or(Error::Invalid)?;
+    assert_eq!(restored.world_pos(id), expected);
+    assert_eq!(Prefab::capture(&restored, None)?.encode()?, bytes);
+    Ok(())
+}
+
+#[test]
 fn interaction_ranks_distances_beyond_f32_square_range() {
     let mut scene = Scene::new();
     let actor = scene.spawn("actor");
@@ -379,6 +401,118 @@ fn steering_on_offset_grid_rejects_invalid_samples_and_stops_at_goal() -> anyhow
     assert_eq!(pos, goal);
     assert_eq!(route.steer(&grid, pos, 0.1), Steering::Arrived);
     Ok(())
+}
+
+#[test]
+fn steering_respects_budgets_outside_the_f32_square_range() -> anyhow::Result<()> {
+    for spacing in [4., 4e19, 4e25, 4e-25] {
+        let grid = NavGrid::new([2, 2], spacing).ok_or(Error::Invalid)?;
+        let start = grid.center([0, 0]);
+        for goal in [[1, 0], [1, 1]] {
+            let mut route = Route {
+                cells: vec![[0, 0], goal],
+                next: 1,
+            };
+            let budget = spacing * 0.5;
+            let Steering::Move(step) = route.steer(&grid, start, budget) else {
+                return Err(Error::Invalid.into());
+            };
+            let ratio = f64::from(step.x).hypot(f64::from(step.y)) / f64::from(budget);
+            assert!((ratio - 1.).abs() < 1e-6, "{spacing} {step}");
+            assert_eq!(route.steer(&grid, start, 0.), Steering::Move(Vec2::ZERO));
+            assert_eq!(
+                route.steer(&grid, start, spacing * 2.),
+                Steering::Move(grid.center(goal) - start)
+            );
+            assert_eq!(
+                route.steer(&grid, grid.center(goal), budget),
+                Steering::Arrived
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_a_held_control_cancels_instead_of_clicking() {
+    let pad = Control::PadButton(3, 1);
+    let mouse = Control::Mouse(0);
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), button("Delete", 7))
+    };
+    let mut ui = Ui::default();
+    let mut actions = Actions {
+        cursor: Some(Vec2::ONE),
+        ..Actions::default()
+    };
+    for change in 0..4 {
+        actions.remap(1, pad);
+        actions.feed(pad, 1.);
+        assert_eq!(update(&mut ui, &actions), None);
+        assert_eq!(ui.capture, Some(7));
+        actions.end_frame();
+        match change {
+            0 => actions.disconnect(3),
+            1 => {
+                actions.remap(1, mouse);
+            }
+            2 => {
+                actions.unbind(1, pad);
+            }
+            _ => {
+                actions.axis(1, pad, 0., 0.);
+            }
+        }
+        assert!(actions.state(1).released);
+        assert!(!actions.ui_input(1, 2, 3, 4).released);
+        assert_eq!(update(&mut ui, &actions), None);
+        assert_eq!(ui.capture, None);
+        actions.end_frame();
+    }
+    // Cancellation and a new gesture can occur between the same two updates.
+    actions.remap(1, pad);
+    actions.feed(pad, 1.);
+    actions.disconnect(3);
+    actions.remap(1, mouse);
+    actions.feed(mouse, 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(7));
+    actions.end_frame();
+    actions.disconnect(3);
+    actions.feed(mouse, 0.);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+}
+
+#[test]
+fn relative_controls_never_capture_or_release_a_pointer() {
+    let mut ui = Ui::default();
+    let mut actions = Actions {
+        cursor: Some(Vec2::ONE),
+        ..Actions::default()
+    };
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), button("Use", 7))
+    };
+    actions.bind(1, Control::WheelY).bind(4, Control::Key(1));
+    actions.feed(Control::WheelY, 1.);
+    assert!(actions.state(1).pressed);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, None);
+    actions.end_frame();
+    actions.feed(Control::Key(1), 1.);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+    actions.end_frame();
+
+    actions.bind(1, Control::Mouse(0));
+    actions.feed(Control::Mouse(0), 1.);
+    actions.feed(Control::WheelY, -1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    assert_eq!(ui.capture, Some(7));
+    actions.end_frame();
+    actions.feed(Control::WheelY, 1.);
+    actions.feed(Control::Mouse(0), 0.);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+    assert_eq!(ui.capture, None);
 }
 
 #[test]

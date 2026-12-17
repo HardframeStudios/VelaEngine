@@ -50,7 +50,11 @@ pub struct State {
     /// Both edges may be true for a quick tap between simulation ticks.
     pub pressed: bool,
     pub released: bool,
-    /// Preserve pointer edges even when a full drag arrives between frames.
+    /// Pointer edges exclude relative motion and synthetic state changes.
+    #[cfg(feature = "ui")]
+    pub pointer_pressed: bool,
+    #[cfg(feature = "ui")]
+    pub pointer_released: bool,
     #[cfg(feature = "ui")]
     pub pressed_at: Option<Vec2>,
     #[cfg(feature = "ui")]
@@ -67,42 +71,57 @@ pub struct Action<A> {
     pub bindings: Vec<Binding>,
     pub state: State,
     #[cfg(feature = "ui")]
+    pub pointer_down: bool,
+    #[cfg(feature = "ui")]
     pub transitions: Vec<PointerTransition>,
 }
 impl<A> Action<A> {
-    /// Strongest positive and negative sources cancel. Two equivalent
-    /// devices held together never double the requested speed.
+    /// Recompose after a binding change or device removal, not a physical edge.
     pub fn refresh(&mut self) {
-        self.refresh_at(None);
+        self.update(None, false);
     }
+    pub fn refresh_at(&mut self, cursor: Option<Vec2>) {
+        self.update(cursor, true);
+    }
+    /// Strongest positive and negative sources cancel. Pointer gestures use
+    /// only persistent controls, even on actions also bound to wheel or motion.
     #[inline]
-    pub fn refresh_at(&mut self, _cursor: Option<Vec2>) {
+    pub fn update(&mut self, _cursor: Option<Vec2>, physical: bool) {
         let was = self.state.down();
-        self.state.value = if let [binding] = self.bindings.as_slice() {
-            binding.value()
+        let (value, _held) = if let [binding] = self.bindings.as_slice() {
+            let v = binding.value();
+            (v, v != 0. && !binding.control.relative())
         } else {
             let (mut lo, mut hi) = (0_f32, 0_f32);
+            let (mut button_lo, mut button_hi) = (0_f32, 0_f32);
             for b in &self.bindings {
                 let v = b.value();
                 lo = lo.min(v);
                 hi = hi.max(v);
+                if cfg!(feature = "ui") && !b.control.relative() {
+                    button_lo = button_lo.min(v);
+                    button_hi = button_hi.max(v);
+                }
             }
-            lo + hi
+            (lo + hi, button_lo + button_hi != 0.)
         };
-        if was == self.state.down() {
-            return;
-        }
-        self.state.pressed |= !was;
-        self.state.released |= was;
+        self.state.value = value;
+        self.state.pressed |= physical && !was && self.state.down();
+        self.state.released |= was && !self.state.down();
         #[cfg(feature = "ui")]
-        {
+        if self.pointer_down != _held {
+            self.pointer_down = _held;
             let point = _cursor.map(|p| p.to_array());
-            self.transitions.push(if was {
-                self.state.released_at = _cursor;
-                PointerTransition::Release(point)
-            } else {
+            self.transitions.push(if !physical {
+                PointerTransition::Cancel
+            } else if _held {
+                self.state.pointer_pressed = true;
                 self.state.pressed_at = _cursor;
                 PointerTransition::Press(point)
+            } else {
+                self.state.pointer_released = true;
+                self.state.released_at = _cursor;
+                PointerTransition::Release(point)
             });
         }
     }
@@ -145,13 +164,15 @@ impl<A: Copy + Eq> Actions<A> {
                 bindings: Vec::with_capacity(3),
                 state: State::default(),
                 #[cfg(feature = "ui")]
+                pointer_down: false,
+                #[cfg(feature = "ui")]
                 transitions: Vec::with_capacity(2),
             }),
         };
         if let Some(b) = action.bindings.iter_mut().find(|b| b.control == control) {
             b.scale = scale;
             b.dead_zone = dead_zone;
-            action.refresh_at(self.cursor);
+            action.refresh();
         } else {
             action.bindings.push(Binding {
                 control,
@@ -166,7 +187,7 @@ impl<A: Copy + Eq> Actions<A> {
         let control = control.into();
         if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
             a.bindings.retain(|b| b.control != control);
-            a.refresh_at(self.cursor);
+            a.refresh();
         }
         self
     }
@@ -174,7 +195,7 @@ impl<A: Copy + Eq> Actions<A> {
     pub fn remap(&mut self, id: A, control: impl Into<Control>) -> &mut Self {
         if let Some(a) = self.actions.iter_mut().find(|a| a.id == id) {
             a.bindings.clear();
-            a.refresh_at(self.cursor);
+            a.refresh();
         }
         self.bind(id, control)
     }
@@ -197,8 +218,8 @@ impl<A: Copy + Eq> Actions<A> {
         crate::ui::UiInput {
             pointer: self.cursor.map(|p| p.to_array()),
             transitions: action.map_or(&[], |a| &a.transitions),
-            pressed: click.pressed,
-            released: click.released,
+            pressed: click.pointer_pressed,
+            released: click.pointer_released,
             pressed_at: click.pressed_at.map(|p| p.to_array()),
             released_at: click.released_at.map(|p| p.to_array()),
             navigate: i32::from(self.state(next).pressed) - i32::from(self.state(previous).pressed),
@@ -231,7 +252,7 @@ impl<A: Copy + Eq> Actions<A> {
                     b.raw = 0.;
                 }
             }
-            a.refresh_at(self.cursor);
+            a.refresh();
         }
     }
     /// Focus loss cancels gestures; don't turn it into a click on release.
@@ -244,7 +265,10 @@ impl<A: Copy + Eq> Actions<A> {
             }
             a.state = State::default();
             #[cfg(feature = "ui")]
-            a.transitions.clear();
+            {
+                a.pointer_down = false;
+                a.transitions.clear();
+            }
         }
     }
     pub fn end_frame(&mut self) {

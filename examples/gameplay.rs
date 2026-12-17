@@ -487,6 +487,34 @@ fn measure(mut run: impl FnMut()) -> f64 {
     }
     start.elapsed().as_secs_f64() * 1e9 / 8192.
 }
+// Short paths need longer samples than the search kernels above.
+fn median_ns(mut step: impl FnMut()) -> f64 {
+    const STEPS: usize = 200_000;
+    let mut samples = [0.; 7];
+    for ns in &mut samples {
+        let start = Instant::now();
+        for _ in 0..STEPS {
+            step();
+        }
+        *ns = start.elapsed().as_secs_f64() * 1e9 / STEPS as f64;
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+fn tap_ns<const N: usize>(actions: &mut Actions<i32>) -> f64 {
+    let mut ui = Ui::default();
+    let controls = std::array::from_fn::<_, N, _>(|i| button("A", i as i32));
+    let root = row(&controls);
+    actions.cursor = Some(Vec2::ONE);
+    median_ns(|| {
+        actions.feed(Control::Mouse(0), 1.);
+        actions.feed(Control::Mouse(0), 0.);
+        black_box(ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), black_box(root)));
+        actions.end_frame();
+    })
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut opts = Options::default();
@@ -562,7 +590,37 @@ fn main() -> Result<()> {
                     .find(&game.grid, [14, 2], [2, 3], &mut game.route),
             );
         });
-        let payload = json!({"targets":targets.len(),"scalar_ns":scalar_ns,"nearest_ns":nearest_ns,"route_ns":route_ns,"expanded":game.search.expanded,"frames":frames});
+        let grid = NavGrid::new([3, 3], 1.).context("steering grid")?;
+        let mut path = Route {
+            cells: vec![[1, 0], [2, 1]],
+            next: 1,
+        };
+        let start = grid.center(path.cells[0]);
+        let steer_ns = median_ns(|| {
+            black_box(path.steer(black_box(&grid), black_box(start), 0.1));
+        });
+        let mut position = start;
+        let moving_ns = median_ns(|| match path.steer(black_box(&grid), position, 0.1) {
+            Steering::Move(delta) => position += delta,
+            Steering::Arrived => {
+                position = start;
+                path.next = 1;
+            }
+            _ => unreachable!("open diagonal"),
+        });
+        let mut actions = Actions::default();
+        actions.bind(1, Control::Mouse(0));
+        let tap_ns_small = tap_ns::<2>(&mut actions);
+        for id in 2..=16 {
+            actions.bind(id, Control::Key(id as u32));
+        }
+        let tap_ns_large = tap_ns::<16>(&mut actions);
+        let payload = json!({
+            "targets": targets.len(), "scalar_ns": scalar_ns, "nearest_ns": nearest_ns,
+            "route_ns": route_ns, "expanded": game.search.expanded, "frames": frames,
+            "steer_ns": steer_ns, "moving_ns": moving_ns,
+            "tap_ns_small": tap_ns_small, "tap_ns_large": tap_ns_large,
+        });
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {

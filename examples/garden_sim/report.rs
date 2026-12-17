@@ -679,6 +679,16 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(r.get("nearest_ns"), 2),
             opt_f(r.get("scalar_ns"), 2)
         );
+        if r.get("steer_ns").is_some() {
+            let _ = writeln!(
+                out,
+                "\nMedian ns/tick (7 × 200,000 ticks): steering {} from rest, {} moving. UI tap including input and layout: {} for 2 buttons / 1 action, {} for 16 buttons / 16 actions.",
+                opt_f(r.get("steer_ns"), 2),
+                opt_f(r.get("moving_ns"), 2),
+                opt_f(r.get("tap_ns_small"), 2),
+                opt_f(r.get("tap_ns_large"), 2)
+            );
+        }
     }
     if let Some(r) = root.get("luna") {
         let (width, height) = resolution(r);

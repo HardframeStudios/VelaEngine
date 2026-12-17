@@ -12,6 +12,7 @@ dispersion = []
 iridescence = []
 scattering = []
 caustics = []
+motion = []
 
 [build-dependencies]
 vela-shader = { path = "../vela-shader", features = ["glsl"] }

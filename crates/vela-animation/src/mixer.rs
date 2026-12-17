@@ -130,13 +130,23 @@ impl AnimationMixer {
             } else {
                 0
             };
-            root.advance(
+            root.advance_at_rate(
                 &self.clip,
-                [start as f32, self.time as f32],
+                [start, self.time],
                 loops,
                 dt,
                 [self.fade_elapsed, self.fade_duration],
+                self.speed,
             )?;
+            if !self.looping && dt > 0. && (time <= 0. || time >= duration) {
+                let old = if self.fade_elapsed < self.fade_duration {
+                    (1. - (self.fade_elapsed + dt) / self.fade_duration).max(0.)
+                } else {
+                    0.
+                };
+                root.velocity.linear = root.from_velocity.linear * old;
+                root.velocity.angular = root.from_velocity.angular * old;
+            }
         }
         self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);
         let due = !self.visible

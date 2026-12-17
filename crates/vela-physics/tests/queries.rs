@@ -128,6 +128,36 @@ fn continuous_face_edge_corner_and_penetration() {
             .is_some_and(|h| h.id == 33 && (h.distance - 1.65).abs() < 1e-5)
     );
 }
+#[test]
+fn touching_cast_uses_only_normal_motion() {
+    let floor = block(0, -Vec3::Y, Vec3::new(2048., 1., 2.)).shape;
+    for x in [-1024., 0., 1024.] {
+        let cast = |y| capsule().sweep(floor, Vec3::new(x, y, 0.));
+        assert!(cast(-0.001).is_some_and(|h| h.fraction == 0. && h.contact.normal == Vec3::Y));
+        assert!(cast(0.).is_none());
+        assert!(cast(0.001).is_none());
+    }
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn landing_then_sliding_off_an_edge_does_not_grant_a_jump() {
+    let world = SpatialWorld::new(vec![block(0, -Vec3::Y, Vec3::ONE)]);
+    for skin in [0., 0.001] {
+        let mut player = Character::new(capsule());
+        player.skin = skin;
+        let dt = 1. / 60.;
+        player.step(&world, Vec3::X * 3., false, dt);
+        assert!((player.feet().x - 3.).abs() < 1e-5);
+        assert!(player.ground.is_none());
+        assert!(player.step(&world, Vec3::ZERO, true, dt).y < 0.);
+        player.body = capsule();
+        player.step(&world, Vec3::ZERO, false, dt);
+        assert!(player.ground.is_some());
+        assert!(player.step(&world, Vec3::ZERO, true, dt).y > 0.);
+    }
+}
+
 #[cfg(feature = "character")]
 #[test]
 fn support_slide_jump_land_and_slopes() {

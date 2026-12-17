@@ -24,6 +24,10 @@ pub struct SceneOptics {
     pub photons: Vec<Photon>,
     pub lenses: Vec<Lens>,
     pub visible: Vec<GpuLens>,
+    #[cfg(feature = "post")]
+    pub objects: Vec<crate::scene::Object>,
+    #[cfg(feature = "post")]
+    pub visible_indices: Vec<usize>,
     pub renderer: Option<gpu::Renderer>,
     pub active: bool,
     pub tonemap: bool,
@@ -42,6 +46,10 @@ impl Default for SceneOptics {
             photons: Vec::with_capacity(0),
             lenses: Vec::with_capacity(0),
             visible: Vec::with_capacity(0),
+            #[cfg(feature = "post")]
+            objects: Vec::with_capacity(0),
+            #[cfg(feature = "post")]
+            visible_indices: Vec::with_capacity(0),
             renderer: None,
             active: false,
             tonemap: false,
@@ -58,6 +66,11 @@ impl LightingPipeline {
         let state = &mut self.optics;
         state.lenses.clear();
         state.visible.clear();
+        #[cfg(feature = "post")]
+        {
+            state.objects.clear();
+            state.visible_indices.clear();
+        }
         #[cfg(feature = "caustics")]
         state.photons.clear();
         #[cfg(feature = "transmission-shadows")]
@@ -71,12 +84,15 @@ impl LightingPipeline {
             let nodes = scene.iter::<Dielectric>();
             if let Some(store) = scene.components.get::<Dielectric>() {
                 state.lenses.reserve(store.values.len());
+                #[cfg(feature = "post")]
+                state.objects.reserve(store.values.len());
             }
-            state.lenses.extend(
-                nodes.filter_map(|(id, material)| {
-                    Lens::new(*scene.slot_visible_world(id)?, *material)
-                }),
-            );
+            state.lenses.extend(nodes.filter_map(|(id, material)| {
+                let lens = Lens::new(*scene.slot_visible_world(id)?, *material)?;
+                #[cfg(feature = "post")]
+                state.objects.push(id);
+                Some(lens)
+            }));
             #[cfg(feature = "transmission-shadows")]
             if !state.lenses.is_empty() {
                 let sun = _light.direction;
@@ -119,9 +135,32 @@ impl LightingPipeline {
         let device = &self.renderer.device;
         let clip = view.view_projection();
         state.visible.reserve(state.lenses.len());
-        state
-            .visible
-            .extend(state.lenses.iter().filter_map(|lens| lens.gpu(clip)));
+        #[cfg(feature = "post")]
+        let visibility = self
+            .post
+            .as_ref()
+            .filter(|post| {
+                let t = post.settings.temporal;
+                t.taa_enabled() || t.blur_enabled() || t.export_motion()
+            })
+            .map(|_| &screen.vis_view);
+        #[cfg(not(feature = "post"))]
+        let visibility = None;
+        #[cfg(feature = "post")]
+        if visibility.is_some() {
+            state.visible_indices.reserve(state.lenses.len());
+        }
+        #[cfg(feature = "post")]
+        let visible = state.lenses.iter().enumerate().filter_map(|(index, lens)| {
+            let gpu = lens.gpu(clip)?;
+            if visibility.is_some() {
+                state.visible_indices.push(index);
+            }
+            Some(gpu)
+        });
+        #[cfg(not(feature = "post"))]
+        let visible = state.lenses.iter().filter_map(|lens| lens.gpu(clip));
+        state.visible.extend(visible);
         #[cfg(feature = "caustics")]
         if let Some(receiver) = state.receiver
             && light.radiance.max_element() > 0.
@@ -168,7 +207,7 @@ impl LightingPipeline {
         let renderer = state
             .renderer
             .get_or_insert_with(|| gpu::Renderer::new(device, screen.hdr_texture.size()));
-        renderer.encode(
+        renderer.encode_targets(
             device,
             queue,
             encoder,
@@ -182,6 +221,7 @@ impl LightingPipeline {
                 #[cfg(feature = "caustics")]
                 photons: &state.photons,
             },
+            visibility,
         );
     }
     pub fn finish_optics(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {

@@ -115,3 +115,123 @@ fn turning_cycles_compose_and_reverse_in_actor_space() -> Result<()> {
     assert!((round_trip.rotation * Vec3::X).distance(Vec3::X) < 0.001);
     Ok(())
 }
+
+#[test]
+fn fade_integrates_authored_motion_independently_of_tick_rate() -> Result<()> {
+    let track = |mode, times: &[f32], values: &[Vec4]| {
+        AnimationTrack::compress(Channel::Translation, 0, mode, times, values)
+    };
+    let z = Vec4::ZERO;
+    let x = Vec4::X;
+    let late = || track(Interpolation::Linear, &[0., 0.5, 1.], &[z, z, x]);
+    let motion = |rates: usize,
+                  t: AnimationTrack,
+                  speed: f32,
+                  looping: bool,
+                  fade: f32|
+     -> Result<RootDelta> {
+        let mut g = graph()?;
+        let m = &mut g.mixer;
+        m.play(Arc::new(AnimationClip::new("varying", vec![t])), fade);
+        m.speed = speed;
+        m.looping = looping;
+        let mut out = RootDelta::default();
+        for _ in 0..rates {
+            m.update(1. / rates as f32, AnimationLod::for_screen_height(0., 0))?;
+            out = out.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta);
+        }
+        Ok(out)
+    };
+    for n in [1, 2, 7, 60, 120] {
+        for (t, speed, looping, fade, expected) in [
+            (late()?, 1., true, 1., 0.75),
+            (late()?, -1., true, 1., -0.25),
+            (late()?, 2., true, 1., 1.25),
+            (late()?, 1., true, 0.5, 1.),
+            (
+                track(Interpolation::Linear, &[0., 0.5], &[z, x])?,
+                1.,
+                false,
+                1.,
+                0.25,
+            ),
+            (
+                track(Interpolation::Step, &[0., 0.75, 1.], &[z, x, x])?,
+                1.,
+                true,
+                1.,
+                0.75,
+            ),
+            (
+                track(Interpolation::Step, &[0., 0.75, 1.], &[z, x, x])?,
+                -1.,
+                true,
+                1.,
+                -0.25,
+            ),
+            (
+                track(Interpolation::Cubic, &[0., 1.], &[z, z, z, 2. * x, x, z])?,
+                1.,
+                true,
+                1.,
+                2. / 3.,
+            ),
+        ] {
+            let d = motion(n, t, speed, looping, fade)?.translation.x;
+            assert!(
+                (d - expected).abs() < 0.00005,
+                "{n} steps: {d} vs {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn turning_and_interrupted_fades_use_consistent_prefixes() -> Result<()> {
+    let mut g = graph()?;
+    let m = &mut g.mixer;
+    let turn = AnimationTrack::compress(
+        Channel::Rotation,
+        0,
+        Interpolation::Linear,
+        &[0., 1.],
+        &[
+            Vec4::W,
+            -Vec4::from_array(glam::Quat::from_rotation_y(1.2).to_array()),
+        ],
+    )?;
+    let clip = Arc::new(AnimationClip::new(
+        "turn",
+        vec![
+            AnimationTrack::compress(
+                Channel::Translation,
+                0,
+                Interpolation::Linear,
+                &[0., 1.],
+                &[Vec4::ZERO, 4. * Vec4::X],
+            )?,
+            turn,
+        ],
+    ));
+    let mut play = |steps| -> Result<RootDelta> {
+        m.seek(0.)?;
+        m.play(clip.clone(), 1.);
+        let mut out = RootDelta::default();
+        for _ in 0..steps {
+            m.update(0.5 / steps as f32, Default::default())?;
+            out = out.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta);
+        }
+        m.play(g.clips[0].clone(), 0.5);
+        let snapshot = m.root.as_ref().ok_or(AnimationError::Target)?.from_velocity;
+        assert!((snapshot.linear.length() - 2.).abs() < 0.001);
+        assert!((snapshot.angular.y - 0.6).abs() < 0.001);
+        m.update(0.5, Default::default())?;
+        Ok(out.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta))
+    };
+    let a = play(1)?;
+    let b = play(60)?;
+    assert!(a.translation.distance(b.translation) < 0.0001);
+    assert!((a.rotation * Vec3::X).distance(b.rotation * Vec3::X) < 0.0001);
+    Ok(())
+}

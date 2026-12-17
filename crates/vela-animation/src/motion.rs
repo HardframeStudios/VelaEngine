@@ -1,6 +1,8 @@
 //! Extract an explicit mover before visual LOD. Deltas are in actor space:
 //! apply translation with the old actor orientation, then append rotation.
-use crate::{AnimationClip, AnimationError, AnimationMixer, Channel, Local, Pose, Result};
+use crate::{
+    AnimationClip, AnimationError, AnimationMixer, Channel, Interpolation, Local, Pose, Result,
+};
 use glam::{Quat, Vec3};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -121,42 +123,299 @@ impl RootMotion {
             },
         })
     }
+    /// Relative motion over an unattenuated span, including signed full cycles.
+    pub fn between(&self, clip: &AnimationClip, a: f32, b: f32, loops: i64) -> Result<RootDelta> {
+        let mut delta = self.sample(clip, a)?.inverse();
+        if loops != 0 {
+            let cycle = self
+                .sample(clip, clip.duration)?
+                .then(self.sample(clip, 0.)?.inverse());
+            delta = delta.then(cycle.repeat(loops));
+        }
+        Ok(delta.then(self.sample(clip, b)?))
+    }
+
+    /// Bounds in playback order of the joint translation/rotation interval.
+    /// At a key, select the interval we are about to traverse.
+    pub fn interval(&self, clip: &AnimationClip, time: f64, reverse: bool) -> [f64; 2] {
+        let (mut lo, mut hi) = (0_f64, f64::from(clip.duration));
+        for index in [self.translation, self.rotation].into_iter().flatten() {
+            let keys = &clip.tracks[index].times;
+            let k = keys.partition_point(|&t| {
+                if reverse {
+                    f64::from(t) < time
+                } else {
+                    f64::from(t) <= time
+                }
+            });
+            if k > 0 {
+                lo = lo.max(keys[k - 1].into());
+            }
+            if let Some(&next) = keys.get(k) {
+                hi = hi.min(next.into());
+            }
+        }
+        if reverse { [hi, lo] } else { [lo, hi] }
+    }
+
+    /// A constant-rate span inferred from the two samples. The mixer supplies
+    /// the actual rate separately so non-looping clips can stop mid-tick.
     pub fn advance(
         &mut self,
         clip: &AnimationClip,
         [a, b]: [f32; 2],
         loops: i64,
         dt: f32,
+        fade: [f32; 2],
+    ) -> Result<()> {
+        let rate = if dt > 0. {
+            (b - a + loops as f32 * clip.duration) / dt
+        } else {
+            0.
+        };
+        self.advance_at_rate(clip, [a.into(), b.into()], loops, dt, fade, rate)
+    }
+
+    pub fn advance_at_rate(
+        &mut self,
+        clip: &AnimationClip,
+        [mut a, b]: [f64; 2],
+        mut loops: i64,
+        dt: f32,
         [elapsed, duration]: [f32; 2],
+        rate: f32,
     ) -> Result<()> {
         self.delta = RootDelta::default();
         if dt <= 0. {
             return Ok(());
         }
-        let mut delta = self.sample(clip, a)?.inverse();
-        if loops != 0 {
-            // In clip space the next cycle starts at end * inverse(start).
-            let cycle = self
-                .sample(clip, clip.duration)?
-                .then(self.sample(clip, 0.)?.inverse());
-            delta = delta.then(cycle.repeat(loops));
+        if [self.translation, self.rotation]
+            .into_iter()
+            .flatten()
+            .any(|i| i >= clip.tracks.len())
+            || !rate.is_finite()
+        {
+            return Err(AnimationError::Track);
         }
-        delta = delta.then(self.sample(clip, b)?);
-        // Snapshot velocities just as the mixer snapshots the outgoing pose.
-        // Integrate the linear fade over this tick, including a partial last tick.
+        let mut delta = RootDelta::default();
+        let moving = loops != 0 || a != b;
+        let mut tail = true;
         if elapsed < duration {
-            let span = dt.min(duration - elapsed);
-            let old = (1. - (elapsed + span * 0.5) / duration) * (span / dt);
-            delta.translation = delta.translation.lerp(self.from_velocity.linear * dt, old);
-            delta.rotation = delta
-                .rotation
-                .slerp(Quat::from_scaled_axis(self.from_velocity.angular * dt), old);
+            let rate = f64::from(rate);
+            let length = f64::from(clip.duration);
+            let mut clock = f64::from(elapsed);
+            let finish = (clock + f64::from(dt)).min(f64::from(duration));
+            tail = clock + f64::from(dt) > finish;
+            let reverse = rate < 0.;
+            while clock < finish {
+                if reverse && a == 0. && loops < 0 {
+                    a = length;
+                    loops += 1;
+                }
+                if !reverse && a == length && loops > 0 {
+                    a = 0.;
+                    loops -= 1;
+                }
+                if rate == 0. || length == 0. || (a == b && loops == 0) {
+                    // A clamped clip contributes no motion for the rest of the fade.
+                    let prefix = |t: f64| {
+                        let old = (t * (1. - 0.5 * t / f64::from(duration))) as f32;
+                        RootDelta {
+                            translation: self.from_velocity.linear * old,
+                            rotation: Quat::from_scaled_axis(self.from_velocity.angular * old),
+                        }
+                    };
+                    delta = delta.then(prefix(clock).inverse().then(prefix(finish)));
+                    break;
+                }
+                let [start, limit] = self.interval(clip, a, reverse);
+                let end = if loops != 0 {
+                    limit
+                } else if reverse {
+                    limit.max(b)
+                } else {
+                    limit.min(b)
+                };
+                let span = (end - a) / rate;
+                if span <= 0. {
+                    return Err(AnimationError::Track);
+                }
+                let next = if span <= finish - clock {
+                    end
+                } else {
+                    a + (finish - clock) * rate
+                };
+                // Anchor partial spans at the authored boundary (or fade start),
+                // never at the last tick. Prefix transforms telescope even when
+                // translation and rotation are blended together.
+                let origin = if reverse {
+                    start.min(a - clock * rate)
+                } else {
+                    start.max(a - clock * rate)
+                };
+                let base = clock - (a - origin) / rate;
+                let prefix = |t: f64| {
+                    self.fade_prefix(
+                        clip,
+                        origin as f32,
+                        t as f32,
+                        [
+                            (base / f64::from(duration)) as f32,
+                            ((t - origin) / rate) as f32,
+                        ],
+                        duration,
+                        reverse,
+                    )
+                };
+                let old = prefix(a)?;
+                delta = delta.then(old.inverse().then(prefix(next)?));
+                a = next;
+                clock = if span >= finish - clock {
+                    finish
+                } else {
+                    clock + span
+                };
+            }
         }
+        if tail {
+            delta = delta.then(self.between(clip, a as f32, b as f32, loops)?);
+        }
+        let incoming = if moving && rate != 0. {
+            let t = if b == 0. && rate > 0. {
+                clip.duration
+            } else {
+                b as f32
+            };
+            self.velocity_at(clip, t, rate)?
+        } else {
+            RootVelocity::default()
+        };
+        let w = if elapsed < duration {
+            ((elapsed + dt) / duration).min(1.)
+        } else {
+            1.
+        };
         self.velocity = RootVelocity {
-            linear: delta.translation / dt,
-            angular: delta.rotation.to_scaled_axis() / dt,
+            linear: self.from_velocity.linear.lerp(incoming.linear, w),
+            angular: self.from_velocity.angular.lerp(incoming.angular, w),
         };
         self.delta = delta;
         Ok(())
+    }
+
+    /// One-sided endpoint velocity for interruptible fades. Differentiate the
+    /// authored interval, not the (possibly tiny) final fragment of the tick.
+    pub fn velocity_at(&self, clip: &AnimationClip, t: f32, rate: f32) -> Result<RootVelocity> {
+        let mut velocity = RootVelocity::default();
+        for i in [self.translation, self.rotation].into_iter().flatten() {
+            let track = clip.tracks.get(i).ok_or(AnimationError::Track)?;
+            let hi = track
+                .times
+                .partition_point(|&k| if rate > 0. { k < t } else { k <= t });
+            if hi == 0 || hi == track.times.len() || track.interpolation == Interpolation::Step {
+                continue;
+            }
+            let lo = hi - 1;
+            let span = track.times[hi] - track.times[lo];
+            let a = track.values.decode(lo);
+            let b = track.values.decode(hi);
+            let angular = track.channel == Channel::Rotation;
+            let slope = if let Some(tangents) = &track.tangents {
+                let u = (t - track.times[lo]) / span;
+                let s = 1. - u;
+                let m = tangents.decode(2 * lo + 1);
+                let n = tangents.decode(2 * hi);
+                let derivative = (b - a) * (6. * u * s / span)
+                    + m * (s * (1. - 3. * u))
+                    + n * (u * (3. * u - 2.));
+                if angular {
+                    // For q = normalize(v), the radial term drops out of
+                    // 2 * imag(conjugate(q) * q').
+                    let v = a * (s * s * (1. + 2. * u))
+                        + b * (u * u * (3. - 2. * u))
+                        + (m * s - n * u) * (span * u * s);
+                    let spin = Quat::from_array(v.to_array()).conjugate()
+                        * Quat::from_array(derivative.to_array());
+                    spin.xyz() * (2. / v.length_squared().max(f32::EPSILON))
+                } else {
+                    derivative.truncate()
+                }
+            } else if angular {
+                let q = Quat::from_array(a.to_array()).normalize().conjugate()
+                    * Quat::from_array(b.to_array()).normalize();
+                Self::shortest_axis(q) / span
+            } else {
+                (b - a).truncate() / span
+            };
+            if angular {
+                velocity.angular = slope * rate;
+            } else {
+                let rotation = match self.rotation {
+                    Some(j) => Quat::from_array(
+                        clip.tracks
+                            .get(j)
+                            .ok_or(AnimationError::Track)?
+                            .sample(t)
+                            .to_array(),
+                    ),
+                    None => self.rest.rotation,
+                };
+                velocity.linear = rotation.conjugate() * slope * rate;
+            }
+        }
+        Ok(velocity)
+    }
+
+    pub fn shortest_axis(q: Quat) -> Vec3 {
+        if q.w < 0. {
+            (-q).to_scaled_axis()
+        } else {
+            q.to_scaled_axis()
+        }
+    }
+
+    /// Integrate w dx over one key interval. Linear velocity uses mean weight;
+    /// for Hermite, integration by parts and Simpson's rule are exact. Rotation
+    /// is blended in the local tangent space of this same fixed anchor.
+    pub fn fade_prefix(
+        &self,
+        clip: &AnimationClip,
+        a: f32,
+        b: f32,
+        [weight, seconds]: [f32; 2],
+        duration: f32,
+        reverse: bool,
+    ) -> Result<RootDelta> {
+        if seconds == 0. {
+            return Ok(RootDelta::default());
+        }
+        let change = seconds / duration;
+        let mean = weight + 0.5 * change;
+        let old = (1. - mean) * seconds;
+        let d = self.between(clip, a, b, 0)?;
+        let integrate = |index: Option<usize>, value: Vec3, angular: bool| -> Result<Vec3> {
+            Ok(match index.map(|i| clip.tracks[i].interpolation) {
+                None => Vec3::ZERO,
+                Some(Interpolation::Step) => value * if reverse { weight } else { weight + change },
+                Some(Interpolation::Linear) => value * mean,
+                Some(Interpolation::Cubic) => {
+                    let mid = self.between(clip, a, a + (b - a) * 0.5, 0)?;
+                    let half = if angular {
+                        Self::shortest_axis(mid.rotation)
+                    } else {
+                        mid.translation
+                    };
+                    value * (weight + change) - (value + 4. * half) * (change / 6.)
+                }
+            })
+        };
+        Ok(RootDelta {
+            translation: self.from_velocity.linear * old
+                + integrate(self.translation, d.translation, false)?,
+            rotation: Quat::from_scaled_axis(
+                self.from_velocity.angular * old
+                    + integrate(self.rotation, Self::shortest_axis(d.rotation), true)?,
+            ),
+        })
     }
 }

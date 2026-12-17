@@ -25,14 +25,23 @@ void main(){
     float life = frame.spread_life.w;
     bool fresh = p.velocity_seed.w == 0.0;
     if(!fresh && dt == 0.0) return;
-    if(fresh || p.pos_age.w >= life){
-        uint seed = i * 13u + uint(p.velocity_seed.w) * 7919u;
+    float age = (fresh ? random01(i*13u+7u)*life : p.pos_age.w) + dt;
+    if(fresh || age >= life){
+        if(frame.settings.w == 0.0){
+            states[i].pos_age.w = life;
+            states[i].velocity_seed.w = 0.0;
+            return;
+        }
+        // Skip whole generations in constant time and integrate only the
+        // surviving particle. The initial phase staggers even equal-life ticks.
+        float cycles = floor(age/life);
+        dt = max(age-cycles*life,0.0);
+        float generation = mod((fresh ? 0.0 : p.velocity_seed.w-1.0)+cycles,65535.0);
+        uint seed = i * 13u + uint(generation) * 7919u;
         vec3 r = 2.0 * vec3(random01(seed+1u),random01(seed+2u),random01(seed+3u))-1.0;
         p.pos_age = vec4(frame.origin_dt.xyz + frame.spread_life.xyz*r, 0.0);
         vec3 v = vec3(random01(seed+4u),random01(seed+5u),random01(seed+6u))*2.0-1.0;
-        p.velocity_seed = vec4(frame.wind_speed.xyz + v*frame.wind_speed.w, 1.0+mod(p.velocity_seed.w,65535.0));
-        if(fresh || p.velocity_seed.w == 1.0) dt = random01(seed+7u)*life;
-        if(frame.settings.w == 0.0){ p.pos_age.w = life; p.velocity_seed.w = 0.0; dt = 0.0; }
+        p.velocity_seed = vec4(frame.wind_speed.xyz + v*frame.wind_speed.w, 1.0+generation);
     }
     p.pos_age.xyz += p.velocity_seed.xyz*dt;
     p.pos_age.y += 0.5*frame.settings.x*dt*dt;

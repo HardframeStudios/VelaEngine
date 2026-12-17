@@ -54,22 +54,13 @@ fn read_bytes<const N: usize>(
 
 #[cfg(all(
     feature = "motion-vectors",
-    feature = "gpu-skinning",
-    feature = "morph-targets",
-    feature = "taa"
+    feature = "taa",
+    any(
+        feature = "transmission",
+        all(feature = "gpu-skinning", feature = "morph-targets")
+    )
 ))]
-#[test]
-fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<()> {
-    use vela::{
-        animation::{BonePalette, Influence, SurfacePoint},
-        gpu::skinning::*,
-    };
-    let Ok(adapter) =
-        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
-    else {
-        return Ok(());
-    };
-    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+fn motion_target(device: &w::Device, queue: &w::Queue) -> (LightingPipeline, w::TextureView) {
     let format = w::TextureFormat::Rgba8Unorm;
     let target = device
         .create_texture(&w::TextureDescriptor {
@@ -87,12 +78,34 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
             view_formats: &[],
         })
         .create_view(&Default::default());
-    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    let mut pipe = LightingPipeline::new(device, queue, format, 64, 64, 64);
     pipe.settings.stages = STAGE_HDR;
     let mut settings = PostSettings::linear();
     settings.temporal.feedback = 0.9;
     settings.temporal.motion_vectors = true;
     pipe.enable_post(settings);
+    (pipe, target)
+}
+
+#[cfg(all(
+    feature = "motion-vectors",
+    feature = "gpu-skinning",
+    feature = "morph-targets",
+    feature = "taa"
+))]
+#[test]
+fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<()> {
+    use vela::{
+        animation::{BonePalette, Influence, SurfacePoint},
+        gpu::skinning::*,
+    };
+    let Ok(adapter) =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+    else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (mut pipe, target) = motion_target(&device, &queue);
     let mut scene = Scene::new();
     let camera = scene
         .add("camera")
@@ -140,6 +153,12 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
         .at(0., 0., -4.)
         .with(Mesh::new(skin.geometry.clone(), Vec3::ONE))
         .id();
+    #[cfg(feature = "transmission")]
+    scene
+        .add("lens over animated mesh")
+        .at(0.5, 0., -2.)
+        .with(Dielectric::default())
+        .scale(Vec3::splat(0.25));
     let mut palette = BonePalette::new(1);
     // Expected RGBA16F velocity = (bone + morph + model - camera) delta / 4.
     for (bone, weight, model, eye, expected, foreground) in [
@@ -176,7 +195,12 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
             .and_then(PostProcessor::motion_vectors)
             .context("motion vectors")?
             .texture();
-        for (x, expected) in [(32, expected), (22, foreground)] {
+        for (x, expected) in [
+            (32, expected),
+            (22, foreground),
+            #[cfg(feature = "transmission")]
+            (40, foreground),
+        ] {
             let bytes = read_bytes::<8>(&device, &queue, texture, [x, 32])?;
             let half = u16::from_le_bytes([bytes[0], bytes[1]]);
             assert!(
@@ -903,4 +927,69 @@ fn resolution_budget_feedback() {
     assert_eq!(controller.scale, 0.59375);
     assert_eq!(scaled_extent([1, 1], 0.5), [1, 1]);
     assert_eq!(scaled_extent(display, f32::NAN), display);
+}
+
+#[cfg(all(feature = "transmission", feature = "motion-vectors", feature = "taa"))]
+#[test]
+fn temporal_lens_pixels_follow_the_front_surface() -> Result<()> {
+    let Ok(adapter) =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+    else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let (mut pipe, target) = motion_target(&device, &queue);
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+
+    let plane = scene
+        .add("moving background")
+        .at(0., 0., -5.)
+        .with(Mesh::new(
+            Geometry::plane_geometry(6., 6.)?,
+            Material::glow(Vec3::ONE),
+        ))
+        .id();
+    let other = scene
+        .add("culled before second frame")
+        .at(-1.75, 0., -2.)
+        .with(Dielectric::default())
+        .id();
+    let lens = scene
+        .add("lens")
+        .at(0., 0., -2.)
+        .with(Dielectric::default())
+        .id();
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    scene.transform_mut(other)?.position.x = -20.;
+    // Read the actual RGBA16F motion image inside and outside the silhouette.
+    // A 0.25 world-space move in a four-unit view is 0x2c00 in binary16.
+    for (background, glass, eye, inside, outside) in [
+        (0.25, 0., 0., 0, 0x2c00),
+        (0.25, 0.25, 0., 0x2c00, 0),
+        (0.25, 0.25, 0.25, 0xac00, 0xac00),
+    ] {
+        scene.transform_mut(plane)?.position.x = background;
+        scene.transform_mut(lens)?.position.x = glass;
+        scene.transform_mut(camera)?.position.x = eye;
+        pipe.render(&queue, &mut scene, camera, &target)?;
+        let texture = pipe
+            .post
+            .as_ref()
+            .and_then(PostProcessor::motion_vectors)
+            .context("lens motion")?
+            .texture();
+        for (x, expected) in [(32, inside), (55, outside)] {
+            let bytes = read_bytes::<8>(&device, &queue, texture, [x, 32])?;
+            let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert!(
+                half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
+                "x {x}: {half:#x} vs {expected:#x}"
+            );
+        }
+    }
+    Ok(())
 }

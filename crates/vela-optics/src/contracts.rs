@@ -4,7 +4,7 @@ pub fn optics() -> ShaderContract {
     let stride = 112
         + 16 * u64::from(cfg!(feature = "scattering"))
         + 16 * u64::from(cfg!(feature = "iridescence"));
-    ShaderContract::new("optics")
+    let contract = ShaderContract::new("optics")
         .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(208))
         .storage_ro(0, 1, "lenses", StageMask::VERTEX_FRAGMENT, Some(stride))
         .texture_2d(0, 2, "panorama", StageMask::FRAGMENT, true)
@@ -13,7 +13,10 @@ pub fn optics() -> ShaderContract {
         .vertex_entry("sky_vs")
         .fragment_entry("sky_fs")
         .vertex_entry("lens_vs")
-        .fragment_entry("lens_fs")
+        .fragment_entry("lens_fs");
+    #[cfg(feature = "motion")]
+    let contract = contract.fragment_entry("lens_motion_fs");
+    contract
 }
 
 #[cfg(feature = "caustics")]

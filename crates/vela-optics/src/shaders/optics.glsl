@@ -44,7 +44,10 @@ void main(){
     gl_Position=vec4(mix(r.xy,r.zw,vec2(gl_VertexIndex&1,gl_VertexIndex>>1)),0.0,1.0);
 }
 #endif
-#ifdef ENTRY_lens_fs
+#if defined(ENTRY_lens_fs) || defined(ENTRY_lens_motion_fs)
+#ifdef ENTRY_lens_motion_fs
+layout(location=1) out uvec2 visibility;
+#endif
 layout(location=0) flat in uint index;
 layout(location=0) out vec4 color;
 
@@ -161,6 +164,11 @@ void main(){
     vec4 hit=frame.clip*vec4(p,1.0);
     if(hit.z<=0.0){discard;}
     gl_FragDepth=hit.z/hit.w;
+#ifdef ENTRY_lens_motion_fs
+    // Same reverse-Z test as color and depth. Reserve a range between mesh
+    // and cloud IDs; do not inherit the opaque surface's motion or contact bit.
+    visibility=uvec2(0x20000001u+index,0u);
+#endif
     float n=l.surface.x;
     float path=inside?t:0.0;
     vec3 rgb=transport(l,p,normal,ray,n,inside,path);

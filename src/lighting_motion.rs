@@ -84,11 +84,58 @@ pub struct MotionHistory {
     pub transforms: Vec<MotionTransform>,
     /// Only populated on structural changes, never on ordinary animation.
     pub displaced: HashMap<(Object, u32), Rows>,
+    #[cfg(feature = "transmission")]
+    pub lenses: HashMap<Object, Affine3A>,
+    #[cfg(feature = "transmission")]
+    pub prior_lenses: HashMap<Object, Affine3A>,
     pub clouds: HashMap<Object, crate::cloud::CloudInstance>,
     pub prior_clouds: HashMap<Object, crate::cloud::CloudInstance>,
 }
 
 impl MotionHistory {
+    /// Visibility rows are compacted by frustum culling. Match the previous
+    /// surface by object generation, never by its transient GPU index.
+    #[cfg(feature = "transmission")]
+    pub fn capture_lenses(
+        &mut self,
+        optics: &super::optics::SceneOptics,
+        frame: PostFrame,
+        previous: Option<PostFrame>,
+    ) {
+        if self.lenses.is_empty() && optics.visible_indices.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.prior_lenses, &mut self.lenses);
+        self.lenses.clear();
+        self.lenses.reserve(optics.visible_indices.len());
+        self.transforms
+            .reserve(optics.visible_indices.len().min(64));
+        let mut projection = None;
+        for (index, &k) in optics.visible_indices.iter().enumerate() {
+            let id = optics.objects[k];
+            let lens = &optics.lenses[k];
+            self.lenses.insert(id, lens.world);
+            let Some(old_frame) = previous else { continue };
+            let previous_from_current = match self.prior_lenses.get(&id) {
+                Some(&old) if old == lens.world => continue,
+                Some(&old) => {
+                    let &mut (clip, inverse) = projection.get_or_insert_with(|| {
+                        (
+                            old_frame.projection.as_dmat4() * old_frame.view.as_dmat4(),
+                            frame.view.as_dmat4().inverse() * frame.projection.as_dmat4().inverse(),
+                        )
+                    });
+                    (clip * Mat4::from(old * lens.inverse).as_dmat4() * inverse).as_mat4()
+                }
+                None => Mat4::ZERO,
+            };
+            self.transforms.push(MotionTransform {
+                row: 0x2000_0000 + index as u32,
+                previous_from_current,
+            });
+        }
+    }
+
     /// Match visible clouds by generation-checked object, not by draw order.
     /// IDs above the 26-bit mesh range share the sparse motion lookup.
     pub fn capture_clouds(
@@ -333,6 +380,9 @@ impl super::LightingPipeline {
             if temporal.taa_enabled() || temporal.blur_enabled() || temporal.export_motion() {
                 self.motion
                     .capture(scene, &list.table, frame, post.previous);
+                #[cfg(feature = "transmission")]
+                self.motion
+                    .capture_lenses(&self.optics, frame, post.previous);
                 self.motion.capture_clouds(list, frame, post.previous);
                 Some(crate::post::ObjectMotion {
                     visibility: &self.renderer.screen.vis_view,
@@ -342,6 +392,8 @@ impl super::LightingPipeline {
                 self.motion.transforms.clear();
                 self.motion.table_id = 0;
                 self.motion.clouds.clear();
+                #[cfg(feature = "transmission")]
+                self.motion.lenses.clear();
                 None
             };
         #[cfg(feature = "gpu-skinning")]

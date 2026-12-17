@@ -70,6 +70,10 @@ pub struct Renderer {
     pub frame: w::Buffer,
     pub lenses: Stream,
     pub surface: w::RenderPipeline,
+    #[cfg(feature = "motion")]
+    pub motion_surface: Option<w::RenderPipeline>,
+    #[cfg(feature = "motion")]
+    pub shader: w::ShaderModule,
     pub sky: w::RenderPipeline,
     pub snapshot: w::TextureView,
     pub panorama: Option<w::TextureView>,
@@ -101,6 +105,7 @@ pub fn pipeline(
         dst_factor: w::BlendFactor::One,
         operation: w::BlendOperation::Add,
     };
+    let visibility = fs == "lens_motion_fs";
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(fs),
         layout: Some(&layout),
@@ -114,14 +119,17 @@ pub fn pipeline(
             module,
             entry_point: Some(fs),
             compilation_options: Default::default(),
-            targets: &[Some(w::ColorTargetState {
-                format: w::TextureFormat::Rgba16Float,
-                blend: depth.is_none().then_some(w::BlendState {
-                    color: add,
-                    alpha: add,
+            targets: &[
+                Some(w::ColorTargetState {
+                    format: w::TextureFormat::Rgba16Float,
+                    blend: depth.is_none().then_some(w::BlendState {
+                        color: add,
+                        alpha: add,
+                    }),
+                    write_mask: w::ColorWrites::ALL,
                 }),
-                write_mask: w::ColorWrites::ALL,
-            })],
+                Some(w::TextureFormat::Rg32Uint.into()),
+            ][..1 + usize::from(visibility)],
         }),
         primitive: w::PrimitiveState {
             topology: w::PrimitiveTopology::TriangleStrip,
@@ -163,17 +171,31 @@ pub fn draw(
     group: &w::BindGroup,
     count: u32,
 ) {
+    draw_targets(encoder, color, depth, None, pipeline, group, count);
+}
+
+pub fn draw_targets(
+    encoder: &mut w::CommandEncoder,
+    color: &w::TextureView,
+    depth: Option<&w::TextureView>,
+    visibility: Option<&w::TextureView>,
+    pipeline: &w::RenderPipeline,
+    group: &w::BindGroup,
+    count: u32,
+) {
+    let attachment = |view| w::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: w::Operations {
+            load: w::LoadOp::Load,
+            store: w::StoreOp::Store,
+        },
+    };
+    let colors = [Some(attachment(color)), visibility.map(attachment)];
     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
         label: Some("dielectric transport"),
-        color_attachments: &[Some(w::RenderPassColorAttachment {
-            view: color,
-            depth_slice: None,
-            resolve_target: None,
-            ops: w::Operations {
-                load: w::LoadOp::Load,
-                store: w::StoreOp::Store,
-            },
-        })],
+        color_attachments: &colors[..1 + usize::from(visibility.is_some())],
         depth_stencil_attachment: depth.map(|view| w::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(w::Operations {
@@ -219,6 +241,10 @@ impl Renderer {
                 "sky_fs",
                 Some(w::CompareFunction::Equal),
             ),
+            #[cfg(feature = "motion")]
+            motion_surface: None,
+            #[cfg(feature = "motion")]
+            shader,
             lenses,
             snapshot: image(device, size),
             fallback: image(device, w::Extent3d::default()),
@@ -256,6 +282,19 @@ impl Renderer {
         encoder: &mut w::CommandEncoder,
         frame: &Frame,
         input: Inputs<'_>,
+    ) {
+        self.encode_targets(device, queue, encoder, frame, input, None);
+    }
+
+    /// Optional RG32Uint visibility is modified only for depth-winning lens hits.
+    pub fn encode_targets(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        frame: &Frame,
+        input: Inputs<'_>,
+        visibility: Option<&w::TextureView>,
     ) {
         let size = input.color.texture().size();
         if self.snapshot.texture().size() != size {
@@ -334,11 +373,34 @@ impl Renderer {
                 self.snapshot.texture().as_image_copy(),
                 size,
             );
-            draw(
+            #[cfg(feature = "motion")]
+            let surface = if visibility.is_some() {
+                self.motion_surface.get_or_insert_with(|| {
+                    pipeline(
+                        device,
+                        &self.lenses.layout,
+                        &self.shader,
+                        "lens_vs",
+                        "lens_motion_fs",
+                        Some(w::CompareFunction::Greater),
+                    )
+                }) as &w::RenderPipeline
+            } else {
+                &self.surface
+            };
+            #[cfg(not(feature = "motion"))]
+            let surface = &self.surface;
+            #[cfg(not(feature = "motion"))]
+            assert!(
+                visibility.is_none(),
+                "visibility requires the motion feature"
+            );
+            draw_targets(
                 encoder,
                 input.color,
                 Some(input.depth),
-                &self.surface,
+                visibility,
+                surface,
                 group,
                 input.lenses.len() as u32,
             );

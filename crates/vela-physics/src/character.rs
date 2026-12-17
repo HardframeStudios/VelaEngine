@@ -61,8 +61,8 @@ impl Character {
             self.body.center += delta * hit.fraction + n * (hit.contact.depth + self.skin);
             delta *= 1. - hit.fraction;
             if n.y >= threshold && self.vertical_speed <= 0. {
+                // Cancel the impact, but sliding can still carry us off this face.
                 self.vertical_speed = 0.;
-                self.ground = Some(n);
             }
             if n.y < 0. && self.vertical_speed > 0. {
                 self.vertical_speed = 0.;
@@ -79,10 +79,13 @@ impl Character {
             delta -= n * delta.dot(n).min(0.);
         }
         if self.vertical_speed <= 0. && !launched {
+            // Only support below the resolved position authorizes a jump.
+            // Even with zero skin a nonzero probe distinguishes touching from sliding.
+            let probe = (self.skin * 3.).max(1e-5);
             let distance = if previous.is_some() {
-                self.snap.max(self.skin * 3.)
+                self.snap.max(probe)
             } else {
-                self.skin * 3.
+                probe
             };
             let down = Vec3::NEG_Y * distance;
             if let Some((_, hit)) = world.sweep_capsule(self.body, down, self.filter)

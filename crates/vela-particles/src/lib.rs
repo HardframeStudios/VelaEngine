@@ -124,7 +124,10 @@ impl Particles {
         let frame = buffer(144, w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST);
         let states = buffer(
             u64::from(count) * 32,
-            w::BufferUsages::STORAGE | w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+            w::BufferUsages::STORAGE
+                | w::BufferUsages::VERTEX
+                | w::BufferUsages::COPY_DST
+                | w::BufferUsages::COPY_SRC,
         );
         let entries = [
             w::BindGroupEntry {

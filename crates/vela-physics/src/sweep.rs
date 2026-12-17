@@ -18,8 +18,9 @@ impl Capsule {
             let mut contact = body.separation(shape)?;
             let closing = -contact.normal.dot(delta);
             if contact.depth >= -tolerance {
-                if fraction == 0. && contact.depth <= tolerance && closing <= 1e-6 * delta.length()
-                {
+                // A tangential component, however large, cannot cancel approach
+                // along the support normal. Tolerance applies only to the gap.
+                if fraction == 0. && contact.depth <= tolerance && closing <= 0. {
                     return None;
                 }
                 contact.depth = if fraction == 0. {

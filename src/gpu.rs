@@ -46,8 +46,16 @@ impl std::error::Error for BufferTooLarge {}
 /// What can stop a one-call `render(scene, camera)`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RenderError {
+    #[cfg(feature = "gpu-skinning")]
+    Animation(crate::animation::AnimationError),
     View(ViewError),
     Buffer(BufferTooLarge),
+}
+#[cfg(feature = "gpu-skinning")]
+impl From<crate::animation::AnimationError> for RenderError {
+    fn from(error: crate::animation::AnimationError) -> Self {
+        Self::Animation(error)
+    }
 }
 impl From<ViewError> for RenderError {
     fn from(error: ViewError) -> Self {
@@ -62,6 +70,8 @@ impl From<BufferTooLarge> for RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "gpu-skinning")]
+            Self::Animation(error) => error.fmt(f),
             Self::View(error) => error.fmt(f),
             Self::Buffer(error) => error.fmt(f),
         }

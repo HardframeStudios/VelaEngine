@@ -1,0 +1,71 @@
+//! Kinematic queries on primitive colliders and CPU mesh surfaces.
+use crate::geometry::{Bounds, Geometry};
+use glam::{Affine3A, Vec3};
+pub use vela_animation::collision::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeshContact {
+    pub contact: Contact,
+    pub point: Vec3,
+    /// Original triangle index, before cluster reordering.
+    pub triangle: u32,
+}
+
+impl Geometry {
+    /// Deepest two-sided contact against the CPU surface. Use joint-attached
+    /// colliders for GPU-deformed meshes. Test in world space so nonuniform
+    /// scale and shear cannot turn a local sphere into an invalid proxy.
+    pub fn contact_sphere(&self, world: Affine3A, sphere: Sphere) -> Option<MeshContact> {
+        let overlaps = |bounds: Bounds| {
+            let b = bounds.transformed(world);
+            let gap = ((sphere.center - b.center).abs() - b.half_size).max(Vec3::ZERO);
+            gap.length_squared() <= sphere.radius * sphere.radius
+        };
+        if !overlaps(self.bounds()) {
+            return None;
+        }
+        let vertices = self.vertices();
+        let faces = self.indices().as_chunks::<3>().0;
+        let source = self.clusters().and_then(|c| c.source_triangles.as_deref());
+        let mut best = None;
+        let mut distance = sphere.radius * sphere.radius;
+        let mut visit = |first: usize, count: usize| {
+            for (i, indices) in faces[first..first + count].iter().enumerate() {
+                let [a, b, c] =
+                    indices.map(|j| world.transform_point3(vertices[j as usize].position.into()));
+                let normal = (b - a).cross(c - a);
+                if normal.length_squared() == 0. {
+                    continue;
+                }
+                let (point, _) = crate::dag::closest_point_on_triangle(sphere.center, a, b, c);
+                let delta = sphere.center - point;
+                let d2 = delta.length_squared();
+                if d2 <= distance {
+                    distance = d2;
+                    best = Some(MeshContact {
+                        contact: Contact {
+                            normal: delta.try_normalize().unwrap_or_else(|| normal.normalize()),
+                            depth: sphere.radius - d2.sqrt(),
+                        },
+                        point,
+                        triangle: source.map_or((first + i) as u32, |ids| ids[first + i]),
+                    });
+                }
+            }
+        };
+        if let Some(clusters) = self.clusters() {
+            let boxes = clusters.boxes();
+            for (i, &[first, count]) in clusters.ranges.iter().enumerate() {
+                if overlaps(Bounds {
+                    center: boxes.center(i).into(),
+                    half_size: boxes.half(i).into(),
+                }) {
+                    visit((first / 3) as usize, (count / 3) as usize);
+                }
+            }
+        } else {
+            visit(0, faces.len());
+        }
+        best
+    }
+}

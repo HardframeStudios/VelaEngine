@@ -39,10 +39,19 @@ vec4 project_surface(vec2 uv, float z, Raster r) {
     // Sky is a direction, not a point on the finite far plane.
     float clip_z = z == 0.0 && f.optics.w != 0.0 ? -f.optics.y : z;
     vec4 clip = vec4(ndc,clip_z,1.0);
+#ifdef VELA_DEFORMATION
+    if ((f.motion_ids.y & 0x80000000u) != 0u && z > 0.0) {
+        // Deform in current model space *before* sparse rigid/camera
+        // reprojection, so previous depth and perspective motion agree.
+        vec4 delta = texelFetch(velocity_tex,r.pixel,0);
+        delta.xy -= f.temporal.xy * vec2(2.0,-2.0) * delta.w;
+        clip += delta;
+    }
+#endif
     vec4 prev = f.previous_from_current * clip;
     if (f.motion_ids.x != 0u && z > 0.0) {
         uint id = texelFetch(visibility_tex,r.pixel,0).x & 0x7fffffffu;
-        if (id >= f.motion_ids.x && id <= f.motion_ids.y) {
+        if (id >= f.motion_ids.x && id <= (f.motion_ids.y & 0x7fffffffu)) {
             uint row = id - f.motion_ids.x;
             uint k = motion_words[row >> 2u][row & 3u];
             if (k != 0u) {

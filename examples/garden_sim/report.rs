@@ -610,10 +610,16 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
-    if let Some(animation) = root.get("animation") {
+    for (key, label) in [
+        ("animation", "Animation"),
+        ("animation_taa", "Animation + lit TAA"),
+    ] {
+        let Some(animation) = root.get(key) else {
+            continue;
+        };
         let _ = writeln!(
             out,
-            "\n## Animation ({} joints, {} vertices)\n",
+            "\n## {label} ({} joints, {} vertices)\n",
             animation["joints"], animation["vertices"]
         );
         let _ = writeln!(out, "| CPU workload | ns / update |\n| --- | ---: |");

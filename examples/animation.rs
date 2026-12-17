@@ -2,6 +2,7 @@
 //! With the additional `animation-asset` feature, --asset FILE.vanim previews
 //! the first primitive and transitions between the first two clips.
 //! Add --benchmark --save to record full-rate, throttled and hidden playback.
+//! Use --taa to include lit rendering and deformation-aware temporal AA.
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]
@@ -79,6 +80,7 @@ pub struct Rig {
     pub offset: usize,
     pub center: Vec3,
     pub scale: f32,
+    pub bounds: Bounds,
 }
 
 pub fn reef() -> Result<Rig> {
@@ -147,6 +149,10 @@ pub fn reef() -> Result<Rig> {
         morphs,
         offset: 0,
         center: Vec3::Y * 1.375,
+        bounds: Bounds {
+            center: Vec3::Y * 1.375,
+            half_size: Vec3::splat(3.),
+        },
         scale: 1.,
     })
 }
@@ -198,6 +204,15 @@ pub fn preview(path: &str) -> Result<Rig> {
         mixer,
         surge,
         skin,
+        bounds: if mesh.envelope.is_some() {
+            g.bounds()
+        } else {
+            // Legacy bundles lack an envelope. Re-bake for accurate culling.
+            Bounds {
+                center,
+                half_size: Vec3::splat(3. / scale),
+            }
+        },
         g,
         influences: mesh.influences,
         morphs: mesh.morphs,
@@ -211,12 +226,18 @@ pub fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut benchmark, mut save) = (false, false);
     let mut output = None;
+    #[cfg(feature = "taa")]
+    let mut taa = false;
+    #[cfg(not(feature = "taa"))]
+    let taa = false;
     #[cfg(feature = "animation-asset")]
     let mut asset = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(feature = "animation-asset")]
             "--asset" => asset = Some(args.next().context("expected .vanim path")?),
+            #[cfg(feature = "taa")]
+            "--taa" => taa = true,
             "--benchmark" => benchmark = true,
             "--save" => save = true,
             "--output" => output = Some(args.next().context("expected PNG path")?),
@@ -250,8 +271,25 @@ pub fn main() -> Result<()> {
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let depth = gpu::depth_texture(&device, width, height);
-    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    let mut basic = (!taa).then(|| {
+        (
+            gpu::Renderer::new(&device, format, 1),
+            gpu::depth_texture(&device, width, height),
+        )
+    });
+    #[cfg(feature = "taa")]
+    let mut temporal = taa.then(|| {
+        use vela::{
+            lighting::{LightingPipeline, STAGE_HDR},
+            post::PostSettings,
+        };
+        let mut pipe = LightingPipeline::new(&device, &queue, format, width, height, 64);
+        pipe.settings.stages = STAGE_HDR;
+        let mut settings = PostSettings::linear();
+        settings.temporal.feedback = 0.9;
+        pipe.enable_post(settings);
+        pipe
+    });
     let Rig {
         skin,
         mut mixer,
@@ -262,6 +300,7 @@ pub fn main() -> Result<()> {
         offset,
         center,
         scale,
+        bounds,
     } = rig;
     let mut palette = BonePalette::new(skin.joints.len());
     let joints = mixer.pose.local.len();
@@ -273,10 +312,7 @@ pub fn main() -> Result<()> {
         Arc::new(SkinningPipeline::new(&device)),
         SkinSource {
             geometry: &g,
-            bounds: Bounds {
-                center,
-                half_size: Vec3::splat(3. / scale),
-            },
+            bounds,
             influences: &influences,
             bones: skin.joints.len(),
             morphs: Some(&morphs),
@@ -338,26 +374,43 @@ pub fn main() -> Result<()> {
         {
             contacts += 1;
         }
-        list.capture(&mut scene, camera, width, height)?;
-        renderer.prepare(&queue, &list, Light::from_scene(&scene), None)?;
-        let mut encoder = device.create_command_encoder(&Default::default());
         let current = &mixer.pose.weights[weights.clone()];
-        gpu_skin.encode(
-            &device,
-            &queue,
-            &mut encoder,
-            &gpu::lock_scene(&renderer.scene_gpu).pool,
-            &palette,
-            [current, if i == 0 { current } else { &old }],
-        )?;
+        let mut dispatch = |shared: &gpu::SharedGpuScene, encoder: &mut w::CommandEncoder| {
+            gpu_skin.encode(
+                &device,
+                &queue,
+                encoder,
+                &gpu::lock_scene(shared).pool,
+                &palette,
+                [current, if i == 0 { current } else { &old }],
+            )
+        };
+        if let Some((renderer, depth)) = &mut basic {
+            list.capture(&mut scene, camera, width, height)?;
+            renderer.prepare(&queue, &list, Light::from_scene(&scene), None)?;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            dispatch(&renderer.scene_gpu, &mut encoder)?;
+            renderer.draw(&mut gpu::begin_pass(
+                &mut encoder,
+                &view,
+                depth,
+                scene.background,
+            ));
+            queue.submit([encoder.finish()]);
+        }
+        #[cfg(feature = "taa")]
+        if let Some(pipe) = &mut temporal {
+            pipe.capture_view(&mut scene, camera, &view)?;
+            pipe.render_captured_with(
+                &queue,
+                &mut scene,
+                camera,
+                &view,
+                |pipe, encoder| dispatch(&pipe.scene_gpu, encoder).map_err(Into::into),
+                |_| {},
+            )?;
+        }
         old.copy_from_slice(current);
-        renderer.draw(&mut gpu::begin_pass(
-            &mut encoder,
-            &view,
-            &depth,
-            scene.background,
-        ));
-        queue.submit([encoder.finish()]);
         if i == 0 {
             device.poll(w::PollType::wait_indefinitely())?;
             start = Instant::now();
@@ -370,6 +423,10 @@ pub fn main() -> Result<()> {
     }
     device.poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
+    #[cfg(feature = "taa")]
+    if let Some(pipe) = temporal {
+        list = pipe.list;
+    }
     let mut frame =
         devtools::Probe::default().capture_scene(&scene, Time::default(), camera, &list)?;
     frame
@@ -410,7 +467,7 @@ pub fn main() -> Result<()> {
         report::save_section(report::SaveRequest {
             info: &adapter.get_info(),
             resolution: SIZE,
-            key: "animation",
+            key: if taa { "animation_taa" } else { "animation" },
             payload: json!({"frames":frames,"wall_ms":wall_ms,"full_ns":full,"lod_ns":lod,"hidden_ns":hidden,"joints":joints,"vertices":n}),
             explicit_path: None,
             save_auto: save,

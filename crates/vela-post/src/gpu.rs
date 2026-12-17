@@ -126,6 +126,21 @@ impl PostProcessor {
         frame: PostFrame,
         objects: Option<crate::ObjectMotion<'_>>,
     ) {
+        self.encode_with_deformation(queue, encoder, inputs, frame, objects, None);
+    }
+
+    /// Optional raster-resolution RGBA clip delta, normalized by current W
+    /// and using the current jittered projection. An external velocity override
+    /// replaces all generated motion. Requires the `deformation` feature.
+    pub fn encode_with_deformation(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        inputs: PostInputs<'_>,
+        frame: PostFrame,
+        objects: Option<crate::ObjectMotion<'_>>,
+        deformation: Option<&w::TextureView>,
+    ) {
         let size = inputs.color.texture().size();
         #[cfg(feature = "temporal-upscaling")]
         let render_size = size;
@@ -166,30 +181,40 @@ impl PostProcessor {
                 && old.projection.z_axis.w == frame.projection.z_axis.w
                 && frame.delta_seconds < 0.5
         });
+        let generate =
+            tracked && previous.is_some() && inputs.velocity.is_none() && topology.tracks_motion();
+        let deformation = deformation.filter(|_| cfg!(feature = "deformation") && generate);
         let (range, rebind) = objects
-            .filter(|_| {
-                tracked
-                    && previous.is_some()
-                    && inputs.velocity.is_none()
-                    && topology.tracks_motion()
-            })
+            .filter(|_| generate)
             .map_or(([0; 2], false), |motion| {
                 self.pipelines
                     .motion
                     .upload(&self.pipelines.device, queue, motion)
             });
         if rebind {
-            targets.plans = [[None, None], [None, None]];
+            targets.plans = Default::default();
         }
         let moving = topology.blur
             && (tracked || inputs.velocity.is_some())
             && previous.is_some_and(|old| {
                 inputs.velocity.is_some()
                     || range[0] != 0
+                    || deformation.is_some()
                     || old.view != frame.view
                     || old.projection != frame.projection
             });
-        let slot = usize::from(moving);
+        let slot = if deformation.is_some() {
+            2
+        } else {
+            usize::from(moving)
+        };
+        // Reuse binding 6 during reprojection only. Exported velocity still
+        // replaces it for downstream passes, including shutter blur.
+        let external = inputs.velocity.is_some();
+        let inputs = PostInputs {
+            velocity: inputs.velocity.or(deformation),
+            ..inputs
+        };
         if targets.plans[index][slot]
             .as_ref()
             .is_none_or(|plan| !plan.matches(inputs))
@@ -201,11 +226,15 @@ impl PostProcessor {
             frame,
             previous,
             topology,
-            inputs.velocity.is_some(),
+            external,
             self.time,
             self.frame_index,
         );
         uniform.motion_ids = range;
+        if deformation.is_some() {
+            // Visibility IDs use only 31 bits. Keep the uniform ABI unchanged.
+            uniform.motion_ids[1] |= 1 << 31;
+        }
         #[cfg(feature = "temporal-upscaling")]
         if prior_upscaled {
             // Upscaled history stores depth aligned to display centers.

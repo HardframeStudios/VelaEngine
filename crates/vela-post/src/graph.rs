@@ -338,6 +338,10 @@ impl Topology {
     }
 }
 
+// Keep the deformation binding cached across LOD holds. When a deformation
+// texture is active, blur is always scheduled if enabled in the topology.
+pub const PLAN_COUNT: usize = 2 + cfg!(feature = "deformation") as usize;
+
 pub struct Targets {
     pub topology: Topology,
     pub meter: [w::TextureView; 2],
@@ -347,8 +351,8 @@ pub struct Targets {
     pub custom: Option<w::TextureView>,
     pub blurred: Option<w::TextureView>,
     pub bloom: Vec<w::TextureView>,
-    /// History parity × shutter active. Stationary frames can bypass the entire blur pass.
-    pub plans: [[Option<Plan>; 2]; 2],
+    /// History parity × binding variant (stationary, shutter, deformation).
+    pub plans: [[Option<Plan>; PLAN_COUNT]; 2],
 }
 impl Targets {
     pub fn new(device: &w::Device, topology: Topology) -> Self {
@@ -370,7 +374,7 @@ impl Targets {
                 .then(|| image(device, "custom tone map", topology.scene_extent(), false)),
             blurred: topology.blur.then(|| full("shutter")),
             bloom,
-            plans: [[None, None], [None, None]],
+            plans: Default::default(),
         }
     }
 
@@ -381,7 +385,7 @@ impl Targets {
             *self = Self::new(device, topology);
             return false;
         }
-        self.plans = [[None, None], [None, None]];
+        self.plans = Default::default();
         #[cfg(feature = "motion-vectors")]
         if topology.export_motion != self.topology.export_motion {
             self.velocity = topology

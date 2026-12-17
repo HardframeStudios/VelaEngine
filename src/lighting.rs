@@ -295,6 +295,21 @@ impl LightingPipeline {
         target: &w::TextureView,
         overlay: impl FnOnce(&mut w::CommandEncoder),
     ) -> Result<(), RenderError> {
+        self.render_captured_with(queue, scene, camera, target, |_, _| Ok(()), overlay)
+    }
+
+    /// Like `render_captured`, with a compute hook after all pool allocations
+    /// and before shadow and color draws. Encode each visible `GpuSkin` here;
+    /// the temporal pipeline automatically consumes its previous positions.
+    pub fn render_captured_with(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+        compute: impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
         #[cfg(not(feature = "post"))]
         let _ = camera;
         let size = target.texture().size();
@@ -374,9 +389,10 @@ impl LightingPipeline {
                 .renderer
                 .device
                 .create_command_encoder(&Default::default());
-            cloud_res = self
-                .encode_clouds(queue, &mut encoder, &list, light, [width, height])
-                .map_err(RenderError::from);
+            cloud_res = compute(self, &mut encoder).and_then(|()| {
+                self.encode_clouds(queue, &mut encoder, &list, light, [width, height])
+                    .map_err(RenderError::from)
+            });
             if cloud_res.is_ok() {
                 #[cfg(feature = "dynamic-resolution")]
                 if let Some(timers) = &mut self.renderer.timers {

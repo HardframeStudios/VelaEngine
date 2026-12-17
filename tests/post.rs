@@ -47,6 +47,186 @@ fn read_bytes<const N: usize>(
     Ok(pixel[..].try_into()?)
 }
 
+#[cfg(all(
+    feature = "motion-vectors",
+    feature = "gpu-skinning",
+    feature = "morph-targets",
+    feature = "taa"
+))]
+#[test]
+fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<()> {
+    use vela::{
+        animation::{BonePalette, Influence, SurfacePoint},
+        gpu::skinning::*,
+    };
+    let Ok(adapter) =
+        pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+    else {
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = device
+        .create_texture(&w::TextureDescriptor {
+            label: None,
+            size: w::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    let mut settings = PostSettings::linear();
+    settings.temporal.feedback = 0.9;
+    settings.temporal.motion_vectors = true;
+    pipe.enable_post(settings);
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+    let g = Geometry::box_geometry(2., 2., 1.)?;
+    // Reserve a nonzero base vertex and overlap a rigid occluder.
+    gpu::lock_scene(&pipe.scene_gpu)
+        .pool
+        .ensure_base(&device, &queue, &g)?;
+    scene
+        .add("foreground")
+        .at(-1.5, 0., -2.)
+        .with(Mesh::new(g.clone(), Vec3::ONE));
+    let n = g.vertices().len();
+    let morph = MorphTargets {
+        vertices: n,
+        deltas: vec![
+            SurfacePoint {
+                position: Vec3::X,
+                normal: Vec3::ZERO
+            };
+            n
+        ],
+    };
+    let mut skin = GpuSkin::new(
+        &device,
+        SkinningPipeline::new(&device).into(),
+        SkinSource {
+            geometry: &g,
+            bounds: g.bounds(),
+            bones: 1,
+            morphs: Some(&morph),
+            influences: &vec![
+                Influence {
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.]
+                };
+                n
+            ],
+        },
+    )?;
+    let actor = scene
+        .add("actor")
+        .at(0., 0., -4.)
+        .with(Mesh::new(skin.geometry.clone(), Vec3::ONE))
+        .id();
+    let mut palette = BonePalette::new(1);
+    let mut last_weight = 0.;
+    // Expected RGBA16F velocity = (bone + morph + model - camera) delta / 4.
+    for (bone, weight, model, eye, expected, foreground) in [
+        (0., 0., 0., 0., 0, 0),
+        (0.25, 0., 0., 0., 0x2c00, 0),
+        (0.25, 0.25, 0., 0., 0x2c00, 0),
+        (0., 0.25, -0.25, 0., 0xb000, 0),
+        (0.25, 0.25, -0.25, -0.125, 0x2e00, 0x2800),
+    ] {
+        scene.transform_mut(camera)?.position.x = eye;
+        scene.transform_mut(actor)?.position.x = model;
+        palette.previous[0] = palette.current[0];
+        palette.current[0] = Mat4::from_translation(Vec3::X * bone);
+        pipe.capture_view(&mut scene, camera, &target)?;
+        pipe.render_captured_with(
+            &queue,
+            &mut scene,
+            camera,
+            &target,
+            |pipe, encoder| {
+                let gpu = gpu::lock_scene(&pipe.scene_gpu);
+                skin.encode(
+                    &device,
+                    &queue,
+                    encoder,
+                    &gpu.pool,
+                    &palette,
+                    [&[weight], &[last_weight]],
+                )?;
+                Ok(())
+            },
+            |_| {},
+        )?;
+        last_weight = weight;
+        let texture = pipe
+            .post
+            .as_ref()
+            .and_then(PostProcessor::motion_vectors)
+            .context("motion vectors")?
+            .texture();
+        for (x, expected) in [(32, expected), (22, foreground)] {
+            let bytes = read_bytes::<8>(&device, &queue, texture, [x, 32])?;
+            let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert!(
+                half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
+                "bone {bone} morph {weight} model {model} x {x}: {half:#x} vs {expected:#x}"
+            );
+        }
+    }
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    let texture = pipe
+        .post
+        .as_ref()
+        .and_then(PostProcessor::motion_vectors)
+        .context("held frame")?
+        .texture();
+    let bytes = read_bytes::<8>(&device, &queue, texture, [32, 32])?;
+    for &lane in bytes[..4].as_chunks::<2>().0 {
+        assert!(u16::from_le_bytes(lane) & 0x7fff <= 1);
+    }
+    // Also exercise the ordinary TAA path, without a velocity attachment.
+    pipe.post
+        .as_mut()
+        .context("post")?
+        .settings
+        .temporal
+        .motion_vectors = false;
+    pipe.capture_view(&mut scene, camera, &target)?;
+    pipe.render_captured_with(
+        &queue,
+        &mut scene,
+        camera,
+        &target,
+        |pipe, encoder| {
+            let gpu = gpu::lock_scene(&pipe.scene_gpu);
+            skin.encode(
+                &device,
+                &queue,
+                encoder,
+                &gpu.pool,
+                &palette,
+                [&[0.], &[last_weight]],
+            )?;
+            Ok(())
+        },
+        |_| {},
+    )?;
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
 #[test]
 fn linear_chain_and_temporal_resets() -> Result<()> {
     let instance = w::Instance::default();

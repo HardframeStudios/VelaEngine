@@ -267,7 +267,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let total = 5
         + usize::from(cfg!(feature = "textures"))
         + usize::from(cfg!(feature = "pbr"))
-        + usize::from(cfg!(feature = "gpu-skinning"));
+        + usize::from(cfg!(feature = "gpu-skinning"))
+        + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")));
     assert_eq!(root.len(), total);
     let mut checked = 0usize;
     for contract in root {
@@ -279,6 +280,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "scene_pbr" => Cow::Borrowed(gpu::pbr::SHADER),
             #[cfg(feature = "gpu-skinning")]
             "skinning" => Cow::Borrowed(gpu::skinning::SHADER),
+            #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+            "deformation" => Cow::Borrowed(vela::lighting::motion::deformation::SHADER),
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),

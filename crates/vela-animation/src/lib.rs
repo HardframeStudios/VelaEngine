@@ -18,7 +18,7 @@ pub mod archive;
 #[cfg(feature = "collision")]
 pub mod collision;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimationError {
     Hierarchy,
     Transform,

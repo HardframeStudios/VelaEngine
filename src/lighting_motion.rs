@@ -70,8 +70,14 @@ pub struct Pose {
     pub rows: Rows,
 }
 
+#[cfg(feature = "gpu-skinning")]
+#[path = "lighting_deformation.rs"]
+pub mod deformation;
+
 #[derive(Default)]
 pub struct MotionHistory {
+    #[cfg(feature = "gpu-skinning")]
+    pub deformation: deformation::DeformationHistory,
     pub table_id: u32,
     pub version: u64,
     pub poses: Vec<Pose>,
@@ -279,7 +285,17 @@ impl super::LightingPipeline {
                 self.motion.table_id = 0;
                 None
             };
-        post.encode_with_objects(
+        #[cfg(feature = "gpu-skinning")]
+        let deformation = self.motion.deformation.encode(
+            &self.renderer,
+            encoder,
+            &self.scene_gpu,
+            &self.color,
+            motion.is_some() && post.previous.is_some(),
+        );
+        #[cfg(not(feature = "gpu-skinning"))]
+        let deformation = None;
+        post.encode_with_deformation(
             queue,
             encoder,
             crate::post::PostInputs {
@@ -290,6 +306,7 @@ impl super::LightingPipeline {
             },
             frame,
             motion,
+            deformation,
         );
 
         #[cfg(feature = "dynamic-resolution")]

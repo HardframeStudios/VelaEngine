@@ -132,6 +132,9 @@ impl RangeFreeList {
 pub struct Slot {
     /// Keeps the allocation behind the key from being reused while pooled.
     pub owner: Weak<Data>,
+    /// Registered by the first compute dispatch, not by static uploads.
+    #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+    pub deformation: std::sync::OnceLock<Arc<super::skinning::PreviousPositions>>,
     /// Added to every index: pass as `base_vertex` of `draw_indexed`.
     pub base_vertex: u32,
     pub first_index: u32,

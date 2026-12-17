@@ -13,6 +13,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .source
                 .insert_str("#version 450".len(), "\n#define VELA_UPSCALE 1");
         }
+        if cfg!(feature = "deformation") {
+            source
+                .source
+                .insert_str("#version 450".len(), "\n#define VELA_DEFORMATION 1");
+        }
         let compiled = vela_shader::glsl::compile_preprocessed(source, contracts::post_contract())?;
         compiled.emit_rerun_if_changed();
         compiled.write_to_out_dir("post")?;

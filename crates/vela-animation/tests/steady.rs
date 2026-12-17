@@ -124,6 +124,11 @@ fn shared_pose_fade_lod_and_palette_history() -> Result<()> {
         let updated = mixer.update(1. / 60., lod)?;
         palette.update(&skin, updated.then_some(&mixer.pose), mesh)?;
         morph.apply(&mixer.pose.weights, &[SurfacePoint::default()], &mut out)?;
+        let mut moving = collision::Aabb {
+            center: Vec3::X * 4.,
+            ..hitbox
+        };
+        std::hint::black_box(moving.move_and_slide(&[hitbox], -Vec3::X * 10. + Vec3::Y));
         std::hint::black_box(
             hitbox
                 .attached(&mixer.pose, 1, Mat4::IDENTITY)

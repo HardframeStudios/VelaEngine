@@ -18,6 +18,9 @@ use vela::{
     glam::{Mat4, Quat, Vec3, Vec4},
 };
 
+#[path = "envelope.rs"]
+pub mod envelope;
+
 #[derive(Clone, Copy, Default)]
 pub struct Binding {
     pub node: u32,
@@ -99,12 +102,13 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
         let joints: Vec<_> = skin.joints().map(|j| bindings[j.index()].node).collect();
         let inverse_bind = if let Some(a) = skin.inverse_bind_matrices() {
             ensure!(
-                a.data_type() == D::F32 && a.dimensions() == Dim::Mat4 && a.count() == joints.len(),
+                a.data_type() == D::F32 && a.dimensions() == Dim::Mat4 && a.count() >= joints.len(),
                 "invalid inverse binds"
             );
             skin.reader(|b| Some(&buffers[b.index()]))
                 .read_inverse_bind_matrices()
                 .context("missing inverse binds")?
+                .take(joints.len())
                 .map(|m| Mat4::from_cols_array_2d(&m))
                 .collect()
         } else {
@@ -131,12 +135,14 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
             tracks,
         )));
     }
-    Ok(AnimationAsset {
+    let mut asset = AnimationAsset {
         skeleton: Arc::new(skeleton),
         clips,
         skins,
         meshes,
-    })
+    };
+    envelope::bake(&mut asset)?;
+    Ok(asset)
 }
 
 pub fn append_channel(
@@ -316,6 +322,7 @@ pub fn primitive(
     }
     Ok(Primitive {
         node: binding.node,
+        envelope: None,
         skin: skin.map(|s| s.index() as u32),
         weight_offset: binding.offset,
         morphs: MorphTargets {

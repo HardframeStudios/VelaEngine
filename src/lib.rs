@@ -6,7 +6,7 @@ pub use glam;
 #[cfg(feature = "animation")]
 pub use vela_animation as animation;
 #[cfg(feature = "collision")]
-pub use vela_animation::collision;
+pub mod collision;
 pub use vela_shader;
 #[cfg(feature = "textures")]
 pub use vela_texture as texture;

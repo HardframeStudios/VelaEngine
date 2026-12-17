@@ -5,9 +5,12 @@ use AnimationError::Archive;
 use glam::Vec4;
 use std::io::{self, Write};
 
-pub const MAGIC: &[u8; 8] = b"VANIM\0\x01\0";
+pub const LEGACY_MAGIC: &[u8; 8] = b"VANIM\0\x01\0";
+pub const MAGIC: &[u8; 8] = b"VANIM\0\x02\0";
 #[derive(Debug)]
 pub struct Primitive {
+    /// Conservative min/max for baked clips and blends. Absent in v1 assets.
+    pub envelope: Option<[Vec3; 2]>,
     pub node: u32,
     pub skin: Option<u32>,
     pub weight_offset: u32,
@@ -110,6 +113,12 @@ impl AnimationAsset {
             w.count(mesh.node as usize)?;
             w.optional(mesh.skin)?;
             w.count(mesh.weight_offset as usize)?;
+            w.count(usize::from(mesh.envelope.is_some()))?;
+            if let Some(bounds) = mesh.envelope {
+                for point in bounds {
+                    w.floats(&point.to_array())?;
+                }
+            }
             w.count(mesh.vertices.len())?;
             for p in &mesh.vertices {
                 w.point(p)?;
@@ -132,7 +141,9 @@ impl AnimationAsset {
         Ok(())
     }
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut r = Decoder(bytes.strip_prefix(MAGIC).ok_or(Archive)?);
+        let legacy = bytes.starts_with(LEGACY_MAGIC);
+        let magic = if legacy { LEGACY_MAGIC } else { MAGIC };
+        let mut r = Decoder(bytes.strip_prefix(magic).ok_or(Archive)?);
         let joints = r.list(48, |r| {
             Ok(Joint {
                 name: r.name()?,
@@ -168,6 +179,18 @@ impl AnimationAsset {
             let node = r.index(skeleton.joints.len())?;
             let skin = r.u32()?.checked_sub(1);
             let weight_offset = r.u32()?;
+            let envelope = match if legacy { 0 } else { r.u32()? } {
+                0 => None,
+                1 => {
+                    let min = Vec3::from_array(r.floats()?);
+                    let max = Vec3::from_array(r.floats()?);
+                    if !min.cmple(max).all() || !(max - min).is_finite() {
+                        return Err(Archive);
+                    }
+                    Some([min, max])
+                }
+                _ => return Err(Archive),
+            };
             let vertices = r.list(24, |r| r.point())?;
             let n = vertices.len();
             let indices = r.list(4, |r| r.index(n))?;
@@ -195,6 +218,7 @@ impl AnimationAsset {
                 return Err(Archive);
             }
             Ok(Primitive {
+                envelope,
                 node,
                 skin,
                 weight_offset,

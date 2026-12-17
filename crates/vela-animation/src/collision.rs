@@ -1,4 +1,4 @@
-//! Allocation-free overlap queries for static environments and posed hitboxes.
+//! Allocation-free overlaps and continuous kinematic collision queries.
 use crate::Pose;
 use glam::{Mat4, Vec3};
 
@@ -18,7 +18,86 @@ pub struct Contact {
     pub normal: Vec3,
     pub depth: f32,
 }
+/// Time of first blocking contact, as a fraction of the requested movement.
+/// Positive depth indicates an initial penetration.
+#[derive(Clone, Copy, Debug)]
+pub struct SweepHit {
+    pub fraction: f32,
+    pub contact: Contact,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Movement {
+    pub displacement: Vec3,
+    /// Outward normals of the blocked axes, combined component-wise.
+    pub normals: Vec3,
+}
+
 impl Aabb {
+    /// Cast the center through the Minkowski-expanded obstacle. Tangent and
+    /// separating motion at an existing contact do not block movement.
+    pub fn sweep(self, obstacle: Self, displacement: Vec3) -> Option<SweepHit> {
+        let offset = self.center - obstacle.center;
+        let extent = self.half + obstacle.half;
+        if let Some(contact) = self.contact(obstacle).filter(|c| c.depth > 0.) {
+            return Some(SweepHit {
+                fraction: 0.,
+                contact,
+            });
+        }
+        let mut enter = f32::NEG_INFINITY;
+        let mut exit = f32::INFINITY;
+        let mut normal = Vec3::ZERO;
+        for axis in 0..3 {
+            let d = displacement[axis];
+            if d == 0. {
+                if offset[axis].abs() >= extent[axis] {
+                    return None;
+                }
+                continue;
+            }
+            let a = (-extent[axis] - offset[axis]) / d;
+            let b = (extent[axis] - offset[axis]) / d;
+            let near = a.min(b);
+            if near > enter {
+                enter = near;
+                normal = Vec3::ZERO;
+                normal[axis] = -d.signum();
+            }
+            exit = exit.min(a.max(b));
+        }
+        ((0. ..=1.).contains(&enter) && enter < exit).then_some(SweepHit {
+            fraction: enter,
+            contact: Contact { normal, depth: 0. },
+        })
+    }
+
+    /// Move to the earliest impact and slide along the remaining free axes.
+    /// Bounded iterations also handle shallow spawn overlaps. Not a solver
+    /// for contradictory constraints (e.g. spawning inside a solid wall).
+    pub fn move_and_slide(&mut self, obstacles: &[Self], mut delta: Vec3) -> Movement {
+        let start = self.center;
+        let mut normals = Vec3::ZERO;
+        for _ in 0..6 {
+            let Some(hit) = obstacles
+                .iter()
+                .filter_map(|&b| self.sweep(b, delta))
+                .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
+            else {
+                self.center += delta;
+                break;
+            };
+            let Contact { normal, depth } = hit.contact;
+            self.center += delta * hit.fraction + normal * depth;
+            delta *= 1. - hit.fraction;
+            delta -= normal * delta.dot(normal).min(0.);
+            normals = normals * (Vec3::ONE - normal.abs()) + normal;
+        }
+        Movement {
+            displacement: self.center - start,
+            normals,
+        }
+    }
     pub fn transformed(self, m: Mat4) -> Self {
         let extent = m.x_axis.abs() * self.half.x
             + m.y_axis.abs() * self.half.y

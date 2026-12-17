@@ -56,6 +56,42 @@ fn compressed_tracks_keep_boundaries_and_tangents() -> Result<()> {
 
 #[cfg(feature = "collision")]
 #[test]
+fn high_speed_sweep_slides_without_sticking() {
+    use collision::Aabb;
+    let mut body = Aabb {
+        center: Vec3::ZERO,
+        half: Vec3::splat(0.5),
+    };
+    let wall = Aabb {
+        center: Vec3::X * 5.,
+        half: Vec3::new(0.125, 100., 100.),
+    };
+    let floor = Aabb {
+        center: -Vec3::Y * 2.,
+        half: Vec3::new(100., 0.5, 100.),
+    };
+    let hit = body.sweep(wall, Vec3::X * 100.);
+    assert_eq!(hit.map(|h| h.contact.normal), Some(-Vec3::X));
+    let movement = body.move_and_slide(&[wall, floor], Vec3::new(100., -10., 3.));
+    assert!(
+        movement
+            .displacement
+            .abs_diff_eq(Vec3::new(4.375, -1., 3.), 1e-5)
+    );
+    assert_eq!(movement.normals, Vec3::Y - Vec3::X);
+    assert!(body.sweep(wall, Vec3::Z).is_none());
+    assert!(body.sweep(wall, -Vec3::X).is_none());
+    assert!(body.sweep(wall, Vec3::ZERO).is_none());
+    assert_eq!(body.sweep(wall, Vec3::X).map(|h| h.fraction), Some(0.));
+    body.center.x += 0.25;
+    assert_eq!(
+        body.move_and_slide(&[wall], Vec3::ZERO).displacement,
+        -Vec3::X * 0.25
+    );
+}
+
+#[cfg(feature = "collision")]
+#[test]
 fn touching_inside_and_corner_miss() {
     use collision::{Aabb, Sphere};
     let obstacle = Aabb {

@@ -163,6 +163,33 @@ pub fn skinning_contract() -> ShaderContract {
         .compute_entry("skin", [64, 1, 1])
 }
 
+#[cfg(all(feature = "gpu-skinning", feature = "post"))]
+pub fn deformation_contract() -> ShaderContract {
+    let mut contract = ShaderContract::new("deformation")
+        .uniform(0, 0, "prepass", StageMask::VERTEX, Some(96))
+        .storage_ro(0, 1, "instances", StageMask::VERTEX, Some(80))
+        .utexture_2d(0, 2, "visibility_tex", StageMask::FRAGMENT)
+        .vertex_entry("deformation_vs")
+        .fragment_entry("deformation_fs");
+    for (location, stride, step, format) in [
+        (0, 24, VertexStep::Vertex, AttrFormat::Float32x3),
+        (1, 16, VertexStep::Vertex, AttrFormat::Float32x4),
+        (2, 4, VertexStep::Instance, AttrFormat::Uint32),
+    ] {
+        contract = contract.vertex_stream(
+            location,
+            stride,
+            step,
+            &[VertexAttrSpec {
+                location,
+                offset: 0,
+                format,
+            }],
+        );
+    }
+    contract
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -173,6 +200,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         scene_pbr_contract(),
         #[cfg(feature = "gpu-skinning")]
         skinning_contract(),
+        #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+        deformation_contract(),
         instance_scatter_contract(),
         cloud_compute_contract(),
         cloud_render_contract(),

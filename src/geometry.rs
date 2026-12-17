@@ -19,13 +19,18 @@ pub struct Vertex {
 impl TryFrom<&crate::animation::archive::Primitive> for Geometry {
     type Error = GeometryError;
     fn try_from(mesh: &crate::animation::archive::Primitive) -> Result<Self, Self::Error> {
-        Self::new(
+        let mut geometry = Self::new(
             mesh.vertices
                 .iter()
                 .map(|p| Vertex::new(p.position, p.normal))
                 .collect(),
             mesh.indices.clone(),
-        )
+        )?;
+        if let Some([min, max]) = mesh.envelope {
+            let data = Arc::get_mut(&mut geometry.0).ok_or(GeometryError::InvalidVertex)?;
+            data.bounds = data.bounds.union(Bounds::from_min_max(min, max));
+        }
+        Ok(geometry)
     }
 }
 impl Vertex {

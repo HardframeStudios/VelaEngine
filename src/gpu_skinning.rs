@@ -44,6 +44,16 @@ pub struct SkinSource<'a> {
     pub morphs: Option<&'a crate::animation::MorphTargets>,
 }
 
+#[cfg(feature = "post")]
+pub static NEXT_DISPATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "post")]
+#[derive(Debug)]
+pub struct PreviousPositions {
+    pub buffer: w::Buffer,
+    pub revision: std::sync::atomic::AtomicU64,
+}
+
 pub struct GpuSkin {
     pub geometry: Geometry,
     pub source: w::Buffer,
@@ -212,6 +222,20 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        #[cfg(feature = "post")]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let stream = slot.deformation.get_or_init(|| {
+                Arc::new(PreviousPositions {
+                    buffer: self.previous.clone(),
+                    revision: AtomicU64::new(0),
+                })
+            });
+            stream.revision.store(
+                NEXT_DISPATCH.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         Ok(())
     }
 }

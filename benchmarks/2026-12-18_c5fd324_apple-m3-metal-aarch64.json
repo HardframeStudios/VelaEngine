@@ -1,0 +1,40 @@
+{
+  "luna": {
+    "bvh_ns": 115.264892578125,
+    "colliders": 4096,
+    "frames": 120,
+    "linear_ns": 8329.8740234375,
+    "particles": 768,
+    "ray_ns": 235.2294921875,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 8.498125,
+    "simd_ns": 2.326875,
+    "sweep_ns": 176.2720947265625,
+    "wall_ms": 2.6942097166666668
+  },
+  "metadata": {
+    "commit": "c5fd3243b2a499b0a820c093b7cc97d4478841267fe793c657ca70efc1f67876",
+    "commit_short": "c5fd324",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1440,
+        810
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  }
+}

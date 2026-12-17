@@ -553,7 +553,37 @@ fn main() -> Result<()> {
             actions.bind(id, Control::Key(id as u32));
         }
         let tap_ns_large = tap_ns::<16>(&mut actions);
+        let mut offset_grid = NavGrid::new([32, 32], 0.75).context("offset grid")?;
+        offset_grid.origin = Vec2::splat(-6.);
+        let offset_cell_ns = median_ns(|| {
+            black_box(black_box(&offset_grid).cell(black_box(Vec2::new(1.25, -0.125))));
+        });
+        let mut motion = Actions::default();
+        motion
+            .axis(0, Control::MotionX, 2., 0.)
+            .bind(1, Control::MotionY);
+        let direction_ns = median_ns(|| {
+            motion.feed(Control::MotionX, black_box(2.));
+            motion.feed(Control::MotionY, black_box(3.));
+            black_box(motion.direction(0, 1));
+            motion.end_frame();
+        });
+        let mut scene = Scene::new();
+        let actor = scene.add("actor").at(1e9, 0., 0.).id();
+        let root = scene.add("rig").at(1e9, 0., 0.).id();
+        scene.child(root, "relay")?.at(0.25, 0., 0.).with(Trigger {
+            half: Vec3::ONE,
+            interactive: true,
+        });
+        scene.update_world();
+        let mut sensor = Sensor::new(actor);
+        let mut events = Events::default();
+        let sensor_ns = median_ns(|| {
+            sensor.update(black_box(&scene), false, &mut events);
+            black_box(sensor.focus);
+        });
         let payload = json!({
+            "offset_cell_ns": offset_cell_ns, "direction_ns": direction_ns, "sensor_ns": sensor_ns,
             "targets": targets.len(), "scalar_ns": scalar_ns, "nearest_ns": nearest_ns,
             "route_ns": route_ns, "expanded": game.search.expanded, "frames": frames,
             "steer_ns": steer_ns, "moving_ns": moving_ns,

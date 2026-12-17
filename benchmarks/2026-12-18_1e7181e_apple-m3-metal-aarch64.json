@@ -1,0 +1,51 @@
+{
+  "luna": {
+    "bvh_ns": 90.29901123046876,
+    "colliders": 4096,
+    "frames": 120,
+    "linear_ns": 4407.5107421875,
+    "particles": 768,
+    "ray_ns": 172.91259765625,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 2.91375,
+    "simd_ns": 2.02646,
+    "sweep_ns": 128.60107421875,
+    "wall_ms": 2.842888891666667
+  },
+  "metadata": {
+    "commit": "1e7181e0f6ca381dd8390ba5978e39449edfcf0caa9f6dae22a8cd452d564ffa",
+    "commit_short": "1e7181e",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "optics": {
+    "baseline_ms": 1.183209025,
+    "frames": 120,
+    "lenses": 149,
+    "optics_ms": 2.1666566,
+    "particles": 96000,
+    "photons": 32283,
+    "scalar_us": 1382.7533349999999,
+    "simd_us": 930.2845849999999,
+    "sky": "Schwarzschild binary"
+  }
+}

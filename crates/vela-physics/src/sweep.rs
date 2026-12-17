@@ -2,6 +2,9 @@ use crate::{Capsule, Contact, Filter, Shape, SpatialWorld, SweepHit};
 use glam::Vec3;
 
 impl Capsule {
+    pub fn sweep_tolerance(self) -> f32 {
+        1e-5 * self.radius.min(1.)
+    }
     /// Continuous cast against one convex shape. A negative gap is initial
     /// penetration; touching while separating or sliding is not a new impact.
     pub fn sweep(self, shape: Shape, delta: Vec3) -> Option<SweepHit> {
@@ -9,7 +12,7 @@ impl Capsule {
             return None;
         }
         let mut fraction = 0.;
-        let tolerance = 1e-5 * self.radius.min(1.);
+        let tolerance = self.sweep_tolerance();
         for _ in 0..32 {
             let body = Self {
                 center: self.center + delta * fraction,
@@ -72,7 +75,10 @@ impl SpatialWorld {
             return None;
         }
         let mut best = None;
-        self.query(body.bounds().swept(delta), filter, |c| {
+        // Retain contacts that conservative advancement accepts within its gap tolerance.
+        let mut bounds = body.bounds();
+        bounds.half += Vec3::splat(body.sweep_tolerance());
+        self.query_limits(bounds.swept_limits(delta), filter, |c| {
             if let Some(hit) = body.sweep(c.shape, delta)
                 && best.is_none_or(|(id, old): (u32, SweepHit)| {
                     (hit.fraction, -hit.contact.depth, c.id)

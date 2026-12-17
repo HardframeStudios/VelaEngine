@@ -99,6 +99,7 @@ impl AnimationMixer {
         if let Some(root) = &mut self.root {
             root.delta = Default::default();
             root.velocity = Default::default();
+            root.fade_rotation = Default::default();
             root.strip(&mut self.pose)?;
         }
         self.pose.compose();
@@ -144,7 +145,8 @@ impl AnimationMixer {
                 } else {
                     0.
                 };
-                root.velocity.linear = root.from_velocity.linear * old;
+                root.velocity.linear =
+                    root.fade_rotation.conjugate() * root.from_velocity.linear * old;
                 root.velocity.angular = root.from_velocity.angular * old;
             }
         }

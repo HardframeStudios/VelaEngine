@@ -221,9 +221,11 @@ impl GpuSkin {
         for ((dst, &now), &old) in morphs.iter_mut().zip(weights[0]).zip(weights[1]) {
             *dst = [now, old, 0., 0.];
         }
+        self.pending = true;
         self.dispatch(device, queue, pass, pool)
     }
-    /// Dispatch a prepared pose. A fully culled skin may not have a slot yet.
+    /// Publish each prepared pose once. Additional views and LOD holds reuse
+    /// the shared pool without overwriting the prior positions or revision.
     pub fn dispatch(
         &mut self,
         device: &w::Device,
@@ -231,9 +233,22 @@ impl GpuSkin {
         pass: &mut w::ComputePass<'_>,
         pool: &GeometryPool,
     ) -> Result<()> {
-        self.pending = false;
+        if !self.pending {
+            return Ok(());
+        }
         let Some(slot) = pool.slot(self.geometry.key()) else {
-            self.history = false;
+            // Keep the pose pending until first visible. There is no rendered
+            // predecessor in this pool, so suppress motion on that first draw.
+            if self.history {
+                let (bones, morphs) = self.staging[1..].split_at_mut(self.bones * 6);
+                for bone in bones.as_chunks_mut::<6>().0 {
+                    bone.copy_within(0..3, 3);
+                }
+                for weight in morphs {
+                    weight[1] = weight[0];
+                }
+                self.history = false;
+            }
             return Ok(());
         };
         let n = self.geometry.vertices().len();
@@ -246,7 +261,6 @@ impl GpuSkin {
             self.targets as f32,
             slot.base_vertex as f32,
         ];
-        self.history = true;
         queue.write_buffer(&self.frame, 0, bytemuck::cast_slice(&self.staging));
         if self
             .binding
@@ -273,6 +287,8 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        self.history = true;
+        self.pending = false;
         #[cfg(feature = "post")]
         {
             use std::sync::atomic::{AtomicU64, Ordering};

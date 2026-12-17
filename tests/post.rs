@@ -161,20 +161,44 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
         .scale(Vec3::splat(0.25));
     let mut palette = BonePalette::new(1);
     // Expected RGBA16F velocity = (bone + morph + model - camera) delta / 4.
-    for (bone, weight, model, eye, expected, foreground) in [
-        (0., 0., 0., 0., 0, 0),
-        (0.25, 0., 0., 0., 0x2c00, 0),
-        (0.25, 0.25, 0., 0., 0x2c00, 0),
-        (0., 0.25, -0.25, 0., 0xb000, 0),
-        (0.25, 0.25, -0.25, -0.125, 0x2e00, 0x2800),
+    let revision = |pipe: &LightingPipeline, skin: &GpuSkin| {
+        let gpu = gpu::lock_scene(&pipe.scene_gpu);
+        gpu.pool
+            .slot(skin.geometry.key())?
+            .deformation
+            .get()
+            .map(|p| p.revision.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    for (pose, model, eye, expected, foreground) in [
+        (Some((0., 0.)), 0., 0., 0, 0),
+        (Some((0.25, 0.)), 0., 0., 0x2c00, 0),
+        (Some((0.25, 0.25)), 0., 0., 0x2c00, 0),
+        (Some((0., 0.25)), -0.25, 0., 0xb000, 0),
+        (Some((0.25, 0.25)), -0.25, -0.125, 0x2e00, 0x2800),
+        // LOD holds still invoke the render hook, including under rigid motion.
+        (None, -0.25, -0.125, 0, 0),
+        (None, 0., -0.125, 0x2c00, 0),
+        (Some((0., 0.25)), 0., -0.125, 0xac00, 0),
     ] {
         scene.transform_mut(camera)?.position.x = eye;
         scene.transform_mut(actor)?.position.x = model;
-        palette.current[0] = Mat4::from_translation(Vec3::X * bone);
-        // A superseded simulation pose must not become the velocity reference.
-        skin.prepare(&mut scene, &[actor], &palette, &[-1.])?;
-        let bounds = skin.prepare(&mut scene, &[actor], &palette, &[weight])?;
-        assert!((bounds.center.x - bone - weight).abs() < 1e-5);
+        let prior = revision(&pipe, &skin);
+        if let Some((bone, weight)) = pose {
+            palette.current[0] = Mat4::from_translation(Vec3::X * bone);
+            // A superseded simulation pose must not become the velocity reference.
+            skin.prepare(&mut scene, &[actor], &palette, &[-1.])?;
+            let bounds = skin.prepare(&mut scene, &[actor], &palette, &[weight])?;
+            assert!((bounds.center.x - bone - weight).abs() < 1e-5);
+        }
+        if prior.is_none() {
+            // Culled before the first capture: keep this same pose pending
+            // until the pool actually contains the mesh.
+            let gpu = gpu::lock_scene(&pipe.scene_gpu);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            skin.dispatch(&device, &queue, &mut pass, &gpu.pool)?;
+            assert!(skin.pending && !skin.history);
+        }
         pipe.capture_view(&mut scene, camera, &target)?;
         pipe.render_captured_with(
             &queue,
@@ -189,6 +213,10 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
             },
             |_| {},
         )?;
+        if pose.is_none() {
+            assert!(prior.is_some());
+            assert_eq!(revision(&pipe, &skin), prior);
+        }
         let texture = pipe
             .post
             .as_ref()
@@ -205,7 +233,7 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
             let half = u16::from_le_bytes([bytes[0], bytes[1]]);
             assert!(
                 half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
-                "bone {bone} morph {weight} model {model} x {x}: {half:#x} vs {expected:#x}"
+                "pose {pose:?} model {model} x {x}: {half:#x} vs {expected:#x}"
             );
         }
     }

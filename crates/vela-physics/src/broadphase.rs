@@ -46,8 +46,10 @@ pub struct Packet {
 impl Packet {
     pub fn set(&mut self, lane: usize, b: Aabb) {
         for axis in 0..3 {
-            self.min[axis][lane] = b.center[axis] - b.half[axis];
-            self.max[axis][lane] = b.center[axis] + b.half[axis];
+            // A thin wall's near face may round past a ray's distance limit.
+            // Pay for outward rounding at build time, not per visited lane.
+            self.min[axis][lane] = (b.center[axis] - b.half[axis]).next_down();
+            self.max[axis][lane] = (b.center[axis] + b.half[axis]).next_up();
         }
     }
     pub fn scalar(&self, min: Vec3, max: Vec3) -> u32 {
@@ -189,12 +191,28 @@ impl SpatialWorld {
         (index, b)
     }
     pub fn query(&self, b: Aabb, filter: Filter, mut visit: impl FnMut(&Collider)) {
+        self.query_limits([b.center - b.half, b.center + b.half], filter, |c| {
+            if b.overlaps(c.shape.bounds()) {
+                visit(c);
+            }
+        });
+    }
+    /// Keep already rounded endpoints intact all the way to the SIMD packets.
+    pub fn query_limits(
+        &self,
+        [min, max]: [Vec3; 2],
+        filter: Filter,
+        mut visit: impl FnMut(&Collider),
+    ) {
         if !self.nodes.is_empty() {
-            self.traverse(0, b.center - b.half, b.center + b.half, filter, &mut visit);
+            self.traverse(0, min, max, filter, &mut visit);
         }
         for c in &self.dynamic {
-            if filter.accepts(c) && b.overlaps(c.shape.bounds()) {
-                visit(c);
+            if filter.accepts(c) {
+                let b = c.shape.bounds();
+                if (b.center - b.half).cmple(max).all() && (b.center + b.half).cmpge(min).all() {
+                    visit(c);
+                }
             }
         }
     }

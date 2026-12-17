@@ -115,10 +115,28 @@ impl Capsule {
                 if let Some((t, _)) = ray.triangle(tri)
                     && (0. ..=2. * self.half_segment).contains(&t)
                 {
-                    return Some(Contact {
+                    // The axis-expanded triangle is a prism. From inside it,
+                    // the shortest exit is through a cap or one of three sides.
+                    let mut best = Contact {
                         normal: n,
                         depth: self.radius + axis.y * n.y.abs() - n.dot(self.center - a),
-                    });
+                    };
+                    for (p, q, opposite) in [(a, b, c), (b, c, a), (c, a, b)] {
+                        let Some(mut side) = (q - p).cross(Vec3::Y).try_normalize() else {
+                            continue;
+                        };
+                        if side.dot(opposite - p) > 0. {
+                            side = -side;
+                        }
+                        let depth = self.radius - side.dot(self.center - p);
+                        if depth >= 0. && depth < best.depth {
+                            best = Contact {
+                                normal: side,
+                                depth,
+                            };
+                        }
+                    }
+                    return Some(best);
                 }
                 let mut v = lo - point_triangle(lo, tri);
                 if self.half_segment > 0. {

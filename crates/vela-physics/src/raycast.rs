@@ -16,18 +16,23 @@ pub struct Ray {
 impl Ray {
     /// Closed slabs. Rays starting inside a solid return distance zero.
     pub fn slab(self, b: Aabb, limit: f32) -> Option<(f32, Vec3)> {
-        let o = self.origin - b.center;
+        let offset = b.center - self.origin;
+        self.relative_slabs(offset - b.half, offset + b.half, limit)
+    }
+    /// Packet bounds already have endpoints. Avoid a lossy round trip through
+    /// center/half extents on every visited lane.
+    pub fn relative_slabs(self, low: Vec3, high: Vec3, limit: f32) -> Option<(f32, Vec3)> {
         let (mut near, mut far, mut normal) = (0.0_f32, limit, -self.direction);
         for i in 0..3 {
             let d = self.direction[i];
             if d == 0. {
-                if o[i].abs() > b.half[i] {
+                if low[i] > 0. || high[i] < 0. {
                     return None;
                 }
                 continue;
             }
-            let a = (-b.half[i] - o[i]) / d;
-            let z = (b.half[i] - o[i]) / d;
+            let a = low[i] / d;
+            let z = high[i] / d;
             if a.min(z) > near {
                 near = a.min(z);
                 normal = Vec3::ZERO;
@@ -148,7 +153,10 @@ impl SpatialWorld {
         for (lane, &link) in node.links[..node.count].iter().enumerate() {
             let low = Vec3::from(node.bounds.min.map(|v| v[lane]));
             let high = Vec3::from(node.bounds.max.map(|v| v[lane]));
-            if ray.slab(Aabb::from_min_max(low, high), limit).is_some() {
+            if ray
+                .relative_slabs(low - ray.origin, high - ray.origin, limit)
+                .is_some()
+            {
                 limit = if node.leaf {
                     visit(&self.colliders[link], limit)
                 } else {

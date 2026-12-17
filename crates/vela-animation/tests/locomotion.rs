@@ -1,5 +1,5 @@
 #![cfg(all(feature = "root-motion", feature = "state-machine"))]
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use std::sync::Arc;
 use vela_animation::*;
 fn graph() -> Result<Locomotion> {
@@ -224,14 +224,175 @@ fn turning_and_interrupted_fades_use_consistent_prefixes() -> Result<()> {
         }
         m.play(g.clips[0].clone(), 0.5);
         let snapshot = m.root.as_ref().ok_or(AnimationError::Target)?.from_velocity;
-        assert!((snapshot.linear.length() - 2.).abs() < 0.001);
+        assert!((out.rotation * snapshot.linear).distance(2. * Vec3::X) < 0.0001);
         assert!((snapshot.angular.y - 0.6).abs() < 0.001);
-        m.update(0.5, Default::default())?;
-        Ok(out.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta))
+        for _ in 0..steps {
+            m.update(0.5 / steps as f32, Default::default())?;
+            out = out.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta);
+            assert!(out.translation.z.abs() < 0.0001);
+        }
+        assert!(out.translation.distance(Vec3::X) < 0.0001);
+        assert!((out.rotation * Vec3::X).distance(Quat::from_rotation_y(0.3) * Vec3::X) < 0.0001);
+        Ok(out)
     };
     let a = play(1)?;
     let b = play(60)?;
     assert!(a.translation.distance(b.translation) < 0.0001);
     assert!((a.rotation * Vec3::X).distance(b.rotation * Vec3::X) < 0.0001);
+
+    // Interrupt a second time while the old turn is still rotating an actor
+    // whose incoming walk clip has no rotation channel of its own.
+    m.seek(0.)?;
+    m.play(clip, 1.);
+    m.update(0.5, Default::default())?;
+    let first = m.root.as_ref().ok_or(AnimationError::Target)?.delta;
+    m.play(g.clips[1].clone(), 0.5);
+    m.update(0.25, Default::default())?;
+    let actor = first.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta);
+    m.play(g.clips[0].clone(), 0.5);
+    let snapshot = m.root.as_ref().ok_or(AnimationError::Target)?.from_velocity;
+    let expected = Vec3::X + first.rotation * (0.5 * Vec3::X);
+    assert!((actor.rotation * snapshot.linear).distance(expected) < 0.0001);
+    Ok(())
+}
+
+#[test]
+fn cubic_fade_follows_the_signed_long_arc_in_both_directions() -> Result<()> {
+    use std::f32::consts::PI;
+    let end = Quat::from_rotation_y(1.5 * PI);
+    let z = Vec4::ZERO;
+    let clip = Arc::new(AnimationClip::new(
+        "long turn",
+        vec![AnimationTrack::compress(
+            Channel::Rotation,
+            0,
+            Interpolation::Cubic,
+            &[0., 1.],
+            &[z, Vec4::W, z, z, Vec4::from_array(end.to_array()), z],
+        )?],
+    ));
+    // With zero endpoint tangents the angular speed is symmetric, so the
+    // linearly weighted turn is exactly half of the authored 270 degrees.
+    for speed in [1., -1.] {
+        for steps in [1, 7, 60, 120] {
+            let mut g = graph()?;
+            let m = &mut g.mixer;
+            m.speed = speed;
+            m.play(clip.clone(), 1.);
+            let mut turn = Quat::IDENTITY;
+            for _ in 0..steps {
+                m.update(1. / steps as f32, Default::default())?;
+                let delta = m.root.as_ref().ok_or(AnimationError::Target)?.delta;
+                assert!(delta.rotation.to_scaled_axis().y * speed >= -0.00001);
+                turn = (turn * delta.rotation).normalize();
+            }
+            let expected = Quat::from_rotation_y(speed * 0.75 * PI);
+            assert!(
+                (turn * Vec3::X).distance(expected * Vec3::X) < 0.0002,
+                "{turn:?} at {steps}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn actor_times_stripped_rest_recovers_the_authored_pose() -> Result<()> {
+    let rest = Local {
+        translation: Vec3::new(0.5, 1., -0.25),
+        rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        ..Default::default()
+    };
+    let end = Local {
+        translation: rest.translation + Vec3::X,
+        rotation: Quat::from_rotation_z(0.8) * rest.rotation,
+        ..rest
+    };
+    let skeleton = Arc::new(Skeleton::new(vec![Joint {
+        name: "offset".into(),
+        parent: None,
+        rest,
+    }])?);
+    let clip = Arc::new(AnimationClip::new(
+        "turn",
+        vec![
+            AnimationTrack::compress(
+                Channel::Translation,
+                0,
+                Interpolation::Linear,
+                &[0., 1.],
+                &[rest.translation.extend(0.), end.translation.extend(0.)],
+            )?,
+            AnimationTrack::compress(
+                Channel::Rotation,
+                0,
+                Interpolation::Linear,
+                &[0., 1.],
+                &[
+                    Vec4::from_array(rest.rotation.to_array()),
+                    Vec4::from_array(end.rotation.to_array()),
+                ],
+            )?,
+        ],
+    ));
+    let mut m = AnimationMixer::new(skeleton, clip.clone())?;
+    m.extract_root(0)?;
+    for (fade, weight) in [(0., 1.), (1., 0.5)] {
+        m.seek(0.)?;
+        m.play(clip.clone(), fade);
+        let mut actor = RootDelta::default();
+        for _ in 0..8 {
+            m.update(0.125, Default::default())?;
+            actor = actor.then(m.root.as_ref().ok_or(AnimationError::Target)?.delta);
+        }
+        let expected = Local {
+            translation: rest.translation + weight * Vec3::X,
+            rotation: Quat::from_rotation_z(weight * 0.8) * rest.rotation,
+            ..rest
+        };
+        let actual = Mat4::from_rotation_translation(actor.rotation, actor.translation)
+            * m.pose.local[0].matrix();
+        assert!(actual.abs_diff_eq(expected.matrix(), 0.0001), "{actual:?}");
+        let v = m.root.as_ref().ok_or(AnimationError::Target)?.velocity;
+        let world = actor.rotation * (v.linear + v.angular.cross(rest.translation));
+        assert!(world.distance(Vec3::X) < 0.0001, "{world:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sudden_deceleration_keeps_walk_phase_until_the_exit_threshold() -> Result<()> {
+    use LocomotionState::*;
+    let mut g = graph()?;
+    g.clips[Walk as usize] = Arc::new(AnimationClip::new(
+        "long stride",
+        vec![AnimationTrack::compress(
+            Channel::Translation,
+            0,
+            Interpolation::Linear,
+            &[0., 2.],
+            &[Vec4::ZERO, Vec4::X],
+        )?],
+    ));
+    let hidden = AnimationLod::for_screen_height(0., 0);
+    g.update(0.25, 4., true, hidden)?;
+    assert_eq!(g.state, Run);
+    g.update(0., 0.12, true, hidden)?;
+    assert_eq!(g.state, Walk);
+    assert_eq!(g.mixer.time, 0.5);
+    for (speed, state) in [
+        (0.08, Idle),
+        (0.12, Idle),
+        (0.22, Walk),
+        (3.04, Walk),
+        (3.07, Run),
+        (2.96, Run),
+        (2.93, Walk),
+        (4., Run),
+        (0., Idle),
+    ] {
+        g.update(0.01, speed, true, hidden)?;
+        assert_eq!(g.state, state);
+    }
     Ok(())
 }

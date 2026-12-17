@@ -55,6 +55,8 @@ pub struct RootMotion {
     pub delta: RootDelta,
     pub velocity: RootVelocity,
     pub from_velocity: RootVelocity,
+    /// Blended actor orientation relative to the start of this fade.
+    pub fade_rotation: Quat,
 }
 impl AnimationMixer {
     /// Select a parentless mover. Keep body bob/lean on a child joint.
@@ -76,6 +78,7 @@ impl AnimationMixer {
             delta: Default::default(),
             velocity: Default::default(),
             from_velocity: Default::default(),
+            fade_rotation: Quat::IDENTITY,
         };
         root.bind(&self.clip);
         root.strip(&mut self.pose)?;
@@ -94,6 +97,7 @@ impl RootMotion {
         };
         self.translation = find(Channel::Translation);
         self.rotation = find(Channel::Rotation);
+        self.fade_rotation = Quat::IDENTITY;
         self.delta = RootDelta::default();
     }
     pub fn strip(&self, pose: &mut Pose) -> Result<()> {
@@ -125,6 +129,20 @@ impl RootMotion {
     }
     /// Relative motion over an unattenuated span, including signed full cycles.
     pub fn between(&self, clip: &AnimationClip, a: f32, b: f32, loops: i64) -> Result<RootDelta> {
+        let mut delta = self.pivot_delta(clip, a, b, loops)?;
+        delta.translation += self.rest.translation - delta.rotation * self.rest.translation;
+        Ok(delta)
+    }
+
+    /// Express the sampled relative transform in the stripped joint's rest
+    /// basis. Apply the pivot offset only *after* blending rotation.
+    pub fn pivot_delta(
+        &self,
+        clip: &AnimationClip,
+        a: f32,
+        b: f32,
+        loops: i64,
+    ) -> Result<RootDelta> {
         let mut delta = self.sample(clip, a)?.inverse();
         if loops != 0 {
             let cycle = self
@@ -132,7 +150,12 @@ impl RootMotion {
                 .then(self.sample(clip, 0.)?.inverse());
             delta = delta.then(cycle.repeat(loops));
         }
-        Ok(delta.then(self.sample(clip, b)?))
+        let step = delta.then(self.sample(clip, b)?);
+        let basis = self.rest.rotation;
+        Ok(RootDelta {
+            translation: basis * step.translation,
+            rotation: (basis * step.rotation * basis.conjugate()).normalize(),
+        })
     }
 
     /// Bounds in playback order of the joint translation/rotation interval.
@@ -200,6 +223,9 @@ impl RootMotion {
         let mut delta = RootDelta::default();
         let moving = loops != 0 || a != b;
         let mut tail = true;
+        let mut incoming_frame = Quat::IDENTITY;
+        let pivot = self.rest.translation;
+        let outgoing = self.from_velocity.linear + self.from_velocity.angular.cross(pivot);
         if elapsed < duration {
             let rate = f64::from(rate);
             let length = f64::from(clip.duration);
@@ -221,7 +247,7 @@ impl RootMotion {
                     let prefix = |t: f64| {
                         let old = (t * (1. - 0.5 * t / f64::from(duration))) as f32;
                         RootDelta {
-                            translation: self.from_velocity.linear * old,
+                            translation: Vec3::ZERO,
                             rotation: Quat::from_scaled_axis(self.from_velocity.angular * old),
                         }
                     };
@@ -268,7 +294,18 @@ impl RootMotion {
                     )
                 };
                 let old = prefix(a)?;
-                delta = delta.then(old.inverse().then(prefix(next)?));
+                let new = prefix(next)?;
+                delta = delta.then(old.inverse().then(new));
+                if !tail && span >= finish - clock && self.translation.is_some() {
+                    // The authored velocity is in endpoint axes, but the
+                    // translation prefix moves in the interval anchor's axes.
+                    incoming_frame = new.rotation.conjugate();
+                    if self.rotation.is_some() {
+                        incoming_frame *= self
+                            .pivot_delta(clip, origin as f32, next as f32, 0)?
+                            .rotation;
+                    }
+                }
                 a = next;
                 clock = if span >= finish - clock {
                     finish
@@ -276,29 +313,39 @@ impl RootMotion {
                     clock + span
                 };
             }
+            // An interrupted clip coasts along its last world-space tangent.
+            // Integrate the outgoing velocity in the fade-start frame, even
+            // when the incoming clip crosses keys or the actor keeps turning.
+            let seconds = finish - f64::from(elapsed);
+            let old = seconds * (1. - (f64::from(elapsed) + seconds * 0.5) / f64::from(duration));
+            delta.translation += self.fade_rotation.conjugate() * outgoing * old as f32;
+            self.fade_rotation = (self.fade_rotation * delta.rotation).normalize();
         }
         if tail {
-            delta = delta.then(self.between(clip, a as f32, b as f32, loops)?);
+            delta = delta.then(self.pivot_delta(clip, a as f32, b as f32, loops)?);
         }
+        delta.translation += pivot - delta.rotation * pivot;
         let incoming = if moving && rate != 0. {
             let t = if b == 0. && rate > 0. {
                 clip.duration
             } else {
                 b as f32
             };
-            self.velocity_at(clip, t, rate)?
+            self.pivot_velocity(clip, t, rate)?
         } else {
             RootVelocity::default()
         };
-        let w = if elapsed < duration {
-            ((elapsed + dt) / duration).min(1.)
+        self.velocity = if tail {
+            incoming
         } else {
-            1.
+            let w = ((elapsed + dt) / duration).min(1.);
+            RootVelocity {
+                linear: (self.fade_rotation.conjugate() * outgoing)
+                    .lerp(incoming_frame * incoming.linear, w),
+                angular: self.from_velocity.angular.lerp(incoming.angular, w),
+            }
         };
-        self.velocity = RootVelocity {
-            linear: self.from_velocity.linear.lerp(incoming.linear, w),
-            angular: self.from_velocity.angular.lerp(incoming.angular, w),
-        };
+        self.velocity.linear -= self.velocity.angular.cross(pivot);
         self.delta = delta;
         Ok(())
     }
@@ -306,6 +353,12 @@ impl RootMotion {
     /// One-sided endpoint velocity for interruptible fades. Differentiate the
     /// authored interval, not the (possibly tiny) final fragment of the tick.
     pub fn velocity_at(&self, clip: &AnimationClip, t: f32, rate: f32) -> Result<RootVelocity> {
+        let mut velocity = self.pivot_velocity(clip, t, rate)?;
+        velocity.linear -= velocity.angular.cross(self.rest.translation);
+        Ok(velocity)
+    }
+
+    pub fn pivot_velocity(&self, clip: &AnimationClip, t: f32, rate: f32) -> Result<RootVelocity> {
         let mut velocity = RootVelocity::default();
         for i in [self.translation, self.rotation].into_iter().flatten() {
             let track = clip.tracks.get(i).ok_or(AnimationError::Track)?;
@@ -348,7 +401,7 @@ impl RootMotion {
                 (b - a).truncate() / span
             };
             if angular {
-                velocity.angular = slope * rate;
+                velocity.angular = self.rest.rotation * slope * rate;
             } else {
                 let rotation = match self.rotation {
                     Some(j) => Quat::from_array(
@@ -360,7 +413,7 @@ impl RootMotion {
                     ),
                     None => self.rest.rotation,
                 };
-                velocity.linear = rotation.conjugate() * slope * rate;
+                velocity.linear = self.rest.rotation * (rotation.conjugate() * slope) * rate;
             }
         }
         Ok(velocity)
@@ -392,30 +445,55 @@ impl RootMotion {
         let change = seconds / duration;
         let mean = weight + 0.5 * change;
         let old = (1. - mean) * seconds;
-        let d = self.between(clip, a, b, 0)?;
-        let integrate = |index: Option<usize>, value: Vec3, angular: bool| -> Result<Vec3> {
-            Ok(match index.map(|i| clip.tracks[i].interpolation) {
-                None => Vec3::ZERO,
-                Some(Interpolation::Step) => value * if reverse { weight } else { weight + change },
-                Some(Interpolation::Linear) => value * mean,
-                Some(Interpolation::Cubic) => {
-                    let mid = self.between(clip, a, a + (b - a) * 0.5, 0)?;
-                    let half = if angular {
-                        Self::shortest_axis(mid.rotation)
-                    } else {
-                        mid.translation
-                    };
-                    value * (weight + change) - (value + 4. * half) * (change / 6.)
-                }
-            })
+        let d = self.pivot_delta(clip, a, b, 0)?;
+        let step_weight = if reverse { weight } else { weight + change };
+        let translation = match self.translation.map(|i| clip.tracks[i].interpolation) {
+            None => Vec3::ZERO,
+            Some(Interpolation::Step) => d.translation * step_weight,
+            Some(Interpolation::Linear) => d.translation * mean,
+            Some(Interpolation::Cubic) => {
+                let mid = self.pivot_delta(clip, a, a + (b - a) * 0.5, 0)?;
+                d.translation * (weight + change)
+                    - (d.translation + 4. * mid.translation) * (change / 6.)
+            }
+        };
+        let spin = self.from_velocity.angular;
+        let rotation = if let Some(i) = self.rotation
+            && clip.tracks[i].interpolation == Interpolation::Cubic
+        {
+            // glTF cubic quaternions are signed Hermite curves, not shortest
+            // arcs. Follow ordered increments instead of folding the endpoint
+            // through pi. Fixed prefix quadrature is independent of tick rate.
+            const STEPS: usize = 32;
+            let mut cursor = 0;
+            let mut sample =
+                |t| Quat::from_array(clip.tracks[i].sample_with_cursor(t, &mut cursor).to_array());
+            let mut previous = sample(a);
+            let mut turn = Quat::IDENTITY;
+            for j in 1..=STEPS {
+                let u = j as f32 / STEPS as f32;
+                let q = sample(if j == STEPS { b } else { a + (b - a) * u });
+                let arc = self.rest.rotation * (previous.conjugate() * q).to_scaled_axis();
+                let w = weight + change * ((j as f32 - 0.5) / STEPS as f32);
+                turn *=
+                    Quat::from_scaled_axis(arc * w + spin * ((1. - w) * seconds / STEPS as f32));
+                previous = q;
+            }
+            turn.normalize()
+        } else {
+            let w = if self
+                .rotation
+                .is_some_and(|i| clip.tracks[i].interpolation == Interpolation::Step)
+            {
+                step_weight
+            } else {
+                mean
+            };
+            Quat::from_scaled_axis(spin * old + Self::shortest_axis(d.rotation) * w)
         };
         Ok(RootDelta {
-            translation: self.from_velocity.linear * old
-                + integrate(self.translation, d.translation, false)?,
-            rotation: Quat::from_scaled_axis(
-                self.from_velocity.angular * old
-                    + integrate(self.rotation, Self::shortest_axis(d.rotation), true)?,
-            ),
+            translation,
+            rotation,
         })
     }
 }

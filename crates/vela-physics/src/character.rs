@@ -58,7 +58,7 @@ impl Character {
                 break;
             };
             let n = hit.contact.normal;
-            self.body.center += delta * hit.fraction + n * (hit.contact.depth + self.skin);
+            self.body.center += delta * hit.fraction + n * hit.contact.depth;
             delta *= 1. - hit.fraction;
             if n.y >= threshold && self.vertical_speed <= 0. {
                 // Cancel the impact, but sliding can still carry us off this face.
@@ -70,11 +70,18 @@ impl Character {
             if n.y > 0. && n.y < threshold {
                 // Remove uphill input before projecting gravity. Gravity can
                 // slide down a steep face but forward intent cannot climb it.
-                let wall = Vec3::new(n.x, 0., n.z).normalize_or_zero();
+                // Maintain clearance horizontally: adding skin along the face
+                // normal would lift a character pushing against it every tick.
+                let horizontal = Vec3::new(n.x, 0., n.z);
+                let length = horizontal.length();
+                let wall = horizontal / length;
+                self.body.center += wall * (self.skin / length);
                 delta -= wall * delta.dot(wall).min(0.);
-                if delta.y > 0. && !launched {
+                if delta.y > 0. && self.vertical_speed <= 0. {
                     delta.y = 0.;
                 }
+            } else {
+                self.body.center += n * self.skin;
             }
             delta -= n * delta.dot(n).min(0.);
         }

@@ -228,16 +228,29 @@ impl Shape {
 impl Aabb {
     pub fn from_min_max(min: Vec3, max: Vec3) -> Self {
         let center = min * 0.5 + max * 0.5;
-        Self {
-            center,
-            half: (max - center).max(center - min),
-        }
+        let half = (max - center).max(center - min);
+        // Subtracting the rounded midpoint can itself round down, especially
+        // for intervals spanning zero. Keep exact, representable boxes exact.
+        let short = (center - half).cmpgt(min) | (center + half).cmplt(max);
+        let half = if short.any() {
+            Vec3::select(short, half.map(f32::next_up), half)
+        } else {
+            half
+        };
+        Self { center, half }
+    }
+    /// Enclose both represented endpoint boxes before computing a midpoint.
+    /// Outward rounding matters even when the displacement is below one ULP.
+    pub fn swept_limits(self, d: Vec3) -> [Vec3; 2] {
+        let end = self.center + d;
+        [
+            (self.center.min(end) - self.half).map(f32::next_down),
+            (self.center.max(end) + self.half).map(f32::next_up),
+        ]
     }
     pub fn swept(self, d: Vec3) -> Self {
-        Self {
-            center: self.center + d * 0.5,
-            half: self.half + d.abs() * 0.5,
-        }
+        let [min, max] = self.swept_limits(d);
+        Self::from_min_max(min, max)
     }
     pub fn overlaps(self, b: Self) -> bool {
         (self.center - b.center)

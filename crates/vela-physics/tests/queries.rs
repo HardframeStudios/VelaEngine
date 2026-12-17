@@ -258,3 +258,145 @@ fn distant_capsule_rays_keep_radius_and_reject_corner_misses() {
             .is_none()
     );
 }
+
+#[test]
+fn swept_packets_keep_contacts_after_world_space_rounding() {
+    for axis in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ] {
+        for scale in [1., 1024.] {
+            let center = axis * (1048576. * scale);
+            let body = Capsule {
+                center,
+                half_segment: if axis.y == 0. { 0.5 * scale } else { 0. },
+                radius: 0.125 * scale,
+            };
+            let delta = axis * (0.11 * scale);
+            let wall = block(
+                7,
+                center + axis * (0.25 * scale),
+                Vec3::splat((0.125 - 0.11 * 0.6143799) * scale),
+            );
+            let direct = body.sweep(wall.shape, delta);
+            assert!(direct.is_some_and(|h| (h.fraction - 0.6143799).abs() < 1e-5));
+            let bounds = body.bounds().swept(delta);
+            for p in [center, center + delta] {
+                assert!(
+                    (bounds.center - bounds.half)
+                        .cmple(p - body.bounds().half)
+                        .all()
+                );
+                assert!(
+                    (bounds.center + bounds.half)
+                        .cmpge(p + body.bounds().half)
+                        .all()
+                );
+            }
+            let mut tree = SpatialWorld::new(
+                (0..64)
+                    .map(|i| {
+                        if i == 7 {
+                            wall
+                        } else {
+                            block(i, Vec3::splat(i as f32), Vec3::ONE)
+                        }
+                    })
+                    .collect(),
+            );
+            for world in [&tree, &SpatialWorld::new(vec![wall])] {
+                // The near face is at 0.19258, but rounds to 0.25 if the
+                // packet is built without accounting for lost precision.
+                let hit = world.raycast(center, axis, 0.2 * scale, Filter::default());
+                assert!(hit.is_some_and(|h| h.id == wall.id));
+                assert_eq!(
+                    world
+                        .sweep_capsule(body, delta, Filter::default())
+                        .map(|(_, h)| h.fraction),
+                    direct.map(|h| h.fraction)
+                );
+            }
+            tree.colliders.clear();
+            tree.rebuild();
+            tree.dynamic = vec![wall];
+            assert_eq!(
+                tree.sweep_capsule(body, delta, Filter::default())
+                    .map(|(_, h)| h.fraction),
+                direct.map(|h| h.fraction)
+            );
+        }
+    }
+    let b = Aabb {
+        center: -16. * Vec3::X,
+        half: Vec3::splat(0.25000024),
+    };
+    let swept = b.swept(16. * Vec3::X);
+    assert!(swept.center.x + swept.half.x >= b.half.x);
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn steep_contacts_preserve_airborne_rise_but_cannot_lift_a_walker() {
+    let ramp = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Triangle([
+            Vec3::new(-10., -15., -10.),
+            Vec3::new(10., 15., -10.),
+            Vec3::new(0., 0., 10.),
+        ]),
+    )]);
+    let mut body = capsule();
+    body.center.y = body.half_segment + body.radius * 3.25_f32.sqrt();
+    let mut player = Character::new(body);
+    player.ground = Some(Vec3::Y);
+    for (jump, speed) in [(true, 5.22), (false, 4.24), (false, 3.26)] {
+        let d = player.step(&ramp, Vec3::new(0.6, 0., 0.1), jump, 0.05);
+        assert!((player.vertical_speed - speed).abs() < 1e-5);
+        assert!(
+            (d.y - speed * 0.05).abs() < 1e-5 && (d.z - 0.1).abs() < 1e-5,
+            "{d:?}"
+        );
+        assert!(player.ground.is_none());
+    }
+    let mut walker = Character::new(body);
+    walker.gravity = 0.;
+    for _ in 0..120 {
+        walker.step(&ramp, Vec3::X * 0.02, false, 0.05);
+    }
+    assert!((walker.body.center.y - body.center.y).abs() < 1e-5);
+    assert!(walker.body.center.x <= 0. && walker.ground.is_none());
+}
+
+#[test]
+fn crossing_triangle_resolves_through_the_nearest_prism_face() {
+    let [a, b, c] = [Vec3::new(0., 0., -4.), Vec3::new(0., 0., 4.), 4. * Vec3::X];
+    for tri in [Shape::Triangle([a, b, c]), Shape::Triangle([c, b, a])] {
+        for (x, y, normal, depth) in [
+            (0.01, 0., Vec3::NEG_X, 0.26),
+            (0., 0.1, Vec3::NEG_X, 0.25),
+            (1.5, 0.1, Vec3::Y, 1.15),
+            (1.5, -0.1, Vec3::NEG_Y, 1.15),
+        ] {
+            let mut body = Capsule {
+                center: Vec3::new(x, y, 0.),
+                half_segment: 1.,
+                radius: 0.25,
+            };
+            let hit = body.sweep(tri, Vec3::ZERO);
+            assert!(
+                hit.is_some_and(
+                    |h| h.contact.normal == normal && (h.contact.depth - depth).abs() < 1e-5
+                ),
+                "{hit:?}"
+            );
+            body.center += normal * depth;
+            assert!(body.separation(tri).is_some_and(|h| h.depth.abs() < 1e-5));
+            body.center += normal * 0.001;
+            assert!(body.separation(tri).is_some_and(|h| h.depth < 0.));
+        }
+    }
+}

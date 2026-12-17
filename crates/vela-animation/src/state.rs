@@ -48,7 +48,14 @@ impl Locomotion {
             Jump
         } else if speed >= self.run_speed + if self.state == Run { -h } else { h } {
             Run
-        } else if speed > self.walk_speed + if self.state == Walk { -h } else { h } {
+        } else if speed
+            > self.walk_speed
+                + if matches!(self.state, Walk | Run) {
+                    -h
+                } else {
+                    h
+                }
+        {
             Walk
         } else {
             Idle

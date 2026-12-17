@@ -87,14 +87,16 @@ impl Sinc {
         let level = (BANKS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
         let base = level as usize * (PHASES + 1) + phase as usize;
         let t = phase.fract() as f32;
-        let a = Self::interpolate(&self.kernels[base], &self.kernels[base + 1], t);
+        // Match prepare()'s order of operations even when a short callback
+        // or a pitch transition uses the dynamic path.
         let blend = level.fract() as f32;
         let kernel = if blend > 0. {
             let next = base + PHASES + 1;
-            let b = Self::interpolate(&self.kernels[next], &self.kernels[next + 1], t);
-            Self::interpolate(&a, &b, blend)
+            let a = Self::interpolate(&self.kernels[base], &self.kernels[next], blend);
+            let b = Self::interpolate(&self.kernels[base + 1], &self.kernels[next + 1], blend);
+            Self::interpolate(&a, &b, t)
         } else {
-            a
+            Self::interpolate(&self.kernels[base], &self.kernels[base + 1], t)
         };
         Self::apply(&kernel, frames, center, wrap)
     }

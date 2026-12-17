@@ -44,6 +44,32 @@ fn panel_transmission_matches_normal_incidence_and_is_reciprocal() -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn source_and_mic_are_reciprocal_at_an_absorbing_face() -> Result<(), &'static str> {
+    let mut room = Room::new(7, 5, 0.04, 343.).ok_or("room")?;
+    room.walls[2 * room.width] = Some(1.);
+    let mut response = |source, mic| {
+        room.prepare();
+        let receiver = room.index(mic).ok_or("receiver")?;
+        let mut trace = [0.; 64];
+        for (i, pressure) in trace.iter_mut().enumerate() {
+            room.step(source, if i == 0 { 1. } else { 0. });
+            *pressure = room.pressure[receiver];
+        }
+        Ok::<_, &'static str>(trace)
+    };
+    let a = [1, 2];
+    let b = [2, 2];
+    let forward = response(a, b)?;
+    let reverse = response(b, a)?;
+    assert!((forward[1] - 0.49 / 1.35).abs() < 1e-6);
+    for (f, r) in forward.into_iter().zip(reverse) {
+        assert!((f - r).abs() < 1e-5, "{f} vs {r}");
+    }
+    Ok(())
+}
+
 #[test]
 fn sound_speed_symmetry_absorption_and_closed_partition() -> Result<(), &'static str> {
     let mut room = Room::new(105, 85, 0.04, 343.).ok_or("room")?;

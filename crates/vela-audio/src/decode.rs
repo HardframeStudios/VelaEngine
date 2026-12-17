@@ -15,6 +15,7 @@ use std::{
 };
 use symphonia::core::{
     codecs::{audio::AudioDecoder, registry::CodecRegistry},
+    errors::Error,
     formats::{FormatReader, TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
 };
@@ -38,6 +39,26 @@ impl Decoder {
         let format = symphonia::default::get_probe()
             .probe(&Hint::new(), input, Default::default(), Default::default())
             .map_err(io::Error::other)?;
+        let (track, codec, pre_skip) = Self::select_track(format.as_ref())?;
+        let mut decoder = Self {
+            track,
+            pre_skip,
+            format,
+            codec,
+            rate: 0,
+            scratch: Vec::with_capacity(8192),
+            packet: Vec::with_capacity(4096),
+        };
+        if !decoder.advance()? {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(decoder)
+    }
+
+    /// Each Ogg link has independent headers, codec state and encoder delay.
+    pub fn select_track(
+        format: &dyn FormatReader,
+    ) -> io::Result<(u32, Box<dyn AudioDecoder>, usize)> {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(io::ErrorKind::InvalidData)?;
@@ -53,29 +74,31 @@ impl Decoder {
         let codec = registry
             .make_audio_decoder(params, &Default::default())
             .map_err(io::Error::other)?;
-        let mut decoder = Self {
-            track: track.id,
-            // Ogg Opus carries pre-skip on the track, not on packets.
-            pre_skip: if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS {
-                track.delay.unwrap_or_default() as usize
-            } else {
-                0
-            },
-            format,
-            codec,
-            rate: 0,
-            scratch: Vec::with_capacity(8192),
-            packet: Vec::with_capacity(4096),
+        // Ogg Opus carries pre-skip on the track, not on packets.
+        let pre_skip = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS
+        {
+            track.delay.unwrap_or_default() as usize
+        } else {
+            0
         };
-        if !decoder.advance()? {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(decoder)
+        Ok((track.id, codec, pre_skip))
     }
     /// The first packet is ready immediately after opening.
     pub fn advance(&mut self) -> io::Result<bool> {
         self.packet.clear();
-        while let Some(packet) = self.format.next_packet().map_err(io::Error::other)? {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return Ok(false),
+                Err(Error::ResetRequired) => {
+                    // The demuxer has already installed the next track list.
+                    // Keep the output rate and the stream resampler continuous.
+                    (self.track, self.codec, self.pre_skip) =
+                        Self::select_track(self.format.as_ref())?;
+                    continue;
+                }
+                Err(err) => return Err(io::Error::other(err)),
+            };
             if packet.track_id != self.track {
                 continue;
             }
@@ -132,7 +155,6 @@ impl Decoder {
             }
             return Ok(true);
         }
-        Ok(false)
     }
     pub fn clip(mut self) -> io::Result<Clip> {
         let mut frames = Vec::with_capacity(self.packet.len());

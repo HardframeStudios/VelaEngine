@@ -73,3 +73,32 @@ fn opus_pre_skip_and_padding() -> std::io::Result<()> {
     assert!(clip.frames[..32].iter().any(|pair| pair[0].abs() > 0.03));
     Ok(())
 }
+
+#[cfg(feature = "opus")]
+#[test]
+fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()> {
+    use std::io::{Cursor, Error};
+    use vela_audio::decode::Decoder;
+    // Second link: 50 ms of 880 Hz, 5 ms low-delay packets, 120 rather
+    // than 312 frames of pre-skip, and a different Ogg serial number.
+    let links = [
+        include_bytes!("tone.opus").as_slice(),
+        include_bytes!("lowdelay.opus").as_slice(),
+    ];
+    let mut expected = Vec::with_capacity(4800);
+    for link in links {
+        let clip = Decoder::new(Box::new(Cursor::new(link)))?.clip()?;
+        assert_eq!(clip.frames.len(), 2400);
+        expected.extend_from_slice(&clip.frames);
+    }
+    let chain = || Decoder::new(Box::new(Cursor::new(links.concat())));
+    assert_eq!(&*chain()?.clip()?.frames, expected);
+    // Room for both untrimmed links so a trim regression cannot block join.
+    let (mut music, worker) = chain()?.stream(48000, 8192)?;
+    worker.join().map_err(|_| Error::other("worker"))??;
+    assert_eq!(music.reader.slots(), expected.len());
+    let mut actual = vec![[0.; 2]; expected.len()];
+    music.mix(&mut actual, 1.);
+    assert_eq!(actual, expected);
+    Ok(())
+}

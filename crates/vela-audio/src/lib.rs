@@ -54,14 +54,58 @@ impl Clip {
     }
 }
 
+/// Independent linear ramps in output frames. A new target starts from the
+/// last rendered value, even if the previous ramp was interrupted.
+#[derive(Default)]
+pub struct Ramps {
+    pub gain_from: Frame,
+    pub step_from: f64,
+    pub gain_left: u32,
+    pub step_left: u32,
+}
+impl Ramps {
+    pub const FRAMES: u32 = 128;
+
+    pub fn gain(&self, target: Frame) -> Frame {
+        if self.gain_left == 0 {
+            return target;
+        }
+        let t = self.gain_left as f32 / Self::FRAMES as f32;
+        std::array::from_fn(|i| target[i] + (self.gain_from[i] - target[i]) * t)
+    }
+
+    pub fn step(&self, target: f64) -> f64 {
+        if self.step_left == 0 {
+            return target;
+        }
+        let t = f64::from(self.step_left) / f64::from(Self::FRAMES);
+        target + (self.step_from - target) * t
+    }
+
+    pub fn retarget(&mut self, (gain, step): (Frame, f64), target: Frame, next: f64) {
+        if gain != target {
+            self.gain_from = self.gain(gain);
+            self.gain_left = Self::FRAMES;
+        }
+        if step != next {
+            self.step_from = self.step(step);
+            self.step_left = Self::FRAMES;
+        }
+    }
+}
+
 pub struct Voice {
     pub clip: Clip,
     pub cursor: f64,
+    /// Source position in units of 1 / bus.rate frames. At unity pitch,
+    /// both the increment and loop period are exact integers.
+    pub phase_ticks: f64,
     pub gain: f32,
     pub pitch: f32,
     pub looping: bool,
     pub playing: bool,
     pub previous: Option<(Frame, f64)>,
+    pub ramps: Ramps,
     #[cfg(feature = "spatial")]
     pub emitter: Option<spatial::Emitter>,
     #[cfg(feature = "hrtf")]
@@ -72,11 +116,13 @@ impl Voice {
         Self {
             clip,
             cursor: 0.,
+            phase_ticks: 0.,
             gain: 1.,
             pitch: 1.,
             looping: false,
             playing: true,
             previous: None,
+            ramps: Ramps::default(),
             #[cfg(feature = "spatial")]
             emitter: None,
             #[cfg(feature = "hrtf")]
@@ -97,7 +143,9 @@ impl Voice {
     }
     pub fn restart(&mut self) {
         self.cursor = 0.;
+        self.phase_ticks = 0.;
         self.previous = None;
+        self.ramps = Ramps::default();
         self.playing = true;
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
@@ -114,35 +162,40 @@ impl Voice {
             return;
         }
         let volume = self.gain * bus.gain;
-        let step = f64::from(self.pitch) * f64::from(self.clip.rate) / f64::from(bus.rate);
+        let ticks = f64::from(self.pitch) * f64::from(self.clip.rate);
         #[cfg(feature = "spatial")]
         let field = self.emitter.map(|emitter| bus.listener.field(emitter));
         #[cfg(feature = "hrtf")]
-        let mut filter = self
-            .binaural
-            .as_mut()
-            .filter(|f| field.is_some() && f.bank.rate == bus.rate);
-        #[cfg(feature = "hrtf")]
-        if let (Some(f), Some(source)) = (&mut filter, field) {
-            f.aim(source.direction);
-        }
+        let mut filter = self.binaural.as_mut().and_then(|f| {
+            if let Some(source) = field.filter(|_| f.bank.rate == bus.rate) {
+                f.aim(source.direction);
+                Some(f)
+            } else {
+                // Clear once on bypass, before the native stereo fast path.
+                if f.direction.is_some() {
+                    f.reset();
+                }
+                None
+            }
+        });
         #[cfg(feature = "spatial")]
-        let (target, step) = field.map_or(([volume; 2], step), |source| {
+        let (target, ticks) = field.map_or(([volume; 2], ticks), |source| {
             let gain = volume * source.attenuation;
             let pan = source.pan;
             #[cfg(feature = "hrtf")]
             let pan = if filter.is_some() { [1.; 2] } else { pan };
-            (pan.map(|p| gain * p), step * f64::from(source.doppler))
+            (pan.map(|p| gain * p), ticks * f64::from(source.doppler))
         });
         #[cfg(not(feature = "spatial"))]
         let target = [volume; 2];
+        let rate = f64::from(bus.rate);
+        let step = ticks / rate;
         if !step.is_finite() || step <= 0. || !self.cursor.is_finite() || self.cursor < 0. {
             return;
         }
-        let (start, initial) = self
-            .previous
-            .replace((target, step))
-            .unwrap_or((target, step));
+        if let Some(previous) = self.previous.replace((target, step)) {
+            self.ramps.retarget(previous, target, step);
+        }
         let len = samples.len() as f64;
         #[cfg(feature = "spatial")]
         let stereo = field.is_none();
@@ -150,7 +203,12 @@ impl Voice {
         let stereo = true;
         // Preserve original stereo and bypass resampling at native rate. Split
         // at every wrap, including loops shorter than a single device buffer.
-        if stereo && step == 1. && initial == 1. && start == target && self.cursor.fract() == 0. {
+        if stereo
+            && step == 1.
+            && self.ramps.step_left == 0
+            && self.ramps.gain_left == 0
+            && self.cursor.fract() == 0.
+        {
             let mut remaining = output;
             while !remaining.is_empty() {
                 if self.cursor >= len {
@@ -166,34 +224,52 @@ impl Voice {
                 self.cursor += n as f64;
                 remaining = &mut remaining[n..];
             }
+            if self.looping && self.cursor == len {
+                self.cursor = 0.;
+            }
+            self.phase_ticks = self.cursor * rate;
             self.playing = self.looping || self.cursor < len;
             return;
         }
         let mut scratch;
-        let phases = if initial == step && step != 1. && output.len() >= resample::PHASES {
+        let phases = if self.ramps.step_left == 0 && step != 1. && output.len() >= resample::PHASES
+        {
             scratch = [[0.; resample::TAPS]; resample::PHASES + 1];
             Some(bus.sinc.prepare(step, &mut scratch))
         } else {
             None
         };
-        let ramp = output.len().min(128) as f64;
-        for (i, dst) in output.iter_mut().enumerate() {
-            let t = ((i + 1) as f64 / ramp).min(1.);
-            let increment = initial + (step - initial) * t;
-            if self.looping && self.cursor >= len {
-                self.cursor %= len;
-            }
-            let active = self.cursor < len;
+        // Preserve the numerator across callbacks. Only rebase it on an
+        // external seek or rate change, not after rounding cursor to f64.
+        let period = len * rate;
+        let mut phase = self.phase_ticks;
+        if phase / rate != self.cursor {
+            phase = self.cursor * rate;
+        }
+        if self.looping && phase >= period {
+            phase %= period;
+        }
+        for dst in output {
+            self.ramps.step_left = self.ramps.step_left.saturating_sub(1);
+            let increment = self.ramps.step(step);
+            let active = phase < period;
             let frame = if active {
+                let pos = phase / rate;
                 let sample = if let Some(table) = phases {
-                    resample::Sinc::sample_prepared(table, samples, self.cursor, self.looping)
-                } else if increment == 1. && self.cursor.fract() == 0. {
-                    samples[self.cursor as usize]
+                    resample::Sinc::sample_prepared(table, samples, pos, self.looping)
+                } else if increment == 1. && pos.fract() == 0. {
+                    samples[pos as usize]
                 } else {
-                    bus.sinc
-                        .sample(samples, self.cursor, increment, self.looping)
+                    bus.sinc.sample(samples, pos, increment, self.looping)
                 };
-                self.cursor += increment;
+                phase += if self.ramps.step_left == 0 {
+                    ticks
+                } else {
+                    increment * rate
+                };
+                if self.looping && phase >= period {
+                    phase %= period;
+                }
                 sample
             } else {
                 [0.; 2]
@@ -207,7 +283,8 @@ impl Voice {
             #[cfg(feature = "hrtf")]
             let frame = if let Some(f) = &mut filter {
                 if active {
-                    f.tail = f.bank.taps;
+                    // Tap zero contributes to this very frame.
+                    f.tail = f.bank.taps - 1;
                 } else if f.tail > 0 {
                     f.tail -= 1;
                 }
@@ -215,11 +292,12 @@ impl Voice {
             } else {
                 frame
             };
+            self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+            let gain = self.ramps.gain(target);
             for channel in 0..2 {
-                let gain = start[channel] + (target[channel] - start[channel]) * t as f32;
-                dst[channel] += frame[channel] * gain;
+                dst[channel] += frame[channel] * gain[channel];
             }
-            if !self.looping && self.cursor >= len {
+            if !self.looping && phase >= period {
                 #[cfg(feature = "hrtf")]
                 if filter.as_ref().is_some_and(|f| f.tail > 0) {
                     continue;
@@ -228,6 +306,8 @@ impl Voice {
                 break;
             }
         }
+        self.phase_ticks = phase;
+        self.cursor = phase / rate;
     }
 }
 

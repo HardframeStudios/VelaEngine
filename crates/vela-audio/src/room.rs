@@ -199,7 +199,9 @@ impl Room {
             self.previous[link.b] -= link.gain_b * delta;
         }
         if let Some(i) = self.index(source) {
-            self.previous[i] += drive;
+            // The source shares the stencil's 1 / (1 + loss) factor.
+            // Without it, exchanging a boundary source and a free mic changes gain.
+            self.previous[i] += drive * (self.neighbor[i] / (COURANT * COURANT));
         }
         std::mem::swap(&mut self.pressure, &mut self.previous);
     }

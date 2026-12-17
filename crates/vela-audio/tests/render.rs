@@ -103,6 +103,77 @@ fn loop_finish_and_restart() {
     mix.render(&mut out);
     assert_eq!(out, [[1.25, 0.25], [0., 1.], [1., 0.]]);
 }
+
+#[test]
+fn automation_follows_frames_not_callbacks() {
+    let signal: [_; 1024] = std::array::from_fn(|i| [1., (i as f32 * 0.2).sin()]);
+    let clip = Clip::new(48000, signal);
+    let render = |size: usize, retarget: bool| {
+        let mut mix = Mixer::new(48000, 1);
+        mix.voices.push(Voice::new(clip.clone()));
+        mix.render(&mut [[0.; 2]]);
+        mix.voices[0].gain = 0.;
+        mix.voices[0].pitch = 1.375;
+        let mut out = [[0.; 2]; 256];
+        let split = if retarget { 53 } else { out.len() };
+        for block in out[..split].chunks_mut(size) {
+            mix.render(block);
+        }
+        if retarget {
+            mix.voices[0].gain = 1.;
+            for block in out[split..].chunks_mut(size) {
+                mix.render(block);
+            }
+        }
+        (out, mix.voices[0].cursor)
+    };
+    for retarget in [false, true] {
+        let expected = render(256, retarget);
+        for size in [128, 64, 17, 1] {
+            assert_eq!(render(size, retarget), expected);
+        }
+        let (out, cursor) = expected;
+        assert_eq!(cursor, 1. + 256. + 0.375 * (64.5 + 128.));
+        if retarget {
+            let last = 1. - 53. / 128.;
+            assert!((out[53][0] - (last + (1. - last) / 128.)).abs() < 1e-6);
+        } else {
+            assert!((out[63][0] - 0.5).abs() < 1e-6);
+            assert_eq!(out[127], [0.; 2]);
+        }
+    }
+}
+
+#[test]
+fn rational_phase_ends_and_wraps_on_the_exact_frame() {
+    for n in [147, 441, 4410, 44100] {
+        let clip = Clip::mono(44100, &vec![1.; n]);
+        let mut mix = Mixer::new(48000, 1);
+        mix.voices.push(Voice::new(clip));
+        let mut body = vec![[0.; 2]; n / 147 * 160 - 1];
+        for block in body.chunks_mut(113) {
+            mix.render(block);
+        }
+        assert!(mix.voices[0].playing);
+        let mut last = [[0.; 2]];
+        mix.render(&mut last);
+        assert!(!mix.voices[0].playing);
+        assert_eq!(mix.voices[0].cursor, n as f64);
+        assert!(last[0][0] > 0.);
+    }
+    let mut mix = Mixer::new(48000, 1);
+    let wave: [_; 441] = std::array::from_fn(|i| (i as f32 * 0.13).sin());
+    mix.voices
+        .push(Voice::new(Clip::mono(44100, &wave)).repeat());
+    let mut loops = [[0.; 2]; 1440];
+    for block in loops.chunks_mut(37) {
+        mix.render(block);
+    }
+    assert_eq!(mix.voices[0].cursor, 0.);
+    assert_eq!(loops[..480], loops[480..960]);
+    assert_eq!(loops[..480], loops[960..]);
+}
+
 #[cfg(feature = "spatial")]
 #[test]
 fn listener_orientation_falloff_and_relative_speed() {
@@ -152,10 +223,12 @@ fn measured_ear_delay_mirrors_and_tail_survives_blocks() {
         voice.binaural = Some(Binaural::new(bank.clone()));
         mix.voices.clear();
         mix.voices.push(voice);
-        let mut output = [[0.; 2]; 161];
-        for block in output.chunks_mut(13) {
+        let mut output = [[0.; 2]; 128];
+        for block in output[..127].chunks_mut(13) {
             mix.render(block);
         }
+        assert!(mix.voices[0].playing);
+        mix.render(&mut output[127..]);
         assert!(!mix.voices[0].playing);
         output
     };
@@ -167,4 +240,34 @@ fn measured_ear_delay_mirrors_and_tail_survives_blocks() {
     }
     let arrival = |ear: usize| right.iter().position(|x| x[ear].abs() > 0.01);
     assert!(arrival(0).is_some() && arrival(1).is_some() && arrival(1) < arrival(0));
+}
+
+#[cfg(feature = "hrtf")]
+#[test]
+fn binaural_bypass_discards_frozen_impulse() {
+    use glam::Vec3;
+    use vela_audio::hrtf::{Bank, Binaural};
+    let mut mix = Mixer::new(44100, 1);
+    let mut input = [0.; 512];
+    input[0] = 1.;
+    let mut voice = Voice::new(Clip::mono(44100, &input)).at(Vec3::X);
+    voice.binaural = Some(Binaural::new(Bank::measured(44100, mix.bus.sinc)));
+    mix.voices.push(voice);
+    for remove_emitter in [true, false] {
+        mix.voices[0].restart();
+        mix.render(&mut [[0.; 2]]);
+        let emitter = mix.voices[0].emitter;
+        if remove_emitter {
+            mix.voices[0].emitter = None;
+        } else {
+            mix.bus.rate = 48000;
+        }
+        mix.render(&mut [[0.; 2]; 256]);
+        mix.bus.rate = 44100;
+        mix.voices[0].emitter = emitter;
+        let mut output = [[0.; 2]; 128];
+        mix.render(&mut output);
+        assert!(mix.voices[0].playing);
+        assert_eq!(output, [[0.; 2]; 128]);
+    }
 }

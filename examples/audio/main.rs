@@ -220,20 +220,23 @@ fn main() -> Result<()> {
             }
             "--walls" => {
                 let name = args.next().context("expected wall preset")?;
-                match name.as_str() {
-                    "mixed" => walls.paint_all(None),
-                    "classic" => {
-                        walls.paint_all(Some(0));
-                        walls.brush = 0;
-                        walls.transmit = false;
-                    }
+                let preset = match name.as_str() {
+                    "mixed" => Walls::default(),
+                    "classic" => Walls::classic(),
                     _ => {
                         let id = materials::PRESETS.iter().position(|m| m.name.eq_ignore_ascii_case(&name))
                             .context("expected mixed, classic, concrete, brick, glass, plywood, curtain or felt")?;
-                        walls.paint_all(Some(id));
-                        walls.brush = id;
+                        let mut preset = Walls::default();
+                        preset.paint_all(Some(id));
+                        preset.brush = id;
+                        preset
                     }
-                }
+                };
+                walls = Walls {
+                    hz: walls.hz,
+                    absorb: walls.absorb,
+                    ..preset
+                };
             }
             "--save" => save = true,
             "--output" => output = Some(args.next().context("expected PPM path")?),

@@ -132,9 +132,17 @@ impl Skin {
             inverse_bind,
         })
     }
+    #[inline]
     pub fn invertible(m: Mat4) -> bool {
-        let det = m.determinant();
-        det.is_finite() && det != 0. && m.is_finite()
+        // For affine binds the determinant only depends on the linear part.
+        // Check translation separately; it can be invalid even at unit scale.
+        if m.row(3) == Vec4::W {
+            let det = Mat3::from_mat4(m).determinant();
+            det.is_finite() && det != 0. && m.w_axis.is_finite()
+        } else {
+            let det = m.determinant();
+            det.is_finite() && det != 0. && m.is_finite()
+        }
     }
 }
 #[cfg(feature = "skinning")]
@@ -166,27 +174,34 @@ impl BonePalette {
             self.previous.copy_from_slice(&self.current);
             return Ok(());
         };
-        if skin.joints.len() != self.current.len()
-            || skin.inverse_bind.len() != self.current.len()
-            || skin.joints.iter().any(|&j| j as usize >= pose.world.len())
+        if skin.joints.len() != self.current.len() || skin.inverse_bind.len() != self.current.len()
         {
             return Err(AnimationError::Skin);
         }
-        if !Skin::invertible(mesh_world) {
+        // Already in mesh space for rigs sharing the actor's origin.
+        let inv = if mesh_world == Mat4::IDENTITY {
+            None
+        } else if Skin::invertible(mesh_world) {
+            Some(mesh_world.inverse())
+        } else {
             return Err(AnimationError::Transform);
-        }
-        let inv = mesh_world.inverse();
+        };
         for ((dst, &j), &bind) in self
             .staging
             .iter_mut()
             .zip(&skin.joints)
             .zip(&skin.inverse_bind)
         {
+            let &world = pose.world.get(j as usize).ok_or(AnimationError::Skin)?;
             if !Skin::invertible(bind) {
                 return Err(AnimationError::Transform);
             }
-            let bone = inv * pose.world[j as usize] * bind;
-            if !bone.is_finite() {
+            let bone = inv.map_or(world, |m| m * world) * bind;
+            let finite = bone.x_axis.is_finite_mask()
+                & bone.y_axis.is_finite_mask()
+                & bone.z_axis.is_finite_mask()
+                & bone.w_axis.is_finite_mask();
+            if !finite.all() {
                 return Err(AnimationError::Transform);
             }
             *dst = bone;

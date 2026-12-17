@@ -16,6 +16,8 @@ fn invalid_binds_do_not_publish_partial_palettes() -> Result<()> {
     for invalid in [
         Mat4::NAN,
         Mat4::ZERO,
+        Mat4::from_scale(Vec3::new(1., f32::NAN, 1.)),
+        Mat4::from_scale(Vec3::new(0., 1., 1.)),
         Mat4::from_translation(Vec3::splat(f32::INFINITY)),
     ] {
         assert!(Skin::bind(&pose, vec![0], invalid).is_err());

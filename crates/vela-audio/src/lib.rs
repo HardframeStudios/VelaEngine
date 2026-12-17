@@ -82,6 +82,29 @@ impl Ramps {
         target + (self.step_from - target) * t
     }
 
+    /// Keep steady voices off the countdown and interpolation paths.
+    #[inline]
+    pub fn advance(
+        &mut self,
+        target: Frame,
+        step: f64,
+        ticks: f64,
+        rate: f64,
+    ) -> (Frame, f64, f64) {
+        if self.gain_left | self.step_left == 0 {
+            return (target, step, ticks);
+        }
+        self.gain_left = self.gain_left.saturating_sub(1);
+        self.step_left = self.step_left.saturating_sub(1);
+        let gain = self.gain(target);
+        if self.step_left == 0 {
+            (gain, step, ticks)
+        } else {
+            let increment = self.step(step);
+            (gain, increment, increment * rate)
+        }
+    }
+
     pub fn retarget(&mut self, (gain, step): (Frame, f64), target: Frame, next: f64) {
         if gain != target {
             self.gain_from = self.gain(gain);
@@ -250,8 +273,7 @@ impl Voice {
             phase %= period;
         }
         for dst in output {
-            self.ramps.step_left = self.ramps.step_left.saturating_sub(1);
-            let increment = self.ramps.step(step);
+            let (gain, increment, delta) = self.ramps.advance(target, step, ticks, rate);
             let active = phase < period;
             let frame = if active {
                 let pos = phase / rate;
@@ -262,11 +284,7 @@ impl Voice {
                 } else {
                     bus.sinc.sample(samples, pos, increment, self.looping)
                 };
-                phase += if self.ramps.step_left == 0 {
-                    ticks
-                } else {
-                    increment * rate
-                };
+                phase += delta;
                 if self.looping && phase >= period {
                     phase %= period;
                 }
@@ -292,8 +310,6 @@ impl Voice {
             } else {
                 frame
             };
-            self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
-            let gain = self.ramps.gain(target);
             for channel in 0..2 {
                 dst[channel] += frame[channel] * gain[channel];
             }

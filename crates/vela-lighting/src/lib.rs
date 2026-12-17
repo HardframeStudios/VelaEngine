@@ -273,6 +273,10 @@ impl CameraSliceInput {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimings {
     pub sample_seq: u64,
+    /// Union of measured scene passes; excludes gaps and the post composite.
+    pub active_ms: Option<f64>,
+    /// First scene start through last scene end, including scheduler gaps.
+    pub elapsed_ms: Option<f64>,
     pub shadows_ms: Option<f64>,
     pub occlusion_early_ms: Option<f64>,
     pub prepass_ms: Option<f64>,
@@ -323,8 +327,13 @@ impl PassTimings {
         any.then_some(sum)
     }
 
-    /// Sum of all active pass timings measured in the most recent resolved GPU sample.
+    /// Measured time covered by scene passes, counting overlapping work once.
     pub fn total_ms(&self) -> Option<f64> {
+        self.active_ms.or_else(|| self.pass_sum_ms())
+    }
+
+    /// Sum of individual pass durations. Can exceed elapsed time on tile GPUs.
+    pub fn pass_sum_ms(&self) -> Option<f64> {
         let slots = [
             self.shadows_ms,
             self.occlusion_early_ms,

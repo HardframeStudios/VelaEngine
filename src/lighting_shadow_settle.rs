@@ -29,6 +29,9 @@ macro_rules! lighting_shadow_settle_methods {
         /// remain as a ghost. Stationary casters are baked only while a page is
         /// already rebuilding; this never invalidates a page just to capture them.
         pub fn sync_settled_shadows(&mut self, table: &InstanceTable) -> bool {
+            if !table.instanced_meta.is_empty() {
+                self.drop_settled_shadows();
+            }
             let rows = table.len();
             let words = rows.div_ceil(64);
             if self.dirty_caster_bits.len() != words {
@@ -45,7 +48,7 @@ macro_rules! lighting_shadow_settle_methods {
             }
             let mut changed = false;
             if table.incremental_move_sync {
-                for page in &mut self.settled_pages {
+                for (cascade, page) in self.settled_pages.iter_mut().enumerate() {
                     for &row in &table.dirty {
                         let row = row as usize;
                         let Some(bits) = page.get_mut(row >> 6) else {
@@ -54,6 +57,11 @@ macro_rules! lighting_shadow_settle_methods {
                         let bit = 1u64 << (row & 63);
                         if (*bits & bit) != 0 {
                             *bits &= !bit;
+                            // Do not invalidate unrelated static layers for a moving row.
+                            #[cfg(feature = "shadow-cache")]
+                            { self.shadow_cache.entries[cascade].static_valid = false; }
+                            #[cfg(not(feature = "shadow-cache"))]
+                            let _ = cascade;
                             changed = true;
                         }
                     }

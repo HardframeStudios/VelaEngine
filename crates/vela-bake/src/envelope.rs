@@ -1,6 +1,7 @@
 //! Offline only. Bound the decoded curves, not a fixed-rate sampling of them.
-use super::{AnimationAsset, AnimationTrack, Channel, Quat, Result, Vec3, ensure};
+use super::{AnimationAsset, AnimationTrack, Channel, Result, Vec3, ensure};
 use vela::glam::Mat3;
+use vela::prelude::Quat;
 
 #[derive(Clone, Copy)]
 pub struct Interval {

@@ -105,7 +105,7 @@ pub fn cloud_compute_contract() -> ShaderContract {
 
 /// Contract for `src/shaders/cloud_render.glsl` (QAVR v3 macro, micro, and orbital passes).
 pub fn cloud_render_contract() -> ShaderContract {
-    ShaderContract::new("cloud_render")
+    let contract = ShaderContract::new("cloud_render")
         .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(304))
         .storage_ro(0, 1, "macro_spheres", StageMask::VERTEX_FRAGMENT, Some(32))
         .storage_ro(0, 2, "micro_vis", StageMask::FRAGMENT, Some(4))
@@ -121,7 +121,12 @@ pub fn cloud_render_contract() -> ShaderContract {
         .vertex_entry("micro_vs")
         .fragment_entry("micro_fs")
         .vertex_entry("orbital_vs")
-        .fragment_entry("orbital_fs")
+        .fragment_entry("orbital_fs");
+    #[cfg(feature = "post")]
+    let contract = contract
+        .fragment_entry("macro_motion_fs")
+        .fragment_entry("micro_motion_fs");
+    contract
 }
 
 /// Contract for `src/shaders/hud.glsl` (instanced 8x8 bitmap glyph overlay, zero resource bindings).

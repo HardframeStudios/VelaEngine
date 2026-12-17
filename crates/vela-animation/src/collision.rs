@@ -37,9 +37,20 @@ impl Aabb {
     /// Cast the center through the Minkowski-expanded obstacle. Tangent and
     /// separating motion at an existing contact do not block movement.
     pub fn sweep(self, obstacle: Self, displacement: Vec3) -> Option<SweepHit> {
+        if !displacement.is_finite() {
+            return None;
+        }
         let offset = self.center - obstacle.center;
         let extent = self.half + obstacle.half;
         if let Some(contact) = self.contact(obstacle).filter(|c| c.depth > 0.) {
+            // An impact can round just inside the wall. If even applying
+            // the full correction cannot move this coordinate by one ULP,
+            // only further motion into the obstacle should be blocked.
+            if displacement.dot(contact.normal) >= 0.
+                && self.center + contact.normal * contact.depth == self.center
+            {
+                return None;
+            }
             return Some(SweepHit {
                 fraction: 0.,
                 contact,
@@ -66,16 +77,24 @@ impl Aabb {
             }
             exit = exit.min(a.max(b));
         }
-        ((0. ..=1.).contains(&enter) && enter < exit).then_some(SweepHit {
-            fraction: enter,
-            contact: Contact { normal, depth: 0. },
-        })
+        ((0. ..=1.).contains(&enter)
+            && (enter < exit || (enter == exit && extent.dot(normal.abs()) == 0.)))
+            .then_some(SweepHit {
+                fraction: enter,
+                contact: Contact { normal, depth: 0. },
+            })
     }
 
     /// Move to the earliest impact and slide along the remaining free axes.
     /// Bounded iterations also handle shallow spawn overlaps. Not a solver
     /// for contradictory constraints (e.g. spawning inside a solid wall).
     pub fn move_and_slide(&mut self, obstacles: &[Self], mut delta: Vec3) -> Movement {
+        if !delta.is_finite() {
+            return Movement {
+                displacement: Vec3::ZERO,
+                normals: Vec3::ZERO,
+            };
+        }
         let start = self.center;
         let mut normals = Vec3::ZERO;
         for _ in 0..6 {

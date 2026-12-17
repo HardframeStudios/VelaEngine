@@ -120,8 +120,71 @@ impl<'a> Preprocessor<'a> {
         }
         self.active_stack.push(key.to_string());
 
+        // Naga evaluates macro conditions per entry. Only fold literal false
+        // branches here, so disabled includes never touch the filesystem.
+        let mut disabled = 0usize;
+        let mut block_comment = false;
+        let mut code = String::with_capacity(128);
         for line in src.lines() {
-            let trimmed = line.trim();
+            code.clear();
+            let mut tail = line;
+            while !tail.is_empty() {
+                if block_comment {
+                    let Some((_, rest)) = tail.split_once("*/") else {
+                        break;
+                    };
+                    block_comment = false;
+                    tail = rest;
+                } else if let Some(i) = tail.find(['/', '"']) {
+                    code.push_str(&tail[..i]);
+                    tail = &tail[i..];
+                    if tail.starts_with("//") {
+                        break;
+                    }
+                    if let Some(rest) = tail.strip_prefix("/*") {
+                        block_comment = true;
+                        code.push(' ');
+                        tail = rest;
+                    } else {
+                        let end = if let Some(quoted) = tail.strip_prefix('"') {
+                            quoted.find('"').map_or(tail.len(), |n| n + 2)
+                        } else {
+                            1
+                        };
+                        code.push_str(&tail[..end]);
+                        tail = &tail[end..];
+                    }
+                } else {
+                    code.push_str(tail);
+                    break;
+                }
+            }
+            let trimmed = code.trim();
+            let directive = trimmed.strip_prefix('#').map_or("", str::trim_start);
+            if disabled != 0 {
+                if directive.starts_with("if") {
+                    disabled += 1;
+                } else if directive.starts_with("endif") {
+                    disabled -= 1;
+                } else if disabled == 1 && (directive == "else" || directive.starts_with("elif")) {
+                    disabled = usize::from(
+                        directive
+                            .strip_prefix("elif")
+                            .is_some_and(|e| e.trim() == "0"),
+                    );
+                }
+                if disabled != 0
+                    && (directive.starts_with("include") || directive.starts_with("pragma"))
+                {
+                    self.output.push('\n');
+                    continue;
+                }
+            } else if directive
+                .strip_prefix("if")
+                .is_some_and(|e| e.trim() == "0")
+            {
+                disabled = 1;
+            }
             if trimmed == "#pragma once" {
                 self.once_guards.insert(key.to_string());
                 continue;
@@ -138,7 +201,7 @@ impl<'a> Preprocessor<'a> {
                 self.expand_include(inc, base_dir)?;
                 continue;
             }
-            self.output.push_str(line);
+            self.output.push_str(&code);
             self.output.push('\n');
         }
 
@@ -154,7 +217,11 @@ impl<'a> Preprocessor<'a> {
         match self.source {
             IncludeSource::FileSystem => {
                 let dir = base_dir.unwrap_or_else(|| Path::new("."));
-                let path = dir.join(target);
+                let requested = dir.join(target);
+                let path = requested.canonicalize().map_err(|err| ShaderError::Io {
+                    path: requested.display().to_string(),
+                    message: err.to_string(),
+                })?;
                 let canonical_key = path.to_string_lossy().into_owned();
                 if self.once_guards.contains(&canonical_key) {
                     return Ok(());
@@ -188,13 +255,17 @@ pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
 /// Preprocess a GLSL file on disk, expanding `#include "..."` directives recursively.
 pub fn preprocess_file(path: impl AsRef<Path>) -> Result<PreprocessedGlsl, ShaderError> {
     let path = path.as_ref();
+    let path = path.canonicalize().map_err(|err| ShaderError::Io {
+        path: path.display().to_string(),
+        message: err.to_string(),
+    })?;
     let key = path.to_string_lossy().into_owned();
-    let raw = std::fs::read_to_string(path).map_err(|err| ShaderError::Io {
+    let raw = std::fs::read_to_string(&path).map_err(|err| ShaderError::Io {
         path: key.clone(),
         message: err.to_string(),
     })?;
     let mut pp = Preprocessor::new(IncludeSource::FileSystem, raw.len() + 2048);
-    pp.included_files.push(path.to_path_buf());
+    pp.included_files.push(path.clone());
     pp.process_str(&key, path.parent(), &raw)?;
     if !pp.version_emitted {
         let mut with_ver = String::with_capacity(pp.output.len() + 16);
@@ -290,7 +361,15 @@ pub fn compile_preprocessed(
                 .parse(&opts, &source)
                 .map_err(|errors| ShaderError::GlslParse {
                     entry: ep_spec.name.to_string(),
-                    errors: errors.emit_to_string(&source),
+                    errors: if pp.included_files.is_empty() {
+                        errors.emit_to_string(&source)
+                    } else {
+                        format!(
+                            "expanded from {:?}:\n{}",
+                            pp.included_files,
+                            errors.emit_to_string(&source)
+                        )
+                    },
                 })?;
 
         if module.entry_points.is_empty() {

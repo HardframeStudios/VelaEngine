@@ -204,11 +204,17 @@ void main() {
         cell_headers[cell] = uvec2(0u);
         return;
     }
+    // Respect the requested brightest-N limit; only global pool exhaustion
+    // requires the conservative fallback below.
     uint needed = min(count, g.counts.y);
     uint start = atomicAdd(allocator[0], needed);
     uint size = min(needed, g.counts.z - min(start, g.counts.z));
     if (size < needed) {
         atomicAdd(allocator[1], 1u);
+        // The pool is a performance budget, not a visibility limit. A
+        // saturated cell can still evaluate the lights' exact falloffs.
+        cell_headers[cell] = uvec2(g.counts.x, 0xffffffffu);
+        return;
     }
     cell_headers[cell] = uvec2(size, start);
     if (size == 0u) {

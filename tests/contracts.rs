@@ -527,11 +527,17 @@ fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
     scene.transform_mut(ids[6])?.scale = Vec3::new(1., 0., 1.);
     scene.transform_mut(ids[7])?.position.x = f32::NAN;
     assert_eq!(check(&mut scene, "singular and NaN")?, (2, 1));
-    // Two syncs between extractions lose the first dirty set: rebuild.
+    // Retain both dirty sets across multiple syncs between extractions.
     scene.transform_mut(ids[8])?.position = Vec3::ZERO;
     scene.update_world();
     scene.transform_mut(ids[9])?.position = Vec3::X;
-    assert_eq!(check(&mut scene, "skipped sync")?, (300, 2));
+    assert_eq!(check(&mut scene, "skipped sync")?, (2, 1));
+    // Older than the retained ring: fall back to a full refresh.
+    for step in 0..5 {
+        scene.transform_mut(ids[8])?.position.x = step as f32;
+        scene.update_world();
+    }
+    assert_eq!(check(&mut scene, "expired sync history")?, (300, 2));
     // An edited mesh refreshes its row; with a moved node in the same frame both are written.
     scene
         .get_mut::<Mesh>(ids[10])

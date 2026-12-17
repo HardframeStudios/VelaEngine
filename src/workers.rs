@@ -9,17 +9,24 @@ use std::{
     cell::Cell,
     num::NonZeroUsize,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 /// Cached hardware logical CPU count (at least 1).
-pub static CPU_COUNT: OnceLock<usize> = OnceLock::new();
+pub static CPU_COUNT: LazyLock<usize> =
+    LazyLock::new(|| thread::available_parallelism().map_or(1, NonZeroUsize::get));
 
 /// Lazily initialized global persistent worker pool.
-pub static GLOBAL_POOL: OnceLock<WorkerPool> = OnceLock::new();
+pub static GLOBAL_POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+    let helpers = cpu_count().saturating_sub(1);
+    WorkerPool::new(helpers.max(usize::from(cfg!(all(
+        feature = "async-asset",
+        not(target_arch = "wasm32")
+    )))))
+});
 
 thread_local! {
     /// Set on pool helper threads so nested calls run inline and never deadlock.
@@ -29,7 +36,7 @@ thread_local! {
 /// Return the cached logical CPU count (`>= 1`), querying the OS at most once.
 #[inline]
 pub fn cpu_count() -> usize {
-    *CPU_COUNT.get_or_init(|| thread::available_parallelism().map_or(1, NonZeroUsize::get))
+    *CPU_COUNT
 }
 
 /// Calls of [`admit`] still to refuse, and the length of the current refusal run.
@@ -61,7 +68,7 @@ pub fn note_helpers(helped: bool) {
     let backoff = if helped {
         0
     } else {
-        (ADMIT_BACKOFF.load(Ordering::Relaxed) * 2).clamp(1, MAX_BACKOFF)
+        (ADMIT_BACKOFF.load(Ordering::Relaxed).saturating_mul(2)).clamp(1, MAX_BACKOFF)
     };
     ADMIT_BACKOFF.store(backoff, Ordering::Relaxed);
     ADMIT_SKIP.store(backoff, Ordering::Relaxed);
@@ -93,10 +100,13 @@ unsafe impl Send for PoolJob {}
 
 /// Mutable synchronization state shared between the caller and helper threads.
 pub struct PoolState {
+    pub shutdown: bool,
+    #[cfg(feature = "async-asset")]
+    pub background_active: usize,
     #[cfg(feature = "async-asset")]
     pub background: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "async-asset")]
-    pub next_wakeup: usize,
+    pub sleeping: Vec<bool>,
     pub job: PoolJob,
     pub panic_payload: Option<Box<dyn Any + Send + 'static>>,
 }
@@ -110,22 +120,43 @@ pub struct PoolShared {
     pub cvar_done: Condvar,
 }
 
-/// Persistent worker pool reusing `cpu_count() - 1` sleeping OS threads.
+pub type RunJob = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync;
+#[cfg(feature = "async-asset")]
+pub type SubmitJob = dyn Fn(Box<dyn FnOnce() + Send>) -> bool + Send + Sync;
+
+/// Only expose operations on the live pool. In particular, safe callers must
+/// never be able to replace a scoped pointer or reset its completion counter.
 pub struct WorkerPool {
     pub helper_count: usize,
-    pub busy: AtomicBool,
-    pub shared: Arc<PoolShared>,
+    pub run: Box<RunJob>,
+    #[cfg(feature = "async-asset")]
+    pub submit: Box<SubmitJob>,
+    pub shutdown: Box<dyn Fn() + Send + Sync>,
     pub handles: Vec<JoinHandle<()>>,
 }
 
-/// RAII guard ensuring `WorkerPool::busy` is released on return or unwind.
-pub struct BusyGuard<'a> {
-    pub pool: &'a WorkerPool,
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        (self.shutdown)();
+        for handle in self.handles.drain(..) {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
+pub struct BusyGuard<'a>(pub &'a AtomicBool);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.pool.busy.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A panic payload can itself panic in Drop. Do not lose a worker to it.
+pub fn discard_panic(payload: Box<dyn Any + Send>) {
+    if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(nested);
     }
 }
 
@@ -156,23 +187,44 @@ pub fn lock_state(shared: &PoolShared) -> std::sync::MutexGuard<'_, PoolState> {
 }
 
 /// Main loop executed by persistent helper thread `wid` (`1..=helper_count`).
-pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
+///
+/// # Safety
+/// Only the pool's exclusive dispatcher may install jobs or change the
+/// barrier. Each worker must have a distinct valid index in the shared pool.
+pub unsafe fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
     IS_POOL_WORKER.with(|flag| flag.set(true));
     let mut st = lock_state(&shared);
     loop {
         while st.job.next >= st.job.workers {
             #[cfg(feature = "async-asset")]
-            if let Some(task) = st.background.pop_front() {
+            if st.background_active < st.sleeping.len().div_ceil(2)
+                && let Some(task) = st.background.pop_front()
+            {
+                st.background_active += 1;
                 // Owned tasks never participate in the scoped job's barrier.
                 // Check for a new foreground job before taking another task.
                 drop(st);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                    discard_panic(payload);
+                }
                 st = lock_state(&shared);
+                st.background_active -= 1;
                 continue;
+            }
+            if st.shutdown {
+                return;
+            }
+            #[cfg(feature = "async-asset")]
+            {
+                st.sleeping[wid - 1] = true;
             }
             st = shared.cvar_start[wid - 1]
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(feature = "async-asset")]
+            {
+                st.sleeping[wid - 1] = false;
+            }
         }
         let claimed = st.job.next;
         st.job.next += 1;
@@ -187,14 +239,22 @@ pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
         }));
 
         st = lock_state(&shared);
-        if let Err(payload) = res
-            && st.panic_payload.is_none()
-        {
-            st.panic_payload = Some(payload);
-        }
+        let discarded = res.err().and_then(|payload| {
+            if st.panic_payload.is_some() {
+                Some(payload)
+            } else {
+                st.panic_payload = Some(payload);
+                None
+            }
+        });
         st.job.running -= 1;
         if st.job.running == 0 && st.job.next >= st.job.workers {
             shared.cvar_done.notify_one();
+        }
+        if let Some(payload) = discarded {
+            drop(st);
+            discard_panic(payload);
+            st = lock_state(&shared);
         }
     }
 }
@@ -204,17 +264,7 @@ impl WorkerPool {
     /// unavailable pool returns false so a frame can retry rather than wait.
     #[cfg(feature = "async-asset")]
     pub fn try_submit(&self, task: impl FnOnce() + Send + 'static) -> bool {
-        let mut state = lock_state(&self.shared);
-        if self.helper_count == 0 || state.background.len() >= Self::QUEUE_LIMIT {
-            return false;
-        }
-        state.background.push_back(Box::new(task));
-        // Rotate independently of queue depth: the previous reader can
-        // still be blocked on disk after removing its task from the queue.
-        let index = self.helper_count - 1 - state.next_wakeup;
-        state.next_wakeup = (state.next_wakeup + 1) % self.helper_count;
-        self.shared.cvar_start[index].notify_one();
-        true
+        (self.submit)(Box::new(task))
     }
 
     #[cfg(feature = "async-asset")]
@@ -223,10 +273,13 @@ impl WorkerPool {
     pub fn new(helper_count: usize) -> Self {
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
+                shutdown: false,
+                #[cfg(feature = "async-asset")]
+                background_active: 0,
                 #[cfg(feature = "async-asset")]
                 background: std::collections::VecDeque::with_capacity(Self::QUEUE_LIMIT),
                 #[cfg(feature = "async-asset")]
-                next_wakeup: 0,
+                sleeping: vec![false; helper_count],
                 job: PoolJob {
                     invoke: noop_job,
                     data: core::ptr::null(),
@@ -245,17 +298,48 @@ impl WorkerPool {
             let s = Arc::clone(&shared);
             match thread::Builder::new()
                 .name(format!("vela-worker-{wid}"))
-                .spawn(move || helper_loop(wid, s))
+                // SAFETY: only the closures below own state, with a single
+                // dispatch lock and one helper per successfully spawned ID.
+                .spawn(move || unsafe { helper_loop(wid, s) })
             {
                 Ok(h) => handles.push(h),
                 Err(_) => break,
             }
         }
         let spawned = handles.len();
+        let busy = AtomicBool::new(false);
+        let stop = Arc::clone(&shared);
+        #[cfg(feature = "async-asset")]
+        let queue = Arc::clone(&shared);
+        #[cfg(feature = "async-asset")]
+        lock_state(&queue).sleeping.truncate(spawned);
         Self {
             helper_count: spawned,
-            busy: AtomicBool::new(false),
-            shared,
+            shutdown: Box::new(move || {
+                lock_state(&stop).shutdown = true;
+                for start in &stop.cvar_start {
+                    start.notify_all();
+                }
+            }),
+            #[cfg(feature = "async-asset")]
+            submit: Box::new(move |task| {
+                let mut state = lock_state(&queue);
+                if state.shutdown || spawned == 0 || state.background.len() >= Self::QUEUE_LIMIT {
+                    return false;
+                }
+                state.background.push_back(task);
+                // Wake a helper that sleeps, the last one first: short view jobs use the
+                // first. With none asleep, the next helper to finish takes the task.
+                if let Some(index) = state.sleeping.iter().rposition(|&asleep| asleep) {
+                    state.sleeping[index] = false;
+                    queue.cvar_start[index].notify_one();
+                }
+                true
+            }),
+            // SAFETY: this closure exclusively owns the dispatcher and its lock.
+            run: Box::new(move |workers, body| unsafe {
+                dispatch(&shared, &busy, spawned, workers, body)
+            }),
             handles,
         }
     }
@@ -264,13 +348,7 @@ impl WorkerPool {
 /// Access the lazily initialized global [`WorkerPool`].
 #[inline]
 pub fn global_pool() -> &'static WorkerPool {
-    GLOBAL_POOL.get_or_init(|| {
-        let helpers = cpu_count().saturating_sub(1);
-        WorkerPool::new(helpers.max(usize::from(cfg!(all(
-            feature = "async-asset",
-            not(target_arch = "wasm32")
-        )))))
-    })
+    &GLOBAL_POOL
 }
 
 /// Execute `body(wid)` once for every `wid in 0..workers`. The caller runs
@@ -280,6 +358,9 @@ pub fn global_pool() -> &'static WorkerPool {
 /// Re-entrant or concurrent nested invocations fall back to running inline on the
 /// caller thread without deadlocking.
 pub fn parallel_workers<F: Fn(usize) + Sync>(workers: usize, body: F) {
+    if workers == 0 {
+        return;
+    }
     let workers = workers.min(cpu_count());
     if workers <= 1 {
         body(0);
@@ -289,22 +370,33 @@ pub fn parallel_workers<F: Fn(usize) + Sync>(workers: usize, body: F) {
     if IS_POOL_WORKER.with(Cell::get) {
         return inline();
     }
-    let pool = global_pool();
-    let helpers = (workers - 1).min(pool.helper_count);
+    (global_pool().run)(workers, &body);
+}
+
+/// # Safety
+/// All dispatches on `shared` must use the same exclusive `busy` flag.
+/// The shared state is accessible only to this dispatcher and its helpers.
+pub unsafe fn dispatch(
+    shared: &PoolShared,
+    busy: &AtomicBool,
+    count: usize,
+    workers: usize,
+    body: &(dyn Fn(usize) + Sync),
+) {
+    let inline = || (0..workers).for_each(body);
+    let helpers = workers.saturating_sub(1).min(count);
     if helpers == 0
-        || pool
-            .busy
+        || busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
     {
         return inline();
     }
-    let guard = BusyGuard { pool };
-    let shared = &*pool.shared;
+    let guard = BusyGuard(busy);
     {
         let mut st = lock_state(shared);
         st.job = PoolJob {
-            invoke: invoke_job::<F>,
+            invoke: invoke_job::<&(dyn Fn(usize) + Sync)>,
             data: (&raw const body).cast::<()>(),
             workers,
             next: 1,
@@ -356,6 +448,9 @@ pub fn parallel_workers<F: Fn(usize) + Sync>(workers: usize, body: F) {
     drop(guard);
 
     if let Err(payload) = caller_res {
+        if let Some(other) = worker_panic {
+            discard_panic(other);
+        }
         std::panic::resume_unwind(payload);
     }
     if let Some(payload) = worker_panic {

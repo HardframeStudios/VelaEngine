@@ -9,6 +9,11 @@ use vela::{
     prelude::*,
 };
 
+#[test]
+fn jitter_cycle_is_centered() {
+    assert!(JITTER.iter().copied().sum::<Vec2>().length() < 1e-6);
+}
+
 fn read_pixel(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Result<[u8; 4]> {
     read_bytes(device, queue, texture, [0, 0])
 }

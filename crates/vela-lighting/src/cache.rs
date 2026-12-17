@@ -22,6 +22,8 @@ pub struct CascadeCacheConfig {
     pub sun_error_texels: f32,
     /// Optional additional angular cutoff, never a substitute for projected error.
     pub sun_cos_epsilon: f32,
+    /// Tangent of the sun half-angle; infinity retains the full PCSS budget.
+    pub sun_cone: f32,
     /// Frame update cadence for movable shadow cascades starting at `far_movable_start_cascade` (`<= 1` updates every frame).
     pub far_movable_cadence: u8,
     /// First cascade index eligible for staggered far movable updates (default `2` -> cascades 2 and 3).
@@ -36,6 +38,7 @@ impl Default for CascadeCacheConfig {
             page_snap_texels: 32,
             sun_error_texels: 0.5,
             sun_cos_epsilon: 0.999995,
+            sun_cone: f32::INFINITY,
             far_movable_cadence: 2,
             far_movable_start_cascade: 2,
         }
@@ -204,8 +207,15 @@ impl ShadowCache {
                     live_back,
                 ) || camera.is_some_and(|cam| {
                     let filtered = CascadeConfig {
-                        pcf_radius_texels: cascades.filter_radius_world(csm_cfg)
-                            / entry.cached_slice.texel_size,
+                        pcf_radius_texels: cascades.filter_radius_world(csm_cfg).min(
+                            cache_cfg.sun_cone
+                                / entry
+                                    .cached_slice
+                                    .view_projection
+                                    .row(2)
+                                    .truncate()
+                                    .length(),
+                        ) / entry.cached_slice.texel_size,
                         ..*csm_cfg
                     };
                     receiver_slice_contained(cam, &filtered, &entry.cached_slice, &live, live_back)

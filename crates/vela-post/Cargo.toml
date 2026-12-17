@@ -12,7 +12,7 @@ temporal-upscaling = ["taa"]
 dynamic-resolution = ["temporal-upscaling"]
 motion-vectors = ["gpu"]
 deformation = ["gpu"]
-gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
+gpu = ["glam/f64", "dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
 
 [build-dependencies]
 vela-shader = { path = "../vela-shader", optional = true, features = ["glsl"] }

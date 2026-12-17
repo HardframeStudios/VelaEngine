@@ -130,7 +130,12 @@ impl LightingPipeline {
                     clustered: settings.clustered_shadows,
                 };
                 let previous = &self.movable_layers[i];
-                let changed = next.content.0 == 0 || next.content != previous.content;
+                let changed = next.content.0 == 0
+                    || next.content != previous.content
+                    || extracted.movable_lists[i]
+                        .batches
+                        .iter()
+                        .any(|b| b.geometry.deformable());
                 let scheduled = cadence <= 1
                     || i < start_c
                     || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);

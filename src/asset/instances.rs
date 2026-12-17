@@ -133,7 +133,7 @@ impl ResidencyManager {
         victims.clear();
         // Consume existing windows first: a burst of cold misses must not evict
         // the reads that just completed. Then queue a bounded read-ahead batch.
-        let window = self.pages.budget.min(64 << 10) & !15;
+        let window = self.pages.budget.min(super::ranges::PageCache::WINDOW) & !15;
         let mut queued = 0;
         // A sub-block CPU budget pauses reads, not already resident draws.
         let batch = if window == 0 {

@@ -151,8 +151,9 @@ impl AnimationClip {
     }
     pub fn sample_local(&self, seconds: f32, pose: &mut Pose) -> Result<()> {
         pose.reset();
+        let mut cursor = 0;
         for track in &self.tracks {
-            let v = track.sample(seconds);
+            let v = track.sample_with_cursor(seconds, &mut cursor);
             let i = track.index as usize;
             match track.channel {
                 Channel::Translation => {

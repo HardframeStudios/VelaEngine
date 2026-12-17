@@ -389,7 +389,9 @@ impl Targets {
     /// or the overlapping part of the bloom pyramid. Returns whether history survived.
     pub fn reconfigure(&mut self, device: &w::Device, topology: Topology) -> bool {
         if !self.topology.shares_history(topology) {
-            *self = Self::new(device, topology);
+            let mut replacement = Self::new(device, topology);
+            std::mem::swap(&mut replacement.meter, &mut self.meter);
+            *self = replacement;
             return false;
         }
         self.plans = Default::default();

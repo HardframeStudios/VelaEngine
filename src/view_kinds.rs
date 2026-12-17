@@ -97,6 +97,7 @@ impl super::lod::LodError for KindLevel {
 }
 
 pub struct MeshKind {
+    pub deformable: bool,
     pub key: KindKey,
     /// The base geometry, then every level by ascending error. Empty once released.
     pub levels: Box<[KindLevel]>,
@@ -155,6 +156,7 @@ impl MeshKind {
             layers: 0,
             cast_shadows: false,
             static_caster: false,
+            deformable: false,
             use_clusters: false,
         }
     }
@@ -204,7 +206,8 @@ impl MeshKinds {
             radius: mesh.radius,
             layers: mesh.layers,
             cast_shadows: mesh.cast_shadows,
-            static_caster: mesh.static_caster,
+            static_caster: mesh.static_caster && !mesh.deformable(),
+            deformable: mesh.deformable(),
             use_clusters: mesh.use_clusters,
         })
     }

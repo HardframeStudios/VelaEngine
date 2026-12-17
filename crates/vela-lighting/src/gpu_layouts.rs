@@ -1,5 +1,4 @@
 //! Shader sources, GPU uniform/draw layouts, bind-group builders, and pipeline factories.
-
 #[cfg(feature = "clustered-lights")]
 use crate::cluster::GpuLocalLight;
 #[cfg(feature = "csm")]
@@ -14,7 +13,6 @@ use crate::{CameraSliceInput, LightingSettings, SunLight};
 use glam::Vec3;
 use std::ops::Range;
 use wgpu as w;
-
 pub const FORWARD_LIT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/forward_lit.wgsl"));
 #[cfg(feature = "csm")]
 pub const SHADOW_DEPTH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/shadow_depth.wgsl"));
@@ -28,7 +26,6 @@ pub const GTAO_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/gtao.wgsl"
 pub const CONTACT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/contact_shadows.wgsl"));
 #[cfg(feature = "clustered-lights")]
 pub const LIGHT_GRID_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/light_grid.wgsl"));
-
 pub const VERTEX_STRIDE: u64 = 24;
 /// Size of one record of the instance storage buffer (`Instance` in the mesh shaders).
 pub const INSTANCE_STRIDE: u64 = 80;
@@ -36,7 +33,6 @@ pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =
     w::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
 /// Per-instance vertex stream: the row of the instance in the instance storage buffer.
 pub const ROW_ATTRIBUTES: [w::VertexAttribute; 1] = w::vertex_attr_array![2 => Uint32];
-
 /// One indexed instanced mesh draw out of the shared geometry buffers.
 #[derive(Clone, Debug)]
 pub struct IndexedDraw {
@@ -131,6 +127,8 @@ pub struct FrameInputs<'a> {
     pub clear_color: Vec3,
     pub width: u32,
     pub height: u32,
+    /// Ratio between jittered raster and display widths (one at native size).
+    pub texture_gradient_scale: f32,
     pub cache_hit_mask: u8,
     pub movable_cascade_mask: u8,
     pub fog_volumes: &'a [GpuFogVolume],

@@ -1,16 +1,14 @@
 //! Feature-gated bridge connecting [`vela_lighting`] Stages 1-6 to Vela's
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
-
 pub use vela_lighting::*;
+#[path = "lighting_extract.rs"]
+pub mod extract;
 #[cfg(feature = "gpu")]
 #[path = "lighting_runs.rs"]
 pub mod material_runs;
 #[cfg(feature = "advanced-lighting")]
 #[path = "lighting_materials.rs"]
 pub mod materials;
-
-#[path = "lighting_extract.rs"]
-pub mod extract;
 pub use extract::*;
 #[cfg(feature = "post")]
 #[path = "lighting_motion.rs"]
@@ -18,9 +16,6 @@ pub mod motion;
 #[cfg(all(feature = "gpu", feature = "csm"))]
 #[path = "lighting_shadows.rs"]
 pub mod shadows;
-#[cfg(all(feature = "gpu", feature = "csm"))]
-pub use shadows::*;
-
 #[cfg(feature = "gpu")]
 use crate::{
     gpu::{
@@ -31,6 +26,8 @@ use crate::{
 };
 #[cfg(feature = "gpu")]
 use glam::Vec3;
+#[cfg(all(feature = "gpu", feature = "csm"))]
+pub use shadows::*;
 
 #[cfg(feature = "gpu")]
 const _: () = assert!(
@@ -58,6 +55,8 @@ pub struct LightingPipeline {
     /// Reserve the full conservative DAG cut bound for each pass, within device limits.
     /// Useful for dense instancing where fixed scratch budgets can truncate draws.
     pub reserve_dag_leaves: bool,
+    #[cfg(feature = "temporal-upscaling")]
+    pub texture_gradient_scale: f32,
     pub color: Stream,
     #[cfg(feature = "csm")]
     pub static_streams: [Stream; csm::MAX_CASCADES],
@@ -156,7 +155,9 @@ impl LightingPipeline {
             uploaded_bytes: 0,
             renderer,
             scene_gpu,
-            reserve_dag_leaves: false,
+            reserve_dag_leaves: true,
+            #[cfg(feature = "temporal-upscaling")]
+            texture_gradient_scale: 1.,
             color: Stream::default(),
             #[cfg(feature = "csm")]
             static_streams: std::array::from_fn(|_| Stream::default()),
@@ -331,7 +332,16 @@ impl LightingPipeline {
             if self.post_camera != id
                 && let Some(post) = &mut self.post
             {
-                post.reset_history();
+                if self
+                    .post_camera
+                    .zip(id)
+                    .is_some_and(|((a, b, _), (c, d, _))| (a, b) == (c, d))
+                {
+                    // An origin shift invalidates reprojection, not exposure.
+                    post.previous = None;
+                } else {
+                    post.reset_history();
+                }
             }
             if !active {
                 self.motion.transforms.clear();
@@ -342,7 +352,11 @@ impl LightingPipeline {
         #[cfg(feature = "post")]
         let mut post_frame = None;
         #[cfg(feature = "temporal-upscaling")]
-        let [width, height] = self.scene_extent([width, height], post_active);
+        let [width, height] = {
+            let render = self.scene_extent([width, height], post_active);
+            self.texture_gradient_scale = render[0] as f32 / width.max(1) as f32;
+            render
+        };
         self.sync_shadow_cache(&mut extractor);
         #[cfg(feature = "post")]
         let mut list = list;
@@ -459,9 +473,7 @@ impl LightingPipeline {
             } else {
                 self.renderer.surface_format
             };
-            let mut cloud = crate::gpu::CloudRenderer::new(&self.renderer.device, format);
-            cloud.linear_output = linear;
-            cloud
+            crate::gpu::CloudRenderer::with_output(&self.renderer.device, format, linear)
         });
         cloud.encode(
             queue,
@@ -491,28 +503,13 @@ impl LightingPipeline {
         } else {
             target
         };
-        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("vela-lighting clouds"),
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: w::LoadOp::Load,
-                    store: w::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                view: self.renderer.depth_view(),
-                depth_ops: Some(w::Operations {
-                    load: w::LoadOp::Load,
-                    store: w::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        cloud.draw(&mut pass);
+        #[cfg(feature = "post")]
+        let visibility = cloud
+            .linear_output
+            .then_some(&self.renderer.screen.vis_view);
+        #[cfg(not(feature = "post"))]
+        let visibility = None;
+        cloud.composite(encoder, target, self.renderer.depth_view(), visibility);
     }
 
     pub fn depth_view(&self) -> &w::TextureView {
@@ -534,7 +531,7 @@ impl LightingPipeline {
         let device = self.renderer.device.clone();
         self.frame_clip = view.view_projection();
 
-        let shared = std::sync::Arc::clone(&self.scene_gpu);
+        let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
         gpu.pool.tick_streaming(&device, queue);
@@ -638,6 +635,10 @@ impl LightingPipeline {
             camera: camera_slice_from_view(view),
             sun,
             settings: eff_settings,
+            #[cfg(feature = "temporal-upscaling")]
+            texture_gradient_scale: self.texture_gradient_scale,
+            #[cfg(not(feature = "temporal-upscaling"))]
+            texture_gradient_scale: 1.,
             clear_color: extracted.volumetrics.clear_color,
             width: extent[0],
             height: extent[1],
@@ -836,7 +837,7 @@ impl LightingPipeline {
         extracted: &mut SceneLightingExtractor,
         clear: Vec3,
     ) {
-        let shared = std::sync::Arc::clone(&self.scene_gpu);
+        let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         #[cfg(not(feature = "csm"))]
         let _ = extracted;

@@ -70,7 +70,7 @@ impl RowCasterMeta {
             #[cfg(feature = "advanced-lighting")]
             material_id: mesh.material_id,
             geometry_key,
-            static_caster: mesh.static_caster,
+            static_caster: mesh.static_caster && !mesh.deformable(),
             cast_shadows: mesh.cast_shadows,
         }
     }
@@ -206,8 +206,12 @@ pub struct SceneLightingExtractor {
 include!("lighting_shadow_settle.rs");
 
 impl SceneLightingExtractor {
+    /// With every per-frame buffer reserved. `default()` is empty and does not allocate.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            volumetrics: super::volumetrics::VolumetricExtractState::new(),
+            ..Self::default()
+        }
     }
 
     /// Force static shadow cache invalidation (e.g. after bulk world rebuild).
@@ -303,6 +307,7 @@ impl SceneLightingExtractor {
                         if row != VACANT
                             && let Some(mesh) = meshes.values.get(row as usize)
                             && mesh.static_caster
+                            && !mesh.deformable()
                         {
                             hit = true;
                             break;
@@ -363,7 +368,7 @@ impl SceneLightingExtractor {
             self.row_caster_meta.reserve(meshes.values.len());
             for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
                 self.row_caster_meta.push(RowCasterMeta::from_mesh(mesh));
-                if mesh.static_caster {
+                if mesh.static_caster && !mesh.deformable() {
                     static_count += 1;
                     if !mutated
                         && let Some(node) = scene.graph.nodes.get(id.index())
@@ -459,13 +464,7 @@ impl SceneLightingExtractor {
         // A settle miss rebuilds the page so a caster that started moving cannot
         // leave its old pose behind. Dirty rows stay on the movable pass;
         // stationary rows are captured by whatever rebuild is already running.
-        let settle_miss = self.sync_settled_shadows(table);
-        let static_rev = if settle_miss {
-            self.static_revision = self.static_revision.wrapping_add(1);
-            self.static_revision
-        } else {
-            static_rev
-        };
+        self.sync_settled_shadows(table);
 
         #[cfg(feature = "shadow-cache")]
         let mut set = csm::build_cascades(cam, sun.direction, &settings.csm);
@@ -477,6 +476,7 @@ impl SceneLightingExtractor {
         #[cfg(feature = "shadow-cache")]
         let (caching_active, rebuild_static_mask) = {
             let mut cache_cfg = settings.cache;
+            cache_cfg.sun_cone = sun.angular_radius(settings.fog.sun_angular_radius).tan();
             cache_cfg.enabled &= settings.stage_enabled(STAGE_SHADOW_CACHE);
             let plan = self.shadow_cache.evaluate_view(
                 &cache_cfg,
@@ -740,7 +740,12 @@ impl SceneLightingExtractor {
                     let moving = dirty_bits
                         .get(row >> 6)
                         .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    let baked = kind.static_caster || (static_pass && row < base_rows && !moving);
+                    let baked = kind.static_caster
+                        || (static_pass
+                            && !kind.deformable
+                            && table.instanced_meta.is_empty()
+                            && row < base_rows
+                            && !moving);
                     let already = caching_active
                         && !static_pass
                         && self

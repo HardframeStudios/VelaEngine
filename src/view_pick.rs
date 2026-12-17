@@ -41,7 +41,7 @@ pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
         let b = (h[i] - p[i]) * inv;
         near = near.max(a.min(b));
         far = far.min(a.max(b));
-        if near > far {
+        if near > far * (1. + 8. * f32::EPSILON) {
             return false;
         }
     }
@@ -59,11 +59,11 @@ pub fn intersects_inv(p: Vec3, inv_d: [f32; 3], h: Vec3, far: f32) -> bool {
     let bz = (h.z - p.z) * inv_d[2];
     let near = 0.0_f32.max(ax.min(bx)).max(ay.min(by)).max(az.min(bz));
     let tmax = far.min(ax.max(bx)).min(ay.max(by)).min(az.max(bz));
-    near <= tmax
+    near <= tmax * (1. + 8. * f32::EPSILON)
 }
 
 /// 4-wide SIMD slab test of one ray `(origin, inv_d, [0, far])` against four cluster AABBs
-/// starting at `offset` in `boxes`. Caller guarantees `offset + 4 <= boxes.len()` and non-zero `d`.
+/// starting at `offset` in `boxes`. Incomplete packets return an empty mask.
 /// Returns a 4-bit mask where bit `j` is set iff box `offset + j` intersects the ray segment.
 #[inline]
 pub fn ray_boxes_x4(
@@ -73,9 +73,13 @@ pub fn ray_boxes_x4(
     boxes: simd::Boxes<'_>,
     offset: usize,
 ) -> u8 {
+    // len is the shortest of the six SoA streams. Check before pointer arithmetic.
+    if boxes.len().saturating_sub(offset) < 4 {
+        return 0;
+    }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64; caller guarantees `offset + 4 <= boxes.len()`.
+        // SAFETY: NEON is mandatory on aarch64; checked above: `offset + 4 <= boxes.len()`.
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcleq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32,
@@ -117,7 +121,7 @@ pub fn ray_boxes_x4(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is mandatory on x86_64; caller guarantees `offset + 4 <= boxes.len()`.
+        // SAFETY: SSE2 is mandatory on x86_64; checked above: `offset + 4 <= boxes.len()`.
         unsafe {
             use core::arch::x86_64::{
                 _mm_add_ps, _mm_cmple_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_ps,
@@ -157,7 +161,7 @@ pub fn ray_boxes_x4(
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // SAFETY: compiled with wasm32 `simd128`; caller guarantees `offset + 4 <= boxes.len()`.
+        // SAFETY: compiled with wasm32 `simd128`; checked above: `offset + 4 <= boxes.len()`.
         unsafe {
             use core::arch::wasm32::{
                 f32x4_add, f32x4_le, f32x4_max, f32x4_min, f32x4_mul, f32x4_splat, f32x4_sub,
@@ -247,12 +251,13 @@ pub fn pick_triangle_scalar(
     let inv_det = 1.0 / det;
     let s = o - a;
     let u = s.dot(h) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    const EDGE: f32 = 8. * f32::EPSILON;
+    if !(-EDGE..=1.0 + EDGE).contains(&u) {
         return;
     }
     let q = s.cross(e1);
     let v = d.dot(q) * inv_det;
-    if v < 0. || u + v > 1. {
+    if v < -EDGE || u + v > 1. + EDGE {
         return;
     }
     let t = e2.dot(q) * inv_det;
@@ -267,7 +272,10 @@ pub fn pick_triangle_scalar(
             triangle,
             raw_triangle,
             position: ray.world_start + t * ray.world_ray,
-            barycentric: Vec3::new(1. - u - v, u, v),
+            barycentric: {
+                let w = Vec3::new(1. - u - v, u, v).max(Vec3::ZERO);
+                w / w.element_sum()
+            },
             cloud_sphere: None,
         });
     }
@@ -676,7 +684,7 @@ impl RenderList {
                 if let Some(clusters) = clusters {
                     let boxes = clusters.boxes();
                     let src_map = clusters.source_triangles.as_deref();
-                    let n_clusters = clusters.ranges.len();
+                    let n_clusters = clusters.ranges.len().min(boxes.len());
                     let mut ci = 0usize;
                     if non_zero_dir {
                         while ci + 4 <= n_clusters {

@@ -34,6 +34,37 @@ pub fn import_profile(
     root: Option<&Path>,
     profile: vela::asset::Profile,
 ) -> Result<Bake> {
+    import_selected(
+        doc,
+        buffers,
+        root,
+        profile,
+        &vec![true; doc.materials().len()],
+    )
+}
+
+pub fn import_selected(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    profile: vela::asset::Profile,
+    selected: &[bool],
+) -> Result<Bake> {
+    ensure!(
+        selected.len() == doc.materials().len(),
+        "invalid material selection"
+    );
+    if doc.extensions_used().any(|e| e == "KHR_texture_transform") {
+        eprintln!("glTF: KHR_texture_transform is not applied; bake transforms into TEXCOORD_0");
+    }
+    if doc.samplers().any(|s| {
+        s.wrap_s() != gltf::texture::WrappingMode::Repeat
+            || s.wrap_t() != gltf::texture::WrappingMode::Repeat
+            || s.mag_filter().is_some()
+            || s.min_filter().is_some()
+    }) {
+        eprintln!("glTF: custom sampler settings are replaced by Vela's repeat sampler");
+    }
     let mut bake = Bake {
         profile,
         materials: Vec::with_capacity(doc.materials().len() + 1),
@@ -43,7 +74,10 @@ pub fn import_profile(
     };
     let mut keys: [Vec<Sources>; 4] =
         std::array::from_fn(|_| Vec::with_capacity(doc.materials().len()));
-    for m in doc.materials() {
+    for (m, &use_material) in doc.materials().zip(selected) {
+        if !use_material {
+            continue;
+        }
         let pbr = m.pbr_metallic_roughness();
         let base = pbr.base_color_texture();
         let normal = m.normal_texture();
@@ -85,8 +119,18 @@ pub fn import_profile(
             maps,
         });
     }
+    let mut used = vec![false; doc.images().len()];
+    for &Sources(a, b) in keys.iter().flatten() {
+        for id in a.into_iter().chain(b) {
+            used[id] = true;
+        }
+    }
     let mut images = Vec::with_capacity(doc.images().len());
-    for image in doc.images() {
+    for (image, needed) in doc.images().zip(used) {
+        if !needed {
+            images.push(RgbaImage::default());
+            continue;
+        }
         let data = match image.source() {
             gltf::image::Source::Uri { uri, .. } => Cow::Owned(resource(uri, root)?),
             gltf::image::Source::View { view, .. } => {
@@ -105,6 +149,15 @@ pub fn import_profile(
                 (Slot::Orm, ao, mr) => {
                     Cow::Owned(orm(ao.map(|i| &images[i]), mr.map(|i| &images[i])))
                 }
+                // Vela reconstructs +dP/dv; glTF's tangent +Y is -dP/dv
+                // with its upper-left texture origin. Convert before filtering.
+                (Slot::Normal, Some(i), _) => {
+                    let mut normal = images[i].clone();
+                    for pixel in normal.pixels_mut() {
+                        pixel[1] = 255 - pixel[1];
+                    }
+                    Cow::Owned(normal)
+                }
                 (_, Some(i), _) => Cow::Borrowed(&images[i]),
                 _ => anyhow::bail!("missing image"),
             });
@@ -113,7 +166,9 @@ pub fn import_profile(
         maps::bucket(&mut bake, slot, &layers)?;
         #[cfg(not(feature = "texture-buckets"))]
         {
-            bake.textures[slot as usize] = Some(maps::compress_profile(slot, &layers, profile)?);
+            let cutoffs = maps::alpha_masks(slot, &bake.materials, layers.len());
+            bake.textures[slot as usize] =
+                Some(maps::compress_layers(slot, &layers, profile, &cutoffs)?);
         }
     }
     Ok(bake)

@@ -136,6 +136,16 @@ impl AnimationTrack {
                 derivatives.extend([group[0], group[2]]);
             }
         }
+        // The incoming derivative at the first key and outgoing derivative
+        // at the last key never contribute to a Hermite segment.
+        if cubic {
+            let last = derivatives.len() - 1;
+            if !derivatives[0].is_finite() || !derivatives[last].is_finite() {
+                return Err(AnimationError::Track);
+            }
+            derivatives[0] = derivatives[1];
+            derivatives[last] = derivatives[last - 1];
+        }
         if !cubic && values.iter().all(|v| *v == values[0]) {
             values.truncate(1);
         }
@@ -155,7 +165,25 @@ impl AnimationTrack {
     }
     #[inline]
     pub fn sample(&self, t: f32) -> Vec4 {
-        let hi = self.times.partition_point(|&k| k <= t);
+        self.sample_with_cursor(t, &mut 0)
+    }
+
+    /// Reuse a neighbouring track's interval when it contains this exact
+    /// time. This also works with mixed timelines, step keys and seeks.
+    #[inline]
+    pub fn sample_with_cursor(&self, t: f32, cursor: &mut usize) -> Vec4 {
+        let hi = if self.times.len() == 1 {
+            0
+        } else {
+            let i = *cursor;
+            if i > self.times.len()
+                || (i > 0 && (self.times[i - 1] > t || t.is_nan()))
+                || self.times.get(i).is_some_and(|&k| k <= t)
+            {
+                *cursor = self.times.partition_point(|&k| k <= t);
+            }
+            *cursor
+        };
         let lo = hi.saturating_sub(1);
         let rotation = self.channel == Channel::Rotation;
         let value =

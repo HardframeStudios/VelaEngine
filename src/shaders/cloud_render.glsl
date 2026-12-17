@@ -80,14 +80,21 @@ void main() {
 }
 #endif
 
-#ifdef ENTRY_macro_fs
+#if defined(ENTRY_macro_fs) || defined(ENTRY_macro_motion_fs)
 layout(location = 0) flat in vec3 v_c_view;
 layout(location = 1) flat in float v_radius;
 layout(location = 2) flat in uint v_macro_idx;
 
 layout(location = 0) out vec4 o_color;
 
+#ifdef ENTRY_macro_motion_fs
+// Depth-winning cloud pixels must not inherit mesh motion from behind.
+layout(location = 1) out uvec2 o_visibility;
+#endif
 void main() {
+#ifdef ENTRY_macro_motion_fs
+    o_visibility = uvec2(0u);
+#endif
     vec2 shift = cloud_ndc_shift();
     float ndc_x = (gl_FragCoord.x / frame.viewport.x) * 2.0 - 1.0 - shift.x;
     float ndc_y = 1.0 - (gl_FragCoord.y / frame.viewport.y) * 2.0 - shift.y;
@@ -164,10 +171,17 @@ void main() {
 }
 #endif
 
-#ifdef ENTRY_micro_fs
+#if defined(ENTRY_micro_fs) || defined(ENTRY_micro_motion_fs)
 layout(location = 0) out vec4 o_color;
 
+#ifdef ENTRY_micro_motion_fs
+// Depth-winning cloud pixels must not inherit mesh motion from behind.
+layout(location = 1) out uvec2 o_visibility;
+#endif
 void main() {
+#ifdef ENTRY_micro_motion_fs
+    o_visibility = uvec2(0u);
+#endif
     uint px = uint(gl_FragCoord.x);
     uint py = uint(gl_FragCoord.y);
     if (px >= frame.config.x || py >= frame.config.y) {

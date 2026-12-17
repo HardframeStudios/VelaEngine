@@ -34,7 +34,8 @@ void main() {
     }
     barrier();
     if (id == 0u) {
-        vec2 old = texelFetch(meter_tex,ivec2(0),0).rg;
+        vec3 old = texelFetch(meter_tex,ivec2(0),0).rgb;
+        old.x += old.z;
         float gain = 1.0;
         if (f.meter.x > 0.0) {
             // Mean squared odd coordinate = (32^2-1)/3 = 341. Total weight
@@ -54,13 +55,16 @@ void main() {
             }
             float ev = 0.25*sum/(bounds.y-bounds.x)-9.0;
             gain = clamp(f.meter.x*exp2(-ev),f.meter.y,f.meter.z);
-            if (f.clock.w > 0.0) {
+            if (f.rates.w > 1.5) {
                 float rate = gain > old.x ? f.rates.x : f.rates.y;
                 float adapted = exp2(mix(log2(max(old.x,1e-5)),log2(gain),1.0-exp(-rate*f.clock.y)));
                 gain = clamp(adapted,f.meter.y,f.meter.z);
             }
         }
-        float visibility = mix(float(visible)/208.0,old.y,f.clock.w*exp(-f.rates.z*f.clock.y));
-        imageStore(meter_out,ivec2(0),vec4(gain,visibility,0.0,1.0));
+        float visibility = mix(float(visible)/208.0,old.y,max(0.0,f.rates.w-1.0)*exp(-f.rates.z*f.clock.y));
+        // Carry the rounding residual across frames. Otherwise a small
+        // adaptation step can disappear every frame in the half-float target.
+        float rounded = unpackHalf2x16(packHalf2x16(vec2(gain,0.0))).x;
+        imageStore(meter_out,ivec2(0),vec4(rounded,visibility,gain-rounded,1.0));
     }
 }

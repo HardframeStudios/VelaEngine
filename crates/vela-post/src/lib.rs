@@ -306,14 +306,14 @@ impl Default for PostFrame {
 
 /// Eight centered Halton(2,3) samples in pixel units, zero mean over a cycle.
 pub const JITTER: [Vec2; 8] = [
-    Vec2::new(1. / 32., -1. / 6.),
-    Vec2::new(-7. / 32., 1. / 6.),
-    Vec2::new(9. / 32., -7. / 18.),
-    Vec2::new(-11. / 32., -1. / 18.),
-    Vec2::new(5. / 32., 5. / 18.),
-    Vec2::new(-3. / 32., -5. / 18.),
-    Vec2::new(13. / 32., 1. / 18.),
-    Vec2::new(-13. / 32., 7. / 18.),
+    Vec2::new(7. / 128., -1. / 6.),
+    Vec2::new(-25. / 128., 1. / 6.),
+    Vec2::new(39. / 128., -7. / 18.),
+    Vec2::new(-41. / 128., -1. / 18.),
+    Vec2::new(23. / 128., 5. / 18.),
+    Vec2::new(-9. / 128., -5. / 18.),
+    Vec2::new(55. / 128., 1. / 18.),
+    Vec2::new(-49. / 128., 7. / 18.),
 ];
 
 pub fn jitter_projection(projection: Mat4, uv: Vec2) -> Mat4 {

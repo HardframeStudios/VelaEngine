@@ -162,8 +162,11 @@ impl AnimationAsset {
             let tracks = r.list(58, |r| r.track(&skeleton))?;
             Ok(Arc::new(AnimationClip::new(name, tracks)))
         })?;
-        let skins = r.list(4, |r| {
+        let skins = r.list(72, |r| {
             let count = r.count(68)?;
+            if count == 0 {
+                return Err(Archive);
+            }
             let mut joints = Vec::with_capacity(count);
             let mut inverse_bind = Vec::with_capacity(count);
             for _ in 0..count {

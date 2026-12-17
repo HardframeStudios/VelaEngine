@@ -14,7 +14,22 @@
 pub fn env_brdf_approx(nv: f32, rough: f32) -> [f32; 2] {
     let m = nv.clamp(0.001, 1.0);
     let r = rough.clamp(0.08, 1.0);
-    let x = m.sqrt();
+    let [white, raw] = directional_albedo(m, r, m.sqrt());
+    let bias = raw.clamp(0.0, white);
+    [white - bias, bias]
+}
+
+/// The same rational fit runs on CPU scalars and builds TSL expressions.
+/// Inputs are N.V, roughness (both clamped to the fit domain), and sqrt(N.V).
+pub fn directional_albedo<T>(m: T, r: T, x: T) -> [T; 2]
+where
+    T: Copy
+        + std::ops::Mul<Output = T>
+        + std::ops::Div<Output = T>
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>,
+    f32: std::ops::Mul<T, Output = T> + std::ops::Add<T, Output = T> + std::ops::Sub<T, Output = T>,
+{
     let m2 = m * m;
     let m3 = m2 * m;
     let a = r * r;
@@ -41,8 +56,7 @@ pub fn env_brdf_approx(nv: f32, rough: f32) -> [f32; 2] {
         + a2 * (m * (1.888024 + 39.70258 * m)
             + a * (0.1716111 + 20.66135 * m + 496.8107 * m3)
             + a2 * (1.734236 + m * (44.44611 + 323.1017 * m) + 2.477593 * a));
-    let bias = ((1.0 - m) * bias_num / bias_den).clamp(0.0, white);
-    [white - bias, bias]
+    [white, (1.0 - m) * bias_num / bias_den]
 }
 
 /// Approximate the fraction of specular energy above the world horizon.

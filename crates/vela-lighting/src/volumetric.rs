@@ -460,7 +460,7 @@ pub enum LocalFogShape {
 }
 
 /// Scene component representing a localized, zero-raymarch analytical fog volume (Impl 3).
-/// Attach to any [`crate::scene::Scene`] object; node scale defines the volume radius / half-extents.
+/// Attach to any `vela::scene::Scene` object; node scale defines the volume radius / half-extents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalFogVolume {
     pub shape: LocalFogShape,

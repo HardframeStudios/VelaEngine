@@ -25,6 +25,20 @@ pub fn create_cloud_pipelines(
     comp_src: &str,
     rend_src: &str,
 ) -> CloudPipelines {
+    cloud_pipelines(device, format, comp_src, rend_src, false)
+}
+
+pub fn cloud_pipelines(
+    device: &w::Device,
+    format: w::TextureFormat,
+    comp_src: &str,
+    rend_src: &str,
+    motion: bool,
+) -> CloudPipelines {
+    let motion = cfg!(feature = "post") && motion;
+    let visibility = motion.then(|| w::ColorTargetState::from(w::TextureFormat::Rg32Uint));
+    let count = 1 + usize::from(motion);
+    let opaque = [Some(format.into()), visibility];
     // SAFETY: Build-time Naga-validated `cloud_compute.glsl` and `cloud_render.glsl` matching their contracts.
     let comp_mod =
         unsafe { create_trusted_shader_module(device, Some("vela cloud compute"), comp_src) };
@@ -140,9 +154,13 @@ pub fn create_cloud_pipelines(
         },
         fragment: Some(w::FragmentState {
             module: &rend_mod,
-            entry_point: Some("macro_fs"),
+            entry_point: Some(if motion {
+                "macro_motion_fs"
+            } else {
+                "macro_fs"
+            }),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(format.into())],
+            targets: &opaque[..count],
         }),
         primitive: w::PrimitiveState {
             topology: w::PrimitiveTopology::TriangleStrip,
@@ -171,9 +189,13 @@ pub fn create_cloud_pipelines(
         },
         fragment: Some(w::FragmentState {
             module: &rend_mod,
-            entry_point: Some("micro_fs"),
+            entry_point: Some(if motion {
+                "micro_motion_fs"
+            } else {
+                "micro_fs"
+            }),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(format.into())],
+            targets: &opaque[..count],
         }),
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
@@ -201,18 +223,25 @@ pub fn create_cloud_pipelines(
             module: &rend_mod,
             entry_point: Some("orbital_fs"),
             compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(w::ColorTargetState {
-                format,
-                blend: Some(w::BlendState {
-                    color: w::BlendComponent {
-                        src_factor: w::BlendFactor::One,
-                        dst_factor: w::BlendFactor::One,
-                        operation: w::BlendOperation::Add,
-                    },
-                    alpha: w::BlendComponent::OVER,
+            targets: &[
+                Some(w::ColorTargetState {
+                    format,
+                    blend: Some(w::BlendState {
+                        color: w::BlendComponent {
+                            src_factor: w::BlendFactor::One,
+                            dst_factor: w::BlendFactor::One,
+                            operation: w::BlendOperation::Add,
+                        },
+                        alpha: w::BlendComponent::OVER,
+                    }),
+                    write_mask: w::ColorWrites::ALL,
+                }), // Orbital glows do not write depth. Keep the underlying motion.
+                motion.then_some(w::ColorTargetState {
+                    format: w::TextureFormat::Rg32Uint,
+                    blend: None,
+                    write_mask: w::ColorWrites::empty(),
                 }),
-                write_mask: w::ColorWrites::ALL,
-            })],
+            ][..count],
         }),
         primitive: w::PrimitiveState {
             topology: w::PrimitiveTopology::TriangleStrip,

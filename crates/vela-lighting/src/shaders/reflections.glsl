@@ -53,8 +53,10 @@ vec4 trace_reflection(Surface receiver) {
             float z = texelFetch(vis_depth_tex,ivec2(q.xy),0).r;
             if (z > q.z) { t = mid; point = q; depth = z; } else { previous = mid; }
         }
+        // The slab cannot be thinner than the depth the ray covers in one refined step.
+        float slab = frame.ssr.y+abs(ssr_depth(point.z)-ssr_depth(origin.z+delta.z*previous));
         float gap = ssr_depth(point.z)-ssr_depth(depth);
-        if (gap > frame.ssr.y || t*span < 1.5) { break; }
+        if (gap > slab || t*span < 1.5) { break; }
         ivec2 pixel = ivec2(point.xy);
         uvec4 vis = texelFetch(vis_tex,pixel,0);
         if (vis.x == 0u || dot(unpack_oct_normal(vis.y),ray) >= -0.01) { break; }
@@ -64,7 +66,7 @@ vec4 trace_reflection(Surface receiver) {
         weight *= 1.0-smoothstep(frame.ssr.z*0.35,frame.ssr.z,rough);
         float distance = travel*t*start.w/mix(finish.w,start.w,t);
         weight *= 1.0-smoothstep(0.65,1.0,distance/frame.ssr.x);
-        weight *= 1.0-smoothstep(0.5,1.0,gap/frame.ssr.y);
+        weight *= 1.0-smoothstep(0.5,1.0,gap/slab);
         if (weight > 0.0) {
             return vec4(point.xy,0.0,weight);
         }
@@ -85,7 +87,7 @@ Lighting shade_reflection(Surface receiver) {
         Surface surface = receiver;
         if (i+1 < count) {
             ivec2 px = ivec2(hit.xy);
-            surface = visible_surface(px,texelFetch(vis_tex,px,0));
+            surface = visible_surface(px,vec2(px)+0.5,texelFetch(vis_tex,px,0));
         }
         result = shade(surface,reflection);
         reflection = vec4(surface.glow.rgb+result.direct+result.indirect,hit.w);

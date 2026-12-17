@@ -45,7 +45,7 @@ impl Source {
             file,
         });
         let mut index = Index {
-            file: &source.file,
+            file: io::BufReader::with_capacity(32 << 10, &source.file),
             bytes: Vec::with_capacity(metadata_limit.min(4096)),
             limit: metadata_limit.min(meta.len() as usize),
         };
@@ -144,7 +144,7 @@ impl Source {
 }
 
 pub struct Index<'a> {
-    pub file: &'a File,
+    pub file: io::BufReader<&'a File>,
     pub bytes: Vec<u8>,
     pub limit: usize,
 }
@@ -195,6 +195,9 @@ pub struct PageCache {
     pub rx: mpsc::Receiver<Completion>,
 }
 impl PageCache {
+    /// Large contiguous mip ranges should not require one frame per 64 KiB.
+    /// The final read is still bounded by the exact requested suffix.
+    pub const WINDOW: usize = 4 << 20;
     pub fn new(budget: usize) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
@@ -251,7 +254,7 @@ impl PageCache {
         range: std::ops::Range<usize>,
         offset: usize,
     ) -> io::Result<Option<Key>> {
-        let size = self.budget.min(64 << 10) & !15;
+        let size = self.budget.min(Self::WINDOW) & !15;
         if size == 0 {
             return Ok(None);
         }

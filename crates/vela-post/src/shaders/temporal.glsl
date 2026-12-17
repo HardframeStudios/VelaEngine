@@ -51,9 +51,23 @@ vec4 project_surface(vec2 uv, float z, Raster r) {
     vec4 prev = f.previous_from_current * clip;
     if (f.motion_ids.x != 0u && z > 0.0) {
         uint id = texelFetch(visibility_tex,r.pixel,0).x & 0x7fffffffu;
-        if (id >= f.motion_ids.x && id <= (f.motion_ids.y & 0x7fffffffu)) {
-            uint row = id - f.motion_ids.x;
-            uint k = motion_words[row >> 2u][row & 3u];
+        bool sparse = (f.motion_ids.x & 0x80000000u) != 0u;
+        if (id != 0u && (sparse || id >= f.motion_ids.x) && id <= (f.motion_ids.y & 0x7fffffffu)) {
+            uint k = 0u;
+            if (sparse) {
+                uint mask = f.motion_ids.x & 0x7fffffffu;
+                uint hash = id * 0x9e3779b9u;
+                uint slot = (hash ^ (hash >> 16u)) & mask;
+                for (uint probe = 0u; probe <= mask; ++probe) {
+                    uvec2 pair = motion_words[slot].xy;
+                    if (pair.x == 0u) { break; }
+                    if (pair.x == id) { k = pair.y; break; }
+                    slot = (slot+1u) & mask;
+                }
+            } else {
+                uint row = id - f.motion_ids.x;
+                k = motion_words[row >> 2u][row & 3u];
+            }
             if (k != 0u) {
                 mat4 transform = mat4(uintBitsToFloat(motion_words[k]),uintBitsToFloat(motion_words[k+1u]),
                                       uintBitsToFloat(motion_words[k+2u]),uintBitsToFloat(motion_words[k+3u]));
@@ -134,29 +148,76 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     return mix(center,aligned,0.45);
 }
 
+// Separable Catmull-Rom with four tiny corner weights dropped. Keep the
+// original bilinear alpha for depth validation, never sharpen depth.
+vec3 moving_history(vec2 uv) {
+    vec2 pixel = uv*f.size.xy-0.5;
+    vec2 t = fract(pixel);
+    vec2 base = floor(pixel)+0.5;
+    vec2 lo = -0.5*t*(1.0-t)*(1.0-t);
+    vec2 hi = -0.5*t*t*(1.0-t);
+    vec2 mid = 1.0-lo-hi;
+    vec2 center = base+(0.5*t+2.0*t*t-1.5*t*t*t)/mid;
+    vec2 inv = 1.0/f.size.xy;
+    vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb*(mid.x*mid.y);
+    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb*(lo.x*mid.y);
+    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb*(hi.x*mid.y);
+    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb*(mid.x*lo.y);
+    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb*(mid.x*hi.y);
+    return max(vec3(0.0), c/(mid.x+mid.y-mid.x*mid.y));
+}
+
 vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     ivec2 pixel = r.pixel;
     vec3 center = texelFetch(source_tex,pixel,0).rgb;
+    float encoded_z = sqrt(z);
     if (f.clock.w == 0.0 || prev.w <= 0.0 || any(lessThan(prev.xyz,vec3(0.0))) ||
         any(greaterThanEqual(prev.xy,vec2(1.0))) || prev.z > 1.001) {
-        return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),z);
+        return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z);
     }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
-    // RGB is resolved at pixel centers; alpha stores the raw jittered depth.
+    // Alpha stores sqrt(reverse Z), extending half-float range at distance.
     // Never accept a bilinear depth synthesized between unrelated surfaces.
     vec2 sample_uv = prev.xy + f.prior.xy - (r.scaled ? vec2(0.0) : f.temporal.xy);
     ivec2 old_pixel = clamp(ivec2(sample_uv*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
     vec4 nearest = texelFetch(aux_tex,old_pixel,0);
-    bool consistent = depth_match(nearest.a,prev.z,f.prior.zw);
+    bool consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
     if (!consistent) {
-        // Allow subpixel coverage changes against sky on stationary edges,
-        // not a replaced surface at zero velocity or a moving disocclusion.
-        bool coverage = (prev.z == 0.0 || nearest.a == 0.0) && motion < 0.5 &&
-                        any(notEqual(f.temporal.xy,f.prior.xy));
-        if (!coverage) { return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),z); }
-    } else if (!depth_match(hist.a,prev.z,f.prior.zw)) {
+        // A jittered silhouette may exchange foreground/background samples.
+        // Only search on a real edge, and never override external velocity.
+        float closest = z;
+        float farthest = z;
+        Raster edge = r;
+        if (f.shutter.w != 1.0 && any(notEqual(f.temporal.xy,f.prior.xy))) {
+            for (int i=0; i<9; ++i) {
+                ivec2 q = clamp(pixel + ivec2(i%3-1,i/3-1),ivec2(0),ivec2(r.size)-1);
+                float d = texelFetch(depth_tex,q,0).r;
+                farthest = min(farthest,d);
+                if (d > closest) { closest = d; edge.pixel = q; }
+            }
+        }
+        bool coverage = false;
+        if (!depth_match(closest,farthest,f.optics.yz)) {
+            edge.uv = (vec2(edge.pixel)+0.5)/r.size;
+            vec4 front = project_surface(uv,closest,edge);
+            if (front.w > 0.0 && front.z > 0.0 && front.z <= 1.001 &&
+                all(greaterThanEqual(front.xy,vec2(0.0))) && all(lessThan(front.xy,vec2(1.0)))) {
+                ivec2 origin = ivec2(front.xy*f.size.xy);
+                for (int i=0; i<9; ++i) {
+                    ivec2 q = clamp(origin + ivec2(i%3-1,i/3-1),ivec2(0),ivec2(f.size.xy)-1);
+                    float d = texelFetch(aux_tex,q,0).a;
+                    if (depth_match(d*d,front.z,f.prior.zw)) { coverage = true; break; }
+                }
+                hist = textureLod(sampler2D(aux_tex,bilinear),front.xy,0.0);
+                motion = length((front.xy-uv)*f.size.xy);
+            }
+        }
+        if (!coverage) { return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z); }
+    } else if (motion >= 0.5 && !depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
         hist = nearest;
+    } else if (motion > 0.01 && depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
+        hist.rgb = moving_history(prev.xy);
     }
 
     // Clip to the box along the color vector, preserving hue.
@@ -168,12 +229,21 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     float scale = max(1.0,max(deviation.x,max(deviation.y,deviation.z)));
     vec3 clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
-    if (!consistent) { feedback *= 0.8*(1.0-motion); }
+#ifdef VELA_UPSCALE
+    if (r.size.x < 0.7*f.size.x) {
+        vec2 offset = (uv-r.uv+f.temporal.xy)*r.size;
+        float confidence = exp2(-5.0*dot(offset,offset));
+        current = mix(current,center,confidence);
+        feedback = 1.0-(1.0-feedback)*confidence;
+    }
+#endif
     // Blend in compressed luminance. A single hot sample (e.g. a subpixel
     // reflection) cannot dominate the linear HDR history for several frames.
-    float old_weight = feedback*(1.0+max(0.0,luma(current)));
-    float new_weight = (1.0-feedback)*(1.0+luma(clipped));
-    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),z);
+    float gain = f.meter.w;
+    if (f.rates.w > 1.5) { gain *= metered().x; }
+    float old_weight = feedback*(1.0+gain*max(0.0,luma(current)));
+    float new_weight = (1.0-feedback)*(1.0+gain*luma(clipped));
+    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),encoded_z);
 }
 
 #endif

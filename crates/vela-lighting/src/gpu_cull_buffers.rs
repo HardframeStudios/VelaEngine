@@ -103,7 +103,7 @@ pub struct GpuClusterPoolRef<'a> {
     pub frame_counter: u32,
 }
 
-/// Per-view Stage 3/4 DAG jobs uploaded to [`crate::gpu_cull_dag::prepare_dag_slot`].
+/// Per-view Stage 3/4 DAG jobs uploaded to [`crate::gpu_cull::dag::prepare_dag_slot`].
 #[derive(Clone, Copy)]
 pub struct GpuDagJobsRef<'a> {
     /// 2 `vec4u` entries per virtualized instance job.

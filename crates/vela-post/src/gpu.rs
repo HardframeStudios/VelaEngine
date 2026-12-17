@@ -29,6 +29,7 @@ pub struct PostProcessor {
     pub pipelines: Pipelines,
     pub targets: Option<Targets>,
     pub previous: Option<PostFrame>,
+    pub meter_valid: bool,
     pub frame_index: u32,
     pub time: f32,
 }
@@ -44,6 +45,7 @@ impl PostProcessor {
             pipelines: Pipelines::new(device, format),
             targets: None,
             previous: None,
+            meter_valid: false,
             frame_index: 0,
             time: 0.,
         }
@@ -52,8 +54,7 @@ impl PostProcessor {
     /// Invalidate both temporal filters at a cut. Preserves GPU allocations and glass motion.
     pub fn reset_history(&mut self) {
         self.previous = None;
-        #[cfg(feature = "dynamic-resolution")]
-        self.resolution.reset();
+        self.meter_valid = false;
     }
 
     /// Size of scene color, depth, visibility and external motion. Use this
@@ -99,8 +100,25 @@ impl PostProcessor {
         if !self.settings.temporal.taa_enabled() {
             return Vec2::ZERO;
         }
-        JITTER[self.frame_index as usize % JITTER.len()]
-            / Vec2::new(width.max(1) as f32, height.max(1) as f32)
+        let jitter = JITTER[self.frame_index as usize % JITTER.len()];
+        #[cfg(feature = "temporal-upscaling")]
+        let jitter = {
+            let scale = self.settings.render_scale;
+            #[cfg(feature = "dynamic-resolution")]
+            let scale = self
+                .settings
+                .dynamic_resolution
+                .map_or(scale, |config| config.clamp(self.resolution.scale));
+            if scale < 0.7 {
+                // Four mirrored strata per Halton phase at half resolution.
+                let i = self.frame_index & 31;
+                let offset = Vec2::new((i >> 3 & 1) as f32, (i >> 4) as f32) - Vec2::splat(0.5);
+                (jitter + offset) * 0.5
+            } else {
+                jitter
+            }
+        };
+        jitter / Vec2::new(width.max(1) as f32, height.max(1) as f32)
     }
 
     /// Record once per submitted frame. All inputs must be single-sampled
@@ -162,6 +180,7 @@ impl PostProcessor {
         topology.export_motion &= inputs.velocity.is_none();
         let device = &self.pipelines.device;
         let targets = self.targets.get_or_insert_with(|| {
+            self.meter_valid = false;
             self.previous = None;
             Targets::new(device, topology)
         });
@@ -230,6 +249,10 @@ impl PostProcessor {
             self.time,
             self.frame_index,
         );
+        if topology.meter && self.meter_valid {
+            uniform.rates[3] = 2.;
+        }
+        self.meter_valid = topology.meter;
         uniform.motion_ids = range;
         if deformation.is_some() {
             // Visibility IDs use only 31 bits. Keep the uniform ABI unchanged.
@@ -312,7 +335,10 @@ impl FrameUniform {
             if old.view == frame.view && old.projection == p {
                 return Mat4::IDENTITY;
             }
-            old.projection * (old.view * frame.view.inverse()) * p.inverse()
+            (old.projection.as_dmat4()
+                * (old.view.as_dmat4() * frame.view.as_dmat4().inverse())
+                * p.as_dmat4().inverse())
+            .as_mat4()
         });
         let sun_clip = p * (frame.view * frame.sun_direction.extend(0.));
         let uv = Vec2::splat(0.5)

@@ -117,8 +117,8 @@ impl MotionHistory {
         self.table_id = table.id;
         self.version = table.version;
         let previous = previous.filter(|_| same_table);
-        let prev_clip = previous.map(|old| old.projection * old.view);
-        let inv_clip = frame.view.inverse() * frame.projection.inverse();
+        let prev_clip = previous.map(|old| old.projection.as_dmat4() * old.view.as_dmat4());
+        let inv_clip = frame.view.as_dmat4().inverse() * frame.projection.as_dmat4().inverse();
         let candidates = if incremental {
             table.dirty.len()
         } else {
@@ -150,7 +150,7 @@ impl MotionHistory {
                 }
             });
             let previous_from_current = match delta {
-                Some(delta) => clip * Mat4::from(delta) * inv_clip,
+                Some(delta) => (clip * Mat4::from(delta).as_dmat4() * inv_clip).as_mat4(),
                 None if prior.is_some() => return,
                 // No correspondence: w=0 rejects history even at identical depth.
                 None => Mat4::ZERO,

@@ -106,9 +106,16 @@ pub fn assert_clean_wgsl(name: &str, wgsl: &str) {
 }
 
 pub fn request_gpu() -> Option<(w::Device, w::Queue)> {
-    let adapter =
-        pollster::block_on(w::Instance::default().request_adapter(&Default::default())).ok()?;
-    pollster::block_on(gpu::request_device(&adapter)).ok()
+    let result = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))
+        .map_err(|e| e.to_string())
+        .and_then(|a| pollster::block_on(gpu::request_device(&a)).map_err(|e| e.to_string()));
+    if let Err(e) = &result {
+        assert!(
+            std::env::var_os("VELA_REQUIRE_GPU").is_none(),
+            "GPU required: {e}"
+        );
+    }
+    result.ok()
 }
 
 pub fn read_mapped(
@@ -674,6 +681,35 @@ fn standard_maps_and_shared_slot_updates() -> TestResult {
 }
 
 #[test]
+fn tsl_snapshots_and_bounded_expression_growth() -> TestResult {
+    let contract = ShaderContract::new("snapshot")
+        .storage_rw(0, 0, "values", StageMask::COMPUTE, Some(4))
+        .storage_atomic(0, 1, "stats", StageMask::COMPUTE)
+        .compute_entry("run", [1, 1, 1]);
+    let shader = tsl::compile(contract, |p| {
+        let values = p.storage_rw(0, 0, "values", "u32");
+        let stats = p.storage_rw(0, 1, "stats", "atomic<u32>");
+        p.compute("run", [1, 1, 1], |_| {
+            let mut x: Uint = values.load(uint(0));
+            values.store(uint(0), uint(7));
+            for _ in 0..20 {
+                x = x * x + x;
+            }
+            let old = stats.atomic_add(uint(0), uint(1));
+            let _ = stats.atomic_add(uint(1), uint(2));
+            for _ in 0..256 {
+                x = x + uint(1);
+            }
+            values.store(uint(1), x + old + old);
+        });
+    })?;
+    assert_eq!(shader.wgsl.matches("atomicAdd(").count(), 2);
+    assert!(shader.wgsl.len() < 10000);
+    assert_clean_wgsl("snapshot", &shader.wgsl);
+    Ok(())
+}
+
+#[test]
 fn glsl_and_tsl_common_contract_gpu_parity() -> TestResult {
     let contract = ShaderContract::new("parity_compute")
         .uniform(0, 0, "cfg", StageMask::COMPUTE, Some(16))
@@ -831,12 +867,64 @@ fn glsl_and_tsl_common_contract_gpu_parity() -> TestResult {
             "pixel byte {i}: GLSL={a} vs TSL={b}"
         );
     }
+    // Emission alone does not exercise the GGX fit or multiscatter gain.
+    let mut lit = Scene::new();
+    let mut mesh = Mesh::new(Geometry::sphere_geometry(1., 32, 16)?, 0xe09040);
+    mesh.material.roughness = 0.9;
+    mesh.material.metalness = 1.;
+    lit.add("sphere").with(mesh);
+    lit.add("sky")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::splat(0.1), 1.));
+    lit.add("sun")
+        .at(1., 2., 4.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.));
+    let cam = lit
+        .add("eye")
+        .at(0., 0., 4.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+    let mut standard = gpu::Renderer::new(&device, fmt, 1);
+    let mut nodes = gpu::Renderer::with_node_material(&device, fmt, 1, &NodeMaterial::standard())?;
+    let expected = render_scene_64(&device, &queue, &mut standard, &mut lit, cam)?;
+    let got = render_scene_64(&device, &queue, &mut nodes, &mut lit, cam)?;
+    assert!(expected[c] > 80);
+    let worst = got.iter().zip(expected).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(
+        worst.is_some_and(|d| d <= 2),
+        "lit material delta {worst:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn shader_contract_rejects_invalid_glsl_and_mismatches() -> TestResult {
     let basic = || ShaderContract::new("err_check").compute_entry("main", [1, 1, 1]);
+    let expanded = shader::glsl::preprocess_str(
+        "/*\n#include \"missing\"\n*/\n#if 0\n#include \"missing\"\n#else\n#include \"a\" // active\n#endif",
+        &[("a", "const float ok = 1.0;")],
+    )?;
+    assert!(expanded.source.contains("const float ok"));
+    let attributes =
+        "@vertex fn vs(@location(0) n: u32) -> @builtin(position) vec4f {return vec4f(f32(n));}";
+    let vertex = ShaderContract::new("input").vertex_entry("vs");
+    assert!(vertex.validate_wgsl(attributes).is_err());
+    for (format, offset, valid) in [
+        (shader::AttrFormat::Float32, 0, false),
+        (shader::AttrFormat::Uint32, 4, false),
+        (shader::AttrFormat::Uint32, 0, true),
+    ] {
+        let contract = vertex.clone().vertex_stream(
+            0,
+            4,
+            shader::VertexStep::Vertex,
+            &[shader::VertexAttrSpec {
+                location: 0,
+                offset,
+                format,
+            }],
+        );
+        assert_eq!(contract.validate_wgsl(attributes).is_ok(), valid);
+    }
     let cycle = compile_glsl_str(
         "#version 450\n#include \"a.glsl\"\n",
         &[

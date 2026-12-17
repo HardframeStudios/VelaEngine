@@ -165,13 +165,16 @@ impl LitRenderer {
         let sun_dir = inputs.sun.direction.try_normalize().unwrap_or(Vec3::Y);
         let w = inputs.width.max(1) as f32;
         let h = inputs.height.max(1) as f32;
+        // Preserve the projection-kind test (w > 0) while passing the
+        // display-grid texture footprint without enlarging the frame ABI.
+        let scale = inputs.texture_gradient_scale.clamp(0.125, 1.0);
         let parallel_vec = if cam.orthographic {
-            (-cam.forward).extend(1.0).to_array()
+            (-cam.forward).extend(scale).to_array()
         } else {
-            [0.0; 4]
+            [0., 0., 0., -scale]
         };
 
-        let mut lit = LitFrameUniform {
+        let lit = LitFrameUniform {
             #[cfg(feature = "ssr")]
             ssr: [
                 s.ssr.distance,
@@ -226,6 +229,8 @@ impl LitRenderer {
                 u32::from(inputs.cache_hit_mask) | (u32::from(inputs.movable_cascade_mask) << 8),
             ],
         };
+        #[cfg(any(feature = "hdr", feature = "csm", feature = "clustered-lights"))]
+        let mut lit = lit;
         // Upper flags.w bits are resolve options, not part of the stage mask.
         #[cfg(feature = "hdr")]
         if self.vis_resolve.linear_output {

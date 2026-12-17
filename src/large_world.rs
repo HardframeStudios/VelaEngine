@@ -16,6 +16,14 @@ use glam::Vec3;
 pub struct WorldPos(pub [f64; 3]);
 
 impl WorldPos {
+    /// Fold only local edits into the anchor, preserving its sub-f32 remainder.
+    pub fn with_local(self, local: Vec3, origin: [f64; 3]) -> Self {
+        let previous = self.relative_to(origin);
+        Self(std::array::from_fn(|i| {
+            self.0[i] + (f64::from(local[i]) - f64::from(previous[i]))
+        }))
+    }
+
     pub fn new(x: f64, y: f64, z: f64) -> Self {
         Self([x, y, z])
     }
@@ -40,10 +48,7 @@ impl Scene {
 
     /// Assign or update an entity's double-precision world coordinate and sync its local `Transform`.
     pub fn set_world_pos(&mut self, id: Object, world_pos: [f64; 3]) -> Result<(), SceneError> {
-        let wp = WorldPos(world_pos);
-        let local = wp.relative_to(self.origin);
-        self.transform_mut(id)?.position = local;
-        self.insert(id, wp)?;
+        self.insert(id, WorldPos(world_pos))?;
         Ok(())
     }
 
@@ -51,7 +56,8 @@ impl Scene {
     /// otherwise `scene.origin + world_matrix.translation`).
     pub fn world_pos(&self, id: Object) -> Option<[f64; 3]> {
         if let Some(wp) = self.get::<WorldPos>(id) {
-            return Some(wp.0);
+            let actual = self.graph.nodes.get(id.index())?.local.position;
+            return Some(wp.with_local(actual, self.origin).0);
         }
         self.world_matrix(id).map(|w| {
             let t = Vec3::from(w.translation);
@@ -70,6 +76,9 @@ impl Scene {
     /// [`Scene::origin_generation`] (triggering automatic shadow cache invalidation), and
     /// rebases every live [`WorldPos`] entity's `Transform::position` in `f64`.
     pub fn rebase_origin(&mut self, anchor: [f64; 3], quantum: f64) -> bool {
+        if !quantum.is_finite() || !anchor.into_iter().all(f64::is_finite) {
+            return false;
+        }
         let snap = |v: f64| {
             if quantum > 0.0 && quantum.is_finite() {
                 (v / quantum).round() * quantum
@@ -77,20 +86,30 @@ impl Scene {
                 v
             }
         };
-        let snapped = [snap(anchor[0]), snap(anchor[1]), snap(anchor[2])];
-        if snapped == self.origin {
+        // Keep a dead band around half-cell boundaries to avoid rebase thrash.
+        let snapped = std::array::from_fn(|i| {
+            if (anchor[i] - self.origin[i]).abs() <= quantum * 0.6 {
+                self.origin[i]
+            } else {
+                snap(anchor[i])
+            }
+        });
+        if snapped == self.origin || !snapped.into_iter().all(f64::is_finite) {
             return false;
         }
+        let old = self.origin;
         self.origin = snapped;
         self.origin_generation = self.origin_generation.wrapping_add(1);
-        if let Some(col) = self.components.get::<WorldPos>() {
-            let ids = col.ids.clone();
-            let vals = col.values.clone();
-            for (id, wp) in ids.into_iter().zip(vals) {
+        if let Some(col) = self.components.get_mut::<WorldPos>() {
+            for (&id, wp) in col.ids.iter().zip(&mut col.values) {
                 if let Some(node) = self.graph.nodes.get_mut(id.index())
                     && node.live
                     && node.generation == id.generation
                 {
+                    if node.parent.is_some() {
+                        continue;
+                    }
+                    *wp = wp.with_local(node.local.position, old);
                     node.local.position = wp.relative_to(snapped);
                     self.graph.mark(id);
                 }

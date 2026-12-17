@@ -94,7 +94,7 @@ impl Camera {
         let (n, f) = (self.near, self.far);
         if !(aspect > 0.
             && aspect.is_finite()
-            && n > 0.
+            && (n > 0. || (n == 0. && !matches!(self.projection, Projection::Perspective { .. })))
             && f > n
             && f.is_finite()
             && self.lod_pixels >= 0.
@@ -372,7 +372,7 @@ impl RenderList {
         if !self.instances.is_empty() {
             self.instances.get(draw_index)
         } else {
-            let row = *self.rows.get(draw_index)? as usize;
+            let row = (*self.rows.get(draw_index)? & lod::ROW_MASK) as usize;
             self.table.instances.get(row)
         }
     }
@@ -386,7 +386,7 @@ impl RenderList {
                 out.push(
                     self.table
                         .instances
-                        .get(r as usize)
+                        .get((r & lod::ROW_MASK) as usize)
                         .copied()
                         .unwrap_or_default(),
                 );
@@ -495,7 +495,7 @@ impl RenderList {
     ) -> Result<(), ViewError> {
         self.extract_filtered(scene, camera, width, height, false)
     }
-    /// Extract multiple camera views from one clean `Scene` concurrently across scoped threads.
+    /// Extract multiple camera views from one clean `Scene` using persistent workers for large scenes.
     pub fn extract_many(
         scene: &Scene,
         views: &mut [(&mut RenderList, Object, u32, u32)],
@@ -503,25 +503,21 @@ impl RenderList {
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
         }
-        if views.len() <= 1 {
-            if let Some((list, cam, w, h)) = views.first_mut() {
-                list.extract(scene, *cam, *w, *h)?;
-            }
-            return Ok(());
+        if views.len() <= 1 || scene.len() < 4096 {
+            return views
+                .iter_mut()
+                .try_for_each(|(list, cam, w, h)| list.extract(scene, *cam, *w, *h));
         }
-        let mut results: Vec<Result<(), ViewError>> = vec![Ok(()); views.len()];
-        std::thread::scope(|scope| {
-            for ((list, cam, w, h), out) in views.iter_mut().zip(results.iter_mut()) {
-                let (cam, w, h) = (*cam, *w, *h);
-                scope.spawn(move || {
-                    *out = list.extract(scene, cam, w, h);
-                });
-            }
-        });
-        for res in results {
-            res?;
-        }
-        Ok(())
+        let jobs: Vec<_> = views.iter_mut().map(std::sync::Mutex::new).collect();
+        crate::workers::parallel_map(jobs.len(), jobs.len(), |index| {
+            let mut job = jobs[index]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (list, cam, w, h) = &mut **job;
+            list.extract(scene, *cam, *w, *h)
+        })
+        .into_iter()
+        .collect()
     }
     /// Extract only meshes with `Mesh::cast_shadows == true` for core shadow-map passes.
     pub fn extract_casters(

@@ -1,4 +1,4 @@
-//! GPU contracts of the shared mesh buffers. Every test passes trivially on a machine without an adapter.
+//! GPU contracts. Set VELA_REQUIRE_GPU=1 to fail when no adapter is available.
 #![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use anyhow::{Context, Result};
 use vela::{
@@ -6,8 +6,32 @@ use vela::{
     prelude::*,
 };
 
+#[cfg(feature = "lighting")]
+#[test]
+fn gpu_intervals_exclude_overlap_and_idle_gaps() {
+    use vela_lighting::gpu_timers::scene_intervals;
+    assert_eq!(scene_intervals(&mut []), None);
+    assert_eq!(
+        scene_intervals(&mut [(20, 30), (4, 8), (1, 7), (2, 3), (21, 25)]),
+        Some((17, 29))
+    );
+}
+
 pub fn adapter() -> Option<w::Adapter> {
-    pollster::block_on(w::Instance::default().request_adapter(&Default::default())).ok()
+    // Concurrent Vulkan loader initialization can crash before a device exists.
+    static ADAPTER: std::sync::LazyLock<Option<w::Adapter>> = std::sync::LazyLock::new(|| {
+        let result =
+            pollster::block_on(w::Instance::default().request_adapter(&Default::default()));
+        if let Err(error) = &result {
+            assert!(
+                std::env::var_os("VELA_REQUIRE_GPU").is_none(),
+                "GPU required: {error}"
+            );
+            eprintln!("skipping GPU tests: {error}");
+        }
+        result.ok()
+    });
+    ADAPTER.clone()
 }
 /// Whether binding `buffer` as a read-only storage buffer of a compute stage is valid.
 pub fn binds_as_storage(device: &w::Device, buffer: &w::Buffer) -> bool {

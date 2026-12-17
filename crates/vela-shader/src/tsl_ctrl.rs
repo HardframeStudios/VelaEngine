@@ -137,6 +137,22 @@ impl UniformRef {
     }
 }
 
+/// Bind a mutable resource read at the builder's current program point.
+/// No `Var` is exposed for this binding, so dependent expressions can share it.
+pub fn snapshot<T: TslValue>(init: NodeId) -> T {
+    let id = with_arena(|a| {
+        let var_id = a.alloc_var_id();
+        a.push_stmt(Stmt::DeclVar {
+            var_id,
+            name: Cow::Borrowed("load"),
+            ty: T::TY,
+            init,
+        });
+        a.intern(T::TY, NodeOp::ReadVar(var_id), true)
+    });
+    T::from_id(id)
+}
+
 impl StorageRef {
     #[inline]
     pub fn at_node(&self, index: Uint) -> NodeId {
@@ -164,7 +180,7 @@ impl StorageRef {
                 false,
             )
         });
-        T::from_id(id)
+        snapshot(id)
     }
 
     #[inline]
@@ -191,13 +207,13 @@ impl StorageRef {
                 false,
             )
         });
-        T::from_id(id)
+        snapshot(id)
     }
 
     #[inline]
     pub fn atomic_load(&self, index: Uint) -> Uint {
         let ptr = self.at_node(index);
-        Uint(with_arena(|a| {
+        snapshot(with_arena(|a| {
             a.intern(TslType::U32, NodeOp::AtomicLoad { ptr }, false)
         }))
     }
@@ -216,7 +232,9 @@ impl StorageRef {
     #[inline]
     pub fn atomic_op(&self, op: AtomicOp, index: Uint, value: Uint) -> Uint {
         let ptr = self.at_node(index);
-        Uint(with_arena(|a| {
+        // one statement per builder call, so the operation runs exactly
+        // once whether its result is used zero, one or many times.
+        snapshot(with_arena(|a| {
             a.intern(
                 TslType::U32,
                 NodeOp::AtomicRmw {
@@ -271,12 +289,12 @@ impl TextureRef {
 
     #[inline]
     pub fn load(&self, coord: IVec2Node, level: Int) -> Vec4Node {
-        call_pure("textureLoad", &[self.id, coord.0, level.0])
+        snapshot(call_pure::<Vec4Node>("textureLoad", &[self.id, coord.0, level.0]).0)
     }
 
     #[inline]
     pub fn load_3d(&self, coord: IVec3Node, level: Int) -> Vec4Node {
-        call_pure("textureLoad", &[self.id, coord.0, level.0])
+        snapshot(call_pure::<Vec4Node>("textureLoad", &[self.id, coord.0, level.0]).0)
     }
 
     #[inline]

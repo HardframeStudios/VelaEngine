@@ -152,6 +152,15 @@ void main() {
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }
-    o_vis = uvec2(v_vis_meta, pack_oct_normal(n));
+    uint shading = pack_oct_normal(n);
+#ifdef VELA_MATERIALS
+    // Store two signed oct8 face components in the unused ORM alpha and
+    // the bottom four bits of each snorm16 shading component. All existing
+    // visibility readers retain at least 12 bits per shading component.
+    uint face = pack_oct_normal(dot(ng,ng) > 1e-20 ? ng : n);
+    o_surface.x = (o_surface.x & 0x00ffffffu) | ((face & 0xff00u) << 16u);
+    shading = (shading & 0xfff0fff0u) | ((face >> 24u) & 15u) | ((face >> 12u) & 0xf0000u);
+#endif
+    o_vis = uvec2(v_vis_meta, shading);
 }
 #endif

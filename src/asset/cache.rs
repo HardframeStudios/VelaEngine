@@ -96,11 +96,19 @@ impl Default for ResourceCache {
 }
 
 impl ResourceCache {
-    /// Consume the file without copying compressed payloads or borrowing the
-    /// reader. Geometry-only files are dropped immediately after decoding.
+    /// Keep texture-dominated files zero-copy. Detach small payloads from
+    /// geometry-heavy files so a cached mip cannot pin the entire input.
     pub fn decode(&self, bytes: Vec<u8>) -> Result<CachedAsset, AssetError> {
         let file = Arc::new(bytes);
         let asset = Asset::read(&file)?;
+        let texture_bytes: usize = asset
+            .images
+            .iter()
+            .flatten()
+            .flat_map(|image| &image.levels)
+            .map(|level| level.len())
+            .sum();
+        let detach = texture_bytes < file.capacity() / 2;
         let images = asset.images.map(|image| {
             image.map(|image| {
                 // Binding and layer IDs belong to the material. Only the format
@@ -113,7 +121,7 @@ impl ResourceCache {
                     } else {
                         binding as u32
                     };
-                let levels: Vec<_> = image
+                let mut levels: Vec<_> = image
                     .levels
                     .iter()
                     .map(|data| {
@@ -122,6 +130,7 @@ impl ResourceCache {
                     })
                     .collect();
                 let range = levels[0].start..levels[levels.len() - 1].end;
+                let offset = range.start;
                 let bytes = &file[range];
                 let key = fingerprint(bytes) ^ fingerprint(bytemuck::bytes_of(&header));
                 let mut cache = self
@@ -138,10 +147,18 @@ impl ResourceCache {
                 {
                     return found;
                 }
+                let payload = if detach {
+                    for r in &mut levels {
+                        *r = r.start - offset..r.end - offset;
+                    }
+                    Arc::new(bytes.to_vec())
+                } else {
+                    Arc::clone(&file)
+                };
                 let shared = Arc::new(SharedImage {
                     header,
                     levels,
-                    file: file.clone(),
+                    file: payload,
                     #[cfg(feature = "range-streaming")]
                     disk: None,
                 });

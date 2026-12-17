@@ -430,8 +430,21 @@ pub fn upload_dag_group(
     let t_cnt = u64::from(g.tri_count);
 
     let c_off = pool.alloc_cluster_range(device, queue, c_cnt)?;
-    let v_off = pool.alloc_cluster_vert_range(device, queue, v_cnt)?;
-    let t_off = pool.alloc_cluster_tri_range(device, queue, t_cnt)?;
+    let v_off = pool
+        .alloc_cluster_vert_range(device, queue, v_cnt)
+        .inspect_err(|_| {
+            pool.free_clusters.free(c_off, c_cnt);
+            pool.free_clusters.trim_tail(&mut pool.cluster_len);
+        })?;
+    let t_off = pool
+        .alloc_cluster_tri_range(device, queue, t_cnt)
+        .inspect_err(|_| {
+            pool.free_clusters.free(c_off, c_cnt);
+            pool.free_clusters.trim_tail(&mut pool.cluster_len);
+            pool.free_cluster_verts.free(v_off, v_cnt);
+            pool.free_cluster_verts
+                .trim_tail(&mut pool.cluster_vert_len);
+        })?;
 
     // Upload self-contained vertex words and packed triangles for this group.
     let vw_s = g.vert_word_offset as usize;

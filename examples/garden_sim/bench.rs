@@ -814,7 +814,7 @@ pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) 
                         | STAGE_BENT_NORMAL
                         | STAGE_CONTACT_SHADOWS,
                 ),
-                ("1-6: + F+ Lights", STAGE_ALL),
+                ("1-6: All enabled stages", STAGE_ALL),
                 ("Sunset: + Haze + Shafts", sunset),
             ];
             for (label, mask) in stage_configs {

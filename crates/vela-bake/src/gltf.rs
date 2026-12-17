@@ -69,7 +69,26 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
     } else {
         (Cow::Borrowed(bytes), None)
     };
-    let doc = Document::from_json(gltf::json::deserialize::from_slice(&json)?)?;
+    let model: gltf::json::Root = gltf::json::deserialize::from_slice(&json)?;
+    // gltf-json's POSITION validator indexes the accessor table itself.
+    for primitive in model.meshes.iter().flat_map(|m| &m.primitives) {
+        ensure!(
+            primitive
+                .attributes
+                .values()
+                .all(|i| i.value() < model.accessors.len()),
+            "invalid vertex accessor"
+        );
+    }
+    for a in &model.accessors {
+        // A tiny sparse accessor can otherwise expand to gigabytes before
+        // the reader sees its first element. Bound decompressed inputs too.
+        ensure!(
+            a.count.0 <= u32::MAX as u64 && (a.sparse.is_none() || a.count.0 <= 1 << 24),
+            "excessive accessor count"
+        );
+    }
+    let doc = Document::from_json(model)?;
     ensure!(doc.as_json().asset.version == "2.0", "expected glTF 2.0");
     for image in &doc.as_json().images {
         ensure!(
@@ -121,20 +140,91 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
     Ok((doc, buffers))
 }
 
+pub fn node_rotation(q: [f32; 4]) -> Result<vela::glam::Quat> {
+    let q = vela::glam::Quat::from_array(q);
+    ensure!(
+        (q.length_squared() - 1.).abs() <= 0.016,
+        "invalid node rotation"
+    );
+    Ok(q.normalize())
+}
+
 pub fn static_scene(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
     root: Option<&Path>,
     profile: vela::asset::Profile,
 ) -> Result<Bake> {
-    let mut bake = materials::import_profile(doc, buffers, root, profile)?;
+    // Determine the selected scene's mesh/material closure before decoding
+    // images or expanding geometry. A mesh-only document has no scene roots.
+    let mut used_mesh = vec![doc.nodes().len() == 0; doc.meshes().len()];
+    let mut used_material = vec![false; doc.materials().len()];
+    let mut reached = vec![false; doc.nodes().len()];
+    if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
+        let mut pending = Vec::with_capacity(reached.len());
+        pending.extend(scene.nodes());
+        while let Some(n) = pending.pop() {
+            ensure!(
+                !std::mem::replace(&mut reached[n.index()], true),
+                "cycle or shared child node"
+            );
+            if let Some(mesh) = n.mesh() {
+                used_mesh[mesh.index()] = true;
+            }
+            pending.extend(n.children());
+        }
+    } else {
+        for mesh in doc.nodes().filter_map(|n| n.mesh()) {
+            used_mesh[mesh.index()] = true;
+        }
+    }
+    for mesh in doc.meshes().filter(|m| used_mesh[m.index()]) {
+        for p in mesh.primitives() {
+            if let Some(i) = p.material().index() {
+                used_material[i] = true;
+            }
+        }
+    }
+    let mut bake = materials::import_selected(doc, buffers, root, profile, &used_material)?;
+    let mut remap = vec![0u32; used_material.len()];
+    for (new, (old, _)) in used_material
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v)
+        .enumerate()
+    {
+        remap[old] = u32::try_from(new + 1)?;
+    }
     let mut meshes = Vec::with_capacity(doc.meshes().len());
     let mut default = None;
     for mesh in doc.meshes() {
+        if !used_mesh[mesh.index()] {
+            meshes.push(Vec::new());
+            continue;
+        }
         let mut parts = Vec::with_capacity(mesh.primitives().len());
         for p in mesh.primitives() {
+            if !matches!(
+                p.mode(),
+                Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
+            ) {
+                eprintln!(
+                    "mesh {} primitive {}: skipping unsupported {:?} topology",
+                    mesh.index(),
+                    p.index(),
+                    p.mode()
+                );
+                continue;
+            }
+            if p.get(&Semantic::Colors(0)).is_some() {
+                eprintln!(
+                    "mesh {} primitive {}: COLOR_0 is preserved but not used by the standard renderer",
+                    mesh.index(),
+                    p.index()
+                );
+            }
             let material = match p.material().index() {
-                Some(i) => u32::try_from(i + 1)?,
+                Some(i) => remap[i],
                 None => *default.get_or_insert_with(|| {
                     bake.materials.push(Surface {
                         metallic: 1.,
@@ -155,7 +245,8 @@ pub fn static_scene(
         }
         meshes.push(parts);
     }
-    let mut visited = vec![false; doc.nodes().len()];
+    let mut visited = reached;
+    visited.fill(false);
     let mut stack = Vec::with_capacity(visited.len());
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
         stack.extend(scene.nodes().map(|n| (n, 0)));
@@ -179,7 +270,7 @@ pub fn static_scene(
         let mut node = Node {
             parent,
             translation,
-            rotation,
+            rotation: node_rotation(rotation)?.to_array(),
             scale,
             ..Node::default()
         };

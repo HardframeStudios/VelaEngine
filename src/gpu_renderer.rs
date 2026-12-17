@@ -381,7 +381,7 @@ impl Renderer {
                     view.instanced_epoch,
                 )
         });
-        let shared = std::sync::Arc::clone(&self.scene_gpu);
+        let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
         if allow_scatter {

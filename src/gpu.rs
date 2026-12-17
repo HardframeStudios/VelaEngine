@@ -17,6 +17,12 @@ pub mod skinning;
 pub mod warmup;
 use wgpu as w;
 
+/// Browser GPU handles are thread-affine, unlike native wgpu resources.
+#[cfg(target_arch = "wasm32")]
+pub use std::rc::Rc as GpuRef;
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::sync::Arc as GpuRef;
+
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =

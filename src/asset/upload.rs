@@ -168,6 +168,7 @@ pub fn install_environment(
 ) {
     use crate::lighting::{gpu_ibl::Environment, gpu_layouts::uniform_buffer};
     let env = Environment {
+        installed: true,
         cube: texture.texture.create_view(&w::TextureViewDescriptor {
             dimension: Some(w::TextureViewDimension::Cube),
             ..Default::default()

@@ -290,6 +290,7 @@ pub struct Survey {
     pub inspector: Inspector,
     pub server: web::Server,
     pub rgba: Vec<u8>,
+    pub demand: Vec<u32>,
     pub time: Time,
     pub evicted: usize,
     pub last: Instant,
@@ -381,6 +382,7 @@ impl Survey {
             inspector,
             server,
             rgba: Vec::with_capacity((WIDTH * HEIGHT * 4) as usize),
+            demand: Vec::with_capacity(TEXTURES),
             time: Time::default(),
             evicted: 0,
             last: Instant::now(),
@@ -408,6 +410,7 @@ impl Survey {
             next,
             inspector,
             rgba,
+            demand,
             time,
             evicted,
             last,
@@ -470,11 +473,20 @@ impl Survey {
             )?;
             observatory.debris.bind_pages(&manager.queue, stream);
             observatory.debris.request(manager, images)?;
+            // Thousands of rows share a texture: ask once, for the largest.
+            demand.clear();
+            demand.resize(images.len(), 0);
             projected(&pipe.list, HEIGHT, |row, pixels| {
                 if let Some(id) = pipe.list.table.kind_of(row).key.material_id {
-                    manager.request_projected(&images[id as usize], pixels);
+                    let side = &mut demand[id as usize];
+                    *side = pixels.max(*side);
                 }
             });
+            for (image, &pixels) in images.iter().zip(demand.iter()) {
+                if pixels > 0 {
+                    manager.request_projected(image, pixels);
+                }
+            }
             // Keep approaching cuts low priority, preferring the visible view.
             if prefetch {
                 for &(_, row) in &next.visible {

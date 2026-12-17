@@ -53,6 +53,7 @@ pub const TANGENT: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetError {
     Header,
+    UnsupportedVersion(u32),
     Truncated,
     Size,
     Geometry,

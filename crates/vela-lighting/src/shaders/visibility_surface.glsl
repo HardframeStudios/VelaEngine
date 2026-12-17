@@ -1,5 +1,6 @@
-Surface visible_surface(ivec2 px, uvec4 vis) {
-    vec2 pixel = vec2(px)+0.5;
+// `pixel` is the centre of `px`. The raster position passed as is keeps the
+// compiler from converting it to integers and back.
+Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     vec2 screen_uv = pixel*frame.viewport.zw;
     uint row = (vis.x & 0x7FFFFFFFu) - 1u;
     Instance inst = instances[row];
@@ -17,8 +18,12 @@ Surface visible_surface(ivec2 px, uvec4 vis) {
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 object_p = (rel.x * x + rel.y * y + rel.z * z) / dot(inst.a.xyz, x);
     float ao = 1.0;
+    vec3 ng = vec3(0.0);
 #ifdef VELA_MATERIALS
     uvec4 packed = texelFetch(surface_tex, px, 0);
+    // Undo the prepass packing for receiver-plane shadow bias only.
+    uint face = ((packed.x >> 16u) & 0xff00u) | ((vis.y & 15u) << 24u) | ((vis.y & 0xf0000u) << 12u);
+    ng = unpack_oct_normal(face);
     vec3 orm = unpackUnorm4x8(packed.x).rgb;
     vec2 be = unpackHalf2x16(packed.z);
     inst.base.rgb *= vec3(unpackHalf2x16(packed.y), be.x);
@@ -26,5 +31,5 @@ Surface visible_surface(ivec2 px, uvec4 vis) {
     inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
     ao = orm.r;
 #endif
-    return Surface(object_p,world_p,n,vec3(0.0),true,inst.base,inst.glow,pixel,ao,false);
+    return Surface(object_p,world_p,n,ng,true,inst.base,inst.glow,pixel,ao,false);
 }

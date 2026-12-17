@@ -27,6 +27,8 @@
 
 ## Photographic post-processing (`post` / `vela-post`)
 
+Optional Cargo features: `temporal-upscaling` reconstructs a full-resolution image from a smaller render target, `dynamic-resolution` adjusts that scale to a frame-time budget, `motion-vectors` exports per-pixel motion, and `ssr` enables screen-space reflections.
+
 ```sh
 cargo run --release --example volumetrics -- --post rain
 cargo run --release --example volumetrics -- --headless --post underwater --output /tmp/underwater.ppm

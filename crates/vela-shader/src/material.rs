@@ -6,8 +6,8 @@ use crate::{
     error::ShaderError,
     tsl,
     tsl_ops::{
-        Bool, Float, Mat4Node, Uint, Vec2Node, Vec3Node, Vec4Node, float, if_, select, uint, vec2,
-        vec3, vec3_splat, vec4_xyz, wgsl_call,
+        Bool, Float, Mat4Node, Uint, Vec3Node, Vec4Node, float, if_, select, uint, vec2, vec3,
+        vec3_splat, vec4_xyz, wgsl_call,
     },
 };
 
@@ -344,23 +344,33 @@ impl NodeMaterial {
                     (float(1.0) - v.dot(h).clamp(float(0.0), float(1.0))).pow(float(5.0)),
                 );
                 let albedo = base_rgb * (float(1.0) - metal);
-                let diffuse = albedo * (vec3_splat(float(1.0)) - f);
+                let [white, raw] = crate::ggx::directional_albedo(nv, rough, nv.sqrt());
+                let bias = raw.clamp(float(0.), white);
+                let one = vec3_splat(float(1.));
+                let gain = one + f0 * (float(1.) / white - 1.);
+                let spec = ((f0 * (white - bias) + vec3_splat(bias)) * gain).min(one);
+                let diffuse = albedo * (one - spec);
                 let vis: Float = wgsl_call("_scene_visibility", &[world_p.0, n.0, nl.0]);
                 let radiance: Vec4Node = frame.field("radiance");
-                let direct = (diffuse / float(std::f32::consts::PI) + f * (d * smith))
+                let direct = (diffuse / float(std::f32::consts::PI) + f * gain * (d * smith))
                     * radiance.rgb()
                     * (nl * vis);
 
-                let ab: Vec2Node = wgsl_call("_scene_env_brdf", &[nv.0, rough.0]);
-                let f_env = (f0 * ab.x() + vec3_splat(ab.y()))
-                    .clamp(vec3_splat(float(0.0)), vec3_splat(float(1.0)));
                 let r_dir = (-v).reflect(n);
                 let sky: Vec4Node = frame.field("sky");
                 let ground: Vec4Node = frame.field("ground");
                 let hemi_diff = ground.rgb().mix(sky.rgb(), n.y() * 0.5 + 0.5);
-                let hemi_spec = ground.rgb().mix(sky.rgb(), r_dir.y() * 0.5 + 0.5);
-                let ambient =
-                    hemi_diff * albedo * (vec3_splat(float(1.0)) - f_env) + hemi_spec * f_env;
+                let a = rough * rough;
+                let width = a * 1.6;
+                let ry = r_dir.y();
+                let lobe = ry * (ry * ry + width * width).inverse_sqrt();
+                let tilt = (n.y() * n.y()).min(float(1.));
+                let support =
+                    tilt * tilt * width * width / (width * width + (1.0 - tilt) * ry * ry);
+                let t = support + (1.0 - support) * a * a;
+                let weight = 0.5 + 0.5 * (lobe * (1.0 - t) + n.y() * t);
+                let hemi_spec = ground.rgb().mix(sky.rgb(), weight);
+                let ambient = hemi_diff * diffuse + hemi_spec * spec;
                 let mapped: Vec3Node =
                     wgsl_call("_scene_tonemap", &[(emissive + ambient + direct).0]);
                 let out_color = vec4_xyz(mapped, float(1.0));
@@ -392,14 +402,6 @@ struct Instance {
 fn _scene_tonemap(radiance: vec3f) -> vec3f {
     let c = max(radiance, vec3f(0.0));
     return (c * (c * 2.51 + 0.03)) / (c * (c * 2.43 + 0.59) + 0.14);
-}
-
-fn _scene_env_brdf(nv: f32, rough: f32) -> vec2f {
-    let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4f(1.0, 0.0425, 1.04, -0.04);
-    let r = rough * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    return clamp(vec2f(-1.04, 1.04) * a004 + r.zw, vec2f(0.0), vec2f(1.0));
 }
 
 fn _scene_visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {

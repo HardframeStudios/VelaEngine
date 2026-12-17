@@ -136,6 +136,8 @@ impl GpuSkin {
             mapped_at_creation: false,
         });
         let geometry = Geometry(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: true,
             vertices: g.0.vertices.clone(),
             indices: g.0.indices.clone(),
             attributes: g.0.attributes.clone(),
@@ -161,6 +163,21 @@ impl GpuSkin {
         device: &w::Device,
         queue: &w::Queue,
         encoder: &mut w::CommandEncoder,
+        pool: &GeometryPool,
+        palette: &BonePalette,
+        weights: [&[f32]; 2],
+    ) -> Result<()> {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        self.encode_pass(device, queue, &mut pass, pool, palette, weights)
+    }
+
+    /// Batch distinct characters in one compute pass. Submit before encoding
+    /// another pose for the same character (the frame buffer is reused).
+    pub fn encode_pass(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pass: &mut w::ComputePass<'_>,
         pool: &GeometryPool,
         palette: &BonePalette,
         weights: [&[f32]; 2],
@@ -218,7 +235,6 @@ impl GpuSkin {
                 }),
             )
         });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
@@ -226,7 +242,7 @@ impl GpuSkin {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             let stream = slot.deformation.get_or_init(|| {
-                Arc::new(PreviousPositions {
+                super::GpuRef::new(PreviousPositions {
                     buffer: self.previous.clone(),
                     revision: AtomicU64::new(0),
                 })

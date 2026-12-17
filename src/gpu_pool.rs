@@ -134,7 +134,7 @@ pub struct Slot {
     pub owner: Weak<Data>,
     /// Registered by the first compute dispatch, not by static uploads.
     #[cfg(all(feature = "gpu-skinning", feature = "post"))]
-    pub deformation: std::sync::OnceLock<Arc<super::skinning::PreviousPositions>>,
+    pub deformation: std::sync::OnceLock<super::GpuRef<super::skinning::PreviousPositions>>,
     /// Added to every index: pass as `base_vertex` of `draw_indexed`.
     pub base_vertex: u32,
     pub first_index: u32,
@@ -619,6 +619,17 @@ impl GeometryPool {
         queue: &w::Queue,
         g: &Geometry,
     ) -> Result<(), BufferTooLarge> {
+        self.write_base_from(device, queue, g, None)
+    }
+
+    /// Deformed positions live only on the GPU, not in `Geometry::vertices`.
+    pub fn write_base_from(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+        pose: Option<(&mut w::CommandEncoder, &w::Buffer, u32)>,
+    ) -> Result<(), BufferTooLarge> {
         let v_len = g.vertices().len() as u64;
         let i_len = g.indices().len() as u64;
         let limit = Self::storage_limit(device);
@@ -643,11 +654,21 @@ impl GeometryPool {
             limit,
         })?;
 
-        queue.write_buffer(
-            &self.vertices,
-            base_vertex * Self::VERTEX_BYTES,
-            bytemuck::cast_slice(g.vertices()),
-        );
+        if let Some((encoder, old, offset)) = pose {
+            encoder.copy_buffer_to_buffer(
+                old,
+                u64::from(offset) * Self::VERTEX_BYTES,
+                &self.vertices,
+                base_vertex * Self::VERTEX_BYTES,
+                v_len * Self::VERTEX_BYTES,
+            );
+        } else {
+            queue.write_buffer(
+                &self.vertices,
+                base_vertex * Self::VERTEX_BYTES,
+                bytemuck::cast_slice(g.vertices()),
+            );
+        }
         queue.write_buffer(
             &self.indices,
             first_index * 4,
@@ -767,7 +788,7 @@ impl GeometryPool {
                     need[4] += u64::from(grp.tri_count);
                 }
             }
-            live.push((g, slot.index_count > 0, slot.dag_group_count > 0));
+            live.push((g, slot.clone()));
         }
         let limit = Self::storage_limit(device);
         let bytes = [
@@ -794,6 +815,18 @@ impl GeometryPool {
                 required: need[3] * 4,
                 limit: Self::MAX_CLUSTER_VERT_WORDS * 4,
             });
+        }
+        let mut poses = live
+            .iter()
+            .any(|(g, slot)| g.deformable() && slot.vertex_count != 0)
+            .then(|| {
+                (
+                    device.create_command_encoder(&Default::default()),
+                    self.vertices.clone(),
+                )
+            });
+        if poses.is_some() && need[0] <= self.vertex_capacity {
+            self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
         }
         if need[0] > self.vertex_capacity {
             self.vertex_capacity = grow(need[0], Self::VERTEX_BYTES);
@@ -848,13 +881,24 @@ impl GeometryPool {
         self.dag_vec4_len = 0;
         self.residency_len = 0;
         self.generation += 1;
-        for (g, base, dag) in live {
-            if base {
-                self.write_base(device, queue, &g)?;
+        for (g, slot) in live {
+            if slot.index_count > 0 {
+                let pose = poses
+                    .as_mut()
+                    .filter(|_| g.deformable())
+                    .map(|(encoder, buffer)| (encoder, &*buffer, slot.base_vertex));
+                self.write_base_from(device, queue, &g, pose)?;
+                #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+                if let Some(next) = self.slots.get_mut(&g.key()) {
+                    next.deformation = slot.deformation;
+                }
             }
-            if dag {
+            if slot.dag_group_count > 0 {
                 self.write(device, queue, &g)?;
             }
+        }
+        if let Some((encoder, _)) = poses {
+            queue.submit([encoder.finish()]);
         }
         Ok(())
     }

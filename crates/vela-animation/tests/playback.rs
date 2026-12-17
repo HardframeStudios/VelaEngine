@@ -70,6 +70,12 @@ fn high_speed_sweep_slides_without_sticking() {
         center: -Vec3::Y * 2.,
         half: Vec3::new(100., 0.5, 100.),
     };
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let delta = Vec3::new(1., invalid, 1.);
+        assert!(body.sweep(wall, delta).is_none());
+        assert_eq!(body.move_and_slide(&[wall], delta).displacement, Vec3::ZERO);
+        assert_eq!(body.center, Vec3::ZERO);
+    }
     let hit = body.sweep(wall, Vec3::X * 100.);
     assert_eq!(hit.map(|h| h.contact.normal), Some(-Vec3::X));
     let movement = body.move_and_slide(&[wall, floor], Vec3::new(100., -10., 3.));

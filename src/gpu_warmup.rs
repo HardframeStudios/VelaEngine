@@ -29,9 +29,7 @@ impl LightingPipeline {
                 .get_or_insert_with(|| CloudRenderer::new(device, r.surface_format));
             #[cfg(feature = "hdr")]
             self.alternate_cloud.get_or_insert_with(|| {
-                let mut cloud = CloudRenderer::new(device, wgpu::TextureFormat::Rgba16Float);
-                cloud.linear_output = true;
-                cloud
+                CloudRenderer::with_output(device, wgpu::TextureFormat::Rgba16Float, true)
             });
         }
         self

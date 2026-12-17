@@ -1,5 +1,5 @@
 //! Defects that were once reproduced and must stay fixed. Each file under tests/ is its own crate.
-#[cfg(feature = "software")]
+#[cfg(any(feature = "software", feature = "obj"))]
 use anyhow::Context;
 use vela::prelude::*;
 
@@ -422,4 +422,24 @@ f 4/4/2 5/5/2 6/6/2
     assert_eq!(groups[1].name, "quad_b");
     assert!(groups[0].geometry.uvs().is_some());
     Ok(())
+}
+
+#[test]
+fn empty_workers_and_incomplete_ray_packets() {
+    vela::workers::parallel_workers(0, |_| panic!("no jobs requested"));
+    let lanes = [1.; 4];
+    for (hz, offset) in [(&lanes[..3], 0), (&lanes[..], usize::MAX)] {
+        let boxes = vela::simd::Boxes {
+            cx: &lanes,
+            cy: &lanes,
+            cz: &lanes,
+            hx: &lanes,
+            hy: &lanes,
+            hz,
+        };
+        assert_eq!(
+            vela::view::pick::ray_boxes_x4(Vec3::ZERO, [1.; 3], 10., boxes, offset),
+            0
+        );
+    }
 }

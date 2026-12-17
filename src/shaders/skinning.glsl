@@ -35,6 +35,9 @@ void main(){
         vec4 a=row(j,w,0u), b=row(j,w,1u), c=row(j,w,2u);
         p=vec4(dot(a,p),dot(b,p),dot(c,p),1.0);
         old=vec4(dot(row(j,w,3u),old),dot(row(j,w,4u),old),dot(row(j,w,5u),old),1.0);
+        vec3 peak=max(abs(a.xyz),max(abs(b.xyz),abs(c.xyz)));
+        float inv_scale=1.0/max(1.17549435e-38,max(peak.x,max(peak.y,peak.z)));
+        a*=inv_scale; b*=inv_scale; c*=inv_scale;
         vec3 x=cross(b.xyz,c.xyz);
         float det=dot(a.xyz,x);
         if(abs(det)>1e-10){

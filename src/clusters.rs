@@ -302,6 +302,8 @@ impl Geometry {
         }
         clusters.source_triangles = Some(Arc::from(source_tris));
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(indices),
             bounds: self.bounds(),
@@ -338,6 +340,8 @@ impl Geometry {
         );
         clusters.dag = Some(Arc::new(dag));
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::from(reordered),
             bounds: self.bounds(),

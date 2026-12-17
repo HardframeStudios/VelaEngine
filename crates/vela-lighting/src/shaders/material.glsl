@@ -18,8 +18,13 @@ struct Factors {
 
 // Raster derivatives, never differences between adjacent visibility IDs.
 Factors read_maps(inout vec3 normal, vec3 world) {
-    vec2 dx = dFdx(v_uv);
-    vec2 dy = dFdy(v_uv);
+#ifdef ENTRY_prepass_fs
+    float footprint = abs(prepass.parallel.w);
+#else
+    float footprint = abs(frame.parallel.w);
+#endif
+    vec2 dx = dFdx(v_uv) * footprint;
+    vec2 dy = dFdy(v_uv) * footprint;
     vec3 px = dFdx(world);
     vec3 py = dFdy(world);
     SurfaceMaps mat = materials[v_map];

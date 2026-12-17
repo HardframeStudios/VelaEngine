@@ -112,8 +112,14 @@ impl RenderList {
             if !model.is_finite() || model.matrix3.determinant() == 0. {
                 continue;
             }
+            let inst = CloudInstance::from_affine(model);
+            let drawn = Affine3A::from_scale_rotation_translation(
+                Vec3::splat(inst.scale()),
+                inst.quat(),
+                inst.position(),
+            );
             if c.bounds().half_size.max_element() > 0.0
-                && !in_frustum(c.bounds().transformed(model), planes)
+                && !in_frustum(c.bounds().transformed(drawn), planes)
             {
                 continue;
             }
@@ -158,25 +164,12 @@ impl RenderList {
         for b in &self.cloud_batches {
             let n_inst = b.instances.len();
             let spheres = b.cloud.spheres();
-            if n_inst.saturating_mul(spheres.len()) <= 4096 {
+            if !self.skip_cpu_instances && n_inst.saturating_mul(spheres.len()) <= 4096 {
                 let mut vis = 0usize;
                 for inst_idx in b.instances.clone() {
                     let inst = self.cloud_instances[inst_idx as usize];
                     let scale = inst.scale().abs();
-                    if inst.position() == Vec3::ZERO
-                        && inst.quat() == glam::Quat::IDENTITY
-                        && (inst.scale() - 1.0).abs() < 1e-6
                     {
-                        let mut kept = Vec::new();
-                        cloud::extract_cloud(
-                            &b.cloud,
-                            Affine3A::IDENTITY,
-                            1.0,
-                            &norm_planes,
-                            &mut kept,
-                        );
-                        vis += kept.len();
-                    } else {
                         for s in spheres {
                             let r = s.outer_radius() * scale;
                             if r > 0.0
@@ -215,7 +208,19 @@ impl RenderList {
         self.eye = src.eye;
         self.parallel = src.parallel;
         self.instances.clear();
-        self.instances.extend_from_slice(&src.instances);
+        self.rows.clear();
+        self.clusters.clone_from(&src.clusters);
+        if src.instances.is_empty() {
+            self.instances.extend(src.rows.iter().map(|&row| {
+                src.table
+                    .instances
+                    .get((row & lod::ROW_MASK) as usize)
+                    .copied()
+                    .unwrap_or_default()
+            }));
+        } else {
+            self.instances.extend_from_slice(&src.instances);
+        }
         self.objects.clear();
         self.objects.extend_from_slice(&src.objects);
         self.batches.clear();

@@ -220,7 +220,9 @@ void main() {
             uint lcount = header.x;
             uint lstart = header.y;
             for (uint li = 0u; li < lcount; li = li + 1u) {
-                GpuLocalLight light = lights[cell_indices[lstart + li]];
+                uint light_id = li;
+                if (lstart != 0xffffffffu) { light_id = cell_indices[lstart + li]; }
+                GpuLocalLight light = lights[light_id];
                 vec3 oc = eye - light.world_pos_radius.xyz;
                 float rad = light.world_pos_radius.w;
                 float b = dot(ray_dir, oc);

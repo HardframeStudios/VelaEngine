@@ -337,6 +337,17 @@ pub struct SimplifyWorkspace {
     pub fem_wide: NearFaces,
 }
 
+impl SimplifyWorkspace {
+    /// Match oriented faces by exact wedge IDs, not just positions. UV seams,
+    /// reverse-wound back faces and the original leaf geometry survive.
+    pub fn has_face(&self, [a, b, c]: [u32; 3]) -> bool {
+        self.local_vtris[a as usize].iter().any(|&id| {
+            let t = self.tris[id as usize];
+            t == [a, b, c] || t == [b, c, a] || t == [c, a, b]
+        })
+    }
+}
+
 /// Collect all wedge vertex indices in `start`'s circular seam ring into `out` (`<= 32`).
 #[inline]
 pub fn collect_wedge_ring(wedge_next: &[u32], start: usize, out: &mut [u32; 32]) -> usize {

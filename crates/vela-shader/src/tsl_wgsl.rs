@@ -59,57 +59,89 @@ pub struct EntryAnalysis {
     pub hoisted: Vec<NodeId>,
     pub hoisted_names: HashMap<NodeId, String>,
     pub var_names: HashMap<u32, String>,
+    pub after_load: HashMap<u32, Vec<NodeId>>,
 }
 
 impl EntryAnalysis {
-    pub fn build(arena: &TslArena, entry: &TslEntry) -> Self {
+    pub fn build(arena: &TslArena, entry: &TslEntry) -> Result<Self, ShaderError> {
         let n = arena.nodes.len();
         let mut uses = vec![0u32; n];
-        let mut visited = vec![false; n];
-        let mut topo = Vec::with_capacity(64);
         let mut var_names = HashMap::with_capacity(16);
-
-        collect_stmt_roots(
-            arena,
-            &entry.stmts,
-            &mut uses,
-            &mut visited,
-            &mut topo,
-            &mut var_names,
-        );
+        let mut mark = |id: NodeId| {
+            if let Some(count) = uses.get_mut(id.0 as usize) {
+                *count = count.saturating_add(1);
+            }
+        };
+        collect_stmt_roots(&entry.stmts, &mut mark, &mut var_names);
         for io in &entry.outputs {
             if let Some(val) = io.value {
-                mark_expr(arena, val, &mut uses, &mut visited, &mut topo);
+                mark(val);
             }
         }
-
-        // Any pure non-trivial expression used >= 2 times is hoisted into a single `let _tN`.
-        // Only hoist nodes that do not depend on mutable `ReadVar` or impure ops so hoisting at
-        // entry top is always semantically valid!
-        let mut pure_tree = vec![false; n];
-        for &nid in &topo {
-            let node = &arena.nodes[nid.0 as usize];
-            pure_tree[nid.0 as usize] = node.pure && children_all_pure(node, &pure_tree);
+        // Children are interned before their parents. Walk the arena backwards
+        // for reachability, then forwards for placement, without recursive DFS.
+        for (idx, node) in arena.nodes.iter().enumerate().rev() {
+            if uses[idx] != 0 {
+                visit_children(&node.op, |id| {
+                    if let Some(count) = uses.get_mut(id.0 as usize) {
+                        *count = count.saturating_add(1);
+                    }
+                });
+            }
         }
-
         let mut hoisted = Vec::with_capacity(16);
         let mut hoisted_names = HashMap::with_capacity(16);
-        for &nid in &topo {
-            let idx = nid.0 as usize;
-            let node = &arena.nodes[idx];
-            if uses[idx] >= 2 && pure_tree[idx] && is_worth_hoisting(&node.op) {
-                let slot = hoisted.len();
-                hoisted.push(nid);
-                hoisted_names.insert(nid, format!("_t{slot}"));
+        let mut after_load = HashMap::<u32, Vec<NodeId>>::with_capacity(8);
+        let mut placement = Vec::with_capacity(n);
+        for (idx, node) in arena.nodes.iter().enumerate() {
+            let mut pure = node.pure;
+            let mut latest = if let NodeOp::ReadVar(var) = node.op {
+                Some(var)
+            } else {
+                None
+            };
+            let mut depth = 1u32;
+            let mut work = 1u32;
+            visit_children(&node.op, |id| {
+                if let Some(&(safe, dependency, d, cost)) = placement.get(id.0 as usize) {
+                    pure &= safe;
+                    latest = latest.max(dependency);
+                    depth = depth.max(d + 1);
+                    work = work.saturating_add(cost);
+                } else {
+                    pure = false;
+                }
+            });
+            if uses[idx] != 0 {
+                if (uses[idx] >= 2 || depth >= 32) && pure && is_worth_hoisting(&node.op) {
+                    let nid = NodeId(idx as u32);
+                    let slot = hoisted_names.len();
+                    if let Some(var) = latest {
+                        after_load
+                            .entry(var)
+                            .or_insert_with(|| Vec::with_capacity(4))
+                            .push(nid);
+                    } else {
+                        hoisted.push(nid);
+                    }
+                    hoisted_names.insert(nid, format!("_t{slot}"));
+                    depth = 1;
+                    work = 1;
+                } else if depth > 96 || work > 65536 {
+                    return Err(ShaderError::Tsl(
+                        "mutable expression too large; split it with to_var()".into(),
+                    ));
+                }
             }
+            placement.push((pure, latest, depth, work));
         }
-
-        Self {
+        Ok(Self {
             uses,
             hoisted,
             hoisted_names,
             var_names,
-        }
+            after_load,
+        })
     }
 }
 
@@ -125,74 +157,32 @@ pub fn is_worth_hoisting(op: &NodeOp) -> bool {
     )
 }
 
-pub fn children_all_pure(node: &crate::tsl::Node, pure_tree: &[bool]) -> bool {
-    let ok = |id: NodeId| pure_tree.get(id.0 as usize).copied().unwrap_or(false);
-    match &node.op {
-        NodeOp::LitBool(_) | NodeOp::LitI32(_) | NodeOp::LitU32(_) | NodeOp::LitF32(_) => true,
-        NodeOp::Ident(_) => true,
-        NodeOp::Field { base, .. } | NodeOp::Swizzle { base, .. } => ok(*base),
-        NodeOp::Index { base, index } => ok(*base) && ok(*index),
-        NodeOp::Unary { arg, .. } | NodeOp::Bitcast { arg, .. } => ok(*arg),
-        NodeOp::Binary { lhs, rhs, .. } => ok(*lhs) && ok(*rhs),
-        NodeOp::Call { args, .. } => args.iter().all(|&a| ok(a)),
-        NodeOp::Select {
-            cond,
-            if_true,
-            if_false,
-        } => ok(*cond) && ok(*if_true) && ok(*if_false),
-        NodeOp::AtomicLoad { .. } | NodeOp::AtomicRmw { .. } | NodeOp::ReadVar(_) => false,
-    }
-}
-
-pub fn mark_expr(
-    arena: &TslArena,
-    id: NodeId,
-    uses: &mut [u32],
-    visited: &mut [bool],
-    topo: &mut Vec<NodeId>,
-) {
-    let idx = id.0 as usize;
-    if idx >= arena.nodes.len() {
-        return;
-    }
-    uses[idx] = uses[idx].saturating_add(1);
-    if visited[idx] {
-        return;
-    }
-    visited[idx] = true;
-    match &arena.nodes[idx].op {
-        NodeOp::Field { base, .. } | NodeOp::Swizzle { base, .. } => {
-            mark_expr(arena, *base, uses, visited, topo);
-        }
+pub fn visit_children(op: &NodeOp, mut visit: impl FnMut(NodeId)) {
+    match op {
+        NodeOp::Field { base, .. } | NodeOp::Swizzle { base, .. } => visit(*base),
         NodeOp::Index { base, index } => {
-            mark_expr(arena, *base, uses, visited, topo);
-            mark_expr(arena, *index, uses, visited, topo);
+            visit(*base);
+            visit(*index);
         }
-        NodeOp::Unary { arg, .. } | NodeOp::Bitcast { arg, .. } => {
-            mark_expr(arena, *arg, uses, visited, topo);
-        }
+        NodeOp::Unary { arg, .. } | NodeOp::Bitcast { arg, .. } => visit(*arg),
         NodeOp::Binary { lhs, rhs, .. } => {
-            mark_expr(arena, *lhs, uses, visited, topo);
-            mark_expr(arena, *rhs, uses, visited, topo);
+            visit(*lhs);
+            visit(*rhs);
         }
-        NodeOp::Call { args, .. } => {
-            for &a in args {
-                mark_expr(arena, a, uses, visited, topo);
-            }
-        }
+        NodeOp::Call { args, .. } => args.iter().copied().for_each(visit),
         NodeOp::Select {
             cond,
             if_true,
             if_false,
         } => {
-            mark_expr(arena, *cond, uses, visited, topo);
-            mark_expr(arena, *if_true, uses, visited, topo);
-            mark_expr(arena, *if_false, uses, visited, topo);
+            visit(*cond);
+            visit(*if_true);
+            visit(*if_false);
         }
-        NodeOp::AtomicLoad { ptr } => mark_expr(arena, *ptr, uses, visited, topo),
+        NodeOp::AtomicLoad { ptr } => visit(*ptr),
         NodeOp::AtomicRmw { ptr, val, .. } => {
-            mark_expr(arena, *ptr, uses, visited, topo);
-            mark_expr(arena, *val, uses, visited, topo);
+            visit(*ptr);
+            visit(*val);
         }
         NodeOp::LitBool(_)
         | NodeOp::LitI32(_)
@@ -201,15 +191,11 @@ pub fn mark_expr(
         | NodeOp::Ident(_)
         | NodeOp::ReadVar(_) => {}
     }
-    topo.push(id);
 }
 
 pub fn collect_stmt_roots(
-    arena: &TslArena,
     stmts: &[Stmt],
-    uses: &mut [u32],
-    visited: &mut [bool],
-    topo: &mut Vec<NodeId>,
+    mark: &mut impl FnMut(NodeId),
     var_names: &mut HashMap<u32, String>,
 ) {
     for stmt in stmts {
@@ -218,24 +204,24 @@ pub fn collect_stmt_roots(
                 var_id, name, init, ..
             } => {
                 var_names.insert(*var_id, format!("{name}_{var_id}"));
-                mark_expr(arena, *init, uses, visited, topo);
+                mark(*init);
             }
             Stmt::AssignVar { value, .. } | Stmt::CompoundVar { value, .. } => {
-                mark_expr(arena, *value, uses, visited, topo);
+                mark(*value);
             }
             Stmt::Store { target, value } | Stmt::AtomicStore { target, value } => {
-                mark_expr(arena, *target, uses, visited, topo);
-                mark_expr(arena, *value, uses, visited, topo);
+                mark(*target);
+                mark(*value);
             }
-            Stmt::Expr(e) => mark_expr(arena, *e, uses, visited, topo),
+            Stmt::Expr(e) => mark(*e),
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                mark_expr(arena, *cond, uses, visited, topo);
-                collect_stmt_roots(arena, then_body, uses, visited, topo, var_names);
-                collect_stmt_roots(arena, else_body, uses, visited, topo, var_names);
+                mark(*cond);
+                collect_stmt_roots(then_body, mark, var_names);
+                collect_stmt_roots(else_body, mark, var_names);
             }
             Stmt::ForRange {
                 iter_var,
@@ -246,15 +232,15 @@ pub fn collect_stmt_roots(
                 ..
             } => {
                 var_names.insert(*iter_var, format!("{iter_name}_{iter_var}"));
-                mark_expr(arena, *start, uses, visited, topo);
-                mark_expr(arena, *end, uses, visited, topo);
-                collect_stmt_roots(arena, body, uses, visited, topo, var_names);
+                mark(*start);
+                mark(*end);
+                collect_stmt_roots(body, mark, var_names);
             }
             Stmt::While { cond, body } => {
-                mark_expr(arena, *cond, uses, visited, topo);
-                collect_stmt_roots(arena, body, uses, visited, topo, var_names);
+                mark(*cond);
+                collect_stmt_roots(body, mark, var_names);
             }
-            Stmt::Return(Some(v)) => mark_expr(arena, *v, uses, visited, topo),
+            Stmt::Return(Some(v)) => mark(*v),
             Stmt::Break
             | Stmt::Continue
             | Stmt::Discard
@@ -266,7 +252,7 @@ pub fn collect_stmt_roots(
 }
 
 pub fn emit_entry(arena: &TslArena, entry: &TslEntry, out: &mut String) -> Result<(), ShaderError> {
-    let analysis = EntryAnalysis::build(arena, entry);
+    let analysis = EntryAnalysis::build(arena, entry)?;
     let ret_struct = if entry.outputs.len() > 1 {
         let name = format!("_Out_{}", entry.name);
         let _ = writeln!(out, "struct {name} {{");
@@ -356,6 +342,14 @@ pub fn emit_stmts(
                 let _ = write!(out, "var {vname}: {} = ", ty.wgsl());
                 emit_expr(arena, analysis, *init, out);
                 out.push_str(";\n");
+                if let Some(bindings) = analysis.after_load.get(var_id) {
+                    for &id in bindings {
+                        push_indent(out, indent);
+                        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
+                        emit_expr_inline(arena, analysis, id, out, true);
+                        out.push_str(";\n");
+                    }
+                }
             }
             Stmt::AssignVar { var_id, value } => {
                 let vname = analysis.var_names.get(var_id).map_or("_v", String::as_str);
@@ -476,18 +470,26 @@ pub fn emit_expr_inline(
     };
     match &node.op {
         NodeOp::LitBool(b) => out.push_str(if *b { "true" } else { "false" }),
-        NodeOp::LitI32(v) => {
-            let _ = write!(out, "{v}i");
-        }
+        NodeOp::LitI32(v) => match *v {
+            i32::MIN => out.push_str("bitcast<i32>(2147483648u)"),
+            n if n < 0 => {
+                let _ = write!(out, "({v}i)");
+            }
+            _ => {
+                let _ = write!(out, "{v}i");
+            }
+        },
         NodeOp::LitU32(v) => {
             let _ = write!(out, "{v}u");
         }
         NodeOp::LitF32(bits) => {
             let v = f32::from_bits(*bits);
-            if v.fract() == 0.0 && v.is_finite() {
-                let _ = write!(out, "{v:.1}");
+            if !v.is_finite() {
+                let _ = write!(out, "bitcast<f32>({bits}u)");
+            } else if v.is_sign_negative() {
+                let _ = write!(out, "({v:?})");
             } else {
-                let _ = write!(out, "{v}");
+                let _ = write!(out, "{v:?}");
             }
         }
         NodeOp::Ident(name) => out.push_str(name),

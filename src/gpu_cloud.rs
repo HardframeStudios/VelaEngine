@@ -141,12 +141,22 @@ pub struct CloudRenderer {
 
 impl CloudRenderer {
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        Self::with_output(device, format, false)
+    }
+
+    /// The lighting HDR target also carries visibility when post is enabled.
+    pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
         let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
         let uniform_stride = (size_of::<CloudFrame>() as u32).next_multiple_of(align);
         let uniform_capacity = 8u32;
 
-        let pipes =
-            create_cloud_pipelines(device, format, CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER);
+        let pipes = crate::gpu::cloud_layouts::cloud_pipelines(
+            device,
+            format,
+            CLOUD_COMPUTE_SHADER,
+            CLOUD_RENDER_SHADER,
+            linear_output,
+        );
 
         let uniform = create_uniform_buffer(device, uniform_stride, uniform_capacity);
         let instance_capacity = 256u32;
@@ -217,7 +227,7 @@ impl CloudRenderer {
             allocated_orbital: max_orbital,
             split_px: 7.0,
             time_seconds: 0.0,
-            linear_output: false,
+            linear_output,
             active_batches: 0,
             stat_staging,
             stat_tx,
@@ -708,6 +718,44 @@ impl CloudRenderer {
         pass.draw_indirect(&self.state, 16);
         pass.set_pipeline(&self.orbital_pipe);
         pass.draw_indirect(&self.state, 80);
+    }
+
+    /// Composite over an existing reverse-Z target. Supply the visibility
+    /// attachment for linear output with post enabled, matching `with_output`.
+    pub fn composite(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        target: &w::TextureView,
+        depth: &w::TextureView,
+        visibility: Option<&w::TextureView>,
+    ) {
+        let color = w::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: w::Operations {
+                load: w::LoadOp::Load,
+                store: w::StoreOp::Store,
+            },
+        };
+        let attachments = [
+            Some(color.clone()),
+            visibility.map(|view| w::RenderPassColorAttachment { view, ..color }),
+        ];
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("vela-lighting clouds"),
+            color_attachments: &attachments[..1 + usize::from(visibility.is_some())],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw(&mut pass);
     }
 
     /// Schedule a non-blocking 96-byte counter copy after `encode`.

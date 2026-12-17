@@ -103,6 +103,9 @@ pub struct VertexAttributes {
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
 /// renderers index `vertices` with `indices` and cull with `bounds` unchecked.
 pub struct Data {
+    /// Vertex positions and normals may change without a transform edit.
+    #[cfg(feature = "gpu-skinning")]
+    pub deformable: bool,
     pub vertices: Arc<[Vertex]>,
     pub indices: Arc<[u32]>,
     pub bounds: Bounds,
@@ -115,6 +118,16 @@ pub struct Data {
 #[derive(Clone)]
 pub struct Geometry(pub Arc<Data>);
 impl Geometry {
+    pub fn deformable(&self) -> bool {
+        #[cfg(feature = "gpu-skinning")]
+        {
+            self.0.deformable
+        }
+        #[cfg(not(feature = "gpu-skinning"))]
+        {
+            false
+        }
+    }
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, GeometryError> {
         Self::new_with_attributes(vertices, indices, VertexAttributes::default())
     }
@@ -162,6 +175,8 @@ impl Geometry {
             max = max.max(p);
         }
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
             bounds: Bounds::from_min_max(min, max),
@@ -178,6 +193,8 @@ impl Geometry {
         let mut attrs = self.0.attributes.clone();
         attrs.uvs = Some(Arc::from(uvs));
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -194,6 +211,8 @@ impl Geometry {
         let mut attrs = self.0.attributes.clone();
         attrs.colors = Some(Arc::from(colors));
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -210,6 +229,8 @@ impl Geometry {
         let mut attrs = self.0.attributes.clone();
         attrs.tangents = Some(Arc::from(tangents));
         Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices: Arc::clone(&self.0.vertices),
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
@@ -284,7 +305,13 @@ impl Geometry {
         let mut uvs = Vec::with_capacity(24);
         let mut i = Vec::with_capacity(36);
         for n in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
-            let a = if n.y == 0. { Vec3::Y } else { Vec3::X };
+            let a = if n.x != 0. {
+                -n.x * Vec3::Z
+            } else if n.z < 0. {
+                -Vec3::X
+            } else {
+                Vec3::X
+            };
             let b = n.cross(a);
             let k = v.len() as u32;
             for (p, uv) in [
@@ -392,7 +419,7 @@ impl Geometry {
                     Vec3::new(sin * radius, y * height, cos * radius),
                     normal,
                 ));
-                uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin]);
+                uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin * normal.y]);
                 let (a, b) = (center + 1 + column, center + 1 + (column + 1) % n);
                 indices.extend(if y > 0. {
                     [center, a, b]
@@ -469,7 +496,7 @@ impl Geometry {
         if !(radius.is_finite() && radius > 0. && segments >= 3 && rings >= 2) {
             return Err(GeometryError::InvalidDimension);
         }
-        let grid = Self::surface(segments, rings, |u, v| {
+        let mut grid = Self::surface(segments, rings, |u, v| {
             // sin(TAU) and sin(PI) are not zero in f32: pin the last column and row.
             let (s, c) = if u == 1. {
                 (0., 1.)
@@ -481,24 +508,38 @@ impl Geometry {
             } else {
                 (v * std::f32::consts::PI).sin_cos()
             };
-            let n = Vec3::new(r * c, y, r * s);
+            let n = Vec3::new(-r * c, y, r * s);
             Vertex::new(n * radius, n)
         })?;
-        // Each pole quad has one zero-area triangle; keep only the other one.
-        let last = (rings - 1) * segments;
-        let indices = grid
-            .indices()
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .zip(0u32..)
-            .flat_map(|(quad, i)| {
-                let start = if i < segments { 3 } else { 0 };
-                let end = if i >= last { 3 } else { 6 };
-                quad[start..end].iter().copied()
-            })
-            .collect();
-        Self::new_with_attributes(grid.vertices().to_vec(), indices, grid.0.attributes.clone())
+        let Some(data) = Arc::get_mut(&mut grid.0) else {
+            return Err(GeometryError::InvalidVertex);
+        };
+        if let Some(uvs) = &mut data.attributes.uvs {
+            for [u, v] in Arc::make_mut(uvs) {
+                if *v == 0. {
+                    *u += 0.5 / segments as f32;
+                }
+                if *v == 1. {
+                    *u -= 0.5 / segments as f32;
+                }
+                *v = 1. - *v;
+            }
+        }
+        let mut indices = Vec::with_capacity(6 * segments as usize * (rings - 1) as usize);
+        for y in 0..rings {
+            for x in 0..segments {
+                let b = y * (segments + 1) + x;
+                let c = b + segments + 1;
+                if y != 0 {
+                    indices.extend([b + 1, b, c + 1]);
+                }
+                if y + 1 != rings {
+                    indices.extend([b, c, c + 1]);
+                }
+            }
+        }
+        data.indices = indices.into();
+        Ok(grid)
     }
 }
 
@@ -622,6 +663,13 @@ pub struct Mesh {
     pub double_sided: bool,
 }
 impl Mesh {
+    pub fn deformable(&self) -> bool {
+        self.geometry.deformable()
+            || self
+                .levels
+                .as_ref()
+                .is_some_and(|levels| levels.iter().any(|level| level.geometry.deformable()))
+    }
     pub fn new(geometry: Geometry, material: impl Into<Material>) -> Self {
         let bounds = geometry.bounds();
         let radius = bounds.half_size.length();

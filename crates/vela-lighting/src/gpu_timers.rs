@@ -10,6 +10,18 @@ pub const STAGE_SLOTS: usize = 13 + cfg!(feature = "frame-timing") as usize;
 #[cfg(feature = "frame-timing")]
 pub const SLOT_COMPOSITE: usize = 13;
 pub const MAX_TIMER_SPANS: usize = 32;
+
+/// Union length and elapsed span of valid timestamp pairs in hardware ticks.
+pub fn scene_intervals(intervals: &mut [(u64, u64)]) -> Option<(u64, u64)> {
+    intervals.sort_unstable();
+    let &(first, mut end) = intervals.first()?;
+    let mut active = end.saturating_sub(first);
+    for &(left, right) in &intervals[1..] {
+        active += right.saturating_sub(end.max(left));
+        end = end.max(right);
+    }
+    Some((active, end.saturating_sub(first)))
+}
 pub const QUERY_COUNT: u32 = (MAX_TIMER_SPANS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
 pub const INVALID_SPAN: u8 = u8::MAX;
@@ -130,6 +142,8 @@ impl StageTimers {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
                     #[cfg(feature = "frame-timing")]
                     let mut first = u64::MAX;
+                    let mut intervals = [(0, 0); MAX_TIMER_SPANS];
+                    let mut count = 0;
                     let mut sums = [0.0f64; STAGE_SLOTS];
                     let mut valid = [false; STAGE_SLOTS];
                     for (span_idx, &slot_u8) in self.inflight_slots[..self.inflight_count]
@@ -153,15 +167,23 @@ impl StageTimers {
                                 self.frame_ms = end
                                     .checked_sub(first)
                                     .map(|dt| (dt as f64 * self.ms_per_tick) as f32);
-                            } else {
+                                continue;
+                            }
+                            #[cfg(feature = "frame-timing")]
+                            {
                                 first = first.min(start);
                             }
+                            intervals[count] = (start, end);
+                            count += 1;
                         }
                     }
                     let slot_ms =
                         |slot: usize| -> Option<f64> { valid[slot].then_some(sums[slot]) };
                     self.sample_seq = self.sample_seq.wrapping_add(1);
+                    let totals = scene_intervals(&mut intervals[..count]);
                     self.latest = PassTimings {
+                        active_ms: totals.map(|(dt, _)| dt as f64 * self.ms_per_tick),
+                        elapsed_ms: totals.map(|(_, dt)| dt as f64 * self.ms_per_tick),
                         sample_seq: self.sample_seq,
                         shadows_ms: slot_ms(SLOT_SHADOWS),
                         occlusion_early_ms: slot_ms(SLOT_OCCLUSION_EARLY),

@@ -33,6 +33,8 @@ impl Default for ResourceBudget {
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ResourceStats {
+    pub created: usize,
+    pub failed: usize,
     pub geometry_bytes: u64,
     /// Includes partially uploaded allocations and old versions during replacement.
     pub texture_bytes: u64,
@@ -74,7 +76,7 @@ impl SharedImage {
             .ok_or(TextureError::InvalidMipCount)?;
         #[cfg(feature = "range-streaming")]
         if let Some(file) = &self.disk {
-            if tail.bytes > (pages.budget.min(64 << 10) & !15) as u64 {
+            if tail.bytes > (pages.budget.min(super::ranges::PageCache::WINDOW) & !15) as u64 {
                 return Ok(false);
             }
             let start = levels[0].start;
@@ -237,6 +239,8 @@ impl Upload {
 }
 
 pub struct Entry {
+    /// A failed image is quarantined until cleared by the caller or released.
+    pub error: Option<TextureError>,
     pub source: Arc<SharedImage>,
     pub last_seen: u64,
     pub priority: u32,
@@ -273,6 +277,7 @@ pub struct ResidencyManager {
     pub ranking: Vec<Retention>,
     /// Ordinary replacements per frame; a smaller hard byte cap takes precedence.
     pub eviction_limit: usize,
+    pub creation_limit: usize,
     /// Worst-ranked unfunded residents are popped first, only on actual admission.
     pub victims: Vec<usize>,
     pub stats: ResourceStats,
@@ -300,6 +305,7 @@ impl ResidencyManager {
             detail_side: None,
             ranking: Vec::with_capacity(32),
             eviction_limit: 64,
+            creation_limit: 64,
             victims: Vec::with_capacity(64),
             stats: ResourceStats::default(),
             entries: HashMap::with_capacity(32),
@@ -345,17 +351,7 @@ impl ResidencyManager {
     /// owners to return those ranges to the geometry pool on the next frame.
     pub fn trim_geometry(&mut self, pool: &mut GeometryPool, flat: u64) {
         let limit = self.budget.geometry_bytes.saturating_sub(flat);
-        while pool.streamer.resident_bytes > limit {
-            let Some((ai, gid)) = pool.find_lru_leaf_victim(
-                pool.streamer.assets.len(),
-                0,
-                &[],
-                pool.streamer.frame_counter,
-            ) else {
-                break;
-            };
-            pool.evict_leaf(&self.queue, ai, gid);
-        }
+        pool.trim_resident_bytes(&self.queue, limit);
         self.stats.geometry_bytes = self.flat_bytes + pool.streamer.resident_bytes;
     }
 
@@ -464,6 +460,7 @@ impl ResidencyManager {
         let entry = self.entries.entry(key).or_insert_with(|| {
             self.sequence += 1;
             Entry {
+                error: None,
                 source: source.clone(),
                 last_seen: self.frame,
                 priority,
@@ -569,7 +566,16 @@ impl ResidencyManager {
         let (hot, cold) = self.order.split_at(visible);
         for key in hot {
             if let Some(e) = self.entries.get_mut(key) {
-                e.target = e.source.tail(1, free, limit);
+                if e.error.is_some() {
+                    self.stats.failed += 1;
+                    e.target = e
+                        .active
+                        .as_ref()
+                        .map(|a| a.tail)
+                        .filter(|t| t.bytes <= free);
+                } else {
+                    e.target = e.source.tail(1, free, limit);
+                }
                 if let Some(tail) = e.target {
                     free -= tail.bytes;
                 } else {
@@ -579,6 +585,7 @@ impl ResidencyManager {
         }
         for key in hot {
             if let Some(e) = self.entries.get_mut(key)
+                && e.error.is_none()
                 && let Some(minimum) = e.target
             {
                 let available = free + minimum.bytes;
@@ -617,7 +624,8 @@ impl ResidencyManager {
                         bandwidth,
                         #[cfg(feature = "range-streaming")]
                         &mut self.pages,
-                    )? {
+                    ).unwrap_or_else(|err| {e.error = Some(err); self.stats.failed += 1; false})
+                {
                     let smaller = select(available - old.tail.bytes);
                     if smaller.bytes > old.tail.bytes {
                         smaller
@@ -678,7 +686,16 @@ impl ResidencyManager {
                     .map(|a| a.tail)
                     .filter(|t| t.bytes <= free);
                 if e.last_seen == self.frame && e.active.is_none() {
-                    e.target = e.source.tail(1, free, limit);
+                    if e.error.is_some() {
+                        self.stats.failed += 1;
+                        e.target = e
+                            .active
+                            .as_ref()
+                            .map(|a| a.tail)
+                            .filter(|t| t.bytes <= free);
+                    } else {
+                        e.target = e.source.tail(1, free, limit);
+                    }
                 }
                 if let Some(t) = e.target {
                     free -= t.bytes;
@@ -744,7 +761,9 @@ impl ResidencyManager {
         result?;
         self.entries.retain(|_, e| {
             self.stats.resident += usize::from(e.active.is_some());
-            e.active.is_some() || e.pending.is_some()
+            e.active.is_some()
+                || e.pending.is_some()
+                || (e.error.is_some() && e.last_seen == self.frame)
         });
         self.stats.texture_uploaded += budget - remaining;
         pool.policy = StreamingPolicy::Budgeted {
@@ -785,64 +804,95 @@ impl ResidencyManager {
         }
         for index in 0..self.order.len() {
             let key = self.order[index];
-            let e = &self.entries[&key];
-            let Some(tail) = e.target else {
-                continue;
-            };
-            if e.active.as_ref().is_some_and(|a| a.tail == tail) {
-                self.stats.cache_hits += usize::from(e.last_seen == self.frame);
-                self.stats.pending += usize::from(e.preview);
+            if self.entries[&key].error.is_some() {
                 continue;
             }
-            if e.last_seen != self.frame
-                || *remaining < e.source.header.block().1 as u64
-                || (e.pending.is_none() && !self.admit(key, tail, *remaining)?)
-            {
-                self.stats.pending += 1;
-                continue;
-            }
-            let Some(e) = self.entries.get_mut(&key) else {
-                continue;
-            };
-            if let Some(upload) = &mut e.pending
-                && upload.advance(
-                    &e.source,
-                    &self.queue,
-                    remaining,
-                    #[cfg(feature = "range-streaming")]
-                    &mut self.pages,
-                )?
-            {
+            if let Err(error) = self.transfer_one(
+                key,
+                remaining,
                 #[cfg(feature = "mip-reuse")]
-                if let Some(old) = &e.active {
-                    let encoder = copies.get_or_insert_with(|| {
-                        self.device.create_command_encoder(&Default::default())
-                    });
-                    let start = old.tail.first - tail.first;
-                    for mip in start..upload.layout.mip_count {
-                        encoder.copy_texture_to_texture(
-                            w::TexelCopyTextureInfo {
-                                mip_level: mip - start,
-                                ..old.texture.texture.as_image_copy()
-                            },
-                            w::TexelCopyTextureInfo {
-                                mip_level: mip,
-                                ..upload.allocation.texture.texture.as_image_copy()
-                            },
-                            upload.layout.level(mip)?.physical,
-                        );
-                    }
-                    self.stats.texture_copied += old.tail.bytes;
+                copies,
+            ) && let Some(e) = self.entries.get_mut(&key)
+            {
+                if let Some(pending) = e.pending.take() {
+                    self.stats.texture_bytes -= pending.allocation.tail.bytes;
                 }
-                if let Some(old) = &e.active {
-                    self.stats.texture_bytes -= old.tail.bytes;
-                }
-                e.active = e.pending.take().map(|p| p.allocation);
-                self.generation += 1;
+                e.error = Some(error);
+                self.stats.failed += 1;
             }
-            if e.preview || e.active.as_ref().is_none_or(|a| a.tail != tail) {
+        }
+        Ok(())
+    }
+    pub fn transfer_one(
+        &mut self,
+        key: usize,
+        remaining: &mut u64,
+        #[cfg(feature = "mip-reuse")] copies: &mut Option<w::CommandEncoder>,
+    ) -> Result<(), TextureError> {
+        let e = &self.entries[&key];
+        let Some(tail) = e.target else {
+            return Ok(());
+        };
+        if e.active.as_ref().is_some_and(|a| a.tail == tail) {
+            self.stats.cache_hits += usize::from(e.last_seen == self.frame);
+            self.stats.pending += usize::from(e.preview);
+            return Ok(());
+        }
+        if e.last_seen != self.frame
+            || (e.active.as_ref().is_none_or(|a| a.tail.bytes <= tail.bytes)
+                && *remaining < e.source.header.block().1 as u64)
+            || (e.pending.is_none() && self.stats.created >= self.creation_limit)
+            || (e.pending.is_none() && !self.admit(key, tail, *remaining)?)
+        {
+            if self.entries[&key]
+                .active
+                .as_ref()
+                .is_none_or(|a| a.tail != tail)
+            {
                 self.stats.pending += 1;
             }
+            return Ok(());
+        }
+        let Some(e) = self.entries.get_mut(&key) else {
+            return Ok(());
+        };
+        if let Some(upload) = &mut e.pending
+            && upload.advance(
+                &e.source,
+                &self.queue,
+                remaining,
+                #[cfg(feature = "range-streaming")]
+                &mut self.pages,
+            )?
+        {
+            #[cfg(feature = "mip-reuse")]
+            if let Some(old) = &e.active {
+                let encoder = copies
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+                let start = old.tail.first - tail.first;
+                for mip in start..upload.layout.mip_count {
+                    encoder.copy_texture_to_texture(
+                        w::TexelCopyTextureInfo {
+                            mip_level: mip - start,
+                            ..old.texture.texture.as_image_copy()
+                        },
+                        w::TexelCopyTextureInfo {
+                            mip_level: mip,
+                            ..upload.allocation.texture.texture.as_image_copy()
+                        },
+                        upload.layout.level(mip)?.physical,
+                    );
+                }
+                self.stats.texture_copied += old.tail.bytes;
+            }
+            if let Some(old) = &e.active {
+                self.stats.texture_bytes -= old.tail.bytes;
+            }
+            e.active = e.pending.take().map(|p| p.allocation);
+            self.generation += 1;
+        }
+        if e.preview || e.active.as_ref().is_none_or(|a| a.tail != tail) {
+            self.stats.pending += 1;
         }
         Ok(())
     }

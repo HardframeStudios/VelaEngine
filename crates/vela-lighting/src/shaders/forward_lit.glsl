@@ -6,10 +6,8 @@
 // - Stage 4: Screen-space GTAO multi-bounce + specular occlusion + world Bent Normal hemisphere
 // - Stage 5: Screen-space contact shadows combined exclusively with sun direct term
 // - Stage 6: Forward+ 3D logarithmic froxel clustered point & spot lights
-
 #include "common.glsl"
 #include "fog_common.glsl"
-
 const uint STAGE_CSM = 1u;
 const uint STAGE_SHADOW_CACHE = 2u;
 const uint STAGE_HDR = 4u;
@@ -17,7 +15,6 @@ const uint STAGE_GTAO = 8u;
 const uint STAGE_BENT_NORMAL = 16u;
 const uint STAGE_CONTACT_SHADOWS = 32u;
 const uint STAGE_CLUSTERED_LIGHTS = 64u;
-
 const uint DEBUG_LIT = 0u;
 const uint DEBUG_CASCADES = 1u;
 const uint DEBUG_CACHE_STATUS = 2u;
@@ -28,7 +25,6 @@ const uint DEBUG_BENT_NORMALS = 6u;
 const uint DEBUG_CONTACT_SHADOWS = 7u;
 const uint DEBUG_LIGHT_CLUSTERS = 8u;
 const uint DEBUG_GEOMETRY_CLUSTERS = 9u;
-
 layout(std140, set = 0, binding = 0) uniform LitFrame {
     mat4 clip;
     mat4 inv_clip_rel;
@@ -43,7 +39,7 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     vec4 cascade_depth_bias;
     vec4 view_z_row;
     vec4 eye;           // xyz = eye, w = exposure
-    vec4 parallel;      // xyz = parallel view dir, w = is_ortho
+    vec4 parallel;      // xyz = parallel view dir, w = signed texture gradient scale (+ortho, -perspective)
     vec4 sun;           // xyz = sun dir, w = source_radius
     vec4 radiance;      // xyz = sun radiance, w = inv_shadow_size
     vec4 sky;           // xyz = sky ambient, w = normal_bias
@@ -59,14 +55,12 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     vec4 ssr_range; // near, far, steps, unused
 #endif
 } frame;
-
 struct GpuLocalLight {
     vec4 world_pos_radius;
     vec4 color_falloff;
     vec4 spot_dir_cos;
     vec4 attenuation;
 };
-
 struct Instance {
     vec4 a;
     vec4 b;
@@ -74,18 +68,14 @@ struct Instance {
     vec4 base;
     vec4 glow;
 };
-
 layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
-
 #include "material.glsl"
-
 #ifdef ENTRY_vertex
 layout(location = 0) in vec3 in_p;
 layout(location = 1) in vec3 in_n;
 layout(location = 2) in uint in_row;
-
 layout(location = 0) out vec3 v_p;
 layout(location = 1) out vec3 v_n;
 layout(location = 2) flat out vec4 v_base;
@@ -290,11 +280,16 @@ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
 
 #include "volume_shadow.glsl"
 
-float fog_sun(vec3 p, float depth) {
+float sun_transmission(vec3 p) {
     float beam = 1.0;
     if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
         beam = exp(-sun_optical_depth(height_density(p.y), frame.sun.y));
     }
+    return beam;
+}
+
+float fog_sun(vec3 p, float depth) {
+    float beam = sun_transmission(p);
     if ((frame.flags.x & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
     uint count = min(frame.flags.y, 4u);
     uint c = 0u;
@@ -500,6 +495,16 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (radius <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
+    // Decorrelate large footprints in light space, stable across camera
+    // motion. Preserve the cheaper deterministic pattern close to contact.
+    if (radius > 4.0) {
+        float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center),vec2(0.06711,0.005837))));
+        vec2 v = vec2(cos(angle),sin(angle))*radius;
+        vec2 w = vec2(-v.y,v.x);
+        return (shadow_ring(plane,v*0.408248)
+              + shadow_ring(plane,v*0.612372+w*0.353553)
+              + shadow_ring(plane,v*0.456435+w*0.790569)) / 12.0;
+    }
     // Bilinear comparison already filters a texel-wide footprint. Two
     // equal-area annuli give eight stratified taps for larger penumbrae.
     return (shadow_ring(plane, vec2(0.483, 0.129) * radius)
@@ -660,11 +665,14 @@ vec3 sky_radiance(vec3 ray_dir) {
         sky = mix(sky, amber, haze);
         // Long, wind-stretched wisps on the upper hemisphere. Use direction
         // rather than screen UVs so the pattern stays put while looking around.
-        vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
-        float banks = grain_noise(p);
-        float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
-        float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
-        sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
+        // The wisps end at the horizon: below it every term is weighted by zero.
+        if (ray_dir.y > 0.0) {
+            vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
+            float banks = grain_noise(p);
+            float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
+            float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
+            sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
+        }
         sky += frame.radiance.rgb * (disk / (3.14159265 * sin2));
     }
     return sky;
@@ -715,6 +723,7 @@ Lighting shade(Surface i, vec4 reflection) {
         sun_vis = min(sun_vis, contact);
     }
 
+    sun_vis *= sun_transmission(i.p);
     // Orthogonal Stage 3 direct split: sun + clustered local lights.
     BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
     if (i.base.w == FOLIAGE) {
@@ -735,7 +744,9 @@ Lighting shade(Surface i, vec4 reflection) {
         uint start = header.y;
 
         for (uint k = 0u; k < cell_light_count; k = k + 1u) {
-            GpuLocalLight light = lights[cell_indices[start + k]];
+            uint light_id = k;
+            if (start != 0xffffffffu) { light_id = cell_indices[start + k]; }
+            GpuLocalLight light = lights[light_id];
             vec3 to_light = light.world_pos_radius.xyz - i.p;
             float dist_sq = dot(to_light, to_light);
             float rad = light.world_pos_radius.w;
@@ -972,7 +983,7 @@ void main() {
         o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
         return;
     }
-    Surface receiver = visible_surface(px,vis);
+    Surface receiver = visible_surface(px,gl_FragCoord.xy,vis);
 #ifdef VELA_SSR
     Lighting lit = shade_reflection(receiver);
 #else

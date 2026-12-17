@@ -629,7 +629,7 @@ pub fn simplify_one_group(
             let c0 = ws.local_canon[lt[0] as usize];
             let c1 = ws.local_canon[lt[1] as usize];
             let c2 = ws.local_canon[lt[2] as usize];
-            if c0 == c1 || c1 == c2 || c2 == c0 {
+            if c0 == c1 || c1 == c2 || c2 == c0 || ws.has_face(lt) {
                 continue;
             }
             let ti = ws.tris.len() as u32;
@@ -949,7 +949,9 @@ pub fn simplify_one_group(
         max_v,
     );
 
-    if out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
+    // A group containing only one repeated face has no reducible topology.
+    let terminal = in_tris > 1 && ws.orig_tris.len() == 1;
+    if terminal || out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
         // Tight vertex budgets can make a new packing worse than the input.
         // Keep this group unchanged without blocking unrelated groups or
         // increasing the number of parents that a child must record.

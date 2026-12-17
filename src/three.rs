@@ -390,7 +390,7 @@ pub fn raycast_geometry(
     if let Some(clusters) = geom.clusters() {
         let boxes = clusters.boxes();
         let src_map = clusters.source_triangles.as_deref();
-        let n_clusters = clusters.ranges.len();
+        let n_clusters = clusters.ranges.len().min(boxes.len());
         let mut ci = 0usize;
         if non_zero {
             while ci + 4 <= n_clusters {
@@ -530,7 +530,9 @@ impl Clock {
             now.saturating_duration_since(prev).as_secs_f32()
         });
         self.last_time = Some(now);
-        self.elapsed += dt;
+        if let Some(start) = self.start_time {
+            self.elapsed = now.saturating_duration_since(start).as_secs_f32();
+        }
         dt
     }
 

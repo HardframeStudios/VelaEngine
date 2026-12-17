@@ -18,6 +18,7 @@ pub const MAX_LINE: usize = 8 * 1024;
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_TARGET: usize = 2048;
 pub const MAX_BODY: usize = 1024 * 1024;
+pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(200);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
@@ -140,7 +141,13 @@ pub const PATIENCE: Duration = Duration::from_millis(120);
 /// Read one request from a connection and write one response.
 pub fn serve(hub: &crate::Hub, mut stream: TcpStream, addr: SocketAddr) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    // Silent connections must not monopolize the request workers. Keep
+    // the full header/body deadline once the local client starts writing.
+    if stream.set_read_timeout(Some(FIRST_BYTE_TIMEOUT)).is_err()
+        || !matches!(stream.peek(&mut [0]), Ok(1))
+    {
+        return;
+    }
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let mut allow_post = false;

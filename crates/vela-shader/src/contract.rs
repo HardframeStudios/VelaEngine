@@ -729,11 +729,11 @@ impl ShaderContract {
                 naga::valid::ValidationFlags::all(),
                 naga::valid::Capabilities::all(),
             );
-            validator
+            let info = validator
                 .validate(&module)
                 .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
             crate::ir_calls::check_pointer_arguments(&module, wgsl)?;
-            crate::ir_link::validate_module_contract(&module, self)
+            crate::ir_link::validate_contract_with_info(&module, &info, self)
         }
         #[cfg(not(feature = "glsl"))]
         {

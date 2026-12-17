@@ -176,11 +176,11 @@ pub fn normalize_glsl_ir(
     // 2. Rewrite shadow depth comparisons to SampleLevel::Zero (textureSampleCompareLevel)
     //    and normalize GLSL barriers to WGSL workgroupBarrier().
     for (_, func) in module.functions.iter_mut() {
-        normalize_shadow_samples(func);
+        normalize_shadow_samples(func)?;
         normalize_barriers_in_block(&mut func.body);
     }
     for ep in &mut module.entry_points {
-        normalize_shadow_samples(&mut ep.function);
+        normalize_shadow_samples(&mut ep.function)?;
         normalize_barriers_in_block(&mut ep.function.body);
     }
 
@@ -241,7 +241,7 @@ pub fn normalize_glsl_ir(
 
 /// Convert `Expression::ImageSample { depth_ref: Some(_), level: SampleLevel::Auto | Exact(0), .. }`
 /// into `SampleLevel::Zero` so Naga writes WGSL `textureSampleCompareLevel`.
-pub fn normalize_shadow_samples(func: &mut Function) {
+pub fn normalize_shadow_samples(func: &mut Function) -> Result<(), ShaderError> {
     let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
     for h in handles {
         let should_zero = matches!(
@@ -253,9 +253,23 @@ pub fn normalize_shadow_samples(func: &mut Function) {
             }
         );
         if should_zero && let Expression::ImageSample { level, .. } = &mut func.expressions[h] {
-            *level = SampleLevel::Zero;
+            if let SampleLevel::Exact(lod) = *level {
+                let lod = func.expressions[lod].clone();
+                if !matches!(
+                    lod,
+                    Expression::Literal(naga::Literal::F32(0.0)) | Expression::ZeroValue(_)
+                ) {
+                    return Err(ShaderError::Validation(
+                        "WGSL shadow comparisons require explicit LOD zero".into(),
+                    ));
+                }
+            }
+            if let Expression::ImageSample { level, .. } = &mut func.expressions[h] {
+                *level = SampleLevel::Zero;
+            }
         }
     }
+    Ok(())
 }
 
 /// Link 1..N single-entry `naga::Module`s into one validated multi-entry WGSL [`CompiledShader`].
@@ -289,11 +303,12 @@ pub fn link_entry_modules(
         .validate(&merged)
         .map_err(|err| ShaderError::Validation(err.emit_to_string("")))?;
 
-    validate_module_contract(&merged, contract)?;
+    validate_contract_with_info(&merged, &info, contract)?;
 
     let wgsl =
         naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| ShaderError::WgslWrite(err.to_string()))?;
+    verify_written_wgsl(&merged, &wgsl)?;
 
     Ok(CompiledShader {
         contract: contract.clone(),
@@ -302,12 +317,118 @@ pub fn link_entry_modules(
     })
 }
 
+/// The WGSL writer drops struct offsets and array strides, and can print
+/// text its own parser rejects. Parse the text back and compare every bound buffer layout.
+pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
+    let text = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&text)
+    .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+    for (_, a) in ir.global_variables.iter() {
+        let Some(slot) = a.binding else { continue };
+        let Some((_, b)) = text
+            .global_variables
+            .iter()
+            .find(|(_, g)| g.binding == Some(slot))
+        else {
+            continue;
+        };
+        if !same_layout(ir, a.ty, &text, b.ty) {
+            return Err(ShaderError::ContractMismatch(format!(
+                "@group({}) @binding({}): the GLSL block layout has no WGSL equivalent (std140 array stride or struct alignment)",
+                slot.group, slot.binding
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn same_layout(a: &Module, x: Handle<Type>, b: &Module, y: Handle<Type>) -> bool {
+    match (&a.types[x].inner, &b.types[y].inner) {
+        (
+            TypeInner::Struct {
+                members: m,
+                span: s,
+            },
+            TypeInner::Struct {
+                members: n,
+                span: t,
+            },
+        ) => {
+            s.next_multiple_of(16) == t.next_multiple_of(16)
+                && m.len() == n.len()
+                && m.iter()
+                    .zip(n)
+                    .all(|(p, q)| p.offset == q.offset && same_layout(a, p.ty, b, q.ty))
+        }
+        (
+            TypeInner::Array {
+                base: p, stride: s, ..
+            },
+            TypeInner::Array {
+                base: q, stride: t, ..
+            },
+        ) => s == t && same_layout(a, *p, b, *q),
+        _ => true,
+    }
+}
+
 /// Verify that a validated `naga::Module` satisfies all entry-point and binding constraints in `contract`.
 pub fn validate_module_contract(
     module: &Module,
     contract: &ShaderContract,
 ) -> Result<(), ShaderError> {
-    // 1. Verify every declared entry point exists with matching stage and workgroup size.
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(module)
+    .map_err(|e| ShaderError::Validation(e.to_string()))?;
+    validate_contract_with_info(module, &info, contract)
+}
+
+/// Reuse validation's transitive global-use analysis, including helper calls.
+pub fn validate_contract_with_info(
+    module: &Module,
+    info: &naga::valid::ModuleInfo,
+    contract: &ShaderContract,
+) -> Result<(), ShaderError> {
+    use crate::contract::{ScalarKind, StageMask};
+    for (i, b) in contract.bindings.iter().enumerate() {
+        if contract.bindings[..i]
+            .iter()
+            .any(|p| p.group == b.group && p.binding == b.binding)
+        {
+            return Err(ShaderError::ContractMismatch(format!(
+                "duplicate resource slot {}:{}",
+                b.group, b.binding
+            )));
+        }
+    }
+    for spec in &contract.overrides {
+        let scalar = match spec.ty {
+            ScalarKind::Bool => Scalar::BOOL,
+            ScalarKind::U32 => Scalar::U32,
+            ScalarKind::F32 => Scalar::F32,
+            ScalarKind::I32 => Scalar::I32,
+        };
+        if !module.overrides.iter().any(|(_, o)| {
+            o.name.as_deref() == Some(spec.name.as_ref())
+                && o.id == spec.id
+                && module.types[o.ty].inner == TypeInner::Scalar(scalar)
+        }) {
+            return Err(ShaderError::ContractMismatch(format!(
+                "missing or incompatible override `{}`",
+                spec.name
+            )));
+        }
+    }
+    validate_vertex_streams(module, contract)?;
+    // Verify every declared entry point exists with matching stage and workgroup size.
     for ep_spec in &contract.entry_points {
         let Some(ep) = module.entry_points.iter().find(|e| e.name == ep_spec.name) else {
             return Err(ShaderError::ContractMismatch(format!(
@@ -337,7 +458,7 @@ pub fn validate_module_contract(
     }
 
     // 2. Verify every bound global variable in the module matches the contract slot.
-    for (_, gv) in module.global_variables.iter() {
+    for (handle, gv) in module.global_variables.iter() {
         let Some(rb) = gv.binding else {
             continue;
         };
@@ -347,9 +468,132 @@ pub fn validate_module_contract(
                 contract.name, rb.group, rb.binding
             )));
         };
+        for (idx, ep) in module.entry_points.iter().enumerate() {
+            let stage = match ep.stage {
+                naga::ShaderStage::Vertex => StageMask::VERTEX,
+                naga::ShaderStage::Fragment => StageMask::FRAGMENT,
+                naga::ShaderStage::Compute => StageMask::COMPUTE,
+                _ => continue,
+            };
+            if !spec.visibility.contains(stage) && !info.get_entry_point(idx)[handle].is_empty() {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "{}:{} not visible to `{}`",
+                    rb.group, rb.binding, ep.name
+                )));
+            }
+        }
         validate_global_binding(module, gv, spec, &contract.name)?;
     }
 
+    Ok(())
+}
+
+/// Validate stream footprints and shader inputs. Unused attributes are legal
+/// when several entry points or passes share the same geometry layout.
+pub fn validate_vertex_streams(
+    module: &Module,
+    contract: &ShaderContract,
+) -> Result<(), ShaderError> {
+    use crate::contract::AttrFormat::*;
+    use naga::VectorSize::{Bi, Quad, Tri};
+    let mut attrs = HashMap::with_capacity(
+        contract
+            .vertex_buffers
+            .iter()
+            .map(|s| s.attributes.len())
+            .sum(),
+    );
+    for (i, stream) in contract.vertex_buffers.iter().enumerate() {
+        if !stream.stride.is_multiple_of(4)
+            || contract.vertex_buffers[..i]
+                .iter()
+                .any(|s| s.slot == stream.slot)
+        {
+            return Err(ShaderError::ContractMismatch(format!(
+                "invalid vertex stream {}",
+                stream.slot
+            )));
+        }
+        for a in &stream.attributes {
+            let (size, ty) = match a.format {
+                Float32 => (4, TypeInner::Scalar(Scalar::F32)),
+                Uint32 => (4, TypeInner::Scalar(Scalar::U32)),
+                Sint32 => (4, TypeInner::Scalar(Scalar::I32)),
+                Float32x2 => (
+                    8,
+                    TypeInner::Vector {
+                        size: Bi,
+                        scalar: Scalar::F32,
+                    },
+                ),
+                Float32x3 => (
+                    12,
+                    TypeInner::Vector {
+                        size: Tri,
+                        scalar: Scalar::F32,
+                    },
+                ),
+                Float32x4 | Unorm8x4 => (
+                    if a.format == Unorm8x4 { 4 } else { 16 },
+                    TypeInner::Vector {
+                        size: Quad,
+                        scalar: Scalar::F32,
+                    },
+                ),
+                Uint32x2 => (
+                    8,
+                    TypeInner::Vector {
+                        size: Bi,
+                        scalar: Scalar::U32,
+                    },
+                ),
+                Uint32x4 => (
+                    16,
+                    TypeInner::Vector {
+                        size: Quad,
+                        scalar: Scalar::U32,
+                    },
+                ),
+            };
+            if !a.offset.is_multiple_of(4)
+                || a.offset
+                    .checked_add(size)
+                    .is_none_or(|end| stream.stride != 0 && end > stream.stride)
+                || attrs.insert(a.location, ty).is_some()
+            {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "invalid vertex attribute {} in stream {}",
+                    a.location, stream.slot
+                )));
+            }
+        }
+    }
+    let check = |binding: &Option<Binding>, ty: Handle<Type>| {
+        if let Some(Binding::Location { location, .. }) = binding
+            && attrs.get(location) != Some(&module.types[ty].inner)
+        {
+            return Err(ShaderError::ContractMismatch(format!(
+                "{}: missing or incompatible vertex location {}",
+                contract.name, location
+            )));
+        }
+        Ok(())
+    };
+    for ep in module
+        .entry_points
+        .iter()
+        .filter(|ep| ep.stage == naga::ShaderStage::Vertex)
+    {
+        for arg in &ep.function.arguments {
+            if let TypeInner::Struct { members, .. } = &module.types[arg.ty].inner {
+                for m in members {
+                    check(&m.binding, m.ty)?;
+                }
+            } else {
+                check(&arg.binding, arg.ty)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -445,7 +689,7 @@ pub fn validate_global_binding(
             BindingKind::StorageTexture {
                 dim,
                 format,
-                access: _,
+                access,
             },
             AddressSpace::Handle,
             TypeInner::Image {
@@ -453,15 +697,25 @@ pub fn validate_global_binding(
                 arrayed,
                 class:
                     ImageClass::Storage {
-                        format: actual_fmt, ..
+                        format: actual_fmt,
+                        access: actual_access,
                     },
             },
         ) => {
             let (exp_dim, exp_arr) = naga_dim(*dim);
-            if *actual_dim != exp_dim || *arrayed != exp_arr || *actual_fmt != naga_format(*format)
+            use crate::contract::StorageTextureAccess;
+            let expected = match access {
+                StorageTextureAccess::ReadOnly => StorageAccess::LOAD,
+                StorageTextureAccess::WriteOnly => StorageAccess::STORE,
+                StorageTextureAccess::ReadWrite => StorageAccess::LOAD | StorageAccess::STORE,
+            };
+            if *actual_access != expected
+                || *actual_dim != exp_dim
+                || *arrayed != exp_arr
+                || *actual_fmt != naga_format(*format)
             {
                 return Err(ShaderError::ContractMismatch(format!(
-                    "contract `{contract_name}` storage texture @group({}) @binding({}) `{}` format/dim mismatch",
+                    "contract `{contract_name}` storage texture @group({}) @binding({}) `{}` format/dim/access mismatch",
                     spec.group, spec.binding, spec.name
                 )));
             }
@@ -487,11 +741,15 @@ pub fn validate_global_binding(
 pub fn storage_element_stride(module: &Module, ty: Handle<Type>) -> Option<u64> {
     match &module.types[ty].inner {
         TypeInner::Array { stride, .. } => Some(u64::from(*stride)),
-        TypeInner::Struct { members, .. } if members.len() == 1 => {
-            if let TypeInner::Array { stride, .. } = &module.types[members[0].ty].inner {
-                Some(u64::from(*stride))
-            } else {
-                None
+        TypeInner::Struct { members, .. } => {
+            let tail = members.last()?;
+            match module.types[tail.ty].inner {
+                TypeInner::Array { stride, size, .. }
+                    if members.len() == 1 || size == naga::ArraySize::Dynamic =>
+                {
+                    Some(u64::from(stride))
+                }
+                _ => None,
             }
         }
         _ => None,

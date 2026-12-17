@@ -7,7 +7,7 @@ use crate::{
     shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
     view::{Instance, InstanceTable},
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 /// Compiled GLSL compute shader scattering sparse `Instance` updates on the GPU.
 pub const INSTANCE_SCATTER_SHADER: &str =
@@ -529,12 +529,12 @@ impl GpuScene {
     }
 
     pub fn shared(device: &w::Device) -> SharedGpuScene {
-        Arc::new(Mutex::new(Self::new(device)))
+        crate::gpu::GpuRef::new(Mutex::new(Self::new(device)))
     }
 }
 
-/// Thread-safe handle to a [`GpuScene`] shared across renderers.
-pub type SharedGpuScene = Arc<Mutex<GpuScene>>;
+/// Handle to a [`GpuScene`] shared across renderers (thread-local on WebAssembly).
+pub type SharedGpuScene = crate::gpu::GpuRef<Mutex<GpuScene>>;
 
 /// Acquire a [`GpuScene`] lock without panicking on poisoned mutex state.
 #[inline]
@@ -603,6 +603,9 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
     w::DeviceDescriptor {
         label: Some("vela device"),
         required_features: adapter.features() & OPTIONAL_FEATURES,
+        memory_hints: w::MemoryHints::Manual {
+            suballocated_device_memory_block_size: 16 << 20..64 << 20,
+        },
         required_limits: w::Limits {
             max_buffer_size: offered.max_buffer_size,
             #[cfg(all(feature = "texture-buckets", feature = "advanced-lighting"))]

@@ -634,7 +634,7 @@ impl TerrainDemo {
             String::new()
         };
         let line2 = format!(
-            "Tris {}/{} | clusters {}/{} | ranges {} {}{} | cull {}",
+            "CPU tris {}/{} | CPU clusters {}/{} | ranges {} {}{} | cull {}",
             st.triangles,
             stats.triangles,
             st.clusters_visible,

@@ -30,11 +30,15 @@ pub fn image_file(slot: u32, value: u8) -> Vec<u8> {
 #[test]
 fn exact_sharing_across_files_and_formats() -> anyhow::Result<()> {
     let cache = ResourceCache::default();
-    let a = cache.decode(image_file(0, 5))?;
+    let mut padded = image_file(0, 5);
+    padded.reserve_exact(16384);
+    let a = cache.decode(padded)?;
     let b = cache.decode(image_file(3, 5))?;
     let c = cache.decode(image_file(2, 5))?;
     let d = cache.decode(image_file(0, 6))?;
     let first = a.images[0].as_ref().ok_or(AssetError::Texture)?;
+    assert_eq!(first.file.len(), 112);
+    assert_eq!(first.levels[0].start, 0);
     assert!(Arc::ptr_eq(
         first,
         b.images[3].as_ref().ok_or(AssetError::Texture)?
@@ -182,19 +186,22 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
     let stable = m.update(&mut pool)?;
     assert_eq!((stable.texture_uploaded, stable.texture_bytes), (0, 112));
     assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
-    // Funding a second visible tail must not unbind the first one halfway
-    // through a demotion. Retry only when the whole replacement fits.
+    // Demotions use the resident suffix even when host bandwidth is only one block.
     m.begin_frame(&mut pool);
     m.request(image, 4, 100);
     m.request(challenger, 4, 1);
-    let blocked = m.update(&mut pool)?;
+    let smaller = m.update(&mut pool)?;
     assert_eq!(
-        (blocked.evicted, blocked.texture_uploaded, blocked.resident),
-        (0, 0, 1)
+        (smaller.evicted, smaller.texture_copied, smaller.resident),
+        (1, 48, 1)
     );
-    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
+    assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(4));
     m.budget.texture_bytes = 160;
     m.budget.upload_bytes_per_frame = 112;
+    m.begin_frame(&mut pool);
+    m.request(image, 8, 100);
+    m.request(challenger, 4, 1);
+    m.update(&mut pool)?;
     m.begin_frame(&mut pool);
     m.request(image, 8, 100);
     m.request(challenger, 4, 1);
@@ -290,26 +297,19 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
         assert_eq!(m.texture(image).map(|t| t.texture.width()), Some(8));
         let done = m.pages.rx.recv_timeout(std::time::Duration::from_secs(2))?;
         m.pages.tx.send(done)?;
-        for uploaded in [48, 112] {
+        for uploaded in [0, 112] {
             m.begin_frame(&mut pool);
             m.request_asset(&disk, 8, 200);
             m.request(image, 8, 100);
             assert_eq!(m.update(&mut pool)?.texture_uploaded, uploaded);
         }
-        // A 16-byte page cannot supply the complete 48-byte demotion.
+        // The 48-byte demotion never needs a 16-byte disk page.
         m.pages.budget = 16;
         m.begin_frame(&mut pool);
         m.request_asset(&disk, 4, 100);
         m.request(image, 8, 200);
-        let blocked = m.update(&mut pool)?;
-        assert_eq!(
-            (
-                blocked.evicted,
-                blocked.texture_uploaded,
-                blocked.texture_bytes
-            ),
-            (0, 0, 160)
-        );
+        let smaller = m.update(&mut pool)?;
+        assert_eq!((smaller.evicted, smaller.texture_copied), (1, 48));
         assert_eq!(m.pages.stats.pending, 0);
         std::fs::remove_file(path)?;
     }

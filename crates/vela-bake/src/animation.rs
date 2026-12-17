@@ -15,7 +15,7 @@ use vela::{
         MorphTargets, Skeleton, Skin, SurfacePoint,
         archive::{AnimationAsset, Primitive},
     },
-    glam::{Mat4, Quat, Vec3, Vec4},
+    glam::{Mat4, Vec3, Vec4},
 };
 
 #[path = "envelope.rs"]
@@ -60,7 +60,7 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
             parent,
             rest: Local {
                 translation: t.into(),
-                rotation: Quat::from_array(q),
+                rotation: crate::gltf::node_rotation(q)?,
                 scale: s.into(),
             },
         });
@@ -72,10 +72,9 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
         if let Some(mesh) = node.mesh() {
             binding.count = mesh
                 .primitives()
-                .next()
-                .context("empty mesh")?
-                .morph_targets()
-                .len();
+                .map(|p| p.morph_targets().len())
+                .max()
+                .context("empty mesh")?;
             if let Some(defaults) = node.weights().or_else(|| mesh.weights()) {
                 ensure!(
                     defaults.len() == binding.count && defaults.iter().all(|v| v.is_finite()),
@@ -283,14 +282,15 @@ pub fn primitive(
         ensure!(original.len() == n, "missing influences");
         influences.extend((0..vertices.len()).map(|i| original[source(i)]));
     }
+    let target_count = p.morph_targets().len();
     ensure!(
-        p.morph_targets().len() == binding.count,
+        target_count == 0 || target_count == binding.count,
         "inconsistent morph count"
     );
     let mut deltas = Vec::with_capacity(
         vertices
             .len()
-            .checked_mul(binding.count)
+            .checked_mul(target_count)
             .context("oversized morph data")?,
     );
     for target in p.morph_targets() {
@@ -316,6 +316,22 @@ pub fn primitive(
                     d.normal = values[source(i)]
                 } else {
                     d.position = values[source(i)]
+                }
+            }
+        }
+        // Missing base normals split each triangle into three independent
+        // corners. Rebuild the face at unit morph weight in that same order.
+        if !corners.is_empty() && target.normals().is_none() {
+            for (base, delta) in vertices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(deltas[start..].as_chunks_mut::<3>().0)
+            {
+                let [a, b, c] = std::array::from_fn(|i| base[i].position + delta[i].position);
+                let normal = (b - a).cross(c - a).normalize_or(base[0].normal);
+                for (point, offset) in base.iter().zip(delta) {
+                    offset.normal = normal - point.normal;
                 }
             }
         }

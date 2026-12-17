@@ -131,6 +131,8 @@ impl<'a> Reader<'a> {
         c.local_tris = tris;
         c.source_triangles = Some(source);
         Ok(Geometry(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            deformable: false,
             vertices,
             indices,
             attributes,
@@ -176,13 +178,16 @@ impl<'a> Asset<'a> {
     pub fn parse(bytes: &'a [u8], separate_payloads: bool) -> Result<Self, AssetError> {
         let mut r = Reader(bytes);
         let h: Header = r.pod()?;
+        if h.magic != MAGIC || cfg!(target_endian = "big") {
+            return Err(AssetError::Header);
+        }
         let slots = match h.version {
             VERSION => 5,
             PROFILE_VERSION => IMAGE_SLOTS,
             BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
-            _ => return Err(AssetError::Header),
+            version => return Err(AssetError::UnsupportedVersion(version)),
         };
-        if cfg!(target_endian = "big") || h.magic != MAGIC || h.textures as usize > slots {
+        if h.textures as usize > slots {
             return Err(AssetError::Header);
         }
         let materials = r.array::<Surface>(h.materials)?;

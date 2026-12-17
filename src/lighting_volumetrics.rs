@@ -25,9 +25,21 @@ pub struct VolumetricExtractState {
     pub active_froxels: u32,
 }
 
+/// Empty and allocation-free: `render` swaps it in while the real state is borrowed.
 impl Default for VolumetricExtractState {
     fn default() -> Self {
-        Self::new()
+        Self {
+            clear_color: Vec3::ZERO,
+            effective_fog: FogSettings::default(),
+            effective_god_ray_intensity: 0.0,
+            weather_zones: Vec::new(),
+            volumes: Vec::new(),
+            culler: FogVolumeTileCuller::default(),
+            #[cfg(feature = "gpu")]
+            gpu_volumes: Vec::new(),
+            visible_volumes: 0,
+            active_froxels: 0,
+        }
     }
 }
 

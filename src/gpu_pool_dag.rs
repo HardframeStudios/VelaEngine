@@ -673,6 +673,44 @@ impl GeometryPool {
         self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
     }
 
+    /// Trim all assets in one LRU pass. A parent enters the heap only when
+    /// its final resident child leaves, preserving DAG dependencies and the
+    /// same (oldest, finest, asset, group) order as single-page eviction.
+    pub fn trim_resident_bytes(&mut self, queue: &w::Queue, limit: u64) {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        if self.streamer.resident_bytes <= limit {
+            return;
+        }
+        let count = self.streamer.assets.iter().map(|a| a.groups.len()).sum();
+        let mut leaves = BinaryHeap::with_capacity(count);
+        let key = |asset: &StreamedAsset, ai: usize, gid: usize| {
+            let g = &asset.groups[gid];
+            (g.resident && g.active_child_refs == 0 && gid >= asset.dag.pinned_group_count())
+                .then(|| Reverse((g.last_used_frame, asset.dag.groups[gid].lod_level, ai, gid)))
+        };
+        for (ai, asset) in self.streamer.assets.iter().enumerate() {
+            leaves.extend(
+                (asset.dag.pinned_group_count()..asset.groups.len())
+                    .filter_map(|gid| key(asset, ai, gid)),
+            );
+        }
+        while self.streamer.resident_bytes > limit {
+            let Some(Reverse((_, _, ai, gid))) = leaves.pop() else {
+                break;
+            };
+            self.evict_leaf(queue, ai, gid);
+            let asset = &self.streamer.assets[ai];
+            let g = &asset.dag.groups[gid];
+            for &parent in &g.parents[..g.parent_count as usize] {
+                if parent != INVALID_GROUP
+                    && let Some(rank) = key(asset, ai, parent as usize)
+                {
+                    leaves.push(rank);
+                }
+            }
+        }
+    }
+
     pub fn find_lru_leaf_victim(
         &self,
         protect_ai: usize,

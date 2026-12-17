@@ -37,7 +37,8 @@ impl AnimationLod {
 pub struct AnimationMixer {
     pub pose: Pose,
     pub clip: Arc<AnimationClip>,
-    pub time: f32,
+    pub time: f64,
+    pub starting: bool,
     pub speed: f32,
     pub looping: bool,
     pub from: Vec<Local>,
@@ -59,6 +60,7 @@ impl AnimationMixer {
             pose,
             clip,
             time: 0.,
+            starting: true,
             speed: 1.,
             looping: true,
             fade_duration: 0.,
@@ -75,19 +77,33 @@ impl AnimationMixer {
         self.fade_elapsed = 0.;
         self.clip = clip;
         self.time = 0.;
+        self.starting = true;
         self.visible = false;
         self
     }
     pub fn seek(&mut self, time: f32) -> Result<()> {
-        self.time = self.clip.time(time, self.looping);
+        self.starting = false;
+        self.time = f64::from(self.clip.time(time, self.looping));
         self.fade_elapsed = self.fade_duration;
-        self.clip.sample(self.time, &mut self.pose)
+        self.clip.sample(self.time as f32, &mut self.pose)
     }
     /// Advance even when culled. Returns whether a new pose was evaluated.
     /// For shared poses pass the most detailed LOD of all visible followers.
     pub fn update(&mut self, dt: f32, lod: AnimationLod) -> Result<bool> {
         let dt = if dt.is_finite() { dt.max(0.) } else { 0. };
-        self.time = self.clip.time(self.time + dt * self.speed, self.looping);
+        let duration = f64::from(self.clip.duration);
+        if self.starting && !self.looping && self.time == 0. && self.speed < 0. {
+            self.time = duration;
+        }
+        self.starting = false;
+        let time = self.time + f64::from(dt) * f64::from(self.speed);
+        self.time = if !time.is_finite() || duration <= 0. {
+            0.
+        } else if self.looping {
+            time.rem_euclid(duration)
+        } else {
+            time.clamp(0., duration)
+        };
         self.fade_elapsed = (self.fade_elapsed + dt).min(self.fade_duration);
         let due = !self.visible
             || self
@@ -99,7 +115,7 @@ impl AnimationMixer {
         if !due || !lod.visible {
             return Ok(false);
         }
-        self.clip.sample_local(self.time, &mut self.pose)?;
+        self.clip.sample_local(self.time as f32, &mut self.pose)?;
         if self.fade_elapsed < self.fade_duration {
             let t = self.fade_elapsed / self.fade_duration;
             for (p, a) in self.pose.local.iter_mut().zip(&self.from) {

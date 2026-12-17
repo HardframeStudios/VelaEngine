@@ -72,6 +72,7 @@ impl ExtractedFogVolume {
 /// Packs all tile headers `(offset << 16) | count` followed by packed `u16` volume indices
 /// into a single `packed_tiles: Vec<u32>` storage buffer with horizontal RLE and vertical
 /// Y-neighbor (`tile - tiles_x`) record deduplication.
+#[derive(Default)]
 pub struct FogVolumeTileCuller {
     pub tiles_x: u32,
     pub tiles_y: u32,
@@ -91,12 +92,6 @@ pub struct FogVolumeTileCuller {
     /// followed by packed `u16` indices (two per `u32`).
     pub packed_tiles: Vec<u32>,
     pub dedup_hits: u32,
-}
-
-impl Default for FogVolumeTileCuller {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl FogVolumeTileCuller {

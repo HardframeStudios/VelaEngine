@@ -13,6 +13,36 @@ impl<'a> Ktx2<'a> {
     /// Validate the entire level index against the actual GPU block layout
     /// before allocating either a texture or decompression scratch.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, TextureError> {
+        // ktx2 0.5 decodes each dimension as NonZeroU8(raw + 1). Reject
+        // 256 before entering its parser, including in later basic blocks.
+        let (header, _) = bytes
+            .split_first_chunk::<{ ktx2::Header::LENGTH }>()
+            .ok_or(TextureError::InvalidSize)?;
+        let index = ktx2::Header::from_bytes(header)
+            .map_err(TextureError::Container)?
+            .index;
+        let mut blocks = bytes
+            .get(index.dfd_byte_offset as usize..)
+            .and_then(|b| b.get(..index.dfd_byte_length as usize))
+            .and_then(|b| b.get(4..))
+            .ok_or(TextureError::InvalidSize)?;
+        while !blocks.is_empty() {
+            let (head, _) = blocks
+                .split_first_chunk::<8>()
+                .ok_or(TextureError::InvalidSize)?;
+            let size = usize::from(u16::from_le_bytes([head[6], head[7]]));
+            if size < 8 || size > blocks.len() {
+                return Err(TextureError::InvalidSize);
+            }
+            if head[..6] == [0, 0, 0, 0, 2, 0]
+                && blocks[..size]
+                    .get(12..16)
+                    .is_none_or(|dims| dims.contains(&255))
+            {
+                return Err(TextureError::UnsupportedContainer);
+            }
+            blocks = &blocks[size..];
+        }
         let reader = Reader::new(bytes).map_err(TextureError::Container)?;
         let h = reader.header();
         if h.pixel_depth != 0 || h.face_count != 1 {

@@ -228,7 +228,9 @@ void main() {
             float cell_bias_sq = max(0.25 * (z_far_slice - z_near_slice), 0.25);
             cell_bias_sq = cell_bias_sq * cell_bias_sq;
             for (uint li = 0u; li < lcount; li = li + 1u) {
-                GpuLocalLight light = lights[cell_indices[lstart + li]];
+                uint light_id = li;
+                if (lstart != 0xffffffffu) { light_id = cell_indices[lstart + li]; }
+                GpuLocalLight light = lights[light_id];
                 vec3 to_l = light.world_pos_radius.xyz - world_p;
                 float d2 = dot(to_l, to_l);
                 float rad = light.world_pos_radius.w;

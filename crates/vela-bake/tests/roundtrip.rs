@@ -5,6 +5,32 @@ use vela::{
 };
 use vela_bake::Bake;
 
+#[cfg(feature = "png")]
+#[test]
+fn wrapped_mips_and_parallel_blocks() -> Result<()> {
+    use image::{Rgba, Rgba32FImage};
+    use texture_compressor::{Effort, Format, ImageView, Settings, encode_into};
+    use vela_bake::maps::{coverage_scale, encode_bc, repeat_half};
+    let row = Rgba32FImage::from_fn(8, 1, |x, _| Rgba([f32::from(x == 0); 4]));
+    let mip = repeat_half(&row);
+    assert_eq!(mip.get_pixel(3, 0)[3], 0.125);
+    assert!(coverage_scale(&mip, 0.5, 0.25) > 1.);
+    let rgba: Vec<_> = (0..256 * 257 * 4).map(|i| (i * 37) as u8).collect();
+    let mut serial = vec![0; 64 * 65 * 16];
+    let mut parallel = serial.clone();
+    for format in [Format::Bc5, Format::Bc7] {
+        let settings = Settings::new(format, Effort::Fast);
+        encode_into(
+            ImageView::rgba8(&rgba, 256, 257, 1024)?,
+            &settings,
+            &mut serial,
+        )?;
+        encode_bc(&rgba, 256, 257, &settings, &mut parallel)?;
+        assert_eq!(serial, parallel);
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "texture-buckets", feature = "png"))]
 #[test]
 fn resolution_buckets_preserve_references_and_legacy_files() -> Result<()> {
@@ -280,12 +306,13 @@ fn mobile_profiles_keep_rgba_mips_and_validate_tags() -> Result<()> {
     use image::{Rgba, RgbaImage};
     use vela::asset::{Header, Profile, Slot};
     let layers = [RgbaImage::from_pixel(7, 5, Rgba([10, 30, 230, 83]))];
-    for profile in [
+    let profiles = [
         #[cfg(feature = "profile-astc")]
         Profile::Astc,
         #[cfg(feature = "profile-etc2")]
         Profile::Etc2,
-    ] {
+    ];
+    for profile in profiles {
         let mut bake = Bake {
             profile,
             ..Bake::default()

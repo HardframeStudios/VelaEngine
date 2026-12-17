@@ -732,6 +732,25 @@ impl_vec_scalar_mul!(Vec2Node);
 impl_vec_scalar_mul!(Vec3Node);
 impl_vec_scalar_mul!(Vec4Node);
 
+impl Mul<Float> for f32 {
+    type Output = Float;
+    fn mul(self, rhs: Float) -> Float {
+        float(self) * rhs
+    }
+}
+impl Add<Float> for f32 {
+    type Output = Float;
+    fn add(self, rhs: Float) -> Float {
+        float(self) + rhs
+    }
+}
+impl Sub<Float> for f32 {
+    type Output = Float;
+    fn sub(self, rhs: Float) -> Float {
+        float(self) - rhs
+    }
+}
+
 impl Mul<f32> for Float {
     type Output = Self;
     #[inline]

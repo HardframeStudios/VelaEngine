@@ -123,6 +123,8 @@ pub struct TileContext<'a> {
     pub fy: f32,
     pub proj_z: f32,
     pub proj_w: f32,
+    /// NDC offset of the projection centre, as `cloud_ndc_shift` in the shaders.
+    pub shift: glam::Vec2,
     pub near: f32,
     pub far: f32,
     pub ortho: bool,
@@ -157,7 +159,7 @@ impl TileContext<'_> {
                 if cz + r <= self.near || cz - r >= self.far {
                     continue;
                 }
-                let mut diam = r * self.fy * self.height as f32;
+                let mut diam = r * self.fy.abs() * self.height as f32;
                 if !self.ortho {
                     diam /= cz.max(self.near);
                 }
@@ -245,6 +247,15 @@ impl ProjectionShard {
                     let by = perspective_axis_bounds(c_view.y, cz, r_outer, near) * fy;
                     (bx.x, bx.y, by.x, by.y)
                 };
+                // A flipped axis (left > right, top < bottom) swaps the two ends.
+                let (bx_lo, bx_hi) = (
+                    bx_lo.min(bx_hi) + ctx.shift.x,
+                    bx_lo.max(bx_hi) + ctx.shift.x,
+                );
+                let (by_lo, by_hi) = (
+                    by_lo.min(by_hi) + ctx.shift.y,
+                    by_lo.max(by_hi) + ctx.shift.y,
+                );
                 let px0 = (bx_lo * 0.5 + 0.5) * wf;
                 let px1 = (bx_hi * 0.5 + 0.5) * wf;
                 let py0 = (0.5 - by_hi * 0.5) * hf;
@@ -498,6 +509,11 @@ pub fn render_spheres_to(
         fy: proj.y_axis.y,
         proj_z: proj.z_axis.z,
         proj_w: proj.w_axis.z,
+        shift: if list.parallel().is_some() {
+            glam::Vec2::new(proj.w_axis.x, proj.w_axis.y)
+        } else {
+            -glam::Vec2::new(proj.z_axis.x, proj.z_axis.y)
+        },
         near: list.near.max(1e-5),
         far: list.far.max(list.near.max(1e-5) + 1e-4),
         ortho: list.parallel().is_some(),

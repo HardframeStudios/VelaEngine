@@ -6,6 +6,7 @@ pub struct Environment {
     pub cube: w::TextureView,
     pub uniform: w::Buffer,
     pub max_lod: f32,
+    pub installed: bool,
 }
 
 impl Environment {
@@ -33,10 +34,14 @@ impl Environment {
             cube,
             uniform: crate::gpu_layouts::uniform_buffer(device, "vela SH", 160),
             max_lod: (levels - 1) as f32,
+            installed: false,
         }
     }
 
     pub fn set_orientation(&self, queue: &w::Queue, yaw: f32, intensity: f32) {
+        if !self.installed {
+            return;
+        }
         let (s, c) = yaw.sin_cos();
         queue.write_buffer(
             &self.uniform,
@@ -57,7 +62,8 @@ impl LitRenderer {
             {
                 return false;
             }
-            let env = Environment::new(&self.device, p.size);
+            let mut env = Environment::new(&self.device, p.size);
+            env.installed = true;
             let mut offset = 0;
             for mip in 0..=p.size.ilog2() {
                 let side = p.size >> mip;

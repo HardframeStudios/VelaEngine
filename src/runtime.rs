@@ -341,7 +341,7 @@ impl App {
         self.world.time.alpha = if fixed.is_zero() {
             0.
         } else {
-            (rest as f64 / fixed.as_nanos() as f64) as f32
+            ((rest as f64 / fixed.as_nanos() as f64) as f32).min(1.0f32.next_down())
         };
         self.run(Stage::Update);
         self.run(Stage::PostUpdate);

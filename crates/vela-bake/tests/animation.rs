@@ -56,6 +56,14 @@ fn gltf_rig_flat_corners_and_morph_roundtrip() -> Result<()> {
     let asset = AnimationAsset::read(&bundle)?;
     assert_eq!(asset.skins[0].joints, [1]);
     assert_eq!(asset.meshes[0].morphs.deltas[1].position.x, 2.);
+    // This target crosses the opposite edge and reverses the flat face.
+    assert!(
+        asset.meshes[0]
+            .morphs
+            .deltas
+            .iter()
+            .all(|d| d.normal.z == -2.)
+    );
     let [min, max] = asset.meshes[0].envelope.context("missing baked envelope")?;
     assert!(min.x <= 0. && max.x >= 4., "parent translation + morph");
     let bounds = vela::geometry::Geometry::try_from(&asset.meshes[0])?.bounds();

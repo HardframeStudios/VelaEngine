@@ -82,6 +82,14 @@ impl Influence {
             m += *bones.get(i as usize).ok_or(AnimationError::Skin)? * w;
         }
         let linear = Mat3::from_mat4(m);
+        // Test conditioning relative to the largest coefficient, not world units.
+        let scale = linear
+            .x_axis
+            .abs()
+            .max(linear.y_axis.abs())
+            .max(linear.z_axis.abs())
+            .max_element();
+        let linear = linear * scale.max(f32::MIN_POSITIVE).recip();
         let normal = if linear.determinant().abs() > 1e-10 {
             linear.inverse().transpose() * p.normal
         } else {

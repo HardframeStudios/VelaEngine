@@ -878,8 +878,11 @@ void main() {
     Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
-    surface.n = normalize(surface.n);
-    Factors m = read_maps(surface.n, v_p);
+    // Through a local: naga's SPIR-V backend panics on a pointer to a struct
+    // member passed as an argument, so no Vulkan pipeline could be created.
+    vec3 mapped = normalize(surface.n);
+    Factors m = read_maps(mapped, v_p);
+    surface.n = mapped;
 #ifndef VELA_BLEND
     if (m.blend) { discard; }
 #else

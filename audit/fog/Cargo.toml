@@ -1,0 +1,22 @@
+[package]
+name = "audit-fog"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Proof-of-concept probes for the Vela volumetric fog audit (not part of the engine)."
+
+# Detached from the root workspace; build with CARGO_TARGET_DIR=../../target to share the cache.
+[workspace]
+
+[dependencies]
+vela-lighting = { path = "../../crates/vela-lighting", default-features = false, features = ["full", "software", "gpu"] }
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+too_many_arguments = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+debug = 1

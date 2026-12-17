@@ -1,0 +1,14 @@
+diff --git a/crates/vela-lighting/src/shaders/forward_lit.glsl b/crates/vela-lighting/src/shaders/forward_lit.glsl
+index 49995c1..f30eef7 100644
+--- a/crates/vela-lighting/src/shaders/forward_lit.glsl
++++ b/crates/vela-lighting/src/shaders/forward_lit.glsl
+@@ -299,7 +299,8 @@ vec4 evaluate_volumetric_stack(
+     // 1. Far-field analytic height/distance fog (automatically excludes [0..froxel_max_dist] when froxels are active!).
+     bool froxel_on = (vmask & STAGE_FROXEL_FOG) != 0u;
+     if ((vmask & STAGE_HEIGHT_FOG) != 0u) {
+-        float exclude_d = froxel_on ? fog_u.sun_phase_b.z : 0.0;
++        // AUDIT VF-3 probe: the froxel column covers AXIAL depth [0, D]; convert to radial distance.
++        float exclude_d = froxel_on ? fog_u.sun_phase_b.z * ray_dist / max(view_depth, 1e-3) : 0.0;
+         float t_start = max(fog_u.distance_params.x, exclude_d);
+         float cutoff = fog_u.distance_params.y;
+         uint curve_mode = uint(fog_u.layer0_albedo.w + 0.5);

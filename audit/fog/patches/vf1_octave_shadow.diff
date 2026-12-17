@@ -1,0 +1,14 @@
+diff --git a/crates/vela-lighting/src/shaders/froxel_scatter.glsl b/crates/vela-lighting/src/shaders/froxel_scatter.glsl
+index 9b2672d..6085559 100644
+--- a/crates/vela-lighting/src/shaders/froxel_scatter.glsl
++++ b/crates/vela-lighting/src/shaders/froxel_scatter.glsl
+@@ -211,7 +211,8 @@ void main() {
+         for (uint o = 0u; o < ms_octaves; o = o + 1u) {
+             vec4 pa = vec4(fx.phase_a.x, fx.phase_a.y * oct_ecc, fx.phase_a.z * oct_ecc, fx.phase_a.w);
+             float ph = eval_phase_fn(phase_mode, pa, fx.phase_b, mu);
+-            float shadow_oct = mix(exp(-approx_tau * oct_atten), 1.0, vis);
++            // AUDIT VF-1 probe: Wrenninge octave i sees (V * T)^(a^i); an opaque blocker (V = 0) removes every octave.
++            float shadow_oct = pow(max(vis, 0.0), oct_atten) * mix(exp(-approx_tau * oct_atten), 1.0, vis);
+             sun_phase_sum = sun_phase_sum + oct_contrib * ph * shadow_oct;
+             oct_contrib = oct_contrib * ms_b;
+             oct_ecc = oct_ecc * ms_c;

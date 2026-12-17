@@ -1,0 +1,7 @@
+Vela Garden Benchmark | Adapter: NVIDIA GeForce RTX 4060 Ti (Vulkan) | 1280x720 | Warmup: 30 | Frames: 300 | Meshes: 95373 (91845 static, 3528 movable) | Lights: 1024 | Shadow: 2048x2048x4 | SIMD: AVX2 x8
+
+Single Configuration (median p50 / p95)
+Config                       CPU p50 Frm p50 Frm p95    Shd    Pre    Grd     AO    Cnt   Rays    Lit     AA GPU p50 Wall FPS
+custom                         5.758  11.590  22.771   0.97   1.09   0.15   0.22   0.05   0.13   0.21   0.03    3.07     76.0
+Moving camera: geometry GPU p50 1.306 ms, p95 1.702 ms | streamed 270 KiB | evicted 0 groups | peak 4167 KiB
+Moving camera: shadow mean 1.222 ms, p95 2.877 ms | static rebuilds [16, 9, 10, 12] | movable updates [300, 300, 161, 180]

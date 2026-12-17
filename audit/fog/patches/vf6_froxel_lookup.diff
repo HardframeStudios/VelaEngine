@@ -1,0 +1,21 @@
+diff --git a/crates/vela-lighting/src/shaders/forward_lit.glsl b/crates/vela-lighting/src/shaders/forward_lit.glsl
+index 49995c1..42b9c8b 100644
+--- a/crates/vela-lighting/src/shaders/forward_lit.glsl
++++ b/crates/vela-lighting/src/shaders/forward_lit.glsl
+@@ -268,11 +268,14 @@ vec4 sample_god_rays_jbu(vec2 screen_uv, float view_depth, float ray_dist) {
+ // Sample integrated 3D froxel scattering LUT with dynamic-resolution half-texel UV clamp.
+ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
+     float slice = log2(max(view_depth * fog_u.froxel_z_params.x + fog_u.froxel_z_params.y, 1.0)) * fog_u.froxel_z_params.z;
+-    float w_coord = clamp(slice * fog_u.froxel_z_params.w, 0.0, 1.0);
++    // AUDIT VF-6 probe: texel z holds the integral to slice edge z + 1, so depth d sits at texel
++    // coordinate slice(d) - 1; below the first edge blend from the camera (L = 0, T = 1).
++    float w_coord = clamp((slice - 0.5) * fog_u.froxel_z_params.w, 0.0, 1.0);
++    float near_blend = clamp(slice, 0.0, 1.0);
+     vec2 uv_clamped = clamp(screen_uv * vec2(fog_u.camera_depth.w, 1.0), vec2(0.0), fog_u.froxel_uv_clamp.xy);
+     vec3 uvw = vec3(uv_clamped, w_coord);
+     if (fog_u.vol_flags.z == 0u) {
+-        return textureLod(sampler3D(froxel_lut, linear_sampler), uvw, 0.0);
++        return mix(vec4(0.0, 0.0, 0.0, 1.0), textureLod(sampler3D(froxel_lut, linear_sampler), uvw, 0.0), near_blend);
+     }
+     vec2 duv = fog_u.froxel_uv_clamp.zw * 0.5;
+     vec4 s0 = textureLod(sampler3D(froxel_lut, linear_sampler), clamp(uvw + vec3(-duv.x, -duv.y, 0.0), vec3(0.0), vec3(fog_u.froxel_uv_clamp.xy, 1.0)), 0.0);

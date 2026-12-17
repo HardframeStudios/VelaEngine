@@ -1,0 +1,204 @@
+== VF-1 octave shadow leak: froxel_scatter.glsl:461 shadow_oct = mix(exp(-6 sigma a^i), 1, vis)
+ preset 5: dual_layer_valley(0.018, 1.8, 0.095, 12um), octaves 2, a=0.5 b=0.5 c=0.65
+ y[m] | sigma_t | mu   | engine lit | engine shadowed | shadowed/lit | Wrenninge shadowed (V=0)
+   0.5 | 0.02627 | -0.5 |    0.01374 |         0.01234 |        0.898 | 0.0
+   0.5 | 0.02627 |  0.0 |    0.00966 |         0.00882 |        0.913 | 0.0
+   0.5 | 0.02627 |  0.5 |    0.05078 |         0.04548 |        0.896 | 0.0
+   0.5 | 0.02627 |  0.9 |    0.40641 |         0.35882 |        0.883 | 0.0
+   1.8 | 0.02373 | -0.5 |    0.01374 |         0.01247 |        0.907 | 0.0
+   1.8 | 0.02373 |  0.0 |    0.00966 |         0.00889 |        0.921 | 0.0
+   1.8 | 0.02373 |  0.5 |    0.05078 |         0.04596 |        0.905 | 0.0
+   1.8 | 0.02373 |  0.9 |    0.40641 |         0.36315 |        0.894 | 0.0
+   5.2 | 0.01832 | -0.5 |    0.01374 |         0.01275 |        0.927 | 0.0
+   5.2 | 0.01832 |  0.0 |    0.00966 |         0.00906 |        0.938 | 0.0
+   5.2 | 0.01832 |  0.5 |    0.05078 |         0.04701 |        0.926 | 0.0
+   5.2 | 0.01832 |  0.9 |    0.40641 |         0.37256 |        0.917 | 0.0
+  10.0 | 0.01297 | -0.5 |    0.01374 |         0.01303 |        0.948 | 0.0
+  10.0 | 0.01297 |  0.0 |    0.00966 |         0.00923 |        0.956 | 0.0
+  10.0 | 0.01297 |  0.5 |    0.05078 |         0.04808 |        0.947 | 0.0
+  10.0 | 0.01297 |  0.9 |    0.40641 |         0.38210 |        0.940 | 0.0
+
+== VF-2 sun-path transmittance T_sun(x) missing from every sun in-scatter term
+ sun elevation sin = 0.3393 (volumetrics scene)
+ preset 2 valley(0.022,1.5,0.11)
+   y[m] | tau_sun | T_sun  | engine/RTE sun single-scatter (horizontal 60 m ray)
+    0.5 |   1.502 | 0.223  | 4.49x
+    2.0 |   1.368 | 0.255  | 3.93x
+    5.2 |   1.134 | 0.322  | 3.11x
+   10.0 |   0.881 | 0.414  | 2.41x
+   20.0 |   0.571 | 0.565  | 1.77x
+   eye 5.2 m, 8 deg down, 100 m: engine/RTE = 4.33x
+ preset 4 valley(0.012,1.2,0.10)
+   y[m] | tau_sun | T_sun  | engine/RTE sun single-scatter (horizontal 60 m ray)
+    0.5 |   0.851 | 0.427  | 2.34x
+    2.0 |   0.781 | 0.458  | 2.18x
+    5.2 |   0.657 | 0.518  | 1.93x
+   10.0 |   0.519 | 0.595  | 1.68x
+   20.0 |   0.344 | 0.709  | 1.41x
+   eye 5.2 m, 8 deg down, 100 m: engine/RTE = 2.53x
+ preset 5 valley(0.018,1.8,0.095)
+   y[m] | tau_sun | T_sun  | engine/RTE sun single-scatter (horizontal 60 m ray)
+    0.5 |   1.365 | 0.255  | 3.92x
+    2.0 |   1.255 | 0.285  | 3.51x
+    5.2 |   1.060 | 0.346  | 2.89x
+   10.0 |   0.841 | 0.431  | 2.32x
+   20.0 |   0.561 | 0.571  | 1.75x
+   eye 5.2 m, 8 deg down, 100 m: engine/RTE = 3.96x
+ preset 6 valley(0.016,1.6,0.095)
+   y[m] | tau_sun | T_sun  | engine/RTE sun single-scatter (horizontal 60 m ray)
+    0.5 |   1.200 | 0.301  | 3.32x
+    2.0 |   1.104 | 0.332  | 3.02x
+    5.2 |   0.933 | 0.393  | 2.54x
+   10.0 |   0.741 | 0.477  | 2.10x
+   20.0 |   0.495 | 0.610  | 1.64x
+   eye 5.2 m, 8 deg down, 100 m: engine/RTE = 3.45x
+
+== VF-8 octave phase normalisation: g scaled by c^i, phase_b (norm, weight) kept
+ model                  | octave0 | octave1 (c=0.65) | octave2 | octave3
+ Isotropic              | 1.0000  | 1.0000  | 1.0000  | 1.0000  |
+ Rayleigh               | 1.0000  | 1.0000  | 1.0000  | 1.0000  |
+ Schlick g=0.65         | 1.0000  | 1.0000  | 1.0000  | 1.0000  |
+ HG g=0.56              | 1.0000  | 1.0000  | 1.0000  | 1.0000  |
+ CornetteShanks g=0.75  | 1.0000  | 0.5011  | 0.3986  | 0.3642  |
+ DualLobe 0.8/-0.3 w0.2 | 1.0000  | 1.0000  | 1.0000  | 1.0000  |
+ JD-Mie 2um             | 1.0000  | 0.9543  | 0.9350  | 0.9268  |
+ JD-Mie 12um            | 1.0000  | 0.8979  | 0.8547  | 0.8365  |
+ JD-Mie 30um            | 1.0000  | 0.8827  | 0.8331  | 0.8122  |
+
+== VF-3 froxel near field (axial depth) vs analytic far field (radial distance) overlap
+ 1/cos at screen centre 1.000, left/right edge 1.3625, corner 1.4586
+ thin haze sigma 0.00196 (2 km visibility), horizontal:
+   1/cos 1.2000: tau_ref(450 m) 0.8802, overlap 0.0469, T_engine/T_ref 0.954
+   1/cos 1.3625: tau_ref(450 m) 0.8802, overlap 0.0851, T_engine/T_ref 0.918
+   1/cos 1.4586: tau_ref(450 m) 0.8802, overlap 0.1076, T_engine/T_ref 0.898
+ preset 5 layers:
+ ray elev | 1/cos  | dist[m] | tau_ref | tau_engine | overlap tau | T_engine/T_ref
+   0.0    | 1.0000 |   200.0 |  3.6633 |     3.6633 |      0.0000 | 1.000
+   0.0    | 1.0000 |   450.0 |  8.2423 |     8.2423 |      0.0000 | 1.000
+   0.0    | 1.1000 |   200.0 |  3.6633 |     3.8830 |      0.2198 | 0.803
+   0.0    | 1.1000 |   450.0 |  8.2423 |     8.4621 |      0.2198 | 0.803
+   0.0    | 1.2000 |   200.0 |  3.6633 |     4.1028 |      0.4396 | 0.644
+   0.0    | 1.2000 |   450.0 |  8.2423 |     8.6819 |      0.4396 | 0.644
+   0.0    | 1.3625 |   200.0 |  3.6633 |     4.4601 |      0.7968 | 0.451
+   0.0    | 1.3625 |   450.0 |  8.2423 |     9.0391 |      0.7968 | 0.451
+   0.0    | 1.4586 |   200.0 |  3.6633 |     4.6712 |      1.0079 | 0.365
+   0.0    | 1.4586 |   450.0 |  8.2423 |     9.2503 |      1.0079 | 0.365
+  -3.0    | 1.0000 |   200.0 |  5.6637 |     5.6637 |      0.0000 | 1.000
+  -3.0    | 1.0000 |   450.0 | 25.1210 |    25.1210 |      0.0000 | 1.000
+  -3.0    | 1.1000 |   200.0 |  5.6637 |     6.0305 |      0.3668 | 0.693
+  -3.0    | 1.1000 |   450.0 | 25.1210 |    25.4878 |      0.3668 | 0.693
+  -3.0    | 1.2000 |   200.0 |  5.6637 |     6.4164 |      0.7527 | 0.471
+  -3.0    | 1.2000 |   450.0 | 25.1210 |    25.8737 |      0.7527 | 0.471
+  -3.0    | 1.3625 |   200.0 |  5.6637 |     7.0872 |      1.4235 | 0.241
+  -3.0    | 1.3625 |   450.0 | 25.1210 |    26.5445 |      1.4235 | 0.241
+  -3.0    | 1.4586 |   200.0 |  5.6637 |     7.5109 |      1.8473 | 0.158
+  -3.0    | 1.4586 |   450.0 | 25.1210 |    26.9683 |      1.8473 | 0.158
+   5.0    | 1.0000 |   200.0 |  2.1389 |     2.1389 |      0.0000 | 1.000
+   5.0    | 1.0000 |   450.0 |  3.0832 |     3.0832 |      0.0000 | 1.000
+   5.0    | 1.1000 |   200.0 |  2.1389 |     2.2429 |      0.1040 | 0.901
+   5.0    | 1.1000 |   450.0 |  3.0832 |     3.1872 |      0.1040 | 0.901
+   5.0    | 1.2000 |   200.0 |  2.1389 |     2.3404 |      0.2015 | 0.817
+   5.0    | 1.2000 |   450.0 |  3.0832 |     3.2848 |      0.2015 | 0.817
+   5.0    | 1.3625 |   200.0 |  2.1389 |     2.4866 |      0.3477 | 0.706
+   5.0    | 1.3625 |   450.0 |  3.0832 |     3.4310 |      0.3477 | 0.706
+   5.0    | 1.4586 |   200.0 |  2.1389 |     2.5666 |      0.4277 | 0.652
+   5.0    | 1.4586 |   450.0 |  3.0832 |     3.5109 |      0.4277 | 0.652
+
+== VF-4 LFV analytic optical depth vs the same medium's point density (froxel path)
+ shape            | ray            | tau_engine | tau_point_density | ratio | uniform_scale*|M^-1 d|
+ SphereQuadratic  | horizontal +x  |     0.0363 |            1.0724 | 0.034 | 1.000
+ SphereQuadratic  | vertical -y    |     0.0510 |            0.7522 | 0.068 | 1.625
+ SphereQuadratic  | diag           |     0.0426 |            0.9639 | 0.044 | 1.178
+ SphereGaussian   | horizontal +x  |     0.5790 |            0.5790 | 1.000 | 1.000
+ SphereGaussian   | vertical -y    |     0.5790 |            0.3722 | 1.556 | 1.556
+ SphereGaussian   | diag           |     0.5790 |            0.5009 | 1.156 | 1.156
+ OrientedBox      | horizontal +x  |     0.5031 |            0.5030 | 1.000 | 1.000
+ OrientedBox      | vertical -y    |     0.6843 |            0.3382 | 2.023 | 2.024
+ OrientedBox      | diag           |     0.9422 |            0.6947 | 1.356 | 1.356
+ -- SphereQuadratic radial+height, uniform scale 6.5 (combination only):
+   radial 0.11 height 0.04: tau_engine 0.0387  tau_ref 1.0953  T_engine/T_ref 2.877
+   radial 0.11 height 0.00: tau_engine 0.7127  tau_ref 0.7127  T_engine/T_ref 1.000
+   radial 0.00 height 0.04: tau_engine 0.3826  tau_ref 0.3826  T_engine/T_ref 1.000
+   radial 0.30 height 0.20: tau_engine 0.4431  tau_ref 3.8567  T_engine/T_ref 30.375
+== VF-5 voxelised LFV counted twice on pixels with ray_dist > froxel max (forward_lit.glsl:360)
+   camera -> volume 0 (SphereQuadratic) centre, sky behind: analytic 0.0368 + froxel 1.0646 = 1.1014 vs medium 1.0646; extra T factor 0.964
+   camera -> volume 1 (SphereGaussian) centre, sky behind: analytic 0.5790 + froxel 0.5764 = 1.1554 vs medium 0.5764; extra T factor 0.560
+   camera -> volume 2 (OrientedBox) centre, sky behind: analytic 0.5068 + froxel 0.3570 = 0.8638 vs medium 0.3570; extra T factor 0.602
+
+== VF-6 integrated-froxel lookup reads half a slice too deep (forward_lit.glsl:270-275, simd_fog_cull.rs:838)
+ homogeneous sigma_t = 0.02, grid 80x45x64, column (40,22) 1/cos 1.0001; exact T = exp(-sigma d k)
+ depth[m] | slice dz[m] | T exact  | T engine | depth_eff-d [m] | T fixed  | depth_eff-d fixed
+     0.10 |       0.354 | 0.998002 | 0.992941 |           0.254 | 0.997976 | 0.001
+     0.30 |       0.354 | 0.994018 | 0.990381 |           0.183 | 0.994001 | 0.001
+     1.00 |       0.386 | 0.980197 | 0.976318 |           0.198 | 0.980170 | 0.001
+     3.00 |       0.480 | 0.941761 | 0.937215 |           0.242 | 0.941726 | 0.002
+    10.00 |       0.772 | 0.818720 | 0.812261 |           0.396 | 0.818684 | 0.002
+    30.00 |       1.613 | 0.548790 | 0.539710 |           0.834 | 0.548787 | 0.000
+    60.00 |       2.959 | 0.301170 | 0.292346 |           1.487 | 0.301204 | -0.006
+   100.00 |       4.765 | 0.135317 | 0.129144 |           2.334 | 0.135340 | -0.009
+   119.00 |       5.427 | 0.092536 | 0.090703 |           1.000 | 0.092586 | -0.027
+
+== Depth slicing convergence vs f64 single-scatter reference (preset 5 height fog, no shadows)
+ nz  | S    | lookup | relL@5  relL@20 relL@60 relL@110 | dT@5     dT@20    dT@60    dT@110
+  16 |   16 | engine | +0.5523 +0.1454 +0.0255 +0.0000 | -0.05235 -0.05458 -0.02316 -0.00003
+  16 |   16 | fixed  | +0.0008 -0.0005 -0.0026 -0.0000 | -0.00007 +0.00018 +0.00234 +0.00000
+  32 |   16 | engine | +0.1988 +0.0632 +0.0150 +0.0000 | -0.01884 -0.02371 -0.01358 -0.00004
+  32 |   16 | fixed  | +0.0016 +0.0003 -0.0004 -0.0000 | -0.00016 -0.00010 +0.00039 +0.00002
+  64 |   16 | engine | +0.0575 +0.0297 +0.0107 +0.0000 | -0.00545 -0.01117 -0.00973 -0.00002
+  64 |   16 | fixed  | +0.0004 +0.0001 -0.0003 -0.0000 | -0.00004 -0.00002 +0.00027 +0.00000
+ 128 |   16 | engine | +0.0241 +0.0218 +0.0095 +0.0000 | -0.00229 -0.00817 -0.00858 -0.00002
+ 128 |   16 | fixed  | +0.0002 +0.0001 -0.0001 -0.0000 | -0.00002 -0.00002 +0.00008 +0.00000
+  16 |    4 | engine | +0.2447 +0.1241 +0.0369 +0.0001 | -0.02320 -0.04657 -0.03343 -0.00006
+  16 |    4 | fixed  | +0.0059 +0.0027 -0.0047 -0.0003 | -0.00056 -0.00100 +0.00422 +0.00027
+  32 |    8 | engine | +0.1162 +0.0596 +0.0202 +0.0000 | -0.01102 -0.02239 -0.01832 -0.00003
+  32 |    8 | fixed  | +0.0023 +0.0010 -0.0010 -0.0000 | -0.00022 -0.00036 +0.00093 +0.00001
+ 128 |   32 | engine | +0.0284 +0.0147 +0.0054 +0.0000 | -0.00269 -0.00554 -0.00493 -0.00002
+ 128 |   32 | fixed  | +0.0001 +0.0000 -0.0001 -0.0000 | -0.00001 -0.00001 +0.00005 +0.00000
+
+== VF-7 temporal history clamp is built mostly from history (froxel_scatter.glsl:532-535), w = 0.90
+ step 1 -> 0 (light off): engine residual <5% after 29 frames, <1% after 44 frames (0.9^n)
+ step 1 -> 0 with current-frame box clamp: residual 0 after 1 frame
+ moving shaft (8 wide, 1 froxel/frame), frames 32..47: ghost energy behind shaft = 0.62 shaft-widths (engine) vs 0.11 (current box); missing energy in shaft 0.64 (engine)
+
+== VF-9 froxel lookups use the allocated texture extent, not the active grid
+ GpuFogUniform: camera_depth.w (x scale) = 1.0000, froxel_uv_clamp = (0.9937, 0.6556), froxel_z_params.w = 0.03125
+ screen v | texel row read (forward_lit.glsl:272) | correct row
+     0.10 |                                 4.00 | 2.50
+     0.30 |                                13.00 | 8.50
+     0.50 |                                22.00 | 14.50
+     0.66 |                                29.00 | 19.30
+     0.80 |                                29.00 | 23.50
+     0.99 |                                29.00 | 29.20
+ depth[m] | texel slice read (w = slice * inv_nz, depth 64) | correct slice
+      2.0 |                                               1.75 | 0.63
+     10.0 |                                               9.80 | 4.65
+     40.0 |                                              31.50 | 15.50
+    119.0 |                                              63.21 | 31.36
+
+== VF-10 god rays: second medium, in-scatter added, extinction (gr_val.a) dropped
+ preset 4 (height fog + god rays): per (R*phase): height-fog sun 0.653 (no shadow), god rays 0.710 (shadowed); fully shadowed/lit = 0.48; god-ray medium T over 60 m = 0.432 never applied to the background
+ preset 6 (froxel + god rays): per (R*phase): height-fog sun 0.809 (no shadow), god rays 0.436 (shadowed); fully shadowed/lit = 0.65; god-ray medium T over 60 m = 0.487 never applied to the background
+ garden (height fog + god rays): per (R*phase): height-fog sun 0.008 (no shadow), god rays 0.532 (shadowed); fully shadowed/lit = 0.02; god-ray medium T over 38 m = 0.468 never applied to the background
+ preset 6 sun source per metre (x R*phase): froxel sigma_s*1.35 = 0.0217, god rays ext*0.85 = 0.0102 -> +47% on top of the froxel term over [0, 120 m]
+
+== NaN/Inf sweep
+  HenyeyGreenstein { g: NaN } mu -1: NaN
+  HenyeyGreenstein { g: NaN } mu 0: NaN
+  HenyeyGreenstein { g: NaN } mu 1: NaN
+  Schlick { g: NaN } mu -1: NaN
+  Schlick { g: NaN } mu 0: NaN
+  Schlick { g: NaN } mu 1: NaN
+  CornetteShanks { g: NaN } mu -1: NaN
+  CornetteShanks { g: NaN } mu 0: NaN
+  CornetteShanks { g: NaN } mu 1: NaN
+  JendersieDeonMie { droplet_diameter_um: NaN } mu -1: NaN
+  JendersieDeonMie { droplet_diameter_um: NaN } mu 0: NaN
+  JendersieDeonMie { droplet_diameter_um: NaN } mu 1: NaN
+
+thread 'main' (4181587) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/num/f32.rs:1665:9:
+min > max, or either was NaN. min = NaN, max = NaN
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+  LFV scalar SphereQuadratic scale [0, 0, 0]: PANIC
+ 13 non-finite / negative of 107 evaluations
+
+

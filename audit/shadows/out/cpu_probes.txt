@@ -1,0 +1,80 @@
+== revision (L-3 stale static cache, L-6 scan cost) ==
+move movable (control: no bump)          rev 1->1  misses this frame 0, next frame 0
+material-only edit (control: no bump)    rev 1->1  misses this frame 0, next frame 0
+get_mut static geometry                  rev 1->2  misses this frame 4, next frame 0
+get_mut static cast_shadows=false        rev 2->3  misses this frame 4, next frame 0
+take+insert static Mesh (same count)     rev 3->4  misses this frame 4, next frame 0
+hide static caster                       rev 4->5  misses this frame 4, next frame 0
+show static caster                       rev 5->6  misses this frame 4, next frame 0
+move parent of static child              rev 6->7  misses this frame 4, next frame 0
+remove static caster                     rev 7->8  misses this frame 4, next frame 0
+static_caster -> movable                 rev 8->9  misses this frame 4, next frame 0
+L-6 56518 static + 2048 movable (256 moving): refresh_static_revision median 0.7 us [p10 0.4 p90 1.3] ; full extract median 79.3 us [p10 72.1 p90 104.5]
+L-6 113776 static + 2048 movable (256 moving): refresh_static_revision median 0.4 us [p10 0.2 p90 0.8] ; full extract median 79.3 us [p10 67.9 p90 103.7]
+== classify (63eee4e parallel cascade classification) ==
+parallel vs inline lists: 0 mismatching frames of 200; fast vs full path: 0 mismatching of 10; per-cascade movable rows [106, 2143, 5359, 5938]; hidden rows in lists (row-id heuristic) 0
+extract (6000 movables, 4/4 hits): parallel median 262.5 us [p10 197.4 p90 476.2], inline median 428.5 us [p10 278.5 p90 489.4]
+== cascades (garden: 108 m, ratio 2.25, transition 0.26, 2048^2, fov 61 deg, 1920x1080) ==
+c | split_near fade raw_far split_far (m) | radius m | texel mm | texel/pixel @near @far | footprint/box area
+0 | 0.055 4.11 5.53 6.96 | 8.38 | 8.18 | 136.3 1.08 | 0.417
+1 | 4.109 14.66 17.86 21.07 | 25.31 | 24.72 | 5.5 1.08 | 0.418
+2 | 14.655 38.38 45.60 52.81 | 63.45 | 61.97 | 3.9 1.08 | 0.418
+3 | 38.384 91.77 108.00 108.00 | 129.77 | 126.72 | 3.0 1.08 | 0.418
+ratio 1.50: texel/pixel at each cascade's first selected depth 36.15 2.46 1.98 1.64  max 36.15
+ratio 2.00: texel/pixel at each cascade's first selected depth 19.64 2.99 2.45 2.01  max 19.64
+ratio 2.25: texel/pixel at each cascade's first selected depth 15.00 3.26 2.70 2.20  max 15.00
+ratio 2.50: texel/pixel at each cascade's first selected depth 11.67 3.52 2.94 2.40  max 11.67
+ratio 3.00: texel/pixel at each cascade's first selected depth 7.44 4.04 3.44 2.80  max 7.44
+ratio 3.50: texel/pixel at each cascade's first selected depth 5.04 4.54 3.95 3.21  max 5.04
+ratio 4.00: texel/pixel at each cascade's first selected depth 3.58 5.03 4.46 3.63  max 5.03
+ratio 5.00: texel/pixel at each cascade's first selected depth 2.01 5.93 5.48 4.47  max 5.93
+ratio 6.00: texel/pixel at each cascade's first selected depth 1.26 6.73 6.50 5.31  max 6.73
+== bias: exact 1-D port of sample_cascade_tent4 (9-tap), garden sun elevation 8.9 deg ==
+c | texel mm | dist m | depth bias along l (mm) | normal offset (mm) | flat ground lit vis (min/mean over 256 phases) | wall contact leak (m) | 30deg slope away vis
+0 | 8.18 | 0.50 | 14.3 | 11.0 | 0.852 / 0.875 | 0.013 | vis 0.278 (N.L 0.000)
+0 | 8.18 | 5.53 | 14.3 | 18.5 | 0.971 / 0.983 | 0.011 | vis 0.099 (N.L 0.000)
+1 | 24.72 | 4.11 | 43.3 | 33.4 | 0.852 / 0.875 | 0.037 | vis 0.278 (N.L 0.000)
+1 | 24.72 | 17.86 | 43.3 | 59.9 | 0.988 / 0.997 | 0.033 | vis 0.083 (N.L 0.000)
+2 | 61.97 | 14.66 | 108.4 | 83.7 | 0.852 / 0.875 | 0.095 | vis 0.278 (N.L 0.000)
+2 | 61.97 | 45.60 | 108.4 | 152.8 | 0.993 / 0.999 | 0.085 | vis 0.079 (N.L 0.000)
+3 | 126.72 | 38.38 | 221.8 | 171.1 | 0.852 / 0.875 | 0.194 | vis 0.278 (N.L 0.000)
+3 | 126.72 | 108.00 | 221.8 | 361.9 | 1.000 / 1.000 | 0.153 | vis 0.038 (N.L 0.000)
+-- with receiver-plane depth bias (per-tap ref_z), flat ground + 4 m wall --
+variant | c | dist m | flat ground vis min/mean | wall leak m
+shipped biases + RPDB | 0 | 0.50 | 1.000 / 1.000 | 0.009
+shipped biases + RPDB | 1 | 4.11 | 1.000 / 1.000 | 0.026
+shipped biases + RPDB | 2 | 14.66 | 1.000 / 1.000 | 0.066
+shipped biases + RPDB | 3 | 38.38 | 1.000 / 1.000 | 0.136
+RPDB, texel_normal_bias 0.5, depth bias 0.5 | 0 | 0.50 | 0.889 / 0.903 | 0.000
+RPDB, texel_normal_bias 0.5, depth bias 0.5 | 1 | 4.11 | 0.894 / 0.906 | 0.000
+RPDB, texel_normal_bias 0.5, depth bias 0.5 | 2 | 14.66 | 1.000 / 1.000 | 0.000
+RPDB, texel_normal_bias 0.5, depth bias 0.5 | 3 | 38.38 | 1.000 / 1.000 | 0.338
+== penumbra: fixed 9-tap tent (R = 3 texels) vs a disc sun ==
+c | texel mm | PCF 10-90% width (mm, light space) | blocker distance at which a real sun gives the same width (m) | same for garden fog sun 0.021 rad (m)
+0 | 8.18 | 27.1 (x1.00 vs previous cascade) | 4.25 | 0.94
+1 | 24.72 | 82.0 (x3.02 vs previous cascade) | 12.83 | 2.84
+2 | 61.97 | 205.5 (x2.51 vs previous cascade) | 32.17 | 7.12
+3 | 126.72 | 420.3 (x2.05 vs previous cascade) | 65.78 | 14.57
+real sun, blocker   0.1 m: physical 10-90% width 0.6 mm
+real sun, blocker   0.5 m: physical 10-90% width 3.2 mm
+real sun, blocker   2.0 m: physical 10-90% width 12.8 mm
+real sun, blocker  10.0 m: physical 10-90% width 63.9 mm
+real sun, blocker  40.0 m: physical 10-90% width 255.6 mm
+== cache: texel inflation of cached pages over a walk/turn path ==
+c0: used/live texel size p10 1.181 median 1.181 p90 1.181 mean 1.181 (area x1.39); static rebuilds 16 / 1800
+c1: used/live texel size p10 1.180 median 1.180 p90 1.180 mean 1.180 (area x1.39); static rebuilds 13 / 1800
+c2: used/live texel size p10 1.180 median 1.180 p90 1.180 mean 1.180 (area x1.39); static rebuilds 11 / 1800
+c3: used/live texel size p10 1.180 median 1.180 p90 1.180 mean 1.180 (area x1.39); static rebuilds 13 / 1800
+== sun: cached light basis under sun motion ==
+sun_cos_epsilon 0.999995 -> max reused sun error 0.0032 rad (0.181 deg)
+elevation  8.94 deg: last 4/4 hit at +0.0031 rad; ground shadow-tip error then 0.64 m (h = 5 m), 2.56 m (h = 20 m); c0 texel on ground 62.2 mm
+elevation 20.00 deg: last 4/4 hit at +0.0031 rad; ground shadow-tip error then 0.13 m (h = 5 m), 0.53 m (h = 20 m); c0 texel on ground 28.2 mm
+elevation 45.00 deg: last 4/4 hit at +0.0031 rad; ground shadow-tip error then 0.03 m (h = 5 m), 0.13 m (h = 20 m); c0 texel on ground 13.7 mm
+== stability: sub-texel drift of fixed world points between frames ==
+near origin: max sub-texel drift per frame, live cascades 0.00098 texel, cached pages 0.00049 texel (GPU raster snaps at 1/256 = 0.0039)
+1 km from origin: max sub-texel drift per frame, live cascades 0.03125 texel, cached pages 0.01562 texel (GPU raster snaps at 1/256 = 0.0039)
+8 km from origin: max sub-texel drift per frame, live cascades 0.18750 texel, cached pages 0.01562 texel (GPU raster snaps at 1/256 = 0.0039)
+== splits: worst texel/pixel over [2.58 m (nearest ground at pitch -0.05), 108 m] ==
+shipped ratio 2.25 transition 0.26: per cascade 2.91 3.26 2.70 2.20 max 3.26
+best in grid (ratio 1.5..7.5, transition 0.05..0.35): ratio 2.00 transition 0.05: per cascade 3.18 3.16 2.50 2.24 max 3.18
+ratio 2.25 transition 0.10: per cascade 2.54 3.38 2.73 2.40 max 3.38

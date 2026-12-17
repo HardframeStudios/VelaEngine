@@ -1,0 +1,14 @@
+diff --git a/crates/vela-lighting/src/shaders/forward_lit.glsl b/crates/vela-lighting/src/shaders/forward_lit.glsl
+index 49995c1..fde59d6 100644
+--- a/crates/vela-lighting/src/shaders/forward_lit.glsl
++++ b/crates/vela-lighting/src/shaders/forward_lit.glsl
+@@ -357,7 +357,8 @@ vec4 evaluate_volumetric_stack(
+             uint word = lfv_tiles[word_off + (k >> 1u)];
+             uint v_idx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+             GpuFogVolume vol = lfv_instances[v_idx];
+-            if (froxel_on && vol.meta.y != 0u && ray_dist <= fog_u.sun_phase_b.z) {
++            // AUDIT VF-5 probe: a voxelised volume is already in the froxel column; never add it twice.
++        if (froxel_on && vol.meta.y != 0u) {
+                 continue;
+             }
+             float tau_v = eval_lfv_optical_depth(vol, frame.eye.xyz, ray_dir, ray_dist);

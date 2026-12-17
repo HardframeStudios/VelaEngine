@@ -140,13 +140,26 @@ impl<'a, M> Element<'a, M> {
         self.disabled = disabled;
         self
     }
+    #[inline]
     pub fn visit(&self, [x, y]: Point, disabled: bool, f: &mut impl FnMut(&Self, Rect, bool)) {
         let disabled = disabled || self.disabled;
         f(self, [x, y, self.size[0], self.size[1]], disabled);
+        self.visit_children([x, y], disabled, f);
+    }
+    pub fn visit_children(
+        &self,
+        [x, y]: Point,
+        disabled: bool,
+        f: &mut impl FnMut(&Self, Rect, bool),
+    ) {
         if let Content::Stack { axis, children } = &self.content {
             let mut p = [x + self.padding, y + self.padding];
             for child in *children {
-                child.visit(p, disabled, f);
+                let muted = disabled || child.disabled;
+                f(child, [p[0], p[1], child.size[0], child.size[1]], muted);
+                if matches!(child.content, Content::Stack { .. }) {
+                    child.visit_children(p, muted, f);
+                }
                 p[*axis as usize] += child.size[*axis as usize] + self.gap;
             }
         }
@@ -232,27 +245,40 @@ impl<M: Copy + Eq> Ui<M> {
             self.capture = None;
             return None;
         }
-        let index = |key| self.buttons.iter().position(|&(id, _)| Some(id) == key);
-        if index(self.capture).is_none() || input.cancel {
+        let index = |key| self.buttons.iter().position(|&(id, _)| id == key);
+        if input.cancel || self.capture.is_some_and(|key| index(key).is_none()) {
             self.capture = None;
         }
-        let current = index(self.focus).unwrap_or(0);
-        let next =
-            (current as i64 + i64::from(input.navigate)).rem_euclid(self.buttons.len() as i64);
-        self.focus = Some(self.buttons[next as usize].0);
+        let current = self.focus.and_then(index).unwrap_or(0);
+        let next = if input.navigate == 0 {
+            current
+        } else {
+            (current as i64 + i64::from(input.navigate)).rem_euclid(self.buttons.len() as i64)
+                as usize
+        };
+        self.focus = Some(self.buttons[next].0);
         if input.cancel {
             return None;
         }
+        // Most taps stay at the current pointer. Only re-test the layout
+        // for historical edges that happened somewhere else.
+        let edge_hit = |point| {
+            if point == input.pointer {
+                self.hover
+            } else {
+                hit(point)
+            }
+        };
         let mut activated = None;
         let mut released = false;
         let mut replay = |edge| match edge {
             PointerTransition::Press(point) => {
-                self.capture = hit(point);
+                self.capture = edge_hit(point);
                 self.focus = self.capture.or(self.focus);
             }
             PointerTransition::Release(point) => {
                 released = true;
-                let target = hit(point);
+                let target = edge_hit(point);
                 let click = self.capture.take().filter(|id| Some(*id) == target);
                 activated = activated.or(click);
             }

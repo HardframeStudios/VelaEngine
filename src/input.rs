@@ -32,9 +32,13 @@ pub struct Binding {
     pub raw: f32,
 }
 impl Binding {
+    #[inline]
     pub fn value(self) -> f32 {
         if self.control.relative() {
             return self.raw * self.scale;
+        }
+        if self.dead_zone == 0. {
+            return self.raw.clamp(-1., 1.) * self.scale;
         }
         let magnitude = (self.raw.abs().min(1.) - self.dead_zone).max(0.) / (1. - self.dead_zone);
         magnitude.copysign(self.raw) * self.scale
@@ -71,15 +75,20 @@ impl<A> Action<A> {
     pub fn refresh(&mut self) {
         self.refresh_at(None);
     }
+    #[inline]
     pub fn refresh_at(&mut self, _cursor: Option<Vec2>) {
-        let (mut lo, mut hi) = (0_f32, 0_f32);
-        for b in &self.bindings {
-            let v = b.value();
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
         let was = self.state.down();
-        self.state.value = lo + hi;
+        self.state.value = if let [binding] = self.bindings.as_slice() {
+            binding.value()
+        } else {
+            let (mut lo, mut hi) = (0_f32, 0_f32);
+            for b in &self.bindings {
+                let v = b.value();
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            lo + hi
+        };
         if was == self.state.down() {
             return;
         }
@@ -181,6 +190,7 @@ impl<A: Copy + Eq> Actions<A> {
     }
     /// Map the menu's four actions once per frame. Focus loss cancels capture.
     #[cfg(feature = "ui")]
+    #[inline]
     pub fn ui_input(&self, pointer: A, previous: A, next: A, accept: A) -> crate::ui::UiInput<'_> {
         let action = self.actions.iter().find(|a| a.id == pointer);
         let click = action.map(|a| a.state).unwrap_or_default();
@@ -196,6 +206,7 @@ impl<A: Copy + Eq> Actions<A> {
             cancel: self.cancelled,
         }
     }
+    #[inline]
     pub fn feed(&mut self, control: impl Into<Control>, value: f32) {
         let control = control.into();
         if !value.is_finite() {
@@ -239,12 +250,17 @@ impl<A: Copy + Eq> Actions<A> {
     pub fn end_frame(&mut self) {
         self.cancelled = false;
         for a in &mut self.actions {
+            // Held buttons and absolute axes keep their composed value.
+            let mut changed = false;
             for b in &mut a.bindings {
-                if b.control.relative() {
+                if b.control.relative() && b.raw != 0. {
                     b.raw = 0.;
+                    changed = true;
                 }
             }
-            a.refresh();
+            if changed {
+                a.refresh();
+            }
             #[cfg(feature = "ui")]
             a.transitions.clear();
             a.state = State {

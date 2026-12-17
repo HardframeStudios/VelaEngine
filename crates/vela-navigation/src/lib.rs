@@ -29,9 +29,15 @@ impl NavGrid {
     pub fn index(&self, [x, y]: Cell) -> Option<usize> {
         (x < self.size[0] && y < self.size[1]).then(|| (y * self.size[0] + x) as usize)
     }
+    #[inline]
     pub fn cell(&self, point: Vec2) -> Option<Cell> {
-        let p = (point - self.origin) / self.spacing;
-        if !p.is_finite() || p.min_element() < 0. {
+        let mut p = point - self.origin;
+        if self.spacing != 1. {
+            p /= self.spacing;
+        }
+        // Ordered comparisons reject NaNs. Positive overflow saturates to
+        // u32::MAX, which is outside even the largest legal grid.
+        if !p.cmpge(Vec2::ZERO).all() {
             return None;
         }
         let cell = [p.x as u32, p.y as u32];
@@ -192,6 +198,7 @@ impl Route {
     /// Request at most one straight segment, not a shortcut through a corner.
     /// Feed the actual post-collision position back on the next tick. Replan
     /// if displacement puts the next waypoint more than one grid step away.
+    #[inline]
     pub fn steer(&mut self, grid: &NavGrid, position: Vec2, distance: f32) -> Steering {
         if self.cells.is_empty() {
             return Steering::Idle;
@@ -199,7 +206,7 @@ impl Route {
         let Some([x, y]) = grid.cell(position) else {
             return Steering::Blocked;
         };
-        if self.next == 0 || !distance.is_finite() || distance < 0. || !grid.open([x, y]) {
+        if self.next == 0 || !(0. ..=f32::MAX).contains(&distance) || !grid.open([x, y]) {
             return Steering::Blocked;
         }
         while let Some(&cell) = self.cells.get(self.next) {

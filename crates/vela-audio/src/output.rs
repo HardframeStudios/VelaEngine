@@ -45,6 +45,19 @@ impl Output {
             data.fill(T::from_sample(0.));
             return;
         }
+        // The 24-bit converters scale by 2^23 into a wider integer without
+        // saturating. Keep +1 exclusive only there; native casts saturate.
+        let ceiling = match T::FORMAT {
+            SampleFormat::I24 | SampleFormat::U24 => 1_f32.next_down(),
+            _ => 1.,
+        };
+        let sample = |x: f32| {
+            T::from_sample(if x.is_finite() {
+                x.clamp(-1., ceiling)
+            } else {
+                0.
+            })
+        };
         for chunk in data.chunks_mut(chunk_size) {
             let frames = &mut scratch[..chunk.len() / channels];
             frames.fill([0.; 2]);
@@ -52,10 +65,10 @@ impl Output {
             let mut channels_out = chunk.chunks_exact_mut(channels);
             for (dst, &[l, r]) in channels_out.by_ref().zip(frames.iter()) {
                 if channels == 1 {
-                    dst[0] = T::from_sample(((l + r) * 0.5).clamp(-1., 1.));
+                    dst[0] = sample(l.midpoint(r));
                 } else {
-                    dst[0] = T::from_sample(l.clamp(-1., 1.));
-                    dst[1] = T::from_sample(r.clamp(-1., 1.));
+                    dst[0] = sample(l);
+                    dst[1] = sample(r);
                     dst[2..].fill(T::from_sample(0.));
                 }
             }

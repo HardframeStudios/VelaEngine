@@ -39,6 +39,48 @@ fn starvation_preserves_other_voices_and_resumes() {
     assert_eq!(block, [[1.25, 0.75], [1.; 2]]);
     assert!(music.finished());
 }
+#[cfg(feature = "stream")]
+#[test]
+fn stopped_mixer_preserves_queued_and_resident_audio() {
+    use vela_audio::{Clip, Mixer, Voice, stream::Music};
+    let mut mix = Mixer::new(0, 1);
+    let (mut tx, music) = Music::channel(1);
+    assert!(tx.push([1.; 2]).is_ok());
+    mix.music.push(music);
+    mix.voices.push(Voice::new(Clip::mono(48000, &[0.25])));
+    let mut block = [[1.; 2]; 2];
+    mix.render(&mut block);
+    assert_eq!(block, [[0.; 2]; 2]);
+    assert_eq!(mix.music[0].reader.slots(), 1);
+    assert_eq!(mix.music[0].underruns, 0);
+    assert_eq!(mix.voices[0].cursor, 0.);
+    mix.bus.rate = 48000;
+    mix.render(&mut block[..1]);
+    assert_eq!(block[0], [1.25; 2]);
+    assert_eq!(mix.music[0].reader.slots(), 0);
+}
+
+#[cfg(feature = "wav")]
+#[test]
+fn streaming_rejects_overflow_before_publishing() -> std::io::Result<()> {
+    use std::io::{Cursor, Error, ErrorKind};
+    use vela_audio::decode::Decoder;
+    // Mono IEEE float WAV, two finite samples at 24 kHz.
+    let mut wav = Vec::with_capacity(52);
+    wav.extend_from_slice(b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x03\0\x01\0");
+    wav.extend_from_slice(&24000u32.to_le_bytes());
+    wav.extend_from_slice(&96000u32.to_le_bytes());
+    wav.extend_from_slice(b"\x04\0\x20\0data\x08\0\0\0");
+    wav.extend_from_slice(&f32::MAX.to_le_bytes().repeat(2));
+    let decoder = Decoder::new(Box::new(Cursor::new(wav)))?;
+    let (mut music, worker) = decoder.stream(48000, 8)?;
+    let result = worker.join().map_err(|_| Error::other("worker"))?;
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidData));
+    assert_eq!(music.reader.pop(), Ok([f32::MAX; 2]));
+    assert!(music.finished());
+    Ok(())
+}
+
 #[cfg(feature = "wav")]
 #[test]
 fn resampled_stream_matches_clip_across_packets() -> std::io::Result<()> {

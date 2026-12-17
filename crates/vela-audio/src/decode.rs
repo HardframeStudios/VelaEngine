@@ -251,6 +251,11 @@ impl Decoder {
                         } else {
                             Sinc::sample_prepared(phases, &window, pos, false)
                         };
+                        // Finite PCM can still overflow the interpolation sum.
+                        // Never publish a corrupt frame, including in the EOF tail.
+                        if !frame[0].is_finite() || !frame[1].is_finite() {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
                         while tx.push(frame).is_err() {
                             if tx.is_abandoned() {
                                 return Ok(());

@@ -53,11 +53,11 @@ impl Listener {
         let distance = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
         let axis = if distance > 0. {
             let inverse = distance.recip();
-            Vec3::from_array(delta.map(|x| (x * inverse) as f32))
+            delta.map(|x| x * inverse)
         } else {
-            Vec3::ZERO
+            [0.; 3]
         };
-        let direction = self.rotation.conjugate() * axis;
+        let direction = self.rotation.conjugate() * Vec3::from_array(axis.map(|x| x as f32));
         let x = direction.x.clamp(-1., 1.);
         let pan = [((1. - x) * 0.5).sqrt(), ((1. + x) * 0.5).sqrt()];
         let near = f64::from(source.reference_distance.max(0.001));
@@ -66,10 +66,21 @@ impl Listener {
         } else {
             1.
         };
-        let c = self.sound_speed.max(1.);
-        let radial =
-            |v: Vec3| (axis.dot(v) * source.doppler_factor.max(0.)).clamp(-0.95 * c, 0.95 * c);
-        let doppler = ((c + radial(self.velocity)) / (c + radial(source.velocity))).clamp(0.25, 4.);
+        let doppler = if source.doppler_factor > 0. {
+            // Keep the projection, scaling and ratio wide until after clamping.
+            let c = f64::from(self.sound_speed.max(1.));
+            let radial = |v: Vec3| {
+                let speed = axis
+                    .into_iter()
+                    .zip(v.to_array())
+                    .map(|(n, u)| n * f64::from(u))
+                    .sum::<f64>();
+                (speed * f64::from(source.doppler_factor)).clamp(-0.95 * c, 0.95 * c)
+            };
+            ((c + radial(self.velocity)) / (c + radial(source.velocity))).clamp(0.25, 4.) as f32
+        } else {
+            1.
+        };
         Field {
             direction,
             pan,

@@ -75,6 +75,42 @@ fn additive_device_render_starts_silent_on_every_chunk() {
     assert_eq!(before, CALLS.get());
 }
 
+#[cfg(feature = "output")]
+#[test]
+fn device_conversion_respects_full_scale_and_silences_invalid_pcm() {
+    use vela_audio::output::{
+        Output,
+        cpal::{I24, U24},
+    };
+    let mut scratch = [[0.; 2]; 3];
+    let mut render = |frames: &mut [[f32; 2]]| {
+        frames.copy_from_slice(&[[1., -1.], [f32::MAX; 2], [f32::NAN, f32::INFINITY]]);
+    };
+    let mut signed = [I24::default(); 6];
+    let mut unsigned = [U24::default(); 6];
+    let mut mono = [I24::default(); 3];
+    let mut float = [0.; 6];
+    let mut int = [0i32; 6];
+    let before = CALLS.get();
+    Output::render_into(&mut signed, 2, &mut scratch, &mut render);
+    Output::render_into(&mut unsigned, 2, &mut scratch, &mut render);
+    Output::render_into(&mut mono, 1, &mut scratch, &mut render);
+    Output::render_into(&mut float, 2, &mut scratch, &mut render);
+    Output::render_into(&mut int, 2, &mut scratch, &mut render);
+    assert_eq!(CALLS.get(), before);
+    assert_eq!(
+        signed.map(I24::inner),
+        [8388607, -8388608, 8388607, 8388607, 0, 0]
+    );
+    assert_eq!(
+        unsigned.map(U24::inner),
+        [16777215, 0, 16777215, 16777215, 8388608, 8388608]
+    );
+    assert_eq!(mono.map(I24::inner), [0, 8388607, 0]);
+    assert_eq!(float, [1., -1., 1., 1., 0., 0.]);
+    assert_eq!(int, [i32::MAX, i32::MIN, i32::MAX, i32::MAX, 0, 0]);
+}
+
 #[test]
 fn native_matches_scalar_on_unaligned_and_partial_blocks() {
     let src: [_; 71] = std::array::from_fn(|i| [(i as f32).cos(), (i as f32).sin()]);
@@ -316,6 +352,39 @@ fn listener_orientation_falloff_and_relative_speed() {
     assert!((out[42][1] - 0.25).abs() < 1e-5);
     assert_eq!(out[42][0], 0.);
 }
+#[cfg(feature = "spatial")]
+#[test]
+fn spatial_average_and_doppler_stay_finite_at_extremes() {
+    use glam::Vec3;
+    use vela_audio::spatial::Emitter;
+    let mut mix = Mixer::new(48000, 1);
+    let clip = Clip::new(48000, [[f32::MAX; 2], [f32::MIN; 2], [f32::MIN, f32::MAX]]);
+    mix.voices.push(Voice::new(clip).at(Vec3::X));
+    let mut out = [[0.; 2]; 3];
+    mix.render(&mut out);
+    assert_eq!(out, [[0., f32::MAX], [0., f32::MIN], [0., 0.]]);
+
+    let mut emitter = Emitter {
+        position: Vec3::ONE,
+        velocity: Vec3::splat(f32::MAX),
+        doppler_factor: 0.,
+        ..Default::default()
+    };
+    mix.bus.listener.velocity = -emitter.velocity;
+    assert_eq!(mix.bus.listener.field(emitter).doppler, 1.);
+    let mut voice = Voice::new(Clip::mono(48000, &[1.; 3]));
+    voice.emitter = Some(emitter);
+    mix.voices[0] = voice;
+    mix.render(&mut out);
+    assert!(out.iter().flatten().all(|&s| s > 0. && s.is_finite()));
+    assert_eq!(mix.voices[0].cursor, 3.);
+    emitter.doppler_factor = f32::MAX;
+    assert_eq!(mix.bus.listener.field(emitter).doppler, 0.25);
+    mix.bus.listener.sound_speed = f32::MAX;
+    mix.bus.listener.velocity = emitter.velocity;
+    assert_eq!(mix.bus.listener.field(emitter).doppler, 1.);
+}
+
 #[cfg(feature = "spatial")]
 #[test]
 fn finite_extreme_positions_preserve_direction_and_mix() {

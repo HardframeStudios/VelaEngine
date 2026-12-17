@@ -35,8 +35,10 @@ pub fn panel_energy(absorption: f32, mass: Option<f32>, hz: f32, speed: f32) -> 
     // For unit incident pressure, r + t = rigid and the pressure difference
     // drives the common panel velocity: j*omega*m*v = p_front - p_back.
     let t = mass.map_or(0., |m| {
-        let x = std::f32::consts::TAU * hz * m / (AIR_DENSITY * speed);
-        (1. + y).powi(-2) / (1. + (0.5 * x * (1. + y)).powi(2))
+        let x = std::f64::consts::TAU * f64::from(hz) * f64::from(m)
+            / (f64::from(AIR_DENSITY) * f64::from(speed));
+        let impedance = 1. + f64::from(y);
+        (impedance.powi(-2) / (1. + (0.5 * x * impedance).powi(2))) as f32
     });
     let r = (rigid * rigid + (2. * y - 1.) * t).max(0.);
     [r, (absorption.clamp(0., 1.) - 2. * y * t).max(0.), t]
@@ -134,6 +136,8 @@ impl Room {
         // Each wall cell participates in at most one run per axis.
         let solids = self.walls.iter().filter(|v| v.is_some()).count();
         self.panels.reserve(2 * (solids / thickness));
+        // Only the bounded ratio fits in f32 at very large grid spacings.
+        let air_mass = f64::from(AIR_DENSITY) * f64::from(self.spacing);
         for (first, wall) in self.walls.iter().enumerate() {
             if wall.is_none() {
                 continue;
@@ -144,8 +148,7 @@ impl Room {
             // The sheet is between air-cell centres: retain the two half
             // cells of air inertia in series. Weight <= 1 also preserves
             // the four-neighbour CFL bound at perpendicular junctions.
-            let air_mass = AIR_DENSITY * self.spacing;
-            let weight = air_mass / (air_mass + mass);
+            let weight = (air_mass / (air_mass + f64::from(mass))) as f32;
             for (stride, pos, extent) in [(1, first % w, w), (w, first / w, self.height)] {
                 if pos == 0 || thickness >= extent - pos {
                     continue;

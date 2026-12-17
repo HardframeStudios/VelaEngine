@@ -359,7 +359,7 @@ impl Voice {
             };
             #[cfg(feature = "spatial")]
             let frame = if self.emitter.is_some() {
-                [(frame[0] + frame[1]) * 0.5; 2]
+                [frame[0].midpoint(frame[1]); 2]
             } else {
                 frame
             };
@@ -427,6 +427,10 @@ impl Mixer {
     /// Overwrite an arbitrary-sized block. Leaves headroom unclipped for downstream effects.
     pub fn render(&mut self, output: &mut [Frame]) {
         output.fill([0.; 2]);
+        // A stopped device has no playback clock. Preserve all voice and queue state.
+        if self.bus.rate == 0 {
+            return;
+        }
         for voice in &mut self.voices {
             voice.mix(output, &self.bus);
         }

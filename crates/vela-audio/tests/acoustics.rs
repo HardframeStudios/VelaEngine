@@ -16,6 +16,26 @@ fn impossible_grid_layout_is_rejected() {
 }
 
 #[test]
+fn large_air_and_panel_masses_have_bounded_coupling() -> Result<(), &'static str> {
+    let mut room = Room::new(5, 3, f32::MAX, 343.).ok_or("room")?;
+    room.walls[7] = Some(0.);
+    room.prepare_panels(1, |_| Some(f32::MAX));
+    let [link] = room.panels.as_slice() else {
+        return Err("expected one panel");
+    };
+    let expected = 0.49 * 1.2 / 2.2;
+    assert!((link.gain_a - expected).abs() < 1e-6);
+    assert_eq!(link.gain_a, link.gain_b);
+    room.step([1, 1], 1.);
+    room.step([1, 1], 0.);
+    assert!(room.pressure.iter().all(|s| s.is_finite()));
+    let energy = panel_energy(0.1, Some(f32::MAX), 1., f32::MAX);
+    assert!((energy.iter().sum::<f32>() - 1.).abs() < 1e-6);
+    assert!(energy[2] > 0.);
+    Ok(())
+}
+
+#[test]
 fn panel_transmission_matches_normal_incidence_and_is_reciprocal() -> Result<(), &'static str> {
     // A single-cell-wide rigid duct gives a plane wave. Window the response
     // before either end reflection returns, and compare to an empty duct.

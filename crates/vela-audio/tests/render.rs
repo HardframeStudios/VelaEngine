@@ -156,7 +156,8 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
             let pos = i as f64 + 0.37;
             let [l, r] = Sinc::sample_prepared(phases, &wave, pos, true);
             let reference = SHARED.sample(&wave, pos, step, true);
-            assert!((l - reference[0]).abs() < 1e-5 && (r - 1.).abs() < 1e-5);
+            assert_eq!([l, r], reference);
+            assert!((r - 1.).abs() < 1e-5);
             if step >= 2. {
                 assert!(l.abs() < 0.002);
             }

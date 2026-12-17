@@ -58,6 +58,42 @@ pub mod native {
         }
         add_scalar(tail, rest, gain);
     }
+    /// Fuse the two phase reads with the stereo FIR, keeping only eight
+    /// interpolated taps live at once. Preserve `dot`'s reduction order.
+    #[inline]
+    pub fn phase_dot(
+        frames: &[Frame; crate::resample::TAPS],
+        a: &crate::resample::Kernel,
+        b: &crate::resample::Kernel,
+        t: f32,
+    ) -> Frame {
+        const { assert!(crate::resample::TAPS.is_multiple_of(8)) };
+        let samples = frames.as_chunks::<8>().0;
+        let phases = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0);
+        // SAFETY: each input is a full eight-element chunk. The two vld2
+        // loads each consume four consecutive stereo frames; coefficient
+        // loads consume four f32s at offsets zero and four. NEON as above.
+        unsafe {
+            let mut l = vdupq_n_f32(0.);
+            let mut r = l;
+            let mut l2 = l;
+            let mut r2 = l;
+            for (p, (a, b)) in samples.iter().zip(phases) {
+                let x = vld2q_f32(p.as_ptr().cast());
+                let y = vld2q_f32(p.as_ptr().add(4).cast());
+                let a = vld1q_f32_x2(a.as_ptr());
+                let b = vld1q_f32_x2(b.as_ptr());
+                // Match the dynamic filter's separate multiply and add.
+                let u = vaddq_f32(a.0, vmulq_n_f32(vsubq_f32(b.0, a.0), t));
+                let v = vaddq_f32(a.1, vmulq_n_f32(vsubq_f32(b.1, a.1), t));
+                l = vfmaq_f32(l, x.0, u);
+                r = vfmaq_f32(r, x.1, u);
+                l2 = vfmaq_f32(l2, y.0, v);
+                r2 = vfmaq_f32(r2, y.1, v);
+            }
+            [vaddvq_f32(vaddq_f32(l, l2)), vaddvq_f32(vaddq_f32(r, r2))]
+        }
+    }
     #[inline]
     pub fn dot(pairs: &[Frame], weights: &[f32]) -> Frame {
         let n = pairs.len().min(weights.len());

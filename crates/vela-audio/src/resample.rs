@@ -196,8 +196,16 @@ impl Sinc {
         };
         let phase = pos.fract() * PHASES as f64;
         let i = phase as usize;
-        let kernel = Self::interpolate(&phases[i], &phases[i + 1], phase.fract() as f32);
-        Self::apply(&kernel, frames, pos as usize, wrap)
+        let t = phase.fract() as f32;
+        let center = pos as usize;
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        if center >= LEFT
+            && let Some(window) = frames[center - LEFT..].first_chunk::<TAPS>()
+        {
+            return crate::simd::native::phase_dot(window, &phases[i], &phases[i + 1], t);
+        }
+        let kernel = Self::interpolate(&phases[i], &phases[i + 1], t);
+        Self::apply(&kernel, frames, center, wrap)
     }
     #[inline(always)]
     pub fn interpolate(a: &Kernel, b: &Kernel, t: f32) -> Kernel {

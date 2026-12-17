@@ -280,7 +280,9 @@ impl Voice {
             return;
         }
         let mut scratch;
-        let phases = if self.ramps.step_left == 0 && step != 1. && output.len() >= resample::PHASES
+        let phases = if self.ramps.step_left == 0
+            && step != 1.
+            && (output.len() >= resample::PHASES || step >= 2.)
         {
             scratch = [[0.; resample::TAPS]; resample::PHASES + 1];
             Some(bus.sinc.prepare(step, &mut scratch))

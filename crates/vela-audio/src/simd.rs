@@ -50,13 +50,29 @@ pub mod native {
         let mut sum = unsafe {
             let mut l = vdupq_n_f32(0.);
             let mut r = l;
-            for (p, w) in input.iter().zip(gains) {
+            let mut l2 = l;
+            let mut r2 = r;
+            // Independent partial sums hide FMA latency on long FIRs.
+            // Each unrolled load has its own complete four-frame chunk.
+            let (pairs, single) = input.as_chunks::<2>();
+            let (weights, last) = gains.as_chunks::<2>();
+            for ([p, q], [a, b]) in pairs.iter().zip(weights) {
+                let x = vld2q_f32(p.as_ptr().cast());
+                let y = vld2q_f32(q.as_ptr().cast());
+                let u = vld1q_f32(a.as_ptr());
+                let v = vld1q_f32(b.as_ptr());
+                l = vfmaq_f32(l, x.0, u);
+                r = vfmaq_f32(r, x.1, u);
+                l2 = vfmaq_f32(l2, y.0, v);
+                r2 = vfmaq_f32(r2, y.1, v);
+            }
+            for (p, w) in single.iter().zip(last) {
                 let pair = vld2q_f32(p.as_ptr().cast());
                 let g = vld1q_f32(w.as_ptr());
                 l = vfmaq_f32(l, pair.0, g);
                 r = vfmaq_f32(r, pair.1, g);
             }
-            [vaddvq_f32(l), vaddvq_f32(r)]
+            [vaddvq_f32(vaddq_f32(l, l2)), vaddvq_f32(vaddq_f32(r, r2))]
         };
         let extra = dot_scalar(tail, rest);
         sum[0] += extra[0];

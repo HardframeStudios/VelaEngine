@@ -127,6 +127,7 @@ impl Binaural {
         self.current = next;
         self.direction = Some(direction);
     }
+    #[inline]
     pub fn process(&mut self, sample: f32) -> Frame {
         let n = self.bank.taps;
         if self.head == 0 {

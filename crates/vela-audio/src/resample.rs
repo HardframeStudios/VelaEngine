@@ -236,18 +236,27 @@ impl Sinc {
     }
     #[cold]
     pub fn edge(kernel: &[f32], frames: &[Frame], center: usize, wrap: bool) -> Frame {
+        let left = kernel.len() / 2 - 1;
+        if !wrap {
+            // Outside the asset is silence. Clip both slices before the dot.
+            return crate::simd::dot(
+                &frames[center.saturating_sub(left)..],
+                &kernel[left.saturating_sub(center)..],
+            );
+        }
+        // Split into contiguous runs even when the loop is shorter than the
+        // filter. One modulo per output, not one per tap.
+        let mut offset =
+            (center as isize - left as isize).rem_euclid(frames.len() as isize) as usize;
         let mut out = [0.; 2];
-        for (i, &k) in kernel.iter().enumerate() {
-            let p = (center + i) as isize - (kernel.len() / 2 - 1) as isize;
-            let j = if wrap {
-                p.rem_euclid(frames.len() as isize)
-            } else {
-                p
-            };
-            if let Some(frame) = frames.get(j as usize) {
-                out[0] += k * frame[0];
-                out[1] += k * frame[1];
-            }
+        let mut rest = kernel;
+        while !rest.is_empty() {
+            let (part, next) = rest.split_at(rest.len().min(frames.len() - offset));
+            let sum = crate::simd::dot(&frames[offset..], part);
+            out[0] += sum[0];
+            out[1] += sum[1];
+            rest = next;
+            offset = 0;
         }
         out
     }

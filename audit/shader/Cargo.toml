@@ -1,0 +1,24 @@
+[package]
+name = "vela-audit-shader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Audit PoCs: shader compiler, devtools, GPU setup"
+
+[features]
+default = []
+full = ["vela/showcase", "vela/ssr", "vela/gpu-skinning", "vela/morph-targets", "vela/temporal-upscaling", "vela/streaming-demo"]
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+naga = { version = "30.0.2", features = ["glsl-in", "wgsl-in", "wgsl-out", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
+pollster = "0.4"
+vela = { path = "../.." }
+vela-lighting = { path = "../../crates/vela-lighting" }
+vela-post = { path = "../../crates/vela-post" }
+vela-shader = { path = "../../crates/vela-shader", features = ["glsl", "wgpu"] }
+wgpu = "30.0.2"
+
+[lints]
+workspace = true

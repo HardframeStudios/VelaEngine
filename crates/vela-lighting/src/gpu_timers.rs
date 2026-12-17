@@ -130,6 +130,15 @@ impl StageTimers {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
                     #[cfg(feature = "frame-timing")]
                     let mut first = u64::MAX;
+                    // AUDIT: raw spans relative to the first one, in microseconds.
+                    if std::env::var_os("AUDIT_TS").is_some() {
+                        let us = |t: u64| (t.wrapping_sub(ticks[0]) as i64) as f64 * self.ms_per_tick * 1e3;
+                        let mut line = String::with_capacity(512);
+                        for (i, slot) in self.inflight_slots[..self.inflight_count].iter().enumerate() {
+                            line.push_str(&format!("{slot}:{:.0}-{:.0} ", us(ticks[i * 2]), us(ticks[i * 2 + 1])));
+                        }
+                        eprintln!("TS {line}");
+                    }
                     let mut sums = [0.0f64; STAGE_SLOTS];
                     let mut valid = [false; STAGE_SLOTS];
                     for (span_idx, &slot_u8) in self.inflight_slots[..self.inflight_count]

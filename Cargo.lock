@@ -2123,6 +2123,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-audit-shader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "naga",
+ "pollster",
+ "vela",
+ "vela-lighting",
+ "vela-post",
+ "vela-shader",
+ "wgpu",
+]
+
+[[package]]
 name = "vela-bake"
 version = "0.1.0"
 dependencies = [

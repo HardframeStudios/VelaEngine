@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation"]
+members = ["crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "audit/shader"]
 resolver = "3"
 
 [workspace.lints.clippy]

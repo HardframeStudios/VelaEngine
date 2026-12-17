@@ -1,0 +1,47 @@
+//! Audit PoCs for the temporal/post area. One subcommand per finding.
+mod meter;
+mod resolve;
+mod rig;
+mod spirv;
+mod stage;
+
+use anyhow::{Result, bail};
+
+fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("spirv") {
+        return spirv::entries();
+    }
+    let rig = rig::Rig::new()?;
+    println!("adapter: {}", rig.name);
+    for arg in std::env::args().skip(1) {
+        println!("== {arg}");
+        match arg.as_str() {
+            "silhouette" => resolve::silhouette(&rig)?,
+            "upscale" => resolve::upscale(&rig)?,
+            "pan" => resolve::pan(&rig)?,
+            "poison" => resolve::poison(&rig)?,
+            "exposure-scale" => resolve::exposure_scale(&rig)?,
+            "far-depth" => resolve::far_depth(&rig)?,
+            "jitter-mean" => resolve::jitter_mean(),
+            "disocclusion" => resolve::disocclusion(&rig)?,
+            "real-motion" => stage::real_motion(&rig)?,
+            "mip-bias" => stage::mip_bias(&rig)?,
+            "cadence" => stage::cadence(&rig)?,
+            "rebase-exposure" => stage::rebase_exposure(&rig)?,
+            "gtao-phase" => stage::gtao_phase(&rig)?,
+            "adaptation" => meter::adaptation(&rig)?,
+            "sampling" => meter::sampling(&rig)?,
+            "invariants" => meter::invariants(&rig)?,
+            "controller" => meter::controller(),
+            "fog-history" => stage::fog_history(&rig)?,
+            "real-silhouette" => stage::real_silhouette(&rig)?,
+            "resolution-reset" => stage::resolution_reset(&rig)?,
+            "reallocation" => stage::reallocation(&rig)?,
+            "motion-cost" => stage::motion_cost()?,
+            "far-origin" => stage::far_origin()?,
+            "ssr" => stage::ssr(&rig)?,
+            _ => bail!("unknown PoC {arg}"),
+        }
+    }
+    Ok(())
+}

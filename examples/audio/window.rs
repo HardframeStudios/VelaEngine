@@ -13,7 +13,7 @@ use vela::{
     },
 };
 
-pub fn listen(music: Option<&str>) -> Result<(Lab, cpal::Stream)> {
+pub fn listen(music: Option<&str>, gates: [bool; 3]) -> Result<(Lab, cpal::Stream)> {
     let output = Output::system()?;
     let rate = output.config.sample_rate();
     let (tx, pulse) = Music::channel(rate as usize / 2);
@@ -45,7 +45,7 @@ pub fn listen(music: Option<&str>) -> Result<(Lab, cpal::Stream)> {
         )))]
         anyhow::bail!("enable the audio codec feature for {path}");
     }
-    let lab = Lab::new(rate, Some(tx))?;
+    let lab = Lab::new(rate, Some(tx), gates)?;
     let stream = output.play(
         move |block| mixer.render(block),
         |err| eprintln!("audio: {err}"),
@@ -70,7 +70,7 @@ impl Host {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
-                    .with_title("Vela / Sounding Rooms")
+                    .with_title("Vela / Echo Labyrinth")
                     .with_inner_size(PhysicalSize::new(SIZE[0] as u32, SIZE[1] as u32)),
             )?,
         );
@@ -110,25 +110,10 @@ impl Host {
                     self.pointer[0].wrapping_sub(view::LEFT) / view::SCALE,
                     self.pointer[1].wrapping_sub(view::TOP) / view::SCALE,
                 ];
-                if self.lab.room.index(p).is_none() || (127..135).contains(&p[0]) {
+                if !matches!(button, MouseButton::Left | MouseButton::Right)
+                    || !self.lab.place(p, button == MouseButton::Right)
+                {
                     return Ok(());
-                }
-                match button {
-                    MouseButton::Left => self.lab.source = p,
-                    MouseButton::Right => {
-                        let old = self.lab.probe;
-                        self.lab.probe = p;
-                        if self
-                            .lab
-                            .receivers()
-                            .iter()
-                            .any(|&q| self.lab.room.index(q).is_none())
-                        {
-                            self.lab.probe = old;
-                            return Ok(());
-                        }
-                    }
-                    _ => return Ok(()),
                 }
                 self.lab.simulate();
                 self.phase = 0.;
@@ -143,10 +128,28 @@ impl Host {
                 match key {
                     KeyCode::Escape => events.exit(),
                     KeyCode::Space => self.inspector.set_paused(!self.inspector.paused),
-                    KeyCode::KeyD | KeyCode::KeyA => {
-                        self.lab.door ^= key == KeyCode::KeyD;
-                        self.lab.soft ^= key == KeyCode::KeyA;
-                        self.lab.simulate();
+                    KeyCode::Digit1
+                    | KeyCode::Digit2
+                    | KeyCode::Digit3
+                    | KeyCode::KeyD
+                    | KeyCode::KeyA
+                    | KeyCode::Backspace => {
+                        let lab = &mut self.lab;
+                        match key {
+                            KeyCode::Digit1 => lab.gates[0] ^= true,
+                            KeyCode::Digit2 => lab.gates[1] ^= true,
+                            KeyCode::Digit3 => lab.gates[2] ^= true,
+                            KeyCode::KeyD => lab.gates = [!lab.gates.iter().all(|&g| g); 3],
+                            KeyCode::KeyA => lab.soft ^= true,
+                            _ => {
+                                lab.source = maze::SOURCE;
+                                lab.probe = maze::PROBE;
+                                lab.gates = [false; 3];
+                                lab.soft = false;
+                                lab.dry = false;
+                            }
+                        }
+                        lab.simulate();
                         self.phase = 0.;
                         self.clock = Instant::now();
                     }
@@ -216,7 +219,12 @@ impl Host {
                     frame
                         .metric("Acoustic time (ms)", tick as f32 * self.lab.room.dt * 1000.)
                         .metric("Solve (ms)", self.lab.elapsed_ms)
-                        .metric("Door open", self.lab.door)
+                        .metric(
+                            "Gates open",
+                            self.lab.gates.iter().filter(|&&g| g).count() as u32,
+                        )
+                        .metric("Probe peak", self.lab.peak)
+                        .metric("Challenge solved", self.lab.solved())
                         .metric("Binaural", self.lab.dry);
                     let seq = self
                         .inspector
@@ -256,12 +264,12 @@ impl ApplicationHandler for Host {
         }
     }
 }
-pub fn run(music: Option<String>, frames: Option<u64>) -> Result<()> {
-    let (lab, _stream) = match listen(music.as_deref()) {
+pub fn run(music: Option<String>, frames: Option<u64>, gates: [bool; 3]) -> Result<()> {
+    let (lab, _stream) = match listen(music.as_deref(), gates) {
         Ok((lab, s)) => (lab, Some(s)),
         Err(e) if music.is_none() => {
             eprintln!("audio unavailable: {e}");
-            (Lab::new(48000, None)?, None)
+            (Lab::new(48000, None, gates)?, None)
         }
         Err(e) => return Err(e),
     };

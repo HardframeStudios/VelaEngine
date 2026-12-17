@@ -1,10 +1,12 @@
-//! Sounding Rooms — cargo run --release --example audio --features audio-demo
-//! Click to move the source, right-click to move the stereo probe. D: door,
+//! Echo Labyrinth — cargo run --release --example audio --features audio-demo
+//! Reach the probe in <75 ms using at most two gates. 1/2/3: toggle, D: all.
+//! Left/right click moves source/probe for free exploration. Backspace: reset.
 //! A: absorption, H: compare with dry binaural, Space: freeze, R: replay.
-//! --output file.ppm --tick 400 renders without a window or device.
+//! --output file.ppm --tick 950 --gates 13 renders with gates 1 and 3 open.
 //! --music file.ogg streams a soundtrack with the matching audio-* codec.
 //! --benchmark --save measures the renderer and finite-difference solver.
 pub mod bench;
+pub mod maze;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
 pub mod view;
@@ -33,7 +35,9 @@ pub struct Lab {
     pub room: Room,
     pub source: [usize; 2],
     pub probe: [usize; 2],
-    pub door: bool,
+    pub gates: [bool; 3],
+    pub pickup_ms: Option<f32>,
+    pub peak: f32,
     pub soft: bool,
     pub dry: bool,
     pub history: Vec<f32>,
@@ -45,15 +49,17 @@ pub struct Lab {
     pub tx: Option<Producer<[f32; 2]>>,
 }
 impl Lab {
-    pub fn new(rate: u32, tx: Option<Producer<[f32; 2]>>) -> Result<Self> {
+    pub fn new(rate: u32, tx: Option<Producer<[f32; 2]>>, gates: [bool; 3]) -> Result<Self> {
         let room = Room::new(W, H, DX, 343.).context("invalid room")?;
         let mixer = Mixer::new(rate, 1);
         let bank = Bank::measured(rate, mixer.bus.sinc);
         let mut lab = Self {
             room,
-            source: [61, 40],
-            probe: [222, 85],
-            door: true,
+            source: maze::SOURCE,
+            probe: maze::PROBE,
+            gates,
+            pickup_ms: None,
+            peak: 0.,
             soft: false,
             dry: false,
             history: Vec::with_capacity(W * H * STEPS / STRIDE),
@@ -66,21 +72,6 @@ impl Lab {
         };
         lab.simulate();
         Ok(lab)
-    }
-    pub fn layout(&mut self) {
-        for (i, wall) in self.room.walls.iter_mut().enumerate() {
-            let (x, y) = (i % W, i / W);
-            let border = x < 2 || y < 2 || x >= W - 2 || y >= H - 2;
-            let partition = (129..133).contains(&x) && (!self.door || !(55..84).contains(&y));
-            let baffle = (61..91).contains(&x) && (90..94).contains(&y);
-            let pillar = (x as isize - 197).pow(2) + (y as isize - 44).pow(2) <= 100;
-            *wall = (border || partition || baffle || pillar).then_some(if self.soft {
-                0.85
-            } else {
-                0.12
-            });
-        }
-        self.room.prepare();
     }
     pub fn receivers(&self) -> [[usize; 2]; 2] {
         let [x, y] = self.probe;
@@ -101,12 +92,22 @@ impl Lab {
             self.recording
                 .push(ears.map(|ear| ear.map_or(0., |e| self.room.pressure[e])));
         }
+        self.pickup_ms = self
+            .recording
+            .iter()
+            .position(|pair| pair.iter().any(|v| v.abs() >= maze::PICKUP))
+            .map(|i| i as f32 * self.room.dt * 1000.);
+        self.peak = self
+            .recording
+            .as_flattened()
+            .iter()
+            .fold(0.0f32, |peak, v| peak.max(v.abs()));
         self.elapsed_ms = start.elapsed().as_secs_f32() * 1000.;
         self.monitor();
     }
     pub fn monitor(&mut self) {
         let rate = self.room.dt.recip().round() as u32;
-        let mut voice = if self.dry {
+        let voice = if self.dry {
             let delta = Vec3::new(
                 self.source[0] as f32 - self.probe[0] as f32,
                 0.,
@@ -120,7 +121,7 @@ impl Lab {
             ))
             .at(delta);
             v.binaural = Some(Binaural::new(self.bank.clone()));
-            v.gain = 0.7;
+            v.gain = 2.8;
             v
         } else {
             let frames = self
@@ -132,11 +133,12 @@ impl Lab {
                     p.map(|x| x * fade)
                 })
                 .collect::<Vec<_>>();
-            Voice::new(Clip::new(rate, frames))
+            // The long path through the maze is many dB quieter than a
+            // direct source. Keep fixed gain across gate combinations.
+            let mut v = Voice::new(Clip::new(rate, frames));
+            v.gain = 256.;
+            v
         };
-        // Fixed monitoring gain preserves relative room levels. Reduce only
-        // when close probes would clip, leaving headroom for music.
-        voice.gain *= 4.;
         self.mixer.voices.clear();
         self.mixer.voices.push(voice);
         self.mixer.render(&mut self.playback);
@@ -165,10 +167,21 @@ impl Lab {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut benchmark, mut save, mut output, mut tick, mut music, mut frames) =
-        (false, false, None, 400usize, None, None);
+        (false, false, None, 950usize, None, None);
+    let mut gates = [false; 3];
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--benchmark" => benchmark = true,
+            "--gates" => {
+                for g in args
+                    .next()
+                    .context("expected gate numbers, e.g. 13")?
+                    .bytes()
+                {
+                    ensure!((b'1'..=b'3').contains(&g), "gates are numbered 1, 2, 3");
+                    gates[usize::from(g - b'1')] = true;
+                }
+            }
             "--save" => save = true,
             "--output" => output = Some(args.next().context("expected PPM path")?),
             "--music" => music = Some(args.next().context("expected music path")?),
@@ -182,7 +195,13 @@ fn main() -> Result<()> {
     }
     if let Some(path) = output {
         ensure!(tick < STEPS, "tick out of range");
-        let lab = Lab::new(48000, None)?;
+        let lab = Lab::new(48000, None, gates)?;
+        println!(
+            "Pickup: {:?} ms, peak: {:.6}, solved: {}",
+            lab.pickup_ms,
+            lab.peak,
+            lab.solved()
+        );
         ensure!(
             lab.playback.iter().flatten().any(|v| v.abs() > 1e-5),
             "silent receiver"
@@ -198,5 +217,5 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(frames != Some(0), "expected positive frame count");
-    window::run(music, frames)
+    window::run(music, frames, gates)
 }

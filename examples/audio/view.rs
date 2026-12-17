@@ -27,7 +27,8 @@ pub fn text(data: &mut [u32], x: usize, y: usize, s: usize, color: u32, label: &
     }
 }
 pub fn color(p: f32) -> u32 {
-    let t = (p.abs() * 14.).sqrt().min(1.);
+    // Fourth-root display exposes weak diffracted fronts beyond the bends.
+    let t = (p.abs() * 10.).sqrt().sqrt().min(1.);
     let glow = (p.abs() * 6.).min(1.);
     let tint = if p >= 0. {
         [31., 186., 226.]
@@ -38,19 +39,54 @@ pub fn color(p: f32) -> u32 {
         std::array::from_fn(|i| ([7., 17., 32.][i] + t * tint[i] + glow * 108.).min(255.) as u32);
     r << 16 | g << 8 | b
 }
+pub fn gates(data: &mut [u32], open: [bool; 3]) {
+    let half = maze::PITCH * SCALE / 2;
+    let edge = maze::HALF_WALL * SCALE;
+    for (y, row) in maze::PLAN.iter().enumerate() {
+        for (x, &tile) in row.iter().enumerate() {
+            if !(b'1'..=b'3').contains(&tile) {
+                continue;
+            }
+            let i = usize::from(tile - b'1');
+            let cx = LEFT + x * half;
+            let cy = TOP + y * half;
+            let tint = if open[i] { MINT } else { GOLD };
+            for dy in edge..2 * half - edge {
+                let start = (cy + dy - half) * SIZE[0] + cx - edge;
+                if !open[i] {
+                    data[start..start + 2 * edge].fill(if dy % 12 < 4 {
+                        0xd7863a
+                    } else {
+                        0x784521
+                    });
+                }
+                if dy < edge + 5 || dy >= 2 * half - edge - 5 {
+                    data[start..start + 2 * edge].fill(tint);
+                }
+            }
+            // Leave the aperture visible when open.
+            let label_y = if open[i] { cy - half + edge } else { cy };
+            for j in label_y - 12..=label_y + 12 {
+                let start = j * SIZE[0] + cx - 12;
+                data[start..start + 25].fill(tint);
+            }
+            text(data, cx - 8, label_y - 7, 2, 0x081320, ["1", "2", "3"][i]);
+        }
+    }
+}
 pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     data.fill(0x080f1c);
     let offset = tick / STRIDE * W * H;
     let field = &lab.history[offset..offset + W * H];
     let ms = (tick / STRIDE * STRIDE) as f32 * lab.room.dt * 1000.;
-    text(data, LEFT, 19, 3, WHITE, "SOUNDING ROOMS");
+    text(data, LEFT, 19, 3, WHITE, "ECHO LABYRINTH");
     text(
         data,
         LEFT,
         53,
         1,
         MINT,
-        "ACOUSTIC LAB  /  2D PRESSURE FIELD  /  SLOW MOTION",
+        "2D PRESSURE    /    SLOW MOTION    /    343 M/S",
     );
     text(
         data,
@@ -58,7 +94,10 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         21,
         2,
         WHITE,
-        &format!("{ms:06.2} MS    {FREQUENCY:.0} HZ    343 M/S"),
+        &format!(
+            "{ms:06.2} MS    {FREQUENCY:.0} HZ    ABS {:02}%",
+            if lab.soft { 85 } else { 4 }
+        ),
     );
     text(
         data,
@@ -118,6 +157,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
             };
         }
     }
+    gates(data, lab.gates);
     for ([x, y], tint, label) in [(lab.source, GOLD, "TX"), (lab.probe, MINT, "LR")] {
         let (cx, cy) = (LEFT + x * SCALE, TOP + y * SCALE);
         for j in cy - 10..=cy + 10 {
@@ -134,6 +174,16 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         }
         text(data, cx.min(1150) + 13, cy - 4, 1, WHITE, label);
     }
+    let scale = 17. / lab.peak.max(maze::PICKUP);
+    text(data, 48, 665, 1, MUTED, "STEREO PROBE  /  AUTO SCALE");
+    text(data, 486, 665, 1, MUTED, "PICKUP AT 0.02% OF DRIVE");
+    let goal_x = 48 + (710. * maze::GOAL_MS / (STEPS as f32 * lab.room.dt * 1000.)) as usize;
+    if lab.challenge() {
+        text(data, goal_x - 20, 665, 1, GOLD, "75 MS");
+        for y in (678..756).step_by(3) {
+            data[y * SIZE[0] + goal_x] = GOLD;
+        }
+    }
     for (ear, tint) in [MINT, GOLD].into_iter().enumerate() {
         let mid = 698 + ear * 39;
         text(
@@ -146,7 +196,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         );
         for x in 0..710 {
             let i = x * STEPS / 710;
-            let amp = (lab.recording[i][ear] * 240.).round().clamp(-17., 17.) as isize;
+            let amp = (lab.recording[i][ear] * scale).round().clamp(-17., 17.) as isize;
             let end = mid.saturating_add_signed(amp);
             for y in mid.min(end)..=mid.max(end) {
                 data[y * SIZE[0] + 48 + x] = if amp == 0 { 0x27384b } else { tint };
@@ -156,38 +206,50 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
             data[y * SIZE[0] + 48 + tick * 710 / STEPS] = WHITE;
         }
     }
-    text(
-        data,
-        796,
-        683,
-        2,
-        WHITE,
-        if lab.door {
-            "D  OPEN PORTAL"
-        } else {
-            "D  SEALED"
-        },
+    let solved = lab.solved();
+    let pickup = lab.pickup_ms.map_or_else(
+        || "NO PICKUP".to_owned(),
+        |ms| format!("PICKUP  {ms:05.1} MS"),
     );
     text(
         data,
         796,
-        711,
+        676,
         2,
-        MUTED,
-        if lab.soft {
-            "A  ABSORPTION 85%"
-        } else {
-            "A  ABSORPTION 12%"
-        },
+        if solved { MINT } else { WHITE },
+        &pickup,
     );
-    text(data, 796, 743, 1, 0x36b6f4, "+ COMPRESSION");
-    text(data, 930, 743, 1, 0xff7951, "- RAREFACTION");
+    let (tint, label) = if !lab.challenge() {
+        (MUTED, "FREE PLACEMENT   /   BACKSPACE TO RESET")
+    } else if solved {
+        (MINT, "SOLVED   /   UNDER 75 MS WITH AT MOST 2 GATES")
+    } else {
+        (GOLD, "GOAL   /   UNDER 75 MS WITH AT MOST 2 GATES")
+    };
+    text(data, 796, 704, 1, tint, label);
+    for (i, open) in lab.gates.into_iter().enumerate() {
+        let status = if open {
+            ["[1] OPEN", "[2] OPEN", "[3] OPEN"]
+        } else {
+            ["[1] SHUT", "[2] SHUT", "[3] SHUT"]
+        };
+        text(
+            data,
+            796 + i * 126,
+            724,
+            1,
+            if open { MINT } else { GOLD },
+            status[i],
+        );
+    }
+    text(data, 796, 746, 1, 0x36b6f4, "+ COMPRESSION");
+    text(data, 930, 746, 1, 0xff7951, "- RAREFACTION");
     text(
         data,
         LEFT,
         775,
         1,
         MUTED,
-        "LEFT CLICK  SOURCE     RIGHT CLICK  RECEIVER     H  DRY / ROOM     SPACE  PAUSE     R  REPLAY     ESC  EXIT",
+        "1 2 3  GATES    D  ALL    A  ABSORPTION    LEFT / RIGHT  SOURCE / PROBE    H  DRY / ROOM    SPACE  PAUSE    R  REPLAY    BACKSPACE  RESET",
     );
 }

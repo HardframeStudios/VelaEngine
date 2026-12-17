@@ -29,7 +29,7 @@ def run(name, path, extra=(), layer=True):
     for e in o.env:
         who, kv = e.split(":", 1)
         if who == name: env.update([kv.split("=", 1)])
-    r = subprocess.run([path, *o.args.split(), "--frames", str(o.frames), *extra], env=env, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(["taskset", "-c", "0-15", path, *o.args.split(), "--frames", str(o.frames), *extra], env=env, capture_output=True, text=True, timeout=300)
     if r.returncode: sys.exit(f"{name} failed: {r.stderr[-1500:]}")
     return out, r.stdout
 

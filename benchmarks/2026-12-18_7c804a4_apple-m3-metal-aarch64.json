@@ -1,0 +1,68 @@
+{
+  "metadata": {
+    "commit": "7c804a4b59c8a91b49cc4ab36a0d4c9c5e70f16ff0272697cfaf8c53ca5b72a7",
+    "commit_short": "7c804a4",
+    "date": "2026-12-18",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "swarm": {
+    "agents": 131072,
+    "ai_ms": 2.5346417000000017,
+    "ai_p95_ms": 2.776583,
+    "cells": 4098,
+    "deliveries": 8159,
+    "follow": false,
+    "frames": 180,
+    "hud": true,
+    "individual": {
+      "activity": "FIND POLLEN",
+      "choices": 8,
+      "energy": 0.23600462079048157,
+      "id": 0,
+      "missions": 0,
+      "name": "DUNE",
+      "size": 0.8003162741661072,
+      "species": 0
+    },
+    "lifetime_choices": 781618,
+    "lifetime_missions": 109269,
+    "million_updates_s": 51.712240037714174,
+    "pickups": 9880,
+    "population": {
+      "dune": 52409,
+      "glass": 32747,
+      "spark": 18643,
+      "stag": 11065,
+      "tiger": 15154,
+      "titan": 1054
+    },
+    "pursuits": 2842882,
+    "rebuilds": 15,
+    "resolution": [
+      1600,
+      900
+    ],
+    "visible": 68072,
+    "wall_ms": 6.233076633333334,
+    "wall_p95_ms": 6.5275419999999995,
+    "warmup": 12,
+    "workers": 8,
+    "zoom": 1.0
+  }
+}

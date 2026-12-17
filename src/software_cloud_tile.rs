@@ -78,8 +78,8 @@ pub unsafe fn rasterize_tile(
             let z = unsafe { *canvas.depth.add(row_off + lx) };
             let px = px0 + lx as u32;
             let py = py0 + ly as u32;
-            let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0;
-            let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0;
+            let ndc_y = 1.0 - ((py as f32 + 0.5) * inv_h) * 2.0 - ctx.shift.y;
+            let ndc_x = ((px as f32 + 0.5) * inv_w) * 2.0 - 1.0 - ctx.shift.x;
             let ray = Vec3::new(ndc_x * inv_fx, ndc_y * inv_fy, -1.0);
             let local_i = ly * 16 + lx;
             let unit_ray = if ctx.ortho { ray } else { ray.normalize() };

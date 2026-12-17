@@ -319,20 +319,14 @@ impl InstanceTable {
         let same_rows = !self.force_rebuild
             && self.scene_id == scene.id.get()
             && self.len() == meshes.ids.len();
-        let moved: Option<&[u32]> = if self.graph_epoch == graph.epoch {
-            Some(&[])
-        } else if graph.epoch == self.graph_epoch.wrapping_add(1) {
-            Some(&graph.last_synced)
-        } else {
-            None
-        };
+        let moved = graph.moved_since(self.graph_epoch);
         let edited = meshes.changed_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
             // A camera/light-only graph update changes no instance rows.
             // Preserve the last delta for GPU readers still one version behind.
             (Some(slots), Some(([], [])))
                 if same_rows
-                    && slots.iter().all(|&slot| {
+                    && slots.iter().copied().flatten().all(|&slot| {
                         meshes
                             .sparse
                             .get(slot as usize)
@@ -402,6 +396,25 @@ impl InstanceTable {
             return 0;
         }
         let graph = &scene.graph;
+        // A camera, light or empty node moved: no row of either column changes.
+        let vacant =
+            |sparse: &[u32], slot: u32| sparse.get(slot as usize).is_none_or(|&row| row == VACANT);
+        if !self.force_rebuild
+            && self.scene_id == scene.id.get()
+            && self.mesh_epoch == mesh_epoch
+            && self.instanced_epoch == inst_epoch
+            && self.base_mesh_rows == base_rows
+            && self.len() == total
+            && let Some(moved) = graph.moved_since(self.graph_epoch)
+            && moved.into_iter().flatten().all(|&slot| {
+                meshes.is_none_or(|m| vacant(&m.sparse, slot))
+                    && instanced.is_none_or(|c| vacant(&c.sparse, slot))
+            })
+        {
+            self.stamp(scene, mesh_epoch);
+            self.refreshed = 0;
+            return 0;
+        }
         self.resize(total);
         self.kinds.clear();
         self.dirty.clear();
@@ -557,7 +570,7 @@ impl InstanceTable {
         &mut self,
         meshes: &Column<Mesh>,
         edited: (&[u32], &[u32]),
-        slots: &[u32],
+        slots: [&[u32]; 4],
         graph: &Graph,
     ) -> usize {
         let len = self.len();
@@ -579,7 +592,7 @@ impl InstanceTable {
             self.seen_words[w] |= bit;
             written += usize::from(self.write_row(row, meshes, &graph.worlds, &graph.inherited));
         }
-        for &slot in slots {
+        for &slot in slots.into_iter().flatten() {
             let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT) as usize;
             if row >= len {
                 continue;

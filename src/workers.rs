@@ -96,7 +96,7 @@ pub struct PoolState {
     #[cfg(feature = "async-asset")]
     pub background: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "async-asset")]
-    pub next_wakeup: usize,
+    pub sleeping: Vec<bool>,
     pub job: PoolJob,
     pub panic_payload: Option<Box<dyn Any + Send + 'static>>,
 }
@@ -170,9 +170,17 @@ pub fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
                 st = lock_state(&shared);
                 continue;
             }
+            #[cfg(feature = "async-asset")]
+            {
+                st.sleeping[wid - 1] = true;
+            }
             st = shared.cvar_start[wid - 1]
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(feature = "async-asset")]
+            {
+                st.sleeping[wid - 1] = false;
+            }
         }
         let claimed = st.job.next;
         st.job.next += 1;
@@ -209,11 +217,12 @@ impl WorkerPool {
             return false;
         }
         state.background.push_back(Box::new(task));
-        // Rotate independently of queue depth: the previous reader can
-        // still be blocked on disk after removing its task from the queue.
-        let index = self.helper_count - 1 - state.next_wakeup;
-        state.next_wakeup = (state.next_wakeup + 1) % self.helper_count;
-        self.shared.cvar_start[index].notify_one();
+        // Wake a helper that sleeps, the last one first: short view jobs use the
+        // first. With none asleep, the next helper to finish takes the task.
+        if let Some(index) = state.sleeping.iter().rposition(|&asleep| asleep) {
+            state.sleeping[index] = false;
+            self.shared.cvar_start[index].notify_one();
+        }
         true
     }
 
@@ -226,7 +235,7 @@ impl WorkerPool {
                 #[cfg(feature = "async-asset")]
                 background: std::collections::VecDeque::with_capacity(Self::QUEUE_LIMIT),
                 #[cfg(feature = "async-asset")]
-                next_wakeup: 0,
+                sleeping: vec![false; helper_count],
                 job: PoolJob {
                     invoke: noop_job,
                     data: core::ptr::null(),

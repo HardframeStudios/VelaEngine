@@ -527,37 +527,37 @@ fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
     scene.transform_mut(ids[6])?.scale = Vec3::new(1., 0., 1.);
     scene.transform_mut(ids[7])?.position.x = f32::NAN;
     assert_eq!(check(&mut scene, "singular and NaN")?, (2, 1));
-    // Two syncs between extractions lose the first dirty set: rebuild.
+    // Two syncs between extractions: the graph remembers both dirty sets.
     scene.transform_mut(ids[8])?.position = Vec3::ZERO;
     scene.update_world();
     scene.transform_mut(ids[9])?.position = Vec3::X;
-    assert_eq!(check(&mut scene, "skipped sync")?, (300, 2));
+    assert_eq!(check(&mut scene, "skipped sync")?, (2, 1));
     // An edited mesh refreshes its row; with a moved node in the same frame both are written.
     scene
         .get_mut::<Mesh>(ids[10])
         .context("mesh")?
         .material
         .color = Vec3::X;
-    assert_eq!(check(&mut scene, "material")?, (1, 2));
+    assert_eq!(check(&mut scene, "material")?, (1, 1));
     scene.get_mut::<Mesh>(ids[11]).context("mesh")?.bounds = Bounds {
         center: Vec3::ZERO,
         half_size: Vec3::splat(500.),
     };
     scene.transform_mut(ids[12])?.position = Vec3::Y;
-    assert_eq!(check(&mut scene, "bounds and move")?, (2, 2));
+    assert_eq!(check(&mut scene, "bounds and move")?, (2, 1));
     // Bulk edits and added, removed or reordered rows rebuild.
     for (_, mesh) in scene.iter_mut::<Mesh>() {
         mesh.material.roughness = 0.3;
     }
-    assert_eq!(check(&mut scene, "bulk edit")?, (300, 3));
+    assert_eq!(check(&mut scene, "bulk edit")?, (300, 2));
     scene.remove(ids[0])?;
     scene.remove(ids[150])?;
-    assert_eq!(check(&mut scene, "remove")?, (298, 4));
+    assert_eq!(check(&mut scene, "remove")?, (298, 3));
     scene
         .add("late")
         .at(0., 0., 5.)
         .with(Mesh::new(cube.clone(), Vec3::Y));
-    assert_eq!(check(&mut scene, "spawn")?, (299, 5));
+    assert_eq!(check(&mut scene, "spawn")?, (299, 4));
     // More single edits than the column remembers also rebuild, with the right result.
     for _ in 0..=2 * vela::store::CHANGE_LOG {
         scene
@@ -566,7 +566,7 @@ fn retained_instance_table_follows_every_scene_edit() -> anyhow::Result<()> {
             .material
             .metalness = 1.;
     }
-    assert_eq!(check(&mut scene, "log overflow")?, (299, 6));
+    assert_eq!(check(&mut scene, "log overflow")?, (299, 5));
     // A list reused for another scene starts over.
     let mut other = Scene::new();
     let other_camera = other

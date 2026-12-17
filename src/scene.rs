@@ -120,6 +120,8 @@ pub struct Graph {
     pub inherited: Vec<u8>,
     /// Slots updated during the most recent non-empty [`Graph::sync`] call.
     pub last_synced: Vec<u32>,
+    /// Slots of the syncs before the last one, newest first, so a reader a few syncs behind can catch up.
+    pub older_synced: [Vec<u32>; 3],
     pub dirty: Vec<Object>,
     pub stack: Vec<Object>,
     /// Incremented whenever [`Graph::sync`] updates one or more nodes.
@@ -155,6 +157,25 @@ impl Graph {
             cursor += 1;
         }
     }
+    /// Slots updated after `epoch`, possibly repeated. `None` when the history is too short.
+    pub fn moved_since(&self, epoch: u64) -> Option<[&[u32]; 4]> {
+        let lag = self.epoch.wrapping_sub(epoch);
+        let all = [
+            &self.last_synced,
+            &self.older_synced[0],
+            &self.older_synced[1],
+            &self.older_synced[2],
+        ];
+        (lag <= 4).then(|| {
+            std::array::from_fn(|i| {
+                if (i as u64) < lag {
+                    all[i].as_slice()
+                } else {
+                    &[]
+                }
+            })
+        })
+    }
     pub fn detach(&mut self, id: Object) {
         let idx = id.index();
         let Some(parent) = self.nodes[idx].parent.take() else {
@@ -181,6 +202,8 @@ impl Graph {
         }
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
+        self.older_synced.rotate_right(1);
+        std::mem::swap(&mut self.older_synced[0], &mut self.last_synced);
         self.last_synced.clear();
         let mut count = 0;
         for i in 0..self.dirty.len() {

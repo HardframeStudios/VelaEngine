@@ -153,6 +153,7 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             self.vis_resolve.last_exposure = exposure;
+            self.vis_resolve.debug_view = s.debug_view.as_u32();
             self.vis_resolve.linear_output = hdr_on && s.hdr.linear_output;
             self.vis_resolve.edge_aa = hdr_on
                 && !s.hdr.linear_output

@@ -368,14 +368,7 @@ impl LitRenderer {
             });
             let volumetric = scope.spawn(|| VolumetricGpuState::new(device));
             #[cfg(feature = "hdr")]
-            let vis_resolve = VisResolveState::new(
-                device,
-                &lit_bgl,
-                &row_bgl,
-                &lit_mod,
-                surface_format,
-                &screen,
-            );
+            let vis_resolve = VisResolveState::new(device, &row_bgl, &lit_mod, &screen);
             #[cfg(not(feature = "hdr"))]
             let vis_resolve = ();
             (joined(culler), joined(volumetric), vis_resolve)

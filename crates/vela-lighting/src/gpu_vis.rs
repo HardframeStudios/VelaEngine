@@ -82,6 +82,15 @@ pub fn build_vis_resolve_bg(
     })
 }
 
+/// What one resolve pipeline is specialised for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveKey {
+    pub format: w::TextureFormat,
+    pub debug_view: u32,
+    pub stages: u32,
+    pub volume_stages: u32,
+}
+
 /// Create the fullscreen single-pass Visibility Buffer resolve + fused ACES tonemap pipeline.
 pub fn create_vis_resolve_pipeline(
     device: &w::Device,
@@ -89,8 +98,17 @@ pub fn create_vis_resolve_pipeline(
     instances_bgl: &w::BindGroupLayout,
     vis_bgl: &w::BindGroupLayout,
     shader: &w::ShaderModule,
-    surface_format: w::TextureFormat,
+    key: ResolveKey,
 ) -> w::RenderPipeline {
+    let constants = [
+        ("0", f64::from(key.debug_view)),
+        ("1", f64::from(key.stages)),
+        ("2", f64::from(key.volume_stages)),
+    ];
+    let compilation_options = w::PipelineCompilationOptions {
+        constants: &constants,
+        ..crate::gpu_layouts::FAST_PIPELINE_OPTIONS
+    };
     let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
         label: Some("vela-lighting vis resolve pl"),
         bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
@@ -111,8 +129,8 @@ pub fn create_vis_resolve_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("vis_resolve_fs"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            targets: &[Some(surface_format.into())],
+            compilation_options,
+            targets: &[Some(key.format.into())],
         }),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
@@ -123,9 +141,10 @@ pub fn create_vis_resolve_pipeline(
 pub struct VisResolveState {
     pub bgl: w::BindGroupLayout,
     pub bg: w::BindGroup,
-    pub pipeline: w::RenderPipeline,
+    /// One pipeline per stage combination seen, newest last.
+    pub variants: Vec<(ResolveKey, w::RenderPipeline)>,
+    pub debug_view: u32,
     pub shader: w::ShaderModule,
-    pub filtered_pipeline: Option<w::RenderPipeline>,
     pub edge_aa: bool,
     pub linear_output: bool,
     pub dummy_instances: w::Buffer,
@@ -136,22 +155,12 @@ pub struct VisResolveState {
 impl VisResolveState {
     pub fn new(
         device: &w::Device,
-        lit_bgl: &w::BindGroupLayout,
         instances_bgl: &w::BindGroupLayout,
         lit_mod: &w::ShaderModule,
-        surface_format: w::TextureFormat,
         screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
         let bg = build_vis_resolve_bg(device, &bgl, screen);
-        let pipeline = create_vis_resolve_pipeline(
-            device,
-            lit_bgl,
-            instances_bgl,
-            &bgl,
-            lit_mod,
-            surface_format,
-        );
         let dummy_instances = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting vis dummy instances"),
             size: INSTANCE_STRIDE,
@@ -169,9 +178,9 @@ impl VisResolveState {
         Self {
             bgl,
             bg,
-            pipeline,
+            variants: Vec::with_capacity(4),
+            debug_view: 0,
             shader: lit_mod.clone(),
-            filtered_pipeline: None,
             edge_aa: false,
             linear_output: false,
             dummy_instances,
@@ -196,20 +205,30 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
-        let (output, pipeline) = if self.vis_resolve.edge_aa || self.vis_resolve.linear_output {
-            let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
-                create_vis_resolve_pipeline(
-                    &self.device,
-                    &self.lit_bgl,
-                    &self.instances_bgl,
-                    &self.vis_resolve.bgl,
-                    &self.vis_resolve.shader,
-                    crate::gpu_targets::HDR_FORMAT,
-                )
-            });
-            (&self.screen.hdr_view, &*pipeline)
+        let (output, format) = if self.vis_resolve.edge_aa || self.vis_resolve.linear_output {
+            (&self.screen.hdr_view, crate::gpu_targets::HDR_FORMAT)
         } else {
-            (target, &self.vis_resolve.pipeline)
+            (target, self.surface_format)
+        };
+        let key = ResolveKey {
+            format,
+            debug_view: self.vis_resolve.debug_view,
+            stages: self.active_stages,
+            volume_stages: self.volumetric.active_vol_mask,
+        };
+        if !self.vis_resolve.variants.iter().any(|(k, _)| *k == key) {
+            let pipeline = create_vis_resolve_pipeline(
+                &self.device,
+                &self.lit_bgl,
+                &self.instances_bgl,
+                &self.vis_resolve.bgl,
+                &self.vis_resolve.shader,
+                key,
+            );
+            self.vis_resolve.variants.push((key, pipeline));
+        }
+        let Some((_, pipeline)) = self.vis_resolve.variants.iter().find(|(k, _)| *k == key) else {
+            return;
         };
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))

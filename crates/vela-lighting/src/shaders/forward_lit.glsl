@@ -60,6 +60,18 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
 #endif
 } frame;
 
+// The resolve is compiled for the stages it runs. Testing uniforms instead keeps
+// every debug view and fog path in its instruction stream and registers.
+#ifdef ENTRY_vis_resolve_fs
+layout(constant_id = 0) const uint DEBUG_VIEW = 0u;
+layout(constant_id = 1) const uint STAGES = 0u;
+layout(constant_id = 2) const uint VOLUME_STAGES = 0u;
+#else
+#define DEBUG_VIEW frame.flags.z
+#define STAGES frame.flags.x
+#define VOLUME_STAGES fog_u.vol_flags.x
+#endif
+
 struct GpuLocalLight {
     vec4 world_pos_radius;
     vec4 color_falloff;
@@ -106,7 +118,7 @@ void main() {
     vec3 y = cross(inst.c.xyz, inst.a.xyz);
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 n = normalize(vec3(dot(x, in_n), dot(y, in_n), dot(z, in_n))) * sign(dot(x, inst.a.xyz));
-    vec4 base = (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) ? vec4(1.0, 0.0, 0.0, 0.0) : inst.base;
+    vec4 base = (DEBUG_VIEW == DEBUG_GEOMETRY_CLUSTERS) ? vec4(1.0, 0.0, 0.0, 0.0) : inst.base;
     gl_Position = frame.clip * vec4(world, 1.0);
     v_p = world;
     v_n = n;
@@ -173,7 +185,7 @@ void main() {
     vec3 y = cross(inst.c.xyz, inst.a.xyz);
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 n = normalize(vec3(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    vec4 base = (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS)
+    vec4 base = (DEBUG_VIEW == DEBUG_GEOMETRY_CLUSTERS)
         ? vec4(float((vis.y & 0x3FFFFFFFu) + 2u), 0.0, 0.0, 0.0)
         : inst.base;
     gl_Position = frame.clip * vec4(world, 1.0);
@@ -292,17 +304,17 @@ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
 
 float fog_sun(vec3 p, float depth) {
     float beam = 1.0;
-    if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
+    if ((VOLUME_STAGES & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
         beam = exp(-sun_optical_depth(height_density(p.y), frame.sun.y));
     }
-    if ((frame.flags.x & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
+    if ((STAGES & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
     uint count = min(frame.flags.y, 4u);
     uint c = 0u;
     for (; c < count; c += 1u) {
         if (depth < frame.cascade_end[c]) { break; }
     }
     if (c >= count) { return beam; }
-    uint layers = ((frame.flags.x & STAGE_SHADOW_CACHE) != 0u)
+    uint layers = ((STAGES & STAGE_SHADOW_CACHE) != 0u)
         ? (15u | ((frame.flags.w >> 4u) & 240u)) : 240u;
     return beam * volume_shadow(c, volume_uvz(frame.cascade_vp[c], p),
                                 volume_uvz(frame.movable_vp[c], p), layers);
@@ -312,7 +324,7 @@ float fog_sun(vec3 p, float depth) {
 vec4 evaluate_volumetric_stack(
     vec2 pixel, vec2 screen_uv, vec3 direction, float distance_in, out uint tile_lfv_count
 ) {
-    uint vmask = fog_u.vol_flags.x;
+    uint vmask = VOLUME_STAGES;
     tile_lfv_count = 0u;
     vec3 ray_dir = direction;
     float ray_dist = distance_in;
@@ -546,7 +558,7 @@ float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thi
 }
 
 float sample_cascade(vec3 p, vec3 n, float cam_dist, uint c, bool thin) {
-    bool cached = (frame.flags.x & STAGE_SHADOW_CACHE) != 0u;
+    bool cached = (STAGES & STAGE_SHADOW_CACHE) != 0u;
     float vis = 1.0;
     if (cached) {
         vis = shadow_layer(p, n, cam_dist, c, true, thin);
@@ -559,7 +571,7 @@ float sample_cascade(vec3 p, vec3 n, float cam_dist, uint c, bool thin) {
 
 vec2 evaluate_csm(vec3 world_p, vec3 n, vec3 ng, bool thin, float view_depth, float cam_dist) {
     uint count = frame.flags.y;
-    if ((frame.flags.x & STAGE_CSM) == 0u || count == 0u) {
+    if ((STAGES & STAGE_CSM) == 0u || count == 0u) {
         return vec2(1.0, 0.0);
     }
     uint idx = select_cascade(view_depth, count);
@@ -702,13 +714,13 @@ Lighting shade(Surface i, vec4 reflection) {
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
 
     vec2 csm = vec2(1.0, 0.0);
-    if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
+    if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || DEBUG_VIEW == DEBUG_CASCADES || DEBUG_VIEW == DEBUG_CACHE_STATUS) {
         csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
     }
     float sun_vis = csm.x;
 
     vec2 screen_uv = i.pixel * frame.viewport.zw;
-    if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
+    if (!i.blend && (STAGES & STAGE_CONTACT_SHADOWS) != 0u) {
         // Full-resolution contact visibility maps one-to-one to framebuffer
         // pixels. Do not filter across neighboring silhouettes.
         float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
@@ -724,7 +736,7 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 direct_spec = sun_brdf.specular * frame.radiance.rgb * sun_vis;
 
     uint cell_light_count = 0u;
-    if ((frame.flags.x & STAGE_CLUSTERED_LIGHTS) != 0u && frame.grid_dims.x > 0u) {
+    if ((STAGES & STAGE_CLUSTERED_LIGHTS) != 0u && frame.grid_dims.x > 0u) {
         uvec2 px = uvec2(i.pixel);
         uvec2 tile_xy = min(px >> uvec2(frame.grid_dims.w), frame.grid_dims.xy - uvec2(1u));
         float z_arg = max(view_depth * frame.z_params.x + frame.z_params.y, 1.0);
@@ -762,10 +774,10 @@ Lighting shade(Surface i, vec4 reflection) {
     // Orthogonal Stage 4 indirect split: Bent Normal hemisphere + multi-bounce GTAO.
     float gtao_vis = 1.0;
     vec3 indirect_n = n;
-    if (!i.blend && (frame.flags.x & STAGE_GTAO) != 0u) {
+    if (!i.blend && (STAGES & STAGE_GTAO) != 0u) {
         vec4 ao_sample = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0);
         gtao_vis = ao_sample.a;
-        if ((frame.flags.x & STAGE_BENT_NORMAL) != 0u) {
+        if ((STAGES & STAGE_BENT_NORMAL) != 0u) {
             vec3 decoded = ao_sample.rgb * 2.0 - vec3(1.0);
             if (dot(decoded, decoded) > 1e-4) {
                 indirect_n = normalize(decoded);
@@ -817,7 +829,7 @@ vec4 finish_surface(Surface i, Lighting lit) {
     float view_depth = max(dot(frame.view_z_row, vec4(i.p, 1.0)), 0.001);
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
-    if (fog_u.vol_flags.x != 0u) {
+    if (VOLUME_STAGES != 0u) {
         vec3 ray_dir = -v;
         float start = frame.environment.z;
         float end = fog_u.distance_params.z;
@@ -832,7 +844,7 @@ vec4 finish_surface(Surface i, Lighting lit) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }
-    uint debug_mode = frame.flags.z;
+    uint debug_mode = DEBUG_VIEW;
     if (debug_mode == DEBUG_CASCADES) {
         vec3 tint = cascade_color(cascade_idx);
         hdr = mix(hdr * 0.45, tint * (0.35 + 0.65 * sun_vis), 0.65);
@@ -856,7 +868,7 @@ vec4 finish_surface(Surface i, Lighting lit) {
         hdr = (tile_lfv_count > 0u) ? mix(hdr * 0.35, heat * 1.35, 0.75) : (hdr * 0.25);
     }
 
-    if ((frame.flags.x & STAGE_HDR) == 0u) {
+    if ((STAGES & STAGE_HDR) == 0u) {
         return vec4(tonemap(hdr * frame.eye.w), 1.0);
     }
     return vec4(hdr, 1.0);
@@ -884,7 +896,7 @@ void main() {
 #ifndef VELA_BLEND
     if (m.blend) { discard; }
 #else
-    if (m.blend && (frame.flags.x & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
+    if (m.blend && (STAGES & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
 #endif
     surface.base.rgb *= m.color.rgb;
     if (surface.base.w >= 0.0) { surface.base.w *= m.orm.b; }
@@ -896,7 +908,7 @@ void main() {
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }
-    if (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) {
+    if (DEBUG_VIEW == DEBUG_GEOMETRY_CLUSTERS) {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
@@ -926,7 +938,7 @@ vec3 resolve_color(vec3 radiance) {
     return tonemap(radiance * frame.eye.w);
 }
 void main() {
-    uint debug_mode = frame.flags.z;
+    uint debug_mode = DEBUG_VIEW;
     vec2 screen_uv = gl_FragCoord.xy * frame.viewport.zw;
     if (debug_mode == DEBUG_GTAO) {
         float ao = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0).a;
@@ -947,7 +959,7 @@ void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     uvec4 vis = texelFetch(vis_tex, px, 0);
     if (vis.x == 0u) {
-        if (fog_u.vol_flags.x == 0u) {
+        if (VOLUME_STAGES == 0u) {
             discard;
         }
         vec2 sky_ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);

@@ -1,4 +1,4 @@
-//! Elytra — a living planet. cargo run --release --example swarm --features gameplay
+//! Elytra — a living planet. cargo run --release --example swarm
 //! Click an insect to dive in, drag to orbit, scroll to magnify, right-click for a pheromone beacon.
 //! F follows an insect, Tab switches species, R resets, Space pauses, H hides telemetry, Esc exits.
 //! --benchmark --agents 131072 --frames 180 --save measures a GPU-complete frame.

@@ -119,6 +119,8 @@ tobj = { version = "4.0.5", optional = true, default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
+# tests/shader_backends.rs runs the writers of every platform on this one.
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "wgsl-out", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 winit = { version = "0.30.13", optional = true }

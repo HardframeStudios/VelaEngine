@@ -18,6 +18,8 @@ pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod ir_atomic;
 #[cfg(feature = "glsl")]
+pub mod ir_calls;
+#[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;

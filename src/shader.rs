@@ -22,8 +22,8 @@ pub use vela_shader::{
 };
 #[cfg(feature = "glsl")]
 pub use vela_shader::{
-    compile_glsl_file, compile_glsl_str, glsl, ir_atomic, ir_link, ir_remap, preprocess_file,
-    preprocess_str,
+    compile_glsl_file, compile_glsl_str, glsl, ir_atomic, ir_calls, ir_link, ir_remap,
+    preprocess_file, preprocess_str,
 };
 
 /// Direct `wgpu` helpers bridging [`ShaderContract`] and [`CompiledShader`] with fast pipeline defaults.

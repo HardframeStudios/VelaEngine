@@ -718,6 +718,7 @@ impl ShaderContract {
     ///
     /// When the `glsl` feature is enabled, performs full Naga WGSL parsing, validation,
     /// resource binding matching, struct size matching, and entry-point/workgroup verification.
+    /// Rejects calls that only some backends can translate ([`crate::ir_calls`]).
     /// Without `glsl`, performs lightweight structural verification of entry points and bindings.
     pub fn validate_wgsl(&self, wgsl: &str) -> Result<(), ShaderError> {
         #[cfg(feature = "glsl")]
@@ -731,6 +732,7 @@ impl ShaderContract {
             validator
                 .validate(&module)
                 .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+            crate::ir_calls::check_pointer_arguments(&module, wgsl)?;
             crate::ir_link::validate_module_contract(&module, self)
         }
         #[cfg(not(feature = "glsl"))]

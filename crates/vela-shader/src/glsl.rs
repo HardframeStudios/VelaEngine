@@ -5,6 +5,7 @@ use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules, normalize_glsl_ir},
 };
 use std::{
@@ -256,7 +257,8 @@ pub fn compile_glsl_str(
 }
 
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
-/// upgrade GLSL atomics, normalize depth comparison & invariant position, link into one
+/// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
+/// comparison & invariant position, link into one
 /// unified Naga IR module, validate against `contract`, and emit WGSL.
 pub fn compile_preprocessed(
     pp: PreprocessedGlsl,
@@ -311,6 +313,7 @@ pub fn compile_preprocessed(
 
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
+        lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
         parsed.push((ep_spec, module));
     }

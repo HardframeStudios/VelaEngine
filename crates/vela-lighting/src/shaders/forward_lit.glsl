@@ -878,8 +878,9 @@ void main() {
     Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
-    surface.n = normalize(surface.n);
-    Factors m = read_maps(surface.n, v_p);
+    vec3 mapped_n = normalize(surface.n);
+    Factors m = read_maps(mapped_n, v_p);
+    surface.n = mapped_n;
 #ifndef VELA_BLEND
     if (m.blend) { discard; }
 #else

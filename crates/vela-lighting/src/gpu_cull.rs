@@ -41,9 +41,9 @@ pub struct GpuClusterCuller {
     pub prepare_inst_late_pipeline: w::ComputePipeline,
     pub cull_inst_late_pipeline: w::ComputePipeline,
     pub dag: DagCullPipelines,
-    pub lit_ldr_virtual: w::RenderPipeline,
+    pub lit_ldr_virtual: crate::lazy_pipeline::LazyPipeline,
     #[cfg(feature = "hdr")]
-    pub lit_hdr_virtual: w::RenderPipeline,
+    pub lit_hdr_virtual: crate::lazy_pipeline::LazyPipeline,
     #[cfg(feature = "hdr")]
     pub prepass_virtual: w::RenderPipeline,
     #[cfg(feature = "csm")]
@@ -212,23 +212,32 @@ impl GpuClusterCuller {
             bind_group_layouts: &[Some(pl.lit_bgl), Some(pl.instances_bgl), Some(&virtual_bgl)],
             immediate_size: 0,
         });
-        let lit_ldr_virtual = create_lit_pipeline_virtual(
-            device,
-            &lit_v_pl,
-            &lit_mod,
-            pl.surface_format,
-            true,
-            w::CompareFunction::Greater,
-        );
+        let parts = (device.clone(), lit_v_pl.clone(), lit_mod.clone());
+        let format = pl.surface_format;
+        let lit_ldr_virtual = crate::lazy_pipeline::LazyPipeline::new(move || {
+            create_lit_pipeline_virtual(
+                &parts.0,
+                &parts.1,
+                &parts.2,
+                format,
+                true,
+                w::CompareFunction::Greater,
+            )
+        });
         #[cfg(feature = "hdr")]
-        let lit_hdr_virtual = create_lit_pipeline_virtual(
-            device,
-            &lit_v_pl,
-            &lit_mod,
-            HDR_FORMAT,
-            false,
-            w::CompareFunction::GreaterEqual,
-        );
+        let lit_hdr_virtual = {
+            let parts = (device.clone(), lit_v_pl.clone(), lit_mod.clone());
+            crate::lazy_pipeline::LazyPipeline::new(move || {
+                create_lit_pipeline_virtual(
+                    &parts.0,
+                    &parts.1,
+                    &parts.2,
+                    HDR_FORMAT,
+                    false,
+                    w::CompareFunction::GreaterEqual,
+                )
+            })
+        };
         #[cfg(feature = "hdr")]
         let prepass_virtual = {
             // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::prepass_contract().

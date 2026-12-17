@@ -692,16 +692,16 @@ impl LitRenderer {
         let (color_view, pipeline, depth_load) = if hdr_on {
             (
                 &self.screen.hdr_view,
-                &self.lit_hdr_pipeline,
+                &*self.lit_hdr_pipeline,
                 w::LoadOp::Load,
             )
         } else {
-            (target, &self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
+            (target, &*self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
         };
         #[cfg(not(feature = "hdr"))]
         let (color_view, pipeline, depth_load) = {
             let _ = hdr_on;
-            (target, &self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
+            (target, &*self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
         };
 
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {

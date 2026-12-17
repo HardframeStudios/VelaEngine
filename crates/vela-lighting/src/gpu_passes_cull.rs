@@ -326,15 +326,15 @@ impl LitRenderer {
         let (color_view, pipeline, virtual_pipeline, depth_load) = if hdr_on {
             (
                 &self.screen.hdr_view,
-                &self.lit_hdr_pipeline,
-                &self.culler.lit_hdr_virtual,
+                &*self.lit_hdr_pipeline,
+                &*self.culler.lit_hdr_virtual,
                 w::LoadOp::Load,
             )
         } else {
             (
                 target,
-                &self.lit_ldr_pipeline,
-                &self.culler.lit_ldr_virtual,
+                &*self.lit_ldr_pipeline,
+                &*self.culler.lit_ldr_virtual,
                 w::LoadOp::Clear(0.0),
             )
         };
@@ -343,8 +343,8 @@ impl LitRenderer {
             let _ = hdr_on;
             (
                 target,
-                &self.lit_ldr_pipeline,
-                &self.culler.lit_ldr_virtual,
+                &*self.lit_ldr_pipeline,
+                &*self.culler.lit_ldr_virtual,
                 w::LoadOp::Clear(0.0),
             )
         };

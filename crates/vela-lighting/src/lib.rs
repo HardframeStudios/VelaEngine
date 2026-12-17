@@ -9,6 +9,8 @@ pub use glam;
 pub use vela_shader;
 
 pub mod contracts;
+#[cfg(feature = "gpu")]
+pub mod lazy_pipeline;
 
 #[cfg(feature = "csm")]
 pub mod csm;

@@ -52,9 +52,9 @@ pub struct LitRenderer {
     /// Layout of group 1 of every mesh pipeline: the caller's instance storage buffer.
     pub instances_bgl: w::BindGroupLayout,
     pub lit_bg: w::BindGroup,
-    pub lit_ldr_pipeline: w::RenderPipeline,
+    pub lit_ldr_pipeline: crate::lazy_pipeline::LazyPipeline,
     #[cfg(feature = "hdr")]
-    pub lit_hdr_pipeline: w::RenderPipeline,
+    pub lit_hdr_pipeline: crate::lazy_pipeline::LazyPipeline,
     #[cfg(feature = "csm")]
     pub shadow_uniform: w::Buffer,
     #[cfg(feature = "csm")]
@@ -221,25 +221,33 @@ impl LitRenderer {
             w::CompareFunction::Greater,
             Some(w::BlendState::ALPHA_BLENDING),
         );
-        let lit_ldr_pipeline = create_lit_pipeline(
-            device,
-            &lit_layout,
-            &lit_mod,
-            surface_format,
-            true,
-            w::CompareFunction::Greater,
-            None,
-        );
+        let parts = (device.clone(), lit_layout.clone(), lit_mod.clone());
+        let lit_ldr_pipeline = crate::lazy_pipeline::LazyPipeline::new(move || {
+            create_lit_pipeline(
+                &parts.0,
+                &parts.1,
+                &parts.2,
+                surface_format,
+                true,
+                w::CompareFunction::Greater,
+                None,
+            )
+        });
         #[cfg(feature = "hdr")]
-        let lit_hdr_pipeline = create_lit_pipeline(
-            device,
-            &lit_layout,
-            &lit_mod,
-            HDR_FORMAT,
-            false,
-            w::CompareFunction::GreaterEqual,
-            None,
-        );
+        let lit_hdr_pipeline = {
+            let parts = (device.clone(), lit_layout.clone(), lit_mod.clone());
+            crate::lazy_pipeline::LazyPipeline::new(move || {
+                create_lit_pipeline(
+                    &parts.0,
+                    &parts.1,
+                    &parts.2,
+                    HDR_FORMAT,
+                    false,
+                    w::CompareFunction::GreaterEqual,
+                    None,
+                )
+            })
+        };
 
         #[cfg(feature = "csm")]
         let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline, shadow_masked) = {

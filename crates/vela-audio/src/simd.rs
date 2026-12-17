@@ -32,7 +32,25 @@ pub mod native {
         unsafe {
             let g = vld1_f32(gain.as_ptr());
             let g = vcombine_f32(g, g);
-            for (d, s) in out.iter_mut().zip(input) {
+            let (groups, leftover) = out.as_chunks_mut::<4>();
+            let (sources, remaining) = input.as_chunks::<4>();
+            // Four independent vectors per group; x4 loads/stores cover
+            // exactly the eight stereo frames in each non-overlapping group.
+            for (d, s) in groups.iter_mut().zip(sources) {
+                let p = d.as_mut_ptr().cast();
+                let v = vld1q_f32_x4(s.as_ptr().cast());
+                let a = vld1q_f32_x4(p);
+                vst1q_f32_x4(
+                    p,
+                    float32x4x4_t(
+                        vfmaq_f32(a.0, v.0, g),
+                        vfmaq_f32(a.1, v.1, g),
+                        vfmaq_f32(a.2, v.2, g),
+                        vfmaq_f32(a.3, v.3, g),
+                    ),
+                );
+            }
+            for (d, s) in leftover.iter_mut().zip(remaining) {
                 let p = d.as_mut_ptr().cast();
                 let v = vld1q_f32(s.as_ptr().cast());
                 vst1q_f32(p, vfmaq_f32(vld1q_f32(p), v, g));

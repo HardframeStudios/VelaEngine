@@ -124,8 +124,8 @@ pub struct Voice {
     /// Source position in units of 1 / bus.rate frames. At unity pitch,
     /// both the increment and loop period are exact integers.
     pub phase_ticks: f64,
-    /// Denominator of phase_ticks from the most recent render.
-    pub phase_rate: u32,
+    /// Last cursor published by the renderer, for detecting external seeks.
+    pub rendered_cursor: f64,
     pub gain: f32,
     pub pitch: f32,
     pub looping: bool,
@@ -144,7 +144,7 @@ impl Voice {
             clip,
             cursor: 0.,
             phase_ticks: 0.,
-            phase_rate: 0,
+            rendered_cursor: 0.,
             gain: 1.,
             pitch: 1.,
             looping: false,
@@ -184,7 +184,7 @@ impl Voice {
         } else {
             frame.min(len)
         };
-        self.phase_rate = 0;
+        self.rendered_cursor = self.cursor;
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
@@ -197,14 +197,10 @@ impl Voice {
         if !self.playing || output.is_empty() || bus.rate == 0 {
             return;
         }
-        if self.phase_rate != 0 && self.cursor != self.phase_ticks / f64::from(self.phase_rate) {
+        if self.cursor != self.rendered_cursor {
             self.seek(self.cursor);
         }
         let rate = f64::from(bus.rate);
-        if self.phase_rate != bus.rate {
-            self.phase_ticks = self.cursor * rate;
-            self.phase_rate = bus.rate;
-        }
         let samples = &self.clip.frames;
         if samples.is_empty() || self.clip.rate == 0 {
             self.playing = false;
@@ -276,6 +272,7 @@ impl Voice {
                 self.cursor = 0.;
             }
             self.phase_ticks = self.cursor * rate;
+            self.rendered_cursor = self.cursor;
             self.playing = self.looping || self.cursor < len;
             return;
         }
@@ -293,6 +290,9 @@ impl Voice {
         // external seek or rate change, not after rounding cursor to f64.
         let period = len * rate;
         let mut phase = self.phase_ticks;
+        if phase / rate != self.cursor {
+            phase = self.cursor * rate;
+        }
         if self.looping && phase >= period {
             phase %= period;
         }
@@ -348,6 +348,7 @@ impl Voice {
         }
         self.phase_ticks = phase;
         self.cursor = phase / rate;
+        self.rendered_cursor = self.cursor;
     }
 }
 

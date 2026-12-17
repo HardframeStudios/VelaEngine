@@ -4,7 +4,10 @@ use crate::Frame;
 use std::f64::consts::PI;
 pub const TAPS: usize = 24;
 pub const PHASES: usize = 64;
-pub const BANKS: usize = 16;
+/// The wide filter takes over by 1.75:1. Only cutoffs 16/16 through
+/// 9/16 can participate in the fast path or its transition.
+pub const CUTOFF_STEPS: usize = 16;
+pub const BANKS: usize = 8;
 pub const LEFT: usize = TAPS / 2 - 1;
 pub type Kernel = [f32; TAPS];
 pub type Phases = [Kernel; PHASES + 1];
@@ -20,13 +23,13 @@ pub struct Prototype {
     pub radius: usize,
 }
 impl Prototype {
-    pub fn new(radius: usize, cutoff: f64) -> Self {
-        let half = (0..=radius * RESOLUTION)
+    pub fn new(radius: usize, cutoff: f64, resolution: usize) -> Self {
+        let half = (0..=radius * resolution)
             .map(|i| {
                 if i == 0 {
                     return cutoff as f32;
                 }
-                let x = PI * i as f64 / RESOLUTION as f64;
+                let x = PI * i as f64 / resolution as f64;
                 let angle = x / radius as f64;
                 let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2. * angle).cos();
                 (window * (x * cutoff).sin() / x) as f32
@@ -39,7 +42,7 @@ impl Prototype {
     }
     pub fn fill(&self, kernel: &mut [f32], step: f64, fraction: f64) {
         let center = (kernel.len() / 2 - 1) as f64 + fraction;
-        let scale = RESOLUTION as f64 / step.max(1.);
+        let scale = (self.half.len() - 1) as f64 / (self.radius as f64 * step.max(1.));
         let mut sum = 0.;
         for (i, k) in kernel.iter_mut().enumerate() {
             let x = (i as f64 - center).abs() * scale;
@@ -88,7 +91,7 @@ impl Sinc {
     pub fn new() -> Self {
         let kernels = (0..BANKS * (PHASES + 1))
             .map(|index| {
-                let cutoff = (BANKS - index / (PHASES + 1)) as f64 / BANKS as f64;
+                let cutoff = (CUTOFF_STEPS - index / (PHASES + 1)) as f64 / CUTOFF_STEPS as f64;
                 let phase = (index % (PHASES + 1)) as f64 / PHASES as f64;
                 let taps: [f32; TAPS] = std::array::from_fn(|i| {
                     let x = PI * (i as f64 - LEFT as f64 - phase);
@@ -106,7 +109,7 @@ impl Sinc {
             .collect();
         Self {
             kernels,
-            wide: Prototype::new(WIDE_RADIUS, 0.89),
+            wide: Prototype::new(WIDE_RADIUS, 0.89, RESOLUTION),
         }
     }
     /// Number of samples on the right of the interpolation point.
@@ -138,7 +141,7 @@ impl Sinc {
                 integral,
             };
         }
-        let level = (BANKS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
+        let level = (CUTOFF_STEPS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
         let tables = self.kernels.as_chunks::<{ PHASES + 1 }>().0;
         let base = &tables[level as usize];
         let mix = level.fract() as f32;
@@ -202,7 +205,7 @@ impl Sinc {
         // never snaps between fractional delays or low-pass responses.
         let center = pos as usize;
         let phase = (pos - center as f64) * PHASES as f64;
-        let level = (BANKS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
+        let level = (CUTOFF_STEPS as f64 * (1. - 1. / step.max(1.))).min((BANKS - 1) as f64);
         let base = level as usize * (PHASES + 1) + phase as usize;
         let t = phase.fract() as f32;
         // Match prepare()'s order of operations even when a short callback

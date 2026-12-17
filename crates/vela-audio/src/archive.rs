@@ -20,7 +20,7 @@ impl Clip {
         }
         let count = (self.frames.len() as u128 * u128::from(rate)).div_ceil(u128::from(self.rate));
         let count = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
-        let filter = Prototype::new(64, 0.955);
+        let filter = Prototype::new(64, 0.955, 1024);
         let mut frames = std::borrow::Cow::Borrowed(&*self.frames);
         let mut denominator = u64::from(rate);
         let mut kernel = [0.; 256];

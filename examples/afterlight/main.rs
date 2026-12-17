@@ -9,8 +9,6 @@
 //! --view <yaw> <pitch> <roll> (degrees) fixes the camera for headless captures.
 
 mod hud;
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 mod orbit;
 mod orbit_input;
 use hud::Input;

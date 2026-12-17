@@ -1,10 +1,8 @@
-//! Saturn compositor plus a System Shock 2 style survey overlay built from
+//! Saturn compositor plus a survey overlay built from
 //! `vela::ui`: survey MFD (top left), telemetry MFD with the frame-time
 //! trace (top right), streaming MFD (bottom right) and a clickable control
 //! dock (bottom left). The overlay lives in the fixed `WIDTH × HEIGHT` HUD
 //! space that `draw` letterboxes into the window.
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::{
     HEIGHT, TEXTURES, WIDTH,
@@ -13,8 +11,8 @@ use super::{
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::Write;
+use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
 use vela::{
     asset::residency::ResidencyManager,
     diagnostics::FrameTimes,
@@ -92,8 +90,8 @@ impl Default for Overlay {
             .bind(Pointer::Accept, KeyCode::Enter);
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(32)),
             command: None,
         }
@@ -276,8 +274,8 @@ impl Observatory {
 /// Fixed-width DIM caption followed by an INK reading.
 pub fn line<'a, M>(caption: &'a str, reading: &'a str, k: f32) -> [Element<'a, M>; 2] {
     [
-        ss2::label(caption, k).width(48. * k),
-        ss2::value(reading, k),
+        chrome::label(caption, k).width(48. * k),
+        chrome::value(reading, k),
     ]
 }
 
@@ -341,8 +339,8 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
         (flight.zoom / lo).ln() / (hi / lo).ln(),
         [168. * k, 4. * k],
         2. * k,
-        ss2::INK,
-        ss2::OFF,
+        chrome::INK,
+        chrome::OFF,
     );
     let rows = [
         line("MODE", mode),
@@ -361,17 +359,17 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
     ];
     let [r0, r1, r2, r3, r4, r5] = &rows;
     let survey_header = [
-        text("SATURN").scale(2. * k).color(ss2::LIT),
-        ss2::label(if flight.paused { "HOLD" } else { "LIVE" }, k).color(if flight.paused {
-            ss2::AMBER
+        text("SATURN").scale(2. * k).color(chrome::LIT),
+        chrome::label(if flight.paused { "HOLD" } else { "LIVE" }, k).color(if flight.paused {
+            chrome::AMBER
         } else {
-            ss2::DIM
+            chrome::DIM
         }),
     ];
     let survey = [
         row(&survey_header).gap(12. * k),
-        ss2::label("RING SURVEY  A-B", k),
-        ss2::divider(168. * k, px),
+        chrome::label("RING SURVEY  A-B", k),
+        chrome::divider(168. * k, px),
         row(r0),
         row(r1),
         row(r2),
@@ -383,10 +381,10 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
     let survey = column(&survey)
         .gap(5. * k)
         .padding(9. * k)
-        .background(ss2::GLASS);
+        .background(chrome::GLASS);
     let at = anchor(survey.size, screen, Corner::TopLeft, margin);
     o.panels.show(hud, at, UiInput::default(), survey);
-    ss2::bevel(hud, bounds(at, survey.size), px);
+    chrome::bevel(hud, bounds(at, survey.size), px);
 
     // Telemetry MFD: frame pacing and what the GPU actually drew.
     let timing = frames.summary();
@@ -413,18 +411,18 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
             size: [240. * k, 26. * k],
             ceiling: 33.3,
             alarm: 16.7,
-            color: ss2::INK,
-            hot: ss2::AMBER,
-            track: ss2::WELL,
+            color: chrome::INK,
+            hot: chrome::AMBER,
+            track: chrome::WELL,
         },
     );
     let graph = bars(&cells);
     let rows = [line("MESH", mesh), line("LOD", lod), line("INST", inst)];
     let [r0, r1, r2] = &rows;
     let telemetry_header = [
-        ss2::label("FPS", k),
-        text(fps).scale(3. * k).color(ss2::LIT),
-        ss2::value(ms, k),
+        chrome::label("FPS", k),
+        text(fps).scale(3. * k).color(chrome::LIT),
+        chrome::value(ms, k),
     ];
     let telemetry = [
         row(&telemetry_header).gap(8. * k),
@@ -436,10 +434,10 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
     let telemetry = column(&telemetry)
         .gap(6. * k)
         .padding(9. * k)
-        .background(ss2::GLASS);
+        .background(chrome::GLASS);
     let at = anchor(telemetry.size, screen, Corner::TopRight, margin);
     o.panels.show(hud, at, UiInput::default(), telemetry);
-    ss2::bevel(hud, bounds(at, telemetry.size), px);
+    chrome::bevel(hud, bounds(at, telemetry.size), px);
 
     // Streaming MFD: residency against each budget.
     let stats = manager.stats;
@@ -459,24 +457,27 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
         manager.budget.texture_bytes / 1024
     )?;
     let gauge =
-        |value, on| segments::<Command, 20>(value, [168. * k, 4. * k], 2. * k, on, ss2::OFF);
+        |value, on| segments::<Command, 20>(value, [168. * k, 4. * k], 2. * k, on, chrome::OFF);
     let gauges = [
-        gauge(fraction(stats.resident as u64, TEXTURES as u64), ss2::INK),
+        gauge(
+            fraction(stats.resident as u64, TEXTURES as u64),
+            chrome::INK,
+        ),
         gauge(
             fraction(pages.stats.bytes as u64, pages.budget as u64),
-            ss2::BLUE,
+            chrome::BLUE,
         ),
         gauge(
             fraction(stats.texture_bytes, manager.budget.texture_bytes),
-            ss2::RED,
+            chrome::RED,
         ),
     ];
     let [g0, g1, g2] = &gauges;
     let rows = [line("TEX", tex), line("CPU", cpu), line("GPU", gpu)];
     let [r0, r1, r2] = &rows;
     let stream = [
-        ss2::label("STREAM", k),
-        ss2::divider(168. * k, px),
+        chrome::label("STREAM", k),
+        chrome::divider(168. * k, px),
         row(r0),
         row(g0).gap(2. * k),
         row(r1),
@@ -487,10 +488,10 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
     let stream = column(&stream)
         .gap(5. * k)
         .padding(9. * k)
-        .background(ss2::GLASS);
+        .background(chrome::GLASS);
     let at = anchor(stream.size, screen, Corner::BottomRight, margin);
     o.panels.show(hud, at, UiInput::default(), stream);
-    ss2::bevel(hud, bounds(at, stream.size), px);
+    chrome::bevel(hud, bounds(at, stream.size), px);
 
     // Control dock: the same commands as Space, 1, 2, A, K and +/-.
     let tab = |label, command| button(label, command).scale(k).padding(5. * k);
@@ -501,7 +502,7 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
             Command::Pause,
         ),
         space(4. * k, 1.),
-        ss2::label("CAM", k).padding(5. * k),
+        chrome::label("CAM", k).padding(5. * k),
         tab("1", Command::Camera(0)).disabled(flight.manual == Some(0)),
         tab("2", Command::Camera(1)).disabled(flight.manual == Some(1)),
         tab("TOUR", Command::Tour).disabled(!manual),
@@ -515,23 +516,23 @@ pub fn overlay(hud: &mut Hud, o: &mut Overlay, r: Readout<'_>) -> std::fmt::Resu
             Command::Velocity,
         ),
         space(4. * k, 1.),
-        ss2::label("RATE", k).padding(5. * k),
+        chrome::label("RATE", k).padding(5. * k),
         tab("-", Command::Slower).disabled(flight.rate <= slow),
         tab("+", Command::Faster).disabled(flight.rate >= fast),
         space(6. * k, 1.),
-        chip("DRAG", k, ss2::INK, ss2::WELL).padding(5. * k),
-        ss2::label("ORBIT", k).padding(5. * k),
-        chip("WHEEL", k, ss2::INK, ss2::WELL).padding(5. * k),
-        ss2::label("ZOOM", k).padding(5. * k),
-        chip("H", k, ss2::INK, ss2::WELL).padding(5. * k),
-        ss2::label("HUD", k).padding(5. * k),
+        chip("DRAG", k, chrome::INK, chrome::WELL).padding(5. * k),
+        chrome::label("ORBIT", k).padding(5. * k),
+        chip("WHEEL", k, chrome::INK, chrome::WELL).padding(5. * k),
+        chrome::label("ZOOM", k).padding(5. * k),
+        chip("H", k, chrome::INK, chrome::WELL).padding(5. * k),
+        chrome::label("HUD", k).padding(5. * k),
     ];
     let dock = row(&dock)
         .gap(6. * k)
         .padding(6. * k)
-        .background(ss2::GLASS);
+        .background(chrome::GLASS);
     let at = anchor(dock.size, screen, Corner::BottomLeft, margin);
     o.command = o.dock.show(hud, at, input, dock).or(o.command);
-    ss2::bevel(hud, bounds(at, dock.size), px);
+    chrome::bevel(hud, bounds(at, dock.size), px);
     Ok(())
 }

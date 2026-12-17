@@ -258,11 +258,6 @@ impl<M: Copy + Eq> Ui<M> {
                 as usize
         };
         self.focus = Some(self.buttons[next].0);
-        // Focus loss clears the old capture above. Ordered edges retained
-        // after that reset belong to a new gesture, even in the same frame.
-        if input.cancel && input.transitions.is_empty() {
-            return None;
-        }
         // Most taps stay at the current pointer. Only re-test the layout
         // for historical edges that happened somewhere else.
         let edge_hit = |point| {
@@ -273,7 +268,7 @@ impl<M: Copy + Eq> Ui<M> {
             }
         };
         let mut activated = None;
-        let mut released = false;
+        let mut released_capture = false;
         let mut replay = |edge| match edge {
             PointerTransition::Cancel => self.capture = None,
             PointerTransition::Press(point) => {
@@ -281,13 +276,18 @@ impl<M: Copy + Eq> Ui<M> {
                 self.focus = self.capture.or(self.focus);
             }
             PointerTransition::Release(point) => {
-                released = true;
-                let target = edge_hit(point);
-                let click = self.capture.take().filter(|id| Some(*id) == target);
-                activated = activated.or(click);
+                if let Some(id) = self.capture.take() {
+                    released_capture = true;
+                    if activated.is_none() && edge_hit(point) == Some(id) {
+                        activated = Some(id);
+                    }
+                }
             }
         };
-        if input.transitions.is_empty() {
+        if !input.transitions.is_empty() {
+            input.transitions.iter().copied().for_each(replay);
+        } else if !input.cancel {
+            // Only ordered edges distinguish fresh gestures after a reset.
             if input.pressed {
                 replay(PointerTransition::Press(input.pressed_at.or(input.pointer)));
             }
@@ -296,10 +296,8 @@ impl<M: Copy + Eq> Ui<M> {
                     input.released_at.or(input.pointer),
                 ));
             }
-        } else {
-            input.transitions.iter().copied().for_each(replay);
         }
-        if released {
+        if released_capture {
             return activated;
         }
         self.focus

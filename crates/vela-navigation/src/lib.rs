@@ -39,12 +39,63 @@ impl NavGrid {
         let cell = if self.spacing == 1. && self.origin == Vec2::ZERO {
             [point.x as u32, point.y as u32]
         } else {
-            std::array::from_fn(|i| {
-                ((f64::from(point[i]) - f64::from(self.origin[i])) / f64::from(self.spacing)) as u32
-            })
+            #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+            {
+                self.offset_cell_neon(point)
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+            {
+                self.offset_cell_scalar(point)
+            }
         };
         self.index(cell).map(|_| cell)
     }
+    /// For points at or above the origin. Even f64 can lose a tiny negative
+    /// coordinate when subtracting the origin. Keep the subtraction residual
+    /// and test the side of the nearest grid line with one fused operation.
+    #[inline]
+    pub fn offset_cell_scalar(&self, point: Vec2) -> Cell {
+        let step = f64::from(self.spacing);
+        std::array::from_fn(|i| {
+            let p = f64::from(point[i]);
+            let o = f64::from(self.origin[i]);
+            let high = p - o;
+            let line = (high / step).round_ties_even();
+            let low = if p.abs() >= o.abs() {
+                (p - high) - o
+            } else {
+                p - (high + o)
+            };
+            let below = (-line).mul_add(step, high) + low < 0.;
+            (line - f64::from(below)) as u32
+        })
+    }
+
+    /// Classify both axes in parallel, with the same residual as the scalar path.
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[inline]
+    pub fn offset_cell_neon(&self, point: Vec2) -> Cell {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled at compile time. Each unaligned load reads
+        // exactly the two initialized f32s in its array.
+        unsafe {
+            let p = vcvt_f64_f32(vld1_f32(point.to_array().as_ptr()));
+            let o = vcvt_f64_f32(vld1_f32(self.origin.to_array().as_ptr()));
+            let step = vdupq_n_f64(f64::from(self.spacing));
+            let high = vsubq_f64(p, o);
+            let line = vrndnq_f64(vdivq_f64(high, step));
+            let low = vbslq_f64(
+                vcageq_f64(p, o),
+                vsubq_f64(vsubq_f64(p, high), o),
+                vsubq_f64(p, vaddq_f64(high, o)),
+            );
+            let residual = vaddq_f64(vfmsq_f64(high, line, step), low);
+            let adjust = vbslq_f64(vcltzq_f64(residual), vdupq_n_f64(1.), vdupq_n_f64(0.));
+            let cell = vqmovn_u64(vcvtq_u64_f64(vsubq_f64(line, adjust)));
+            [vget_lane_u32::<0>(cell), vget_lane_u32::<1>(cell)]
+        }
+    }
+
     pub fn center(&self, [x, y]: Cell) -> Vec2 {
         self.origin + (Vec2::new(x as f32, y as f32) + Vec2::splat(0.5)) * self.spacing
     }

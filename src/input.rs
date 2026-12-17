@@ -35,7 +35,7 @@ impl Binding {
     #[inline]
     pub fn value(self) -> f32 {
         if self.control.relative() {
-            return self.raw * self.scale;
+            return (self.raw * self.scale).clamp(f32::MIN, f32::MAX);
         }
         if self.dead_zone == 0. {
             return self.raw.clamp(-1., 1.) * self.scale;
@@ -207,7 +207,16 @@ impl<A: Copy + Eq> Actions<A> {
             .unwrap_or_default()
     }
     pub fn direction(&self, x: A, y: A) -> Vec2 {
-        Vec2::new(self.state(x).value, self.state(y).value).clamp_length_max(1.)
+        let v = Vec2::new(self.state(x).value, self.state(y).value);
+        let squared = v.length_squared();
+        if squared <= 1. {
+            v
+        } else if squared.is_finite() {
+            v * squared.sqrt().recip()
+        } else {
+            // Even finite components can overflow when squared.
+            (v / v.abs().max_element()).normalize_or_zero()
+        }
     }
     /// Map the menu's four actions once per frame. Focus loss cancels capture.
     #[cfg(feature = "ui")]
@@ -236,7 +245,7 @@ impl<A: Copy + Eq> Actions<A> {
         for a in &mut self.actions {
             if let Some(b) = a.bindings.iter_mut().find(|b| b.control == control) {
                 b.raw = if control.relative() {
-                    b.raw + value
+                    (b.raw + value).clamp(f32::MIN, f32::MAX)
                 } else {
                     value
                 };
@@ -399,10 +408,12 @@ pub mod gamepad {
     }
     impl<A: Copy + Eq> Actions<A> {
         pub fn gamepad_event(&mut self, event: Event) {
-            let id = usize::from(event.id);
-            match event.event {
-                EventType::ButtonPressed(b, _) => self.feed((id, b), 1.),
-                EventType::ButtonReleased(b, _) => self.feed((id, b), 0.),
+            self.gamepad_input(usize::from(event.id), event.event);
+        }
+        /// Both digital and analog buttons emit values. Threshold edges
+        /// would inject a spurious zero while a trigger is still held.
+        pub fn gamepad_input(&mut self, id: usize, event: EventType) {
+            match event {
                 EventType::ButtonChanged(b, value, _) => self.feed((id, b), value),
                 EventType::AxisChanged(axis, value, _) => self.feed((id, axis), value),
                 EventType::Disconnected => self.disconnect(id),

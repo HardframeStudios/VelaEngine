@@ -1,16 +1,15 @@
-//! System Shock 2 style flight overlay for `examples/garden.rs`, built from
+//! Flight overlay for `examples/garden.rs`, built from
 //! `vela::ui` elements: a survey MFD (top left), a telemetry MFD with the
 //! frame-time trace (top right), a per-pass timing MFD in the detailed view
 //! and a clickable control dock (bottom left). Clicks and keys share
 //! [`Command`], applied by the window through one code path.
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::{GardenDemo, bench, shader_bench::ShaderMode, world::PRESETS};
-use hud_kit::{Corner, Spark, anchor, bars, bounds, brackets, chip, segments, space, spark, ss2};
 use std::fmt::{self, Write};
+use vela::hud_kit::{
+    Corner, Spark, anchor, bars, bounds, brackets, chip, chrome, segments, space, spark,
+};
 use vela::{
-    hud::Hud,
     input::Actions,
     lighting::{
         STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GOD_RAYS, STAGE_GTAO,
@@ -138,8 +137,8 @@ impl Default for Overlay {
         }
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             nav: slots(),
             telemetry: slots(),
             stats: slots(),
@@ -190,25 +189,6 @@ pub fn shader_tag(mode: ShaderMode) -> &'static str {
     }
 }
 
-/// Paint a passive panel and frame it with the SS2 bevel.
-pub fn panel(
-    hud: &mut Hud,
-    ui: &mut Ui<Command>,
-    at: Point,
-    root: Element<'_, Command>,
-    px: f32,
-) -> Rect {
-    ui.show(hud, at, UiInput::default(), root);
-    let rect = bounds(at, root.size);
-    ss2::bevel(hud, rect, px);
-    rect
-}
-
-/// Toggle state as button ink: lit when on, dim when off.
-pub fn lit(on: bool) -> vela::ui::Color {
-    if on { ss2::LIT } else { ss2::DIM }
-}
-
 impl GardenDemo {
     /// Lay out the whole overlay for this frame.
     pub fn build_hud(&mut self, width: u32, height: u32, readout: Readout) -> fmt::Result {
@@ -224,10 +204,10 @@ impl GardenDemo {
             let [sw, sh] = l.screen;
             let side = 22. * l.k;
             let r = [(sw - side) * 0.5, (sh - side) * 0.5, side, side];
-            brackets(&mut self.hud, r, 6. * l.k, l.px, ss2::EDGE);
+            brackets(&mut self.hud, r, 6. * l.k, l.px, chrome::EDGE);
             self.hud.rect(
                 [sw * 0.5 - l.px, sh * 0.5 - l.px, 2. * l.px, 2. * l.px],
-                ss2::INK,
+                chrome::INK,
             );
         }
         self.dock(l);
@@ -259,13 +239,13 @@ impl GardenDemo {
             self.altitude / 36.,
             [168. * k, 4. * k],
             2. * k,
-            ss2::BLUE,
-            ss2::OFF,
+            chrome::BLUE,
+            chrome::OFF,
         );
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(40. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(40. * k),
+                chrome::value(reading, k),
             ]
         };
         let rows = [
@@ -277,17 +257,17 @@ impl GardenDemo {
         ];
         let [r0, r1, r2, r3, r4] = &rows;
         let (state, tint) = if self.paused {
-            ("HOLD", ss2::AMBER)
+            ("HOLD", chrome::AMBER)
         } else {
-            ("WIND", ss2::DIM)
+            ("WIND", chrome::DIM)
         };
         let header = [
-            text(head).scale(2. * k).color(ss2::LIT),
-            ss2::label(state, k).color(tint),
+            text(head).scale(2. * k).color(chrome::LIT),
+            chrome::label(state, k).color(tint),
         ];
         let body = [
             row(&header).gap(12. * k),
-            ss2::divider(168. * k, px),
+            chrome::divider(168. * k, px),
             row(r0),
             row(&lift).gap(2. * k),
             row(r1),
@@ -298,9 +278,9 @@ impl GardenDemo {
         let root = column(&body)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(root.size, l.screen, Corner::TopLeft, l.margin);
-        panel(&mut self.hud, &mut o.panels, at, root, px);
+        chrome::panel(&mut self.hud, &mut o.panels, at, root, px);
         Ok(())
     }
 
@@ -337,32 +317,32 @@ impl GardenDemo {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
                 alarm: FRAME_BUDGET_MS as f32,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let header = [
-            ss2::label("FPS", k),
-            text(fps).scale(3. * k).color(ss2::LIT),
-            ss2::label(present, k),
+            chrome::label("FPS", k),
+            text(fps).scale(3. * k).color(chrome::LIT),
+            chrome::label(present, k),
         ];
         let over = readout.gpu_ms.is_some_and(|ms| ms > FRAME_BUDGET_MS);
         let body = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(ms, k),
-            ss2::value(gpu, k).color(if over { ss2::AMBER } else { ss2::INK }),
-            ss2::label(vis, k),
-            ss2::value(shader, k),
+            chrome::value(ms, k),
+            chrome::value(gpu, k).color(if over { chrome::AMBER } else { chrome::INK }),
+            chrome::label(vis, k),
+            chrome::value(shader, k),
         ];
         let root = column(&body[..shown])
             .gap(6. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(root.size, l.screen, Corner::TopRight, l.margin);
-        Ok(panel(&mut self.hud, &mut o.panels, at, root, px))
+        Ok(chrome::panel(&mut self.hud, &mut o.panels, at, root, px))
     }
 
     /// Detailed MFD: per-pass GPU meters, then scene and streaming counters.
@@ -457,17 +437,17 @@ impl GardenDemo {
                 [80. * k, 4. * k],
                 2. * k,
                 if ms > PASS_BUDGET_MS {
-                    ss2::AMBER
+                    chrome::AMBER
                 } else {
-                    ss2::INK
+                    chrome::INK
                 },
-                ss2::OFF,
+                chrome::OFF,
             )
         });
         let cells: [[Element<'_, Command>; 3]; 8] = std::array::from_fn(|i| {
             [
-                ss2::label(PASSES[i], k).width(40. * k),
-                ss2::value(&o.passes[i], k).width(48. * k),
+                chrome::label(PASSES[i], k).width(40. * k),
+                chrome::value(&o.passes[i], k).width(48. * k),
                 row(&meters[i]).gap(2. * k),
             ]
         });
@@ -475,8 +455,8 @@ impl GardenDemo {
             std::array::from_fn(|i| row(&cells[i]).gap(4. * k).height(8. * k));
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(40. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(40. * k),
+                chrome::value(reading, k),
             ]
         };
         let lines = [
@@ -491,8 +471,8 @@ impl GardenDemo {
         ];
         let stats: [Element<'_, Command>; 8] = std::array::from_fn(|i| row(&lines[i]));
         let header = [
-            ss2::label("PASS", k).width(88. * k),
-            ss2::label("GPU MS", k),
+            chrome::label("PASS", k).width(88. * k),
+            chrome::label("GPU MS", k),
         ];
         let [p0, p1, p2, p3, p4, p5, p6, p7] = passes;
         let [s0, s1, s2, s3, s4, s5, s6, s7] = stats;
@@ -506,7 +486,7 @@ impl GardenDemo {
             p5,
             p6,
             p7,
-            ss2::divider(220. * k, px),
+            chrome::divider(220. * k, px),
             s0,
             s1,
             s2,
@@ -519,9 +499,9 @@ impl GardenDemo {
         let root = column(&body)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let [x, _] = anchor(root.size, l.screen, Corner::TopRight, l.margin);
-        panel(&mut self.hud, &mut o.panels, [x, top], root, px);
+        chrome::panel(&mut self.hud, &mut o.panels, [x, top], root, px);
         Ok(())
     }
 
@@ -536,8 +516,8 @@ impl GardenDemo {
         // Labels and chips share the buttons' padding so the row stays aligned.
         let hint = |key, caption| {
             [
-                chip(key, k, ss2::INK, ss2::WELL).padding(5. * k),
-                ss2::label(caption, k).padding(5. * k),
+                chip(key, k, chrome::INK, chrome::WELL).padding(5. * k),
+                chrome::label(caption, k).padding(5. * k),
             ]
         };
         let [m0, m1] = hint("WASD", "MOVE");
@@ -545,18 +525,24 @@ impl GardenDemo {
         let [q0, q1] = hint("Q/E", "SUN");
         let [h0, h1] = hint("H", "HUD");
         let main = [
-            tab(if self.paused { "RESUME" } else { "PAUSE" }, Command::Pause)
-                .color(if self.paused { ss2::AMBER } else { ss2::INK }),
-            tab("ORBIT", Command::Orbit).color(lit(self.opts.sun_move)),
+            tab(if self.paused { "RESUME" } else { "PAUSE" }, Command::Pause).color(
+                if self.paused {
+                    chrome::AMBER
+                } else {
+                    chrome::INK
+                },
+            ),
+            tab("ORBIT", Command::Orbit).color(chrome::lit(self.opts.sun_move)),
             tab("VIEW", Command::View),
-            tab("GEOM", Command::Geometry).color(lit(self.world.virtualized)),
-            tab("CLST", Command::Clusters).color(lit(
-                self.settings.debug_view == vela::lighting::DebugView::GeometryClusters
+            tab("GEOM", Command::Geometry).color(chrome::lit(self.world.virtualized)),
+            tab("CLST", Command::Clusters).color(chrome::lit(
+                self.settings.debug_view == vela::lighting::DebugView::GeometryClusters,
             )),
-            tab("HI-Z", Command::Occlusion).color(lit(self.pipeline.renderer.occlusion.is_some())),
+            tab("HI-Z", Command::Occlusion)
+                .color(chrome::lit(self.pipeline.renderer.occlusion.is_some())),
             tab(&o.shader_tab, Command::Shader),
-            tab("VSYNC", Command::Vsync).color(lit(self.opts.vsync)),
-            tab("STATS", Command::Stats).color(lit(self.detailed_hud)),
+            tab("VSYNC", Command::Vsync).color(chrome::lit(self.opts.vsync)),
+            tab("STATS", Command::Stats).color(chrome::lit(self.detailed_hud)),
             space(6. * k, 1.),
             m0,
             m1,
@@ -569,7 +555,8 @@ impl GardenDemo {
         ];
         let toggles: [Element<'_, Command>; 7] = std::array::from_fn(|i| {
             let (stage, label) = STAGES[i];
-            tab(label, Command::Stage(i as u8 + 1)).color(lit(self.settings.stage_enabled(stage)))
+            tab(label, Command::Stage(i as u8 + 1))
+                .color(chrome::lit(self.settings.stage_enabled(stage)))
         });
         let [t0, t1, t2, t3, t4, t5, t6] = toggles;
         let [l0, l1] = hint("[ ]", "LIGHTS");
@@ -583,7 +570,7 @@ impl GardenDemo {
             t4,
             t5,
             t6,
-            tab("8 AA", Command::Stage(8)).color(lit(self.settings.hdr.edge_aa)),
+            tab("8 AA", Command::Stage(8)).color(chrome::lit(self.settings.hdr.edge_aa)),
             space(6. * k, 1.),
             l0,
             l1,
@@ -597,7 +584,7 @@ impl GardenDemo {
         let root = column(&rows[..shown])
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(root.size, l.screen, Corner::BottomLeft, l.margin);
         let input = if o.captured {
             UiInput::default()
@@ -610,7 +597,7 @@ impl GardenDemo {
             )
         };
         o.command = o.dock.show(&mut self.hud, at, input, root).or(o.command);
-        ss2::bevel(&mut self.hud, bounds(at, root.size), px);
+        chrome::bevel(&mut self.hud, bounds(at, root.size), px);
         o.actions.end_frame();
     }
 }

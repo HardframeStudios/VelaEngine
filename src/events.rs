@@ -44,6 +44,28 @@ impl Trigger {
     }
 }
 
+/// Keep child translations separate until the two roots have been subtracted.
+/// Only mixed pairs need to convert between absolute and scene coordinates.
+#[derive(Clone, Copy)]
+pub struct SensorPosition {
+    pub root: [f64; 3],
+    pub offset: [f64; 3],
+    pub anchored: bool,
+}
+impl SensorPosition {
+    #[inline]
+    pub fn relative_to(self, actor: Self, origin: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            let roots = match (self.anchored, actor.anchored) {
+                (true, false) => (self.root[i] - origin[i]) - actor.root[i],
+                (false, true) => self.root[i] - (actor.root[i] - origin[i]),
+                _ => self.root[i] - actor.root[i],
+            };
+            roots + (self.offset[i] - actor.offset[i])
+        })
+    }
+}
+
 /// One sensor per actor. Targets are generational handles, not slot numbers.
 pub struct Sensor {
     pub actor: Object,
@@ -63,29 +85,47 @@ impl Sensor {
     pub fn anchored_position(
         scene: &Scene,
         anchors: &Column<WorldPos>,
-        mut id: Object,
+        id: Object,
     ) -> Option<([f64; 3], [f64; 3])> {
+        let p = Self::position(scene, Some(anchors), id)?;
+        Some(if p.anchored {
+            (p.root, p.offset)
+        } else {
+            (
+                scene.origin,
+                std::array::from_fn(|i| p.root[i] + p.offset[i]),
+            )
+        })
+    }
+
+    #[inline]
+    pub fn position(
+        scene: &Scene,
+        anchors: Option<&Column<WorldPos>>,
+        mut id: Object,
+    ) -> Option<SensorPosition> {
         let mut node = scene.node(id).ok()?;
-        if node.dirty {
-            return None;
-        }
         let mut offset = [0.; 3];
-        while let Some(parent) = node.parent {
-            let world = scene.world_matrix(parent)?;
+        loop {
+            if node.dirty {
+                return None;
+            }
+            let Some(parent) = node.parent else { break };
+            let world = scene.slot_world(parent)?;
             let step = world.transform_vector3(node.local.position);
             offset = std::array::from_fn(|i| offset[i] + f64::from(step[i]));
             id = parent;
             node = scene.node(id).ok()?;
         }
         let local = node.local.position;
-        Some(if let Some(anchor) = anchors.get(id) {
-            let base = anchor.with_local(local, scene.origin);
-            (base.0, offset)
-        } else {
-            (
-                scene.origin,
-                std::array::from_fn(|i| f64::from(local[i]) + offset[i]),
-            )
+        let anchor = anchors.and_then(|column| column.get(id));
+        Some(SensorPosition {
+            root: anchor.map_or_else(
+                || local.to_array().map(f64::from),
+                |wp| wp.with_local(local, scene.origin).0,
+            ),
+            offset,
+            anchored: anchor.is_some(),
         })
     }
 
@@ -95,19 +135,9 @@ impl Sensor {
         let actor = self.actor;
         let triggers = scene.components.get::<Trigger>();
         let anchors = scene.components.get::<WorldPos>();
-        let position = |id| match anchors {
-            Some(column) => Self::anchored_position(scene, column, id),
-            None => Some((
-                [0.; 3],
-                scene
-                    .world_matrix(id)?
-                    .translation
-                    .to_array()
-                    .map(f64::from),
-            )),
-        };
+        let position = |id| Self::position(scene, anchors, id);
         self.focus = None;
-        let (Some(triggers), Some((base, offset))) = (triggers, position(actor)) else {
+        let (Some(triggers), Some(actor_position)) = (triggers, position(actor)) else {
             for target in self.inside.drain(..) {
                 events.send(GameplayEvent::Exit { actor, target });
             }
@@ -115,10 +145,10 @@ impl Sensor {
         };
         let mut best = (f64::INFINITY, u32::MAX);
         let mut inside = |target, trigger: Trigger| {
-            let Some((root, relative)) = position(target) else {
+            let Some(target_position) = position(target) else {
                 return false;
             };
-            let delta = std::array::from_fn(|i| (root[i] - base[i]) + (relative[i] - offset[i]));
+            let delta = target_position.relative_to(actor_position, scene.origin);
             if target == actor
                 || !delta
                     .iter()

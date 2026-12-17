@@ -7,6 +7,57 @@ use vela::{
 };
 
 #[test]
+fn motion_stays_finite_after_accumulation_scaling_and_normalization() {
+    let mut actions = Actions::default();
+    actions
+        .axis(0, Control::MotionX, f32::MAX, 0.)
+        .bind(1, Control::WheelY);
+    actions.feed(Control::MotionX, 2.);
+    assert_eq!(actions.state(0).value, f32::MAX);
+    assert_eq!(actions.direction(0, 1), Vec2::X);
+    for _ in 0..2 {
+        actions.feed(Control::WheelY, f32::MIN);
+    }
+    assert_eq!(actions.actions[1].bindings[0].raw, f32::MIN);
+    assert!(
+        actions
+            .direction(0, 1)
+            .abs_diff_eq(Vec2::new(1., -1.).normalize(), 1e-6)
+    );
+    actions.end_frame();
+    assert_eq!(actions.direction(0, 1), Vec2::ZERO);
+}
+
+#[cfg(all(
+    feature = "gamepad",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+#[test]
+fn gamepad_threshold_edges_do_not_override_samples() -> anyhow::Result<()> {
+    use vela::input::gamepad::{Button, EventType::*};
+    for button in [Button::LeftTrigger2, Button::South] {
+        let code = button.to_nec().ok_or(Error::Invalid)?;
+        let mut actions = Actions::default();
+        actions.bind(1, (0, button));
+        actions.gamepad_input(0, ButtonPressed(button, code));
+        actions.gamepad_input(0, ButtonChanged(button, 1., code));
+        assert!(actions.state(1).pressed);
+        actions.end_frame();
+        actions.gamepad_input(0, ButtonReleased(button, code));
+        if button == Button::LeftTrigger2 {
+            actions.gamepad_input(0, ButtonChanged(button, 0.6, code));
+            let state = actions.state(1);
+            assert_eq!(state.value, 0.6);
+            assert!(!state.pressed && !state.released);
+            assert!(actions.ui_input(1, 2, 3, 4).transitions.is_empty());
+        }
+        actions.gamepad_input(0, ButtonChanged(button, 0., code));
+        assert!(actions.state(1).released && !actions.state(1).pressed);
+    }
+    Ok(())
+}
+
+#[test]
 fn sources_compose_and_cancel_without_sticking() {
     use Control::*;
     #[cfg(all(
@@ -215,6 +266,61 @@ fn capture_rejects_a_lost_edit_before_canonicalizing_the_anchor() -> anyhow::Res
     scene.transform_mut(root)?.position.x = 0.;
     let doc = Prefab::capture(&scene, None)?;
     assert_eq!(doc.nodes[0].anchor.map(|p| p.0), Some([1e30, 2., 0.]));
+    Ok(())
+}
+
+#[test]
+fn anchor_change_alone_does_not_prove_the_edit_survived() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    scene.origin = [2_f64.powi(60), 0., 0.];
+    let id = scene.spawn_at_world("root", [0.; 3]).id();
+    let mut doc = Prefab::capture(&scene, None)?;
+    for edit in [1., 255., 257.] {
+        scene.transform_mut(id)?.position.x = edit;
+        assert!(matches!(Prefab::capture(&scene, None), Err(Error::Invalid)));
+        doc.nodes[0].local.position.x = edit;
+        assert_eq!(doc.encode(), Err(Error::Invalid));
+        assert!(matches!(
+            doc.instantiate(&mut scene, None),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(scene.len(), 1);
+    }
+    scene.transform_mut(id)?.position.x = 256.;
+    assert_eq!(
+        Prefab::capture(&scene, None)?.nodes[0].local.position.x,
+        256.
+    );
+    Ok(())
+}
+
+#[test]
+fn unrelated_anchors_do_not_change_hierarchy_intersections() -> anyhow::Result<()> {
+    let mut scene = Scene::new();
+    let root = scene.add("rig").at(2_f32.powi(60), 0., 0.).id();
+    let actor = scene.child(root, "actor")?.at(1., 0., 0.).id();
+    let volume = Trigger {
+        half: Vec3::splat(0.5),
+        interactive: true,
+    };
+    scene.child(root, "outside")?.at(2., 0., 0.).with(volume);
+    let target = scene
+        .child(root, "near")?
+        .at(1.25, 0., 0.)
+        .with(volume)
+        .id();
+    let mut sensor = Sensor::new(actor);
+    let mut events = Events::default();
+    scene.update_world();
+    sensor.update(&scene, false, &mut events);
+    assert_eq!(events.pending, [GameplayEvent::Enter { actor, target }]);
+    events.pending.clear();
+    scene.spawn_at_world("unrelated", [0.; 3]);
+    scene.update_world();
+    sensor.update(&scene, false, &mut events);
+    assert!(events.pending.is_empty());
+    assert_eq!(sensor.inside, [target]);
+    assert_eq!(sensor.focus, Some(target));
     Ok(())
 }
 
@@ -560,6 +666,16 @@ fn steering_rejects_waypoints_that_round_into_other_cells() -> anyhow::Result<()
         next: 1,
     };
     assert_eq!(route.steer(&grid, start, 2.), Steering::Blocked);
+    for x in [-1e-20, -f32::from_bits(1)] {
+        let point = Vec2::new(x, 0.5);
+        assert_eq!(grid.cell(point), Some([0, 0]));
+        assert_eq!(grid.offset_cell_scalar(point), [0, 0]);
+        assert_eq!(route.steer(&grid, point, 2.), Steering::Blocked);
+    }
+    assert_eq!(grid.cell(Vec2::ZERO), Some([1, 0]));
+    grid.origin = Vec2::new(1e-20, -1.);
+    assert_eq!(grid.cell(Vec2::new(1., -1e-20)), Some([0, 0]));
+    assert_eq!(grid.cell(Vec2::new(1., 0.)), None);
     Ok(())
 }
 
@@ -745,6 +861,35 @@ fn focus_replay_is_not_a_keyboard_gesture() {
     assert_eq!(update(&mut ui, &actions), Some(7));
     actions.keyboard_input(Code(Enter), Released, false, false);
     assert!(actions.state(4).released);
+}
+
+#[test]
+fn fresh_keyboard_accept_survives_reset_and_uncaptured_releases() {
+    let mut ui = Ui::default();
+    let mut actions = Actions::default();
+    actions.bind(1, Control::Mouse(0)).bind(4, Control::Key(1));
+    let update = |ui: &mut Ui<i32>, actions: &Actions<i32>| {
+        ui.update([0., 0.], actions.ui_input(1, 2, 3, 4), button("A", 7))
+    };
+    actions.cursor = Some(Vec2::ONE);
+    actions.feed(Control::Mouse(0), 1.);
+    assert_eq!(update(&mut ui, &actions), None);
+    actions.cancel();
+    actions.feed(Control::Key(1), 1.);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+    assert_eq!(ui.capture, None);
+    actions.feed(Control::Key(1), 0.);
+    actions.feed(Control::Mouse(0), 1.);
+    actions.end_frame();
+    actions.feed(Control::Mouse(0), 0.);
+    actions.feed(Control::Key(1), 1.);
+    assert_eq!(update(&mut ui, &actions), Some(7));
+    let input = UiInput {
+        released: true,
+        accept: true,
+        ..Default::default()
+    };
+    assert_eq!(ui.update([0., 0.], input, button("A", 7)), Some(7));
 }
 
 #[test]

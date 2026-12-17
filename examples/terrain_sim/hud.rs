@@ -1,18 +1,15 @@
-//! System Shock 2 style terrain survey overlay for `examples/terrain.rs`, built
+//! Terrain survey overlay for `examples/terrain.rs`, built
 //! from `vela::ui` elements: a survey MFD (top left), a telemetry MFD with the
 //! frame-time trace (top right), a per-pass timing MFD below it and a clickable
 //! control dock (bottom left). Dock clicks and keys share one command path.
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::TerrainDemo;
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::{self, Write};
+use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
 use vela::{
-    hud::Hud,
     input::Actions,
     lighting::{OcclusionStats, PassTimings},
-    ui::{Element, Point, Rect, Ui, UiInput, button, column, row, text},
+    ui::{Element, Point, Ui, button, column, row, text},
     view::ViewStats,
     winit::{event::MouseButton, keyboard::KeyCode},
 };
@@ -63,8 +60,8 @@ impl Default for Overlay {
             .bind(Pointer::Accept, KeyCode::Enter);
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(32)),
             passes: std::array::from_fn(|_| String::with_capacity(12)),
             command: None,
@@ -142,25 +139,6 @@ pub fn millis(out: &mut String, ms: Option<f64>) -> fmt::Result {
         Some(ms) => write!(out, "{ms:5.2}"),
         None => out.write_str("   --"),
     }
-}
-
-/// Toggle state as button ink: lit when on, dim when off.
-pub fn lit(on: bool) -> vela::ui::Color {
-    if on { ss2::LIT } else { ss2::DIM }
-}
-
-/// Paint a passive panel and frame it with the SS2 bevel.
-pub fn panel(
-    hud: &mut Hud,
-    ui: &mut Ui<Command>,
-    at: Point,
-    root: Element<'_, Command>,
-    px: f32,
-) -> Rect {
-    ui.show(hud, at, UiInput::default(), root);
-    let rect = bounds(at, root.size);
-    ss2::bevel(hud, rect, px);
-    rect
 }
 
 impl TerrainDemo {
@@ -251,18 +229,18 @@ impl TerrainDemo {
         let total_reading = total;
         let ratio = r.stats.triangles as f32 / r.triangles.max(1) as f32;
         let tri_bar =
-            segments::<Command, 18>(ratio, [168. * k, 4. * k], 2. * k, ss2::INK, ss2::OFF);
+            segments::<Command, 18>(ratio, [168. * k, 4. * k], 2. * k, chrome::INK, chrome::OFF);
         let clu_bar = segments::<Command, 18>(
             r.stats.clusters_visible as f32 / r.stats.clusters.max(1) as f32,
             [168. * k, 4. * k],
             2. * k,
-            ss2::BLUE,
-            ss2::OFF,
+            chrome::BLUE,
+            chrome::OFF,
         );
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(44. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(44. * k),
+                chrome::value(reading, k),
             ]
         };
         let row_mode = line("MODE", mode);
@@ -275,17 +253,17 @@ impl TerrainDemo {
         let row_skip = line("SKIP", skip);
         let total_row = line("TOTAL", total_reading);
         let header = [
-            text("TERRAIN").scale(2. * k).color(ss2::LIT),
-            ss2::label(if paused { "HOLD" } else { "LIVE" }, k).color(if paused {
-                ss2::AMBER
+            text("TERRAIN").scale(2. * k).color(chrome::LIT),
+            chrome::label(if paused { "HOLD" } else { "LIVE" }, k).color(if paused {
+                chrome::AMBER
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
         ];
         let survey = [
             row(&header).gap(12. * k),
-            ss2::label("ALPINE RANGE / 1600 M", k),
-            ss2::divider(168. * k, px),
+            chrome::label("ALPINE RANGE / 1600 M", k),
+            chrome::divider(168. * k, px),
             row(&row_mode),
             row(&row_tris),
             row(&tri_bar).gap(2. * k),
@@ -293,7 +271,7 @@ impl TerrainDemo {
             row(&clu_bar).gap(2. * k),
             row(&row_range),
             row(&row_simd),
-            ss2::divider(168. * k, px),
+            chrome::divider(168. * k, px),
             row(&row_occl),
             row(&row_dag),
             row(&row_skip),
@@ -301,9 +279,9 @@ impl TerrainDemo {
         let survey = column(&survey)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(survey.size, l.screen, Corner::TopLeft, l.margin);
-        panel(&mut self.hud, &mut o.panels, at, survey, px);
+        chrome::panel(&mut self.hud, &mut o.panels, at, survey, px);
 
         // Telemetry MFD: frame pacing and the drawn triangle count.
         let cells = spark::<Command, 120>(
@@ -312,39 +290,39 @@ impl TerrainDemo {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
                 alarm: FRAME_BUDGET_MS as f32,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let header = [
-            ss2::label("FPS", k),
-            text(fps).scale(3. * k).color(ss2::LIT),
+            chrome::label("FPS", k),
+            text(fps).scale(3. * k).color(chrome::LIT),
         ];
         let over = r.timings.total_ms().is_some_and(|ms| ms > FRAME_BUDGET_MS);
         let total_meter = segments::<Command, 20>(
             r.timings.total_ms().unwrap_or(0.) as f32 / FRAME_BUDGET_MS as f32,
             [240. * k, 4. * k],
             2. * k,
-            if over { ss2::AMBER } else { ss2::INK },
-            ss2::OFF,
+            if over { chrome::AMBER } else { chrome::INK },
+            chrome::OFF,
         );
         let body = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(frame, k),
-            ss2::value(gpu, k).color(if over { ss2::AMBER } else { ss2::INK }),
+            chrome::value(frame, k),
+            chrome::value(gpu, k).color(if over { chrome::AMBER } else { chrome::INK }),
             row(&total_meter).gap(2. * k),
-            ss2::value(cpu, k),
+            chrome::value(cpu, k),
             row(&total_row),
         ];
         let telemetry = column(&body)
             .gap(6. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(telemetry.size, l.screen, Corner::TopRight, l.margin);
-        let telemetry = panel(&mut self.hud, &mut o.panels, at, telemetry, px);
+        let telemetry = chrome::panel(&mut self.hud, &mut o.panels, at, telemetry, px);
 
         // Pass MFD: GPU milliseconds per stage, then the total meter.
         let meters: [[Element<'_, Command>; 10]; 8] = std::array::from_fn(|i| {
@@ -358,22 +336,26 @@ impl TerrainDemo {
                 (ms / budget) as f32,
                 [80. * k, 4. * k],
                 2. * k,
-                if ms > budget { ss2::AMBER } else { ss2::INK },
-                ss2::OFF,
+                if ms > budget {
+                    chrome::AMBER
+                } else {
+                    chrome::INK
+                },
+                chrome::OFF,
             )
         });
         let cells: [[Element<'_, Command>; 3]; 8] = std::array::from_fn(|i| {
             [
-                ss2::label(PASSES[i], k).width(40. * k),
-                ss2::value(&o.passes[i], k).width(48. * k),
+                chrome::label(PASSES[i], k).width(40. * k),
+                chrome::value(&o.passes[i], k).width(48. * k),
                 row(&meters[i]).gap(2. * k),
             ]
         });
         let passes: [Element<'_, Command>; 8] =
             std::array::from_fn(|i| row(&cells[i]).gap(4. * k).height(8. * k));
         let header = [
-            ss2::label("PASS", k).width(88. * k),
-            ss2::label("GPU MS", k),
+            chrome::label("PASS", k).width(88. * k),
+            chrome::label("GPU MS", k),
         ];
         let [p0, p1, p2, p3, p4, p5, p6, p7] = passes;
         let body = [
@@ -386,7 +368,7 @@ impl TerrainDemo {
             p5,
             p6,
             p7,
-            ss2::divider(220. * k, px),
+            chrome::divider(220. * k, px),
             row(&row_occl),
             row(&row_dag),
             row(&row_skip),
@@ -394,9 +376,9 @@ impl TerrainDemo {
         let root = column(&body)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let [x, _] = anchor(root.size, l.screen, Corner::TopRight, l.margin);
-        panel(
+        chrome::panel(
             &mut self.hud,
             &mut o.panels,
             [x, telemetry[1] + telemetry[3] + 6. * k],
@@ -408,8 +390,8 @@ impl TerrainDemo {
         let tab = |label, command| button(label, command).scale(k).padding(5. * k);
         let hint = |key, caption| {
             [
-                chip(key, k, ss2::INK, ss2::WELL).padding(5. * k),
-                ss2::label(caption, k).padding(5. * k),
+                chip(key, k, chrome::INK, chrome::WELL).padding(5. * k),
+                chrome::label(caption, k).padding(5. * k),
             ]
         };
         let [w0, w1] = hint("WASD", "MOVE");
@@ -417,13 +399,13 @@ impl TerrainDemo {
         let [h0, h1] = hint("H", "HUD");
         let main = [
             tab(if paused { "RESUME" } else { "PAUSE" }, Command::Pause).color(if paused {
-                ss2::AMBER
+                chrome::AMBER
             } else {
-                ss2::INK
+                chrome::INK
             }),
-            tab("CLUSTERS", Command::Clusters).color(lit(clustered)),
-            tab("OCCL", Command::Occlusion).color(lit(hiz)),
-            tab("VSYNC", Command::Vsync).color(lit(vsync)),
+            tab("CLUSTERS", Command::Clusters).color(chrome::lit(clustered)),
+            tab("OCCL", Command::Occlusion).color(chrome::lit(hiz)),
+            tab("VSYNC", Command::Vsync).color(chrome::lit(vsync)),
             space(6. * k, 1.),
             w0,
             w1,
@@ -436,7 +418,7 @@ impl TerrainDemo {
         let dock = row(&main)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, l.screen, Corner::BottomLeft, l.margin);
         let input = o.actions.ui_input(
             Pointer::Click,
@@ -445,7 +427,7 @@ impl TerrainDemo {
             Pointer::Accept,
         );
         o.command = o.dock.show(&mut self.hud, at, input, dock).or(o.command);
-        ss2::bevel(&mut self.hud, bounds(at, dock.size), px);
+        chrome::bevel(&mut self.hud, bounds(at, dock.size), px);
         o.actions.end_frame();
         Ok(())
     }

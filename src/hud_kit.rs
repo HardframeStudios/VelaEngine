@@ -14,10 +14,7 @@
 //! panels.show(hud, at, UiInput::default(), root);
 //! hud_kit::brackets(hud, hud_kit::bounds(at, root.size), 10., 2., ACCENT);
 //! ```
-use vela::{
-    diagnostics::FrameTimes,
-    ui::{Color, Element, Painter, Point, Rect, column, text},
-};
+use crate::ui::{Color, Element, Painter, Point, Rect, column, text};
 
 /// Fully transparent; useful as a meter track that should not draw.
 pub const CLEAR: Color = [0; 4];
@@ -109,6 +106,7 @@ pub fn chip<M>(label: &str, scale: f32, ink: Color, background: Color) -> Elemen
 }
 
 /// Visual style for [`spark`].
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, Debug)]
 pub struct Spark {
     pub size: Point,
@@ -123,8 +121,9 @@ pub struct Spark {
 
 /// Bar-chart cells for the engine's frame-time ring, oldest on the left.
 /// Each cell is headroom over bar; wrap with [`bars`] for the row children.
+#[cfg(feature = "diagnostics")]
 pub fn spark<M, const N: usize>(
-    frames: &FrameTimes<N>,
+    frames: &crate::diagnostics::FrameTimes<N>,
     style: Spark,
 ) -> [[Element<'static, M>; 2]; N] {
     let Spark {
@@ -153,7 +152,7 @@ pub fn spark<M, const N: usize>(
     })
 }
 
-/// Turn [`spark`] cells into columns for `row(&bars(&cells)).gap(0.)`.
+/// Turn bar chart cells into columns for `row(&bars(&cells)).gap(0.)`.
 pub fn bars<'a, M, const N: usize>(
     cells: &'a [[Element<'static, M>; 2]; N],
 ) -> [Element<'a, M>; N] {
@@ -219,12 +218,12 @@ pub fn text_width(label: &str, scale: f32) -> f32 {
 }
 
 /// Colors are linear (the HUD targets sRGB surfaces), hence the low values.
-/// System Shock 2 inspired minimal palette and chrome shared by every example:
+/// Minimal palette and chrome shared by every example:
 /// dark translucent MFD glass, thin bevelled teal frames, phosphor text,
 /// terse uppercase labels, red/blue segmented bars and amber alerts.
-pub mod ss2 {
-    use super::{Color, Element, Painter, Rect, fill, text};
-    use vela::ui::{Theme, Ui};
+pub mod chrome {
+    use super::{Color, Element, Painter, Point, Rect, bounds, fill, text};
+    use crate::ui::{Theme, Ui, UiInput};
 
     /// Panel glass behind every readout.
     pub const GLASS: Color = [0, 2, 3, 208];
@@ -267,12 +266,30 @@ pub mod ss2 {
     }
 
     /// One-pixel bevelled frame drawn around `rect` (light top/left, dark
-    /// bottom/right) like SS2's MFD chrome. `px` is the line width.
+    /// bottom/right). `px` is the line width.
     pub fn bevel(p: &mut impl Painter, [x, y, w, h]: Rect, px: f32) {
         p.rect([x, y, w, px], EDGE);
         p.rect([x, y, px, h], EDGE);
         p.rect([x, y + h - px, w, px], SHADOW);
         p.rect([x + w - px, y, px, h], SHADOW);
+    }
+
+    /// Paint a passive panel and return its framed bounds.
+    pub fn panel<M: Copy + Eq>(
+        painter: &mut impl Painter,
+        ui: &mut Ui<M>,
+        at: Point,
+        root: Element<'_, M>,
+        px: f32,
+    ) -> Rect {
+        ui.show(painter, at, UiInput::default(), root);
+        let rect = bounds(at, root.size);
+        bevel(painter, rect, px);
+        rect
+    }
+
+    pub fn lit(on: bool) -> Color {
+        if on { LIT } else { DIM }
     }
 
     /// Small uppercase caption, e.g. `label("HLTH", s)`.

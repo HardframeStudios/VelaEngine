@@ -37,7 +37,13 @@ impl WorldPos {
         let previous = self.relative_to(origin);
         let resolved = self.with_local(local, origin);
         if !resolved.relative_to(origin).is_finite()
-            || (0..3).any(|i| local[i] != previous[i] && resolved.0[i] == self.0[i])
+            || (0..3).any(|i| {
+                // Undo the edit against the original baseline, not the scene
+                // origin: a legitimate sub-f32 remainder can now be visible.
+                let baseline = self.0[i] - f64::from(previous[i]);
+                local[i] != previous[i]
+                    && (resolved.0[i] == self.0[i] || (resolved.0[i] - baseline) as f32 != local[i])
+            })
         {
             return Err(Error::Invalid);
         }

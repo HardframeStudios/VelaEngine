@@ -9,8 +9,6 @@
 mod cosmos;
 mod horizon;
 mod hud;
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 #[path = "../afterlight/orbit.rs"]
 mod orbit;
 #[path = "../afterlight/orbit_input.rs"]

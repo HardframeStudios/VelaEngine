@@ -1,24 +1,24 @@
-//! System Shock 2 style swarm survey overlay for `examples/swarm/main.rs`, built
+//! Swarm survey overlay for `examples/swarm/main.rs`, built
 //! from `vela::ui` elements: a species MFD (top left), a telemetry MFD with the
 //! frame-time trace (top right), a specimen MFD below it, a clickable control
 //! dock (bottom left) and a shortcut strip (bottom right).
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::{
     Key, Options,
     colony::{COLORS, Colony, NAMES, mind::Mind},
     planet,
 };
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, fill, segments, space, spark, ss2};
 use std::{
     fmt::{self, Write},
     time::Duration,
 };
+use vela::hud_kit::{
+    Corner, Spark, anchor, bars, bounds, chip, chrome, fill, segments, space, spark,
+};
 use vela::{
     diagnostics::FrameTimes,
     hud::Hud,
-    ui::{Element, Point, Rect, Ui, UiInput, button, column, row, text},
+    ui::{Element, Point, Ui, UiInput, button, column, row, text},
 };
 
 /// Pointer and menu actions fed from window events in HUD space.
@@ -34,8 +34,8 @@ pub struct Mfd {
 impl Default for Mfd {
     fn default() -> Self {
         Self {
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             frames: FrameTimes::default(),
             slots: Slots::new(),
             command: None,
@@ -143,19 +143,6 @@ pub struct Frame<'a> {
     pub dt: Duration,
 }
 
-/// Paint a passive panel and frame it with the SS2 bevel.
-pub fn panel(hud: &mut Hud, ui: &mut Ui<Key>, at: Point, root: Element<'_, Key>, px: f32) -> Rect {
-    ui.show(hud, at, UiInput::default(), root);
-    let rect = bounds(at, root.size);
-    ss2::bevel(hud, rect, px);
-    rect
-}
-
-/// Toggle state as button ink: lit when on, dim when off.
-pub fn lit(on: bool) -> vela::ui::Color {
-    if on { ss2::LIT } else { ss2::DIM }
-}
-
 impl Mfd {
     /// Lay out the whole overlay for this frame.
     pub fn draw(&mut self, hud: &mut Hud, f: &Frame<'_>, input: UiInput) -> fmt::Result {
@@ -210,43 +197,45 @@ impl Mfd {
                 [160. * k, 3. * k],
                 2. * k,
                 COLORS[i],
-                ss2::OFF,
+                chrome::OFF,
             )
         });
         let rows: [[Element<'_, Key>; 3]; 6] = std::array::from_fn(|i| {
             [
                 fill(6. * k, 8. * k, COLORS[i]),
-                ss2::label(NAMES[i], k)
+                chrome::label(NAMES[i], k)
                     .width(48. * k)
                     .color(if selected_kind == Some(i) {
-                        ss2::LIT
+                        chrome::LIT
                     } else {
-                        ss2::INK
+                        chrome::INK
                     }),
-                ss2::value(&self.slots.counts[i], k),
+                chrome::value(&self.slots.counts[i], k),
             ]
         });
         let species_rows: [[Element<'_, Key>; 2]; 6] =
             std::array::from_fn(|i| [row(&rows[i]).gap(4. * k), row(&species_bars[i]).gap(2. * k)]);
         let species: [Element<'_, Key>; 6] =
             std::array::from_fn(|i| column(&species_rows[i]).gap(3. * k));
-        let header =
-            [
-                text("ELYTRA").scale(2. * k).color(ss2::LIT),
-                ss2::label(if colony.paused { "HOLD" } else { "LIVE" }, k)
-                    .color(if colony.paused { ss2::AMBER } else { ss2::DIM }),
-            ];
+        let header = [
+            text("ELYTRA").scale(2. * k).color(chrome::LIT),
+            chrome::label(if colony.paused { "HOLD" } else { "LIVE" }, k).color(if colony.paused {
+                chrome::AMBER
+            } else {
+                chrome::DIM
+            }),
+        ];
         let agents_row = [
-            ss2::label("AGENTS", k).width(56. * k),
-            text(&self.slots.agents).scale(2.5 * k).color(ss2::LIT),
+            chrome::label("AGENTS", k).width(56. * k),
+            text(&self.slots.agents).scale(2.5 * k).color(chrome::LIT),
         ];
         let [sp0, sp1, sp2, sp3, sp4, sp5] = species;
         let survey = [
             row(&header).gap(12. * k),
-            ss2::label("PLANETARY SWARM", k),
-            ss2::divider(168. * k, px),
+            chrome::label("PLANETARY SWARM", k),
+            chrome::divider(168. * k, px),
             row(&agents_row).gap(0.),
-            ss2::label("SPECIES", k),
+            chrome::label("SPECIES", k),
             sp0,
             sp1,
             sp2,
@@ -257,9 +246,9 @@ impl Mfd {
         let survey = column(&survey)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(survey.size, l.screen, Corner::TopLeft, l.margin);
-        panel(hud, &mut self.panels, at, survey, px);
+        chrome::panel(hud, &mut self.panels, at, survey, px);
 
         // Telemetry MFD: frame pacing, camera scale and delivered pollen.
         let cells = spark::<Key, 90>(
@@ -268,20 +257,20 @@ impl Mfd {
                 size: [200. * k, 24. * k],
                 ceiling: 33.3,
                 alarm: 16.7,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let header = [
-            ss2::label("FPS", k),
-            text(&self.slots.fps).scale(3. * k).color(ss2::LIT),
+            chrome::label("FPS", k),
+            text(&self.slots.fps).scale(3. * k).color(chrome::LIT),
         ];
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(44. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(44. * k),
+                chrome::value(reading, k),
             ]
         };
         let [r_zoom, r_drawn, r_hauls] = [
@@ -290,16 +279,16 @@ impl Mfd {
             line("HAULS", &self.slots.hauls),
         ];
         let rate_tint = if colony.rate < 1. {
-            ss2::AMBER
+            chrome::AMBER
         } else {
-            ss2::DIM
+            chrome::DIM
         };
         let telemetry = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(&self.slots.frame, k),
-            ss2::value(&self.slots.ai, k),
-            ss2::label(&self.slots.rate, k).color(rate_tint),
+            chrome::value(&self.slots.frame, k),
+            chrome::value(&self.slots.ai, k),
+            chrome::label(&self.slots.rate, k).color(rate_tint),
             row(&r_zoom),
             row(&r_drawn),
             row(&r_hauls),
@@ -307,22 +296,22 @@ impl Mfd {
         let telemetry = column(&telemetry)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(telemetry.size, l.screen, Corner::TopRight, l.margin);
-        let telemetry = panel(hud, &mut self.panels, at, telemetry, px);
+        let telemetry = chrome::panel(hud, &mut self.panels, at, telemetry, px);
 
         // Specimen MFD: the tracked beetle's mind and energy reserve.
-        let tint = selected_kind.map_or(ss2::DIM, |kind| COLORS[kind]);
+        let tint = selected_kind.map_or(chrome::DIM, |kind| COLORS[kind]);
         let specimen_head = [
-            ss2::label("SPECIMEN", k),
+            chrome::label("SPECIMEN", k),
             text(&self.slots.species).scale(2. * k).color(tint),
         ];
         let energy_bar = segments::<Key, 18>(
             f.selection.map_or(0., |(_, mind)| mind.energy),
             [168. * k, 4. * k],
             2. * k,
-            selected_kind.map_or(ss2::OFF, |kind| COLORS[kind]),
-            ss2::OFF,
+            selected_kind.map_or(chrome::OFF, |kind| COLORS[kind]),
+            chrome::OFF,
         );
         let [r_act, r_energy, r_tasks, r_choice] = [
             line("ACT", &self.slots.activity),
@@ -332,7 +321,7 @@ impl Mfd {
         ];
         let specimen = [
             row(&specimen_head).gap(8. * k),
-            ss2::divider(168. * k, px),
+            chrome::divider(168. * k, px),
             row(&r_act),
             row(&r_energy),
             row(&energy_bar).gap(2. * k),
@@ -342,9 +331,9 @@ impl Mfd {
         let specimen = column(&specimen)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let [x, _] = anchor(specimen.size, l.screen, Corner::TopRight, l.margin);
-        panel(
+        chrome::panel(
             hud,
             &mut self.panels,
             [x, telemetry[1] + telemetry[3] + 6. * k],
@@ -355,30 +344,36 @@ impl Mfd {
         // Control dock: the same commands as Space, F, Tab, RMB and R.
         let tab = |label, command| button(label, command).scale(k).padding(5. * k);
         let dock_items = [
-            tab(if colony.paused { "RESUME" } else { "HOLD" }, Key::Pause)
-                .color(if colony.paused { ss2::AMBER } else { ss2::INK }),
+            tab(if colony.paused { "RESUME" } else { "HOLD" }, Key::Pause).color(
+                if colony.paused {
+                    chrome::AMBER
+                } else {
+                    chrome::INK
+                },
+            ),
             tab(if f.opts.follow { "ORBIT" } else { "TRACK" }, Key::Follow)
-                .color(lit(f.opts.follow)),
+                .color(chrome::lit(f.opts.follow)),
             tab("SPECIES", Key::Species),
-            tab(if lure_empty { "LURE" } else { "CLEAR" }, Key::Beacon).color(lit(!lure_empty)),
+            tab(if lure_empty { "LURE" } else { "CLEAR" }, Key::Beacon)
+                .color(chrome::lit(!lure_empty)),
             tab("RESET", Key::Reset),
             space(4. * k, 1.),
-            ss2::label("H", k).padding(5. * k),
-            ss2::label("HUD", k).padding(5. * k),
+            chrome::label("H", k).padding(5. * k),
+            chrome::label("HUD", k).padding(5. * k),
         ];
         let dock = row(&dock_items)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let dock_at = anchor(dock.size, l.screen, Corner::BottomLeft, l.margin);
         self.command = self.dock.show(hud, dock_at, input, dock).or(self.command);
-        ss2::bevel(hud, bounds(dock_at, dock.size), px);
+        chrome::bevel(hud, bounds(dock_at, dock.size), px);
 
         // Shortcut strip, stacked above the dock when there is no room beside it.
         let hint = |key, caption| {
             [
-                chip(key, k, ss2::INK, ss2::WELL).padding(4. * k),
-                ss2::label(caption, k).padding(4. * k),
+                chip(key, k, chrome::INK, chrome::WELL).padding(4. * k),
+                chrome::label(caption, k).padding(4. * k),
             ]
         };
         let [[a0, a1], [b0, b1], [c0, c1], [d0, d1], [e0, e1]] = [
@@ -392,7 +387,7 @@ impl Mfd {
         let keys = row(&keys)
             .gap(5. * k)
             .padding(5. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let keys_at = if dock.size[0] + keys.size[0] + 3. * l.margin <= l.screen[0] {
             Some(anchor(keys.size, l.screen, Corner::BottomRight, l.margin))
         } else {
@@ -401,7 +396,7 @@ impl Mfd {
         };
         if let Some(at) = keys_at {
             self.panels.show(hud, at, UiInput::default(), keys);
-            ss2::bevel(hud, bounds(at, keys.size), px);
+            chrome::bevel(hud, bounds(at, keys.size), px);
         }
         Ok(())
     }

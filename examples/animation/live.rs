@@ -1,7 +1,5 @@
 mod atlas;
 mod hud;
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 mod moon;
 mod runner;
 use super::{readback, report};

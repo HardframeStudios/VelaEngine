@@ -1,19 +1,17 @@
-//! System Shock 2 style atmospheric survey overlay for `examples/volumetrics.rs`,
+//! Atmospheric survey overlay for `examples/volumetrics.rs`,
 //! built from `vela::ui` elements: a sanctuary MFD (top left), a telemetry MFD
 //! with the frame-time trace (top right), a per-pass timing MFD below it and a
 //! clickable control dock (bottom left). Clicks and keys share one command path.
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use crate::scene::{PRESET_COUNT, PRESETS};
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::{self, Write};
+use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
 use vela::{
     diagnostics::FrameTimes,
     hud::Hud,
     input::Actions,
     lighting::PassTimings,
-    ui::{Element, Point, Rect, Ui, UiInput, button, column, row, text},
+    ui::{Element, Point, Ui, button, column, row, text},
     winit::{event::MouseButton, keyboard::KeyCode},
 };
 
@@ -67,8 +65,8 @@ impl Default for Overlay {
             .bind(Pointer::Accept, KeyCode::Enter);
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(32)),
             passes: std::array::from_fn(|_| String::with_capacity(12)),
             command: None,
@@ -138,25 +136,6 @@ pub fn millis(out: &mut String, ms: Option<f64>) -> fmt::Result {
         Some(ms) => write!(out, "{ms:5.2}"),
         None => out.write_str("   --"),
     }
-}
-
-/// Toggle state as button ink: lit when on, dim when off.
-pub fn lit(on: bool) -> vela::ui::Color {
-    if on { ss2::LIT } else { ss2::DIM }
-}
-
-/// Paint a passive panel and frame it with the SS2 bevel.
-pub fn panel(
-    hud: &mut Hud,
-    ui: &mut Ui<Command>,
-    at: Point,
-    root: Element<'_, Command>,
-    px: f32,
-) -> Rect {
-    ui.show(hud, at, UiInput::default(), root);
-    let rect = bounds(at, root.size);
-    ss2::bevel(hud, rect, px);
-    rect
 }
 
 impl Overlay {
@@ -231,8 +210,8 @@ impl Overlay {
         // Sanctuary MFD: preset, post stack, Mie diameter and debug view.
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(44. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(44. * k),
+                chrome::value(reading, k),
             ]
         };
         let row_preset = line("PRESET", preset_id);
@@ -241,27 +220,27 @@ impl Overlay {
         let row_mie = line("MIE", droplet);
         let row_fog = line("LFV", fog);
         let header = [
-            text("SANCTUARY").scale(2. * k).color(ss2::LIT),
-            ss2::label(if f.paused { "HOLD" } else { "LIVE" }, k).color(if f.paused {
-                ss2::AMBER
+            text("SANCTUARY").scale(2. * k).color(chrome::LIT),
+            chrome::label(if f.paused { "HOLD" } else { "LIVE" }, k).color(if f.paused {
+                chrome::AMBER
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
         ];
         let droplet_bar = segments::<Command, 18>(
             (f.droplet_um - 1.5) / (50. - 1.5),
             [240. * k, 4. * k],
             2. * k,
-            ss2::BLUE,
-            ss2::OFF,
+            chrome::BLUE,
+            chrome::OFF,
         );
         let survey = [
             row(&header).gap(12. * k),
-            ss2::label("TEMPLE CANYON / VOLUMETRICS", k),
-            ss2::divider(240. * k, px),
+            chrome::label("TEMPLE CANYON / VOLUMETRICS", k),
+            chrome::divider(240. * k, px),
             row(&row_preset),
-            ss2::value(preset_name, k),
-            ss2::divider(240. * k, px),
+            chrome::value(preset_name, k),
+            chrome::divider(240. * k, px),
             row(&row_post),
             row(&row_view),
             row(&row_mie),
@@ -271,9 +250,9 @@ impl Overlay {
         let survey = column(&survey)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(survey.size, l.screen, Corner::TopLeft, l.margin);
-        panel(hud, &mut self.panels, at, survey, px);
+        chrome::panel(hud, &mut self.panels, at, survey, px);
 
         // Telemetry MFD: frame pacing, CPU/GPU and SIMD.
         let cells = spark::<Command, 120>(
@@ -282,34 +261,34 @@ impl Overlay {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
                 alarm: FRAME_BUDGET_MS as f32,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let header = [
-            ss2::label("FPS", k),
-            text(fps).scale(3. * k).color(ss2::LIT),
+            chrome::label("FPS", k),
+            text(fps).scale(3. * k).color(chrome::LIT),
         ];
         let over = f.timings.total_ms().is_some_and(|ms| ms > FRAME_BUDGET_MS);
         let body = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(frame, k),
-            ss2::value(cpu, k),
-            ss2::value(gpu, k).color(if over { ss2::AMBER } else { ss2::INK }),
-            ss2::value(simd, k),
-            ss2::value(motion, k),
-            ss2::value(timing, k),
-            ss2::label(screen, k),
+            chrome::value(frame, k),
+            chrome::value(cpu, k),
+            chrome::value(gpu, k).color(if over { chrome::AMBER } else { chrome::INK }),
+            chrome::value(simd, k),
+            chrome::value(motion, k),
+            chrome::value(timing, k),
+            chrome::label(screen, k),
         ];
         let telemetry = column(&body)
             .gap(6. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(telemetry.size, l.screen, Corner::TopRight, l.margin);
-        let telemetry = panel(hud, &mut self.panels, at, telemetry, px);
+        let telemetry = chrome::panel(hud, &mut self.panels, at, telemetry, px);
 
         // Pass MFD: GPU milliseconds per stage, then the total meter.
         let meters: [[Element<'_, Command>; 10]; 8] = std::array::from_fn(|i| {
@@ -323,31 +302,35 @@ impl Overlay {
                 (ms / budget) as f32,
                 [80. * k, 4. * k],
                 2. * k,
-                if ms > budget { ss2::AMBER } else { ss2::INK },
-                ss2::OFF,
+                if ms > budget {
+                    chrome::AMBER
+                } else {
+                    chrome::INK
+                },
+                chrome::OFF,
             )
         });
         let cells: [[Element<'_, Command>; 3]; 8] = std::array::from_fn(|i| {
             [
-                ss2::label(PASSES[i], k).width(40. * k),
-                ss2::value(&self.passes[i], k).width(48. * k),
+                chrome::label(PASSES[i], k).width(40. * k),
+                chrome::value(&self.passes[i], k).width(48. * k),
                 row(&meters[i]).gap(2. * k),
             ]
         });
         let passes: [Element<'_, Command>; 8] =
             std::array::from_fn(|i| row(&cells[i]).gap(4. * k).height(8. * k));
         let header = [
-            ss2::label("PASS", k).width(88. * k),
-            ss2::label("GPU MS", k),
+            chrome::label("PASS", k).width(88. * k),
+            chrome::label("GPU MS", k),
         ];
         let [p0, p1, p2, p3, p4, p5, p6, p7] = passes;
         let body = [row(&header).gap(4. * k), p0, p1, p2, p3, p4, p5, p6, p7];
         let root = column(&body)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let [x, _] = anchor(root.size, l.screen, Corner::TopRight, l.margin);
-        panel(
+        chrome::panel(
             hud,
             &mut self.panels,
             [x, telemetry[1] + telemetry[3] + 6. * k],
@@ -359,24 +342,25 @@ impl Overlay {
         let tab = |label, command| button(label, command).scale(k).padding(5. * k);
         let hint = |key, caption| {
             [
-                chip(key, k, ss2::INK, ss2::WELL).padding(5. * k),
-                ss2::label(caption, k).padding(5. * k),
+                chip(key, k, chrome::INK, chrome::WELL).padding(5. * k),
+                chrome::label(caption, k).padding(5. * k),
             ]
         };
-        let presets: [Element<'_, Command>; 6] =
-            std::array::from_fn(|i| tab(PRESET_KEYS[i], Command::Preset(i)).color(lit(i == idx)));
+        let presets: [Element<'_, Command>; 6] = std::array::from_fn(|i| {
+            tab(PRESET_KEYS[i], Command::Preset(i)).color(chrome::lit(i == idx))
+        });
         let [b1, b2, b3, b4, b5, b6] = presets;
         let [w0, w1] = hint("WASD", "MOVE");
         let main = [
             tab(if f.paused { "RESUME" } else { "PAUSE" }, Command::Pause).color(if f.paused {
-                ss2::AMBER
+                chrome::AMBER
             } else {
-                ss2::INK
+                chrome::INK
             }),
-            tab("POST", Command::Post).color(lit(f.post != "Off")),
+            tab("POST", Command::Post).color(chrome::lit(f.post != "Off")),
             tab("VIEW", Command::View),
             space(6. * k, 1.),
-            ss2::label("PRESET", k).padding(5. * k),
+            chrome::label("PRESET", k).padding(5. * k),
             b1,
             b2,
             b3,
@@ -384,9 +368,9 @@ impl Overlay {
             b5,
             b6,
             space(6. * k, 1.),
-            ss2::label("MIE", k).padding(5. * k),
+            chrome::label("MIE", k).padding(5. * k),
             tab("-", Command::Droplet(-1)),
-            ss2::value(droplet, k).padding(5. * k),
+            chrome::value(droplet, k).padding(5. * k),
             tab("+", Command::Droplet(1)),
             space(6. * k, 1.),
             w0,
@@ -395,10 +379,10 @@ impl Overlay {
         let dock = row(&main)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, l.screen, Corner::BottomLeft, l.margin);
         self.command = self.dock.show(hud, at, input, dock).or(self.command);
-        ss2::bevel(hud, bounds(at, dock.size), px);
+        chrome::bevel(hud, bounds(at, dock.size), px);
         self.actions.end_frame();
         Ok(())
     }

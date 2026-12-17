@@ -58,7 +58,7 @@ impl Default for Controls {
             .bind(Pointer::Previous, KeyCode::PageUp)
             .bind(Pointer::Next, KeyCode::PageDown)
             .bind(Pointer::Accept, KeyCode::Enter);
-        let themed = crate::hud::hud_kit::ss2::ui::<Action>;
+        let themed = vela::hud_kit::chrome::ui::<Action>;
         Self {
             pointer: None,
             drag: None,

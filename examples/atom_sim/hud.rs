@@ -1,12 +1,10 @@
-//! System Shock 2 style instrument overlay for `examples/atom.rs`, built from
+//! Instrument overlay for `examples/atom.rs`, built from
 //! `vela::ui` elements: a specimen MFD (top left), a telemetry MFD with the
 //! frame-time trace (top right) and a clickable control dock (bottom left).
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::{AtomDemo, lattice::STEP_PS};
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::Write;
+use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
 use vela::{
     input::Actions,
     ui::{Element, Ui, UiInput, button, column, row, text},
@@ -50,8 +48,8 @@ impl Default for Overlay {
             .bind(Pointer::Accept, vela::winit::keyboard::KeyCode::Enter);
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(48)),
             command: None,
         }
@@ -136,8 +134,12 @@ impl AtomDemo {
             reduced / 0.7,
             [168. * k, 4. * k],
             2. * k,
-            if reduced > 0.7 { ss2::RED } else { ss2::INK },
-            ss2::OFF,
+            if reduced > 0.7 {
+                chrome::RED
+            } else {
+                chrome::INK
+            },
+            chrome::OFF,
         );
         match self.gpu_ms {
             Some(ms) => write!(
@@ -164,17 +166,17 @@ impl AtomDemo {
         ];
         let [r0, r1, r2, r3, r4] = &rows;
         let title = [
-            text(head).scale(2. * k).color(ss2::LIT),
-            ss2::label(if self.paused { "HOLD" } else { "LIVE" }, k).color(if self.paused {
-                ss2::AMBER
+            text(head).scale(2. * k).color(chrome::LIT),
+            chrome::label(if self.paused { "HOLD" } else { "LIVE" }, k).color(if self.paused {
+                chrome::AMBER
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
         ];
         let specimen = [
             row(&title).gap(12. * k),
-            ss2::label(sub, k),
-            ss2::divider(168. * k, px),
+            chrome::label(sub, k),
+            chrome::divider(168. * k, px),
             row(r0),
             row(&heat).gap(2. * k),
             row(r1),
@@ -185,10 +187,10 @@ impl AtomDemo {
         let specimen = column(&specimen)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(specimen.size, screen, Corner::TopLeft, margin);
         o.panels.show(hud, at, UiInput::default(), specimen);
-        ss2::bevel(hud, bounds(at, specimen.size), px);
+        chrome::bevel(hud, bounds(at, specimen.size), px);
 
         // Telemetry MFD.
         let cells = spark::<Command, 120>(
@@ -197,30 +199,30 @@ impl AtomDemo {
                 size: [240. * k, 26. * k],
                 ceiling: 33.3,
                 alarm: 16.7,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let rate = [
-            ss2::label("FPS", k),
-            text(fps).scale(3. * k).color(ss2::LIT),
-            ss2::label(&self.present_label, k),
+            chrome::label("FPS", k),
+            text(fps).scale(3. * k).color(chrome::LIT),
+            chrome::label(&self.present_label, k),
         ];
         let telemetry = [
             row(&rate).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(gpu, k),
-            ss2::label(vis, k),
+            chrome::value(gpu, k),
+            chrome::label(vis, k),
         ];
         let telemetry = column(&telemetry)
             .gap(6. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(telemetry.size, screen, Corner::TopRight, margin);
         o.panels.show(hud, at, UiInput::default(), telemetry);
-        ss2::bevel(hud, bounds(at, telemetry.size), px);
+        chrome::bevel(hud, bounds(at, telemetry.size), px);
 
         // Control dock: same commands as Space, C and 1–4.
         let presets =
@@ -243,24 +245,24 @@ impl AtomDemo {
             )
             .disabled(atoms == 1),
             space(6. * k, 1.),
-            ss2::label("ATOMS", k).padding(5. * k),
+            chrome::label("ATOMS", k).padding(5. * k),
             p1,
             p2,
             p3,
             p4,
             space(6. * k, 1.),
-            chip("ARROWS", k, ss2::INK, ss2::WELL).padding(5. * k),
-            ss2::label("VIEW", k).padding(5. * k),
-            chip("H", k, ss2::INK, ss2::WELL).padding(5. * k),
-            ss2::label("HUD", k).padding(5. * k),
+            chip("ARROWS", k, chrome::INK, chrome::WELL).padding(5. * k),
+            chrome::label("VIEW", k).padding(5. * k),
+            chip("H", k, chrome::INK, chrome::WELL).padding(5. * k),
+            chrome::label("HUD", k).padding(5. * k),
         ];
         let dock = row(&dock)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, screen, Corner::BottomLeft, margin);
         o.command = o.dock.show(hud, at, input, dock).or(o.command);
-        ss2::bevel(hud, bounds(at, dock.size), px);
+        chrome::bevel(hud, bounds(at, dock.size), px);
         o.actions.end_frame();
         Ok(())
     }
@@ -268,8 +270,8 @@ impl AtomDemo {
 
 fn line<'a>(caption: &'a str, reading: &'a str, k: f32) -> [Element<'a, Command>; 2] {
     [
-        ss2::label(caption, k).width(48. * k),
-        ss2::value(reading, k),
+        chrome::label(caption, k).width(48. * k),
+        chrome::value(reading, k),
     ]
 }
 

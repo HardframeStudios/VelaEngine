@@ -1,17 +1,14 @@
-//! System Shock 2 style EVA suit overlay for `examples/animation/live.rs`,
+//! EVA suit overlay for `examples/animation/live.rs`,
 //! built from `vela::ui` elements: a suit MFD (top left), a telemetry MFD with
 //! the frame-time trace (top right), a clickable control dock (bottom left)
 //! and a shortcut strip (bottom right). Dock tabs emit the same `KeyCode` the
 //! keyboard sends, so clicks and keys share `Chamber::key`.
-use super::{
-    Chamber,
-    hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2},
-    orbit_input,
-};
+use super::{Chamber, orbit_input};
 use std::fmt::{self, Write};
 use vela::{
+    hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark},
     input::Actions,
-    ui::{Rect, Ui, UiInput, button, column, row, text},
+    ui::{Ui, UiInput, button, column, row, text},
     winit::{
         event::{MouseButton, WindowEvent},
         event_loop::ActiveEventLoop,
@@ -49,8 +46,8 @@ impl Default for Overlay {
             .bind(Pointer::Next, KeyCode::PageDown);
         Self {
             actions,
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(40)),
             command: None,
             hover: false,
@@ -83,25 +80,6 @@ impl Input {
         }
         self.orbit.handle(demo, events, event, height)
     }
-}
-
-/// Lit ink for an engaged toggle, dim for a disengaged one.
-fn lamp(on: bool) -> [u8; 4] {
-    if on { ss2::LIT } else { ss2::DIM }
-}
-
-/// Paint a passive panel and frame it with the SS2 bevel.
-pub fn panel(
-    hud: &mut vela::hud::Hud,
-    ui: &mut Ui<KeyCode>,
-    at: [f32; 2],
-    root: vela::ui::Element<'_, KeyCode>,
-    px: f32,
-) -> Rect {
-    ui.show(hud, at, UiInput::default(), root);
-    let rect = bounds(at, root.size);
-    ss2::bevel(hud, rect, px);
-    rect
 }
 
 impl Chamber {
@@ -178,8 +156,8 @@ impl Chamber {
         // Suit MFD: gait state, speed, distance, altitude and gravity.
         let line = |caption, reading| {
             [
-                ss2::label(caption, k).width(44. * k),
-                ss2::value(reading, k),
+                chrome::label(caption, k).width(44. * k),
+                chrome::value(reading, k),
             ]
         };
         let rows = [
@@ -190,16 +168,21 @@ impl Chamber {
             line("GRAV", grav),
         ];
         let [r0, r1, r2, r3, r4] = &rows;
-        let speed_bar =
-            segments::<KeyCode, 18>(speed / 4.5, [200. * k, 4. * k], 2. * k, ss2::INK, ss2::OFF);
+        let speed_bar = segments::<KeyCode, 18>(
+            speed / 4.5,
+            [200. * k, 4. * k],
+            2. * k,
+            chrome::INK,
+            chrome::OFF,
+        );
         let header = [
-            text("LUNA").scale(2. * k).color(ss2::LIT),
-            ss2::label(mode, k).color(if paused { ss2::AMBER } else { ss2::DIM }),
+            text("LUNA").scale(2. * k).color(chrome::LIT),
+            chrome::label(mode, k).color(if paused { chrome::AMBER } else { chrome::DIM }),
         ];
         let suit = [
             row(&header).gap(12. * k),
-            ss2::label("MARE IMBRIUM / EVA", k),
-            ss2::divider(200. * k, px),
+            chrome::label("MARE IMBRIUM / EVA", k),
+            chrome::divider(200. * k, px),
             row(r0),
             row(r1),
             row(&speed_bar).gap(2. * k),
@@ -210,9 +193,9 @@ impl Chamber {
         let suit = column(&suit)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(suit.size, screen, Corner::TopLeft, margin);
-        panel(hud, &mut o.panels, at, suit, px);
+        chrome::panel(hud, &mut o.panels, at, suit, px);
 
         // Telemetry MFD: frame pacing and dust particle count.
         let cells = spark::<KeyCode, 90>(
@@ -221,30 +204,30 @@ impl Chamber {
                 size: [200. * k, 24. * k],
                 ceiling: 33.3,
                 alarm: 16.7,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let header = [
-            ss2::label("FPS", k),
-            text(fps_slot).scale(3. * k).color(ss2::LIT),
+            chrome::label("FPS", k),
+            text(fps_slot).scale(3. * k).color(chrome::LIT),
         ];
         let telemetry = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::value(frame, k),
-            ss2::value(dust, k),
-            ss2::label(parts_slot, k),
-            ss2::label(tick_slot, k),
+            chrome::value(frame, k),
+            chrome::value(dust, k),
+            chrome::label(parts_slot, k),
+            chrome::label(tick_slot, k),
         ];
         let telemetry = column(&telemetry)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(telemetry.size, screen, Corner::TopRight, margin);
-        panel(hud, &mut o.panels, at, telemetry, px);
+        chrome::panel(hud, &mut o.panels, at, telemetry, px);
 
         // Dock: gait presets, jump, auto cycle and pause.
         let tab = |label, code, ink| button(label, code).scale(k).padding(5. * k).color(ink);
@@ -252,32 +235,32 @@ impl Chamber {
         let walk = intent == Some(1.44);
         let run = intent == Some(4.5);
         let dock_items = [
-            tab("IDLE", KeyCode::Digit1, lamp(idle)),
-            tab("WALK", KeyCode::Digit2, lamp(walk)),
-            tab("RUN", KeyCode::Digit3, lamp(run)),
+            tab("IDLE", KeyCode::Digit1, chrome::lit(idle)),
+            tab("WALK", KeyCode::Digit2, chrome::lit(walk)),
+            tab("RUN", KeyCode::Digit3, chrome::lit(run)),
             space(4. * k, 1.),
-            tab("JUMP", KeyCode::Space, ss2::INK),
-            tab("AUTO", KeyCode::KeyA, lamp(intent.is_none())),
+            tab("JUMP", KeyCode::Space, chrome::INK),
+            tab("AUTO", KeyCode::KeyA, chrome::lit(intent.is_none())),
             tab(
                 if paused { "RESUME" } else { "PAUSE" },
                 KeyCode::KeyP,
-                if paused { ss2::AMBER } else { ss2::INK },
+                if paused { chrome::AMBER } else { chrome::INK },
             ),
         ];
         let dock = row(&dock_items)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, screen, Corner::BottomLeft, margin);
         o.command = o.dock.show(hud, at, input, dock).or(o.command);
         o.hover = o.dock.hover.is_some();
-        ss2::bevel(hud, bounds(at, dock.size), px);
+        chrome::bevel(hud, bounds(at, dock.size), px);
 
         // Shortcut strip, beside the dock when there is room.
         let hint = |key, caption| {
             [
-                chip(key, k, ss2::INK, ss2::WELL).padding(4. * k),
-                ss2::label(caption, k).padding(4. * k),
+                chip(key, k, chrome::INK, chrome::WELL).padding(4. * k),
+                chrome::label(caption, k).padding(4. * k),
             ]
         };
         let [[a0, a1], [b0, b1], [c0, c1], [d0, d1], [e0, e1]] = [
@@ -291,7 +274,7 @@ impl Chamber {
         let keys = row(&keys)
             .gap(5. * k)
             .padding(5. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let keys_at = if dock.size[0] + keys.size[0] + 3. * margin <= screen[0] {
             Some(anchor(keys.size, screen, Corner::BottomRight, margin))
         } else {
@@ -300,7 +283,7 @@ impl Chamber {
         };
         if let Some(at) = keys_at {
             o.panels.show(hud, at, UiInput::default(), keys);
-            ss2::bevel(hud, bounds(at, keys.size), px);
+            chrome::bevel(hud, bounds(at, keys.size), px);
         }
         o.actions.end_frame();
         Ok(())

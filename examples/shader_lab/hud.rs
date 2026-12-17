@@ -1,20 +1,18 @@
-//! System Shock 2 style MFD overlay for `examples/shaders.rs`, composed from
+//! MFD overlay for `examples/shaders.rs`, composed from
 //! `vela::ui` elements: a specimen readout (top left) with the band selector,
 //! a telemetry MFD with the frame-time trace (top right), a compiler/parity
 //! instrument (bottom right) and a clickable mode dock along the bottom edge.
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use crate::{
     ShaderLab, ViewMode,
     controls::{Action, Pointer},
     scene,
 };
-use hud_kit::{Corner, Spark, anchor, bars, bounds, chip, segments, space, spark, ss2};
 use std::fmt::Write;
+use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
 use vela::ui::{Element, Rect, Ui, UiInput, button, column, row, text};
 
-/// Terse uppercase tag for a view mode, SS2 MFD style.
+/// Terse uppercase tag for a view mode.
 pub const fn mode_tag(mode: ViewMode) -> &'static str {
     match mode {
         ViewMode::Split => "SPLIT",
@@ -62,13 +60,13 @@ impl ShaderLab {
         if mode == ViewMode::Split {
             let x = (w * c.split).round();
             let mid = (h * 0.5).round();
-            hud.rect([x, 0., px, h], hud_kit::alpha(ss2::EDGE, 150));
+            hud.rect([x, 0., px, h], vela::hud_kit::alpha(chrome::EDGE, 150));
             let grip = [x - 11. * k, mid - 10. * k, 22. * k + px, 20. * k];
-            hud.rect(grip, ss2::GLASS);
-            ss2::bevel(hud, grip, px);
-            hud.text([x - 8. * k + px * 0.5, mid - 4. * k], k, ss2::INK, "<>");
-            hud.text([x - 40. * k, mid - 24. * k], k, ss2::DIM, "GLSL");
-            hud.text([x + 8. * k + px, mid - 24. * k], k, ss2::DIM, "TSL");
+            hud.rect(grip, chrome::GLASS);
+            chrome::bevel(hud, grip, px);
+            hud.text([x - 8. * k + px * 0.5, mid - 4. * k], k, chrome::INK, "<>");
+            hud.text([x - 40. * k, mid - 24. * k], k, chrome::DIM, "GLSL");
+            hud.text([x + 8. * k + px, mid - 24. * k], k, chrome::DIM, "TSL");
         }
 
         c.slots.iter_mut().for_each(String::clear);
@@ -151,17 +149,17 @@ impl ShaderLab {
         ];
         let [r0, r1, r2, r3] = &rows;
         let head = [
-            text("AURELIA").scale(2. * k).color(ss2::LIT),
-            ss2::label(if paused { "HOLD" } else { "LIVE" }, k).color(if paused {
-                ss2::AMBER
+            text("AURELIA").scale(2. * k).color(chrome::LIT),
+            chrome::label(if paused { "HOLD" } else { "LIVE" }, k).color(if paused {
+                chrome::AMBER
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
         ];
         let specimen = [
             row(&head).gap(12. * k),
-            ss2::label("GAS GIANT  03 MOONS", k),
-            ss2::divider(152. * k, px),
+            chrome::label("GAS GIANT  03 MOONS", k),
+            chrome::divider(152. * k, px),
             row(r0),
             row(r1),
             row(r2),
@@ -170,10 +168,10 @@ impl ShaderLab {
         let specimen = column(&specimen)
             .gap(5. * k)
             .padding(9. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let spec_at = anchor(specimen.size, screen, Corner::TopLeft, margin);
         c.panels.show(hud, spec_at, UiInput::default(), specimen);
-        ss2::bevel(hud, bounds(spec_at, specimen.size), px);
+        chrome::bevel(hud, bounds(spec_at, specimen.size), px);
         let mut command = None;
 
         // Band selector for the generated gas-giant maps.
@@ -190,7 +188,7 @@ impl ShaderLab {
                 .and_then(|mesh| mesh.base_map)
                 .map(Action::Palette);
             let maps = [
-                ss2::label("BAND", k).padding(5. * k),
+                chrome::label("BAND", k).padding(5. * k),
                 tab("STORM", Action::Palette(0), current, k),
                 tab("FROST", Action::Palette(3), current, k),
                 tab("EMBER", Action::Palette(4), current, k),
@@ -198,11 +196,11 @@ impl ShaderLab {
             let maps = row(&maps)
                 .gap(4. * k)
                 .padding(6. * k)
-                .background(ss2::GLASS);
+                .background(chrome::GLASS);
             let at = [spec_at[0], spec_at[1] + specimen.size[1] + 6. * k];
             c.maps.focus = c.maps.focus.or(current);
             command = c.maps.show(hud, at, input, maps);
-            ss2::bevel(hud, bounds(at, maps.size), px);
+            chrome::bevel(hud, bounds(at, maps.size), px);
             mark(hud, &c.maps, current, k);
         }
         if !banded {
@@ -218,31 +216,31 @@ impl ShaderLab {
                     size: [240. * k, 26. * k],
                     ceiling: 8.33,
                     alarm: 16.7,
-                    color: ss2::INK,
-                    hot: ss2::AMBER,
-                    track: ss2::WELL,
+                    color: chrome::INK,
+                    hot: chrome::AMBER,
+                    track: chrome::WELL,
                 },
             );
             let graph = bars(&cells);
             let head = [
-                ss2::label("FPS", k),
-                text(fps).scale(3. * k).color(ss2::LIT),
-                ss2::label(present, k),
+                chrome::label("FPS", k),
+                text(fps).scale(3. * k).color(chrome::LIT),
+                chrome::label(present, k),
             ];
             let gpu_row = line("GPU", gpu, k);
             let telemetry = [
                 row(&head).gap(8. * k),
                 row(&graph).gap(0.),
-                ss2::value(frame, k),
+                chrome::value(frame, k),
                 row(&gpu_row),
             ];
             let telemetry = column(&telemetry)
                 .gap(6. * k)
                 .padding(9. * k)
-                .background(ss2::GLASS);
+                .background(chrome::GLASS);
             let at = anchor(telemetry.size, screen, Corner::TopRight, margin);
             c.panels.show(hud, at, UiInput::default(), telemetry);
-            ss2::bevel(hud, bounds(at, telemetry.size), px);
+            chrome::bevel(hud, bounds(at, telemetry.size), px);
         }
 
         // Mode dock: the same commands as 1-5, D, Space/P and R.
@@ -262,7 +260,7 @@ impl ShaderLab {
                 pick("DIFF", ViewMode::Diff),
                 space(8. * k, 1.),
                 tab(if paused { "RUN" } else { "PAUSE" }, Action::Pause, None, k)
-                    .color(if paused { ss2::AMBER } else { ss2::INK }),
+                    .color(if paused { chrome::AMBER } else { chrome::INK }),
                 tab("RESET", Action::Reset, None, k),
             ];
         let hint = match mode {
@@ -271,62 +269,62 @@ impl ShaderLab {
             _ => "",
         };
         let hints = [
-            chip("DRAG", k, ss2::INK, ss2::WELL),
-            ss2::label("ORBIT", k),
-            chip("WHEEL", k, ss2::INK, ss2::WELL),
-            ss2::label("ZOOM", k),
-            chip("1-5", k, ss2::INK, ss2::WELL),
-            ss2::label("MODE", k),
-            chip("H", k, ss2::INK, ss2::WELL),
-            ss2::label("HUD", k),
+            chip("DRAG", k, chrome::INK, chrome::WELL),
+            chrome::label("ORBIT", k),
+            chip("WHEEL", k, chrome::INK, chrome::WELL),
+            chrome::label("ZOOM", k),
+            chip("1-5", k, chrome::INK, chrome::WELL),
+            chrome::label("MODE", k),
+            chip("H", k, chrome::INK, chrome::WELL),
+            chrome::label("HUD", k),
             space(4. * k, 1.),
-            ss2::label(hint, k).color(ss2::INK),
+            chrome::label(hint, k).color(chrome::INK),
         ];
         let dock = [row(&tabs).gap(4. * k), row(&hints).gap(6. * k)];
         let dock = column(&dock)
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, screen, Corner::Bottom, margin);
         c.dock.focus = c.dock.focus.or(selected);
         command = c.dock.show(hud, at, input, dock).or(command);
-        ss2::bevel(hud, bounds(at, dock.size), px);
+        chrome::bevel(hud, bounds(at, dock.size), px);
         mark(hud, &c.dock, selected, k);
 
         // Compiler and parity instrument.
         if w >= 800. && h >= 420. {
             let speed = 1. - (self.compiled_tsl_us / self.compiled_glsl_us.max(1e-6)) as f32;
             let gain_bar =
-                segments::<Action, 12>(speed, [96. * k, 5. * k], 2. * k, ss2::BLUE, ss2::OFF);
+                segments::<Action, 12>(speed, [96. * k, 5. * k], 2. * k, chrome::BLUE, chrome::OFF);
             let quality = self.parity.map_or(0., |p| (p.psnr_db / 60.) as f32);
             let critical = self.parity.is_some_and(|p| p.psnr_db < 30.);
             let match_bar = segments::<Action, 12>(
                 quality,
                 [96. * k, 5. * k],
                 2. * k,
-                if critical { ss2::RED } else { ss2::INK },
-                ss2::OFF,
+                if critical { chrome::RED } else { chrome::INK },
+                chrome::OFF,
             );
             let compile = [line("GLSL", glsl, k), line("TSL", tsl, k)];
             let [glsl_row, tsl_row] = &compile;
             let gain_row = [
-                ss2::label("GAIN", k).width(48. * k),
+                chrome::label("GAIN", k).width(48. * k),
                 row(&gain_bar).gap(2. * k),
-                ss2::value(gain, k),
+                chrome::value(gain, k),
             ];
             let parity = [line("PSNR", psnr, k), line("DELTA", delta, k)];
             let [psnr_row, delta_row] = &parity;
             let match_row = [
-                ss2::label("MATCH", k).width(48. * k),
+                chrome::label("MATCH", k).width(48. * k),
                 row(&match_bar).gap(2. * k),
             ];
             let body = [
-                ss2::label("WGSL COMPILE", k),
+                chrome::label("WGSL COMPILE", k),
                 row(glsl_row),
                 row(tsl_row),
                 row(&gain_row).gap(8. * k),
-                ss2::divider(200. * k, px),
-                ss2::label("PARITY GLSL/TSL", k),
+                chrome::divider(200. * k, px),
+                chrome::label("PARITY GLSL/TSL", k),
                 row(psnr_row),
                 row(delta_row),
                 row(&match_row).gap(8. * k),
@@ -334,7 +332,7 @@ impl ShaderLab {
             let body = column(&body)
                 .gap(5. * k)
                 .padding(9. * k)
-                .background(ss2::GLASS);
+                .background(chrome::GLASS);
             let mut at = anchor(body.size, screen, Corner::BottomRight, margin);
             // Lift above the dock when they would overlap on narrow screens.
             let dock_box = bounds(anchor(dock.size, screen, Corner::Bottom, margin), dock.size);
@@ -342,7 +340,7 @@ impl ShaderLab {
                 at[1] = (dock_box[1] - body.size[1] - margin).max(0.);
             }
             c.panels.show(hud, at, UiInput::default(), body);
-            ss2::bevel(hud, bounds(at, body.size), px);
+            chrome::bevel(hud, bounds(at, body.size), px);
         }
 
         c.actions.end_frame();
@@ -356,8 +354,8 @@ impl ShaderLab {
 /// Label column of fixed width followed by an INK reading.
 fn line<'a>(caption: &'a str, reading: &'a str, k: f32) -> [Element<'a, Action>; 2] {
     [
-        ss2::label(caption, k).width(48. * k),
-        ss2::value(reading, k),
+        chrome::label(caption, k).width(48. * k),
+        chrome::value(reading, k),
     ]
 }
 
@@ -372,9 +370,9 @@ fn tab(
         .scale(k)
         .padding(5. * k)
         .color(if selected == Some(action) {
-            ss2::LIT
+            chrome::LIT
         } else {
-            ss2::INK
+            chrome::INK
         })
 }
 
@@ -383,6 +381,6 @@ fn mark(hud: &mut vela::hud::Hud, ui: &Ui<Action>, selected: Option<Action>, k: 
     let found = ui.buttons.iter().find(|(id, _)| Some(*id) == selected);
     if let Some(&(_, [x, y, w, h])) = found {
         let bar: Rect = [x, y + h - 2. * k, w, 2. * k];
-        hud.rect(bar, ss2::LIT);
+        hud.rect(bar, chrome::LIT);
     }
 }

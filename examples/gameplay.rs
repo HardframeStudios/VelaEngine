@@ -558,6 +558,14 @@ fn main() -> Result<()> {
         let offset_cell_ns = median_ns(|| {
             black_box(black_box(&offset_grid).cell(black_box(Vec2::new(1.25, -0.125))));
         });
+        let offset_scalar_ns = median_ns(|| {
+            let grid = black_box(&offset_grid);
+            let point = black_box(Vec2::new(1.25, -0.125));
+            let cell = grid.offset_cell_scalar(point);
+            black_box(
+                (point.cmpge(grid.origin).all() && grid.index(cell).is_some()).then_some(cell),
+            );
+        });
         let mut motion = Actions::default();
         motion
             .axis(0, Control::MotionX, 2., 0.)
@@ -583,7 +591,8 @@ fn main() -> Result<()> {
             black_box(sensor.focus);
         });
         let payload = json!({
-            "offset_cell_ns": offset_cell_ns, "direction_ns": direction_ns, "sensor_ns": sensor_ns,
+            "offset_cell_ns": offset_cell_ns, "offset_scalar_ns": offset_scalar_ns,
+            "direction_ns": direction_ns, "sensor_ns": sensor_ns,
             "targets": targets.len(), "scalar_ns": scalar_ns, "nearest_ns": nearest_ns,
             "route_ns": route_ns, "expanded": game.search.expanded, "frames": frames,
             "steer_ns": steer_ns, "moving_ns": moving_ns,

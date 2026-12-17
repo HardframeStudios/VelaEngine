@@ -1,16 +1,14 @@
-//! System Shock 2 style tactical display for `examples/gameplay.rs`, built
+//! Tactical display for `examples/gameplay.rs`, built
 //! from `vela::ui` elements: the deck automap (left), relay, pursuit and
 //! system MFDs stacked along the right edge, a context prompt strip (bottom
 //! left) and a clickable command dock (bottom right).
-#[path = "../shared/hud_kit.rs"]
-pub mod hud_kit;
 
 use super::{Game, MAP, Message};
 use anyhow::{Context, Result};
-use hud_kit::{
-    Corner, Spark, anchor, bars, bounds, brackets, chip, segments, spark, ss2, text_width, ticks,
-};
 use std::fmt::Write;
+use vela::hud_kit::{
+    Corner, Spark, anchor, bars, bounds, brackets, chip, chrome, segments, spark, text_width, ticks,
+};
 use vela::{
     diagnostics::FrameTimes,
     hud::Hud,
@@ -31,8 +29,8 @@ pub struct Mfd {
 impl Default for Mfd {
     fn default() -> Self {
         Self {
-            dock: ss2::ui(),
-            panels: ss2::ui(),
+            dock: chrome::ui(),
+            panels: chrome::ui(),
             frames: FrameTimes::default(),
             slots: std::array::from_fn(|_| String::with_capacity(24)),
         }
@@ -120,30 +118,30 @@ impl Mfd {
 
         // Relay MFD: the objective, two switches feeding one link.
         let (state, tone) = if g.paused {
-            ("HOLD", ss2::AMBER)
+            ("HOLD", chrome::AMBER)
         } else {
-            ("LIVE", ss2::DIM)
+            ("LIVE", chrome::DIM)
         };
         let head = [
-            ss2::label("RELAY STN", k).width(w - text_width(state, k)),
-            ss2::label(state, k).color(tone),
+            chrome::label("RELAY STN", k).width(w - text_width(state, k)),
+            chrome::label(state, k).color(tone),
         ];
         let big = [
-            ss2::label("LINK", k).width(48. * k),
-            text(link).scale(3. * k).color(ss2::LIT),
+            chrome::label("LINK", k).width(48. * k),
+            text(link).scale(3. * k).color(chrome::LIT),
         ];
         let link_bar = segments::<Message, 12>(
             online as f32 / g.active.len() as f32,
             [w, 4. * k],
             2. * k,
-            ss2::BLUE,
-            ss2::OFF,
+            chrome::BLUE,
+            chrome::OFF,
         );
         let relay_a = relay_line("RLY-A", g.active[0], k);
         let relay_b = relay_line("RLY-B", g.active[1], k);
         let station = [
             row(&head).gap(0.),
-            ss2::divider(w, px),
+            chrome::divider(w, px),
             row(&big).gap(0.),
             row(&link_bar).gap(2. * k),
             row(&relay_a).gap(0.),
@@ -153,14 +151,19 @@ impl Mfd {
 
         // Pursuit MFD: the scout hunting the operator via A*.
         let alert = range < 3.;
-        let threat =
-            segments::<Message, 12>(1. - range / 12., [w, 4. * k], 2. * k, ss2::RED, ss2::OFF);
+        let threat = segments::<Message, 12>(
+            1. - range / 12.,
+            [w, 4. * k],
+            2. * k,
+            chrome::RED,
+            chrome::OFF,
+        );
         let head = [
-            ss2::label("SCOUT", k).width(w - text_width("CLOSE", k)),
-            ss2::label(if alert { "CLOSE" } else { "TRACK" }, k).color(if alert {
-                ss2::AMBER
+            chrome::label("SCOUT", k).width(w - text_width("CLOSE", k)),
+            chrome::label(if alert { "CLOSE" } else { "TRACK" }, k).color(if alert {
+                chrome::AMBER
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
         ];
         let rows = [
@@ -171,7 +174,7 @@ impl Mfd {
         let [r0, r1, r2] = &rows;
         let pursuit = [
             row(&head).gap(0.),
-            ss2::divider(w, px),
+            chrome::divider(w, px),
             row(r0).gap(0.),
             row(&threat).gap(2. * k),
             row(r1).gap(0.),
@@ -186,21 +189,21 @@ impl Mfd {
                 size: [w, 22. * k],
                 ceiling: 33.3,
                 alarm: 16.7,
-                color: ss2::INK,
-                hot: ss2::AMBER,
-                track: ss2::WELL,
+                color: chrome::INK,
+                hot: chrome::AMBER,
+                track: chrome::WELL,
             },
         );
         let graph = bars(&cells);
         let head = [
-            ss2::label("FPS", k).width(48. * k),
-            ss2::value(fps, k),
-            ss2::label(ft, k),
+            chrome::label("FPS", k).width(48. * k),
+            chrome::value(fps, k),
+            chrome::label(ft, k),
         ];
         let system = [
             row(&head).gap(8. * k),
             row(&graph).gap(0.),
-            ss2::label(budget, k),
+            chrome::label(budget, k),
         ];
         let system = mfd(&system, k);
 
@@ -208,7 +211,7 @@ impl Mfd {
         for panel in [station, pursuit, system] {
             let at = [f.screen[0] - panel.size[0] - margin, y];
             self.panels.show(hud, at, UiInput::default(), panel);
-            ss2::bevel(hud, bounds(at, panel.size), px);
+            chrome::bevel(hud, bounds(at, panel.size), px);
             y += panel.size[1] + 8. * k;
         }
 
@@ -216,31 +219,31 @@ impl Mfd {
         let key = if f.rebound { "F" } else { "E" };
         let near = g.sensor.focus.is_some();
         let prompt = [
-            cap("HOLD", k).color(ss2::AMBER),
-            chip("WASD", k, ss2::INK, ss2::WELL),
+            cap("HOLD", k).color(chrome::AMBER),
+            chip("WASD", k, chrome::INK, chrome::WELL),
             cap("MOVE", k),
             if near {
-                chip(key, k, ss2::WELL, ss2::LIT)
+                chip(key, k, chrome::WELL, chrome::LIT)
             } else {
-                chip(key, k, ss2::INK, ss2::WELL)
+                chip(key, k, chrome::INK, chrome::WELL)
             },
             cap(if near { "TOGGLE RELAY" } else { "USE" }, k).color(if near {
-                ss2::LIT
+                chrome::LIT
             } else {
-                ss2::DIM
+                chrome::DIM
             }),
-            chip("ARROWS", k, ss2::INK, ss2::WELL),
+            chip("ARROWS", k, chrome::INK, chrome::WELL),
             cap("MENU", k),
-            chip("ESC", k, ss2::INK, ss2::WELL),
+            chip("ESC", k, chrome::INK, chrome::WELL),
             cap("EXIT", k),
         ];
         let prompt = row(&prompt[usize::from(!g.paused)..])
             .gap(6. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(prompt.size, f.screen, Corner::BottomLeft, margin);
         self.panels.show(hud, at, UiInput::default(), prompt);
-        ss2::bevel(hud, bounds(at, prompt.size), px);
+        chrome::bevel(hud, bounds(at, prompt.size), px);
         Ok(())
     }
 
@@ -248,17 +251,17 @@ impl Mfd {
         let k = l.k;
         let g = f.game;
         let pause = [
-            chip("P", k, ss2::INK, ss2::WELL).padding(5. * k),
+            chip("P", k, chrome::INK, chrome::WELL).padding(5. * k),
             tab(if g.paused { "RESUME" } else { "PAUSE" }, Message::Pause, k),
             state(if g.paused { "HOLD" } else { "LIVE" }, g.paused, k),
         ];
         let trail = [
-            chip("T", k, ss2::INK, ss2::WELL).padding(5. * k),
+            chip("T", k, chrome::INK, chrome::WELL).padding(5. * k),
             tab("TRAIL", Message::Route, k),
             state(if f.show_route { "ON" } else { "OFF" }, false, k),
         ];
         let remap = [
-            chip("B", k, ss2::INK, ss2::WELL).padding(5. * k),
+            chip("B", k, chrome::INK, chrome::WELL).padding(5. * k),
             tab("REMAP", Message::Rebind, k),
             state(if f.rebound { "KEY F" } else { "KEY E" }, false, k),
         ];
@@ -270,16 +273,16 @@ impl Mfd {
         let dock = column(&rows)
             .gap(4. * k)
             .padding(6. * k)
-            .background(ss2::GLASS);
+            .background(chrome::GLASS);
         let at = anchor(dock.size, f.screen, Corner::BottomRight, l.margin);
         let message = self.dock.show(hud, at, input, dock);
-        ss2::bevel(hud, bounds(at, dock.size), k);
+        chrome::bevel(hud, bounds(at, dock.size), k);
         message
     }
 }
 
 /// Deck automap: floor cells, wall mass, the scout's route, relays and the
-/// operator, framed like an SS2 map MFD with a ruler along the top.
+/// operator, framed like a map MFD with a ruler along the top.
 pub fn board(hud: &mut Hud, f: &Frame, l: Layout) -> Result<()> {
     let Layout {
         k, origin, side, ..
@@ -292,14 +295,14 @@ pub fn board(hud: &mut Hud, f: &Frame, l: Layout) -> Result<()> {
         cols * side + 8. * k,
         rows * side + 8. * k,
     ];
-    hud.rect(frame, ss2::GLASS);
+    hud.rect(frame, chrome::GLASS);
     ticks(
         hud,
         [ox + side * 0.5, frame[1] - 8. * k],
         MAP[0] as usize,
         side,
         [k, 5. * k],
-        ss2::DIM,
+        chrome::DIM,
     );
     let square = |[x, y]: Point, s: f32| {
         [
@@ -310,42 +313,45 @@ pub fn board(hud: &mut Hud, f: &Frame, l: Layout) -> Result<()> {
         ]
     };
     let g = f.game;
-    let wall = hud_kit::alpha(ss2::EDGE, 44);
+    let wall = vela::hud_kit::alpha(chrome::EDGE, 44);
     let width = MAP[0] as usize;
     for (i, &cost) in g.grid.costs.iter().enumerate() {
         let cell = [(i % width) as f32 + 0.5, (i / width) as f32 + 0.5];
         if cost == 0 {
             hud.rect(square(cell, 1.), wall);
         } else {
-            hud.rect(square(cell, 0.92), ss2::OFF);
+            hud.rect(square(cell, 0.92), chrome::OFF);
         }
     }
     if f.show_route {
         for &[x, y] in g.route.cells.iter().skip(g.route.next) {
-            hud.rect(square([x as f32 + 0.5, y as f32 + 0.5], 0.14), ss2::RED);
+            hud.rect(square([x as f32 + 0.5, y as f32 + 0.5], 0.14), chrome::RED);
         }
     }
     for (&id, &on) in g.relays.iter().zip(&g.active) {
         let p = f.scene.world_matrix(id).context("relay")?.translation;
         let at = [p.x, p.z];
-        hud.rect(square(at, 0.7), if on { ss2::INK } else { ss2::AMBER });
-        hud.rect(square(at, 0.42), ss2::WELL);
+        hud.rect(
+            square(at, 0.7),
+            if on { chrome::INK } else { chrome::AMBER },
+        );
+        hud.rect(square(at, 0.42), chrome::WELL);
         if on {
-            hud.rect(square(at, 0.16), ss2::LIT);
+            hud.rect(square(at, 0.16), chrome::LIT);
         }
         if g.sensor.focus == Some(id) {
-            brackets(hud, square(at, 1.1), side * 0.3, k, ss2::LIT);
+            brackets(hud, square(at, 1.1), side * 0.3, k, chrome::LIT);
         }
     }
     let p = f.scene.transform(g.npc)?.position;
     hud.rect(
         square([p.x, p.z], if g.pulse { 0.56 } else { 0.44 }),
-        ss2::RED,
+        chrome::RED,
     );
     let p = g.player.body.center;
-    hud.rect(square([p.x, p.z], 0.5), ss2::LIT);
-    brackets(hud, square([p.x, p.z], 0.95), side * 0.25, k, ss2::INK);
-    ss2::bevel(hud, frame, k);
+    hud.rect(square([p.x, p.z], 0.5), chrome::LIT);
+    brackets(hud, square([p.x, p.z], 0.95), side * 0.25, k, chrome::INK);
+    chrome::bevel(hud, frame, k);
     Ok(())
 }
 
@@ -353,30 +359,30 @@ fn mfd<'a>(body: &'a [Element<'a, Message>], k: f32) -> Element<'a, Message> {
     column(body)
         .gap(5. * k)
         .padding(9. * k)
-        .background(ss2::GLASS)
+        .background(chrome::GLASS)
 }
 
 fn line<'a>(caption: &'a str, reading: &'a str, k: f32) -> [Element<'a, Message>; 2] {
     [
-        ss2::label(caption, k).width(48. * k),
-        ss2::value(reading, k),
+        chrome::label(caption, k).width(48. * k),
+        chrome::value(reading, k),
     ]
 }
 
 fn relay_line(caption: &str, on: bool, k: f32) -> [Element<'_, Message>; 2] {
     [
-        ss2::label(caption, k).width(48. * k),
+        chrome::label(caption, k).width(48. * k),
         if on {
-            ss2::value("ONLINE", k)
+            chrome::value("ONLINE", k)
         } else {
-            ss2::label("OFFLINE", k).color(ss2::AMBER)
+            chrome::label("OFFLINE", k).color(chrome::AMBER)
         },
     ]
 }
 
 /// Hint label padded to sit level with a key chip.
 fn cap(caption: &str, k: f32) -> Element<'_, Message> {
-    ss2::label(caption, k).padding(3. * k)
+    chrome::label(caption, k).padding(3. * k)
 }
 
 fn tab(label: &'static str, message: Message, k: f32) -> Element<'static, Message> {
@@ -387,8 +393,8 @@ fn tab(label: &'static str, message: Message, k: f32) -> Element<'static, Messag
 }
 
 fn state(reading: &'static str, warn: bool, k: f32) -> Element<'static, Message> {
-    ss2::label(reading, k)
-        .color(if warn { ss2::AMBER } else { ss2::INK })
+    chrome::label(reading, k)
+        .color(if warn { chrome::AMBER } else { chrome::INK })
         .padding(5. * k)
         .width(50. * k)
 }

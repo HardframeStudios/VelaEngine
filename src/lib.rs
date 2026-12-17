@@ -45,6 +45,8 @@ pub mod geometry;
 pub mod gpu;
 #[cfg(feature = "hud")]
 pub mod hud;
+#[cfg(feature = "ui")]
+pub mod hud_kit;
 pub mod large_world;
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub mod lighting;

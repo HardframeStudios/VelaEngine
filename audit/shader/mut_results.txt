@@ -1,0 +1,41 @@
+0 SURVIVED crates/vela-lighting/src/shaders/gtao.glsl:106 [clamp(dot(proj_n, view_vec) / proj_len, 0.0, 1.0) -> clamp(-dot(proj_n, view_vec) / proj_len, 0.0, 1.0)]  21s
+1 SURVIVED crates/vela-lighting/src/shaders/gtao.glsl:107 [>= 0.0) ? 1.0 : -1.0 -> >= 0.0) ? -1.0 : 1.0]  22s
+2 SURVIVED crates/vela-lighting/src/shaders/contact_shadows.glsl:76 [-ray_delta.y * 0.5 -> ray_delta.y * 0.5]  22s
+3 SURVIVED crates/vela-lighting/src/shaders/contact_shadows.glsl:103 [1.0 - weight * clamp(occ, 0.0, 1.0) -> 1.0 - weight * occ]  21s
+4 SURVIVED crates/vela-lighting/src/shaders/god_rays.glsl:134 [min(interval, 3u) -> min(interval + 1u, 3u)]  21s
+5 SURVIVED crates/vela-lighting/src/shaders/froxel_scatter.glsl:94 [if (c >= count) { return 1.0; } -> if (c >= count) { return 0.0; }]  22s
+6 SURVIVED crates/vela-lighting/src/shaders/froxel_scatter.glsl:89 [fx.cascade_end.y -> fx.cascade_end.x]  22s
+7 SURVIVED crates/vela-lighting/src/shaders/froxel_integrate.glsl:76 [clamp(history, lo, hi) -> history]  23s
+8 SURVIVED crates/vela-lighting/src/shaders/froxel_integrate.glsl:107 [float(z) + 0.5 -> float(z)]  24s
+9 SURVIVED crates/vela-lighting/src/shaders/tonemap.glsl:66 [hi * 0.085 -> hi * 0.85]  27s
+10 SURVIVED crates/vela-lighting/src/shaders/occlusion.glsl:69 [max(nearest, ndc.z) -> min(nearest, ndc.z)]  25s
+11 SURVIVED crates/vela-lighting/src/shaders/occlusion.glsl:73 [-lo.y -> lo.y]  25s
+12 KILLED crates/vela-lighting/src/shaders/depth_pyramid.glsl:29 [min(far,  -> max(far, ] ['depth_pyramid_keeps_the_farthest_depth_of_every_footprint', 'lod_masks_partition_depth_and_reverse_without_history', 'occlusion_culling_changes_no_pixel_and_skips_hidden_ranges', 'occlusion_edge_paths_and_skipped_range_readback', 'one_medium_across_shrinking_grid_sky_and_geometry', 'virtualized_dag_renders_close_up_and_distant_lods_without_cracks', 'whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes'] 23s
+13 KILLED crates/vela-lighting/src/shaders/instance_cull.glsl:110 [max(nearest, ndc.z) -> min(nearest, ndc.z)] ['occlusion_culling_changes_no_pixel_and_skips_hidden_ranges', 'whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes'] 24s
+14 SURVIVED crates/vela-lighting/src/shaders/instance_cull.glsl:122 [levels - 1u -> levels]  24s
+15 SURVIVED crates/vela-lighting/src/shaders/cluster_cull.glsl:158 [(cz + r_world) -> (cz - r_world)]  21s
+16 KILLED crates/vela-lighting/src/shaders/cluster_cull.glsl:347 [vis_count + 65534u -> vis_count] ['cluster_draws_render_the_same_frame_as_the_whole_mesh', 'clustered_csm_shadows_match_unclustered_shadows', 'lod_masks_partition_depth_and_reverse_without_history', 'occlusion_culling_changes_no_pixel_and_skips_hidden_ranges'] 21s
+17 SURVIVED crates/vela-lighting/src/shaders/cluster_compact.glsl:145 [(c2.w <= 0.0) -> (c2.w <= 1.0)]  22s
+18 SURVIVED src/shaders/scene.glsl:78 [ * sign(dot(x, inst.a.xyz)) -> ]  21s
+19 SURVIVED src/shaders/scene.glsl:118 [texel_world * 1.35 -> texel_world * 13.5]  21s
+20 SURVIVED src/shaders/scene.glsl:124 [vec2(0.5, -0.5) -> vec2(0.5, 0.5)]  19s
+21 KILLED src/shaders/lighting.glsl:6 [0.14 -> 0.24] ['glsl_and_tsl_common_contract_gpu_parity', 'one_call_render_agrees_on_every_backend', 'software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth'] 38s
+22 SURVIVED src/shaders/cloud_compute.glsl:138 [cz + r_world <= near_z -> cz - r_world <= near_z]  21s
+23 SURVIVED src/shaders/cloud_compute.glsl:192 [sqrt(float(shell_total) / float(shell_n)) -> (float(shell_total) / float(shell_n))]  19s
+24 SURVIVED src/shaders/cloud_render.glsl:113 [frame.proj_params.z * z0 -> -frame.proj_params.z * z0]  19s
+25 SURVIVED src/shaders/hud.glsl:32 [uvec2(7u) -> uvec2(6u)]  21s
+26 KILLED src/shaders/instance_scatter.glsl:24 [idx >= hdr.x -> idx + 1u >= hdr.x] ['scattered_instance_edits_use_gpu_scatter_and_render_identically'] 22s
+27 SURVIVED crates/vela-post/src/shaders/temporal.glsl:105 [aligned = source(uv+f.temporal.xy) -> aligned = source(uv)]  23s
+28 KILLED crates/vela-post/src/shaders/temporal.glsl:118 [mean*mean -> mean] ['shutter_bloom_and_occluded_sun'] 22s
+29 KILLED crates/vela-post/src/shaders/composite.glsl:83 [0.59 -> 0.95] ['linear_chain_and_temporal_resets'] 22s
+30 KILLED crates/vela-post/src/shaders/meter.glsl:47 [min(cdf+mass,bounds.y) -> min(cdf+mass,1.0)] ['linear_chain_and_temporal_resets', 'shutter_bloom_and_occluded_sun'] 19s
+31 KILLED src/simd.rs:171 [- ((p.x.abs() -> + ((p.x.abs()] ['a_partly_visible_clustered_mesh_draws_only_its_clusters_in_view', 'cluster_draws_render_the_same_frame_as_the_whole_mesh', 'software_canvas_culls_offscreen_clusters_and_matches_whole'] 19s
+32 KILLED src/simd.rs:224 [+ r; -> - r;] ['point_and_spot_lights_extract_through_lighting_extractor', 'shadow_cache_hits_skips_static_and_invalidates_on_changes', 'simd_math_local_planes_spheres_cones_lod_and_octahedral'] 19s
+33 SURVIVED src/gpu.rs:417 [stretch * 1.02 -> stretch * 0.5]  18s
+34 SURVIVED src/gpu_stats.rs:165 [r1.checked_sub(r0)? -> r1]  19s
+35 KILLED src/diagnostics.rs:59 [n - 1 - n / 20 -> n - 1 - n / 10] ['timing_window_wraps_and_ignores_zero_intervals'] 18s
+36 SURVIVED src/devtools/mod.rs:189 [v < 0. -> v < -1.]  18s
+37 KILLED crates/vela-shader/src/ir_link.rs:367 [actual != *expected_bytes -> actual > *expected_bytes] ['shader_contract_rejects_invalid_glsl_and_mismatches'] 23s
+38 SURVIVED crates/vela-shader/src/ir_atomic.rs:22 [AtomicFunction::InclusiveOr -> AtomicFunction::ExclusiveOr]  22s
+39 SURVIVED crates/vela-lighting/src/gpu_timers.rs:158 [sums[slot] += delta -> sums[slot] = delta]  21s
+DONE

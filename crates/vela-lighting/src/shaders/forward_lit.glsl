@@ -672,11 +672,14 @@ vec3 sky_radiance(vec3 ray_dir) {
         sky = mix(sky, amber, haze);
         // Long, wind-stretched wisps on the upper hemisphere. Use direction
         // rather than screen UVs so the pattern stays put while looking around.
-        vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
-        float banks = grain_noise(p);
-        float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
-        float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
-        sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
+        // The wisps end at the horizon: below it every term is weighted by zero.
+        if (ray_dir.y > 0.0) {
+            vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
+            float banks = grain_noise(p);
+            float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
+            float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
+            sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
+        }
         sky += frame.radiance.rgb * (disk / (3.14159265 * sin2));
     }
     return sky;

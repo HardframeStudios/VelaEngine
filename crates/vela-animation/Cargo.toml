@@ -16,5 +16,9 @@ archive = ["skinning", "morph-targets"]
 [dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+# f64 reference math of the audit PoCs.
+glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
+
 [lints]
 workspace = true

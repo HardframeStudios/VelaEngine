@@ -412,14 +412,20 @@ impl TslArena {
     pub fn intern(&mut self, ty: TslType, op: NodeOp, pure: bool) -> NodeId {
         let node = Node { ty, op, pure };
         if pure {
-            if let Some(&id) = self.cse.get(&node) {
-                self.cse_hits = self.cse_hits.saturating_add(1);
-                return id;
+            use std::collections::hash_map::Entry;
+            match self.cse.entry(node) {
+                Entry::Occupied(entry) => {
+                    self.cse_hits = self.cse_hits.saturating_add(1);
+                    *entry.get()
+                }
+                Entry::Vacant(entry) => {
+                    let id = NodeId(self.nodes.len() as u32);
+                    let copy = entry.key().clone();
+                    entry.insert(id);
+                    self.nodes.push(copy);
+                    id
+                }
             }
-            let id = NodeId(self.nodes.len() as u32);
-            self.cse.insert(node.clone(), id);
-            self.nodes.push(node);
-            id
         } else {
             let id = NodeId(self.nodes.len() as u32);
             self.nodes.push(node);

@@ -111,7 +111,7 @@ impl Layout {
 /// Borrowed state the overlay reads each frame.
 pub struct Frame<'a> {
     pub frames: &'a FrameTimes<120>,
-    pub fps: f64,
+    pub summary: vela::diagnostics::Summary,
     pub cpu_ms: f64,
     pub timings: PassTimings,
     pub preset: usize,
@@ -149,7 +149,7 @@ impl Overlay {
         );
         let l = Layout::new(f.size[0], f.size[1]);
         let Layout { k, px, .. } = l;
-        let summary = f.frames.summary();
+        let summary = f.summary;
         hud.begin(f.size[0], f.size[1]);
         self.slots.iter_mut().for_each(String::clear);
         self.passes.iter_mut().for_each(String::clear);
@@ -180,7 +180,7 @@ impl Overlay {
         view.push_str(f.debug_view);
         write!(droplet, "{:4.1} UM", f.droplet_um)?;
         write!(fog, "{}", f.fog_volumes)?;
-        write!(fps, "{:>4.0}", f.fps)?;
+        write!(fps, "{:>4.0}", summary.fps)?;
         write!(
             frame,
             "{:5.2} MS  P95 {:5.2}",

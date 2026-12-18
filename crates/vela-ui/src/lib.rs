@@ -51,7 +51,9 @@ pub fn text<M>(label: &str) -> Element<'_, M> {
     Element::new(Content::Label(label))
 }
 pub fn button<M>(label: &str, message: M) -> Element<'_, M> {
-    Element::new(Content::Button(label, message)).padding(10.)
+    let mut element = Element::raw(Content::Button(label, message));
+    element.padding = 10.;
+    element.measure()
 }
 pub fn row<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
     Element::new(Content::Stack {
@@ -66,10 +68,17 @@ pub fn column<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
     })
 }
 pub fn menu<'a, M>(children: &'a [Element<'a, M>]) -> Element<'a, M> {
-    column(children).padding(16.).background([12, 22, 38, 245])
+    let mut element = Element::raw(Content::Stack {
+        axis: Axis::Vertical,
+        children,
+    });
+    element.padding = 16.;
+    element.background = Some([12, 22, 38, 245]);
+    element.measure()
 }
 impl<'a, M> Element<'a, M> {
-    pub fn new(content: Content<'a, M>) -> Self {
+    /// Set layout fields directly, then call `measure` once before use.
+    pub fn raw(content: Content<'a, M>) -> Self {
         Self {
             content,
             size: [0.; 2],
@@ -81,7 +90,9 @@ impl<'a, M> Element<'a, M> {
             background: None,
             disabled: false,
         }
-        .measure()
+    }
+    pub fn new(content: Content<'a, M>) -> Self {
+        Self::raw(content).measure()
     }
     /// Intrinsic size is computed bottom up, not recursively at each parent.
     pub fn measure(mut self) -> Self {
@@ -89,10 +100,40 @@ impl<'a, M> Element<'a, M> {
         match &self.content {
             Content::Label(label) | Content::Button(label, _) => {
                 size[1] = 8. * self.scale;
-                for (i, line) in label.split('\n').enumerate() {
-                    size[0] = size[0].max(line.chars().count() as f32 * 8. * self.scale);
-                    if i > 0 {
-                        size[1] += 11. * self.scale;
+                let ascii = if self.scale >= 0. {
+                    let mut width = 0usize;
+                    let mut lines = 1usize;
+                    let mut line = 0usize;
+                    let mut ascii = true;
+                    for &byte in label.as_bytes() {
+                        if byte >= 128 {
+                            ascii = false;
+                            break;
+                        }
+                        if byte == b'\n' {
+                            width = width.max(line);
+                            line = 0;
+                            lines += 1;
+                        } else {
+                            line += 1;
+                        }
+                    }
+                    ascii.then_some((width.max(line), lines))
+                } else {
+                    None
+                };
+                if let Some((width, lines)) = ascii {
+                    size[0] = size[0].max(width as f32 * 8. * self.scale);
+                    let advance = 11. * self.scale;
+                    for _ in 1..lines {
+                        size[1] += advance;
+                    }
+                } else {
+                    for (i, line) in label.split('\n').enumerate() {
+                        size[0] = size[0].max(line.chars().count() as f32 * 8. * self.scale);
+                        if i > 0 {
+                            size[1] += 11. * self.scale;
+                        }
                     }
                 }
             }

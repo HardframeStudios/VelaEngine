@@ -60,8 +60,12 @@ const PRESETS: [(&str, usize); 4] = [("1", 1), ("64", 64), ("1K", 1024), ("4K", 
 
 impl AtomDemo {
     /// Refresh the printed status line and, when enabled, lay out the HUD.
-    pub fn update_hud(&mut self, width: u32, height: u32) -> std::fmt::Result {
-        let s = self.frames.summary();
+    pub fn update_hud(
+        &mut self,
+        width: u32,
+        height: u32,
+        s: vela::diagnostics::Summary,
+    ) -> std::fmt::Result {
         let st = self.last_stats;
         let element = self.opts.element;
         let atoms = self.opts.atoms;

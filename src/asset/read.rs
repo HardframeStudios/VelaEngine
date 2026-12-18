@@ -149,8 +149,33 @@ pub fn valid_box(center: [f32; 3], half: [f32; 3]) -> bool {
     center.into_iter().all(f32::is_finite) && half.into_iter().all(|x| x.is_finite() && x >= 0.)
 }
 
+/// Check eight unsigned indices at a time, reducing only once per stream.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn indices_valid_avx2(words: &[u32], limit: u32) -> bool {
+    use core::arch::x86_64::{_mm256_loadu_si256, _mm256_max_epu32, _mm256_setzero_si256};
+    let (blocks, tail) = words.as_chunks::<8>();
+    let mut max = _mm256_setzero_si256();
+    for block in blocks {
+        // SAFETY: each chunk contains exactly 32 readable bytes; no alignment required.
+        let values = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        max = _mm256_max_epu32(max, values);
+    }
+    // SAFETY: both types are 32 bytes and every bit pattern is valid for u32.
+    let lanes: [u32; 8] = unsafe { std::mem::transmute(max) };
+    (blocks.is_empty() || lanes.into_iter().all(|i| i < limit)) && tail.iter().all(|&i| i < limit)
+}
+
 /// Validate meshlet references before either CPU expansion or GPU upload.
 pub fn indices_valid(words: &[u32], limit: u32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if words.len() >= 8 && crate::simd::avx2() {
+        // SAFETY: runtime detection above establishes AVX2 support.
+        return unsafe { indices_valid_avx2(words, limit) };
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;

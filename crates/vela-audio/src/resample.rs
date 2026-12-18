@@ -206,7 +206,7 @@ impl Sinc {
                 if let Some(kernel) = integral
                     && pos.fract() == 0.
                 {
-                    return Self::apply(kernel, frames, pos as usize, wrap);
+                    return Self::apply_large(kernel, frames, pos as usize, wrap);
                 }
                 return sinc.sample(frames, pos, step, wrap);
             }
@@ -277,6 +277,17 @@ impl Sinc {
             && let Some(window) = frames.get(center - left..center - left + kernel.len())
         {
             return crate::simd::dot(window, kernel);
+        }
+        Self::edge(kernel, frames, center, wrap)
+    }
+    /// Use wider arithmetic only for prepared long integer decimation kernels.
+    #[inline]
+    pub fn apply_large(kernel: &[f32], frames: &[Frame], center: usize, wrap: bool) -> Frame {
+        let left = kernel.len() / 2 - 1;
+        if center >= left
+            && let Some(window) = frames.get(center - left..center - left + kernel.len())
+        {
+            return crate::simd::dot_large(window, kernel);
         }
         Self::edge(kernel, frames, center, wrap)
     }

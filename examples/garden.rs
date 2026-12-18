@@ -652,11 +652,13 @@ impl GardenDemo {
             self.world.scene.background,
         );
 
+        let summary = self.frames.summary();
         if self.opts.hud {
             self.build_hud(
                 width,
                 height,
                 hud::Readout {
+                    summary,
                     cpu_ms: extract_ms,
                     gpu_ms: self.extractor.telemetry.timings.total_ms(),
                     shader: None,
@@ -682,7 +684,7 @@ impl GardenDemo {
         }
         self.queue.submit([encoder.finish()]);
 
-        self.format_status(extract_ms);
+        self.format_status(extract_ms, summary);
         self.dt_bridge.publish(
             self.paused,
             &devtools::GardenSnapshot {
@@ -698,8 +700,7 @@ impl GardenDemo {
         Ok(extract_ms)
     }
 
-    pub fn format_status(&mut self, extract_ms: f64) {
-        let sum = self.frames.summary();
+    pub fn format_status(&mut self, extract_ms: f64, sum: vela::diagnostics::Summary) {
         let st = self.view.stats();
         let t = self.extractor.telemetry;
         let tm = t.timings;

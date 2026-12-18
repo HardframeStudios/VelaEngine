@@ -121,7 +121,32 @@ fn meshlets_recover_each_original_triangle() -> Result<()> {
 
 #[test]
 fn index_validation_matches_scalar_including_tails() {
-    let words = [0, 1, 2, 3, 4, 3, u32::MAX, 9, 0, 4, 8];
+    let words = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        3,
+        1,
+        2,
+        0,
+        4,
+        8,
+        9,
+        1,
+        3,
+        1,
+        0,
+        7,
+        0,
+        u32::MAX,
+    ];
+    for lane in 0..words.len() {
+        let mut invalid = [1; 19];
+        invalid[lane] = u32::MAX;
+        assert!(!indices_valid(&invalid, u32::MAX));
+    }
     for len in 0..=words.len() {
         for limit in [0, 1, 4, 5, u32::MAX] {
             assert_eq!(

@@ -154,6 +154,25 @@ fn positional_links_do_not_bounce_or_amplify_spawn_errors() {
 }
 
 #[test]
+fn packet_trace_retests_later_lanes_when_the_visitor_changes_range() {
+    let world = SpatialWorld::new(
+        (1..=8)
+            .map(|i| block(i, Vec3::X * i as f32, Vec3::splat(0.1)))
+            .collect(),
+    );
+    let ray = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::X,
+    };
+    let mut seen = Vec::with_capacity(8);
+    world.trace(0, ray, 1., &mut |c, _| {
+        seen.push(c.id);
+        if c.id == 1 { 8. } else { 3. }
+    });
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[test]
 fn packets_and_queries_match_brute_force() {
     for count in [0, 1, 3, 5, 6, 7, 17, 71, 257] {
         let mut world = SpatialWorld::new(

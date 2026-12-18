@@ -570,6 +570,13 @@ fn nearest_targets_survive_distance_overflow_and_underflow() {
         assert_eq!(search(Vec2::ZERO, &[[1e-30, 0.], [0., 0.]]), Some(1));
         assert_eq!(search(origin, &[invalid; 5]), None);
         assert_eq!(search(Vec2::NAN, &[far; 4]), None);
+        let mut points = [invalid; 35];
+        points[2] = [3., 4.];
+        points[4] = [5., 0.];
+        points[27] = [-3., -4.];
+        assert_eq!(search(Vec2::ZERO, &points), Some(2));
+        points[34] = [-1., 0.];
+        assert_eq!(search(Vec2::ZERO, &points), Some(34));
     }
 }
 

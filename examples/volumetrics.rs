@@ -606,7 +606,7 @@ impl InteractiveApp {
         // into this frame's command buffer: one submission, not two.
         let cpu_ms = self.cpu_ms;
         self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
-        let fps = self.frames.summary().fps;
+        let summary = self.frames.summary();
         let tm = pipeline.renderer.poll_timings();
         self.time.frame = self.time.frame.wrapping_add(1);
         self.time.elapsed += Duration::from_secs_f32(dt);
@@ -634,7 +634,7 @@ impl InteractiveApp {
         if show_hud {
             let frame = hud::Frame {
                 frames: &self.frames,
-                fps,
+                summary,
                 cpu_ms,
                 timings: tm,
                 preset: self.preset_idx,
@@ -695,7 +695,7 @@ impl InteractiveApp {
                     preset_label: PRESETS[self.preset_idx].short_name,
                     post_label: self.post.label(),
                     droplet_um: self.droplet_um,
-                    fps,
+                    fps: summary.fps,
                     cpu_ms: self.cpu_ms,
                 },
             );

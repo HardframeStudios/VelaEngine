@@ -380,7 +380,7 @@ impl Chamber {
             }
         }
         self.timing.record(delta);
-        let fps = self.timing.summary().fps;
+        let summary = self.timing.summary();
         let dt = if step {
             Duration::from_secs_f64(1. / 60.)
         } else if self.inspector.paused {
@@ -403,7 +403,7 @@ impl Chamber {
         }
         self.view
             .capture(&mut self.scene, self.camera, size.width, size.height)?;
-        self.update_hud([size.width, size.height], fps, time)?;
+        self.update_hud([size.width, size.height], summary, time)?;
         self.renderer.draw(
             target,
             &self.view,
@@ -430,7 +430,7 @@ impl Chamber {
                 .metric("Film", self.opts.look.label())
                 .metric("Field (T)", self.opts.field)
                 .metric("Tracks", self.opts.tracks)
-                .metric("FPS", fps);
+                .metric("FPS", summary.fps);
             let seq = self
                 .inspector
                 .recorder
@@ -471,13 +471,15 @@ fn main() -> Result<()> {
     });
     let view = target.create_view(&Default::default());
     let frames = demo.opts.frames.unwrap_or(16);
+    let start = Instant::now();
     for _ in 0..frames {
         demo.draw(&view, Duration::from_secs_f64(1. / 60.))?;
     }
     let r = &demo.renderer;
     r.device.poll(w::PollType::wait_indefinitely())?;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);
     println!(
-        "Afterlight | {} | {} | {} T | {frames} frames",
+        "Afterlight | {} | {} | {} T | {frames} frames | {wall_ms:.3} ms/f",
         adapter.get_info().name,
         demo.opts.look.label(),
         demo.opts.field

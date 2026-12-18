@@ -28,7 +28,12 @@ pub const fn mode_tag(mode: ViewMode) -> &'static str {
 
 impl ShaderLab {
     /// Lay out the overlay for this frame and apply any clicked command.
-    pub fn draw_controls(&mut self, width: u32, height: u32) -> std::fmt::Result {
+    pub fn draw_controls(
+        &mut self,
+        width: u32,
+        height: u32,
+        summary: vela::diagnostics::Summary,
+    ) -> std::fmt::Result {
         if !self.opts.hud {
             self.controls.actions.end_frame();
             return Ok(());
@@ -45,7 +50,6 @@ impl ShaderLab {
         let margin = 14. * k;
         let mode = self.opts.mode;
         let paused = self.paused;
-        let summary = self.frames.summary();
         let c = &mut self.controls;
         let input = c.actions.ui_input(
             Pointer::Click,

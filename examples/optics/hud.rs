@@ -85,7 +85,12 @@ impl Input {
 
 impl Chamber {
     /// Lay out the overlay into the HUD batch; always closes the input frame.
-    pub fn update_hud(&mut self, width: u32, height: u32, fps: f64) -> std::fmt::Result {
+    pub fn update_hud(
+        &mut self,
+        width: u32,
+        height: u32,
+        summary: vela::diagnostics::Summary,
+    ) -> std::fmt::Result {
         let o = &mut self.overlay;
         let input = o.actions.ui_input(
             Pointer::Click,
@@ -189,8 +194,7 @@ impl Chamber {
         chrome::bevel(hud, bounds(at, catalog.size), px);
 
         // Telemetry MFD.
-        let summary = self.timing.summary();
-        write!(rate, "{fps:>4.0}")?;
+        write!(rate, "{:>4.0}", summary.fps)?;
         write!(
             frame,
             "{:>5.2} MS  P95 {:>5.2}",

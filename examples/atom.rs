@@ -608,7 +608,8 @@ impl AtomDemo {
         )?;
         self.cloud.request_stats(&mut encoder);
 
-        self.update_hud(width, height)?;
+        let s = self.frames.summary();
+        self.update_hud(width, height, s)?;
         {
             let ts = self.timer.as_ref().and_then(PassTimer::writes);
             let mut pass =
@@ -627,7 +628,6 @@ impl AtomDemo {
         }
 
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1e3;
-        let s = self.frames.summary();
         let logical = self.opts.logical_particles();
         let snap = devtools::AtomSnapshot {
             scene: &self.scene,

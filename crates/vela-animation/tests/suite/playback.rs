@@ -40,6 +40,38 @@ fn invalid_binds_do_not_publish_partial_palettes() -> Result<()> {
 }
 
 #[test]
+fn rotation_packets_preserve_short_arcs_seeks_and_tail_keys() -> Result<()> {
+    let joints = (0..9).map(|_| Joint::default()).collect();
+    let mut pose = Pose::new(Skeleton::new(joints)?.into());
+    let mut tracks = Vec::with_capacity(9);
+    for i in 0..9 {
+        let a = Quat::from_rotation_z(0.1 * i as f32);
+        let b = match i % 3 {
+            0 => -a,
+            1 => a * Quat::from_rotation_y(0.0001),
+            _ => -Quat::from_rotation_x(2.3),
+        };
+        let keys = [a, b, Quat::from_rotation_y(0.5)].map(|q| Vec4::from_array(q.to_array()));
+        tracks.push(AnimationTrack::compress(
+            Channel::Rotation,
+            i,
+            Interpolation::Linear,
+            &[0., 0.2 + i as f32 * 0.1, 2.],
+            &keys,
+        )?);
+    }
+    let clip = AnimationClip::new("turn", tracks);
+    for time in [0., 0.75, 2., 0.3, -1., f32::NAN] {
+        clip.sample_local(time, &mut pose)?;
+        for (track, local) in clip.tracks.iter().zip(&pose.local) {
+            let actual = Vec4::from_array(local.rotation.to_array());
+            assert!(actual.abs_diff_eq(track.sample(time), 1e-6));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compressed_tracks_keep_boundaries_and_tangents() -> Result<()> {
     let t = |mode, keys: &[Vec4]| {
         AnimationTrack::compress(Channel::Translation, 0, mode, &[0., 2.], keys)

@@ -223,7 +223,7 @@ impl Chamber {
             }
         }
         self.timing.record(delta);
-        let fps = self.timing.summary().fps;
+        let summary = self.timing.summary();
         let dt = if step {
             Duration::from_secs_f64(1. / 60.)
         } else if self.inspector.paused {
@@ -262,7 +262,7 @@ impl Chamber {
             .track(&mut self.scene, feet, &self.runner.graph.mixer.pose, cut)?;
         self.runner.prepare(&mut self.scene)?;
         let size = target.texture().size();
-        self.update_hud([size.width, size.height], fps)?;
+        self.update_hud([size.width, size.height], summary)?;
         let show_hud = self.opts.hud;
         let runner = &mut self.runner;
         let Renderer {
@@ -375,7 +375,7 @@ impl Chamber {
                 .metric("Speed", runner.speed)
                 .metric("Distance", runner.distance)
                 .metric("Particles", dust_emitters[0].count + dust_emitters[1].count)
-                .metric("FPS", fps);
+                .metric("FPS", summary.fps);
             let seq = self
                 .inspector
                 .recorder

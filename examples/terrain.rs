@@ -581,6 +581,7 @@ impl TerrainDemo {
             .latest_stats
             .resident_groups;
         let view_stats = view.stats();
+        let sum = self.frames.summary();
         let timings = extractor.telemetry.timings;
         let occlusion_stats = extractor.telemetry.occlusion;
         let triangles = self.geometry.indices().len() / 3;
@@ -590,6 +591,7 @@ impl TerrainDemo {
                 height,
                 hud::Readout {
                     stats: view_stats,
+                    summary: sum,
                     timings,
                     occlusion: occlusion_stats,
                     dag_groups,
@@ -636,12 +638,7 @@ impl TerrainDemo {
             cpu_ms,
         };
         self.status.clear();
-        let (st, tm, occ, sum) = (
-            view.stats(),
-            stats.timings,
-            stats.occlusion_stats,
-            self.frames.summary(),
-        );
+        let (st, tm, occ) = (view_stats, stats.timings, stats.occlusion_stats);
         let mode_tag = if !self.clustered {
             "whole"
         } else if dag_groups > 0 {

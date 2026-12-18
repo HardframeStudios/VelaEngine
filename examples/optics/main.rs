@@ -233,7 +233,7 @@ impl Chamber {
             }
         }
         self.timing.record(delta);
-        let fps = self.timing.summary().fps;
+        let summary = self.timing.summary();
         let dt = if step {
             Duration::from_secs_f64(1. / 60.)
         } else if self.inspector.paused {
@@ -253,7 +253,7 @@ impl Chamber {
                 Quat::from_rotation_y(time * 0.24) * Vec3::new(-3.8, 8., -3.4);
         }
         let size = target.texture().size();
-        self.update_hud(size.width, size.height, fps)?;
+        self.update_hud(size.width, size.height, summary)?;
         let Renderer {
             device,
             queue,
@@ -307,7 +307,7 @@ impl Chamber {
                 .metric("Plasma knots", horizon::DUST)
                 .metric("Hawking temperature (K)", horizon::HAWKING_K)
                 .metric("Hawking detector", horizon.hawking)
-                .metric("FPS", fps);
+                .metric("FPS", summary.fps);
             let seq = self
                 .inspector
                 .recorder

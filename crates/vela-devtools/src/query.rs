@@ -1,7 +1,70 @@
-use crate::{Frame, Hub, Reply, Value, json};
+use crate::{Frame, Hub, Reply, Sample, Value, json};
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
+
+#[derive(Serialize)]
+pub struct SceneNode<'a> {
+    pub components: &'a [&'static str],
+    pub id: &'a str,
+    pub inherited: bool,
+    pub name: &'a str,
+    pub parent: Option<&'a str>,
+    pub status: Option<&'static str>,
+    pub visible: bool,
+}
+#[derive(Serialize)]
+pub struct ScenePage<'a> {
+    pub capture: u64,
+    pub nodes: Vec<SceneNode<'a>>,
+    pub offset: usize,
+    pub total: usize,
+}
+#[derive(Serialize)]
+pub struct Timeline {
+    pub capacity: usize,
+    pub frames: Vec<TimelineSample>,
+    pub mcp: bool,
+    pub paused: bool,
+    pub retained: usize,
+    pub selection: Option<Value>,
+}
+
+/// Preserve the sorted keys and f32 promotion of the former JSON Value path.
+pub struct TimelineSample(pub Sample);
+impl Serialize for TimelineSample {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let s = &self.0;
+        let mut state = serializer.serialize_struct("Sample", 25)?;
+        state.serialize_field("alpha", &f64::from(s.alpha))?;
+        state.serialize_field("capture", &s.capture)?;
+        state.serialize_field("capture_ms", &s.capture_ms)?;
+        state.serialize_field("clamped_ms", &s.clamped_ms)?;
+        state.serialize_field("considered", &s.considered)?;
+        state.serialize_field("culled", &s.culled)?;
+        state.serialize_field("draws", &s.draws)?;
+        state.serialize_field("dt_ms", &s.dt_ms)?;
+        state.serialize_field("elapsed_ms", &s.elapsed_ms)?;
+        state.serialize_field("extract_ms", &s.extract_ms)?;
+        state.serialize_field("fixed_steps", &s.fixed_steps)?;
+        state.serialize_field("frame", &s.frame)?;
+        state.serialize_field("geometry_bytes", &s.geometry_bytes)?;
+        state.serialize_field("objects", &s.objects)?;
+        state.serialize_field("render_ms", &s.render_ms)?;
+        state.serialize_field("simplified", &s.simplified)?;
+        state.serialize_field("skipped_ticks", &s.skipped_ticks)?;
+        state.serialize_field("step_ms", &s.step_ms)?;
+        state.serialize_field("stream_bytes", &s.stream_bytes)?;
+        state.serialize_field("tick", &s.tick)?;
+        state.serialize_field("transforms", &s.transforms)?;
+        state.serialize_field("triangles", &s.triangles)?;
+        state.serialize_field("visible", &s.visible)?;
+        state.serialize_field("wall_ms", &s.wall_ms)?;
+        state.serialize_field("warnings", &s.warnings)?;
+        state.end()
+    }
+}
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +145,91 @@ impl Query {
         Ok(serde_json::from_value(json!({"tool":tool,"args":args}))?)
     }
 }
+/// `search` is the lowercased query, normalized once per page.
+pub fn search_matches(value: &str, search: &str) -> bool {
+    if !search.is_ascii() || !value.is_ascii() {
+        return value.to_lowercase().contains(search);
+    }
+    let needle = search.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let lower = needle[0].to_ascii_lowercase();
+    let upper = needle[0].to_ascii_uppercase();
+    value.as_bytes().windows(needle.len()).any(|window| {
+        (window[0] == lower || window[0] == upper) && window.eq_ignore_ascii_case(needle)
+    })
+}
+
+pub fn scene_page(
+    frame: &Frame,
+    search: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> anyhow::Result<ScenePage<'_>> {
+    let search = search.unwrap_or_default().to_lowercase();
+    let limit = limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        bail!("limit must be in 1..=500");
+    }
+    let offset = offset.unwrap_or(0);
+    let mut nodes = Vec::with_capacity(limit.min(frame.nodes.len()));
+    let mut total = 0;
+    for n in &frame.nodes {
+        if !search.is_empty()
+            && !search_matches(&n.name, &search)
+            && !n.id.contains(&search)
+            && !n.components.iter().any(|c| search_matches(c, &search))
+        {
+            continue;
+        }
+        if total >= offset && nodes.len() < limit {
+            nodes.push(SceneNode {
+                components: &n.components,
+                id: &n.id,
+                inherited: n.inherited,
+                name: &n.name,
+                parent: n.parent.as_deref(),
+                status: n.mesh.as_ref().map(|m| m.status),
+                visible: n.visible,
+            });
+        }
+        total += 1;
+    }
+    Ok(ScenePage {
+        capture: frame.sample.capture,
+        nodes,
+        total,
+        offset,
+    })
+}
+
+/// Snapshot samples under the read lock, then serialize without blocking publication.
+pub fn timeline_data(hub: &Hub, limit: Option<usize>) -> anyhow::Result<Timeline> {
+    if limit == Some(0) {
+        bail!("limit must be positive");
+    }
+    let history = hub.history.read().unwrap_or_else(|e| e.into_inner());
+    let (capacity, paused) = (history.capacity, history.paused);
+    let selection = history.selection.clone();
+    let retained = history.frames.len();
+    let start = retained.saturating_sub(limit.unwrap_or(retained));
+    let samples: Vec<_> = history
+        .frames
+        .range(start..)
+        .map(|f| TimelineSample(f.sample.clone()))
+        .collect();
+    drop(history);
+    Ok(Timeline {
+        capacity,
+        retained,
+        paused,
+        selection,
+        frames: samples,
+        mcp: cfg!(feature = "devtools"),
+    })
+}
+
 impl Hub {
     pub fn query(&self, tool: &str, args: Value) -> Reply {
         self.execute(Query::parse(tool, args)?)
@@ -89,34 +237,29 @@ impl Hub {
     /// Stream full snapshots straight into JSON, avoiding a second object tree
     /// and promotion of every f32 to an unnecessarily long f64 on the wire.
     pub fn query_json(&self, tool: &str, args: Value) -> anyhow::Result<String> {
-        let query = Query::parse(tool, args)?;
-        if let Query::Frame {
-            capture,
-            include_nodes: None | Some(true),
-        } = query
-        {
-            return Ok(serde_json::to_string(&*self.frame(capture)?)?);
+        match Query::parse(tool, args)? {
+            Query::Frame {
+                capture,
+                include_nodes: None | Some(true),
+            } => Ok(serde_json::to_string(&*self.frame(capture)?)?),
+            Query::Scene {
+                capture,
+                search,
+                offset,
+                limit,
+            } => {
+                let f = self.frame(capture)?;
+                Ok(serde_json::to_string(&scene_page(
+                    &f, search, offset, limit,
+                )?)?)
+            }
+            Query::Timeline { limit } => Ok(serde_json::to_string(&timeline_data(self, limit)?)?),
+            query => Ok(serde_json::to_string(&self.execute(query)?)?),
         }
-        Ok(serde_json::to_string(&self.execute(query)?)?)
     }
     pub fn execute(&self, query: Query) -> Reply {
         match query {
-            Query::Timeline { limit } => {
-                if limit == Some(0) {
-                    bail!("limit must be positive");
-                }
-                let h = self.history.read().unwrap_or_else(|e| e.into_inner());
-                let (capacity, paused) = (h.capacity, h.paused);
-                let selection = h.selection.clone();
-                let retained = h.frames.len();
-                let start = retained.saturating_sub(limit.unwrap_or(retained));
-                let samples: Vec<_> = h.frames.range(start..).map(|f| f.sample.clone()).collect();
-                drop(h);
-                Ok(json!({
-                    "capacity":capacity, "retained":retained, "paused":paused, "frames":samples,
-                    "mcp":cfg!(feature="devtools"), "selection":selection
-                }))
-            }
+            Query::Timeline { limit } => Ok(serde_json::to_value(timeline_data(self, limit)?)?),
             Query::Frame {
                 capture,
                 include_nodes,
@@ -137,34 +280,9 @@ impl Hub {
                 limit,
             } => {
                 let f = self.frame(capture)?;
-                let search = search.unwrap_or_default().to_lowercase();
-                let limit = limit.unwrap_or(100);
-                if !(1..=500).contains(&limit) {
-                    bail!("limit must be in 1..=500");
-                }
-                let offset = offset.unwrap_or(0);
-                let mut nodes = Vec::new();
-                let mut total = 0;
-                for n in &f.nodes {
-                    if !search.is_empty()
-                        && !n.name.to_lowercase().contains(&search)
-                        && !n.id.contains(&search)
-                        && !n
-                            .components
-                            .iter()
-                            .any(|c| c.to_lowercase().contains(&search))
-                    {
-                        continue;
-                    }
-                    if total >= offset && nodes.len() < limit {
-                        nodes.push(json!({
-                            "id":n.id, "name":n.name, "parent":n.parent, "components":n.components,
-                            "visible":n.visible, "inherited":n.inherited, "status":n.mesh.as_ref().map(|m|m.status)
-                        }));
-                    }
-                    total += 1;
-                }
-                Ok(json!({"capture":f.sample.capture,"total":total,"offset":offset,"nodes":nodes}))
+                Ok(serde_json::to_value(scene_page(
+                    &f, search, offset, limit,
+                )?)?)
             }
             Query::Inspect { capture, id } => {
                 let f = self.frame(capture)?;

@@ -43,7 +43,21 @@ impl NavGrid {
             {
                 self.offset_cell_neon(point)
             }
-            #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    // SAFETY: runtime detection established SSE4.1 and FMA.
+                    unsafe { self.offset_cell_sse41_fma(point) }
+                } else {
+                    self.offset_cell_scalar(point)
+                }
+            }
+            #[cfg(not(any(
+                all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+                all(feature = "simd", target_arch = "x86_64")
+            )))]
             {
                 self.offset_cell_scalar(point)
             }
@@ -69,6 +83,38 @@ impl NavGrid {
             let below = (-line).mul_add(step, high) + low < 0.;
             (line - f64::from(below)) as u32
         })
+    }
+
+    /// Classify both axes in parallel, with the same residual as the scalar path.
+    ///
+    /// # Safety
+    /// The CPU must support SSE4.1 and FMA.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[target_feature(enable = "sse4.1,fma")]
+    pub fn offset_cell_sse41_fma(&self, point: Vec2) -> Cell {
+        use std::arch::x86_64::*;
+        let p = _mm_set_pd(f64::from(point.y), f64::from(point.x));
+        let o = _mm_set_pd(f64::from(self.origin.y), f64::from(self.origin.x));
+        let step = _mm_set1_pd(f64::from(self.spacing));
+        let high = _mm_sub_pd(p, o);
+        let line = _mm_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm_div_pd(
+            high, step,
+        ));
+        let abs_mask = _mm_castsi128_pd(_mm_set1_epi64x(i64::MAX));
+        let ge = _mm_cmpge_pd(_mm_and_pd(p, abs_mask), _mm_and_pd(o, abs_mask));
+        let near = _mm_sub_pd(_mm_sub_pd(p, high), o);
+        let far = _mm_sub_pd(p, _mm_add_pd(high, o));
+        let low = _mm_blendv_pd(far, near, ge);
+        let residual = _mm_add_pd(_mm_fnmadd_pd(line, step, high), low);
+        let below = _mm_cmplt_pd(residual, _mm_setzero_pd());
+        let adjust = _mm_and_pd(below, _mm_set1_pd(1.));
+        let cell = _mm_sub_pd(line, adjust);
+        let mut out = [0f64; 2];
+        // SAFETY: `out` holds exactly the two f64 lanes stored by this 128-bit write.
+        unsafe {
+            _mm_storeu_pd(out.as_mut_ptr(), cell);
+        }
+        [out[0] as u32, out[1] as u32]
     }
 
     /// Classify both axes in parallel, with the same residual as the scalar path.

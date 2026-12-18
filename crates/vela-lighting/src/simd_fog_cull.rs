@@ -482,10 +482,54 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
     }
 }
 
+/// Accumulate eight adjacent plane tests per byte and scan once per 64 tiles.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn convex_x_span_avx2(x: &[f32], r: f32) -> (usize, usize) {
+    use core::arch::x86_64::*;
+    let nx = x.len().saturating_sub(1);
+    let (mut first, mut end) = (nx, 0);
+    for (word, left) in x[..nx].chunks(64).enumerate() {
+        let base = word * 64;
+        let mut hits = 0u64;
+        let (blocks, tail) = left.as_chunks::<8>();
+        for (k, block) in blocks.iter().enumerate() {
+            // SAFETY: every left plane has a right neighbour in x, even
+            // the last lane of the last block. Both loads are unaligned.
+            let (lo, hi) = unsafe {
+                (
+                    _mm256_loadu_ps(block.as_ptr()),
+                    _mm256_loadu_ps(x.as_ptr().add(base + k * 8 + 1)),
+                )
+            };
+            let a = _mm256_cmp_ps::<_CMP_GE_OQ>(lo, _mm256_set1_ps(-r));
+            let b = _mm256_cmp_ps::<_CMP_LE_OQ>(hi, _mm256_set1_ps(r));
+            hits |= (_mm256_movemask_ps(_mm256_and_ps(a, b)) as u64) << (k * 8);
+        }
+        for (k, &lo) in tail.iter().enumerate() {
+            let i = blocks.len() * 8 + k;
+            hits |= u64::from(lo >= -r && x[base + i + 1] <= r) << i;
+        }
+        if hits != 0 {
+            first = first.min(base + hits.trailing_zeros() as usize);
+            end = base + (64 - hits.leading_zeros() as usize);
+        }
+    }
+    (first, end)
+}
+
 /// Find contiguous convex tile range `[bx, ex)` where `x_dists[ix] >= -r && x_dists[ix+1] <= r`.
 #[inline]
 pub fn find_convex_x_span_simd(x_dists: &[f32], r: f32) -> (usize, usize) {
     let nx = x_dists.len().saturating_sub(1);
+    #[cfg(target_arch = "x86_64")]
+    if nx >= 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected above.
+        return unsafe { convex_x_span_avx2(x_dists, r) };
+    }
     let mut bx = nx;
     let mut ex = 0usize;
     let neg_r = -r;
@@ -635,78 +679,57 @@ impl SoftwareFroxelGrid {
     /// SIMD 4-column front-to-back Hillaire `phi1(-u)` energy-conserving slice integration.
     pub fn integrate_simd(&mut self) {
         let cols = self.nx * self.ny;
-        let mut z_edges = Vec::with_capacity(self.nz + 1);
-        for iz in 0..=self.nz {
-            z_edges.push(froxel_depth_from_slice(self.z_params, iz as f32));
-        }
-
-        let mut c = 0usize;
-        while c + 4 <= cols {
-            let mut acc_r = [0.0f32; 4];
-            let mut acc_g = [0.0f32; 4];
-            let mut acc_b = [0.0f32; 4];
-            let mut acc_t = [1.0f32; 4];
-            let inv_cos = [
-                self.col_inv_cos[c],
-                self.col_inv_cos[c + 1],
-                self.col_inv_cos[c + 2],
-                self.col_inv_cos[c + 3],
+        // Traverse contiguous Z planes instead of striding through eight
+        // buffers per ray. The previous plane already holds the running sums.
+        let mut depth = froxel_depth_from_slice(self.z_params, 0.);
+        for iz in 0..self.nz {
+            let next = froxel_depth_from_slice(self.z_params, (iz + 1) as f32);
+            let dz = (next - depth).max(1e-5);
+            depth = next;
+            let base = iz * cols;
+            let end = base + cols;
+            let (pr, r) = self.integ_r[..end].split_at_mut(base);
+            let (pg, g) = self.integ_g[..end].split_at_mut(base);
+            let (pb, b) = self.integ_b[..end].split_at_mut(base);
+            let (pt, t) = self.integ_t[..end].split_at_mut(base);
+            let prev = [pr, pg, pb, pt].map(|v| &v[base.saturating_sub(cols)..]);
+            let src = [
+                &self.scatter_r[base..end],
+                &self.scatter_g[base..end],
+                &self.scatter_b[base..end],
+                &self.extinction[base..end],
             ];
-            for iz in 0..self.nz {
-                let dz = (z_edges[iz + 1] - z_edges[iz]).max(1e-5);
-                let base = iz * cols + c;
-                let ds = [
-                    dz * inv_cos[0],
-                    dz * inv_cos[1],
-                    dz * inv_cos[2],
-                    dz * inv_cos[3],
-                ];
-                let st = [
-                    self.extinction[base],
-                    self.extinction[base + 1],
-                    self.extinction[base + 2],
-                    self.extinction[base + 3],
-                ];
-                let u = [st[0] * ds[0], st[1] * ds[1], st[2] * ds[2], st[3] * ds[3]];
-                let p1 = phi1_neg_x4(u);
-                let t_slice = fast_exp_x4([-u[0], -u[1], -u[2], -u[3]]);
-                for lane in 0..4 {
-                    let idx = base + lane;
-                    let step_w = acc_t[lane] * ds[lane] * p1[lane];
-                    acc_r[lane] += self.scatter_r[idx] * step_w;
-                    acc_g[lane] += self.scatter_g[idx] * step_w;
-                    acc_b[lane] += self.scatter_b[idx] * step_w;
-                    acc_t[lane] *= t_slice[lane];
-                    self.integ_r[idx] = acc_r[lane];
-                    self.integ_g[idx] = acc_g[lane];
-                    self.integ_b[idx] = acc_b[lane];
-                    self.integ_t[idx] = acc_t[lane];
-                }
-            }
-            c += 4;
-        }
-        while c < cols {
-            let mut acc_r = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_b = 0.0f32;
-            let mut acc_t = 1.0f32;
-            let inv_cos = self.col_inv_cos[c];
-            for iz in 0..self.nz {
-                let ds = (z_edges[iz + 1] - z_edges[iz]).max(1e-5) * inv_cos;
-                let idx = iz * cols + c;
-                let st = self.extinction[idx];
+            let mut c = 0;
+            while c + 4 <= cols {
+                let [ar, ag, ab, at] = if iz == 0 {
+                    [Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ONE]
+                } else {
+                    prev.map(|v| Vec4::from_slice(&v[c..]))
+                };
+                let [sr, sg, sb, st] = src.map(|v| Vec4::from_slice(&v[c..]));
+                let ds = Vec4::from_slice(&self.col_inv_cos[c..]) * dz;
                 let u = st * ds;
-                let step_w = acc_t * ds * crate::volumetric::phi1_neg_scalar(u);
-                acc_r += self.scatter_r[idx] * step_w;
-                acc_g += self.scatter_g[idx] * step_w;
-                acc_b += self.scatter_b[idx] * step_w;
-                acc_t *= (-u).exp();
-                self.integ_r[idx] = acc_r;
-                self.integ_g[idx] = acc_g;
-                self.integ_b[idx] = acc_b;
-                self.integ_t[idx] = acc_t;
+                let w = at * ds * Vec4::from_array(phi1_neg_x4(u.to_array()));
+                (ar + sr * w).write_to_slice(&mut r[c..]);
+                (ag + sg * w).write_to_slice(&mut g[c..]);
+                (ab + sb * w).write_to_slice(&mut b[c..]);
+                (at * Vec4::from_array(fast_exp_x4((-u).to_array()))).write_to_slice(&mut t[c..]);
+                c += 4;
             }
-            c += 1;
+            for col in c..cols {
+                let [ar, ag, ab, at] = if iz == 0 {
+                    [0., 0., 0., 1.]
+                } else {
+                    prev.map(|v| v[col])
+                };
+                let ds = dz * self.col_inv_cos[col];
+                let u = src[3][col] * ds;
+                let w = at * ds * crate::volumetric::phi1_neg_scalar(u);
+                r[col] = ar + src[0][col] * w;
+                g[col] = ag + src[1][col] * w;
+                b[col] = ab + src[2][col] * w;
+                t[col] = at * (-u).exp();
+            }
         }
     }
 

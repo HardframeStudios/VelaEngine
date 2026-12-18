@@ -313,6 +313,7 @@ pub fn draw_shader_mode(
             width,
             height,
             Readout {
+                summary: demo.frames.summary(),
                 cpu_ms: extract_ms,
                 gpu_ms,
                 shader: Some((us, bytes)),

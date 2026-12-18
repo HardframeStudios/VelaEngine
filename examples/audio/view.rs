@@ -188,17 +188,16 @@ impl Write for Glyphs<'_> {
         Ok(())
     }
 }
+pub const DARK: [f32; 3] = [7., 17., 32.];
+pub const POSITIVE: [f32; 3] = [31., 186., 226.];
+pub const NEGATIVE: [f32; 3] = [235., 83., 48.];
+
 pub fn color(p: f32) -> u32 {
     // Fourth-root display exposes weak diffracted fronts beyond the bends.
     let t = (p.abs() * 10.).sqrt().sqrt().min(1.);
     let glow = (p.abs() * 6.).min(1.);
-    let tint = if p >= 0. {
-        [31., 186., 226.]
-    } else {
-        [235., 83., 48.]
-    };
-    let [r, g, b] =
-        std::array::from_fn(|i| ([7., 17., 32.][i] + t * tint[i] + glow * 108.).min(255.) as u32);
+    let tint = if p >= 0. { POSITIVE } else { NEGATIVE };
+    let [r, g, b] = std::array::from_fn(|i| (DARK[i] + t * tint[i] + glow * 108.).min(255.) as u32);
     r << 16 | g << 8 | b
 }
 pub fn gates(data: &mut [u32], open: [bool; 3]) {
@@ -273,15 +272,104 @@ pub fn power_arrows(data: &mut [u32], lab: &Lab, tick: usize) {
 pub const BANDS: usize = 16;
 /// Paint display row `y` of the pressure field and its walls into `pixels`.
 pub fn field_row(
-    (solid, walls): (&[Option<f32>], &Walls),
+    scene: (&[Option<f32>], &Walls),
     field: &[f32],
     hover: Option<[usize; 2]>,
     y: usize,
     pixels: &mut [u32],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if SCALE == 4 && vela::simd::avx2() {
+        // SAFETY: AVX2 was detected above.
+        return unsafe { field_row_avx2(scene, field, hover, y, pixels) };
+    }
+    field_span(scene, field, hover, y, 0, pixels);
+}
+
+/// Paint two adjacent four-pixel cells per register. Mixed wall and
+/// pressure pairs use the same scalar patterns as the portable path.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn field_row_avx2(
+    scene: (&[Option<f32>], &Walls),
+    field: &[f32],
+    hover: Option<[usize; 2]>,
+    y: usize,
+    pixels: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+    let fy = _mm256_set1_ps((y % 4) as f32 * 0.25);
+    let fx = _mm256_setr_ps(0., 0.25, 0.5, 0.75, 0., 0.25, 0.5, 0.75);
+    let (pairs, tail) = pixels.as_chunks_mut::<8>();
+    for (pair, dst) in pairs.iter_mut().enumerate() {
+        let i = y / 4 * W + pair * 2;
+        let x = pair * 8;
+        if scene.0[i].is_some() || scene.0[i + 1].is_some() {
+            field_span(scene, field, hover, y, x, dst);
+            continue;
+        }
+        let mut rows = [_mm256_setzero_ps(); 2];
+        for (row, j) in rows.iter_mut().zip([i, i + W]) {
+            let middle = _mm_set1_ps(field[j + 1]);
+            let left = _mm256_set_m128(middle, _mm_set1_ps(field[j]));
+            let right = _mm256_set_m128(_mm_set1_ps(field[j + 2]), middle);
+            *row = _mm256_add_ps(left, _mm256_mul_ps(_mm256_sub_ps(right, left), fx));
+        }
+        let [a, b] = rows;
+        let p = _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a), fy));
+        let mag = _mm256_andnot_ps(_mm256_set1_ps(-0.), p);
+        let t = _mm256_min_ps(
+            _mm256_sqrt_ps(_mm256_sqrt_ps(_mm256_mul_ps(mag, _mm256_set1_ps(10.)))),
+            _mm256_set1_ps(1.),
+        );
+        let glow = _mm256_mul_ps(
+            _mm256_min_ps(_mm256_mul_ps(mag, _mm256_set1_ps(6.)), _mm256_set1_ps(1.)),
+            _mm256_set1_ps(108.),
+        );
+        let pos = _mm256_cmp_ps::<_CMP_GE_OQ>(p, _mm256_setzero_ps());
+        let mut rgb = _mm256_setzero_si256();
+        for ((base, high), low) in DARK.into_iter().zip(POSITIVE).zip(NEGATIVE) {
+            let tint = _mm256_blendv_ps(_mm256_set1_ps(low), _mm256_set1_ps(high), pos);
+            let v = _mm256_add_ps(
+                _mm256_add_ps(_mm256_set1_ps(base), _mm256_mul_ps(t, tint)),
+                glow,
+            );
+            let ch = _mm256_cvttps_epi32(_mm256_min_ps(v, _mm256_set1_ps(255.)));
+            rgb = _mm256_or_si256(_mm256_slli_epi32::<8>(rgb), ch);
+        }
+        // SAFETY: eight packed u32 pixels, all bit patterns valid.
+        *dst = unsafe { std::mem::transmute::<__m256i, [u32; 8]>(rgb) };
+        if y.is_multiple_of(100) {
+            dst.iter_mut().for_each(gridline);
+        } else if x.is_multiple_of(100) {
+            gridline(&mut dst[0]);
+        } else if (x + 4).is_multiple_of(100) {
+            gridline(&mut dst[4]);
+        }
+    }
+    field_span(scene, field, hover, y, pairs.len() * 8, tail);
+}
+
+pub fn gridline(pixel: &mut u32) {
+    if *pixel < 0x303030 {
+        *pixel += 0x081018;
+    }
+}
+
+pub fn field_span(
+    (solid, walls): (&[Option<f32>], &Walls),
+    field: &[f32],
+    hover: Option<[usize; 2]>,
+    y: usize,
+    start: usize,
+    pixels: &mut [u32],
+) {
     let fy = (y % SCALE) as f32 / SCALE as f32;
     let sy = y / SCALE;
-    for (x, pixel) in pixels.iter_mut().enumerate() {
+    for (x, pixel) in (start..).zip(pixels) {
         let sx = x / SCALE;
         let i = sy * W + sx;
         *pixel = if solid[i].is_some() {
@@ -307,12 +395,11 @@ pub fn field_row(
             let fx = (x % SCALE) as f32 / SCALE as f32;
             let a = field[i] + (field[i + 1] - field[i]) * fx;
             let b = field[i + W] + (field[i + W + 1] - field[i + W]) * fx;
-            let c = color(a + (b - a) * fy);
-            if (x.is_multiple_of(100) || y.is_multiple_of(100)) && c < 0x303030 {
-                c + 0x081018
-            } else {
-                c
+            let mut c = color(a + (b - a) * fy);
+            if x.is_multiple_of(100) || y.is_multiple_of(100) {
+                gridline(&mut c);
             }
+            c
         };
     }
 }

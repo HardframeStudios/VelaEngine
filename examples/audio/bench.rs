@@ -25,7 +25,7 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(6);
+    let mut results = Vec::with_capacity(7);
     for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {
         mixer.voices.clear();
         for i in 0..count {
@@ -69,11 +69,17 @@ pub fn run(save: bool) -> Result<()> {
         black_box(&lab.room.pressure);
     });
     results.push(("mixed wall step", W * H, p50, p95));
+    let mut image = vec![0; SIZE[0] * SIZE[1]];
+    let [p50, p95] = measure(|| {
+        view::draw(&lab, 950, 60., true, black_box(&mut image));
+        black_box(&image);
+    });
+    results.push(("draw", image.len(), p50, p95));
     let date = report::utc_date_fallback();
     let cpu = report::probe_cpu();
     let commit = report::cmd_stdout("git", &["rev-parse", "HEAD"]).context("git")?;
     let mut md = format!(
-        "# Audio / {cpu}\n\n{date} · {commit} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step.\n\n| Work | Voices or cells | p50 ns | p95 ns |\n|---|---:|---:|---:|\n"
+        "# Audio / {cpu}\n\n{date} · {commit} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step. Draw: full display at tick 950, excluding presentation.\n\n| Work | Voices, cells or pixels | p50 ns | p95 ns |\n|---|---:|---:|---:|\n"
     );
     for (name, n, p50, p95) in &results {
         md.push_str(&format!("| {name} | {n} | {p50} | {p95} |\n"));

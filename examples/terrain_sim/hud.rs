@@ -106,6 +106,7 @@ impl Layout {
 /// Borrowed frame statistics the overlay reads each frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Readout {
+    pub summary: vela::diagnostics::Summary,
     pub stats: ViewStats,
     pub timings: PassTimings,
     pub occlusion: OcclusionStats,
@@ -146,7 +147,7 @@ impl TerrainDemo {
     pub fn build_hud(&mut self, width: u32, height: u32, r: Readout) -> fmt::Result {
         let l = Layout::new(width, height);
         let Layout { k, px, .. } = l;
-        let summary = self.frames.summary();
+        let summary = r.summary;
         let paused = self.paused;
         let clustered = self.clustered;
         let hiz = self.pipeline.renderer.occlusion.is_some();

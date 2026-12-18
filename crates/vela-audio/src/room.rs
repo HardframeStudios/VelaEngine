@@ -199,6 +199,33 @@ impl Room {
     /// from `pressure` after the step. Solid cells stay exactly zero.
     /// Nonfinite drives and magnitudes above [`MAX_DRIVE`] inject silence.
     pub fn step(&mut self, source: [usize; 2], drive: f32) {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime.
+            unsafe { self.stencil_avx2() };
+        } else {
+            self.stencil();
+        }
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        self.stencil();
+        // Equal and opposite flux from the pressure-driven panel acceleration.
+        // Keep the sparse pass separate from the vectorized air stencil.
+        for link in &self.panels {
+            let delta = self.pressure[link.b] - self.pressure[link.a];
+            self.previous[link.a] += link.gain_a * delta;
+            self.previous[link.b] -= link.gain_b * delta;
+        }
+        if drive.abs() <= MAX_DRIVE
+            && let Some(i) = self.index(source)
+        {
+            // The source shares the stencil's 1 / (1 + loss) factor.
+            // Without it, exchanging a boundary source and a free mic changes gain.
+            self.previous[i] += drive * (self.neighbor[i] / (COURANT * COURANT));
+        }
+        std::mem::swap(&mut self.pressure, &mut self.previous);
+    }
+    #[inline(always)]
+    pub fn stencil(&mut self) {
         let w = self.width;
         let p = &self.pressure;
         let end = p.len() - w;
@@ -219,21 +246,15 @@ impl Room {
             let velocity = now[i] - *value;
             *value = now[i] + (memory[i] * velocity + neighbor[i] * laplacian);
         }
-        // Equal and opposite flux from the pressure-driven panel acceleration.
-        // Keep the sparse pass separate from the vectorized air stencil.
-        for link in &self.panels {
-            let delta = p[link.b] - p[link.a];
-            self.previous[link.a] += link.gain_a * delta;
-            self.previous[link.b] -= link.gain_b * delta;
-        }
-        if drive.abs() <= MAX_DRIVE
-            && let Some(i) = self.index(source)
-        {
-            // The source shares the stencil's 1 / (1 + loss) factor.
-            // Without it, exchanging a boundary source and a free mic changes gain.
-            self.previous[i] += drive * (self.neighbor[i] / (COURANT * COURANT));
-        }
-        std::mem::swap(&mut self.pressure, &mut self.previous);
+    }
+    /// Vectorize the same bounds-checked stencil with eight-wide arithmetic.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    pub fn stencil_avx2(&mut self) {
+        self.stencil();
     }
 }
 /// Zero-mean Ricker wavelet, peak at t = 1.5 / frequency.

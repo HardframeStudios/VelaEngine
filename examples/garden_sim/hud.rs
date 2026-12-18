@@ -76,6 +76,7 @@ pub const FRAME_BUDGET_MS: f64 = 16.7;
 /// What the active renderer measured this frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Readout {
+    pub summary: vela::diagnostics::Summary,
     pub cpu_ms: f64,
     pub gpu_ms: Option<f64>,
     /// Shader lab compile time (µs) and WGSL size when GLSL/TSL is active.
@@ -287,7 +288,7 @@ impl GardenDemo {
     /// Telemetry MFD: FPS, frame trace, timings and visibility.
     pub fn telemetry_panel(&mut self, l: Layout, readout: Readout) -> Result<Rect, fmt::Error> {
         let Layout { k, px, .. } = l;
-        let sum = self.frames.summary();
+        let sum = readout.summary;
         let st = self.view.stats();
         let o = &mut self.overlay;
         o.telemetry.iter_mut().for_each(String::clear);

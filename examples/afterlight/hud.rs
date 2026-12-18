@@ -98,7 +98,7 @@ impl Chamber {
     pub fn update_hud(
         &mut self,
         [width, height]: [u32; 2],
-        fps: f64,
+        summary: vela::diagnostics::Summary,
         time: f32,
     ) -> std::fmt::Result {
         let o = &mut self.overlay;
@@ -196,8 +196,7 @@ impl Chamber {
         chrome::bevel(hud, bounds(at, chamber.size), px);
 
         // Telemetry MFD.
-        let summary = self.timing.summary();
-        write!(rate, "{fps:>4.0}")?;
+        write!(rate, "{:>4.0}", summary.fps)?;
         write!(
             frame,
             "{:>5.2} MS  P95 {:>5.2}",

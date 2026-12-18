@@ -17,7 +17,7 @@ fn captures_survive_reuse_and_report_all_components() -> Result<()> {
         .at(0., 0., 4.)
         .with(Camera::default())
         .id();
-    let parent = scene.spawn("empty");
+    let parent = scene.spawn("Étage");
     let cube = scene
         .child(parent, "box")?
         .with(Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE))
@@ -37,6 +37,12 @@ fn captures_survive_reuse_and_report_all_components() -> Result<()> {
         .recorder
         .publish(probe.capture(&app.world, camera, &view)?, false);
     assert_eq!(hub.query("scene", json!({"search":"weight"}))?["total"], 1);
+    for search in ["étAGE", "WeIgHt"] {
+        let args = json!({"search":search,"limit":1});
+        let page = hub.query("scene", args.clone())?;
+        assert_eq!(page["total"], 1);
+        assert_eq!(hub.query_json("scene", args)?, page.to_string());
+    }
     let summary = hub.query("frame", json!({"include_nodes":false}))?;
     assert!(summary.get("nodes").is_none());
     assert_eq!(summary["resources"][std::any::type_name::<Weight>()], 73);
@@ -66,6 +72,7 @@ fn captures_survive_reuse_and_report_all_components() -> Result<()> {
     assert_eq!(timeline["paused"], true);
     assert_eq!(timeline["selection"]["capture"], 1);
     assert_eq!(timeline["selection"]["hit"]["id"], id);
+    assert_eq!(hub.query_json("timeline", json!({}))?, timeline.to_string());
     inspector.set_paused(false);
     let scene = &mut app.world.scene;
     let mut patch = Edit {

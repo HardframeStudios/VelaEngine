@@ -138,6 +138,52 @@ pub fn panorama_diffuse(rows: std::slice::ChunksExact<'_, [f32; 3]>) -> [[f32; 4
     })
 }
 
+/// A row-major equirectangular image of linear radiance.
+#[derive(Clone, Copy)]
+pub struct Panorama<'a> {
+    pub pixels: &'a [[f32; 3]],
+    pub extent: [usize; 2],
+}
+
+impl Panorama<'_> {
+    pub fn sample(self, n: Vec3) -> Vec3 {
+        let Self {
+            pixels,
+            extent: [w, h],
+        } = self;
+        let u = (n.x.atan2(-n.z) / TAU + 0.5) * w as f32 - 0.5;
+        let v = (n.y.clamp(-1., 1.).acos() / PI * h as f32 - 0.5).clamp(0., (h - 1) as f32);
+        let x = (u.floor() as i64).rem_euclid(w as i64) as usize;
+        let row = |y: usize| {
+            let p = &pixels[y * w..][..w];
+            Vec3::from(p[x]).lerp(Vec3::from(p[(x + 1) % w]), u - u.floor())
+        };
+        row(v as usize)
+            .lerp(row((v as usize + 1).min(h - 1)), v.fract())
+            .clamp(Vec3::ZERO, Vec3::splat(65504.))
+    }
+    #[inline(always)]
+    pub fn filter(self, n: Vec3, kernel: &[Vec3]) -> Vec3 {
+        let (a, b) = n.any_orthonormal_pair();
+        let mut sum = [0.; 4];
+        for l in kernel {
+            let dir = a * l.x + b * l.y + n * l.z;
+            accumulate(&mut sum, self.sample(dir), l.z);
+        }
+        Vec3::from_slice(&sum) / sum[3]
+    }
+
+    /// Keep the fused accumulations in hardware throughout the sample loop.
+    ///
+    /// # Safety
+    /// The CPU must support FMA.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    pub fn filter_fma(self, n: Vec3, kernel: &[Vec3]) -> Vec3 {
+        self.filter(n, kernel)
+    }
+}
+
 impl Probe {
     pub fn irradiance_over_pi(&self, normal: Vec3) -> Vec3 {
         self.diffuse
@@ -162,18 +208,11 @@ impl Probe {
         {
             return None;
         }
-        let sample = |n: Vec3| {
-            let u = (n.x.atan2(-n.z) / TAU + 0.5) * w as f32 - 0.5;
-            let v = (n.y.clamp(-1., 1.).acos() / PI * h as f32 - 0.5).clamp(0., (h - 1) as f32);
-            let x = (u.floor() as i64).rem_euclid(w as i64) as usize;
-            let row = |y: usize| {
-                let p = &pixels[y * w..][..w];
-                Vec3::from(p[x]).lerp(Vec3::from(p[(x + 1) % w]), u - u.floor())
-            };
-            row(v as usize)
-                .lerp(row((v as usize + 1).min(h - 1)), v.fract())
-                .clamp(Vec3::ZERO, Vec3::splat(65504.))
+        let image = Panorama {
+            pixels,
+            extent: [w, h],
         };
+
         let diffuse = panorama_diffuse(pixels.chunks_exact(w));
         let last = size.ilog2();
         // Hammersley GGX half vectors for V=N. Reflect once per mip, retaining just
@@ -212,6 +251,8 @@ impl Probe {
             }
         }
         let next = AtomicUsize::new(0);
+        #[cfg(target_arch = "x86_64")]
+        let has_fma = std::arch::is_x86_feature_detected!("fma");
         let work = || {
             while let Some(job) = rows.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let mut job = job.lock().unwrap_or_else(PoisonError::into_inner);
@@ -221,14 +262,17 @@ impl Probe {
                 for (x, texel) in row.iter_mut().enumerate() {
                     let n = face_direction(face, coord(x), coord(y));
                     let rgb = if mip == 0 {
-                        sample(n)
+                        image.sample(n)
                     } else {
-                        let (a, b) = n.any_orthonormal_pair();
-                        let mut sum = [0.; 4];
-                        for l in kernel {
-                            accumulate(&mut sum, sample(a * l.x + b * l.y + n * l.z), l.z);
+                        #[cfg(target_arch = "x86_64")]
+                        if has_fma {
+                            // SAFETY: FMA was detected before spawning workers.
+                            unsafe { image.filter_fma(n, kernel) }
+                        } else {
+                            image.filter(n, kernel)
                         }
-                        Vec3::from_slice(&sum) / sum[3]
+                        #[cfg(not(target_arch = "x86_64"))]
+                        image.filter(n, kernel)
                     };
                     *texel = rgb
                         .extend(1.)

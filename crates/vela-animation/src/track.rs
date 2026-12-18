@@ -179,11 +179,10 @@ impl AnimationTrack {
         self.sample_with_cursor(t, &mut 0)
     }
 
-    /// Reuse a neighbouring track's interval when it contains this exact
-    /// time. This also works with mixed timelines, step keys and seeks.
+    /// First key after `t`, reusing the previous track's interval when possible.
     #[inline]
-    pub fn sample_with_cursor(&self, t: f32, cursor: &mut usize) -> Vec4 {
-        let hi = if self.times.len() == 1 {
+    pub fn interval(&self, t: f32, cursor: &mut usize) -> usize {
+        if self.times.len() == 1 {
             0
         } else {
             let i = *cursor;
@@ -194,7 +193,14 @@ impl AnimationTrack {
                 *cursor = self.times.partition_point(|&k| k <= t);
             }
             *cursor
-        };
+        }
+    }
+
+    /// Reuse a neighbouring track's interval when it contains this exact
+    /// time. This also works with mixed timelines, step keys and seeks.
+    #[inline]
+    pub fn sample_with_cursor(&self, t: f32, cursor: &mut usize) -> Vec4 {
+        let hi = self.interval(t, cursor);
         let lo = hi.saturating_sub(1);
         let rotation = self.channel == Channel::Rotation;
         let value =
@@ -224,4 +230,74 @@ impl AnimationTrack {
             value
         }
     }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+/// Interpolate four unit quaternion pairs at fractions in [0,1]. Transpose once so each SIMD
+/// lane follows the same shortest-arc calculation as glam's Quat::slerp.
+#[inline]
+pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
+    let transpose = |[x, y, z, w]: [Vec4; 4]| {
+        let m = glam::Mat4::from_cols(x, y, z, w).transpose();
+        [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    };
+    let dot = |[x, y, z, w]: [Vec4; 4], [i, j, k, l]: [Vec4; 4]| (x * i + z * k) + (y * j + w * l);
+    let a = transpose(a);
+    let b = transpose(b);
+    let d = dot(a, b);
+    let flip = d.cmplt(Vec4::ZERO);
+    let b = b.map(|v| Vec4::select(flip, -v, v));
+    let d = d.abs();
+    let linear = d.cmpgt(Vec4::splat(1. - f32::EPSILON));
+    let u = Vec4::from_array(u);
+    let v = Vec4::ONE - u;
+    // Nonnegative dot and interpolation in [0,1] keep all angles in
+    // [0, pi/2]. No range reduction is needed for the sine polynomials.
+    let mut p = Vec4::splat(-0.001_262_491_1);
+    for c in [
+        0.006_670_09,
+        -0.017_088_126,
+        0.030_891_88,
+        -0.050_174_303,
+        0.088_978_99,
+        -0.214_598_8,
+        // The fitted constant is one ULP below pi/2, as in glam's acos approximation.
+        core::f32::consts::FRAC_PI_2.next_down(),
+    ] {
+        p = p * d + Vec4::splat(c);
+    }
+    let theta = p * (Vec4::ONE - d).max(Vec4::ZERO).map(f32::sqrt);
+    let madd = |a: Vec4, b: Vec4, c: Vec4| {
+        #[cfg(target_feature = "fma")]
+        {
+            a.mul_add(b, c)
+        }
+        #[cfg(not(target_feature = "fma"))]
+        {
+            a * b + c
+        }
+    };
+    let sin = |x: Vec4| {
+        let xx = x * x;
+        let mut p = Vec4::splat(-2.388_985_9e-8);
+        for c in [
+            2.752_556_2e-6,
+            -0.000_198_408_74,
+            0.008_333_331,
+            -0.166_666_67,
+            1.,
+        ] {
+            p = madd(p, xx, Vec4::splat(c));
+        }
+        p * x
+    };
+    let (sa, sb, st) = (sin(theta * v), sin(theta * u), sin(theta));
+    let denom = Vec4::select(linear, Vec4::ONE, st);
+    let mut q = std::array::from_fn(|i| madd(b[i], sb, a[i] * sa) / denom);
+    if linear.any() {
+        let lerp = std::array::from_fn(|i| a[i] * v + b[i] * u);
+        let len = dot(lerp, lerp).map(f32::sqrt);
+        q = std::array::from_fn(|i| Vec4::select(linear, lerp[i] / len, q[i]));
+    }
+    transpose(q)
 }

@@ -237,18 +237,35 @@ impl SpatialWorld {
         filter: Filter,
         visit: &mut impl FnMut(&Collider),
     ) {
-        let node = &self.nodes[index];
-        let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
-        while hits != 0 {
-            let i = node.links[hits.trailing_zeros() as usize];
-            hits &= hits - 1;
+        // At most 3 pending siblings per level of a balanced 4-way tree,
+        // plus the current node. Avoid clearing the unused tail per query.
+        const DEPTH: usize = usize::BITS.div_ceil(2) as usize;
+        let mut stack = [std::mem::MaybeUninit::<usize>::uninit(); 1 + 3 * DEPTH];
+        let mut len = 1;
+        stack[0].write(index);
+        while len != 0 {
+            len -= 1;
+            // SAFETY: every slot below `len` was written when it was pushed.
+            let idx = unsafe { stack[len].assume_init() };
+            let node = &self.nodes[idx];
+            let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
             if node.leaf {
-                let c = &self.colliders[i];
-                if filter.accepts(c) {
-                    visit(c);
+                while hits != 0 {
+                    let lane = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    let c = &self.colliders[node.links[lane]];
+                    if filter.accepts(c) {
+                        visit(c);
+                    }
                 }
             } else {
-                self.traverse(i, min, max, filter, visit);
+                // Push in reverse order to visit the lowest matching lane first.
+                for (lane, &link) in node.links[..node.count].iter().enumerate().rev() {
+                    if hits & (1 << lane) != 0 {
+                        stack[len].write(link);
+                        len += 1;
+                    }
+                }
             }
         }
     }

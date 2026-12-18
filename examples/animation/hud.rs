@@ -84,7 +84,11 @@ impl Input {
 
 impl Chamber {
     /// Lay out the overlay into the HUD batch; always closes the input frame.
-    pub fn update_hud(&mut self, [width, height]: [u32; 2], fps: f64) -> fmt::Result {
+    pub fn update_hud(
+        &mut self,
+        [width, height]: [u32; 2],
+        summary: vela::diagnostics::Summary,
+    ) -> fmt::Result {
         let o = &mut self.overlay;
         let input = o.actions.ui_input(
             Pointer::Click,
@@ -102,7 +106,6 @@ impl Chamber {
         let px = k;
         let margin = 14. * k;
         let screen = [width as f32, height as f32];
-        let summary = self.timing.summary();
         let paused = self.inspector.paused;
         let intent = self.intent;
         let feet = self.runner.controller.feet();
@@ -142,7 +145,7 @@ impl Chamber {
         write!(speed_slot, "{speed:4.1} M/S")?;
         write!(dist, "{distance:05.1} M")?;
         write!(alt, "{:.2} M", feet.y.max(0.))?;
-        write!(fps_slot, "{fps:>4.0}")?;
+        write!(fps_slot, "{:>4.0}", summary.fps)?;
         write!(
             frame,
             "{:5.2} MS  P95 {:5.2}",

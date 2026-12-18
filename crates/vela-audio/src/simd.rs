@@ -1,5 +1,6 @@
-//! Stereo accumulation and two-channel FIR. Native targets use baseline
-//! instructions only; no feature detection or lazy initialization in render.
+//! Stereo accumulation and two-channel FIR. Baseline kernels are portable;
+//! x86_64 adds runtime-dispatched AVX2 for block mixing, phase interpolation
+//! and long FIRs.
 use crate::Frame;
 
 /// Keep earlier voices intact if a source lane or its scaled sum overflows.
@@ -162,6 +163,16 @@ pub mod native {
             return;
         }
         let n = dst.len().min(src.len());
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime.
+            unsafe { add_avx2(dst, src, gain) };
+            return;
+        }
+        add_sse2(dst, src, gain)
+    }
+    #[inline]
+    pub fn add_sse2(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        let n = dst.len().min(src.len());
         let (out, tail) = dst[..n].as_chunks_mut::<2>();
         let (input, rest) = src[..n].as_chunks::<2>();
         // SAFETY: SSE2 is enabled; paired frames hold exactly four adjacent
@@ -181,6 +192,45 @@ pub mod native {
                 );
             }
         }
+        add_scalar(tail, rest, gain);
+    }
+    /// Four independent vectors per iteration; matches `add_sse2` lane for lane.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub fn add_avx2(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+        let n = dst.len().min(src.len());
+        let (out, tail) = dst[..n].as_chunks_mut::<4>();
+        let (input, rest) = src[..n].as_chunks::<4>();
+        let (out, out_tail) = out.as_chunks_mut::<4>();
+        let (input, in_tail) = input.as_chunks::<4>();
+        // SAFETY: AVX2 is enabled by the target feature; every group holds four
+        // 32-byte chunks and the input/output slices are distinct borrows.
+        unsafe {
+            let g = _mm256_setr_ps(
+                gain[0], gain[1], gain[0], gain[1], gain[0], gain[1], gain[0], gain[1],
+            );
+            let sign = _mm256_set1_ps(-0.);
+            let max = _mm256_set1_ps(f32::MAX);
+            for (d, s) in out.iter_mut().zip(input) {
+                let dp = d.as_mut_ptr().cast::<f32>();
+                let sp = s.as_ptr().cast::<f32>();
+                for k in 0..4 {
+                    let p = dp.add(k * 8);
+                    let v = _mm256_loadu_ps(sp.add(k * 8));
+                    let old = _mm256_loadu_ps(p);
+                    let sum = _mm256_add_ps(old, _mm256_mul_ps(v, g));
+                    let abs = _mm256_andnot_ps(sign, sum);
+                    let valid = _mm256_cmp_ps::<_CMP_LE_OQ>(abs, max);
+                    _mm256_storeu_ps(
+                        p,
+                        _mm256_or_ps(_mm256_and_ps(valid, sum), _mm256_andnot_ps(valid, old)),
+                    );
+                }
+            }
+        }
+        add_sse2(out_tail.as_flattened_mut(), in_tail.as_flattened(), gain);
         add_scalar(tail, rest, gain);
     }
     #[inline]
@@ -211,11 +261,71 @@ pub mod native {
             lanes[1] + lanes[3] + extra[1],
         ]
     }
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn phases_from4(a: __m128) -> __m256 {
+        // SAFETY: AVX2 enabled; the input is a live 128-bit vector.
+        let dup = _mm256_broadcastsi128_si256(_mm_castps_si128(a));
+        let index = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+        _mm256_permutevar8x32_ps(_mm256_castsi256_ps(dup), index)
+    }
+    /// Accumulate the first and second stereo pairs in separate halves,
+    /// keeping the SSE2 reduction order bit for bit.
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn dot_avx2(pairs: &[Frame], weights: &[f32]) -> Frame {
+        let n = pairs.len().min(weights.len());
+        let (input, tail) = pairs[..n].as_chunks::<4>();
+        let (gains, rest) = weights[..n].as_chunks::<4>();
+        let mut lanes = [0.; 4];
+        // SAFETY: every chunk holds four frames and four coefficients.
+        unsafe {
+            let mut acc = _mm256_setzero_ps();
+            for (p, w) in input.iter().zip(gains) {
+                let g = phases_from4(_mm_loadu_ps(w.as_ptr()));
+                let v = _mm256_loadu_ps(p.as_ptr().cast::<f32>());
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(v, g));
+            }
+            let sum = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            _mm_storeu_ps(lanes.as_mut_ptr(), sum);
+        }
+        let extra = dot_scalar(tail, rest);
+        [
+            lanes[0] + lanes[2] + extra[0],
+            lanes[1] + lanes[3] + extra[1],
+        ]
+    }
+    /// Large FIRs amortize the wider loads; short windows stay in SSE2.
+    #[inline]
+    pub fn dot_large(pairs: &[Frame], weights: &[f32]) -> Frame {
+        if pairs.len().min(weights.len()) >= 1024 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime.
+            return unsafe { dot_avx2(pairs, weights) };
+        }
+        dot(pairs, weights)
+    }
     /// [`dot`] of `window` with the kernel `a + t * (b - a)`, without writing that
     /// kernel to the stack and loading it back: the same operations in the same
     /// order as `Sinc::interpolate` followed by [`dot`], so the same bits.
     #[inline]
     pub fn phase_dot(
+        window: &[Frame; crate::resample::TAPS],
+        a: &crate::resample::Kernel,
+        b: &crate::resample::Kernel,
+        t: f32,
+    ) -> Frame {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime.
+            return unsafe { phase_dot_avx2(window, a, b, t) };
+        }
+        phase_dot_sse2(window, a, b, t)
+    }
+    #[inline]
+    pub fn phase_dot_sse2(
         window: &[Frame; crate::resample::TAPS],
         a: &crate::resample::Kernel,
         b: &crate::resample::Kernel,
@@ -247,6 +357,37 @@ pub mod native {
         // `dot` adds its empty scalar tail; adding zero keeps the sign of a zero sum.
         [lanes[0] + lanes[2] + 0., lanes[1] + lanes[3] + 0.]
     }
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn phase_dot_avx2(
+        window: &[Frame; crate::resample::TAPS],
+        a: &crate::resample::Kernel,
+        b: &crate::resample::Kernel,
+        t: f32,
+    ) -> Frame {
+        let (input, _) = window.as_chunks::<4>();
+        let (from, _) = a.as_chunks::<4>();
+        let (to, _) = b.as_chunks::<4>();
+        let mut lanes = [0.; 4];
+        // SAFETY: every chunk holds four frames and four coefficients.
+        unsafe {
+            let blend = _mm_set1_ps(t);
+            let mut acc = _mm256_setzero_ps();
+            for ((p, x), y) in input.iter().zip(from).zip(to) {
+                let x = _mm_loadu_ps(x.as_ptr());
+                let y = _mm_loadu_ps(y.as_ptr());
+                let g = phases_from4(_mm_add_ps(x, _mm_mul_ps(blend, _mm_sub_ps(y, x))));
+                let v = _mm256_loadu_ps(p.as_ptr().cast::<f32>());
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(v, g));
+            }
+            let sum = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            _mm_storeu_ps(lanes.as_mut_ptr(), sum);
+        }
+        // `dot` adds its empty scalar tail; adding zero keeps the sign of a zero sum.
+        [lanes[0] + lanes[2] + 0., lanes[1] + lanes[3] + 0.]
+    }
 }
 #[cfg(not(all(
     feature = "simd",
@@ -258,4 +399,8 @@ pub mod native {
 pub mod native {
     pub use super::{add_scalar as add, dot_scalar as dot};
 }
+#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+pub use native::dot as dot_large;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+pub use native::dot_large;
 pub use native::{add, dot};

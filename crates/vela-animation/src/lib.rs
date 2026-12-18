@@ -67,7 +67,11 @@ impl Default for Local {
 }
 impl Local {
     pub fn matrix(self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+        if self.scale == Vec3::ONE {
+            Mat4::from_rotation_translation(self.rotation, self.translation)
+        } else {
+            Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+        }
     }
 }
 #[derive(Debug, Default)]
@@ -166,7 +170,17 @@ impl AnimationClip {
     pub fn sample_local(&self, seconds: f32, pose: &mut Pose) -> Result<()> {
         pose.reset();
         let mut cursor = 0;
-        for track in &self.tracks {
+        let mut tracks = self.tracks.as_slice();
+        while let Some((track, next)) = tracks.split_first() {
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            if let Some((batch, rest)) = tracks.split_first_chunk::<4>()
+                && batch.iter().all(batchable)
+            {
+                sample_rotation_batch(batch, seconds, &mut cursor, pose)?;
+                tracks = rest;
+                continue;
+            }
+            tracks = next;
             let v = track.sample_with_cursor(seconds, &mut cursor);
             let i = track.index as usize;
             match track.channel {
@@ -196,6 +210,49 @@ impl AnimationClip {
         pose.compose();
         Ok(())
     }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+pub fn batchable(track: &AnimationTrack) -> bool {
+    track.channel == Channel::Rotation
+        && track.interpolation == Interpolation::Linear
+        && track.tangents.is_none()
+        && track.times.len() > 1
+}
+
+/// Sample four consecutive linear rotation tracks in clip order.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+pub fn sample_rotation_batch(
+    tracks: &[AnimationTrack; 4],
+    seconds: f32,
+    cursor: &mut usize,
+    pose: &mut Pose,
+) -> Result<()> {
+    let mut a = [glam::Vec4::W; 4];
+    let mut b = a;
+    let mut u = [0.; 4];
+    let mut boundary = [None; 4];
+    for (i, track) in tracks.iter().enumerate() {
+        let hi = track.interval(seconds, cursor);
+        let lo = hi.saturating_sub(1);
+        let start = track.values.decode(lo);
+        if hi == 0 || hi == track.times.len() {
+            boundary[i] = Some(start.normalize_or(glam::Vec4::W));
+        } else {
+            u[i] = (seconds - track.times[lo]) / (track.times[hi] - track.times[lo]);
+            a[i] = start.normalize();
+            b[i] = track.values.decode(hi).normalize();
+        }
+    }
+    for ((track, value), endpoint) in tracks.iter().zip(slerp4(a, b, u)).zip(boundary) {
+        pose.local
+            .get_mut(track.index as usize)
+            .ok_or(AnimationError::Target)?
+            .rotation = Quat::from_array(endpoint.unwrap_or(value).to_array());
+    }
+    Ok(())
 }
 
 /// External IK/ragdoll adapters read the composed pose and write local TRS.

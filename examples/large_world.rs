@@ -645,8 +645,17 @@ pub fn main() -> Result<()> {
     let instance = w::Instance::new(gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let mut survey = Survey::new(opts, &adapter, w::TextureFormat::Rgba8UnormSrgb)?;
+    let start = Instant::now();
     while survey.time.frame < survey.opts.frames {
         survey.draw(None)?;
     }
+    survey
+        .pipe
+        .renderer
+        .device
+        .poll(w::PollType::wait_indefinitely())?;
+    let frames = survey.opts.frames;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
+    println!("Large world | {frames} frames | {wall_ms:.3} ms/f");
     Ok(())
 }

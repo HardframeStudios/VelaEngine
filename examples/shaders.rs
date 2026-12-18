@@ -603,7 +603,8 @@ impl ShaderLab {
             self.gpu_ms = Some(ms);
         }
 
-        self.update_hud(width, height)?;
+        let summary = self.frames.summary();
+        self.update_hud(width, height, summary)?;
         let shadow_ref = use_shadow.then_some(&self.shadow_list);
 
         let clear = self.gallery.scene.background;
@@ -751,7 +752,6 @@ impl ShaderLab {
         }
 
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1e3;
-        let summary = self.frames.summary();
         let snap = ShaderSnapshot {
             scene: &self.gallery.scene,
             time: self.time,
@@ -771,8 +771,12 @@ impl ShaderLab {
         Ok(())
     }
 
-    pub fn update_hud(&mut self, width: u32, height: u32) -> std::fmt::Result {
-        let s = self.frames.summary();
+    pub fn update_hud(
+        &mut self,
+        width: u32,
+        height: u32,
+        s: vela::diagnostics::Summary,
+    ) -> std::fmt::Result {
         self.status.clear();
         writeln!(
             self.status,
@@ -813,7 +817,7 @@ impl ShaderLab {
             self.status,
             "1:Split  2:GLSL  3:TSL  D:Diff  Space:Pause  H:HUD  V:VSync  Drag:Orbit  Wheel:Zoom  R:Reset"
         )?;
-        self.draw_controls(width, height)
+        self.draw_controls(width, height, s)
     }
 }
 

@@ -489,6 +489,7 @@ fn main() -> Result<()> {
     });
     let view = target.create_view(&Default::default());
     let frames = demo.opts.frames.unwrap_or(90);
+    let start = Instant::now();
     for frame in 0..frames {
         match frame {
             0 => demo.actions.feed(KeyCode::KeyD, 1.),
@@ -503,6 +504,7 @@ fn main() -> Result<()> {
     demo.renderer
         .device
         .poll(w::PollType::wait_indefinitely())?;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);
     if let Some(path) = &demo.opts.output {
         readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
     }
@@ -597,6 +599,7 @@ fn main() -> Result<()> {
             "direction_ns": direction_ns, "sensor_ns": sensor_ns,
             "targets": targets.len(), "scalar_ns": scalar_ns, "nearest_ns": nearest_ns,
             "route_ns": route_ns, "expanded": game.search.expanded, "frames": frames,
+            "wall_ms": wall_ms,
             "steer_ns": steer_ns, "moving_ns": moving_ns,
             "tap_ns_small": tap_ns_small, "tap_ns_large": tap_ns_large,
         });

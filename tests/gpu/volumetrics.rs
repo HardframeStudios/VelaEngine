@@ -293,6 +293,20 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     }
 
     // 3. Check bit-exact parity between SIMD and scalar Z -> Y -> X tile culling.
+    use vela::lighting::simd_fog_cull::find_convex_x_span_simd;
+    for width in [0, 3, 16, 17, 63, 64, 65, 127, 129] {
+        for center in [-5., 0., 7., 63.5, 64., 128., 150.] {
+            let planes: Vec<_> = (0..=width).map(|i| center - i as f32).collect();
+            let mut hits = planes
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, p)| (p[0] >= -1. && p[1] <= 1.).then_some(i));
+            let expected = hits.next().map_or((width, 0), |first| {
+                (first, hits.next_back().unwrap_or(first) + 1)
+            });
+            assert_eq!(find_convex_x_span_simd(&planes, 1.), expected);
+        }
+    }
     let proj = Camera::perspective(55.0, 0.1, 400.0).projection_matrix(16.0 / 9.0)?;
     let cam =
         CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400.0, false);

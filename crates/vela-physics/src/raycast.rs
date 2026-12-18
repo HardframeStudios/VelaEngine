@@ -106,6 +106,55 @@ impl Ray {
         })
     }
 }
+impl crate::broadphase::Packet {
+    #[inline]
+    pub fn ray_mask(&self, ray: Ray, limit: f32) -> u32 {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; each load reads one complete initialized row.
+            unsafe {
+                let zero = _mm_setzero_ps();
+                let mut near = zero;
+                let mut far = _mm_set1_ps(limit);
+                let mut alive = _mm_castsi128_ps(_mm_set1_epi32(-1));
+                for axis in 0..3 {
+                    let origin = _mm_set1_ps(ray.origin[axis]);
+                    let low = _mm_sub_ps(_mm_loadu_ps(self.min[axis].as_ptr()), origin);
+                    let high = _mm_sub_ps(_mm_loadu_ps(self.max[axis].as_ptr()), origin);
+                    let d = ray.direction[axis];
+                    if d == 0. {
+                        let reject = _mm_or_ps(_mm_cmpgt_ps(low, zero), _mm_cmplt_ps(high, zero));
+                        alive = _mm_andnot_ps(reject, alive);
+                    } else {
+                        let dir = _mm_set1_ps(d);
+                        let a = _mm_div_ps(low, dir);
+                        let b = _mm_div_ps(high, dir);
+                        near = _mm_max_ps(near, _mm_min_ps(a, b));
+                        far = _mm_min_ps(far, _mm_max_ps(a, b));
+                        alive = _mm_and_ps(alive, _mm_cmple_ps(near, far));
+                    }
+                }
+                _mm_movemask_ps(alive) as u32
+            }
+        }
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            let mut mask = 0;
+            for lane in 0..4 {
+                let low = Vec3::from(self.min.map(|v| v[lane]));
+                let high = Vec3::from(self.max.map(|v| v[lane]));
+                if ray
+                    .relative_slabs(low - ray.origin, high - ray.origin, limit)
+                    .is_some()
+                {
+                    mask |= 1 << lane;
+                }
+            }
+            mask
+        }
+    }
+}
 impl SpatialWorld {
     /// Direction need not be normalized. Distances and limit are world units.
     pub fn raycast(
@@ -150,18 +199,23 @@ impl SpatialWorld {
         visit: &mut impl FnMut(&Collider, f32) -> f32,
     ) -> f32 {
         let node = &self.nodes[index];
-        for (lane, &link) in node.links[..node.count].iter().enumerate() {
-            let low = Vec3::from(node.bounds.min.map(|v| v[lane]));
-            let high = Vec3::from(node.bounds.max.map(|v| v[lane]));
-            if ray
-                .relative_slabs(low - ray.origin, high - ray.origin, limit)
-                .is_some()
-            {
-                limit = if node.leaf {
-                    visit(&self.colliders[link], limit)
-                } else {
-                    self.trace(link, ray, limit, visit)
-                };
+        let lanes = (1 << node.count) - 1;
+        let mut hits = node.bounds.ray_mask(ray, limit) & lanes;
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let link = node.links[lane];
+            let before = limit;
+            limit = if node.leaf {
+                visit(&self.colliders[link], limit)
+            } else {
+                self.trace(link, ray, limit, visit)
+            };
+            // Visitors can tighten or extend the ray. Retest only later
+            // siblings so callback order matches a lane-by-lane traversal.
+            if limit != before && lane + 1 < node.count {
+                let remaining = lanes & (u32::MAX << (lane + 1));
+                hits = node.bounds.ray_mask(ray, limit) & remaining;
             }
         }
         limit

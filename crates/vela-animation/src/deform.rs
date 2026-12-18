@@ -135,9 +135,13 @@ impl Skin {
     #[inline]
     pub fn invertible(m: Mat4) -> bool {
         // For affine binds the determinant only depends on the linear part.
-        // Check translation separately; it can be invalid even at unit scale.
-        if m.row(3) == Vec4::W {
-            let det = Mat3::from_mat4(m).determinant();
+        // Check the translation/row separately; they can be invalid even at unit scale.
+        let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+        if x.w == 0. && y.w == 0. && z.w == 0. && m.w_axis.w == 1. {
+            // Same operation order as `Mat3::from_mat4(m).determinant()`:
+            // determinant = x . (y cross z).
+            let det = ((x.x * (y.y * z.z - y.z * z.y)) + (x.y * (y.z * z.x - y.x * z.z)))
+                + (x.z * (y.x * z.y - y.y * z.x));
             det.is_finite() && det != 0. && m.w_axis.is_finite()
         } else {
             let det = m.determinant();

@@ -1,7 +1,22 @@
 //! One-time bake from linear equirectangular RGB to a split-sum lighting probe.
 //! Y up, -Z at the center of the panorama, +X at u=.75. No image codec required.
 use glam::{DVec3, Vec3};
-use std::f32::consts::{PI, TAU};
+use std::{
+    f32::consts::{PI, TAU},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+/// Most threads one [`Probe::bake`] spawns.
+pub const MAX_BAKE_THREADS: usize = 16;
+
+/// Whether a bake is long enough to pay for spawning threads: about a millisecond
+/// of filtered lookups on one core.
+pub fn texels_worth_threads(size: u32, samples: u32) -> bool {
+    u64::from(size) * u64::from(size) * u64::from(samples) >= 32_768
+}
 
 /// Mip-major, then WebGPU cube face order (+X,-X,+Y,-Y,+Z,-Z), RGBA16F.
 /// SH polynomial coefficients include cosine convolution and Lambert's 1/pi.
@@ -160,51 +175,88 @@ impl Probe {
                 .clamp(Vec3::ZERO, Vec3::splat(65504.))
         };
         let diffuse = panorama_diffuse(pixels.chunks_exact(w));
-        let mut texels = Vec::with_capacity(8 * size as usize * size as usize - 2);
-        let mut kernel = Vec::with_capacity(samples as usize);
         let last = size.ilog2();
-        for mip in 0..=last {
-            let side = size >> mip;
-            kernel.clear();
-            if mip != 0 {
-                let alpha2 = (mip as f32 / last as f32).powi(4);
-                // Hammersley GGX half vectors for V=N. Reflect once per mip,
-                // retaining just the directions above the tangent plane.
-                for i in 0..samples {
-                    let t = i.reverse_bits() as f32 * (1. / 4294967296.);
-                    let z = 2. * (1. - t) / (1. - t + alpha2 * t) - 1.;
-                    if z > 0. {
-                        let (s, c) = (TAU * i as f32 / samples as f32).sin_cos();
-                        let r = (1. - z * z).max(0.).sqrt();
-                        kernel.push(Vec3::new(c * r, s * r, z));
+        // Hammersley GGX half vectors for V=N. Reflect once per mip, retaining just
+        // the directions above the tangent plane. Mip zero is sharp: no kernel.
+        let kernels: Vec<Vec<Vec3>> = (0..=last)
+            .map(|mip| {
+                let mut kernel = Vec::with_capacity(if mip == 0 { 0 } else { samples as usize });
+                if mip != 0 {
+                    let alpha2 = (mip as f32 / last as f32).powi(4);
+                    for i in 0..samples {
+                        let t = i.reverse_bits() as f32 * (1. / 4294967296.);
+                        let z = 2. * (1. - t) / (1. - t + alpha2 * t) - 1.;
+                        if z > 0. {
+                            let (s, c) = (TAU * i as f32 / samples as f32).sin_cos();
+                            let r = (1. - z * z).max(0.).sqrt();
+                            kernel.push(Vec3::new(c * r, s * r, z));
+                        }
                     }
                 }
-            }
-            let coord = |i| (2. * i as f32 + 1.) / side as f32 - 1.;
+                kernel
+            })
+            .collect();
+        let mut texels = vec![[0u16; 4]; 8 * size as usize * size as usize - 2];
+        // Every texel is its own integral, so rows of texels are independent jobs.
+        // Mip-major, face, then row: the order of `texels`.
+        let mut rows = Vec::with_capacity(6 * (2 * size as usize - 1));
+        let mut rest = texels.as_mut_slice();
+        for mip in 0..=last {
+            let side = (size >> mip) as usize;
             for face in 0..6 {
                 for y in 0..side {
-                    for x in 0..side {
-                        let (u, v) = (coord(x), coord(y));
-                        let n = face_direction(face, u, v);
-                        let rgb = if mip == 0 {
-                            sample(n)
-                        } else {
-                            let (a, b) = n.any_orthonormal_pair();
-                            let mut sum = [0.; 4];
-                            for l in &kernel {
-                                accumulate(&mut sum, sample(a * l.x + b * l.y + n * l.z), l.z);
-                            }
-                            Vec3::from_slice(&sum) / sum[3]
-                        };
-                        texels.push(
-                            rgb.extend(1.)
-                                .to_array()
-                                .map(|x| half::f16::from_f32(x.min(65504.)).to_bits()),
-                        );
-                    }
+                    let (row, tail) = rest.split_at_mut(side);
+                    rest = tail;
+                    rows.push(Mutex::new((mip as usize, face, y, row)));
                 }
             }
         }
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(job) = rows.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let mut job = job.lock().unwrap_or_else(PoisonError::into_inner);
+                let (mip, face, y, ref mut row) = *job;
+                let (side, kernel) = (row.len(), &kernels[mip]);
+                let coord = |i: usize| (2. * i as f32 + 1.) / side as f32 - 1.;
+                for (x, texel) in row.iter_mut().enumerate() {
+                    let n = face_direction(face, coord(x), coord(y));
+                    let rgb = if mip == 0 {
+                        sample(n)
+                    } else {
+                        let (a, b) = n.any_orthonormal_pair();
+                        let mut sum = [0.; 4];
+                        for l in kernel {
+                            accumulate(&mut sum, sample(a * l.x + b * l.y + n * l.z), l.z);
+                        }
+                        Vec3::from_slice(&sum) / sum[3]
+                    };
+                    *texel = rgb
+                        .extend(1.)
+                        .to_array()
+                        .map(|x| half::f16::from_f32(x.min(65504.)).to_bits());
+                }
+            }
+        };
+        // A 64-pixel probe at 128 samples is 0.8 million panorama lookups, each an
+        // atan2 and an acos: 33 ms on one thread. Small probes are not worth a spawn.
+        let threads = if texels_worth_threads(size, samples) {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            1
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|scope| {
+            for _ in 1..threads.min(MAX_BAKE_THREADS) {
+                scope.spawn(work);
+            }
+            work();
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = threads;
+            work();
+        }
+        drop(rows);
         Some(Self {
             size,
             texels,

@@ -48,7 +48,7 @@ impl Prototype {
             let x = (i as f64 - center).abs() * scale;
             let j = x as usize;
             *k = if j < self.half.len() - 1 {
-                self.half[j] + (self.half[j + 1] - self.half[j]) * (x - j as f64) as f32
+                self.half[j] + (self.half[j + 1] - self.half[j]) * x.fract() as f32
             } else {
                 0.
             };
@@ -63,8 +63,18 @@ impl Prototype {
         if !(0.0..frames.len() as f64).contains(&pos) {
             return [0.; 2];
         }
-        let mut scratch = [0.; MAX_TAPS];
-        let kernel = &mut scratch[..self.taps(step)];
+        // Most non-repeating reductions (e.g. 96 to 44.1 kHz) need
+        // fewer than 128 taps. Don't zero an 8 KiB buffer for each frame.
+        let taps = self.taps(step);
+        let mut short;
+        let mut long;
+        let kernel = if taps <= 128 {
+            short = [0.; 128];
+            &mut short[..taps]
+        } else {
+            long = [0.; MAX_TAPS];
+            &mut long[..taps]
+        };
         self.fill(kernel, step, pos.fract());
         Sinc::apply(kernel, frames, pos as usize, wrap)
     }

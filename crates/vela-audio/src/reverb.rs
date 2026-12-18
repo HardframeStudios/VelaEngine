@@ -1,0 +1,230 @@
+//! Stereo room return. Prepare on the control thread, then call `process` on
+//! the effects submix before adding music, or `wet` on a separate room send.
+//! Keep feeding silence after the source stops: the room owns its own tail.
+use crate::{Frame, Ramps, simd};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReverbSettings {
+    /// Scale of all acoustic path lengths, 0.25..=4.
+    pub size: f32,
+    /// Approximate low-frequency time to decay by 60 dB, 0.1..=20 seconds.
+    pub decay: f32,
+    /// Corresponding time at Nyquist, 0.05..=decay seconds.
+    pub high_decay: f32,
+    /// Linear gains of discrete reflections and diffuse sound respectively.
+    pub early: f32,
+    pub late: f32,
+}
+impl Default for ReverbSettings {
+    fn default() -> Self {
+        Self {
+            size: 1.,
+            decay: 1.4,
+            high_decay: 0.38,
+            early: 0.24,
+            late: 0.2,
+        }
+    }
+}
+
+pub struct Delay {
+    pub samples: Box<[f32]>,
+    pub head: usize,
+}
+impl Delay {
+    pub fn new(length: usize) -> Self {
+        Self {
+            samples: vec![0.; length.max(1)].into_boxed_slice(),
+            head: 0,
+        }
+    }
+    #[inline]
+    pub fn push(&mut self, value: f32) {
+        // Kill inaudible tails before subnormals slow down the feedback path.
+        self.samples[self.head] = if value.abs() > 1e-25 { value } else { 0. };
+        self.head += 1;
+        if self.head == self.samples.len() {
+            self.head = 0;
+        }
+    }
+    /// Lossless all-pass section for building echo density before feedback.
+    #[inline]
+    pub fn diffuse(&mut self, input: f32, coefficient: f32) -> f32 {
+        let out = self.samples[self.head] - coefficient * input;
+        self.push(input + coefficient * out);
+        out
+    }
+}
+
+pub struct Reverb {
+    pub rate: u32,
+    pub early: f32,
+    pub late: f32,
+    /// Automatable return gain. Does not change the energy inside the room.
+    pub gain: f32,
+    pub previous: Option<f32>,
+    pub ramps: Ramps,
+    pub reflections: Box<[Frame]>,
+    pub paths: [usize; 4],
+    pub head: usize,
+    pub diffusers: [Delay; 4],
+    pub lines: [Delay; 8],
+    pub feed: [f32; 8],
+    pub pole: [f32; 8],
+    pub memory: [f32; 8],
+}
+impl Reverb {
+    /// Supports 8–384 kHz. No allocation, locks or transcendentals after setup.
+    pub fn new(rate: u32, settings: ReverbSettings) -> Option<Self> {
+        let ReverbSettings {
+            size,
+            decay,
+            high_decay,
+            early,
+            late,
+        } = settings;
+        if !(8000..=384000).contains(&rate)
+            || !(0.25..=4.).contains(&size)
+            || !(0.1..=20.).contains(&decay)
+            || !(0.05..=decay).contains(&high_decay)
+            || !(0.0..=1.).contains(&early)
+            || !(0.0..=1.).contains(&late)
+        {
+            return None;
+        }
+        let samples = |ms: f32| (rate as f32 * size * ms * 0.001).round() as usize;
+        let paths = [6.7, 10.9, 16.3, 23.9].map(samples);
+        let diffusers = [2.3, 3.7, 5.3, 7.1].map(|ms| Delay::new(samples(ms) | 1));
+        // Unequal prime periods avoid short common repeat cycles at different
+        // output rates. Delay lengths and the prime search are bounded above
+        // by the validated rate and room scale.
+        let lines = [19.1, 22.7, 27.1, 30.7, 34.9, 39.7, 43.3, 48.7].map(|ms| {
+            let mut n = samples(ms) | 1;
+            while (3..)
+                .step_by(2)
+                .take_while(|d| d * d <= n)
+                .any(|d| n.is_multiple_of(d))
+            {
+                n += 2;
+            }
+            Delay::new(n)
+        });
+        let mut feed = [0.; 8];
+        let mut pole = [0.; 8];
+        for (i, line) in lines.iter().enumerate() {
+            // Set DC and Nyquist gains independently. Each traversal loses
+            // 60 dB * delay_seconds / RT60, not a fixed amount per bounce.
+            let exponent = -3. * line.samples.len() as f32 / rate as f32;
+            let dc = 10_f32.powf(exponent / decay);
+            let hf = 10_f32.powf(exponent / high_decay);
+            // Extreme room sizes and damping can round the pole to unity.
+            // Keep the line strictly dissipative even in single precision.
+            pole[i] = ((dc - hf) / (dc + hf)).min(0.9999);
+            feed[i] = dc * (1. - pole[i]);
+        }
+        Some(Self {
+            rate,
+            early,
+            late,
+            gain: 1.,
+            previous: None,
+            ramps: Ramps::default(),
+            reflections: vec![[0.; 2]; paths[3] + 1].into_boxed_slice(),
+            paths,
+            head: 0,
+            diffusers,
+            lines,
+            feed,
+            pole,
+            memory: [0.; 8],
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.reflections.fill([0.; 2]);
+        self.head = 0;
+        self.memory.fill(0.);
+        self.previous = None;
+        self.ramps = Ramps::default();
+        for line in self.lines.iter_mut().chain(&mut self.diffusers) {
+            line.samples.fill(0.);
+            line.head = 0;
+        }
+    }
+
+    /// Normalized eight-point Hadamard butterfly: redistribute feedback
+    /// without amplifying it. Only the two damping coefficients remove energy.
+    #[inline]
+    pub fn scatter(mut x: [f32; 8]) -> [f32; 8] {
+        for width in [4, 2, 1] {
+            for pair in x.chunks_exact_mut(2 * width) {
+                let (a, b) = pair.split_at_mut(width);
+                for (a, b) in a.iter_mut().zip(b) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+        }
+        x.map(|v| v * (0.5 * std::f32::consts::FRAC_1_SQRT_2))
+    }
+
+    /// Render only the return for one stereo frame. The input can be an
+    /// independent pre-occlusion send. Left and right never collapse to mono.
+    #[inline]
+    pub fn wet(&mut self, input: Frame) -> Frame {
+        // Reserve exponent headroom for feedback, including extreme finite PCM.
+        let input = input.map(|v| if v.abs() <= 1e18 { v } else { 0. });
+        self.reflections[self.head] = input;
+        let len = self.reflections.len();
+        let [a, b, c, d] = self.paths.map(|delay| {
+            let i = if self.head >= delay {
+                self.head
+            } else {
+                self.head + len
+            };
+            self.reflections[i - delay]
+        });
+        self.head += 1;
+        if self.head == len {
+            self.head = 0;
+        }
+        let early = [
+            0.7 * a[0] + 0.45 * b[1] - 0.32 * c[0] + 0.21 * d[1],
+            0.7 * b[1] + 0.45 * a[0] + 0.32 * d[1] - 0.21 * c[0],
+        ];
+        let [l1, r1, l2, r2] = &mut self.diffusers;
+        let l = 0.5 * l2.diffuse(l1.diffuse(input[0], 0.67), -0.58);
+        let r = 0.5 * r2.diffuse(r1.diffuse(input[1], -0.67), 0.58);
+        let send = [l, r, -r, l, r, -l, l, r];
+        let x = self.lines.each_ref().map(|line| line.samples[line.head]);
+        self.memory = std::array::from_fn(|i| {
+            let y = x[i] * self.feed[i] + self.memory[i] * self.pole[i];
+            if y.abs() > 1e-25 { y } else { 0. }
+        });
+        let feedback = Self::scatter(self.memory);
+        for ((line, y), s) in self.lines.iter_mut().zip(feedback).zip(send) {
+            line.push(y + s);
+        }
+        let late = [x[0] - x[3] + x[4] + x[7], x[1] + x[2] - x[5] + x[6]];
+        let gain = if self.gain.is_finite() {
+            self.gain.clamp(0., 4.)
+        } else {
+            0.
+        };
+        if let Some(last) = self.previous.replace(gain)
+            && last != gain
+        {
+            self.ramps.retarget(([last; 2], 0.), [gain; 2], 0.);
+        }
+        self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+        let gain = self.ramps.gain([gain; 2])[0];
+        std::array::from_fn(|i| gain * (early[i] * self.early + late[i] * (0.5 * self.late)))
+    }
+
+    /// In-place insert. Preserve dry headroom; limit at the final device sink.
+    pub fn process(&mut self, block: &mut [Frame]) {
+        for frame in block {
+            let wet = self.wet(*frame);
+            simd::add_frame(frame, wet, [1.; 2]);
+        }
+    }
+}

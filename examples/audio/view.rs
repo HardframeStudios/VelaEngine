@@ -463,7 +463,9 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         if muted { GOLD } else { MINT },
         if muted {
             "OFFLINE"
-        } else if lab.dry {
+        } else if lab.mode == Monitor::Reverb {
+            "WET HRTF"
+        } else if lab.mode == Monitor::Dry {
             "DRY HRTF"
         } else {
             "ROOM MIC"
@@ -608,6 +610,6 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
         775,
         1,
         MUTED,
-        "1 2 3  GATES    D  ALL    F  FREQUENCY    LEFT / RIGHT  SOURCE / PROBE    H  DRY / ROOM    SPACE  PAUSE    R  REPLAY    PICKUP AT 0.02%",
+        "1 2 3  GATES    D  ALL    F  FREQUENCY    LEFT / RIGHT  SOURCE / PROBE    H  DRY    B  REVERB    SPACE  PAUSE    R  REPLAY    PICKUP AT 0.02%",
     );
 }

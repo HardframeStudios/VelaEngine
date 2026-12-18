@@ -22,9 +22,13 @@ pub mod archive;
 pub mod decode;
 #[cfg(feature = "hrtf")]
 pub mod hrtf;
+#[cfg(feature = "occlusion")]
+pub mod occlusion;
 #[cfg(feature = "output")]
 pub mod output;
 pub mod resample;
+#[cfg(feature = "reverb")]
+pub mod reverb;
 #[cfg(feature = "room")]
 pub mod room;
 pub mod simd;
@@ -157,6 +161,8 @@ pub struct Voice {
     pub priority: u8,
     #[cfg(all(feature = "voices", feature = "spatial"))]
     pub transmission: f32,
+    #[cfg(feature = "occlusion")]
+    pub obstruction: occlusion::Obstruction,
     pub cursor: f64,
     /// Source position in units of 1 / bus.rate frames. At unity pitch,
     /// both the increment and loop period are exact integers.
@@ -185,6 +191,8 @@ impl Voice {
             priority: 0,
             #[cfg(all(feature = "voices", feature = "spatial"))]
             transmission: 1.,
+            #[cfg(feature = "occlusion")]
+            obstruction: Default::default(),
             cursor: 0.,
             phase_ticks: 0.,
             rendered_cursor: 0.,
@@ -231,6 +239,10 @@ impl Voice {
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
+        #[cfg(feature = "occlusion")]
+        {
+            self.obstruction = Default::default();
+        }
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
             filter.reset();
@@ -300,6 +312,13 @@ impl Voice {
         if self.cursor != self.rendered_cursor {
             self.seek(self.cursor);
         }
+        #[cfg(feature = "occlusion")]
+        if self.emitter.is_some() {
+            self.obstruction
+                .aim(bus.rate, self.transmission, self.previous.is_none());
+        } else {
+            self.obstruction = Default::default();
+        }
         if let Some(previous) = self.previous.replace((target, ticks)) {
             self.ramps.retarget(previous, target, ticks);
         }
@@ -333,9 +352,14 @@ impl Voice {
         let samples = &self.clip.frames;
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
+        #[cfg(feature = "occlusion")]
+        let obstructed = self.obstruction.active();
+        #[cfg(not(feature = "occlusion"))]
+        let obstructed = false;
         // Skip the resampler at native rate. Leave a final partial span
         // to the filtered loop when it will need to drain an FIR tail.
-        if !samples.is_empty()
+        if !obstructed
+            && !samples.is_empty()
             && step == 1.
             && self.ramps.step_left == 0
             && self.cursor == self.cursor.trunc()
@@ -479,6 +503,17 @@ impl Voice {
             } else {
                 frame
             };
+            // The last transmitted sample is still input to the HRIR.
+            #[cfg(all(feature = "occlusion", feature = "hrtf"))]
+            let transmitted = self.obstruction.tail > 0;
+            #[cfg(feature = "occlusion")]
+            let frame = if self.obstruction.active() {
+                [self.obstruction.process(frame[0], active); 2]
+            } else {
+                frame
+            };
+            #[cfg(all(feature = "occlusion", feature = "hrtf"))]
+            let active = active || transmitted;
             #[cfg(feature = "hrtf")]
             let frame = if let Some(f) = &mut filter {
                 if active {
@@ -496,6 +531,10 @@ impl Voice {
                 simd::add_frame(dst, frame, gain);
             }
             if !self.looping && phase >= period {
+                #[cfg(feature = "occlusion")]
+                if self.obstruction.tail > 0 {
+                    continue;
+                }
                 #[cfg(feature = "hrtf")]
                 if filter.as_ref().is_some_and(|f| f.tail > 0) {
                     continue;

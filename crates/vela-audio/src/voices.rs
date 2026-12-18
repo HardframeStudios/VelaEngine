@@ -114,6 +114,8 @@ impl Voice {
         if period == 0. || frames == 0 {
             return;
         }
+        #[cfg(feature = "occlusion")]
+        self.obstruction.skip(frames);
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural
             && filter.direction.is_some()

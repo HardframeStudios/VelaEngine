@@ -13,10 +13,15 @@ use vela::{
     },
 };
 
-pub fn listen(music: Option<&str>, gates: [bool; 3], walls: Walls) -> Result<(Lab, cpal::Stream)> {
+pub fn listen(
+    music: Option<&str>,
+    gates: [bool; 3],
+    walls: Walls,
+    mode: Monitor,
+) -> Result<(Lab, cpal::Stream)> {
     let output = Output::system()?;
     let rate = output.config.sample_rate();
-    let (tx, pulse) = Music::channel(rate as usize / 5);
+    let (tx, pulse) = Music::channel(rate as usize * 3 / 2);
     let mut mixer = Mixer::new(rate, 0);
     mixer.music.push(pulse);
     if let Some(path) = music {
@@ -45,7 +50,7 @@ pub fn listen(music: Option<&str>, gates: [bool; 3], walls: Walls) -> Result<(La
         )))]
         anyhow::bail!("enable the audio codec feature for {path}");
     }
-    let lab = Lab::new(rate, Some(tx), gates, walls)?;
+    let lab = Lab::new(rate, Some(tx), gates, walls, mode)?;
     let stream = output.play(
         move |block| mixer.render(block),
         |err| eprintln!("audio: {err}"),
@@ -108,7 +113,7 @@ impl Lab {
                 self.probe = maze::PROBE;
                 self.gates = [false; 3];
                 *walls = Walls::classic();
-                self.dry = false;
+                self.mode = Monitor::Probe;
             }
             _ => return false,
         }
@@ -199,9 +204,18 @@ impl Host {
                         self.phase = 0.;
                         self.clock = Instant::now();
                     }
-                    KeyCode::KeyH | KeyCode::KeyR => {
-                        if key == KeyCode::KeyH {
-                            self.lab.dry = !self.lab.dry;
+                    KeyCode::KeyH | KeyCode::KeyB | KeyCode::KeyR => {
+                        if key != KeyCode::KeyR {
+                            let mode = if key == KeyCode::KeyH {
+                                Monitor::Dry
+                            } else {
+                                Monitor::Reverb
+                            };
+                            self.lab.mode = if self.lab.mode == mode {
+                                Monitor::Probe
+                            } else {
+                                mode
+                            };
                             self.lab.monitor()?;
                         } else {
                             self.lab.play();
@@ -290,7 +304,8 @@ impl Host {
                 .metric("Transmission", self.lab.walls.transmit)
                 .metric("Absorption", self.lab.walls.absorb)
                 .metric("Challenge solved", self.lab.solved())
-                .metric("Binaural", self.lab.dry);
+                .metric("Binaural", self.lab.mode != Monitor::Probe)
+                .metric("Reverb", self.lab.mode == Monitor::Reverb);
             if let Some(budget) = &self.lab.preview.renderer.mixer.budget {
                 frame
                     .metric("Dry voices", budget.stats.audible as u32)
@@ -347,12 +362,13 @@ pub fn run(
     vsync: bool,
     gates: [bool; 3],
     walls: Walls,
+    mode: Monitor,
 ) -> Result<()> {
-    let (lab, _stream) = match listen(music.as_deref(), gates, walls) {
+    let (lab, _stream) = match listen(music.as_deref(), gates, walls, mode) {
         Ok((lab, s)) => (lab, Some(s)),
         Err(e) if music.is_none() => {
             eprintln!("audio unavailable: {e}");
-            (Lab::new(48000, None, gates, walls)?, None)
+            (Lab::new(48000, None, gates, walls, mode)?, None)
         }
         Err(e) => return Err(e),
     };

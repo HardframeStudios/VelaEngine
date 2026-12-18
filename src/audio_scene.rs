@@ -16,6 +16,9 @@ use glam::{Mat3, Quat, Vec3};
 pub struct Occlusion {
     pub filter: crate::physics::Filter,
     pub transmission: f32,
+    /// Source disk radius in world metres. Zero casts just the centre ray;
+    /// positive radii also test four points on the listener-facing disk.
+    pub radius: f32,
 }
 #[cfg(feature = "audio-occlusion")]
 impl Default for Occlusion {
@@ -23,6 +26,7 @@ impl Default for Occlusion {
         Self {
             filter: Default::default(),
             transmission: 0.25,
+            radius: 0.,
         }
     }
 }
@@ -85,15 +89,36 @@ impl AudioScene {
                 return 1.;
             };
             let delta = position - origin;
-            let length = delta.length();
-            if length > 0.
-                && world
-                    .raycast(origin, delta, length.next_down(), obstruction.filter)
-                    .is_some()
+            let blocked = |ray: Vec3| {
+                let length = ray.length();
+                length > 0.
+                    && world
+                        .raycast(origin, ray, length.next_down(), obstruction.filter)
+                        .is_some()
+            };
+            let radius = obstruction.radius;
+            let mut hits = u32::from(blocked(delta));
+            let mut rays = 1;
+            if radius.is_finite()
+                && radius > 0.
+                && let Some(axis) = delta.try_normalize()
             {
-                obstruction.transmission.clamp(0., 1.)
+                let (u, v) = axis.any_orthonormal_pair();
+                for offset in [u, -u, v, -v] {
+                    hits += u32::from(blocked(delta + offset * radius));
+                }
+                rays = 5;
+            }
+            if hits == 0 {
+                return 1.;
+            }
+            let t = obstruction.transmission.clamp(0., 1.);
+            // Equal-area samples represent independent patches of the source.
+            // Average power, not amplitude, for partially visible emitters.
+            if hits == rays {
+                t
             } else {
-                1.
+                (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
             }
         })
     }

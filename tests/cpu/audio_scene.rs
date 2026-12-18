@@ -89,6 +89,14 @@ fn filtered_obstruction_uses_only_the_listener_source_segment() -> anyhow::Resul
     renderer.render(&mut out);
     assert_eq!(out[0], [0., 0.125]);
     if let Some(occ) = scene.get_mut::<Occlusion>(emitter) {
+        occ.radius = 1.;
+    }
+    audio.sync_occluded(&scene, &world)?;
+    renderer.render(&mut out);
+    // Only the centre of the disk is blocked by the narrow post.
+    let expected = 0.5 * ((4. + 0.25_f32.powi(2)) / 5.).sqrt();
+    assert!((out[127][1] - expected).abs() < 1e-6);
+    if let Some(occ) = scene.get_mut::<Occlusion>(emitter) {
         occ.filter.ignore = Some(1);
     }
     audio.sync_occluded(&scene, &world)?;

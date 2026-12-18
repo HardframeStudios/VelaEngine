@@ -5,8 +5,8 @@
 //! [ ]: halve/double selected surface mass, -/=: adjust its backed absorption.
 //! Backspace: sealed concrete challenge. Reach the probe in <75 ms with <=2 gates.
 //! 1/2/3: toggle gate, D: all. Left/right click in air moves source/probe.
-//! H: dry binaural (scene voices), Space: freeze, R: replay.
-//! --dry --output file.ppm renders the scene preview without a device.
+//! H: dry binaural, B: binaural with room reflections, Space: freeze, R: replay.
+//! --dry or --reverb with --output file.ppm previews without a device.
 //! --output file.ppm --tick 950 --gates 13 --walls glass --frequency 195
 //! --walls mixed|classic|<material>, --sealed and --no-absorption work live too.
 //! --music file.ogg streams a soundtrack with the matching audio-* codec.
@@ -27,6 +27,7 @@ use vela::{
     audio::{
         AudioListener, AudioRenderer, AudioSource, Clip, Mixer, Playback, Voice,
         hrtf::{Bank, Binaural},
+        reverb::Reverb,
         room::{Room, pulse},
         stream::{Music, Producer},
     },
@@ -42,6 +43,13 @@ pub const STEPS: usize = 1920;
 pub const STRIDE: usize = 5;
 pub const SIZE: [usize; 2] = [1512, 800];
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Monitor {
+    Probe,
+    Dry,
+    Reverb,
+}
+
 pub struct Lab {
     pub room: Room,
     pub source: [usize; 2],
@@ -53,7 +61,8 @@ pub struct Lab {
     pub pointer: Option<[usize; 2]>,
     pub flow: Vec<flow::Flow>,
     pub show_flow: bool,
-    pub dry: bool,
+    pub mode: Monitor,
+    pub reverb: Reverb,
     pub history: Vec<f32>,
     pub recording: Vec<[f32; 2]>,
     pub elapsed_ms: f32,
@@ -131,6 +140,7 @@ impl Lab {
         tx: Option<Producer<[f32; 2]>>,
         gates: [bool; 3],
         walls: Walls,
+        mode: Monitor,
     ) -> Result<Self> {
         let room = Room::new(W, H, DX, 343.).context("invalid room")?;
         let mixer = Mixer::new(rate, 1);
@@ -147,12 +157,13 @@ impl Lab {
             pointer: None,
             flow: Vec::with_capacity(maze::PLAN.len() * maze::PLAN[0].len() / 2),
             show_flow: true,
-            dry: false,
+            mode,
+            reverb: Reverb::new(rate, Default::default()).context("unsupported room rate")?,
             history: Vec::with_capacity(W * H * STEPS / STRIDE),
             recording: Vec::with_capacity(STEPS),
             elapsed_ms: 0.,
             mixer,
-            playback: vec![[0.; 2]; rate as usize / 5],
+            playback: Vec::with_capacity(rate as usize * 3 / 2),
             tx,
             pending_play: false,
             limited: false,
@@ -200,9 +211,17 @@ impl Lab {
         self.monitor()
     }
     pub fn monitor(&mut self) -> Result<()> {
-        if self.dry {
+        let rate = self.mixer.bus.rate as usize;
+        let wet = self.mode == Monitor::Reverb;
+        self.playback
+            .resize(if wet { rate * 3 / 2 } else { rate / 5 }, [0.; 2]);
+        if self.mode != Monitor::Probe {
             self.preview
                 .render(self.source, self.probe, self.walls.hz, &mut self.playback)?;
+            if wet {
+                self.reverb.reset();
+                self.reverb.process(&mut self.playback);
+            }
         } else {
             let rate = self.room.dt.recip().round() as u32;
             let frames = self
@@ -244,6 +263,7 @@ impl Lab {
     pub fn flush_playback(&mut self) {
         if self.pending_play
             && let Some(tx) = &mut self.tx
+            && tx.slots() == self.mixer.bus.rate as usize * 3 / 2
         {
             self.pending_play = tx.push_entire_slice(&self.playback).is_err();
         }
@@ -256,7 +276,7 @@ fn main() -> Result<()> {
     let mut gates = [false; 3];
     let mut walls = Walls::default();
     let (mut sealed, mut vsync) = (false, false);
-    let mut dry = false;
+    let mut mode = Monitor::Probe;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--benchmark" => benchmark = true,
@@ -271,7 +291,8 @@ fn main() -> Result<()> {
                 }
             }
             "--sealed" => sealed = true,
-            "--dry" => dry = true,
+            "--dry" => mode = Monitor::Dry,
+            "--reverb" => mode = Monitor::Reverb,
             "--no-absorption" => walls.absorb = false,
             "--frequency" => {
                 walls.hz = args.next().context("expected pulse frequency")?.parse()?;
@@ -315,10 +336,17 @@ fn main() -> Result<()> {
     walls.transmit &= !sealed;
     if let Some(path) = output {
         ensure!(tick < STEPS, "tick out of range");
-        let mut lab = Lab::new(48000, None, gates, walls)?;
-        if dry {
-            lab.dry = true;
-            lab.monitor()?;
+        let lab = Lab::new(48000, None, gates, walls, mode)?;
+        if mode == Monitor::Reverb {
+            ensure!(
+                lab.playback[9600..]
+                    .as_flattened()
+                    .iter()
+                    .any(|s| s.abs() > 1e-7),
+                "missing room tail"
+            );
+        }
+        if mode != Monitor::Probe {
             ensure!(
                 lab.playback.iter().flatten().any(|s| s.abs() > 0.),
                 "silent preview"
@@ -349,5 +377,5 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(frames != Some(0), "expected positive frame count");
-    window::run(music, frames, vsync, gates, walls)
+    window::run(music, frames, vsync, gates, walls, mode)
 }

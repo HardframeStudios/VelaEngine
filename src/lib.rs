@@ -90,6 +90,8 @@ pub mod prelude {
     pub use crate::animation::Skin;
     #[cfg(feature = "animation")]
     pub use crate::animation::{AnimationClip, AnimationTrack, Pose, Skeleton};
+    #[cfg(feature = "audio-reverb")]
+    pub use crate::audio::reverb::{Reverb, ReverbSettings};
     #[cfg(feature = "audio-spatial")]
     pub use crate::audio::spatial::{Emitter, Listener};
     #[cfg(feature = "audio-voices")]

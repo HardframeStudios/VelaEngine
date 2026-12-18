@@ -25,7 +25,7 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(16);
+    let mut results = Vec::with_capacity(17 + usize::from(cfg!(feature = "audio-occlusion")));
     let mut app = vela::runtime::App::new();
     let [p50, p95] = measure(|| {
         for _ in 0..1024 {
@@ -119,13 +119,34 @@ pub fn run(save: bool) -> Result<()> {
         });
         results.push((name, 8, p50, p95));
     }
+    #[cfg(feature = "audio-occlusion")]
+    {
+        mixer.voices.clear();
+        for _ in 0..8 {
+            let mut v = Voice::new(clip.clone()).repeat().at(Vec3::X);
+            v.transmission = 0.25;
+            mixer.voices.push(v);
+        }
+        let [p50, p95] = measure(|| {
+            mixer.render(black_box(&mut block));
+            black_box(&block);
+        });
+        results.push(("obstructed speakers", 8, p50, p95));
+    }
+    let mut reverb = Reverb::new(48000, Default::default()).context("reverb")?;
+    let [p50, p95] = measure(|| {
+        block.copy_from_slice(&clip.frames[..256]);
+        reverb.process(black_box(&mut block));
+        black_box(&block);
+    });
+    results.push(("stereo room return", 1, p50, p95));
     let mut room = Room::new(W, H, DX, 343.).context("room")?;
     let [p50, p95] = measure(|| {
         room.step([42, 42], 0.01);
         black_box(&room.pressure);
     });
     results.push(("room step", W * H, p50, p95));
-    let mut lab = Lab::new(48000, None, [false; 3], Walls::default())?;
+    let mut lab = Lab::new(48000, None, [false; 3], Walls::default(), Monitor::Probe)?;
     lab.layout();
     let [p50, p95] = measure(|| {
         lab.room.step(lab.source, 0.01);

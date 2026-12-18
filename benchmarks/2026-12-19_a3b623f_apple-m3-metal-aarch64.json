@@ -1,0 +1,64 @@
+{
+  "gameplay": {
+    "direction_ns": 57.105415,
+    "expanded": 78,
+    "frames": 90,
+    "label_ns": [
+      19.391875,
+      28.91021,
+      44.682085
+    ],
+    "moving_ns": 24.209375,
+    "nearest_ns": 2128.11279296875,
+    "offset_cell_ns": 4.57667,
+    "offset_scalar_ns": 9.808955,
+    "resolution": [
+      1100,
+      640
+    ],
+    "route_ns": 5480.5501708984375,
+    "scalar_ns": 9602.50341796875,
+    "sensor_ns": 52.584795,
+    "steer_ns": 15.62375,
+    "tap_ns_large": 261.276665,
+    "tap_ns_small": 57.123125,
+    "targets": 4099,
+    "wall_ms": 0.3997648111111111
+  },
+  "metadata": {
+    "commit": "a3b623f70774939304b8699935685c5389fdb7d293f259caefd9e4a494f5648b",
+    "commit_short": "a3b623f",
+    "date": "2026-12-19",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1200,
+        760
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "studio": {
+    "controls": 20,
+    "frames": 180,
+    "mean_us": 19.910800000000005,
+    "nodes": 70,
+    "p95_us": 22.334,
+    "quads": 1216,
+    "resolution": [
+      1200,
+      760
+    ],
+    "samples": 120,
+    "wall_ms": 0.41160069444444447
+  }
+}

@@ -212,23 +212,24 @@ impl GpuClusterCuller {
             bind_group_layouts: &[Some(pl.lit_bgl), Some(pl.instances_bgl), Some(&virtual_bgl)],
             immediate_size: 0,
         });
-        let lit_ldr_virtual = create_lit_pipeline_virtual(
-            device,
-            &lit_v_pl,
-            &lit_mod,
-            pl.surface_format,
-            true,
-            w::CompareFunction::Greater,
-        );
+        // The two forward pipelines compile the whole lighting model: build them on
+        // their own threads while the culling pipelines are made here.
+        let lit_job = |format, depth_write, depth_compare| {
+            let (device, layout, module) = (device.clone(), lit_v_pl.clone(), lit_mod.clone());
+            vela_shader::Background::spawn(move || {
+                create_lit_pipeline_virtual(
+                    &device,
+                    &layout,
+                    &module,
+                    format,
+                    depth_write,
+                    depth_compare,
+                )
+            })
+        };
+        let lit_ldr_virtual = lit_job(pl.surface_format, true, w::CompareFunction::Greater);
         #[cfg(feature = "hdr")]
-        let lit_hdr_virtual = create_lit_pipeline_virtual(
-            device,
-            &lit_v_pl,
-            &lit_mod,
-            HDR_FORMAT,
-            false,
-            w::CompareFunction::GreaterEqual,
-        );
+        let lit_hdr_virtual = lit_job(HDR_FORMAT, false, w::CompareFunction::GreaterEqual);
         #[cfg(feature = "hdr")]
         let prepass_virtual = {
             // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::prepass_contract().
@@ -389,9 +390,9 @@ impl GpuClusterCuller {
                 "cull_instances_late",
             ),
             dag,
-            lit_ldr_virtual,
+            lit_ldr_virtual: lit_ldr_virtual.finish(),
             #[cfg(feature = "hdr")]
-            lit_hdr_virtual,
+            lit_hdr_virtual: lit_hdr_virtual.finish(),
             #[cfg(feature = "hdr")]
             prepass_virtual,
             #[cfg(feature = "csm")]

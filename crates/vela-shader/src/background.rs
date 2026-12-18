@@ -1,0 +1,47 @@
+//! Build what the driver takes long to make on its own thread.
+//!
+//! A pipeline whose fragment shader is the whole lighting model costs the driver most
+//! of a second, and a renderer makes several of them: one per output format and vertex
+//! path. They do not depend on each other, so each compiles on its own thread while the
+//! constructor goes on, and [`Background::finish`] collects it where it is first needed.
+
+/// A value under construction, or already built where there are no threads.
+pub enum Background<T> {
+    Thread(std::thread::JoinHandle<T>),
+    Ready(T),
+}
+
+impl<T: Send + 'static> Background<T> {
+    /// Start `build` on a new thread. It sees the [`crate::cache::PipelineLibrary`] that is
+    /// current on the calling thread, so its pipelines land in the same cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn(build: impl FnOnce() -> T + Send + 'static) -> Self {
+        #[cfg(feature = "pipeline-cache")]
+        let library = crate::cache::CURRENT.with_borrow(Clone::clone);
+        Self::Thread(std::thread::spawn(move || {
+            #[cfg(feature = "pipeline-cache")]
+            if let Some(library) = library {
+                return library.scope(build);
+            }
+            build()
+        }))
+    }
+
+    /// Without threads the value is built at once.
+    #[cfg(target_arch = "wasm32")]
+    pub fn spawn(build: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self::Ready(build())
+    }
+}
+
+impl<T> Background<T> {
+    /// Wait for the value. A panic of the builder continues on this thread.
+    pub fn finish(self) -> T {
+        match self {
+            Self::Thread(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Self::Ready(value) => value,
+        }
+    }
+}

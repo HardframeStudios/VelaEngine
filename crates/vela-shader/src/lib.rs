@@ -10,6 +10,7 @@
 //! Enable `glsl` for `#version 450` GLSL preprocessing, atomic upgrading, multi-entry IR linking,
 //! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
 
+pub mod background;
 pub mod contract;
 pub mod error;
 pub mod ggx;
@@ -31,6 +32,7 @@ pub mod tsl_wgsl;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_ext;
 
+pub use background::Background;
 pub use contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,
     SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StorageFormat, StorageTextureAccess,

@@ -18,6 +18,7 @@ use crate::{
 };
 #[cfg(feature = "hdr")]
 use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
+use vela_shader::Background;
 use wgpu as w;
 
 /// World-to-unit spheres in light space; last column carries optical depth
@@ -223,35 +224,54 @@ impl LitRenderer {
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
+        // Every pipeline whose fragment stage is the lighting model costs the driver
+        // most of a second. They compile side by side while the rest is set up.
+        let lit_job = |format, depth_write, depth_compare, blend| {
+            let (device, layout, module) = (device.clone(), lit_layout.clone(), lit_mod.clone());
+            Background::spawn(move || {
+                create_lit_pipeline(
+                    &device,
+                    &layout,
+                    &module,
+                    format,
+                    depth_write,
+                    depth_compare,
+                    blend,
+                )
+            })
+        };
         #[cfg(feature = "hdr-transparency")]
-        let blend_pipeline = create_lit_pipeline(
-            device,
-            &lit_layout,
-            &lit_mod,
+        let blend_pipeline = lit_job(
             HDR_FORMAT,
             false,
             w::CompareFunction::Greater,
             Some(w::BlendState::ALPHA_BLENDING),
         );
-        let lit_ldr_pipeline = create_lit_pipeline(
-            device,
-            &lit_layout,
-            &lit_mod,
-            surface_format,
-            true,
-            w::CompareFunction::Greater,
-            None,
-        );
+        let lit_ldr_pipeline = lit_job(surface_format, true, w::CompareFunction::Greater, None);
         #[cfg(feature = "hdr")]
-        let lit_hdr_pipeline = create_lit_pipeline(
-            device,
-            &lit_layout,
-            &lit_mod,
-            HDR_FORMAT,
-            false,
-            w::CompareFunction::GreaterEqual,
-            None,
-        );
+        let lit_hdr_pipeline = lit_job(HDR_FORMAT, false, w::CompareFunction::GreaterEqual, None);
+        #[cfg(feature = "hdr")]
+        let (vis_resolve_bgl, vis_resolve_pipeline) = {
+            let bgl = crate::gpu_vis::create_vis_resolve_bgl(device);
+            let (device, lit_bgl, instances_bgl, vis_bgl, module) = (
+                device.clone(),
+                lit_bgl.clone(),
+                row_bgl.clone(),
+                bgl.clone(),
+                lit_mod.clone(),
+            );
+            let pipeline = Background::spawn(move || {
+                crate::gpu_vis::create_vis_resolve_pipeline(
+                    &device,
+                    &lit_bgl,
+                    &instances_bgl,
+                    &vis_bgl,
+                    &module,
+                    surface_format,
+                )
+            });
+            (bgl, pipeline)
+        };
 
         #[cfg(feature = "csm")]
         let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline, shadow_masked) = {
@@ -387,13 +407,13 @@ impl LitRenderer {
             (buf, bgl, pipe)
         };
         #[cfg(feature = "hdr")]
-        let vis_resolve = VisResolveState::new(
+        let vis_resolve = VisResolveState::with_pipeline(
             device,
-            &lit_bgl,
             &row_bgl,
             &lit_mod,
-            surface_format,
             &screen,
+            vis_resolve_bgl,
+            vis_resolve_pipeline.finish(),
         );
 
         #[cfg(feature = "gtao")]
@@ -659,11 +679,11 @@ impl LitRenderer {
             #[cfg(feature = "ibl")]
             environment,
             #[cfg(feature = "hdr-transparency")]
-            blend_pipeline,
+            blend_pipeline: blend_pipeline.finish(),
             lit_bg,
-            lit_ldr_pipeline,
+            lit_ldr_pipeline: lit_ldr_pipeline.finish(),
             #[cfg(feature = "hdr")]
-            lit_hdr_pipeline,
+            lit_hdr_pipeline: lit_hdr_pipeline.finish(),
             #[cfg(feature = "csm")]
             shadow_uniform,
             #[cfg(feature = "csm")]

@@ -143,7 +143,6 @@ impl VisResolveState {
         screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
-        let bg = build_vis_resolve_bg(device, &bgl, screen);
         let pipeline = create_vis_resolve_pipeline(
             device,
             lit_bgl,
@@ -152,6 +151,20 @@ impl VisResolveState {
             lit_mod,
             surface_format,
         );
+        Self::with_pipeline(device, instances_bgl, lit_mod, screen, bgl, pipeline)
+    }
+
+    /// [`Self::new`] around a resolve pipeline built elsewhere, for example on another
+    /// thread, from `bgl` and `lit_mod`.
+    pub fn with_pipeline(
+        device: &w::Device,
+        instances_bgl: &w::BindGroupLayout,
+        lit_mod: &w::ShaderModule,
+        screen: &crate::gpu_targets::ScreenTargets,
+        bgl: w::BindGroupLayout,
+        pipeline: w::RenderPipeline,
+    ) -> Self {
+        let bg = build_vis_resolve_bg(device, &bgl, screen);
         let dummy_instances = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting vis dummy instances"),
             size: INSTANCE_STRIDE,

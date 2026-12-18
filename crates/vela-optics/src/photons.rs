@@ -41,28 +41,40 @@ pub trait Lane:
     fn broadcast(x: f32) -> Self;
     fn offsets() -> Self;
     fn sqrt(self) -> Self;
+    /// The smaller lane; `rhs` when either is NaN.
+    fn least(self, rhs: Self) -> Self;
     fn lane(self, i: usize) -> f32;
 }
 impl Lane for f32 {
     const WIDTH: usize = 1;
+    #[inline(always)]
     fn broadcast(x: f32) -> Self {
         x
     }
+    #[inline(always)]
     fn offsets() -> Self {
         0.
     }
+    #[inline(always)]
     fn sqrt(self) -> Self {
         self.sqrt()
     }
+    #[inline(always)]
+    fn least(self, rhs: Self) -> Self {
+        if self < rhs { self } else { rhs }
+    }
+    #[inline(always)]
     fn lane(self, _: usize) -> f32 {
         self
     }
 }
 impl Lane for Vec4 {
     const WIDTH: usize = 4;
+    #[inline(always)]
     fn broadcast(x: f32) -> Self {
         Vec4::splat(x)
     }
+    #[inline(always)]
     fn offsets() -> Self {
         Vec4::new(0., 1., 2., 3.)
     }
@@ -100,35 +112,118 @@ impl Lane for Vec4 {
             self.map(f32::sqrt)
         }
     }
+    #[inline(always)]
+    fn least(self, rhs: Self) -> Self {
+        Vec4::select(self.cmplt(rhs), self, rhs)
+    }
+    #[inline(always)]
     fn lane(self, i: usize) -> f32 {
         self[i]
+    }
+}
+
+/// Eight rays as plain floats. Every operation is one lane-wise IEEE operation, so the
+/// results equal the scalar and [`Vec4`] lanes bit for bit; compiled into
+/// [`Receiver::trace_avx2`] each one is a single 256-bit instruction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, align(32))]
+pub struct Octet(pub [f32; 8]);
+impl Octet {
+    #[inline(always)]
+    pub fn zip(self, rhs: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self(std::array::from_fn(|i| f(self.0[i], rhs.0[i])))
+    }
+}
+impl Add for Octet {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a + b)
+    }
+}
+impl Sub for Octet {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a - b)
+    }
+}
+impl Mul for Octet {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a * b)
+    }
+}
+impl Div for Octet {
+    type Output = Self;
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| a / b)
+    }
+}
+impl Neg for Octet {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self(self.0.map(|a| -a))
+    }
+}
+impl Lane for Octet {
+    const WIDTH: usize = 8;
+    #[inline(always)]
+    fn broadcast(x: f32) -> Self {
+        Self([x; 8])
+    }
+    #[inline(always)]
+    fn offsets() -> Self {
+        Self([0., 1., 2., 3., 4., 5., 6., 7.])
+    }
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        Self(self.0.map(f32::sqrt))
+    }
+    #[inline(always)]
+    fn least(self, rhs: Self) -> Self {
+        self.zip(rhs, |a, b| if a < b { a } else { b })
+    }
+    #[inline(always)]
+    fn lane(self, i: usize) -> f32 {
+        self.0[i]
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct Bundle<T>(pub [T; 3]);
 impl<T: Lane> Bundle<T> {
+    #[inline(always)]
     pub fn splat(v: Vec3) -> Self {
         Self(v.to_array().map(T::broadcast))
     }
+    #[inline(always)]
     pub fn dot(self, rhs: Self) -> T {
         let [x, y, z] = self.0;
         let [u, v, w] = rhs.0;
         x * u + y * v + z * w
     }
+    #[inline(always)]
     pub fn scaled(self, t: T) -> Self {
         Self(self.0.map(|a| a * t))
     }
+    #[inline(always)]
     pub fn advance(self, d: Self, t: T) -> Self {
         Self(std::array::from_fn(|i| self.0[i] + d.0[i] * t))
     }
+    #[inline(always)]
     pub fn transform(self, m: Mat3) -> Self {
         Self(std::array::from_fn(|i| self.dot(Self::splat(m.row(i)))))
     }
+    #[inline(always)]
     pub fn normal(self, m: Mat3) -> Self {
         let n = self.transform(m);
         n.scaled(T::broadcast(1.) / n.dot(n).sqrt())
     }
+    #[inline(always)]
     pub fn refract(self, normal: Self, eta: T) -> Self {
         let one = T::broadcast(1.);
         let c = -self.dot(normal);
@@ -143,6 +238,26 @@ impl Receiver {
     pub fn diameter(self) -> usize {
         self.resolution.clamp(4, 256).next_multiple_of(4) as usize
     }
+    /// Trace with the widest lanes of this CPU: eight rays per step with AVX2 (detected
+    /// at run time), four elsewhere. The photons equal [`Self::trace`] for any lane type.
+    pub fn trace_wide(self, lens: Lens, sun: Vec3, out: &mut Vec<Photon>) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected on this CPU.
+            return unsafe { self.trace_avx2(lens, sun, out) };
+        }
+        self.trace::<Vec4>(lens, sun, out);
+    }
+    /// [`Self::trace`] on [`Octet`] lanes with 256-bit instructions.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn trace_avx2(self, lens: Lens, sun: Vec3, out: &mut Vec<Photon>) {
+        self.trace::<Octet>(lens, sun, out);
+    }
+    #[inline(always)]
     pub fn trace<T: Lane>(self, lens: Lens, sun: Vec3, out: &mut Vec<Photon>) {
         let mat = lens.material;
         let focus = mat.focus.clamp(0., 1.);
@@ -169,11 +284,20 @@ impl Receiver {
         let n = s(mat.ior.clamp(1., 4.));
         let center = packet(lens.world.translation.into());
         out.reserve(size * size);
+        let (spare, mut len) = (out.as_mut_ptr(), out.len());
         for row in 0..size {
             let y = s((row as f32 + 0.5) * step - 1.);
             // Shear successive rows by the golden ratio to break up grid caustics.
             let shift = (row as f32 * 0.618_034).fract();
-            for col in (0..size).step_by(T::WIDTH) {
+            // Only the chord of the unit disk on this row can refract: outside it the
+            // height below is NaN and every lane is rejected. One column of slack on
+            // each side covers the rounding of the bounds.
+            let y0 = (row as f32 + 0.5) * step - 1.;
+            let half = (1. - y0 * y0).max(0.).sqrt();
+            let first =
+                (((1. - half) / step - shift).floor().max(1.) as usize - 1) / T::WIDTH * T::WIDTH;
+            let last = (((1. + half) / step).ceil() as usize + 1).min(size);
+            for col in (first..last).step_by(T::WIDTH) {
                 let x = (s(col as f32) + T::offsets() + s(shift)) * s(step) - s(1.);
                 let height = (s(1.) - x * x - y * y).sqrt();
                 let entry = packet(u)
@@ -188,28 +312,33 @@ impl Receiver {
                 let p = center.advance(exit.transform(m), s(1.));
                 let t = (s(self.y) - p.0[1]) / ray.0[1];
                 let [a, _, b] = p.advance(ray, t).0;
-                for lane in 0..T::WIDTH {
-                    let x = a.lane(lane);
-                    let z = b.lane(lane);
-                    if t.lane(lane) > 0.
+                // Beams at the rim fan out faster and meet the plate obliquely.
+                // Estimate their footprint from the aperture angle and propagation
+                // distance, bounding overdraw.
+                let rim = s(1.) - height;
+                let width = s(radius) + s(step) * (s(3.) * rim * rim * t).least(s(5. * aperture));
+                let density = s(flux) / (width * width);
+                for lane in 0..T::WIDTH.min(size - col) {
+                    let (x, z) = (a.lane(lane), b.lane(lane));
+                    let valid = t.lane(lane) > 0.
                         && ray.0[1].lane(lane) < 0.
                         && x.is_finite()
-                        && z.is_finite()
-                    {
-                        let distance = chord.lane(lane);
-                        // Beams at the rim fan out faster and meet the plate
-                        // obliquely. Estimate their footprint from the aperture
-                        // angle and propagation distance, bounding overdraw.
-                        let rim = 1. - height.lane(lane);
-                        let width =
-                            radius + step * (3. * rim * rim * t.lane(lane)).min(5. * aperture);
-                        out.push(Photon {
-                            center: [x, z, distance, width],
-                            flux: [sigma.x, sigma.y, sigma.z, flux / (width * width)],
+                        && z.is_finite();
+                    // SAFETY: `reserve(size * size)` above left room for one photon per
+                    // ray of this lens; `len` grows by at most one per ray, so the slot
+                    // is inside the allocation. A rejected ray leaves `len` in place and
+                    // the next ray overwrites its slot.
+                    unsafe {
+                        spare.add(len).write(Photon {
+                            center: [x, z, chord.lane(lane), width.lane(lane)],
+                            flux: [sigma.x, sigma.y, sigma.z, density.lane(lane)],
                         });
                     }
+                    len += usize::from(valid);
                 }
             }
         }
+        // SAFETY: every element below `len` was written above or was already initialized.
+        unsafe { out.set_len(len) };
     }
 }

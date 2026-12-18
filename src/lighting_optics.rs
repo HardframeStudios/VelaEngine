@@ -22,6 +22,12 @@ pub struct SceneOptics {
     pub receiver: Option<Receiver>,
     #[cfg(feature = "caustics")]
     pub photons: Vec<Photon>,
+    /// The focusing shadow casters of this frame and the photons each one traced on
+    /// the worker pool, joined into `photons` in caster order.
+    #[cfg(feature = "caustics")]
+    pub focusing: Vec<Lens>,
+    #[cfg(feature = "caustics")]
+    pub beams: Vec<std::sync::Mutex<Vec<Photon>>>,
     pub lenses: Vec<Lens>,
     pub visible: Vec<GpuLens>,
     #[cfg(feature = "post")]
@@ -44,6 +50,10 @@ impl Default for SceneOptics {
             receiver: None,
             #[cfg(feature = "caustics")]
             photons: Vec::with_capacity(0),
+            #[cfg(feature = "caustics")]
+            focusing: Vec::with_capacity(0),
+            #[cfg(feature = "caustics")]
+            beams: Vec::with_capacity(0),
             lenses: Vec::with_capacity(0),
             visible: Vec::with_capacity(0),
             #[cfg(feature = "post")]
@@ -172,11 +182,27 @@ impl LightingPipeline {
                 .filter(|l| l.material.casts_shadow)
                 .take(self.renderer.optical_shadows.casters.len())
                 .filter(|l| l.material.focus > 0.);
-            state
-                .photons
-                .reserve(casters.clone().count() * receiver.diameter().pow(2));
-            for lens in casters {
-                receiver.trace::<glam::Vec4>(*lens, light.direction, &mut state.photons);
+            state.focusing.clear();
+            state.focusing.extend(casters.copied());
+            let count = state.focusing.len();
+            if state.beams.len() < count {
+                state.beams.resize_with(count, Default::default);
+            }
+            // One lens per worker: a trace is a few thousand packets of divisions and
+            // square roots, and the lenses do not depend on each other.
+            let (focusing, beams, sun) = (&state.focusing, &state.beams, light.direction);
+            crate::workers::parallel_for(count, crate::workers::cpu_count(), |i| {
+                let mut beam = beams[i]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                beam.clear();
+                receiver.trace_wide(focusing[i], sun, &mut beam);
+            });
+            for beam in &mut state.beams[..count] {
+                let beam = beam
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.photons.extend_from_slice(beam);
             }
         }
         #[cfg(feature = "caustics")]

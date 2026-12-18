@@ -716,13 +716,14 @@ pub fn render_markdown(root: &Value) -> String {
     if let Some(o) = root.get("optics") {
         let _ = writeln!(
             out,
-            "## Optics — spectral orrery\n\n{} lenses, {} photons. Mean frame time (ms): {} without optics, {} with optics. Photon generation (µs): {} scalar, {} SIMD.\n",
+            "## Optics — spectral orrery\n\n{} lenses, {} photons. Mean frame time (ms): {} without optics, {} with optics. Photon generation (µs): {} scalar, {} four lanes, {} widest lanes.\n",
             o["lenses"],
             o["photons"],
             opt_f(o.get("baseline_ms"), 3),
             opt_f(o.get("optics_ms"), 3),
             opt_f(o.get("scalar_us"), 2),
-            opt_f(o.get("simd_us"), 2)
+            opt_f(o.get("simd_us"), 2),
+            opt_f(o.get("wide_us"), 2)
         );
     }
     if let Some(garden) = root.get("garden") {

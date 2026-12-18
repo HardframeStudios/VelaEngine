@@ -53,6 +53,22 @@ fn packet_agrees_with_scalar_and_rejects_tir() -> anyhow::Result<()> {
         assert!(Vec4::from(a.flux).abs_diff_eq(b.flux.into(), 1e-5));
         assert!(a.flux[3] > 0.);
     }
+    // The widest lanes of this CPU emit the photons of the four-lane packets bit for
+    // bit, also when the last packet of a row is only half inside the aperture.
+    for resolution in [31, 36] {
+        let receiver = Receiver {
+            resolution,
+            ..Default::default()
+        };
+        let (mut packet, mut wide) = (Vec::with_capacity(2048), Vec::with_capacity(2048));
+        receiver.trace::<Vec4>(lens, Vec3::Y, &mut packet);
+        receiver.trace_wide(lens, Vec3::Y, &mut wide);
+        let bits = |p: &vela::optics::photons::Photon| {
+            (p.center.map(f32::to_bits), p.flux.map(f32::to_bits))
+        };
+        assert!(!wide.is_empty());
+        assert!(wide.iter().map(bits).eq(packet.iter().map(bits)));
+    }
     Ok(())
 }
 

@@ -29,7 +29,7 @@ use vela::{
     gpu::{self, wgpu as w},
     hud::Hud,
     lighting::{LightingPipeline, STAGE_HDR},
-    optics::photons::{Lane, Receiver},
+    optics::photons::Receiver,
     post::PostSettings,
     prelude::*,
     winit::keyboard::KeyCode,
@@ -371,9 +371,15 @@ fn main() -> Result<()> {
         let optics = run(true)?;
         let state = &demo.renderer.pipe.optics;
         let sun = demo.scene.transform(demo.sun)?.position.normalize();
-        let scalar = measure::<f32>(&state.lenses, sun);
-        let simd = measure::<Vec4>(&state.lenses, sun);
-        let payload = json!({"frames":frames,"lenses":state.lenses.len(),"photons":state.photons.len(),"particles":horizon::DUST,"baseline_ms":baseline,"optics_ms":optics,"scalar_us":scalar,"simd_us":simd,"sky":"Schwarzschild binary"});
+        let scalar = measure(&state.lenses, |lens, out| {
+            PLATE.trace::<f32>(lens, sun, out)
+        });
+        let simd = measure(&state.lenses, |lens, out| {
+            PLATE.trace::<Vec4>(lens, sun, out)
+        });
+        // The lanes the frame uses: eight rays per step where the CPU has AVX2.
+        let wide = measure(&state.lenses, |lens, out| PLATE.trace_wide(lens, sun, out));
+        let payload = json!({"frames":frames,"lenses":state.lenses.len(),"photons":state.photons.len(),"particles":horizon::DUST,"baseline_ms":baseline,"optics_ms":optics,"scalar_us":scalar,"simd_us":simd,"wide_us":wide,"sky":"Schwarzschild binary"});
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {
@@ -397,7 +403,10 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-fn measure<T: Lane>(lenses: &[vela::optics::Lens], sun: Vec3) -> f64 {
+fn measure(
+    lenses: &[vela::optics::Lens],
+    trace: impl Fn(vela::optics::Lens, &mut Vec<vela::optics::photons::Photon>),
+) -> f64 {
     let casters = lenses
         .iter()
         .filter(|l| l.material.casts_shadow)
@@ -408,7 +417,7 @@ fn measure<T: Lane>(lenses: &[vela::optics::Lens], sun: Vec3) -> f64 {
     for _ in 0..200 {
         photons.clear();
         for lens in casters.clone() {
-            PLATE.trace::<T>(*lens, sun, &mut photons);
+            trace(*lens, &mut photons);
         }
         std::hint::black_box(&photons);
     }

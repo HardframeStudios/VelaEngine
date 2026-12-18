@@ -289,11 +289,11 @@ pub fn field_row(
             let id = walls.panels[gy][gx];
             let tint = walls.palette[id].color;
             let pattern = match id {
-                1 => y % 8 == 0 || (x + (y / 8 % 2) * 9) % 18 == 0,
+                1 => y.is_multiple_of(8) || (x + (y / 8 % 2) * 9).is_multiple_of(18),
                 2 => (x + y) % 16 < 3,
-                3 => (y + x / 8) % 5 == 0,
+                3 => (y + x / 8).is_multiple_of(5),
                 4 => x % 8 < 3,
-                5 => (x ^ y) % 4 == 0,
+                5 => (x ^ y).is_multiple_of(4),
                 _ => (x + y) % 10 < 2,
             };
             if hover == Some([gx, gy]) {
@@ -308,7 +308,7 @@ pub fn field_row(
             let a = field[i] + (field[i + 1] - field[i]) * fx;
             let b = field[i + W] + (field[i + W + 1] - field[i + W]) * fx;
             let c = color(a + (b - a) * fy);
-            if (x % 100 == 0 || y % 100 == 0) && c < 0x303030 {
+            if (x.is_multiple_of(100) || y.is_multiple_of(100)) && c < 0x303030 {
                 c + 0x081018
             } else {
                 c

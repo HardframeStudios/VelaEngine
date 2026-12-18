@@ -65,7 +65,9 @@ gamepad = ["input", "dep:gilrs"]
 events = []
 prefab = []
 navigation = ["dep:vela-navigation", "vela-navigation/simd"]
-ui = ["dep:vela-ui"]
+ui = ["dep:vela-ui", "vela-ui/simd"]
+ui-kit = ["ui", "vela-ui/kit"]
+ui-charts = ["ui-kit", "vela-ui/charts"]
 gameplay = ["character", "input", "events", "prefab", "navigation", "ui"]
 obj = ["dep:tobj"]
 asset = ["dep:bytemuck", "bytemuck/extern_crate_alloc"]
@@ -186,6 +188,10 @@ softbuffer = { version = "0.4.8", optional = true, default-features = false, fea
 [[example]]
 name = "audio"
 required-features = ["devtools", "audio-demo"]
+
+[[example]]
+name = "studio"
+required-features = ["devtools", "ui-charts", "input"]
 
 [[example]]
 name = "gameplay"

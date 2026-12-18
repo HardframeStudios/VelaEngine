@@ -1969,6 +1969,15 @@ fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> R
     let mut hud = vela::hud::Hud::new(&device, format);
     hud.begin(width, height);
     hud.rect([16.0, 16.0, 48.0, 24.0], [20, 220, 60, 255]);
+    #[cfg(feature = "ui-kit")]
+    {
+        use vela::ui::{Painter, kit::Paint};
+        hud.panel(
+            [0., 0., 16., 16.],
+            Paint::gradient([255, 0, 0, 255], [0, 0, 255, 255], 8.),
+        );
+        hud.panel([20., 0., 16., 16.], Paint::solid([255; 4], 4.).outline(2.));
+    }
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -1990,6 +1999,14 @@ fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> R
     queue.submit([encoder.finish()]);
     device.poll(w::PollType::wait_indefinitely())?;
     let hud_px = read_pixels(&device, &queue, &tex)?;
+    #[cfg(feature = "ui-kit")]
+    {
+        let rgb = |x: usize, y: usize| &hud_px[(y * width as usize + x) * 4..][..3];
+        assert_eq!(rgb(0, 0), [0; 3]);
+        assert!(rgb(8, 2)[0] > rgb(8, 2)[2] && rgb(8, 13)[0] < rgb(8, 13)[2]);
+        assert_eq!(rgb(28, 8), [0; 3]);
+        assert!(rgb(28, 1)[0] > 200);
+    }
     let rect_px = &hud_px[(24 * width as usize + 32) * 4..][..3];
     assert!(
         rect_px[1] > 180 && rect_px[0] < 80,

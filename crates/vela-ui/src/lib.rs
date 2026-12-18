@@ -2,6 +2,11 @@
 //! Elements borrow labels and children for one render, no retained widget tree.
 //! Use a distinct, stable message per button so focus survives reordering.
 //!
+//! Enable `kit` (engine: `ui-kit`) for `kit::Surface` and composable function
+//! components, forms, responsive layout, theming and custom drawing. Add
+//! `charts` (engine: `ui-charts`) for `bars`, `waveform` and `sparkline`.
+//! Run `cargo run --release --example studio --features ui-charts` for a live editor.
+//!
 //! ```
 //! use vela_ui::{Ui, UiInput, column, text, button};
 //! let mut ui = Ui::default();
@@ -9,6 +14,10 @@
 //!     column(&[text("Paused"), button("Continue", 1), button("Exit", 2)]));
 //! assert_eq!(action, Some(1));
 //! ```
+
+#[cfg(feature = "kit")]
+pub mod kit;
+pub mod metrics;
 
 pub type Color = [u8; 4];
 pub type Point = [f32; 2];
@@ -18,6 +27,11 @@ pub type Rect = [f32; 4];
 pub trait Painter {
     fn rect(&mut self, rect: Rect, color: Color);
     fn text(&mut self, origin: Point, scale: f32, color: Color, label: &str);
+    /// Backends can batch this as one analytic quad. The default needs only rectangles.
+    #[cfg(feature = "kit")]
+    fn panel(&mut self, rect: Rect, paint: kit::Paint) {
+        paint.rasterize(self, rect);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -99,43 +113,7 @@ impl<'a, M> Element<'a, M> {
         let mut size = [0_f32; 2];
         match &self.content {
             Content::Label(label) | Content::Button(label, _) => {
-                size[1] = 8. * self.scale;
-                let ascii = if self.scale >= 0. {
-                    let mut width = 0usize;
-                    let mut lines = 1usize;
-                    let mut line = 0usize;
-                    let mut ascii = true;
-                    for &byte in label.as_bytes() {
-                        if byte >= 128 {
-                            ascii = false;
-                            break;
-                        }
-                        if byte == b'\n' {
-                            width = width.max(line);
-                            line = 0;
-                            lines += 1;
-                        } else {
-                            line += 1;
-                        }
-                    }
-                    ascii.then_some((width.max(line), lines))
-                } else {
-                    None
-                };
-                if let Some((width, lines)) = ascii {
-                    size[0] = size[0].max(width as f32 * 8. * self.scale);
-                    let advance = 11. * self.scale;
-                    for _ in 1..lines {
-                        size[1] += advance;
-                    }
-                } else {
-                    for (i, line) in label.split('\n').enumerate() {
-                        size[0] = size[0].max(line.chars().count() as f32 * 8. * self.scale);
-                        if i > 0 {
-                            size[1] += 11. * self.scale;
-                        }
-                    }
-                }
+                size = metrics::measure(label, self.scale);
             }
             Content::Stack { axis, children } => {
                 let a = *axis as usize;
@@ -275,6 +253,17 @@ impl<M: Copy + Eq> Ui<M> {
                 self.buttons.push((id, r));
             }
         });
+        self.interact(input, |_, _| {})
+    }
+
+    /// Resolve input against `buttons` in paint order. Captured releases are
+    /// reported even outside their target, so a drag can commit its final value.
+    #[inline]
+    pub fn interact(
+        &mut self,
+        input: UiInput<'_>,
+        mut release: impl FnMut(M, Option<Point>),
+    ) -> Option<M> {
         let hit = |point: Option<Point>| {
             let [px, py] = point?;
             self.buttons.iter().rev().find_map(|&(id, [x, y, w, h])| {
@@ -318,6 +307,7 @@ impl<M: Copy + Eq> Ui<M> {
             }
             PointerTransition::Release(point) => {
                 if let Some(id) = self.capture.take() {
+                    release(id, point);
                     released_capture = true;
                     if activated.is_none() && edge_hit(point) == Some(id) {
                         activated = Some(id);

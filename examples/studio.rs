@@ -1,0 +1,349 @@
+//! cargo run --release --example studio --features ui-charts
+//! Tab / Shift-Tab or up/down to focus; Space / Enter activates. Left/right,
+//! Home and End adjust a slider or move the caret. Drag, type, or click.
+//! `--output /tmp/studio.ppm`, `--compact`, `--day`, `--benchmark --save`.
+#[path = "atom_sim/readback.rs"]
+mod readback;
+#[path = "garden_sim/report.rs"]
+pub mod report;
+#[path = "studio/view.rs"]
+pub mod view;
+#[path = "afterlight/window.rs"]
+mod window;
+use anyhow::{Context, Result, bail, ensure};
+use std::time::{Duration, Instant};
+use vela::{
+    devtools::{Inspector, json, web},
+    diagnostics::FrameTimes,
+    gpu::{self, wgpu as w},
+    hud::Hud,
+    prelude::{Actions, App, Camera, Object, RenderList, Time},
+    ui::kit::{self, Command, Surface},
+    winit::{
+        event::{MouseButton, WindowEvent},
+        event_loop::ActiveEventLoop,
+        keyboard::{KeyCode, PhysicalKey},
+    },
+};
+use view::{Model, Msg};
+const TITLE: &str = "Vela / Farlight";
+const SIZE: [u32; 2] = [1200, 760];
+#[derive(Default)]
+struct Options {
+    frames: Option<u32>,
+    headless: bool,
+    benchmark: bool,
+    save: bool,
+    output: Option<String>,
+    vsync: bool,
+    compact: bool,
+    day: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Click,
+    Previous,
+    Next,
+    Accept,
+    Tab,
+}
+#[derive(Default)]
+struct Input {
+    shift: bool,
+}
+impl Input {
+    fn handle(
+        &mut self,
+        demo: &mut Chamber,
+        events: &ActiveEventLoop,
+        event: WindowEvent,
+        _height: u32,
+    ) -> Result<()> {
+        demo.actions.window_event(&event);
+        match event {
+            WindowEvent::ModifiersChanged(mods) => self.shift = mods.state().shift_key(),
+            WindowEvent::Focused(false) => self.shift = false,
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => {
+                use KeyCode::*;
+                let PhysicalKey::Code(key) = event.physical_key else {
+                    return Ok(());
+                };
+                let command = match key {
+                    Escape => {
+                        events.exit();
+                        None
+                    }
+                    ArrowLeft => Some(Command::Step(-1)),
+                    ArrowRight => Some(Command::Step(1)),
+                    Home => Some(Command::Home),
+                    End => Some(Command::End),
+                    Backspace => Some(Command::Backspace),
+                    Delete => Some(Command::Delete),
+                    Tab | Enter | ArrowUp | ArrowDown => None,
+                    _ if demo.screen.ui.focus == Some(Msg::Name) => {
+                        event.text.as_deref().map(Command::Insert)
+                    }
+                    _ => None,
+                };
+                // Consume every edit (including key repeat) even between redraws.
+                if let Some(key) = command {
+                    if demo.screen.ui.focus == Some(Msg::Name) {
+                        demo.model.name.apply(key);
+                    } else {
+                        demo.command = Some(match key {
+                            Command::Step(n) => Command::Step(n),
+                            Command::Home => Command::Home,
+                            Command::End => Command::End,
+                            _ => return Ok(()),
+                        });
+                    }
+                }
+            }
+            _ => (),
+        }
+        demo.reverse = self.shift;
+        Ok(())
+    }
+}
+struct Renderer {
+    device: w::Device,
+    queue: w::Queue,
+}
+#[derive(Default)]
+struct Stats {
+    quads: usize,
+    controls: usize,
+    ui_us: f64,
+}
+struct Chamber {
+    renderer: Renderer,
+    opts: Options,
+    hud: Hud,
+    clock: Time,
+    app: App,
+    camera: Object,
+    list: RenderList,
+    inspector: Inspector,
+    _server: Option<web::Server>,
+    actions: Actions<Action>,
+    reverse: bool,
+    command: Option<Command<'static>>,
+    screen: Surface<Msg>,
+    model: Model,
+    frames: FrameTimes,
+    cpu: FrameTimes,
+}
+impl Chamber {
+    fn new(
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        _size: [u32; 2],
+        opts: Options,
+    ) -> Result<Self> {
+        let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        let mut hud = Hud::with_depth_format(&device, format, None);
+        hud.glyphs.reserve(2048);
+        let mut app = App::new();
+        app.world.resources.insert(Stats::default());
+        let camera = app
+            .world
+            .scene
+            .add("Studio")
+            .with(Camera::orthographic(1., 0.1, 10.))
+            .id();
+        let mut inspector = Inspector::new(32);
+        inspector.probe.watch_resource::<Stats>(
+            |s| json!({"controls":s.controls,"quads":s.quads,"ui_us":s.ui_us}),
+        );
+        let server = if opts.headless {
+            None
+        } else {
+            let server = web::listen_with_fallback(inspector.hub(), None)?;
+            eprintln!("DevTools http://{}/", server.addr);
+            Some(server)
+        };
+        let mut actions = Actions::default();
+        use Action::*;
+        actions
+            .bind(Click, MouseButton::Left)
+            .bind(Previous, KeyCode::ArrowUp)
+            .bind(Next, KeyCode::ArrowDown)
+            .bind(Accept, KeyCode::Enter)
+            .bind(Accept, KeyCode::Space)
+            .bind(Tab, KeyCode::Tab);
+        let model = Model {
+            day: opts.day,
+            ..Model::default()
+        };
+        Ok(Self {
+            renderer: Renderer { device, queue },
+            opts,
+            hud,
+            clock: Time::default(),
+            app,
+            camera,
+            list: RenderList::new(),
+            inspector,
+            _server: server,
+            actions,
+            reverse: false,
+            command: None,
+            screen: Surface::default(),
+            model,
+            frames: FrameTimes::default(),
+            cpu: FrameTimes::default(),
+        })
+    }
+    fn draw(&mut self, target: &w::TextureView, dt: Duration) -> Result<()> {
+        let size = target.texture().size();
+        let (w, h) = (size.width, size.height);
+        self.inspector.update(&mut self.app, dt, |app, probe| {
+            self.list.extract(&app.world.scene, self.camera, w, h)?;
+            probe.capture(&app.world, self.camera, &self.list)
+        })?;
+        self.clock.frame += 1;
+        self.frames.record(dt);
+        let stats = self
+            .app
+            .world
+            .resources
+            .get_mut::<Stats>()
+            .context("UI stats")?;
+        self.model.advance(
+            if self.inspector.paused {
+                0.
+            } else {
+                dt.as_secs_f32()
+            },
+            self.frames.summary().fps,
+            stats.ui_us,
+            stats.quads,
+        )?;
+        let palette = self.model.palette();
+        self.screen.palette = palette;
+        let hud = &mut self.hud;
+        hud.begin(w, h);
+        let start = Instant::now();
+        let compact = w as f32 / (h as f32) < 1.05;
+        self.screen.build(
+            [0., 0., w as f32, h as f32],
+            view::studio(&self.model, compact),
+        );
+        use Action::*;
+        let mut ui = self.actions.ui_input(Click, Previous, Next, Accept);
+        if self.actions.state(Tab).pressed {
+            ui.navigate = if self.reverse { -1 } else { 1 };
+        }
+        let event = self.screen.update(kit::Input {
+            ui,
+            command: self.command.take(),
+        });
+        self.screen
+            .paint_with(hud, |_, p, rect| view::landscape(&self.model, p, rect));
+        let elapsed = start.elapsed();
+        self.cpu.record(elapsed);
+        stats.ui_us = elapsed.as_secs_f64() * 1e6;
+        stats.quads = hud.glyphs.len();
+        stats.controls = self.screen.ui.buttons.len();
+        if let Some(event) = event {
+            self.model.reduce(event);
+        }
+        self.actions.end_frame();
+        let Renderer { device, queue } = &self.renderer;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let [r, g, b, _] = palette.canvas.map(|v| f64::from(v) / 255.);
+        {
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color { r, g, b, a: 1. }),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            hud.draw_without_depth(device, queue, &mut pass);
+        }
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+}
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut opts = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--headless" => opts.headless = true,
+            "--benchmark" => opts.benchmark = true,
+            "--save" => opts.save = true,
+            "--vsync" => opts.vsync = true,
+            "--day" => opts.day = true,
+            "--compact" => opts.compact = true,
+            "--output" => opts.output = Some(args.next().context("output")?),
+            "--frames" => opts.frames = Some(args.next().context("frames")?.parse()?),
+            _ => bail!("unknown argument {arg}"),
+        }
+    }
+    ensure!(opts.frames != Some(0), "--frames must be positive");
+    opts.headless |= opts.benchmark || opts.output.is_some();
+    if !opts.headless {
+        return window::run(opts);
+    }
+    let size = if opts.compact { [680, 1320] } else { SIZE };
+    let instance = w::Instance::new(gpu::instance_descriptor());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut demo = Chamber::new(&adapter, format, size, opts)?;
+    let target = demo.renderer.device.create_texture(&w::TextureDescriptor {
+        label: Some(TITLE),
+        size: w::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        format,
+        dimension: w::TextureDimension::D2,
+        mip_level_count: 1,
+        sample_count: 1,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let frames = demo.opts.frames.unwrap_or(180);
+    let start = Instant::now();
+    for _ in 0..frames {
+        demo.draw(&view, Duration::from_secs_f64(1. / 60.))?;
+    }
+    demo.renderer
+        .device
+        .poll(w::PollType::wait_indefinitely())?;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);
+    if let Some(path) = &demo.opts.output {
+        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+    }
+    if demo.opts.benchmark {
+        let cpu = demo.cpu.summary();
+        let payload = json!({"resolution":size,"frames":frames,"wall_ms":wall_ms,"samples":cpu.samples,
+            "mean_us":cpu.mean_ms*1000.,"p95_us":cpu.p95_ms*1000.,"nodes":demo.screen.tree.nodes.len(),
+            "controls":demo.screen.ui.buttons.len(),"quads":demo.hud.glyphs.len()});
+        println!("{payload}");
+        if demo.opts.save {
+            report::save_section(report::SaveRequest {
+                info: &adapter.get_info(),
+                resolution: size,
+                key: "studio",
+                payload,
+                explicit_path: None,
+                save_auto: true,
+            })?;
+        }
+    }
+    Ok(())
+}

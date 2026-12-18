@@ -669,6 +669,21 @@ pub fn render_markdown(root: &Value) -> String {
             r["rebuilds"]
         );
     }
+    if let Some(r) = root.get("studio") {
+        let (width, height) = resolution(r);
+        let _ = writeln!(
+            out,
+            "\n## UI studio ({width}x{height})\n\n{} nodes, {} controls, {} quads in the final draw. Build, input and HUD encoding including landscape (last {} frames): {} us mean, {} us p95. End to end: {} ms/frame over {} frames.",
+            r["nodes"],
+            r["controls"],
+            r["quads"],
+            r["samples"],
+            opt_f(r.get("mean_us"), 2),
+            opt_f(r.get("p95_us"), 2),
+            opt_f(r.get("wall_ms"), 3),
+            r["frames"]
+        );
+    }
     if let Some(r) = root.get("gameplay") {
         let _ = writeln!(
             out,

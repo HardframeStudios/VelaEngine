@@ -10,6 +10,7 @@ use font8x8::legacy::BASIC_LEGACY;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Glyph {
     /// Origin and size in normalized device coordinates.
+    /// With `ui-kit`, a negative encoded width tags a panel instead of a glyph.
     pub rect: [f32; 4],
     pub color: [u8; 4],
     /// Eight rows of eight bits, least significant bit leftmost.
@@ -31,6 +32,24 @@ impl crate::ui::Painter for Hud {
     }
     fn text(&mut self, origin: [f32; 2], scale: f32, color: [u8; 4], label: &str) {
         Hud::text(self, origin, scale, color, label);
+    }
+    #[cfg(feature = "ui-kit")]
+    fn panel(&mut self, [x, y, w, h]: crate::ui::Rect, paint: crate::ui::kit::Paint) {
+        if w <= 0. || h <= 0. || (paint.top[3] == 0 && paint.bottom[3] == 0) {
+            return;
+        }
+        // Reuse the mask words for 12.4 fixed-point radius/stroke and a
+        // second color. All glyphs and panels stay in the same ordered draw.
+        let fixed = |v: f32| u32::from((v * 16.).round() as u16);
+        let [dx, dy] = self.pixel;
+        self.glyphs.push(Glyph {
+            rect: [x * dx - 1., y * dy + 1., -w * dx, h * dy],
+            color: paint.top,
+            rows: [
+                fixed(paint.radius) | (fixed(paint.stroke) << 16),
+                u32::from_le_bytes(paint.bottom),
+            ],
+        });
     }
 }
 impl Hud {
@@ -98,7 +117,7 @@ impl Hud {
             pipeline,
             pipeline_no_depth,
             buffer: None,
-            glyphs: Vec::new(),
+            glyphs: Vec::with_capacity(256),
             pixel: [0.; 2],
         }
     }
@@ -107,6 +126,12 @@ impl Hud {
         self.pixel = [2. / width.max(1) as f32, -2. / height.max(1) as f32];
     }
     pub fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
+        #[cfg(feature = "ui-kit")]
+        let (x, w, rows) = if w < 0. {
+            (x + w, -w, rows.map(|bits| bits.reverse_bits().swap_bytes()))
+        } else {
+            (x, w, rows)
+        };
         let [dx, dy] = self.pixel;
         self.glyphs.push(Glyph {
             rect: [x * dx - 1., y * dy + 1., w * dx, h * dy],

@@ -10,11 +10,19 @@ layout(location = 2) in uvec2 i_mask;
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) flat out vec4 v_rgba;
 layout(location = 2) flat out uvec2 v_rows;
+#ifdef VELA_PANELS
+layout(location = 3) flat out uint v_panel;
+#endif
 
 void main() {
     uint i = uint(gl_VertexIndex);
     vec2 uv = vec2(float(i & 1u), float(i >> 1u));
+#ifdef VELA_PANELS
+    v_panel = i_rect.z < 0.0 ? 1u : 0u;
+    gl_Position = vec4(i_rect.xy + uv * vec2(abs(i_rect.z), i_rect.w), 0.0, 1.0);
+#else
     gl_Position = vec4(i_rect.xy + uv * i_rect.zw, 0.0, 1.0);
+#endif
     v_uv = uv;
     v_rgba = i_color;
     v_rows = i_mask;
@@ -25,10 +33,31 @@ void main() {
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) flat in vec4 v_rgba;
 layout(location = 2) flat in uvec2 v_rows;
+#ifdef VELA_PANELS
+layout(location = 3) flat in uint v_panel;
+#endif
 
 layout(location = 0) out vec4 o_color;
 
 void main() {
+#ifdef VELA_PANELS
+    vec2 pixel = fwidth(v_uv);
+    if (v_panel != 0u) {
+        vec2 halfSize = 0.5 / max(pixel, vec2(1e-7));
+        float radius = min(float(v_rows.x & 65535u) / 16.0, min(halfSize.x, halfSize.y));
+        float stroke = float(v_rows.x >> 16u) / 16.0;
+        vec2 d = (abs(v_uv * 2.0 - 1.0) - 1.0) * halfSize + radius;
+        float dist = length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - radius;
+        if (stroke > 0.0) {
+            dist = max(dist, -dist - stroke);
+        }
+        uint c = v_rows.y;
+        vec4 bottom = vec4(uvec4(c, c >> 8u, c >> 16u, c >> 24u) & uvec4(255u)) / 255.0;
+        o_color = mix(v_rgba, bottom, v_uv.y);
+        o_color.a *= clamp(0.5 - dist, 0.0, 1.0);
+        return;
+    }
+#endif
     uvec2 px = min(uvec2(max(v_uv * 8.0, vec2(0.0))), uvec2(7u));
     uint bits = ((px.y >> 2u) != 0u) ? v_rows.y : v_rows.x;
     uint bit = (px.y & 3u) * 8u + px.x;

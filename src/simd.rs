@@ -232,7 +232,12 @@ pub mod lanes;
 pub use lanes::*;
 
 /// Minimum box count to split [`cull_boxes`] and [`cull_boxes_slabs`] across persistent workers.
-pub const PARALLEL_CULL_BOXES: usize = 131_072;
+/// The six streams of a box are 24 bytes, so a table of this size is past the first-level
+/// cache and one core reads it at memory speed: 96k boxes took 85 µs on one thread of an
+/// i9-14900K and 32 µs on eight, against 6 µs to hand a job to the pool.
+pub const PARALLEL_CULL_BOXES: usize = 32_768;
+/// Boxes each worker of a split cull should at least get.
+pub const CULL_BOXES_PER_WORKER: usize = 8_192;
 
 /// `inside` without the lanes whose box lies entirely behind the plane `q`
 /// (`xyzw`, then `|xyz|`). A function, not a closure: a closure would not

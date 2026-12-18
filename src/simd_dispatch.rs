@@ -2,9 +2,9 @@
 //! parallel culling entry points for [`crate::simd`].
 
 use crate::simd::{
-    Boxes, BoxesMut, Level, PARALLEL_CULL_BOXES, Slabs4, cull_boxes_lanes, cull_boxes_slabs_lanes,
-    cull_boxes_slabs_slice_lanes, cull_boxes_slice_lanes, cull_spheres_lanes, level,
-    transform_boxes_lanes,
+    Boxes, BoxesMut, CULL_BOXES_PER_WORKER, Level, PARALLEL_CULL_BOXES, Slabs4, cull_boxes_lanes,
+    cull_boxes_slabs_lanes, cull_boxes_slabs_slice_lanes, cull_boxes_slice_lanes,
+    cull_spheres_lanes, level, transform_boxes_lanes,
 };
 use glam::{Affine3A, Vec4};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -199,9 +199,18 @@ pub fn transform_boxes_with(
     true
 }
 
-/// Transform object-space boxes into world-space boxes with the widest instruction set.
+/// Transform object-space boxes into world-space boxes with the fastest instruction set.
+///
+/// Six streams in and six out leave this kernel waiting on memory, and a 256-bit load or
+/// store of a 16-byte-aligned allocation crosses a cache line every other time: at 96k
+/// boxes on an i9-14900K the eight-lane path took 81 to 90 µs and four lanes 77 µs. So
+/// AVX2 machines run the SSE2 lanes here. Every level returns the same bits.
 pub fn transform_boxes(world: &Affine3A, src: Boxes<'_>, dst: BoxesMut<'_>) {
-    transform_boxes_with(level(), world, src, dst);
+    let level = match level() {
+        Level::Avx2 => Level::Sse2,
+        other => other,
+    };
+    transform_boxes_with(level, world, src, dst);
 }
 
 /// [`cull_boxes_slice_lanes`] on eight boxes per step.
@@ -351,13 +360,27 @@ impl BitsPtr {
     }
 }
 
+/// Workers for a cull of `n` boxes: one per [`CULL_BOXES_PER_WORKER`], at most eight,
+/// and one when [`crate::workers::admit`] has seen the pool arrive too late.
+#[inline]
+pub fn cull_workers(n: usize) -> usize {
+    let workers = crate::workers::cpu_count()
+        .min(8)
+        .min(n / CULL_BOXES_PER_WORKER);
+    if workers > 1 && crate::workers::admit() {
+        workers
+    } else {
+        1
+    }
+}
+
 /// Frustum-cull boxes with the widest instruction set of this CPU, splitting across
 /// persistent workers on 512-box (8 `u64`-word) boundaries from [`PARALLEL_CULL_BOXES`] boxes.
 pub fn cull_boxes(planes: &[Vec4; 6], boxes: Boxes<'_>, bits: &mut Vec<u64>) -> usize {
     let n = boxes.len();
     let lvl = level();
     if n >= PARALLEL_CULL_BOXES {
-        let workers = crate::workers::cpu_count().min(8);
+        let workers = cull_workers(n);
         if workers > 1 {
             let words = n.div_ceil(64);
             bits.clear();
@@ -405,7 +428,7 @@ pub fn cull_boxes_slabs(slabs: &Slabs4, boxes: Boxes<'_>, bits: &mut [Vec<u64>; 
     let n = boxes.len();
     let lvl = level();
     if n >= PARALLEL_CULL_BOXES {
-        let workers = crate::workers::cpu_count().min(8);
+        let workers = cull_workers(n);
         if workers > 1 {
             let words = n.div_ceil(64);
             for b in bits.iter_mut() {

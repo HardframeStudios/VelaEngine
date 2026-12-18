@@ -11,10 +11,12 @@ pub enum Background<T> {
     Ready(T),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<T: Send + 'static> Background<T> {
     /// Start `build` on a new thread. It sees the [`crate::cache::PipelineLibrary`] that is
-    /// current on the calling thread, so its pipelines land in the same cache.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// current on the calling thread, so its pipelines land in the same cache. A `wgpu`
+    /// error scope belongs to the thread that pushed it: one around the caller does not
+    /// collect what `build` raises.
     pub fn spawn(build: impl FnOnce() -> T + Send + 'static) -> Self {
         #[cfg(feature = "pipeline-cache")]
         let library = crate::cache::CURRENT.with_borrow(Clone::clone);
@@ -26,10 +28,12 @@ impl<T: Send + 'static> Background<T> {
             build()
         }))
     }
+}
 
-    /// Without threads the value is built at once.
-    #[cfg(target_arch = "wasm32")]
-    pub fn spawn(build: impl FnOnce() -> T + Send + 'static) -> Self {
+#[cfg(target_arch = "wasm32")]
+impl<T> Background<T> {
+    /// Without threads the value is built at once. GPU handles need not be `Send` here.
+    pub fn spawn(build: impl FnOnce() -> T) -> Self {
         Self::Ready(build())
     }
 }

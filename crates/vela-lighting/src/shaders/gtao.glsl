@@ -181,59 +181,75 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 4) uniform texture2D raw_gtao;
 
+// One invocation per raw texel. The `ds x ds` full-resolution pixels over it read the
+// same 3x3 raw neighbourhood and the same guide depth and normal at each tap: fetch those
+// 27 texels once and weigh them per pixel, instead of 27 fetches for every pixel.
 void main() {
     uvec3 gid = gl_GlobalInvocationID;
     ivec2 full_size = ivec2(int(u.viewport.x), int(u.viewport.y));
-    ivec2 center_px = ivec2(gid.xy);
-    if (center_px.x >= full_size.x || center_px.y >= full_size.y) {
-        return;
-    }
-    float center_z = texelFetch(depth_tex, center_px, 0).r;
-    if (center_z <= 0.0) {
-        imageStore(out_tex, center_px, vec4(0.5, 1.0, 0.5, 1.0));
-        return;
-    }
     ivec2 raw_size = ivec2(int(u.viewport.z), int(u.viewport.w));
+    ivec2 base_p = ivec2(gid.xy);
+    if (base_p.x >= raw_size.x || base_p.y >= raw_size.y) {
+        return;
+    }
     int ds = max(int(u.counts.z), 1);
     bool is_ortho = u.tuning.w > 0.5;
-    float center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
-    vec3 center_n = unpack_oct_normal(texelFetch(vis_tex, center_px, 0).y);
-    float depth_scale = 1.44269504 / max(center_d * 0.06, 0.03);
-    ivec2 base_p = clamp(center_px / ds, ivec2(0), raw_size - ivec2(1));
     float inv_sigma2 = 0.72134752 / max(float(ds) * float(ds) * 2.25, 1.0);
 
-    vec3 sum_bn = vec3(0.0);
-    float sum_ao = 0.0;
-    float w_sum = 0.0;
+    ivec2 tap_px[9];
+    bool tap_ok[9];
+    float tap_d[9];
+    vec3 tap_n[9];
+    vec4 tap_raw[9];
+    for (int k = 0; k < 9; k = k + 1) {
+        ivec2 p = clamp(base_p + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), raw_size - ivec2(1));
+        ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
+        float sz = texelFetch(depth_tex, fpx, 0).r;
+        tap_px[k] = fpx;
+        tap_ok[k] = sz > 0.0;
+        tap_d[k] = view_depth_from_ndc(max(sz, 1e-30), u.proj_params.z, u.proj_params.w, is_ortho);
+        tap_n[k] = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
+        tap_raw[k] = texelFetch(raw_gtao, p, 0);
+    }
 
-    for (int dy = -1; dy <= 1; dy = dy + 1) {
-        for (int dx = -1; dx <= 1; dx = dx + 1) {
-            ivec2 p = clamp(base_p + ivec2(dx, dy), ivec2(0), raw_size - ivec2(1));
-            ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
-            float sz = texelFetch(depth_tex, fpx, 0).r;
-            if (sz <= 0.0) {
+    for (int q = 0; q < ds * ds; q = q + 1) {
+        ivec2 center_px = base_p * ds + ivec2(q % ds, q / ds);
+        if (center_px.x >= full_size.x || center_px.y >= full_size.y) {
+            continue;
+        }
+        float center_z = texelFetch(depth_tex, center_px, 0).r;
+        if (center_z <= 0.0) {
+            imageStore(out_tex, center_px, vec4(0.5, 1.0, 0.5, 1.0));
+            continue;
+        }
+        float center_d = view_depth_from_ndc(center_z, u.proj_params.z, u.proj_params.w, is_ortho);
+        vec3 center_n = unpack_oct_normal(texelFetch(vis_tex, center_px, 0).y);
+        float depth_scale = 1.44269504 / max(center_d * 0.06, 0.03);
+
+        vec3 sum_bn = vec3(0.0);
+        float sum_ao = 0.0;
+        float w_sum = 0.0;
+        for (int k = 0; k < 9; k = k + 1) {
+            if (!tap_ok[k]) {
                 continue;
             }
-            float sd = view_depth_from_ndc(sz, u.proj_params.z, u.proj_params.w, is_ortho);
-            vec3 sn = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
-            float nd = max(dot(center_n, sn), 0.0);
+            float nd = max(dot(center_n, tap_n[k]), 0.0);
             float nd2 = nd * nd;
             float nd4 = nd2 * nd2;
             float w_n = nd4 * nd4;
-            vec2 dxy = vec2(fpx - center_px);
+            vec2 dxy = vec2(tap_px[k] - center_px);
             // Depth and distance falloff share one exponential.
-            float w = w_n * exp2(-(abs(sd - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
-            vec4 raw_sample = texelFetch(raw_gtao, p, 0);
-            sum_bn = sum_bn + (raw_sample.rgb * 2.0 - vec3(1.0)) * w;
-            sum_ao = sum_ao + raw_sample.a * w;
+            float w = w_n * exp2(-(abs(tap_d[k] - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
+            sum_bn = sum_bn + (tap_raw[k].rgb * 2.0 - vec3(1.0)) * w;
+            sum_ao = sum_ao + tap_raw[k].a * w;
             w_sum = w_sum + w;
         }
-    }
 
-    bool valid = w_sum > 1e-4;
-    float final_ao = valid ? clamp(sum_ao / max(w_sum, 1e-4), 0.04, 1.0) : 1.0;
-    float bn_len = length(sum_bn);
-    vec3 final_bn = (valid && bn_len > 1e-4) ? (sum_bn / max(bn_len, 1e-5)) : center_n;
-    imageStore(out_tex, center_px, vec4(final_bn * 0.5 + vec3(0.5), final_ao));
+        bool valid = w_sum > 1e-4;
+        float final_ao = valid ? clamp(sum_ao / max(w_sum, 1e-4), 0.04, 1.0) : 1.0;
+        float bn_len = length(sum_bn);
+        vec3 final_bn = (valid && bn_len > 1e-4) ? (sum_bn / max(bn_len, 1e-5)) : center_n;
+        imageStore(out_tex, center_px, vec4(final_bn * 0.5 + vec3(0.5), final_ao));
+    }
 }
 #endif

@@ -637,11 +637,8 @@ impl LitRenderer {
         if self.gtao_spatial_filter {
             pass.set_pipeline(&self.gtao_filter_pipeline);
             pass.set_bind_group(0, &self.gtao_filter_bg, &[]);
-            pass.dispatch_workgroups(
-                self.screen.width.div_ceil(8),
-                self.screen.height.div_ceil(8),
-                1,
-            );
+            // One invocation per raw texel writes the full-resolution pixels over it.
+            pass.dispatch_workgroups(wx, wy, 1);
         }
     }
 

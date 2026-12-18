@@ -1,0 +1,118 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 43666,
+      "p95_ns": 59708
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 39375,
+      "p95_ns": 47291
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 12167,
+      "p95_ns": 13125
+    },
+    {
+      "count": 256,
+      "name": "spatial, 16 winners",
+      "p50_ns": 13583,
+      "p95_ns": 13750
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 4750,
+      "p95_ns": 5166
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 78750,
+      "p95_ns": 91833
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 39000,
+      "p95_ns": 46792
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 38084,
+      "p95_ns": 43042
+    },
+    {
+      "count": 1,
+      "name": "5:2 decimation",
+      "p50_ns": 4958,
+      "p95_ns": 5708
+    },
+    {
+      "count": 1,
+      "name": "fractional unity",
+      "p50_ns": 3833,
+      "p95_ns": 4166
+    },
+    {
+      "count": 1,
+      "name": "96 to 44.1 kHz",
+      "p50_ns": 32375,
+      "p95_ns": 35458
+    },
+    {
+      "count": 8,
+      "name": "moving speakers",
+      "p50_ns": 1917,
+      "p95_ns": 1959
+    },
+    {
+      "count": 8,
+      "name": "moving hrtf",
+      "p50_ns": 79209,
+      "p95_ns": 90750
+    },
+    {
+      "count": 8,
+      "name": "obstructed speakers",
+      "p50_ns": 16500,
+      "p95_ns": 17125
+    },
+    {
+      "count": 1,
+      "name": "stereo room return",
+      "p50_ns": 4875,
+      "p95_ns": 5375
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 13083,
+      "p95_ns": 35500
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 15541,
+      "p95_ns": 16375
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 817666,
+      "p95_ns": 2025833
+    }
+  ],
+  "block": 256,
+  "commit": "5e6fd9f1cd4dcd90bfe92c42f1e14f67d5e7f85fd3e4745b9b2c88f0775b371d",
+  "cpu": "Apple M3",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

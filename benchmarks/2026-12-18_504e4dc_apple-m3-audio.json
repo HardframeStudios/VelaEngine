@@ -1,0 +1,112 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 25250,
+      "p95_ns": 26292
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 22750,
+      "p95_ns": 22958
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 8167,
+      "p95_ns": 8500
+    },
+    {
+      "count": 256,
+      "name": "spatial, 16 winners",
+      "p50_ns": 9208,
+      "p95_ns": 9333
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 3334,
+      "p95_ns": 3458
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 72333,
+      "p95_ns": 77209
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 38959,
+      "p95_ns": 41291
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 38958,
+      "p95_ns": 39083
+    },
+    {
+      "count": 1,
+      "name": "5:2 decimation",
+      "p50_ns": 5209,
+      "p95_ns": 5541
+    },
+    {
+      "count": 1,
+      "name": "fractional unity",
+      "p50_ns": 4084,
+      "p95_ns": 4208
+    },
+    {
+      "count": 1,
+      "name": "96 to 44.1 kHz",
+      "p50_ns": 32250,
+      "p95_ns": 33584
+    },
+    {
+      "count": 8,
+      "name": "moving speakers",
+      "p50_ns": 1917,
+      "p95_ns": 2000
+    },
+    {
+      "count": 8,
+      "name": "moving hrtf",
+      "p50_ns": 79042,
+      "p95_ns": 84083
+    },
+    {
+      "count": 1,
+      "name": "stereo room return",
+      "p50_ns": 4875,
+      "p95_ns": 5042
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 13250,
+      "p95_ns": 13458
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 15333,
+      "p95_ns": 15583
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 889875,
+      "p95_ns": 1860792
+    }
+  ],
+  "block": 256,
+  "commit": "504e4dc083a0eea5c7003e4388263f787f9425a984bcd02e6335bba16aa5ed85",
+  "cpu": "Apple M3",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

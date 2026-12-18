@@ -526,7 +526,13 @@ impl Survey {
         );
         display.bind(pipe, manager, images)?;
         observatory.prepare(&pipe.list, flight, manager)?;
-        let publish = frame == 1 || frame.is_multiple_of(30) || frame == frames;
+        // A capture renders the composite again, walks the scene and waits for a
+        // full-frame readback. Headless runs log one every 30 frames; a window pays
+        // for it only while a DevTools client is watching.
+        let publish = frame == 1
+            || frame == frames
+            || (frame.is_multiple_of(30)
+                && (window.is_none() || inspector.recorder.hub.watch.watched()));
         let capture = (publish || window.is_none()).then_some(&*target);
         let extract = start.elapsed();
         pipe.render_captured(&manager.queue, scene, camera, view, |encoder| {

@@ -1,11 +1,19 @@
-use super::colony::Colony;
+use super::colony::{BATCH, Colony};
 use anyhow::Result;
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 use vela::{
     glam::{Quat, Vec2, Vec3, Vec3A},
     gpu::{self, wgpu as w},
     hud::Hud,
     shader::{ShaderContract, StageMask, compile_glsl_str},
+    workers::parallel_for,
 };
+
+/// Screen position and heading, then species, gait phase, signed scale and coverage.
+pub type Sprite = [[f32; 4]; 2];
 
 pub struct View {
     pub rotation: Quat,
@@ -80,7 +88,9 @@ pub struct Renderer {
     group: w::BindGroup,
     uniform: w::Buffer,
     buffer: w::Buffer,
-    sprites: Vec<[[f32; 4]; 2]>,
+    sprites: Vec<Sprite>,
+    /// The visible beetles of each colony batch, culled on the worker pool.
+    parts: Vec<Mutex<Vec<Sprite>>>,
 }
 impl Renderer {
     pub fn new(adapter: &w::Adapter, format: w::TextureFormat, count: usize) -> Result<Self> {
@@ -178,6 +188,9 @@ impl Renderer {
             uniform,
             buffer,
             sprites: Vec::with_capacity(capacity),
+            parts: (0..count.div_ceil(BATCH))
+                .map(|_| Mutex::new(Vec::with_capacity(BATCH)))
+                .collect(),
         })
     }
     /// Only rendering is culled. AI, path costs and pheromone traffic
@@ -202,39 +215,58 @@ impl Renderer {
         let project = |p: Vec3A| Vec2::new(right.dot(p), up.dot(p));
         let limit = view.size * 0.5;
         let offset = center - view.size * 0.5;
+        // One thread walking every 112-byte beetle cost as much as the whole AI tick.
+        // Batches cull on the pool and join in population order: the same sprite list.
+        let (follow_batch, follow_bug) =
+            follow.map_or((usize::MAX, 0), |id| (id / BATCH, id % BATCH));
+        let followed = AtomicUsize::new(usize::MAX);
+        let (groups, parts) = (&colony.groups, &self.parts);
+        parallel_for(groups.len().min(parts.len()), colony.workers, |g| {
+            let batch = groups[g].read().unwrap_or_else(PoisonError::into_inner);
+            let mut part = parts[g].lock().unwrap_or_else(PoisonError::into_inner);
+            part.clear();
+            for (id, b) in batch.bugs.iter().enumerate() {
+                let z = front.dot(b.position);
+                if z <= 0. {
+                    continue;
+                }
+                let scale = b.scale();
+                let half = length * scale;
+                let coverage = View::coverage(half, z);
+                if coverage == 0. {
+                    continue;
+                }
+                let xy = project(b.position) * radius;
+                if (xy + offset)
+                    .abs()
+                    .cmpgt(limit + Vec2::splat(2.2 * half))
+                    .any()
+                {
+                    continue;
+                }
+                let dir = project(b.heading).normalize_or(Vec2::Y);
+                if g == follow_batch && id == follow_bug {
+                    followed.store(part.len(), Ordering::Relaxed);
+                }
+                part.push([
+                    [xy.x, xy.y, dir.x, dir.y],
+                    [
+                        b.kind as u8 as f32 + (b.bias + 1.) * 0.20,
+                        b.phase,
+                        if b.cargo { scale } else { -scale },
+                        coverage,
+                    ],
+                ]);
+            }
+        });
         let mut tracked = None;
-        for (id, b) in colony.beetles().enumerate() {
-            let z = front.dot(b.position);
-            if z <= 0. {
-                continue;
+        for (g, part) in self.parts.iter_mut().enumerate() {
+            let part = part.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let local = followed.load(Ordering::Relaxed);
+            if g == follow_batch && local != usize::MAX {
+                tracked = Some(self.sprites.len() + local);
             }
-            let scale = b.scale();
-            let half = length * scale;
-            let coverage = View::coverage(half, z);
-            if coverage == 0. {
-                continue;
-            }
-            let xy = project(b.position) * radius;
-            if (xy + offset)
-                .abs()
-                .cmpgt(limit + Vec2::splat(2.2 * half))
-                .any()
-            {
-                continue;
-            }
-            let dir = project(b.heading).normalize_or(Vec2::Y);
-            if Some(id) == follow {
-                tracked = Some(self.sprites.len());
-            }
-            self.sprites.push([
-                [xy.x, xy.y, dir.x, dir.y],
-                [
-                    b.kind as u8 as f32 + (b.bias + 1.) * 0.20,
-                    b.phase,
-                    if b.cargo { scale } else { -scale },
-                    coverage,
-                ],
-            ]);
+            self.sprites.extend_from_slice(part);
         }
         let visible = self.sprites.len();
         for (kind, sites) in colony.map.sites.iter().enumerate() {

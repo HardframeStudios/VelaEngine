@@ -3,7 +3,7 @@ use super::planet::{HIVES, LURE, POLLEN, Planet, SAP};
 pub mod mind;
 use mind::{Activity, Mind};
 use std::{
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 use vela::{
@@ -113,14 +113,47 @@ pub enum Transfer {
     Gather,
     Deposit,
 }
+/// What a cell's `Crowd` counts a beetle as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Role {
+    Other,
+    Hunter,
+    Guard,
+    Prey,
+    Titan,
+}
+/// One beetle as its cell perceives it this tick: 16 bytes instead of the 112-byte
+/// `Beetle`, written by the worker that owns the batch and read by one crowd shard.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    p: [f32; 2],
+    cell: u32,
+    /// Index into `Batch::shells` when `role` is `Titan`.
+    shell: u16,
+    slot: u8,
+    role: Role,
+}
+/// Crowd shards per tick. Each takes a contiguous run of cells and the `Seen` records
+/// every batch sorted into its bucket, so a cell still meets its beetles in population
+/// order whatever the worker count.
+pub const SHARDS: usize = 16;
 pub struct Batch {
     pub bugs: Vec<Beetle>,
     events: Events<Transfer>,
     pursuits: u64,
+    /// In population order, for `advance`.
+    seen: Vec<Seen>,
+    /// The same records grouped by crowd shard, each group in population order.
+    binned: Vec<Seen>,
+    /// `binned[ends[k - 1]..ends[k]]` belongs to shard `k`.
+    ends: [u32; SHARDS],
+    /// XYZ and shell radius of this batch's titans.
+    shells: Vec<Vec4>,
 }
 pub struct Colony {
     pub map: Planet,
-    pub groups: Vec<Mutex<Batch>>,
+    pub groups: Vec<RwLock<Batch>>,
     pub counts: [usize; NAMES.len()],
     pub body_radius: f32,
     pub workers: usize,
@@ -203,10 +236,14 @@ impl Colony {
                     bias: rand() * 2. - 1.,
                 });
             }
-            groups.push(Mutex::new(Batch {
+            groups.push(RwLock::new(Batch {
                 bugs,
                 events: Events::with_capacity(n),
                 pursuits: 0,
+                seen: Vec::with_capacity(n),
+                binned: Vec::with_capacity(n),
+                ends: [0; SHARDS],
+                shells: Vec::with_capacity(n),
             }));
         }
         Self {
@@ -242,35 +279,42 @@ impl Colony {
     }
     pub fn step(&mut self, dt: f32) {
         let start = Instant::now();
-        self.crowds.fill(Crowd::default());
         // Alternate the bin boundaries so neighbours on opposite sides can react.
         let shift = Vec2::new(
             1.75 + (self.ticks & 1) as f32 * 0.5,
             1.75 + (self.ticks & 2) as f32 * 0.25,
         );
         // Freeze perception before dispatch: no order-dependent reads across workers.
-        for group in &mut self.groups {
-            for b in &group.get_mut().unwrap_or_else(PoisonError::into_inner).bugs {
-                let crowd = &mut self.crowds[b.cell];
-                let p = self.map.cells[b.cell].plane(b.position);
-                let cluster = &mut crowd.clusters[Cluster::slot(p, shift)];
-                cluster.sum += p;
-                cluster.count += 1;
-                crowd.count += 1;
-                crowd.center += p;
-                match b.kind {
-                    Tiger if b.mind.activity == Activity::Hunt => crowd.hunters.add(p),
-                    Stag if b.mind.activity != Activity::Rest => crowd.guards += 1,
-                    Glass | Dune => crowd.prey.add(p),
-                    Titan if crowd.occupied < crowd.titans.len() => {
-                        crowd.titans[crowd.occupied] =
-                            b.position.extend(self.body_radius * b.scale());
-                        crowd.occupied += 1;
+        // Each batch first reduces its beetles to `Seen` records on its own worker; the
+        // 112-byte beetles were last written there, and one thread walking all of them
+        // took two thirds of the tick.
+        let shards = self.workers.clamp(1, SHARDS);
+        let span = self.crowds.len().div_ceil(shards).max(1);
+        let (map, radius) = (&self.map, self.body_radius);
+        parallel_for(self.groups.len(), self.workers, |i| {
+            self.groups[i]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .perceive(map, shift, radius, span);
+        });
+        let mut parts = self.crowds.chunks_mut(span);
+        let parts: [Mutex<&mut [Crowd]>; SHARDS] =
+            std::array::from_fn(|_| Mutex::new(parts.next().unwrap_or_default()));
+        let groups = &self.groups;
+        parallel_for(shards, self.workers, |shard| {
+            let mut part = parts[shard].lock().unwrap_or_else(PoisonError::into_inner);
+            part.fill(Crowd::default());
+            let first = shard * span;
+            for group in groups {
+                let batch = group.read().unwrap_or_else(PoisonError::into_inner);
+                let begin = shard.checked_sub(1).map_or(0, |k| batch.ends[k]) as usize;
+                for seen in &batch.binned[begin..batch.ends[shard] as usize] {
+                    if let Some(crowd) = part.get_mut(seen.cell as usize - first) {
+                        crowd.see(seen, &batch.shells);
                     }
-                    _ => (),
                 }
             }
-        }
+        });
         for (c, t) in self.crowds.iter_mut().zip(&mut self.traffic) {
             c.center /= c.count.max(1) as f32;
             *t = c.count / 3 + c.hunters.used as u32 * 3 + u32::from(c.occupied > 0) * 25;
@@ -282,9 +326,9 @@ impl Colony {
         }
         parallel_for(self.groups.len(), self.workers, |i| {
             let mut batch = self.groups[i]
-                .lock()
+                .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            batch.advance(&self.map, &self.crowds, shift, dt, self.body_radius);
+            batch.advance(&self.map, &self.crowds, dt, self.body_radius);
         });
         for group in &mut self.groups {
             let batch = group.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -328,14 +372,86 @@ impl Colony {
         })
     }
 }
+impl Crowd {
+    /// Count one beetle. `shells` holds the bodies of its batch's titans.
+    fn see(&mut self, seen: &Seen, shells: &[Vec4]) {
+        let p = Vec2::from_array(seen.p);
+        let cluster = &mut self.clusters[usize::from(seen.slot)];
+        cluster.sum += p;
+        cluster.count += 1;
+        self.count += 1;
+        self.center += p;
+        match seen.role {
+            Role::Hunter => self.hunters.add(p),
+            Role::Guard => self.guards += 1,
+            Role::Prey => self.prey.add(p),
+            Role::Titan => {
+                if let (Some(shell), Some(slot)) = (
+                    shells.get(usize::from(seen.shell)),
+                    self.titans.get_mut(self.occupied),
+                ) {
+                    *slot = *shell;
+                    self.occupied += 1;
+                }
+            }
+            Role::Other => (),
+        }
+    }
+}
 impl Batch {
-    fn advance(&mut self, map: &Planet, crowds: &[Crowd], shift: Vec2, dt: f32, radius: f32) {
+    /// Reduce every beetle to what its cell's crowd needs to know about it, then sort
+    /// the records by the crowd shard that owns `span` consecutive cells.
+    fn perceive(&mut self, map: &Planet, shift: Vec2, radius: f32, span: usize) {
+        self.seen.clear();
+        self.shells.clear();
+        let mut counts = [0u32; SHARDS];
+        for b in &self.bugs {
+            let p = map.cells[b.cell].plane(b.position);
+            let mut shell = 0;
+            let role = match b.kind {
+                Tiger if b.mind.activity == Activity::Hunt => Role::Hunter,
+                Stag if b.mind.activity != Activity::Rest => Role::Guard,
+                Glass | Dune => Role::Prey,
+                Titan => {
+                    shell = self.shells.len() as u16;
+                    self.shells.push(b.position.extend(radius * b.scale()));
+                    Role::Titan
+                }
+                _ => Role::Other,
+            };
+            counts[(b.cell / span).min(SHARDS - 1)] += 1;
+            self.seen.push(Seen {
+                p: p.to_array(),
+                cell: b.cell as u32,
+                shell,
+                slot: Cluster::slot(p, shift) as u8,
+                role,
+            });
+        }
+        // A stable counting sort: every shard reads its beetles in population order.
+        let mut next = [0u32; SHARDS];
+        let mut total = 0;
+        for ((next, end), count) in next.iter_mut().zip(&mut self.ends).zip(counts) {
+            *next = total;
+            total += count;
+            *end = total;
+        }
+        self.binned.clear();
+        self.binned.extend_from_slice(&self.seen);
+        for seen in &self.seen {
+            let cursor = &mut next[(seen.cell as usize / span).min(SHARDS - 1)];
+            self.binned[*cursor as usize] = *seen;
+            *cursor += 1;
+        }
+    }
+    fn advance(&mut self, map: &Planet, crowds: &[Crowd], dt: f32, radius: f32) {
         self.pursuits = 0;
-        for bug in &mut self.bugs {
+        for (bug, seen) in self.bugs.iter_mut().zip(&self.seen) {
             let i = bug.cell;
             let cell = &map.cells[i];
             let crowd = &crowds[i];
-            let p = cell.plane(bug.position);
+            // The plane position and cluster bin `perceive` froze for this tick.
+            let p = Vec2::from_array(seen.p);
             let (mut wish, speed) = bug.decide(map, crowd, p, dt, &mut self.events);
             if speed == 0. {
                 continue;
@@ -346,7 +462,7 @@ impl Batch {
             ));
             let away = p - crowd.center;
             wish += away * (crowd.count.min(18) as f32 * 0.86) + wish.perp() * bug.bias * 0.50;
-            let cluster = crowd.clusters[Cluster::slot(p, shift)];
+            let cluster = crowd.clusters[usize::from(seen.slot)];
             if cluster.count > 1 {
                 let offset = p - cluster.sum / cluster.count as f32;
                 let falloff = (1. - offset.length_squared() * 16_000.).max(0.);

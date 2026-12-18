@@ -25,7 +25,7 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(11);
+    let mut results = Vec::with_capacity(16);
     let mut app = vela::runtime::App::new();
     let [p50, p95] = measure(|| {
         for _ in 0..1024 {
@@ -79,15 +79,46 @@ pub fn run(save: bool) -> Result<()> {
         });
         results.push((name, count, p50, p95));
     }
-    mixer.voices.clear();
-    let mut decimated = Voice::new(clip).repeat();
-    decimated.pitch = 24.;
-    mixer.voices.push(decimated);
-    let [p50, p95] = measure(|| {
-        mixer.render(black_box(&mut block));
-        black_box(&block);
-    });
-    results.push(("24:1 decimation", 1, p50, p95));
+    for (name, pitch, cursor) in [
+        ("24:1 decimation", 24., 0.),
+        ("5:2 decimation", 2.5, 0.),
+        ("fractional unity", 1., 0.25),
+        ("96 to 44.1 kHz", 1., 0.),
+    ] {
+        mixer.voices.clear();
+        let mut voice = Voice::new(clip.clone()).repeat();
+        voice.pitch = pitch;
+        voice.seek(cursor);
+        if name == "96 to 44.1 kHz" {
+            voice.clip.rate = 96000;
+            mixer.bus.rate = 44100;
+        }
+        mixer.voices.push(voice);
+        let [p50, p95] = measure(|| {
+            mixer.render(black_box(&mut block));
+            black_box(&block);
+        });
+        results.push((name, 1, p50, p95));
+    }
+    mixer.bus.rate = 48000;
+    for (name, headphones) in [("moving speakers", false), ("moving hrtf", true)] {
+        mixer.voices.clear();
+        for _ in 0..8 {
+            let mut v = Voice::new(clip.clone()).repeat().at(Vec3::X);
+            if headphones {
+                v.binaural = Some(Binaural::new(bank.clone()));
+            }
+            mixer.voices.push(v);
+        }
+        let mut angle = 0_f32;
+        let [p50, p95] = measure(|| {
+            angle += 0.1;
+            mixer.bus.listener.rotation = vela::glam::Quat::from_rotation_y(angle);
+            mixer.render(black_box(&mut block));
+            black_box(&block);
+        });
+        results.push((name, 8, p50, p95));
+    }
     let mut room = Room::new(W, H, DX, 343.).context("room")?;
     let [p50, p95] = measure(|| {
         room.step([42, 42], 0.01);

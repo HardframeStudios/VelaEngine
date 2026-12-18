@@ -31,8 +31,8 @@ pub use vela_shader::{
 pub mod gpu_bridge {
     use crate::gpu::wgpu as w;
     use vela_shader::{
-        AttrFormat, BindingKind, BindingSpec, CompiledShader, SampleKind, SamplerKind,
-        ShaderContract, StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexStep,
+        BindingKind, BindingSpec, CompiledShader, SampleKind, SamplerKind, ShaderContract,
+        StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexStep,
     };
 
     /// High-performance pipeline compilation options disabling redundant workgroup zero-initialization.
@@ -83,21 +83,7 @@ pub mod gpu_bridge {
         }
     }
 
-    /// Convert [`AttrFormat`] into `wgpu::VertexFormat`.
-    #[inline]
-    pub const fn wgpu_attr_format(fmt: AttrFormat) -> w::VertexFormat {
-        match fmt {
-            AttrFormat::Float32 => w::VertexFormat::Float32,
-            AttrFormat::Float32x2 => w::VertexFormat::Float32x2,
-            AttrFormat::Float32x3 => w::VertexFormat::Float32x3,
-            AttrFormat::Float32x4 => w::VertexFormat::Float32x4,
-            AttrFormat::Uint32 => w::VertexFormat::Uint32,
-            AttrFormat::Uint32x2 => w::VertexFormat::Uint32x2,
-            AttrFormat::Uint32x4 => w::VertexFormat::Uint32x4,
-            AttrFormat::Sint32 => w::VertexFormat::Sint32,
-            AttrFormat::Unorm8x4 => w::VertexFormat::Unorm8x4,
-        }
-    }
+    pub use vela_shader::wgpu_ext::wgpu_attr_format;
 
     /// Convert [`VertexStep`] into `wgpu::VertexStepMode`.
     #[inline]

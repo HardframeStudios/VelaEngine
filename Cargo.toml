@@ -89,7 +89,8 @@ profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
 diagnostics = []
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
 glsl = ["vela-shader/glsl"]
-gpu = ["dep:wgpu", "dep:bytemuck", "glsl", "vela-lighting?/gpu"]
+packed-vertices = ["vela-shader/packed-vertices"]
+gpu = ["dep:wgpu", "dep:bytemuck", "glsl", "vela-shader/wgpu", "vela-lighting?/gpu"]
 # Renderer only; choose the on-device format(s) independently of the container.
 textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
 # Standard forward materials; select native texture formats separately.

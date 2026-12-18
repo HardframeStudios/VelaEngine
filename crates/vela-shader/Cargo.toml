@@ -13,6 +13,7 @@ test = false
 pipeline-cache = ["wgpu"]
 default = []
 glsl = ["dep:naga"]
+packed-vertices = []
 wgpu = ["dep:wgpu"]
 
 [dependencies]

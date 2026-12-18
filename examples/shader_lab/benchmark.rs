@@ -368,6 +368,8 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             stats.p50_ms, stats.p95_ms
         );
     }
+    #[cfg(feature = "packed-vertices")]
+    let packing = crate::packing::benchmark()?;
     #[cfg(feature = "pbr")]
     let orm = bench_orm()?;
     #[cfg(feature = "pbr")]
@@ -390,6 +392,12 @@ pub fn run_benchmark(opts: Options) -> Result<()> {
             })
             .collect();
         let payload = json!({"frames": frames, "timing": timing_src, "rows": rows});
+        #[cfg(feature = "packed-vertices")]
+        let payload = {
+            let mut data = payload;
+            data["packing"] = packing;
+            data
+        };
         #[cfg(feature = "pbr")]
         let payload = {
             let mut data = payload;

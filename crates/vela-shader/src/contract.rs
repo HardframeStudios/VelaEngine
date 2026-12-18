@@ -185,6 +185,15 @@ pub enum AttrFormat {
     Uint32x4,
     Sint32,
     Unorm8x4,
+    /// Four signed normalized bytes fetched as `vec4`.
+    #[cfg(feature = "packed-vertices")]
+    Snorm8x4,
+    /// Four unsigned 16-bit integers fetched as `uvec4`, without normalization.
+    #[cfg(feature = "packed-vertices")]
+    Uint16x4,
+    /// Two binary16 values fetched as `vec2`; no shader f16 support needed.
+    #[cfg(feature = "packed-vertices")]
+    Float16x2,
 }
 
 /// One attribute within a [`VertexStreamSpec`].

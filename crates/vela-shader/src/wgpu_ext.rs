@@ -72,6 +72,12 @@ pub const fn wgpu_attr_format(fmt: AttrFormat) -> w::VertexFormat {
         AttrFormat::Uint32x4 => w::VertexFormat::Uint32x4,
         AttrFormat::Sint32 => w::VertexFormat::Sint32,
         AttrFormat::Unorm8x4 => w::VertexFormat::Unorm8x4,
+        #[cfg(feature = "packed-vertices")]
+        AttrFormat::Snorm8x4 => w::VertexFormat::Snorm8x4,
+        #[cfg(feature = "packed-vertices")]
+        AttrFormat::Uint16x4 => w::VertexFormat::Uint16x4,
+        #[cfg(feature = "packed-vertices")]
+        AttrFormat::Float16x2 => w::VertexFormat::Float16x2,
     }
 }
 

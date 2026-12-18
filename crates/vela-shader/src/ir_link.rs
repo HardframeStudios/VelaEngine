@@ -496,6 +496,7 @@ pub fn validate_vertex_streams(
 ) -> Result<(), ShaderError> {
     use crate::contract::AttrFormat::*;
     use naga::VectorSize::{Bi, Quad, Tri};
+    let vector = |size, scalar| TypeInner::Vector { size, scalar };
     let mut attrs = HashMap::with_capacity(
         contract
             .vertex_buffers
@@ -519,41 +520,18 @@ pub fn validate_vertex_streams(
                 Float32 => (4, TypeInner::Scalar(Scalar::F32)),
                 Uint32 => (4, TypeInner::Scalar(Scalar::U32)),
                 Sint32 => (4, TypeInner::Scalar(Scalar::I32)),
-                Float32x2 => (
-                    8,
-                    TypeInner::Vector {
-                        size: Bi,
-                        scalar: Scalar::F32,
-                    },
-                ),
-                Float32x3 => (
-                    12,
-                    TypeInner::Vector {
-                        size: Tri,
-                        scalar: Scalar::F32,
-                    },
-                ),
-                Float32x4 | Unorm8x4 => (
-                    if a.format == Unorm8x4 { 4 } else { 16 },
-                    TypeInner::Vector {
-                        size: Quad,
-                        scalar: Scalar::F32,
-                    },
-                ),
-                Uint32x2 => (
-                    8,
-                    TypeInner::Vector {
-                        size: Bi,
-                        scalar: Scalar::U32,
-                    },
-                ),
-                Uint32x4 => (
-                    16,
-                    TypeInner::Vector {
-                        size: Quad,
-                        scalar: Scalar::U32,
-                    },
-                ),
+                Float32x2 => (8, vector(Bi, Scalar::F32)),
+                Float32x3 => (12, vector(Tri, Scalar::F32)),
+                Float32x4 => (16, vector(Quad, Scalar::F32)),
+                Unorm8x4 => (4, vector(Quad, Scalar::F32)),
+                Uint32x2 => (8, vector(Bi, Scalar::U32)),
+                Uint32x4 => (16, vector(Quad, Scalar::U32)),
+                #[cfg(feature = "packed-vertices")]
+                Snorm8x4 => (4, vector(Quad, Scalar::F32)),
+                #[cfg(feature = "packed-vertices")]
+                Uint16x4 => (8, vector(Quad, Scalar::U32)),
+                #[cfg(feature = "packed-vertices")]
+                Float16x2 => (4, vector(Bi, Scalar::F32)),
             };
             if !a.offset.is_multiple_of(4)
                 || a.offset

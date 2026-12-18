@@ -18,6 +18,9 @@ pub mod feedback;
 pub mod hud;
 #[path = "shader_lab/materials.rs"]
 pub mod materials;
+#[cfg(feature = "packed-vertices")]
+#[path = "shader_lab/packing.rs"]
+pub mod packing;
 #[path = "shader_lab/readback.rs"]
 pub mod readback;
 #[path = "garden_sim/report.rs"]

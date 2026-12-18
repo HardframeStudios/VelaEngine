@@ -620,6 +620,15 @@ pub fn render_markdown(root: &Value) -> String {
                 opt_f(row.get("p95_ms"), 4)
             );
         }
+        if let Some(packing) = section.get("packing") {
+            let _ = writeln!(
+                out,
+                "\nCPU packing ({} vertices, p50): interleaved {} ms, streams {} ms.",
+                packing["count"],
+                opt_f(packing.get("interleaved_ms"), 4),
+                opt_f(packing.get("streams_ms"), 4)
+            );
+        }
     }
     for (key, label) in [
         ("animation", "Animation"),

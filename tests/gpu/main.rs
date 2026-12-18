@@ -5,6 +5,12 @@ pub mod dag_residency;
 pub mod fog_gpu_intervals;
 pub mod light_grid;
 pub mod optics;
+#[cfg(all(
+    feature = "packed-vertices",
+    feature = "gpu",
+    not(target_arch = "wasm32")
+))]
+pub mod packed_vertices;
 pub mod particles;
 pub mod post;
 pub mod renderer;

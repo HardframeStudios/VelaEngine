@@ -240,6 +240,10 @@ name = "afterlight"
 required-features = ["taa", "devtools", "ui", "input"]
 
 [[example]]
+name = "embedded"
+required-features = ["devtools", "taa"]
+
+[[example]]
 name = "volumetrics"
 required-features = ["taa", "lighting", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 

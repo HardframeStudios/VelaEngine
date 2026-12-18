@@ -1,0 +1,52 @@
+{
+  "audio": [
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 11351,
+      "p95_ns": 11722
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 169259,
+      "p95_ns": 246324
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 101411,
+      "p95_ns": 124033
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 65894,
+      "p95_ns": 70062
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 15830,
+      "p95_ns": 30858
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 13255,
+      "p95_ns": 15309
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 619298,
+      "p95_ns": 1187749
+    }
+  ],
+  "block": 256,
+  "commit": "fa7e51a519aecbb52432d6108180ef88a28b0590cb0bbc68575d9f52fdadf55b",
+  "cpu": "AMD Ryzen 7 5800U with Radeon Graphics",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

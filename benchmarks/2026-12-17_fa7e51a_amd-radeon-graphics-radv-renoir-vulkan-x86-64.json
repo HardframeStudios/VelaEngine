@@ -1,0 +1,419 @@
+{
+  "animation": {
+    "frames": 120,
+    "full_ns": 461.2383,
+    "hidden_ns": 8.501,
+    "joints": 12,
+    "lod_ns": 206.0974,
+    "resolution": [
+      960,
+      540
+    ],
+    "vertices": 4753,
+    "wall_ms": 0.28340350000000003
+  },
+  "gameplay": {
+    "direction_ns": 36.123185,
+    "expanded": 78,
+    "frames": 64,
+    "moving_ns": 28.388805,
+    "nearest_ns": 1079.615478515625,
+    "offset_cell_ns": 6.96658,
+    "offset_scalar_ns": 14.84468,
+    "route_ns": 6457.88232421875,
+    "scalar_ns": 5269.93896484375,
+    "sensor_ns": 39.445645,
+    "steer_ns": 17.421985,
+    "tap_ns_large": 178.65819,
+    "tap_ns_small": 63.058755,
+    "targets": 4099,
+    "wall_ms": 0.237376625
+  },
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 14080,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.573,
+        "cpu_ms_p95": 9.059,
+        "fading_meshes": 3434,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edge_aa": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 44.548,
+        "frame_ms_p95": 105.599,
+        "frames": 24,
+        "geometry": {
+          "evicted_groups": 0,
+          "gpu_ms_p50": 15.858,
+          "gpu_ms_p95": 16.342,
+          "peak_resident_bytes": 4285848,
+          "stream_budget_kb": 4096,
+          "stream_cap_mb": 96,
+          "streamed_bytes": 0
+        },
+        "gpu_ms_p50": {
+          "contact": 0.767,
+          "god_rays": 2.376,
+          "gtao": 2.128,
+          "light_grid": 0.042,
+          "lighting": 5.476,
+          "occlusion_early": 0.674,
+          "occlusion_late": 0.108,
+          "prepass": 14.712,
+          "prepass_late": 0.007,
+          "pyramid": 0.337,
+          "shadows": 12.158,
+          "tonemap": 0.51,
+          "total": 39.529
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 1246,
+        "movable_updates": [
+          24,
+          24,
+          14,
+          13
+        ],
+        "occlusion_stats": {
+          "candidates": 33836,
+          "early_drawn": 15026,
+          "late_drawn": 3,
+          "skipped": 18804
+        },
+        "shadow_ms_mean": 20.448,
+        "shadow_ms_p95": 67.772,
+        "stages_mask": 767,
+        "static_rebuilds": [
+          4,
+          4,
+          3,
+          3
+        ],
+        "total_meshes": 95885,
+        "triangles": 4613776,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 143792,
+        "visible_meshes": 24403,
+        "wall_fps": 18.5,
+        "warmup": 6
+      }
+    ],
+    "micro": null,
+    "shaders": null,
+    "stages": []
+  },
+  "luna": {
+    "bvh_ns": 105.59027099609376,
+    "character_ns": 239.11676025390628,
+    "colliders": 4096,
+    "frames": 20,
+    "linear_ns": 56164.599609375,
+    "particles": 768,
+    "ray_ns": 187.1624755859375,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 20.253325,
+    "simd_ns": 5.503225,
+    "sweep_ns": 160.0960693359375,
+    "wall_ms": 12.92817525
+  },
+  "metadata": {
+    "commit": "fa7e51a519aecbb52432d6108180ef88a28b0590cb0bbc68575d9f52fdadf55b",
+    "commit_short": "fa7e51a",
+    "date": "2026-12-17",
+    "dirty": false,
+    "hardware": {
+      "adapter": "AMD Radeon Graphics (RADV RENOIR)",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 16,
+      "cpu": "AMD Ryzen 7 5800U with Radeon Graphics",
+      "device_type": "IntegratedGpu",
+      "driver": "radv (Mesa 26.0.8-1ubuntu0.3)",
+      "os": "linux",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "AVX2 x8",
+      "slug": "amd-radeon-graphics-radv-renoir-vulkan-x86-64"
+    }
+  },
+  "optics": {
+    "baseline_ms": 4.6394345,
+    "frames": 12,
+    "lenses": 149,
+    "optics_ms": 8.676752416666668,
+    "particles": 96000,
+    "photons": 32060,
+    "scalar_us": 2917.3371899999997,
+    "simd_us": 820.1084549999999,
+    "sky": "Schwarzschild binary",
+    "wide_us": 341.266475
+  },
+  "shaders": {
+    "frames": 12,
+    "ibl_64_128_p50_ms": 7.433791,
+    "orm_512_p50_us": {
+      "iterator": 317.298,
+      "pack_orm": 42.079
+    },
+    "rows": [
+      {
+        "p50_ms": 0.86808,
+        "p95_ms": 0.8733199999999999,
+        "pipeline": "Built-in scene.glsl"
+      },
+      {
+        "p50_ms": 0.8903599999999999,
+        "p95_ms": 0.9109999999999999,
+        "pipeline": "Textured atmosphere"
+      },
+      {
+        "p50_ms": 1.3753199999999999,
+        "p95_ms": 1.4169599999999998,
+        "pipeline": "Standard PBR maps"
+      },
+      {
+        "p50_ms": 0.9153199999999999,
+        "p95_ms": 0.95156,
+        "pipeline": "Runtime GLSL #version 450"
+      },
+      {
+        "p50_ms": 0.98608,
+        "p95_ms": 1.00524,
+        "pipeline": "Runtime TSL NodeMaterial"
+      },
+      {
+        "p50_ms": 6.595039999999999,
+        "p95_ms": 6.74684,
+        "pipeline": "Lit PBR (sum of GPU stages)"
+      },
+      {
+        "p50_ms": 7.992164,
+        "p95_ms": 8.514778,
+        "pipeline": "Lit PBR frame (sync wall)"
+      }
+    ],
+    "timing": "GPU timestamp except sync wall rows"
+  },
+  "swarm": {
+    "agents": 131072,
+    "ai_ms": 5.296130958333333,
+    "ai_p95_ms": 6.800628000000001,
+    "cells": 4098,
+    "deliveries": 1756,
+    "follow": false,
+    "frames": 24,
+    "hud": true,
+    "individual": {
+      "activity": "FIND POLLEN",
+      "choices": 1,
+      "energy": 0.6593859791755676,
+      "id": 0,
+      "missions": 0,
+      "name": "DUNE",
+      "size": 0.8003162741661072,
+      "species": 0
+    },
+    "lifetime_choices": 215085,
+    "lifetime_missions": 27544,
+    "million_updates_s": 24.748632734196537,
+    "pickups": 1982,
+    "population": {
+      "dune": 52409,
+      "glass": 32747,
+      "spark": 18643,
+      "stag": 11065,
+      "tiger": 15154,
+      "titan": 1054
+    },
+    "pursuits": 588388,
+    "rebuilds": 2,
+    "resolution": [
+      1600,
+      900
+    ],
+    "visible": 2322,
+    "wall_ms": 9.501476791666663,
+    "wall_p95_ms": 11.095894,
+    "warmup": 12,
+    "workers": 16,
+    "zoom": 1.0
+  },
+  "terrain_shadows": {
+    "build_ms": 2761.731,
+    "cluster_micro": [],
+    "cluster_triangles": 128,
+    "clusters": 35157,
+    "dag_groups": 8153,
+    "modes": [
+      {
+        "clusters_total": 35157,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 0.094,
+        "cpu_ms_p95": 0.123,
+        "features": {
+          "clustered_shadows": true,
+          "clusters": true,
+          "occlusion": true,
+          "retained_table": true,
+          "shadows": true
+        },
+        "frame_ms_p50": 9.539,
+        "frame_ms_p95": 10.169,
+        "frames": 24,
+        "gpu_ms_p50": {
+          "contact": 0.589,
+          "gtao": 1.599,
+          "lighting": 1.786,
+          "occlusion_early": 0.301,
+          "occlusion_late": 0.029,
+          "prepass": 2.903,
+          "prepass_late": 0.026,
+          "pyramid": 0.278,
+          "shadows": 0.485,
+          "tonemap": null,
+          "total": 8.191
+        },
+        "in_frustum_tris": 0,
+        "label": "custom",
+        "occlusion_stats": {
+          "candidates": 2221,
+          "early_drawn": 1637,
+          "late_drawn": 41,
+          "skipped": 517
+        },
+        "ranges": 0,
+        "wall_fps": 105.0,
+        "warmup": 5
+      }
+    ],
+    "shadows": true,
+    "triangles": 4500000
+  },
+  "volumetrics": {
+    "gpu_presets": [
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 1.069,
+        "frame_ms_p50": 8.567,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "0: Baseline (No Volumetrics)",
+        "lighting_ms": 1.879,
+        "stages_mask": 127,
+        "total_ms": 6.691,
+        "visible_fog_volumes": 0,
+        "wall_fps": 119.5
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 1.019,
+        "frame_ms_p50": 9.086,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "1: Koschmieder + SkyDissolve",
+        "lighting_ms": 2.192,
+        "stages_mask": 255,
+        "total_ms": 7.135,
+        "visible_fog_volumes": 0,
+        "wall_fps": 112.5
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.695,
+        "frame_ms_p50": 8.982,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "2: DualHeight + Mie23",
+        "lighting_ms": 2.394,
+        "stages_mask": 255,
+        "total_ms": 7.244,
+        "visible_fog_volumes": 0,
+        "wall_fps": 110.7
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.639,
+        "frame_ms_p50": 8.885,
+        "froxel_fog_ms": null,
+        "god_rays_ms": null,
+        "label": "3: Analytic Local Fog",
+        "lighting_ms": 2.651,
+        "stages_mask": 511,
+        "total_ms": 7.332,
+        "visible_fog_volumes": 6,
+        "wall_fps": 113.0
+      },
+      {
+        "active_froxels": 0,
+        "cpu_ms_p50": 0.628,
+        "frame_ms_p50": 12.983,
+        "froxel_fog_ms": null,
+        "god_rays_ms": 4.233,
+        "label": "4: CSM God-Rays + JBU",
+        "lighting_ms": 2.269,
+        "stages_mask": 767,
+        "total_ms": 11.198,
+        "visible_fog_volumes": 0,
+        "wall_fps": 77.3
+      },
+      {
+        "active_froxels": 230400,
+        "cpu_ms_p50": 0.944,
+        "frame_ms_p50": 10.299,
+        "froxel_fog_ms": 1.119,
+        "god_rays_ms": null,
+        "label": "5: 3D Froxel + Far Handoff",
+        "lighting_ms": 2.173,
+        "stages_mask": 1535,
+        "total_ms": 8.519,
+        "visible_fog_volumes": 6,
+        "wall_fps": 96.9
+      },
+      {
+        "active_froxels": 230400,
+        "cpu_ms_p50": 0.539,
+        "frame_ms_p50": 9.772,
+        "froxel_fog_ms": 1.093,
+        "god_rays_ms": 0.194,
+        "label": "6: All 5 Combined",
+        "lighting_ms": 2.19,
+        "stages_mask": 2047,
+        "total_ms": 8.194,
+        "visible_fog_volumes": 6,
+        "wall_fps": 102.5
+      }
+    ],
+    "simd_micro": {
+      "froxel_integrate_scalar_ms": 3.578,
+      "froxel_integrate_simd_ms": 1.056,
+      "froxel_integrate_speedup": 3.39,
+      "height_fog_scalar_ms": 99.39,
+      "height_fog_simd_ms": 55.246,
+      "height_fog_speedup": 1.8,
+      "isa": "x86_64 AVX2+FMA",
+      "lfv_cull_scalar_ms": 0.127,
+      "lfv_cull_simd_ms": 0.069,
+      "lfv_cull_speedup": 1.85,
+      "lfv_dedup_hits": 338,
+      "transcendentals_scalar_ms": 6.238,
+      "transcendentals_simd_ms": 1.468,
+      "transcendentals_speedup": 4.25
+    }
+  }
+}

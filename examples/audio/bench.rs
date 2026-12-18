@@ -25,7 +25,31 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(7);
+    let mut results = Vec::with_capacity(11);
+    let mut app = vela::runtime::App::new();
+    let [p50, p95] = measure(|| {
+        for _ in 0..1024 {
+            black_box(app.step(black_box(std::time::Duration::from_millis(17))));
+        }
+    });
+    results.push(("runtime steps", 1024, p50, p95));
+    for (name, audible) in [("spatial", 256), ("spatial, 240 muted", 16)] {
+        let mut spatial = Mixer::new(48000, 256);
+        for i in 0..256 {
+            let mut v = Voice::new(clip.clone())
+                .repeat()
+                .at(Vec3::new(i as f32 * 0.1, 0., -2.));
+            if i >= audible {
+                v.gain = 0.;
+            }
+            spatial.voices.push(v);
+        }
+        let [p50, p95] = measure(|| {
+            spatial.render(black_box(&mut block));
+            black_box(&block);
+        });
+        results.push((name, 256, p50, p95));
+    }
     for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {
         mixer.voices.clear();
         for i in 0..count {

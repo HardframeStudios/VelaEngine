@@ -1,6 +1,8 @@
 //! Every test that needs no GPU. One binary, because each one links the whole engine.
 pub mod afterlight;
 pub mod atom;
+#[cfg(feature = "audio-scene")]
+pub mod audio_scene;
 pub mod clusters;
 pub mod collision;
 pub mod contracts;
@@ -15,6 +17,7 @@ pub mod lighting_brdf;
 pub mod regressions;
 #[path = "../shared/scene.rs"]
 pub mod scene;
+pub mod simulation;
 pub mod software_fog_transport;
 pub mod swarm;
 pub mod threejs;

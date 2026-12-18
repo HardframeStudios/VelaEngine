@@ -180,7 +180,7 @@ impl Host {
                 {
                     return Ok(());
                 }
-                self.lab.simulate();
+                self.lab.simulate()?;
                 self.phase = 0.;
                 self.clock = Instant::now();
             }
@@ -195,14 +195,14 @@ impl Host {
                     KeyCode::Space => self.inspector.set_paused(!self.inspector.paused),
                     KeyCode::KeyV => self.lab.show_flow ^= true,
                     _ if self.lab.edit_key(key) => {
-                        self.lab.simulate();
+                        self.lab.simulate()?;
                         self.phase = 0.;
                         self.clock = Instant::now();
                     }
                     KeyCode::KeyH | KeyCode::KeyR => {
                         if key == KeyCode::KeyH {
                             self.lab.dry = !self.lab.dry;
-                            self.lab.monitor();
+                            self.lab.monitor()?;
                         } else {
                             self.lab.play();
                         }
@@ -291,6 +291,11 @@ impl Host {
                 .metric("Absorption", self.lab.walls.absorb)
                 .metric("Challenge solved", self.lab.solved())
                 .metric("Binaural", self.lab.dry);
+            if let Some(budget) = &self.lab.preview.renderer.mixer.budget {
+                frame
+                    .metric("Dry voices", budget.stats.audible as u32)
+                    .metric("Virtual voices", budget.stats.virtualized as u32);
+            }
             let seq = self
                 .inspector
                 .recorder

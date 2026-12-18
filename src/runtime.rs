@@ -36,8 +36,7 @@ impl Resources {
         }
         match slot.downcast_mut() {
             Some(value) => value,
-            // Not reachable after the repair above; a detached default avoids a panic path.
-            None => Box::leak(Box::default()),
+            None => unreachable!("entry was checked or replaced with T"),
         }
     }
 }
@@ -48,36 +47,7 @@ pub struct World {
     pub resources: Resources,
     pub time: Time,
 }
-#[derive(Default, Clone, Copy, Debug)]
-pub struct Time {
-    pub delta: Duration,
-    pub elapsed: Duration,
-    pub frame: u64,
-    pub tick: u64,
-    pub alpha: f32,
-}
-impl Time {
-    /// The fixed interval inside FixedUpdate; accepted frame delta elsewhere.
-    pub fn delta(&self) -> Duration {
-        self.delta
-    }
-    pub fn delta_seconds(&self) -> f32 {
-        self.delta.as_secs_f32()
-    }
-    pub fn elapsed(&self) -> Duration {
-        self.elapsed
-    }
-    pub fn frame(&self) -> u64 {
-        self.frame
-    }
-    pub fn tick(&self) -> u64 {
-        self.tick
-    }
-    /// Fraction left over for interpolating the last two fixed states in Update.
-    pub fn alpha(&self) -> f32 {
-        self.alpha
-    }
-}
+pub use vela_time::{FixedStep as Schedule, Time};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -87,34 +57,6 @@ pub enum Stage {
     Update,
     PostUpdate,
     Extract,
-}
-#[derive(Debug, Clone, Copy)]
-pub struct Schedule {
-    pub fixed: Duration,
-    pub max_delta: Duration,
-    pub max_steps: u32,
-}
-impl Default for Schedule {
-    fn default() -> Self {
-        Self::new(
-            Duration::from_secs_f64(1. / 60.),
-            Duration::from_millis(250),
-            8,
-        )
-    }
-}
-impl Schedule {
-    /// A zero tick interval or zero `max_steps` disables fixed updates.
-    pub fn new(fixed: Duration, max_delta: Duration, max_steps: u32) -> Self {
-        Self {
-            fixed,
-            max_delta,
-            max_steps,
-        }
-    }
-    pub fn fixed(&self) -> Duration {
-        self.fixed
-    }
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameStats {
@@ -169,6 +111,8 @@ pub struct App {
     pub schedule: Schedule,
     /// Accepted time not yet consumed by a fixed tick.
     pub remainder: Duration,
+    #[cfg(feature = "time")]
+    pub time_scale: vela_time::TimeScale,
     /// Indexed by `Stage as usize`, each sorted by priority then registration.
     pub systems: [Vec<Handler<System>>; 6],
     pub plugins: HashSet<TypeId>,
@@ -306,14 +250,18 @@ impl App {
         }
     }
     pub fn step(&mut self, delta: Duration) -> FrameStats {
-        let Schedule {
-            fixed,
-            max_delta,
-            max_steps,
-        } = self.schedule;
-        let dt = delta.min(max_delta);
+        let fixed = self.schedule.fixed;
+        #[cfg(feature = "time")]
+        let plan = self
+            .schedule
+            .advance_scaled(&mut self.remainder, delta, &mut self.time_scale);
+        #[cfg(not(feature = "time"))]
+        let plan = self.schedule.advance(&mut self.remainder, delta);
+        let dt = plan.delta;
         let mut stats = FrameStats {
-            clamped: delta - dt,
+            clamped: plan.clamped,
+            fixed_steps: plan.steps,
+            skipped_ticks: plan.skipped,
             ..Default::default()
         };
         let t = &mut self.world.time;
@@ -323,26 +271,13 @@ impl App {
         self.run(Stage::Startup);
         self.systems[Stage::Startup as usize].clear();
         self.run(Stage::PreUpdate);
-        // Integer division avoids a catch-up loop even after a very long suspension.
-        // A zero interval has no ticks to run: nothing is due and nothing carries over.
-        let nanos = self.remainder.as_nanos() + dt.as_nanos();
-        let due = nanos.checked_div(fixed.as_nanos()).unwrap_or(0);
-        stats.fixed_steps = due.min(max_steps as u128) as u32;
-        stats.skipped_ticks = due - stats.fixed_steps as u128;
-        let rest = nanos.checked_rem(fixed.as_nanos()).unwrap_or(0);
-        self.remainder =
-            Duration::new((rest / 1_000_000_000) as u64, (rest % 1_000_000_000) as u32);
         self.world.time.delta = fixed;
         for _ in 0..stats.fixed_steps {
             self.world.time.tick += 1;
             self.run(Stage::FixedUpdate);
         }
         self.world.time.delta = dt;
-        self.world.time.alpha = if fixed.is_zero() {
-            0.
-        } else {
-            ((rest as f64 / fixed.as_nanos() as f64) as f32).min(1.0f32.next_down())
-        };
+        self.world.time.alpha = plan.interpolation.0;
         self.run(Stage::Update);
         self.run(Stage::PostUpdate);
         stats.transforms = self.world.scene.update_world();

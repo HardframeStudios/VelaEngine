@@ -5,7 +5,7 @@ use std::{
 use vela_audio::{Clip, Mixer, Voice, simd};
 
 struct Counting;
-thread_local! {static CALLS: Cell<usize> = const { Cell::new(0) };}
+thread_local! {pub static CALLS: Cell<usize> = const { Cell::new(0) };}
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 // SAFETY: TLS counter has no destructor or allocation; pointer ownership,

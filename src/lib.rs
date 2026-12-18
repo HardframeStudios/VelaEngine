@@ -5,6 +5,9 @@
 pub use glam;
 #[cfg(feature = "audio")]
 pub use vela_audio as audio;
+pub use vela_time as time;
+#[cfg(feature = "audio-scene")]
+pub mod audio_scene;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "input")]
@@ -89,8 +92,15 @@ pub mod prelude {
     pub use crate::animation::{AnimationClip, AnimationTrack, Pose, Skeleton};
     #[cfg(feature = "audio-spatial")]
     pub use crate::audio::spatial::{Emitter, Listener};
+    #[cfg(feature = "audio-voices")]
+    pub use crate::audio::{
+        AudioBus, AudioCommand, AudioControl, AudioError, AudioHandle, AudioRenderer, Playback,
+        VoiceBudget, VoiceStats,
+    };
     #[cfg(feature = "audio")]
     pub use crate::audio::{Clip, Mixer, Voice};
+    #[cfg(feature = "audio-occlusion")]
+    pub use crate::audio_scene::Occlusion;
     #[cfg(feature = "events")]
     pub use crate::events::{Events, GameplayEvent, Trigger};
     #[cfg(feature = "input")]
@@ -110,8 +120,18 @@ pub mod prelude {
     pub use crate::software::Canvas;
     #[cfg(feature = "pbr")]
     pub use crate::texture::{AlphaMode, MaterialTable, PbrMaterial};
+    #[cfg(feature = "replay")]
+    pub use crate::time::Replay;
+    #[cfg(feature = "time")]
+    pub use crate::time::TimeScale;
+    pub use crate::time::{FixedStep, FramePacing, Interpolation, SimulationTick};
     #[cfg(feature = "ui")]
     pub use crate::ui::{Ui, UiInput, button, column, menu, row, text};
+    #[cfg(feature = "audio-scene")]
+    pub use crate::{
+        audio::{AudioListener, AudioSource},
+        audio_scene::AudioScene,
+    };
     pub use crate::{
         cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
         dag::{ClusterDag, DagBuildConfig},

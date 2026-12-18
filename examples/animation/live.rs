@@ -78,8 +78,7 @@ struct Chamber {
     moon: moon::Moon,
     intent: Option<f32>,
     jump: bool,
-    tick: u64,
-    remainder: f32,
+    remainder: Duration,
     clock: Time,
     inspector: Inspector,
     server: Option<web::Server>,
@@ -168,8 +167,7 @@ impl Chamber {
             runner,
             intent: None,
             jump: false,
-            tick: 0,
-            remainder: 0.,
+            remainder: Duration::ZERO,
             clock: Time::default(),
             inspector,
             server,
@@ -229,16 +227,22 @@ impl Chamber {
         } else if self.inspector.paused {
             Duration::ZERO
         } else {
-            delta.min(Duration::from_millis(100))
+            delta
         };
+        let schedule = FixedStep::new(
+            Duration::from_secs_f64(1. / 120.),
+            Duration::from_millis(100),
+            13,
+        );
+        let plan = schedule.advance(&mut self.remainder, dt);
+        let dt = plan.delta;
         self.clock.delta = dt;
         self.clock.elapsed += dt;
         self.clock.frame += 1;
-        const STEP: f32 = 1. / 120.;
-        self.remainder += dt.as_secs_f32();
+        self.clock.alpha = plan.interpolation.0;
         let mut cut = false;
-        while self.remainder >= STEP {
-            let phase = self.tick % 1440;
+        for _ in 0..plan.steps {
+            let phase = self.clock.tick % 1440;
             let speed = self.intent.unwrap_or(match phase {
                 0..=539 | 1080.. => 4.5,
                 540..=755 | 900..=1079 => 1.44,
@@ -246,7 +250,8 @@ impl Chamber {
             });
             let jump = std::mem::take(&mut self.jump)
                 || (self.intent.is_none() && matches!(phase, 252 | 1176));
-            self.runner.tick(&self.moon.world, speed, jump, STEP)?;
+            self.runner
+                .tick(&self.moon.world, speed, jump, schedule.fixed.as_secs_f32())?;
             if self.runner.controller.body.center.x >= 96. {
                 self.runner.controller.body.center.x -= 96.;
                 cut = true;
@@ -254,8 +259,7 @@ impl Chamber {
                     p.reset_history();
                 }
             }
-            self.tick += 1;
-            self.remainder -= STEP;
+            self.clock.tick += 1;
         }
         let feet = self.runner.controller.feet();
         self.moon

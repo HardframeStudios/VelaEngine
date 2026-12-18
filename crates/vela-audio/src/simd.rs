@@ -404,3 +404,56 @@ pub use native::dot as dot_large;
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 pub use native::dot_large;
 pub use native::{add, dot};
+
+/// Downmix native-rate spatial clips before applying per-ear speaker gains.
+pub fn add_mono_scalar(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+    for (d, &[left, right]) in dst.iter_mut().zip(src) {
+        add_frame(d, [left.midpoint(right); 2], gain);
+    }
+}
+
+pub fn add_mono(dst: &mut [Frame], src: &[Frame], gain: Frame) {
+    if gain == [0.; 2] {
+        return;
+    }
+    let n = src.len().min(dst.len());
+    let (out, tail) = dst[..n].as_chunks_mut::<2>();
+    let (input, rest) = src[..n].as_chunks::<2>();
+    for (d, s) in out.iter_mut().zip(input) {
+        // SAFETY: each chunk contains four contiguous floats, and exclusive
+        // output cannot alias input. Unaligned access; compile-time ISA gates.
+        // If L+R overflows, the non-finite result takes the midpoint fallback.
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        unsafe {
+            use std::arch::aarch64::*;
+            let x = vld1q_f32(s.as_ptr().cast());
+            let mono = vmulq_n_f32(vaddq_f32(x, vrev64q_f32(x)), 0.5);
+            let g = vld1_f32(gain.as_ptr());
+            let p = d.as_mut_ptr().cast();
+            let sum = vaddq_f32(vld1q_f32(p), vmulq_f32(mono, vcombine_f32(g, g)));
+            if vminvq_u32(vcaleq_f32(sum, vdupq_n_f32(f32::MAX))) != 0 {
+                vst1q_f32(p, sum);
+                continue;
+            }
+        }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        unsafe {
+            use std::arch::x86_64::*;
+            let x = _mm_loadu_ps(s.as_ptr().cast());
+            let mono = _mm_mul_ps(
+                _mm_add_ps(x, _mm_shuffle_ps::<0xb1>(x, x)),
+                _mm_set1_ps(0.5),
+            );
+            let g = _mm_setr_ps(gain[0], gain[1], gain[0], gain[1]);
+            let p = d.as_mut_ptr().cast();
+            let sum = _mm_add_ps(_mm_loadu_ps(p), _mm_mul_ps(mono, g));
+            let abs = _mm_andnot_ps(_mm_set1_ps(-0.), sum);
+            if _mm_movemask_ps(_mm_cmple_ps(abs, _mm_set1_ps(f32::MAX))) == 15 {
+                _mm_storeu_ps(p, sum);
+                continue;
+            }
+        }
+        add_mono_scalar(d, s, gain);
+    }
+    add_mono_scalar(tail, rest, gain);
+}

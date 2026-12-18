@@ -33,8 +33,13 @@ pub fn run(save: bool) -> Result<()> {
         }
     });
     results.push(("runtime steps", 1024, p50, p95));
-    for (name, audible) in [("spatial", 256), ("spatial, 240 muted", 16)] {
+    for (name, audible, limit) in [
+        ("spatial", 256, None),
+        ("spatial, 240 muted", 16, Some(16)),
+        ("spatial, 16 winners", 256, Some(16)),
+    ] {
         let mut spatial = Mixer::new(48000, 256);
+        spatial.budget = limit.map(vela::audio::VoiceBudget::new);
         for i in 0..256 {
             let mut v = Voice::new(clip.clone())
                 .repeat()
@@ -48,6 +53,9 @@ pub fn run(save: bool) -> Result<()> {
             spatial.render(black_box(&mut block));
             black_box(&block);
         });
+        if let Some(budget) = &spatial.budget {
+            ensure!(budget.stats.audible == 16 && budget.stats.virtualized == 240);
+        }
         results.push((name, 256, p50, p95));
     }
     for (name, count) in [("resident", 64), ("doppler", 16), ("hrtf", 8)] {

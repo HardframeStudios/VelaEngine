@@ -1,7 +1,7 @@
 //! Right-handed listener space, local -Z forward. Velocities are world m/s.
 use crate::Frame;
 use glam::{Quat, Vec3};
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Listener {
     pub position: Vec3,
     pub rotation: Quat,
@@ -18,7 +18,7 @@ impl Default for Listener {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Emitter {
     pub position: Vec3,
     pub velocity: Vec3,

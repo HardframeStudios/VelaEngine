@@ -2518,6 +2518,7 @@ dependencies = [
  "vela-post",
  "vela-shader",
  "vela-texture",
+ "vela-time",
  "vela-ui",
  "wgpu",
  "winit",
@@ -2648,6 +2649,10 @@ dependencies = [
  "wgpu",
  "wgpu-types",
 ]
+
+[[package]]
+name = "vela-time"
+version = "0.1.0"
 
 [[package]]
 name = "vela-ui"

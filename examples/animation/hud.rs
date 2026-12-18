@@ -114,7 +114,7 @@ impl Chamber {
         let distance = self.runner.distance;
         let parts = self.runner.parts.len();
         let particles = self.renderer.dust_emitters[0].count + self.renderer.dust_emitters[1].count;
-        let tick = self.tick;
+        let tick = self.clock.tick;
         let hud = &mut self.renderer.hud;
         hud.begin(width, height);
         o.slots.iter_mut().for_each(String::clear);

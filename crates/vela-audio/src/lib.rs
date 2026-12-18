@@ -32,6 +32,10 @@ pub mod simd;
 pub mod spatial;
 #[cfg(feature = "stream")]
 pub mod stream;
+#[cfg(feature = "voices")]
+pub mod voices;
+#[cfg(feature = "voices")]
+pub use voices::*;
 
 pub type Frame = [f32; 2];
 #[derive(Clone, Debug)]
@@ -124,8 +128,21 @@ impl Ramps {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct MixParams {
+    pub target: Frame,
+    pub ticks: f64,
+    #[cfg(feature = "hrtf")]
+    pub direction: Option<glam::Vec3>,
+}
 pub struct Voice {
     pub clip: Clip,
+    #[cfg(feature = "voices")]
+    pub route: AudioBus,
+    #[cfg(feature = "voices")]
+    pub priority: u8,
+    #[cfg(all(feature = "voices", feature = "spatial"))]
+    pub transmission: f32,
     pub cursor: f64,
     /// Source position in units of 1 / bus.rate frames. At unity pitch,
     /// both the increment and loop period are exact integers.
@@ -148,6 +165,12 @@ impl Voice {
     pub fn new(clip: Clip) -> Self {
         Self {
             clip,
+            #[cfg(feature = "voices")]
+            route: AudioBus::Effects,
+            #[cfg(feature = "voices")]
+            priority: 0,
+            #[cfg(all(feature = "voices", feature = "spatial"))]
+            transmission: 1.,
             cursor: 0.,
             phase_ticks: 0.,
             rendered_cursor: 0.,
@@ -200,27 +223,36 @@ impl Voice {
         }
     }
     pub fn mix(&mut self, output: &mut [Frame], bus: &Bus) {
-        if !self.playing || output.is_empty() || bus.rate == 0 {
-            return;
+        if !output.is_empty()
+            && let Some(params) = self.prepare(bus)
+        {
+            self.mix_prepared(output, bus, params);
+        }
+    }
+    #[inline]
+    pub fn prepare(&mut self, bus: &Bus) -> Option<MixParams> {
+        if !self.playing || bus.rate == 0 {
+            return None;
         }
         let rate = f64::from(bus.rate);
         if self.clip.frames.is_empty() || self.clip.rate == 0 {
             self.playing = false;
-            return;
+            return None;
         }
         let volume = self.gain * bus.gain;
+        #[cfg(feature = "voices")]
+        let volume = volume * bus.gains[self.route as usize];
+        #[cfg(all(feature = "voices", feature = "spatial"))]
+        let volume = volume * self.transmission;
         // Invalid controls pause only this voice. Never persist them in a
         // ramp, or a restored control would still poison the next block.
         if !volume.is_finite() {
-            return;
+            return None;
         }
         let ticks = f64::from(self.pitch) * f64::from(self.clip.rate);
         #[cfg(feature = "spatial")]
         let field = if let Some(emitter) = self.emitter {
-            let Some(field) = bus.listener.try_field(emitter) else {
-                return;
-            };
-            Some(field)
+            Some(bus.listener.try_field(emitter)?)
         } else {
             None
         };
@@ -249,31 +281,43 @@ impl Voice {
             || !self.cursor.is_finite()
             || self.cursor < 0.
         {
-            return;
+            return None;
         }
         if self.cursor != self.rendered_cursor {
             self.seek(self.cursor);
         }
+        if let Some(previous) = self.previous.replace((target, ticks)) {
+            self.ramps.retarget(previous, target, ticks);
+        }
+        Some(MixParams {
+            target,
+            ticks,
+            #[cfg(feature = "hrtf")]
+            direction: field.filter(|_| binaural).map(|f| f.direction),
+        })
+    }
+    #[inline]
+    pub fn mix_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        let MixParams { target, ticks, .. } = params;
+        let rate = f64::from(bus.rate);
+        let step = ticks / rate;
+        #[cfg(feature = "hrtf")]
+        let binaural = params.direction.is_some();
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
-            if let Some(source) = field.filter(|_| binaural) {
-                filter.aim(source.direction);
+            if let Some(direction) = params.direction {
+                filter.aim(direction);
             } else if filter.direction.is_some() {
                 // Clear once on valid bypass, including the stereo fast path.
                 filter.reset();
             }
         }
         let samples = &self.clip.frames;
-        if let Some(previous) = self.previous.replace((target, ticks)) {
-            self.ramps.retarget(previous, target, ticks);
-        }
-        #[cfg(feature = "spatial")]
-        let stereo = field.is_none();
-        #[cfg(not(feature = "spatial"))]
-        let stereo = true;
-        // Preserve original stereo and bypass resampling at native rate. Split
-        // at every wrap, including loops shorter than a single device buffer.
-        if stereo
+        #[cfg(not(feature = "hrtf"))]
+        let binaural = false;
+        // Native-rate speakers skip the resampler. Split at every loop seam.
+        if !binaural
+            && !samples.is_empty()
             && step == 1.
             && self.ramps.step_left == 0
             && self.ramps.gain_left == 0
@@ -293,7 +337,15 @@ impl Voice {
             while !remaining.is_empty() {
                 let source = &samples[pos..];
                 let n = remaining.len().min(source.len());
-                simd::add(&mut remaining[..n], &source[..n], target);
+                #[cfg(feature = "spatial")]
+                let spatial = self.emitter.is_some();
+                #[cfg(not(feature = "spatial"))]
+                let spatial = false;
+                if spatial {
+                    simd::add_mono(&mut remaining[..n], &source[..n], target);
+                } else {
+                    simd::add(&mut remaining[..n], &source[..n], target);
+                }
                 pos += n;
                 if pos == samples.len() {
                     if !self.looping {
@@ -432,6 +484,8 @@ impl Voice {
 }
 
 pub struct Bus {
+    #[cfg(feature = "voices")]
+    pub gains: [f32; 4],
     pub rate: u32,
     pub gain: f32,
     pub sinc: &'static resample::Sinc,
@@ -439,6 +493,8 @@ pub struct Bus {
     pub listener: spatial::Listener,
 }
 pub struct Mixer {
+    #[cfg(feature = "voices")]
+    pub budget: Option<VoiceBudget>,
     pub bus: Bus,
     pub voices: Vec<Voice>,
     #[cfg(feature = "stream")]
@@ -447,7 +503,11 @@ pub struct Mixer {
 impl Mixer {
     pub fn new(rate: u32, capacity: usize) -> Self {
         Self {
+            #[cfg(feature = "voices")]
+            budget: None,
             bus: Bus {
+                #[cfg(feature = "voices")]
+                gains: [1.; 4],
                 rate,
                 gain: 1.,
                 sinc: &resample::SHARED,
@@ -459,6 +519,18 @@ impl Mixer {
             music: Vec::with_capacity(2),
         }
     }
+    /// Add resident voices to the block, respecting the optional voice budget.
+    #[inline]
+    pub fn render_voices(&mut self, output: &mut [Frame]) {
+        #[cfg(feature = "voices")]
+        if let Some(budget) = &mut self.budget {
+            return budget.mix(&mut self.voices, output, &self.bus);
+        }
+        for voice in &mut self.voices {
+            voice.mix(output, &self.bus);
+        }
+    }
+
     /// Overwrite an arbitrary-sized block. Leaves headroom unclipped for downstream effects.
     pub fn render(&mut self, output: &mut [Frame]) {
         output.fill([0.; 2]);
@@ -466,12 +538,13 @@ impl Mixer {
         if self.bus.rate == 0 {
             return;
         }
-        for voice in &mut self.voices {
-            voice.mix(output, &self.bus);
-        }
+        self.render_voices(output);
         #[cfg(feature = "stream")]
         for music in &mut self.music {
-            music.mix(output, self.bus.gain);
+            let gain = self.bus.gain;
+            #[cfg(feature = "voices")]
+            let gain = gain * self.bus.gains[AudioBus::Music as usize];
+            music.mix(output, gain);
         }
     }
 }

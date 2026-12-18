@@ -5,7 +5,8 @@
 //! [ ]: halve/double selected surface mass, -/=: adjust its backed absorption.
 //! Backspace: sealed concrete challenge. Reach the probe in <75 ms with <=2 gates.
 //! 1/2/3: toggle gate, D: all. Left/right click in air moves source/probe.
-//! H: dry binaural, Space: freeze, R: replay.
+//! H: dry binaural (scene voices), Space: freeze, R: replay.
+//! --dry --output file.ppm renders the scene preview without a device.
 //! --output file.ppm --tick 950 --gates 13 --walls glass --frequency 195
 //! --walls mixed|classic|<material>, --sealed and --no-absorption work live too.
 //! --music file.ogg streams a soundtrack with the matching audio-* codec.
@@ -24,12 +25,14 @@ use materials::Walls;
 use std::{sync::Arc, time::Instant};
 use vela::{
     audio::{
-        Clip, Mixer, Voice,
+        AudioListener, AudioRenderer, AudioSource, Clip, Mixer, Playback, Voice,
         hrtf::{Bank, Binaural},
         room::{Room, pulse},
         stream::{Music, Producer},
     },
+    audio_scene::AudioScene,
     glam::Vec3,
+    scene::{Object, Scene},
 };
 
 pub const W: usize = 288;
@@ -55,12 +58,73 @@ pub struct Lab {
     pub recording: Vec<[f32; 2]>,
     pub elapsed_ms: f32,
     pub mixer: Mixer,
-    pub bank: Arc<Bank>,
+    pub preview: DryMonitor,
     pub playback: Vec<[f32; 2]>,
     pub tx: Option<Producer<[f32; 2]>>,
     pub pending_play: bool,
     pub limited: bool,
 }
+/// Reuse the same scene, clip bank, FIR history and command queues across edits.
+pub struct DryMonitor {
+    pub scene: Scene,
+    pub source: Object,
+    pub probe: Object,
+    pub audio: AudioScene,
+    pub renderer: AudioRenderer,
+}
+impl DryMonitor {
+    pub fn new(rate: u32, dt: f32, bank: Arc<Bank>) -> Self {
+        let clips = [195., 390., 585.].map(|hz| {
+            Clip::new(
+                dt.recip().round() as u32,
+                (0..STEPS)
+                    .map(|i| [pulse(i as f32 * dt, hz); 2])
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let (control, mut renderer) = AudioRenderer::channel(rate, clips, 1, 1, 4);
+        renderer.mixer.voices[0].binaural = Some(Binaural::new(bank));
+        let mut scene = Scene::new();
+        let source = scene.spawn("pulse");
+        let probe = scene.add("probe").with(AudioListener::default()).id();
+        Self {
+            scene,
+            source,
+            probe,
+            audio: AudioScene::new(control),
+            renderer,
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        source: [usize; 2],
+        probe: [usize; 2],
+        hz: u16,
+        output: &mut [[f32; 2]],
+    ) -> Result<()> {
+        for (object, [x, y]) in [(self.source, source), (self.probe, probe)] {
+            self.scene.transform_mut(object)?.position = Vec3::new(x as f32, 0., y as f32) * DX;
+        }
+        let clip = [195, 390, 585]
+            .iter()
+            .position(|&f| f == hz)
+            .context("unknown pulse frequency")?;
+        let handle = self.audio.control.play(
+            clip,
+            Playback {
+                gain: 2.8,
+                ..Default::default()
+            },
+        )?;
+        self.scene.insert(self.source, AudioSource::new(handle))?;
+        self.scene.update_world();
+        self.audio.sync(&self.scene)?;
+        self.renderer.render(output);
+        Ok(())
+    }
+}
+
 impl Lab {
     pub fn new(
         rate: u32,
@@ -72,6 +136,7 @@ impl Lab {
         let mixer = Mixer::new(rate, 1);
         let bank = Bank::measured(rate, mixer.bus.sinc);
         let mut lab = Self {
+            preview: DryMonitor::new(rate, room.dt, bank),
             room,
             source: maze::SOURCE,
             probe: maze::PROBE,
@@ -87,20 +152,19 @@ impl Lab {
             recording: Vec::with_capacity(STEPS),
             elapsed_ms: 0.,
             mixer,
-            bank,
             playback: vec![[0.; 2]; rate as usize / 5],
             tx,
             pending_play: false,
             limited: false,
         };
-        lab.simulate();
+        lab.simulate()?;
         Ok(lab)
     }
     pub fn receivers(&self) -> [[usize; 2]; 2] {
         let [x, y] = self.probe;
         [[x.saturating_sub(2), y], [x + 2, y]]
     }
-    pub fn simulate(&mut self) {
+    pub fn simulate(&mut self) -> Result<()> {
         let start = Instant::now();
         self.layout();
         self.prepare_flow();
@@ -133,27 +197,14 @@ impl Lab {
             .iter()
             .fold(0.0f32, |peak, v| peak.max(v.abs()));
         self.elapsed_ms = start.elapsed().as_secs_f32() * 1000.;
-        self.monitor();
+        self.monitor()
     }
-    pub fn monitor(&mut self) {
-        let rate = self.room.dt.recip().round() as u32;
-        let voice = if self.dry {
-            let delta = Vec3::new(
-                self.source[0] as f32 - self.probe[0] as f32,
-                0.,
-                self.source[1] as f32 - self.probe[1] as f32,
-            ) * DX;
-            let mut v = Voice::new(Clip::new(
-                rate,
-                (0..STEPS)
-                    .map(|i| [pulse(i as f32 * self.room.dt, f32::from(self.walls.hz)); 2])
-                    .collect::<Vec<_>>(),
-            ))
-            .at(delta);
-            v.binaural = Some(Binaural::new(self.bank.clone()));
-            v.gain = 2.8;
-            v
+    pub fn monitor(&mut self) -> Result<()> {
+        if self.dry {
+            self.preview
+                .render(self.source, self.probe, self.walls.hz, &mut self.playback)?;
         } else {
+            let rate = self.room.dt.recip().round() as u32;
             let frames = self
                 .recording
                 .iter()
@@ -167,11 +218,10 @@ impl Lab {
             // direct source. Keep fixed gain across gate combinations.
             let mut v = Voice::new(Clip::new(rate, frames));
             v.gain = 128.;
-            v
-        };
-        self.mixer.voices.clear();
-        self.mixer.voices.push(voice);
-        self.mixer.render(&mut self.playback);
+            self.mixer.voices.clear();
+            self.mixer.voices.push(v);
+            self.mixer.render(&mut self.playback);
+        }
         // Fixed calibration across scenes. Only limit loud near-field peaks,
         // linking ears so the interaural level difference survives overload.
         self.limited = false;
@@ -184,6 +234,7 @@ impl Lab {
             }
         }
         self.play();
+        Ok(())
     }
     pub fn play(&mut self) {
         self.pending_play = self.tx.is_some();
@@ -205,6 +256,7 @@ fn main() -> Result<()> {
     let mut gates = [false; 3];
     let mut walls = Walls::default();
     let (mut sealed, mut vsync) = (false, false);
+    let mut dry = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--benchmark" => benchmark = true,
@@ -219,6 +271,7 @@ fn main() -> Result<()> {
                 }
             }
             "--sealed" => sealed = true,
+            "--dry" => dry = true,
             "--no-absorption" => walls.absorb = false,
             "--frequency" => {
                 walls.hz = args.next().context("expected pulse frequency")?.parse()?;
@@ -262,7 +315,15 @@ fn main() -> Result<()> {
     walls.transmit &= !sealed;
     if let Some(path) = output {
         ensure!(tick < STEPS, "tick out of range");
-        let lab = Lab::new(48000, None, gates, walls)?;
+        let mut lab = Lab::new(48000, None, gates, walls)?;
+        if dry {
+            lab.dry = true;
+            lab.monitor()?;
+            ensure!(
+                lab.playback.iter().flatten().any(|s| s.abs() > 0.),
+                "silent preview"
+            );
+        }
         println!(
             "Panels: {} links, {} Hz, pickup: {:?} ms, peak: {:.9}, solved: {}",
             lab.room.panels.len(),

@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use glam::{Affine3A, Mat4, Vec2, Vec3};
-use std::time::Instant;
+pub use vela_time::Clock;
 
 /// Marker component for transform-only hierarchy containers, matching three.js `Group`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -468,77 +468,5 @@ pub fn raycast_cloud_inst(
                 cloud_sphere: Some((w_center, w_radius)),
             });
         }
-    }
-}
-
-/// Three.js-style wall-clock timer (`THREE.Clock`) returning frame delta and elapsed seconds.
-#[derive(Clone, Copy, Debug)]
-pub struct Clock {
-    pub auto_start: bool,
-    pub running: bool,
-    pub start_time: Option<Instant>,
-    pub last_time: Option<Instant>,
-    pub elapsed: f32,
-}
-
-impl Default for Clock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clock {
-    pub fn new() -> Self {
-        Self::with_auto_start(true)
-    }
-
-    pub fn with_auto_start(auto_start: bool) -> Self {
-        Self {
-            auto_start,
-            running: false,
-            start_time: None,
-            last_time: None,
-            elapsed: 0.0,
-        }
-    }
-
-    pub fn start(&mut self) {
-        let now = Instant::now();
-        self.start_time = Some(now);
-        self.last_time = Some(now);
-        self.elapsed = 0.0;
-        self.running = true;
-    }
-
-    pub fn stop(&mut self) {
-        let _ = self.get_elapsed_time();
-        self.running = false;
-        self.auto_start = false;
-    }
-
-    /// Seconds since the previous call to [`Clock::get_delta`] (or [`Clock::start`]).
-    pub fn get_delta(&mut self) -> f32 {
-        if self.auto_start && !self.running {
-            self.start();
-            return 0.0;
-        }
-        if !self.running {
-            return 0.0;
-        }
-        let now = Instant::now();
-        let dt = self.last_time.map_or(0.0, |prev| {
-            now.saturating_duration_since(prev).as_secs_f32()
-        });
-        self.last_time = Some(now);
-        if let Some(start) = self.start_time {
-            self.elapsed = now.saturating_duration_since(start).as_secs_f32();
-        }
-        dt
-    }
-
-    /// Total elapsed seconds while the clock has been running.
-    pub fn get_elapsed_time(&mut self) -> f32 {
-        let _ = self.get_delta();
-        self.elapsed
     }
 }

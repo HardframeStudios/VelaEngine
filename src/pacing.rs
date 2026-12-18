@@ -42,7 +42,10 @@ impl FramePacer {
 
     /// Frames are drawn from `about_to_wait` as fast as the device presents them.
     pub const fn free_running(&self, vsync: bool) -> bool {
-        !vsync && !self.hidden
+        vela_time::FramePacing {
+            hidden: self.hidden,
+        }
+        .free_running(vsync)
     }
 
     /// Track visibility. Call with every window event, before drawing on `RedrawRequested`.

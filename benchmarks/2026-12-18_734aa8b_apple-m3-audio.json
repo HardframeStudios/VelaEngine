@@ -1,0 +1,70 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 36666,
+      "p95_ns": 40959
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 276333,
+      "p95_ns": 347042
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 269334,
+      "p95_ns": 280666
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 3292,
+      "p95_ns": 3458
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 72000,
+      "p95_ns": 75041
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 49416,
+      "p95_ns": 52541
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 37792,
+      "p95_ns": 37959
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 13291,
+      "p95_ns": 13500
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 15292,
+      "p95_ns": 15625
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 702000,
+      "p95_ns": 775583
+    }
+  ],
+  "block": 256,
+  "commit": "734aa8be0de1ea6e960567f22bc095a6c1f7a05c73480bc196eeb46033e6f52d",
+  "cpu": "Apple M3",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

@@ -359,9 +359,21 @@ pub fn tree_library(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Vec<Mesh>
         rng.0 = *next;
         return Ok(trees.clone());
     }
-    let mut trees = Vec::with_capacity(12);
-    for i in 0..12 {
-        trees.push(tree(i, rng, cluster)?);
+    // Grow the trees in order, then build their virtual geometry side by side: 28
+    // small DAGs took 180 of the 210 ms here on one thread.
+    let shapes: Vec<_> = (0..12)
+        .map(|i| std::sync::Mutex::new(Some(super::flora::tree_shapes(i, rng))))
+        .collect();
+    let built = vela::workers::parallel_map(shapes.len(), vela::workers::cpu_count(), |i| {
+        shapes[i]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|shapes| shapes.build(cluster))
+    });
+    let mut trees = Vec::with_capacity(built.len());
+    for tree in built.into_iter().flatten() {
+        trees.push(tree?);
     }
     if cache {
         TREES.get_or_init(|| (trees.clone(), rng.0));

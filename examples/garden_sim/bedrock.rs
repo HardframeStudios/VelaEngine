@@ -43,19 +43,28 @@ pub fn outcrop(seed: f32) -> Result<Geometry> {
 
 impl Bedrock {
     pub fn build(cluster: Option<u32>) -> Result<Self> {
+        // Four soil tiles and four outcrops: eight independent meshes, each its own DAG.
+        let geometry = vela::workers::parallel_map(8, vela::workers::cpu_count(), |n| {
+            let i = n / 2;
+            let geometry = if n % 2 == 0 {
+                ground((i % 2) as f32 * SIZE, (i / 2) as f32 * SIZE)?
+            } else {
+                outcrop(13.7 * i as f32)?
+            };
+            Ok::<_, anyhow::Error>(match cluster {
+                Some(n) => geometry.virtualized(n)?,
+                None => geometry,
+            })
+        });
         let mut surfaces = Vec::with_capacity(4);
         let mut groups = 0;
         let mut levels = 0;
-        let mut make = |geometry: Geometry, color: Vec3| -> Result<Mesh> {
-            let geometry = match cluster {
-                Some(n) => geometry.virtualized(n)?,
-                None => geometry,
-            };
+        let mut make = |geometry: Geometry, color: Vec3| -> Mesh {
             if let Some(dag) = geometry.dag() {
                 groups += dag.groups.len();
                 levels = levels.max(dag.max_lod + 1);
             }
-            Ok(Mesh::new(
+            Mesh::new(
                 geometry,
                 Material {
                     color,
@@ -64,16 +73,16 @@ impl Bedrock {
                     emissive: Vec3::ZERO,
                 },
             )
-            .as_static())
+            .as_static()
         };
-        for i in 0..4 {
-            let soil = ground((i % 2) as f32 * SIZE, (i / 2) as f32 * SIZE)?;
-            let stone = outcrop(13.7 * i as f32)?;
-            let rock = make(stone, Vec3::new(0.24, 0.218, 0.182))?;
+        let mut geometry = geometry.into_iter();
+        while let (Some(soil), Some(stone)) = (geometry.next(), geometry.next()) {
+            // Tally the outcrop before the soil, as the serial build did.
+            let rock = make(stone?, Vec3::new(0.24, 0.218, 0.182));
             #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
             let rock = rock.with_material_id(0);
             surfaces.push((
-                make(soil, Vec3::new(0.191, 0.111, 0.052))?
+                make(soil?, Vec3::new(0.191, 0.111, 0.052))
                     .with_surface_detail(SurfaceDetail::Soil),
                 rock.with_surface_detail(SurfaceDetail::WeatheredStone),
             ));

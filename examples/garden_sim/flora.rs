@@ -252,7 +252,24 @@ impl Shape {
         ))
     }
 }
+/// The shapes of one tree, before any of them becomes a mesh. Growing them draws from
+/// the shared random sequence and has to happen in order; [`TreeShapes::build`] does
+/// not, so the virtual geometry of every tree is built side by side.
+pub struct TreeShapes {
+    pub kind: usize,
+    pub trunk: Shape,
+    pub distant_trunk: Shape,
+    pub shade: Shape,
+    pub sun: Shape,
+    pub wood: Shape,
+    pub twigs: Shape,
+    pub limbs: Shape,
+    pub markings: Shape,
+}
 pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh>> {
+    tree_shapes(kind, rng).build(cluster)
+}
+pub fn tree_shapes(kind: usize, rng: &mut Rng) -> TreeShapes {
     let fir = kind.is_multiple_of(3);
     let birch = kind % 3 == 1;
     let mut wood = Shape::new(8900);
@@ -466,68 +483,98 @@ pub fn tree(kind: usize, rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Mesh
         }
     }
     let [shade, sun] = leaves;
-    let bark = if birch {
-        [0.42, 0.36, 0.273]
-    } else {
-        [0.16, 0.096, 0.057]
-    };
-    let (dark, light) = match kind % 6 {
-        0 => ([0.024, 0.075, 0.042], [0.065, 0.151, 0.067]),
-        3 => ([0.034, 0.088, 0.024], [0.109, 0.207, 0.039]),
-        4 => ([0.20, 0.086, 0.015], [0.549, 0.292, 0.036]),
-        1 => ([0.105, 0.188, 0.026], [0.27, 0.39, 0.055]),
-        2 => ([0.042, 0.12, 0.023], [0.11, 0.255, 0.042]),
-        _ => ([0.063, 0.137, 0.032], [0.197, 0.292, 0.041]),
-    };
-    let mut parts = Vec::with_capacity(4 + usize::from(birch));
-    let virtual_part = |shape: Shape, color: [f32; 3]| -> Result<Mesh> {
-        let mut mesh = shape.mesh(color, None)?;
-        if let Some(size) = cluster
-            && mesh.geometry.indices().len() / 3 > size as usize
-        {
-            mesh = mesh.with_virtual_geometry(size)?;
-        }
-        Ok(mesh.with_surface_detail(SurfaceDetail::Bark).as_static())
-    };
-    let cards = if fir { Cards::Leaf } else { Cards::Blade };
-    parts.push(virtual_part(trunk, bark)?.with_lod(
-        Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
-        0.105,
-    )?);
-    parts.push(
-        shade
-            .card_mesh(dark, cards, Layer::Shade)?
-            .with_surface_detail(SurfaceDetail::Foliage),
-    );
-    parts.push(
-        sun.card_mesh(light, cards, Layer::Sun)?
-            .with_surface_detail(SurfaceDetail::Foliage),
-    );
-    parts.push(
-        virtual_part(wood, bark)?
-            .with_lod(Geometry::new(twigs.vertices, twigs.indices)?, 0.038)?
-            .with_lod(Geometry::new(limbs.vertices, limbs.indices)?, 0.085)?,
-    );
-    if birch {
-        // Lenticels are millimetres thick: drop them once unresolved and
-        // keep only the root silhouette. No extra shadow draw for the stripes.
-        let mut roots = Shape::new(48);
-        for i in 0..8 {
-            roots.tube(
-                Vec3::Y * 0.4,
-                radial(i as f32 * 2.4) * 0.83 - Vec3::Y * 0.13,
-                0.12,
-                0.02,
-                3,
+    TreeShapes {
+        kind,
+        trunk,
+        distant_trunk,
+        shade,
+        sun,
+        wood,
+        twigs,
+        limbs,
+        markings,
+    }
+}
+impl TreeShapes {
+    /// Turn the shapes into the meshes of the tree: trunk, two leaf layers, wood and,
+    /// on a birch, the bark markings.
+    pub fn build(self, cluster: Option<u32>) -> Result<Vec<Mesh>> {
+        let Self {
+            kind,
+            trunk,
+            distant_trunk,
+            shade,
+            sun,
+            wood,
+            twigs,
+            limbs,
+            markings,
+        } = self;
+        let fir = kind.is_multiple_of(3);
+        let birch = kind % 3 == 1;
+        let bark = if birch {
+            [0.42, 0.36, 0.273]
+        } else {
+            [0.16, 0.096, 0.057]
+        };
+        let (dark, light) = match kind % 6 {
+            0 => ([0.024, 0.075, 0.042], [0.065, 0.151, 0.067]),
+            3 => ([0.034, 0.088, 0.024], [0.109, 0.207, 0.039]),
+            4 => ([0.20, 0.086, 0.015], [0.549, 0.292, 0.036]),
+            1 => ([0.105, 0.188, 0.026], [0.27, 0.39, 0.055]),
+            2 => ([0.042, 0.12, 0.023], [0.11, 0.255, 0.042]),
+            _ => ([0.063, 0.137, 0.032], [0.197, 0.292, 0.041]),
+        };
+        let mut parts = Vec::with_capacity(4 + usize::from(birch));
+        let virtual_part = |shape: Shape, color: [f32; 3]| -> Result<Mesh> {
+            let mut mesh = shape.mesh(color, None)?;
+            if let Some(size) = cluster
+                && mesh.geometry.indices().len() / 3 > size as usize
+            {
+                mesh = mesh.with_virtual_geometry(size)?;
+            }
+            Ok(mesh.with_surface_detail(SurfaceDetail::Bark).as_static())
+        };
+        let cards = if fir { Cards::Leaf } else { Cards::Blade };
+        parts.push(virtual_part(trunk, bark)?.with_lod(
+            Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
+            0.105,
+        )?);
+        parts.push(
+            shade
+                .card_mesh(dark, cards, Layer::Shade)?
+                .with_surface_detail(SurfaceDetail::Foliage),
+        );
+        parts.push(
+            sun.card_mesh(light, cards, Layer::Sun)?
+                .with_surface_detail(SurfaceDetail::Foliage),
+        );
+        parts.push(
+            virtual_part(wood, bark)?
+                .with_lod(Geometry::new(twigs.vertices, twigs.indices)?, 0.038)?
+                .with_lod(Geometry::new(limbs.vertices, limbs.indices)?, 0.085)?,
+        );
+        if birch {
+            // Lenticels are millimetres thick: drop them once unresolved and
+            // keep only the root silhouette. No extra shadow draw for the stripes.
+            let mut roots = Shape::new(48);
+            for i in 0..8 {
+                roots.tube(
+                    Vec3::Y * 0.4,
+                    radial(i as f32 * 2.4) * 0.83 - Vec3::Y * 0.13,
+                    0.12,
+                    0.02,
+                    3,
+                );
+            }
+            parts.push(
+                virtual_part(markings, [0.082, 0.05, 0.031])?
+                    .with_lod(Geometry::new(roots.vertices, roots.indices)?, 0.021)?
+                    .with_shadows(false),
             );
         }
-        parts.push(
-            virtual_part(markings, [0.082, 0.05, 0.031])?
-                .with_lod(Geometry::new(roots.vertices, roots.indices)?, 0.021)?
-                .with_shadows(false),
-        );
+        Ok(parts)
     }
-    Ok(parts)
 }
 
 pub fn grass(rng: &mut Rng, fern: bool) -> Shape {

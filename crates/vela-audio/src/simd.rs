@@ -211,6 +211,42 @@ pub mod native {
             lanes[1] + lanes[3] + extra[1],
         ]
     }
+    /// [`dot`] of `window` with the kernel `a + t * (b - a)`, without writing that
+    /// kernel to the stack and loading it back: the same operations in the same
+    /// order as `Sinc::interpolate` followed by [`dot`], so the same bits.
+    #[inline]
+    pub fn phase_dot(
+        window: &[Frame; crate::resample::TAPS],
+        a: &crate::resample::Kernel,
+        b: &crate::resample::Kernel,
+        t: f32,
+    ) -> Frame {
+        let (input, _) = window.as_chunks::<4>();
+        let (from, _) = a.as_chunks::<4>();
+        let (to, _) = b.as_chunks::<4>();
+        let mut lanes = [0.; 4];
+        // SAFETY: SSE2 enabled. Every chunk holds four frames (eight floats, read by
+        // two unaligned loads) or four coefficients; `lanes` holds four floats.
+        unsafe {
+            let blend = _mm_set1_ps(t);
+            let mut even = _mm_setzero_ps();
+            let mut odd = even;
+            for ((p, x), y) in input.iter().zip(from).zip(to) {
+                let ptr = p.as_ptr().cast::<f32>();
+                let x = _mm_loadu_ps(x.as_ptr());
+                let y = _mm_loadu_ps(y.as_ptr());
+                let g = _mm_add_ps(x, _mm_mul_ps(blend, _mm_sub_ps(y, x)));
+                even = _mm_add_ps(even, _mm_mul_ps(_mm_loadu_ps(ptr), _mm_unpacklo_ps(g, g)));
+                odd = _mm_add_ps(
+                    odd,
+                    _mm_mul_ps(_mm_loadu_ps(ptr.add(4)), _mm_unpackhi_ps(g, g)),
+                );
+            }
+            _mm_storeu_ps(lanes.as_mut_ptr(), _mm_add_ps(even, odd));
+        }
+        // `dot` adds its empty scalar tail; adding zero keeps the sign of a zero sum.
+        [lanes[0] + lanes[2] + 0., lanes[1] + lanes[3] + 0.]
+    }
 }
 #[cfg(not(all(
     feature = "simd",

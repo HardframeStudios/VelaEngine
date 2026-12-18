@@ -23,6 +23,7 @@ use vela::{
 
 /// Pointer and menu actions fed from window events in HUD space.
 pub struct Mfd {
+    pub feedback: crate::feedback::Feedback,
     pub dock: Ui<Key>,
     pub panels: Ui<Key>,
     pub frames: FrameTimes<90>,
@@ -34,6 +35,7 @@ pub struct Mfd {
 impl Default for Mfd {
     fn default() -> Self {
         Self {
+            feedback: Default::default(),
             dock: chrome::ui(),
             panels: chrome::ui(),
             frames: FrameTimes::default(),

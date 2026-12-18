@@ -4,6 +4,8 @@
 //! P pauses, T toggles the scout trail, B remaps the use key.
 //! `--benchmark --save` exercises the same view and simulation offscreen;
 //! `--output /tmp/relay.ppm` captures the last headless frame.
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "gameplay_sim/hud.rs"]
 pub mod hud;
 #[path = "atom_sim/readback.rs"]
@@ -367,6 +369,7 @@ impl Chamber {
         ]
         .map(|(action, message)| a.state(action).pressed.then_some(message));
         for message in keyed.into_iter().chain([clicked]).flatten() {
+            self.mfd.feedback.click();
             match message {
                 Message::Pause => game.paused = !game.paused,
                 Message::Route => self.show_route = !self.show_route,

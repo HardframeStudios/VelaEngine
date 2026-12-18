@@ -8,6 +8,8 @@
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "terrain_sim/bench.rs"]
 pub mod bench;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "terrain_sim/hud.rs"]
 pub mod hud;
 #[cfg(any(
@@ -841,6 +843,7 @@ impl Session {
     }
     /// The single command path shared by keys and dock clicks.
     pub fn apply(&mut self, command: hud::Command) -> Result<()> {
+        self.demo.overlay.feedback.click();
         let d = &mut self.demo;
         match command {
             hud::Command::Pause => d.paused = !d.paused,

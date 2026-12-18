@@ -35,6 +35,7 @@ pub enum Drag {
 }
 
 pub struct Controls {
+    pub feedback: crate::feedback::Feedback,
     pub pointer: Option<[f32; 2]>,
     pub drag: Option<Drag>,
     pub split: f32,
@@ -64,6 +65,7 @@ impl Default for Controls {
             drag: None,
             split: 0.5,
             actions,
+            feedback: Default::default(),
             dock: themed(),
             maps: themed(),
             panels: themed(),
@@ -75,7 +77,11 @@ impl Default for Controls {
 impl ShaderLab {
     /// True while the pointer rests on a HUD button (from the last layout).
     pub fn over_hud(&self) -> bool {
-        self.opts.hud && (self.controls.dock.hover.is_some() || self.controls.maps.hover.is_some())
+        self.opts.hud
+            && self.controls.pointer.is_some_and(|p| {
+                vela::ui::hit_test(&self.controls.dock.buttons, p).is_some()
+                    || vela::ui::hit_test(&self.controls.maps.buttons, p).is_some()
+            })
     }
 
     pub fn over_divider(&self) -> bool {
@@ -97,6 +103,7 @@ impl ShaderLab {
     }
 
     pub fn activate(&mut self, action: Action) {
+        self.controls.feedback.click();
         self.controls.drag = None;
         match action {
             Action::Mode(mode) => {

@@ -7,6 +7,8 @@
 //! Headless: `--output /tmp/orrery.ppm` or `--benchmark --save`.
 //! `--raw` selects the lighting resolve without the bloom/film post stack.
 mod cosmos;
+#[path = "../shared/feedback.rs"]
+pub mod feedback;
 mod horizon;
 mod hud;
 #[path = "../afterlight/orbit.rs"]
@@ -206,8 +208,9 @@ impl Chamber {
             KeyCode::KeyP => optics.receiver = optics.receiver.is_none().then_some(PLATE),
             KeyCode::ArrowLeft => self.orbit(Vec3::Y * 0.055, 0.)?,
             KeyCode::ArrowRight => self.orbit(-Vec3::Y * 0.055, 0.)?,
-            _ => {}
+            _ => return Ok(()),
         }
+        self.overlay.feedback.click();
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, delta: Duration) -> Result<()> {

@@ -35,6 +35,10 @@ impl ShaderLab {
         summary: vela::diagnostics::Summary,
     ) -> std::fmt::Result {
         if !self.opts.hud {
+            for ui in [&mut self.controls.dock, &mut self.controls.maps] {
+                ui.buttons.clear();
+                ui.capture = None;
+            }
             self.controls.actions.end_frame();
             return Ok(());
         }
@@ -208,6 +212,7 @@ impl ShaderLab {
             mark(hud, &c.maps, current, k);
         }
         if !banded {
+            c.maps.buttons.clear();
             c.maps.hover = None;
             c.maps.capture = None;
         }

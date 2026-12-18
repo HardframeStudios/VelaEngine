@@ -12,6 +12,8 @@ pub mod catalog;
 pub mod debris;
 #[path = "rings/display.rs"]
 pub mod display;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "rings/observatory.rs"]
 pub mod observatory;
 #[path = "rings/orbits.rs"]

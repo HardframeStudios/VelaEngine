@@ -72,6 +72,7 @@ impl Command {
 
 /// Overlay state: input bridge, UI focus and reused readout strings.
 pub struct Overlay {
+    pub feedback: crate::feedback::Feedback,
     pub actions: Actions<Pointer>,
     pub dock: Ui<Command>,
     pub panels: Ui<Command>,
@@ -90,6 +91,7 @@ impl Default for Overlay {
             .bind(Pointer::Accept, KeyCode::Enter);
         Self {
             actions,
+            feedback: Default::default(),
             dock: chrome::ui(),
             panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(32)),

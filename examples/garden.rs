@@ -8,6 +8,8 @@ pub mod bedrock;
 pub mod bench;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "garden_sim/flora.rs"]
 pub mod flora;
 #[path = "garden_sim/horizon.rs"]

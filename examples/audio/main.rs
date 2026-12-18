@@ -367,7 +367,7 @@ fn main() -> Result<()> {
             "invalid receiver"
         );
         let mut image = vec![0; SIZE[0] * SIZE[1]];
-        view::draw(&lab, tick, 0., true, &mut image);
+        view::draw(&lab, &mut Default::default(), tick, 0., true, &mut image);
         let mut bytes = Vec::with_capacity(32 + image.len() * 3);
         bytes.extend_from_slice(format!("P6\n{} {}\n255\n", SIZE[0], SIZE[1]).as_bytes());
         for pixel in image {

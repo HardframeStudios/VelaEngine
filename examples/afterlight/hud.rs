@@ -28,6 +28,7 @@ pub enum Pointer {
 
 /// Overlay state owned by the demo: input bridge, UI focus and text slots.
 pub struct Overlay {
+    pub feedback: crate::feedback::Feedback,
     pub actions: Actions<Pointer>,
     pub dock: Ui<KeyCode>,
     pub panels: Ui<KeyCode>,
@@ -35,8 +36,6 @@ pub struct Overlay {
     pub slots: [String; 6],
     /// Dock click waiting to be applied through `Chamber::key`.
     pub command: Option<KeyCode>,
-    /// The pointer rests on a dock tab; presses there do not turn the camera.
-    pub hover: bool,
 }
 
 impl Default for Overlay {
@@ -48,11 +47,11 @@ impl Default for Overlay {
             .bind(Pointer::Next, KeyCode::PageDown);
         Self {
             actions,
+            feedback: Default::default(),
             dock: chrome::ui(),
             panels: chrome::ui(),
             slots: std::array::from_fn(|_| String::with_capacity(48)),
             command: None,
-            hover: false,
         }
     }
 }
@@ -73,10 +72,11 @@ impl Input {
         height: u32,
     ) -> anyhow::Result<()> {
         demo.overlay.actions.window_event(&event);
-        let on_dock = demo.opts.hud && demo.overlay.hover;
-        if on_dock
-            && let WindowEvent::MouseInput { state, .. } = event
+        if let WindowEvent::MouseInput { state, .. } = event
             && state.is_pressed()
+            && demo.opts.hud
+            && let Some(p) = demo.overlay.actions.cursor
+            && vela::ui::hit_test(&demo.overlay.dock.buttons, p.to_array()).is_some()
         {
             return Ok(());
         }
@@ -109,7 +109,8 @@ impl Chamber {
             Pointer::Accept,
         );
         if !self.opts.hud {
-            o.hover = false;
+            o.dock.buttons.clear();
+            o.dock.capture = None;
             o.actions.end_frame();
             return Ok(());
         }
@@ -275,7 +276,6 @@ impl Chamber {
             .background(chrome::GLASS);
         let at = anchor(dock.size, screen, Corner::BottomLeft, margin);
         o.command = o.dock.show(hud, at, input, dock).or(o.command);
-        o.hover = o.dock.hover.is_some();
         chrome::bevel(hud, bounds(at, dock.size), px);
 
         // Shortcut strip.

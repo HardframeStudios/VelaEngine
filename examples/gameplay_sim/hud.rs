@@ -19,6 +19,7 @@ use vela::{
 /// HUD state owned by the demo: dock focus, passive panels, frame history
 /// and reusable readout strings (never formatted with `format!` per frame).
 pub struct Mfd {
+    pub feedback: crate::feedback::Feedback,
     pub dock: Ui<Message>,
     pub panels: Ui<Message>,
     pub frames: FrameTimes<96>,
@@ -29,6 +30,7 @@ pub struct Mfd {
 impl Default for Mfd {
     fn default() -> Self {
         Self {
+            feedback: Default::default(),
             dock: chrome::ui(),
             panels: chrome::ui(),
             frames: FrameTimes::default(),

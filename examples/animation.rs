@@ -8,6 +8,9 @@
 //! Use --reef --benchmark --save for full-rate, throttled and hidden playback.
 //! Use --taa to include lit rendering and deformation-aware temporal AA.
 #[cfg(feature = "animation-demo")]
+#[path = "shared/feedback.rs"]
+pub mod feedback;
+#[cfg(feature = "animation-demo")]
 #[path = "animation/live.rs"]
 mod live;
 #[path = "shader_lab/readback.rs"]

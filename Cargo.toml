@@ -25,7 +25,7 @@ test = false
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
     "devtools", "input", "events", "navigation", "ui",
-    "lighting", "taa", "optics",
+    "lighting", "taa", "optics", "example-sound",
 ]
 software = ["vela-lighting?/software"]
 audio = ["dep:vela-audio", "vela-audio/simd"]
@@ -45,7 +45,8 @@ audio-opus = ["audio-stream", "vela-audio/opus"]
 audio-flac = ["audio-stream", "vela-audio/flac"]
 audio-wav = ["audio-stream", "vela-audio/wav"]
 audio-asset = ["audio", "vela-audio/archive"]
-audio-demo = ["devtools", "audio-room", "audio-output", "audio-hrtf", "audio-stream", "audio-scene", "audio-reverb"]
+example-sound = ["audio-voices", "audio-output"]
+audio-demo = ["devtools", "ui", "input", "audio-room", "audio-output", "audio-hrtf", "audio-stream", "audio-scene", "audio-reverb"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
 animation-blending = ["animation", "vela-animation/blending"]
 gpu-particles = ["gpu", "dep:vela-particles"]

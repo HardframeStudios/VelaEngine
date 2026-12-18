@@ -8,6 +8,8 @@
 //! The bottom dock tabs click through the same key handlers.
 //! --view <yaw> <pitch> <roll> (degrees) fixes the camera for headless captures.
 
+#[path = "../shared/feedback.rs"]
+pub mod feedback;
 mod hud;
 mod orbit;
 mod orbit_input;
@@ -352,8 +354,9 @@ impl Chamber {
                 }
             }
             KeyCode::KeyT => s.temporal.feedback = if s.temporal.feedback > 0. { 0. } else { 0.78 },
-            _ => {}
+            _ => return Ok(()),
         }
+        self.overlay.feedback.click();
         Ok(())
     }
 

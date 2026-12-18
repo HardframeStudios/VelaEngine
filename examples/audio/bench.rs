@@ -154,8 +154,9 @@ pub fn run(save: bool) -> Result<()> {
     });
     results.push(("mixed wall step", W * H, p50, p95));
     let mut image = vec![0; SIZE[0] * SIZE[1]];
+    let mut ui = Default::default();
     let [p50, p95] = measure(|| {
-        view::draw(&lab, 950, 60., true, black_box(&mut image));
+        view::draw(&lab, &mut ui, 950, 60., true, black_box(&mut image));
         black_box(&image);
     });
     results.push(("draw", image.len(), p50, p95));

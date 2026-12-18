@@ -172,6 +172,7 @@ impl Session {
 
 /// Shared by keyboard shortcuts and the HUD dock.
 pub fn apply(d: &mut AtomDemo, command: Command) {
+    d.overlay.feedback.click();
     match command {
         Command::Pause => d.toggle_pause(),
         Command::Cloud if d.opts.atoms > 1 => {

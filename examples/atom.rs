@@ -3,6 +3,8 @@
 //! instances a shared, illustrative closed-shell density and enlarged nucleus.
 #[path = "atom_sim/devtools.rs"]
 pub mod devtools;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "atom_sim/hud.rs"]
 pub mod hud;
 #[path = "atom_sim/lattice.rs"]

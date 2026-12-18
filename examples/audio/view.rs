@@ -1,8 +1,11 @@
 use super::*;
-use font8x8::legacy::BASIC_LEGACY;
 use std::{
     fmt::{self, Write},
     sync::{Mutex, PoisonError},
+};
+use vela::{
+    hud::software::SoftwareHud,
+    ui::{Color, Element, Painter, Ui, UiInput, button, column},
 };
 pub const MINT: u32 = 0x55fade;
 pub const GOLD: u32 = 0xffbe65;
@@ -20,37 +23,58 @@ pub fn cell([x, y]: [usize; 2]) -> Option<[usize; 2]> {
     (p[0] < W && p[1] < H).then_some(p)
 }
 
-pub fn swatch([x, y]: [usize; 2]) -> Option<usize> {
-    let dy = y.checked_sub(TOP)?;
-    let id = dy / CARD;
-    ((SIDE..SIZE[0] - LEFT).contains(&x) && id < materials::PRESETS.len() && dy % CARD < CARD - 6)
-        .then_some(id)
+pub fn ink(rgb: u32) -> Color {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    [r, g, b, 255]
+}
+
+pub fn hud(data: &mut [u32]) -> SoftwareHud<'_, { SIZE[0] }> {
+    SoftwareHud(data.as_chunks_mut().0)
 }
 
 pub fn rect(data: &mut [u32], x: usize, y: usize, width: usize, height: usize, color: u32) {
-    for row in &mut data.as_chunks_mut::<{ SIZE[0] }>().0[y..y + height] {
-        row[x..x + width].fill(color);
-    }
+    hud(data).rect([x, y, width, height].map(|v| v as f32), ink(color));
 }
 
-pub fn palette(data: &mut [u32], lab: &Lab, hover: Option<[usize; 2]>) {
+pub const ORIGIN: [f32; 2] = [SIDE as f32, TOP as f32];
+
+pub fn brushes(walls: &Walls) -> [Element<'static, usize>; materials::PRESETS.len()] {
+    std::array::from_fn(|id| {
+        let m = walls.palette[id];
+        button(m.name, id)
+            .padding(10.)
+            .width(288.)
+            .height((CARD - 6) as f32)
+            .color(ink(m.color))
+            .background(ink(if id == walls.brush {
+                0x25374b
+            } else {
+                0x101e30
+            }))
+    })
+}
+
+pub fn palette(data: &mut [u32], lab: &Lab, hover: Option<[usize; 2]>, ui: &mut Ui<usize>) {
     let walls = &lab.walls;
+    let input = UiInput {
+        pointer: lab.pointer.map(|p| p.map(|v| v as f32)),
+        ..Default::default()
+    };
+    ui.focus.get_or_insert(walls.brush);
+    ui.show(
+        &mut hud(data),
+        ORIGIN,
+        input,
+        column(&brushes(walls)).gap(6.),
+    );
     text(data, SIDE, 21, 2, WHITE, "WALL MATERIALS");
-    text(data, SIDE, 52, 1, MUTED, "THIN PANEL  /  NORMAL INCIDENCE");
-    for (id, m) in walls.palette.iter().enumerate() {
-        let y = TOP + id * CARD;
+    text(data, SIDE, 52, 1, MUTED, "UP / DOWN + ENTER OR CLICK");
+    for &(id, [left, top, _, height]) in &ui.buttons {
+        let m = walls.palette[id];
+        let y = top as usize;
         let selected = id == walls.brush;
-        let x = SIDE + 16;
-        rect(
-            data,
-            SIDE,
-            y,
-            288,
-            CARD - 6,
-            if selected { 0x25374b } else { 0x101e30 },
-        );
-        rect(data, SIDE, y, 6, CARD - 6, m.color);
-        text(data, x, y + 9, 2, m.color, m.name);
+        let x = left as usize + 16;
+        rect(data, left as usize, y, 6, height as usize, m.color);
         if selected {
             text(data, x + 205, y + 11, 1, WHITE, "BRUSH");
         }
@@ -167,24 +191,13 @@ pub struct Glyphs<'a> {
 }
 impl Write for Glyphs<'_> {
     fn write_str(&mut self, label: &str) -> fmt::Result {
-        let (s, y) = (self.s, self.y);
-        for ch in label.bytes() {
-            if self.x + 8 * s > SIZE[0] {
-                return Ok(());
-            }
-            for (j, &row) in BASIC_LEGACY[usize::from(ch.min(127))].iter().enumerate() {
-                for bit in 0..8 {
-                    if row & (1 << bit) == 0 {
-                        continue;
-                    }
-                    let px = self.x + bit * s;
-                    for line in y + j * s..y + (j + 1) * s {
-                        self.data[line * SIZE[0] + px..line * SIZE[0] + px + s].fill(self.color);
-                    }
-                }
-            }
-            self.x += 8 * s;
-        }
+        hud(self.data).text(
+            [self.x as f32, self.y as f32],
+            self.s as f32,
+            ink(self.color),
+            label,
+        );
+        self.x += label.chars().count() * 8 * self.s;
         Ok(())
     }
 }
@@ -403,10 +416,10 @@ pub fn field_span(
         };
     }
 }
-pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
+pub fn draw(lab: &Lab, ui: &mut Ui<usize>, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     data.fill(0x080f1c);
     let hover = lab.pointer.and_then(|p| lab.panel_at(p));
-    palette(data, lab, hover);
+    palette(data, lab, hover, ui);
     let offset = tick / STRIDE * W * H;
     let field = &lab.history[offset..offset + W * H];
     let ms = (tick / STRIDE * STRIDE) as f32 * lab.room.dt * 1000.;
@@ -533,7 +546,7 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     if lab.challenge() {
         text(data, goal_x - 20, 665, 1, GOLD, "75 MS");
         for y in (678..756).step_by(3) {
-            data[y * SIZE[0] + goal_x] = GOLD;
+            rect(data, goal_x, y, 1, 1, GOLD);
         }
     }
     for (ear, tint) in [MINT, GOLD].into_iter().enumerate() {
@@ -550,13 +563,16 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
             let i = x * STEPS / 710;
             let amp = (lab.recording[i][ear] * scale).round().clamp(-17., 17.) as isize;
             let end = mid.saturating_add_signed(amp);
-            for y in mid.min(end)..=mid.max(end) {
-                data[y * SIZE[0] + 48 + x] = if amp == 0 { 0x27384b } else { tint };
-            }
+            rect(
+                data,
+                48 + x,
+                mid.min(end),
+                1,
+                mid.abs_diff(end) + 1,
+                if amp == 0 { 0x27384b } else { tint },
+            );
         }
-        for y in mid - 18..mid + 19 {
-            data[y * SIZE[0] + 48 + tick * 710 / STEPS] = WHITE;
-        }
+        rect(data, 48 + tick * 710 / STEPS, mid - 18, 1, 37, WHITE);
     }
     let solved = lab.solved();
     if let Some(ms) = lab.pickup_ms {

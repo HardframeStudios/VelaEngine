@@ -226,6 +226,14 @@ impl Default for Theme {
         }
     }
 }
+/// Topmost enabled button at this point in the last layout. Use the event's
+/// position rather than last frame's hover when routing a press to the scene.
+pub fn hit_test<M: Copy>(buttons: &[(M, Rect)], [px, py]: Point) -> Option<M> {
+    buttons.iter().rev().find_map(|&(id, [x, y, w, h])| {
+        (px >= x && px < x + w && py >= y && py < y + h).then_some(id)
+    })
+}
+
 pub struct Ui<M> {
     pub focus: Option<M>,
     pub capture: Option<M>,
@@ -270,12 +278,7 @@ impl<M: Copy + Eq> Ui<M> {
         input: UiInput<'_>,
         mut release: impl FnMut(M, Option<Point>, bool),
     ) -> Option<M> {
-        let hit = |point: Option<Point>| {
-            let [px, py] = point?;
-            self.buttons.iter().rev().find_map(|&(id, [x, y, w, h])| {
-                (px >= x && px < x + w && py >= y && py < y + h).then_some(id)
-            })
-        };
+        let hit = |point: Option<Point>| hit_test(&self.buttons, point?);
         self.hover = hit(input.pointer);
         if self.buttons.is_empty() {
             self.focus = None;

@@ -19,6 +19,8 @@
 pub mod bench;
 #[path = "volumetrics_sim/devtools.rs"]
 pub mod devtools;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "volumetrics_sim/hud.rs"]
 pub mod hud;
 #[cfg(any(
@@ -518,6 +520,7 @@ struct InteractiveApp {
 impl InteractiveApp {
     /// The single command path shared by keys and dock clicks.
     fn apply(&mut self, command: hud::Command) {
+        self.overlay.feedback.click();
         let mut changed = false;
         match command {
             hud::Command::Preset(i) => {

@@ -3,6 +3,8 @@ use std::{num::NonZeroU32, time::Duration};
 use vela::{
     audio::output::{Output, cpal},
     devtools::{Action, Command, Frame, Inspector, json, softbuffer, web},
+    input::Actions,
+    ui::{Ui, column},
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
@@ -66,10 +68,6 @@ impl Lab {
     }
     /// Return true only when an edit changes the acoustic scene.
     pub fn click(&mut self, pointer: [usize; 2], right: bool) -> bool {
-        if let Some(id) = view::swatch(pointer) {
-            self.walls.brush = id;
-            return false;
-        }
         let Some(p) = view::cell(pointer) else {
             return false;
         };
@@ -120,7 +118,17 @@ impl Lab {
         true
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionKey {
+    Select,
+    Previous,
+    Next,
+    Accept,
+}
+
 pub struct Host {
+    pub actions: Actions<ActionKey>,
+    pub brushes: Ui<usize>,
     pub lab: Lab,
     pub image: Vec<u32>,
     pub inspector: Inspector,
@@ -154,7 +162,7 @@ impl Host {
         self.clock = Instant::now();
         Ok(())
     }
-    pub fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+    pub fn event(&mut self, events: &ActiveEventLoop, mut event: WindowEvent) -> Result<()> {
         self.pacer.window_event(&event);
         let Some(win) = &self.window else {
             return Ok(());
@@ -168,14 +176,33 @@ impl Host {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                self.lab.pointer = Some([
-                    position.x as usize * SIZE[0] / w,
-                    position.y as usize * SIZE[1] / h,
-                ]);
+        // Map to the same fixed-resolution surface used by presentation before
+        // recording pointer edges. Commit selection before a subsequent paint.
+        if let WindowEvent::CursorMoved { position, .. } = &mut event {
+            position.x *= SIZE[0] as f64 / w as f64;
+            position.y *= SIZE[1] as f64 / h as f64;
+        }
+        self.actions.window_event(&event);
+        self.lab.pointer = self.actions.cursor.map(|p| [p.x as usize, p.y as usize]);
+        if matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Focused(false)
+        ) {
+            use ActionKey::*;
+            self.brushes.focus.get_or_insert(self.lab.walls.brush);
+            let input = self.actions.ui_input(Select, Previous, Next, Accept);
+            if let Some(id) = self.brushes.update(
+                view::ORIGIN,
+                input,
+                column(&view::brushes(&self.lab.walls)).gap(6.),
+            ) {
+                self.lab.walls.brush = id;
             }
-            WindowEvent::CursorLeft { .. } => self.lab.pointer = None,
+        }
+        self.actions.end_frame();
+        match event {
             WindowEvent::MouseInput { state, button, .. } if state.is_pressed() => {
                 let Some(pointer) = self.lab.pointer else {
                     return Ok(());
@@ -266,7 +293,14 @@ impl Host {
         }
         let tick = self.phase as usize;
         let image = &mut self.image;
-        view::draw(&self.lab, tick, dt.recip(), self.lab.tx.is_none(), image);
+        view::draw(
+            &self.lab,
+            &mut self.brushes,
+            tick,
+            dt.recip(),
+            self.lab.tx.is_none(),
+            image,
+        );
         let surface = self.surface.as_mut().context("surface")?;
         surface
             .resize(
@@ -376,7 +410,16 @@ pub fn run(
     let _server = web::listen_with_fallback(inspector.hub(), None)
         .inspect(|s| eprintln!("DevTools: http://{}/", s.addr))
         .inspect_err(|e| eprintln!("DevTools: {e}"));
+    use ActionKey::*;
+    let mut actions = Actions::default();
+    actions
+        .bind(Select, MouseButton::Left)
+        .bind(Previous, KeyCode::ArrowUp)
+        .bind(Next, KeyCode::ArrowDown)
+        .bind(Accept, KeyCode::Enter);
     let mut host = Host {
+        actions,
+        brushes: Ui::default(),
         image: vec![0; SIZE[0] * SIZE[1]],
         lab,
         inspector,

@@ -6,6 +6,8 @@
 //! --dive flies to a Titan; --track 0..5 selects one of each species. For a sequence add
 //! --output '/tmp/elytra-{frame}.ppm' --frames 660 --no-hud (60 ticks/second).
 pub mod colony;
+#[path = "../shared/feedback.rs"]
+pub mod feedback;
 mod hud;
 pub mod planet;
 #[path = "../atom_sim/readback.rs"]
@@ -374,14 +376,11 @@ impl Chamber {
     fn pointer_on_controls(&self) -> bool {
         self.opts.show_hud
             && self.actions.cursor.is_some_and(|p| {
-                self.overlay
-                    .dock
-                    .buttons
-                    .iter()
-                    .any(|(_, [x, y, w, h])| p.x >= *x && p.y >= *y && p.x < x + w && p.y < y + h)
+                vela::ui::hit_test(&self.overlay.dock.buttons, p.to_array()).is_some()
             })
     }
     fn command(&mut self, key: Key) -> Result<()> {
+        self.overlay.feedback.click();
         let colony = self
             .app
             .world

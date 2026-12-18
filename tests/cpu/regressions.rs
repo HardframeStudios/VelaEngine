@@ -399,3 +399,28 @@ fn empty_workers_and_incomplete_ray_packets() {
         );
     }
 }
+
+#[cfg(all(feature = "software", feature = "hud", feature = "ui"))]
+#[test]
+fn software_dock_clips_and_hits_the_same_buttons_it_paints() {
+    use vela::{
+        hud::software::SoftwareHud,
+        ui::{Painter, Ui, UiInput, button, column, hit_test},
+    };
+    let mut pixels = [[0; 64]; 40];
+    let mut hud = SoftwareHud(&mut pixels);
+    let mut ui = Ui::default();
+    let items = [button("One", 1), button("Two", 2)].map(|b| b.scale(1.).padding(4.));
+    let tap = UiInput {
+        pressed: true,
+        released: true,
+        pointer: Some([10., 27.]),
+        ..Default::default()
+    };
+    assert_eq!(ui.show(&mut hud, [-2., -2.], tap, column(&items)), Some(2));
+    assert_eq!(hit_test(&ui.buttons, [10., 0.]), Some(1));
+    assert_eq!(hit_test(&ui.buttons, [10., 20.]), None);
+    assert!(hud.0.iter().flatten().any(|&pixel| pixel == 0xedf7ff));
+    hud.rect([63., 39., 50., 40.], [255, 0, 0, 128]);
+    assert_eq!(pixels[39][63], 0x800000);
+}

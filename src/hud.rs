@@ -1,5 +1,7 @@
 //! A single instanced draw for native-pass overlays. Coordinates in physical
 //! pixels from the top left, colors in linear RGBA8. No texture or font uploads.
+#[cfg(all(feature = "software", feature = "ui"))]
+pub mod software;
 use crate::{
     gpu::{DEPTH_FORMAT, wgpu as w},
     shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},

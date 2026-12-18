@@ -104,6 +104,7 @@ impl Session {
         // Dock clicks take the same path as their keyboard shortcuts.
         if let Some(command) = self.demo.observatory.overlay.command.take() {
             command.apply(&mut self.demo.opts.flight);
+            self.demo.observatory.overlay.feedback.click();
         }
         self.window.pre_present_notify();
         self.demo.manager.queue.present(frame);
@@ -145,6 +146,7 @@ impl Session {
             _ => return,
         };
         command.apply(f);
+        self.demo.observatory.overlay.feedback.click();
     }
 
     /// Map a window pixel into the letterboxed `WIDTH × HEIGHT` HUD space

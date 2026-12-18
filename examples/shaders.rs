@@ -12,6 +12,8 @@ pub mod benchmark;
 pub mod controls;
 #[path = "shader_lab/devtools.rs"]
 pub mod devtools;
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "shader_lab/hud.rs"]
 pub mod hud;
 #[path = "shader_lab/materials.rs"]

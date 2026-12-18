@@ -28,3 +28,24 @@ pub mod threejs;
 pub mod planet;
 #[path = "../../examples/atom_sim/pool.rs"]
 pub mod pool;
+
+#[cfg(feature = "example-sound")]
+#[path = "../../examples/shared/feedback.rs"]
+pub mod feedback;
+
+#[cfg(feature = "example-sound")]
+#[test]
+fn example_feedback_plays_then_recycles_without_a_device() -> anyhow::Result<()> {
+    for rate in [44100, 48000] {
+        let (mut control, mut renderer) = feedback::Feedback::channel(rate);
+        let mut block = [[0.; 2]; 2048];
+        for _ in 0..6 {
+            control.play(0, Default::default())?;
+            renderer.render(&mut block);
+            assert!(block.iter().any(|[l, _]| l.abs() > 0.01));
+            assert!(block.iter().all(|[l, r]| l == r && l.abs() < 0.08));
+            assert_eq!(block[2047], [0.; 2]);
+        }
+    }
+    Ok(())
+}

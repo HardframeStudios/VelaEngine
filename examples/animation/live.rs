@@ -194,8 +194,9 @@ impl Chamber {
             KeyCode::Space => self.jump = true,
             KeyCode::KeyP => self.inspector.set_paused(!self.inspector.paused),
             KeyCode::KeyH => self.opts.hud = !self.opts.hud,
-            _ => {}
+            _ => return Ok(()),
         }
+        self.overlay.feedback.click();
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, delta: Duration) -> Result<()> {

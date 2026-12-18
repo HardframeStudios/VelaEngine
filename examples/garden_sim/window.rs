@@ -176,14 +176,7 @@ impl Session {
             // A press on a dock button is a click, not a look drag.
             let over_dock = self.demo.opts.hud
                 && self.demo.overlay.actions.cursor.is_some_and(|p| {
-                    self.demo
-                        .overlay
-                        .dock
-                        .buttons
-                        .iter()
-                        .any(|(_, [x, y, w, h])| {
-                            p.x >= *x && p.y >= *y && p.x < x + w && p.y < y + h
-                        })
+                    vela::ui::hit_test(&self.demo.overlay.dock.buttons, p.to_array()).is_some()
                 });
             if over_dock {
                 return;
@@ -196,6 +189,7 @@ impl Session {
 
     /// The single command path shared by keys and dock clicks.
     pub fn apply(&mut self, command: Command) -> Result<()> {
+        self.demo.overlay.feedback.click();
         let d = &mut self.demo;
         match command {
             Command::Pause => d.paused = !d.paused,

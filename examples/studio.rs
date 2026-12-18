@@ -2,6 +2,8 @@
 //! Tab / Shift-Tab or up/down to focus; Space / Enter activates. Left/right,
 //! Home and End adjust a slider or move the caret. Drag, type, or click.
 //! `--output /tmp/studio.ppm`, `--compact`, `--day`, `--benchmark --save`.
+#[path = "shared/feedback.rs"]
+pub mod feedback;
 #[path = "atom_sim/readback.rs"]
 mod readback;
 #[path = "garden_sim/report.rs"]
@@ -134,6 +136,7 @@ struct Chamber {
     list: RenderList,
     inspector: Inspector,
     _server: Option<web::Server>,
+    feedback: feedback::Feedback,
     actions: Actions<Action>,
     reverse: bool,
     command: Option<Command<'static>>,
@@ -196,6 +199,7 @@ impl Chamber {
             list: RenderList::new(),
             inspector,
             _server: server,
+            feedback: Default::default(),
             actions,
             reverse: false,
             command: None,
@@ -257,6 +261,9 @@ impl Chamber {
         stats.quads = hud.glyphs.len();
         stats.controls = self.screen.ui.buttons.len();
         if let Some(event) = event {
+            if matches!(event, kit::Event::Click(_)) {
+                self.feedback.click();
+            }
             self.model.reduce(event);
         }
         self.actions.end_frame();

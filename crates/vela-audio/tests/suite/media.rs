@@ -46,6 +46,23 @@ fn starvation_preserves_other_voices_and_resumes() {
 }
 #[cfg(feature = "stream")]
 #[test]
+fn stream_gain_follows_pcm_through_wrap_and_starvation() {
+    let (mut tx, mut music) = vela_audio::stream::Music::channel(71);
+    assert!(tx.push_entire_slice(&[[1.; 2]; 43]).is_ok());
+    music.mix(&mut [[0.; 2]; 43], 1.);
+    let mut block = [[0.; 2]; 128];
+    for part in block.chunks_mut(67) {
+        music.mix(&mut [[0.; 2]], 0.);
+        assert!(tx.push_entire_slice(&[[1.; 2]; 67][..part.len()]).is_ok());
+        music.mix(part, 0.);
+    }
+    for (i, frame) in block.iter().enumerate() {
+        assert_eq!(*frame, [(127 - i) as f32 / 128.; 2]);
+    }
+}
+
+#[cfg(feature = "stream")]
+#[test]
 fn stopped_mixer_preserves_queued_and_resident_audio() {
     use vela_audio::{Clip, Mixer, Voice, stream::Music};
     let mut mix = Mixer::new(0, 1);

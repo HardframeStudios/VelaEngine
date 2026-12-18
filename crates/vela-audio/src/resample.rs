@@ -47,8 +47,8 @@ impl Prototype {
         for (i, k) in kernel.iter_mut().enumerate() {
             let x = (i as f64 - center).abs() * scale;
             let j = x as usize;
-            *k = if j + 1 < self.half.len() {
-                self.half[j] + (self.half[j + 1] - self.half[j]) * x.fract() as f32
+            *k = if j < self.half.len() - 1 {
+                self.half[j] + (self.half[j + 1] - self.half[j]) * (x - j as f64) as f32
             } else {
                 0.
             };
@@ -78,7 +78,9 @@ pub enum Prepared<'a> {
     Wide {
         sinc: &'a Sinc,
         step: f64,
-        integral: Option<&'a [f32]>,
+        /// Consecutive, equally spaced phases for short repeating ratios.
+        kernels: &'a [f32],
+        taps: usize,
     },
 }
 /// Forced during mixer construction, never from the audio callback.
@@ -148,19 +150,27 @@ impl Sinc {
     /// The caller supplies one phase table of scratch, reused across all output frames.
     pub fn prepare<'a>(&'a self, step: f64, scratch: &'a mut Phases) -> Prepared<'a> {
         if step > 1.5 {
-            // Integer decimation visits a single phase. Compute only retained
-            // outputs, with one SIMD dot per frame and no intermediate buffer.
-            let integral = if step.fract() == 0. {
-                let kernel = &mut scratch.as_flattened_mut()[..self.wide.taps(step)];
-                self.wide.fill(kernel, step, 0.);
-                Some(&*kernel)
+            // A dyadic ratio visits only a handful of exact phases. Fit
+            // those kernels in the same stack budget as the short filter.
+            // The transition band still needs both filter families.
+            let taps = self.wide.taps(step);
+            let count = if step >= 1.75 {
+                [1, 2, 4, 8, 16]
+                    .into_iter()
+                    .find(|&n| n * taps <= MAX_TAPS && (step * n as f64).fract() == 0.)
+                    .unwrap_or_default()
             } else {
-                None
+                0
             };
+            let kernels = &mut scratch.as_flattened_mut()[..count * taps];
+            for (i, kernel) in kernels.chunks_exact_mut(taps).enumerate() {
+                self.wide.fill(kernel, step, i as f64 / count as f64);
+            }
             return Prepared::Wide {
                 sinc: self,
                 step,
-                integral,
+                kernels,
+                taps,
             };
         }
         let level = Self::cutoff_level(step);
@@ -201,12 +211,22 @@ impl Sinc {
             Prepared::Wide {
                 sinc,
                 step,
-                integral,
+                kernels,
+                taps,
             } => {
-                if let Some(kernel) = integral
-                    && pos.fract() == 0.
-                {
-                    return Self::apply_large(kernel, frames, pos as usize, wrap);
+                if !kernels.is_empty() {
+                    let index = pos.fract() * (kernels.len() / taps) as f64;
+                    // A fractional seek can move the entire cycle off-grid.
+                    // Never quantize such a delay to the cached phases.
+                    if index.fract() == 0. {
+                        let start = index as usize * taps;
+                        return Self::apply_large(
+                            &kernels[start..start + taps],
+                            frames,
+                            pos as usize,
+                            wrap,
+                        );
+                    }
                 }
                 return sinc.sample(frames, pos, step, wrap);
             }

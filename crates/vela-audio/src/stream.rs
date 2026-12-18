@@ -1,12 +1,14 @@
 //! Bounded SPSC queue of stereo frames at the bus rate. The producer can be
 //! a decoder, network receiver or synthesizer. Starvation never blocks mixing.
-use crate::Frame;
+use crate::{Frame, Ramps};
 pub use rtrb::{Consumer, Producer, RingBuffer};
 pub struct Music {
     pub reader: Consumer<Frame>,
     pub gain: f32,
     pub paused: bool,
     pub underruns: u64,
+    pub previous: Option<Frame>,
+    pub ramps: Ramps,
 }
 impl Music {
     pub fn channel(capacity: usize) -> (Producer<Frame>, Self) {
@@ -18,6 +20,8 @@ impl Music {
                 gain: 1.,
                 paused: false,
                 underruns: 0,
+                previous: None,
+                ramps: Ramps::default(),
             },
         )
     }
@@ -39,8 +43,13 @@ impl Music {
             && let Ok(chunk) = self.reader.read_chunk(available)
         {
             let (a, b) = chunk.as_slices();
-            crate::simd::add(output, a, gain);
-            crate::simd::add(&mut output[a.len()..], b, gain);
+            // Only consumed PCM advances automation. Splitting at the
+            // ring seam or waiting on a producer cannot restart a fade.
+            if let Some(last) = self.previous.replace(gain) {
+                self.ramps.retarget((last, 0.), gain, 0.);
+            }
+            self.ramps.mix_gain(&mut output[..a.len()], a, gain, false);
+            self.ramps.mix_gain(&mut output[a.len()..], b, gain, false);
             chunk.commit_all();
         }
     }

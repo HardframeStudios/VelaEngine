@@ -76,7 +76,13 @@ impl VoiceBudget {
                 continue;
             };
             let [l, r] = params.target;
-            let peak = l.abs().max(r.abs());
+            // An automated mute still has an audible start. Ranking only
+            // the endpoint would turn a 128-frame fade into a hard cut.
+            let mut peak = l.abs().max(r.abs());
+            if voice.ramps.gain_left > 0 {
+                let [a, b] = voice.ramps.gain(params.target);
+                peak = peak.max(a.abs()).max(b.abs());
+            }
             if limit == 0 || peak <= self.threshold.max(0.) {
                 voice.advance_virtual(frames, bus.rate, params);
                 self.stats.virtualized += 1;

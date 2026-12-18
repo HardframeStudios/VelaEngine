@@ -93,6 +93,20 @@ impl Ramps {
 
     /// Keep steady voices off the countdown and interpolation paths.
     #[inline]
+    pub fn mix_gain(&mut self, dst: &mut [Frame], src: &[Frame], target: Frame, spatial: bool) {
+        let n = dst.len().min(src.len()).min(self.gain_left as usize);
+        for (d, &s) in dst[..n].iter_mut().zip(src) {
+            self.gain_left -= 1;
+            let frame = if spatial { [s[0].midpoint(s[1]); 2] } else { s };
+            simd::add_frame(d, frame, self.gain(target));
+        }
+        if spatial {
+            simd::add_mono(&mut dst[n..], &src[n..], target);
+        } else {
+            simd::add(&mut dst[n..], &src[n..], target);
+        }
+    }
+    #[inline]
     pub fn advance(
         &mut self,
         target: Frame,
@@ -302,7 +316,11 @@ impl Voice {
         let rate = f64::from(bus.rate);
         let step = ticks / rate;
         #[cfg(feature = "hrtf")]
-        let binaural = params.direction.is_some();
+        let binaural = params.direction.is_some()
+            && self
+                .binaural
+                .as_ref()
+                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
             if let Some(direction) = params.direction {
@@ -315,13 +333,15 @@ impl Voice {
         let samples = &self.clip.frames;
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
-        // Native-rate speakers skip the resampler. Split at every loop seam.
-        if !binaural
-            && !samples.is_empty()
+        // Skip the resampler at native rate. Leave a final partial span
+        // to the filtered loop when it will need to drain an FIR tail.
+        if !samples.is_empty()
             && step == 1.
             && self.ramps.step_left == 0
-            && self.ramps.gain_left == 0
             && self.cursor == self.cursor.trunc()
+            && (!binaural
+                || self.looping
+                || samples.len().saturating_sub(self.cursor as usize) > output.len())
         {
             // Work in whole frames until the block is complete. A clip can
             // also have been replaced by a shorter one between callbacks.
@@ -341,10 +361,20 @@ impl Voice {
                 let spatial = self.emitter.is_some();
                 #[cfg(not(feature = "spatial"))]
                 let spatial = false;
-                if spatial {
-                    simd::add_mono(&mut remaining[..n], &source[..n], target);
-                } else {
-                    simd::add(&mut remaining[..n], &source[..n], target);
+                let dst = &mut remaining[..n];
+                let src = &source[..n];
+                #[cfg(feature = "hrtf")]
+                let filter = self.binaural.as_mut().filter(|_| binaural);
+                #[cfg(feature = "hrtf")]
+                if let Some(f) = filter {
+                    f.tail = f.bank.taps - 1;
+                    for (d, &[l, r]) in dst.iter_mut().zip(src) {
+                        self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+                        simd::add_frame(d, f.process(l.midpoint(r)), self.ramps.gain(target));
+                    }
+                }
+                if !binaural {
+                    self.ramps.mix_gain(dst, src, target, spatial);
                 }
                 pos += n;
                 if pos == samples.len() {
@@ -395,7 +425,7 @@ impl Voice {
             .filter(|f| binaural && f.bank.rate == bus.rate && f.ready());
         let mut scratch;
         let phases = if self.ramps.step_left == 0
-            && step != 1.
+            && (step != 1. || self.cursor.fract() != 0.)
             && (output.len() >= resample::PHASES || step >= 2.)
         {
             scratch = [[0.; resample::TAPS]; resample::PHASES + 1];

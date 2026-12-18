@@ -236,6 +236,20 @@ fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
         let wide = SHARED.prepare(2., &mut scratch);
         assert_eq!(Sinc::sample_prepared(wide, &[], 0., wrap), [0.; 2]);
     }
+    for step in [1.75, 1.8125, 2., 2.5, 3.125, 4.25, 24.] {
+        let phases = SHARED.prepare(step, &mut scratch);
+        for start in [0., 0.37] {
+            for i in 0..32 {
+                let pos = (start + i as f64 * step) % 128.;
+                for wrap in [false, true] {
+                    assert_eq!(
+                        Sinc::sample_prepared(phases, &wave, pos, wrap),
+                        SHARED.sample(&wave, pos, step, wrap)
+                    );
+                }
+            }
+        }
+    }
     for step in [0.81, 1., 1.025, 1.27, 1.625, 2., 3.42] {
         let phases = SHARED.prepare(step, &mut scratch);
         for i in 0..128 {

@@ -417,25 +417,46 @@ pub fn add_mono(dst: &mut [Frame], src: &[Frame], gain: Frame) {
         return;
     }
     let n = src.len().min(dst.len());
-    let (out, tail) = dst[..n].as_chunks_mut::<2>();
-    let (input, rest) = src[..n].as_chunks::<2>();
-    for (d, s) in out.iter_mut().zip(input) {
-        // SAFETY: each chunk contains four contiguous floats, and exclusive
-        // output cannot alias input. Unaligned access; compile-time ISA gates.
-        // If L+R overflows, the non-finite result takes the midpoint fallback.
-        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    let (dst, src) = (&mut dst[..n], &src[..n]);
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    let (dst, src) = {
+        use std::arch::aarch64::*;
+        let (out, tail) = dst.as_chunks_mut::<8>();
+        let (input, rest) = src.as_chunks::<8>();
+        // SAFETY: NEON is enabled. Each x4 load/store spans exactly eight
+        // stereo frames. Unaligned access is supported, and the exclusive
+        // destination borrow rules out aliasing the input.
         unsafe {
-            use std::arch::aarch64::*;
-            let x = vld1q_f32(s.as_ptr().cast());
-            let mono = vmulq_n_f32(vaddq_f32(x, vrev64q_f32(x)), 0.5);
             let g = vld1_f32(gain.as_ptr());
-            let p = d.as_mut_ptr().cast();
-            let sum = vaddq_f32(vld1q_f32(p), vmulq_f32(mono, vcombine_f32(g, g)));
-            if vminvq_u32(vcaleq_f32(sum, vdupq_n_f32(f32::MAX))) != 0 {
-                vst1q_f32(p, sum);
-                continue;
+            let g = vcombine_f32(g, g);
+            for (d, s) in out.iter_mut().zip(input) {
+                let x = vld1q_f32_x4(s.as_ptr().cast());
+                let p = d.as_mut_ptr().cast();
+                let y = vld1q_f32_x4(p);
+                let a = vmulq_n_f32(vpaddq_f32(x.0, x.1), 0.5);
+                let b = vmulq_n_f32(vpaddq_f32(x.2, x.3), 0.5);
+                let mix = |old, mono| vaddq_f32(old, vmulq_f32(mono, g));
+                let u = mix(y.0, vzip1q_f32(a, a));
+                let v = mix(y.1, vzip2q_f32(a, a));
+                let w = mix(y.2, vzip1q_f32(b, b));
+                let z = mix(y.3, vzip2q_f32(b, b));
+                // A single horizontal test per group. FMAX propagates NaN.
+                // Overflow, including L+R, retries with the widened midpoint.
+                let peak = |l, r| vmaxq_f32(vabsq_f32(l), vabsq_f32(r));
+                if vmaxvq_f32(vmaxq_f32(peak(u, v), peak(w, z))).is_finite() {
+                    vst1q_f32_x4(p, float32x4x4_t(u, v, w, z));
+                } else {
+                    add_mono_scalar(d, s, gain);
+                }
             }
         }
+        (tail, rest)
+    };
+    let (out, tail) = dst.as_chunks_mut::<2>();
+    let (input, rest) = src.as_chunks::<2>();
+    for (d, s) in out.iter_mut().zip(input) {
+        // SAFETY: paired chunks contain four contiguous floats; unaligned
+        // loads/stores are supported and SSE2 is enabled at compile time.
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         unsafe {
             use std::arch::x86_64::*;

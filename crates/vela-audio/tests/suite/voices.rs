@@ -130,16 +130,33 @@ fn virtual_pitch_ramps_match_rendered_phase_and_zero_budget_skips_samples() {
 
 #[test]
 fn native_downmix_matches_scalar_for_tail_extremes_and_bad_lanes() {
-    let src = [
-        [0.5, -0.75],
-        [0., 1.],
-        [f32::MAX; 2],
-        [f32::NAN, 1.],
-        [1., 2.],
-    ];
-    let mut actual = [[1.; 2]; 6];
-    let mut expected = actual;
-    simd::add_mono_scalar(&mut expected, &src, [2., -0.5]);
-    simd::add_mono(&mut actual, &src, [2., -0.5]);
-    assert_eq!(actual, expected);
+    let mut src: [Frame; 29] = std::array::from_fn(|i| [i as f32 * -0.125, 0.5]);
+    src[10] = [f32::MAX; 2];
+    src[17] = [f32::NAN, 1.];
+    for n in 0..=src.len() {
+        let mut actual = [[1.; 2]; 27];
+        let mut expected = actual;
+        simd::add_mono_scalar(&mut expected[1..], &src[..n], [2., -0.5]);
+        simd::add_mono(&mut actual[1..], &src[..n], [2., -0.5]);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn budget_finishes_bus_fade_before_virtualizing() {
+    let mut mix = Mixer::new(48000, 1);
+    mix.budget = Some(VoiceBudget::new(1));
+    mix.voices
+        .push(Voice::new(Clip::mono(48000, &[1.; 17])).repeat());
+    mix.render(&mut [[0.; 2]]);
+    mix.bus.gains[AudioBus::Effects as usize] = 0.;
+    let mut out = [[0.; 2]; 129];
+    for chunk in out[..128].chunks_mut(37) {
+        mix.render(chunk);
+    }
+    mix.render(&mut out[128..]);
+    assert_eq!(mix.budget.as_ref().map(|b| b.stats.virtualized), Some(1));
+    for (i, frame) in out.iter().enumerate() {
+        assert_eq!(*frame, [127_usize.saturating_sub(i) as f32 / 128.; 2]);
+    }
 }

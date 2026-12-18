@@ -152,6 +152,45 @@ pub mod native {
         sum[1] += extra[1];
         sum
     }
+    /// Keep long windows interleaved. Duplicate the coefficients instead
+    /// of deinterleaving two channels on every load. Fold the same pairs
+    /// as `dot`, including the odd group of four and scalar remainder.
+    #[inline]
+    pub fn dot_large(pairs: &[Frame], weights: &[f32]) -> Frame {
+        let n = pairs.len().min(weights.len());
+        let (input, tail) = pairs[..n].as_chunks::<8>();
+        let (gains, rest) = weights[..n].as_chunks::<8>();
+        // SAFETY: NEON is a compile-time requirement for this module. Each
+        // unaligned x4 load consumes 8 stereo frames, x2 consumes 8 gains.
+        // The optional half iteration checks both four-element prefixes.
+        let mut sum = unsafe {
+            let mut a = vdupq_n_f32(0.);
+            let mut b = a;
+            let mut c = a;
+            let mut d = a;
+            for (p, w) in input.iter().zip(gains) {
+                let x = vld1q_f32_x4(p.as_ptr().cast());
+                let g = vld1q_f32_x2(w.as_ptr());
+                a = vfmaq_f32(a, x.0, vzip1q_f32(g.0, g.0));
+                b = vfmaq_f32(b, x.1, vzip2q_f32(g.0, g.0));
+                c = vfmaq_f32(c, x.2, vzip1q_f32(g.1, g.1));
+                d = vfmaq_f32(d, x.3, vzip2q_f32(g.1, g.1));
+            }
+            if let (Some(p), Some(w)) = (tail.first_chunk::<4>(), rest.first_chunk::<4>()) {
+                let x = vld1q_f32_x2(p.as_ptr().cast());
+                let g = vld1q_f32(w.as_ptr());
+                a = vfmaq_f32(a, x.0, vzip1q_f32(g, g));
+                b = vfmaq_f32(b, x.1, vzip2q_f32(g, g));
+            }
+            let fold = |v| vadd_f32(vget_low_f32(v), vget_high_f32(v));
+            let result = vadd_f32(fold(vaddq_f32(a, c)), fold(vaddq_f32(b, d)));
+            [vget_lane_f32::<0>(result), vget_lane_f32::<1>(result)]
+        };
+        let extra = dot_scalar(tail.as_chunks::<4>().1, rest.as_chunks::<4>().1);
+        sum[0] += extra[0];
+        sum[1] += extra[1];
+        sum
+    }
 }
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 pub mod native {
@@ -397,13 +436,9 @@ pub mod native {
     )
 )))]
 pub mod native {
-    pub use super::{add_scalar as add, dot_scalar as dot};
+    pub use super::{add_scalar as add, dot_scalar as dot, dot_scalar as dot_large};
 }
-#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
-pub use native::dot as dot_large;
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-pub use native::dot_large;
-pub use native::{add, dot};
+pub use native::{add, dot, dot_large};
 
 /// Downmix native-rate spatial clips before applying per-ear speaker gains.
 pub fn add_mono_scalar(dst: &mut [Frame], src: &[Frame], gain: Frame) {

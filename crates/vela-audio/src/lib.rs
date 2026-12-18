@@ -316,7 +316,7 @@ impl Voice {
         if self.emitter.is_some() {
             self.obstruction
                 .aim(bus.rate, self.transmission, self.previous.is_none());
-        } else {
+        } else if self.obstruction.rate != 0 {
             self.obstruction = Default::default();
         }
         if let Some(previous) = self.previous.replace((target, ticks)) {
@@ -357,13 +357,12 @@ impl Voice {
         #[cfg(not(feature = "occlusion"))]
         let obstructed = false;
         // Skip the resampler at native rate. Leave a final partial span
-        // to the filtered loop when it will need to drain an FIR tail.
-        if !obstructed
-            && !samples.is_empty()
+        // to the filtered loop when it will need to drain an effect tail.
+        if !samples.is_empty()
             && step == 1.
             && self.ramps.step_left == 0
             && self.cursor == self.cursor.trunc()
-            && (!binaural
+            && (!(binaural || obstructed)
                 || self.looping
                 || samples.len().saturating_sub(self.cursor as usize) > output.len())
         {
@@ -387,18 +386,30 @@ impl Voice {
                 let spatial = false;
                 let dst = &mut remaining[..n];
                 let src = &source[..n];
-                #[cfg(feature = "hrtf")]
-                let filter = self.binaural.as_mut().filter(|_| binaural);
-                #[cfg(feature = "hrtf")]
-                if let Some(f) = filter {
-                    f.tail = f.bank.taps - 1;
-                    for (d, &[l, r]) in dst.iter_mut().zip(src) {
-                        self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
-                        simd::add_frame(d, f.process(l.midpoint(r)), self.ramps.gain(target));
-                    }
-                }
-                if !binaural {
+                if !binaural && !obstructed {
                     self.ramps.mix_gain(dst, src, target, spatial);
+                } else {
+                    #[cfg(feature = "hrtf")]
+                    let mut filter = self.binaural.as_mut().filter(|_| binaural);
+                    #[cfg(feature = "hrtf")]
+                    if let Some(f) = &mut filter {
+                        f.tail = f.bank.taps - 1;
+                    }
+                    for (d, &[l, r]) in dst.iter_mut().zip(src) {
+                        let mono = l.midpoint(r);
+                        #[cfg(feature = "occlusion")]
+                        let mono = if self.obstruction.active() {
+                            self.obstruction.process(mono, true)
+                        } else {
+                            mono
+                        };
+                        #[cfg(feature = "hrtf")]
+                        let frame = filter.as_mut().map_or([mono; 2], |f| f.process(mono));
+                        #[cfg(not(feature = "hrtf"))]
+                        let frame = [mono; 2];
+                        self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+                        simd::add_frame(d, frame, self.ramps.gain(target));
+                    }
                 }
                 pos += n;
                 if pos == samples.len() {

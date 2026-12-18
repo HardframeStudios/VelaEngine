@@ -89,8 +89,9 @@ pub enum Prepared<'a> {
         sinc: &'a Sinc,
         step: f64,
         /// Consecutive, equally spaced phases for short repeating ratios.
-        kernels: &'a [f32],
-        taps: usize,
+        kernels: &'a Phases,
+        taps: u16,
+        count: u8,
     },
 }
 /// Forced during mixer construction, never from the audio callback.
@@ -176,11 +177,13 @@ impl Sinc {
             for (i, kernel) in kernels.chunks_exact_mut(taps).enumerate() {
                 self.wide.fill(kernel, step, i as f64 / count as f64);
             }
+            const { assert!(MAX_TAPS <= u16::MAX as usize) };
             return Prepared::Wide {
                 sinc: self,
                 step,
-                kernels,
-                taps,
+                kernels: scratch,
+                taps: taps as u16,
+                count: count as u8,
             };
         }
         let level = Self::cutoff_level(step);
@@ -223,15 +226,17 @@ impl Sinc {
                 step,
                 kernels,
                 taps,
+                count,
             } => {
-                if !kernels.is_empty() {
-                    let index = pos.fract() * (kernels.len() / taps) as f64;
+                if count != 0 {
+                    let index = pos.fract() * f64::from(count);
                     // A fractional seek can move the entire cycle off-grid.
                     // Never quantize such a delay to the cached phases.
                     if index.fract() == 0. {
+                        let taps = usize::from(taps);
                         let start = index as usize * taps;
                         return Self::apply_large(
-                            &kernels[start..start + taps],
+                            &kernels.as_flattened()[start..start + taps],
                             frames,
                             pos as usize,
                             wrap,

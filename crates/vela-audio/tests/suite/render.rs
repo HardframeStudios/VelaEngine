@@ -213,6 +213,20 @@ fn native_matches_scalar_on_unaligned_and_partial_blocks() {
     }
 }
 #[test]
+fn wide_dot_preserves_the_dynamic_reduction_at_every_tail() {
+    let frames: [_; 1160] = std::array::from_fn(|i| [(i as f32).sin(), (i as f32 * 0.7).cos()]);
+    let weights: [_; 1160] = std::array::from_fn(|i| (i as f32 * 0.035).cos());
+    for n in (0..17).chain(1143..1160) {
+        for (x, w) in [
+            (&frames[1..=n], &weights[..]),
+            (&frames[..], &weights[1..=n]),
+        ] {
+            assert_eq!(simd::dot_large(x, w), simd::dot(x, w));
+        }
+    }
+}
+
+#[test]
 fn prepared_filter_matches_dynamic_and_suppresses_aliases() {
     use vela_audio::resample::{PHASES, SHARED, Sinc, TAPS};
     let mut scratch = [[0.; TAPS]; PHASES + 1];

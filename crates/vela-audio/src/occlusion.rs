@@ -76,7 +76,7 @@ impl Obstruction {
             0.
         };
         let y = input * (1. - self.pole) + self.memory * self.pole;
-        self.memory = if y.is_finite() { y } else { 0. };
+        self.memory = if y.is_normal() { y } else { 0. };
         // At the slowest 600 Hz pole, 5 ms gives >160 dB of decay.
         // A hard bound also guarantees slot reclamation after pathological PCM.
         self.tail = if self.pole == 0. || self.memory == 0. {

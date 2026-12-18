@@ -18,6 +18,8 @@ fn stereo_room_is_continuous_decaying_and_allocation_free() -> Result<(), &'stat
     assert_eq!(impulse[0], [1., -1.]);
     assert!(impulse[1..room.paths[0]].iter().all(|&x| x == [0.; 2]));
     assert!(impulse[room.paths[0]][0] > 0.1);
+    assert_eq!(impulse[room.paths[0]][1], 0.);
+    assert!(impulse[room.paths[0] + room.ear_delay][1] > 0.05);
     let energy = |samples: &[[f32; 2]]| samples.as_flattened().iter().map(|x| x * x).sum::<f32>();
     let diffuse = &impulse[2400..12000];
     let initial = energy(diffuse);
@@ -27,6 +29,9 @@ fn stereo_room_is_continuous_decaying_and_allocation_free() -> Result<(), &'stat
     assert!(2. * cross.abs() < 0.2 * initial);
     room.reset();
     assert_eq!(room.wet([f32::MAX, f32::NAN]), [0.; 2]);
+    let mut bad = [[f32::NAN, f32::INFINITY]];
+    room.process(&mut bad);
+    assert_eq!(bad, [[0.; 2]]);
     assert!((0..4800).all(|_| room.wet([0.; 2]) == [0.; 2]));
     Ok(())
 }

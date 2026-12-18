@@ -66,6 +66,8 @@ pub struct Reverb {
     pub ramps: Ramps,
     pub reflections: Box<[Frame]>,
     pub paths: [usize; 4],
+    /// Interaural delay of the far ear for lateral reflections.
+    pub ear_delay: usize,
     pub head: usize,
     pub diffusers: [Delay; 4],
     pub lines: [Delay; 8],
@@ -130,6 +132,7 @@ impl Reverb {
             previous: None,
             ramps: Ramps::default(),
             reflections: vec![[0.; 2]; paths[3] + 1].into_boxed_slice(),
+            ear_delay: (rate as f32 * 0.00039).round() as usize,
             paths,
             head: 0,
             diffusers,
@@ -175,21 +178,26 @@ impl Reverb {
         let input = input.map(|v| if v.abs() <= 1e18 { v } else { 0. });
         self.reflections[self.head] = input;
         let len = self.reflections.len();
-        let [a, b, c, d] = self.paths.map(|delay| {
+        let tap = |delay| {
             let i = if self.head >= delay {
                 self.head
             } else {
                 self.head + len
             };
             self.reflections[i - delay]
-        });
+        };
+        let [a, b, c, d] = self.paths.map(tap);
+        // Keep head width independent of room size. Even at the smallest
+        // size these two contralateral taps fit before the final reflection.
+        let far_left = tap(self.paths[1] + self.ear_delay)[1];
+        let far_right = tap(self.paths[0] + self.ear_delay)[0];
         self.head += 1;
         if self.head == len {
             self.head = 0;
         }
         let early = [
-            0.7 * a[0] + 0.45 * b[1] - 0.32 * c[0] + 0.21 * d[1],
-            0.7 * b[1] + 0.45 * a[0] + 0.32 * d[1] - 0.21 * c[0],
+            0.7 * a[0] + 0.45 * far_left - 0.32 * c[0] + 0.21 * d[1],
+            0.7 * b[1] + 0.45 * far_right + 0.32 * d[1] - 0.21 * c[0],
         ];
         let [l1, r1, l2, r2] = &mut self.diffusers;
         let l = 0.5 * l2.diffuse(l1.diffuse(input[0], 0.67), -0.58);
@@ -223,6 +231,7 @@ impl Reverb {
     /// In-place insert. Preserve dry headroom; limit at the final device sink.
     pub fn process(&mut self, block: &mut [Frame]) {
         for frame in block {
+            *frame = frame.map(|x| if x.is_finite() { x } else { 0. });
             let wet = self.wet(*frame);
             simd::add_frame(frame, wet, [1.; 2]);
         }

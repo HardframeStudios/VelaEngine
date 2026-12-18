@@ -1,0 +1,46 @@
+{
+  "audio": [
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 4967,
+      "p95_ns": 5011
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 90727,
+      "p95_ns": 92388
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 54500,
+      "p95_ns": 55197
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 36082,
+      "p95_ns": 36514
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 9228,
+      "p95_ns": 17572
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 13483,
+      "p95_ns": 26800
+    }
+  ],
+  "block": 256,
+  "commit": "8dd03bb889ff9852a42efdf6e464cb7c983b58aa7e28f14d15e5520d627ac8a5",
+  "cpu": "Intel(R) Core(TM) i9-14900K",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

@@ -1,6 +1,9 @@
 use super::*;
 use font8x8::legacy::BASIC_LEGACY;
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Write},
+    sync::{Mutex, PoisonError},
+};
 pub const MINT: u32 = 0x55fade;
 pub const GOLD: u32 = 0xffbe65;
 pub const WHITE: u32 = 0xe0eef7;
@@ -266,6 +269,53 @@ pub fn power_arrows(data: &mut [u32], lab: &Lab, tick: usize) {
         }
     }
 }
+/// Row bands of the pressure field painted in parallel.
+pub const BANDS: usize = 16;
+/// Paint display row `y` of the pressure field and its walls into `pixels`.
+pub fn field_row(
+    (solid, walls): (&[Option<f32>], &Walls),
+    field: &[f32],
+    hover: Option<[usize; 2]>,
+    y: usize,
+    pixels: &mut [u32],
+) {
+    let fy = (y % SCALE) as f32 / SCALE as f32;
+    let sy = y / SCALE;
+    for (x, pixel) in pixels.iter_mut().enumerate() {
+        let sx = x / SCALE;
+        let i = sy * W + sx;
+        *pixel = if solid[i].is_some() {
+            let [gx, gy] = maze::grid([sx, sy]);
+            let id = walls.panels[gy][gx];
+            let tint = walls.palette[id].color;
+            let pattern = match id {
+                1 => y % 8 == 0 || (x + (y / 8 % 2) * 9) % 18 == 0,
+                2 => (x + y) % 16 < 3,
+                3 => (y + x / 8) % 5 == 0,
+                4 => x % 8 < 3,
+                5 => (x ^ y) % 4 == 0,
+                _ => (x + y) % 10 < 2,
+            };
+            if hover == Some([gx, gy]) {
+                WHITE
+            } else if pattern {
+                tint
+            } else {
+                (tint & 0xfefefe) >> 1
+            }
+        } else {
+            let fx = (x % SCALE) as f32 / SCALE as f32;
+            let a = field[i] + (field[i + 1] - field[i]) * fx;
+            let b = field[i + W] + (field[i + W + 1] - field[i + W]) * fx;
+            let c = color(a + (b - a) * fy);
+            if (x % 100 == 0 || y % 100 == 0) && c < 0x303030 {
+                c + 0x081018
+            } else {
+                c
+            }
+        };
+    }
+}
 pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
     data.fill(0x080f1c);
     let hover = lab.pointer.and_then(|p| lab.panel_at(p));
@@ -343,45 +393,20 @@ pub fn draw(lab: &Lab, tick: usize, fps: f32, muted: bool, data: &mut [u32]) {
             lab.mixer.bus.rate as f32 * 0.001
         ),
     );
-    for y in 0..H * SCALE {
-        let row = (TOP + y) * SIZE[0] + LEFT;
-        let fy = (y % SCALE) as f32 / SCALE as f32;
-        let sy = y / SCALE;
-        for (x, pixel) in data[row..row + W * SCALE].iter_mut().enumerate() {
-            let sx = x / SCALE;
-            let i = sy * W + sx;
-            *pixel = if lab.room.walls[i].is_some() {
-                let [gx, gy] = maze::grid([sx, sy]);
-                let id = lab.walls.panels[gy][gx];
-                let tint = lab.walls.palette[id].color;
-                let pattern = match id {
-                    1 => y % 8 == 0 || (x + (y / 8 % 2) * 9) % 18 == 0,
-                    2 => (x + y) % 16 < 3,
-                    3 => (y + x / 8) % 5 == 0,
-                    4 => x % 8 < 3,
-                    5 => (x ^ y) % 4 == 0,
-                    _ => (x + y) % 10 < 2,
-                };
-                if hover == Some([gx, gy]) {
-                    WHITE
-                } else if pattern {
-                    tint
-                } else {
-                    (tint & 0xfefefe) >> 1
-                }
-            } else {
-                let fx = (x % SCALE) as f32 / SCALE as f32;
-                let a = field[i] + (field[i + 1] - field[i]) * fx;
-                let b = field[i + W] + (field[i + W + 1] - field[i + W]) * fx;
-                let c = color(a + (b - a) * fy);
-                if (x % 100 == 0 || y % 100 == 0) && c < 0x303030 {
-                    c + 0x081018
-                } else {
-                    c
-                }
-            };
+    // The field is 660,000 bilinear fourth-root pixels, most of a frame on one thread.
+    // Bands of rows are independent, so the worker pool paints them side by side.
+    let rows = &mut data.as_chunks_mut::<{ SIZE[0] }>().0[TOP..TOP + H * SCALE];
+    let span = rows.len().div_ceil(BANDS);
+    let mut bands = rows.chunks_mut(span);
+    let bands: [Mutex<&mut [[u32; SIZE[0]]]>; BANDS] =
+        std::array::from_fn(|_| Mutex::new(bands.next().unwrap_or_default()));
+    let scene = (lab.room.walls.as_slice(), &lab.walls);
+    vela::workers::parallel_for(BANDS, vela::workers::cpu_count(), |band| {
+        let mut rows = bands[band].lock().unwrap_or_else(PoisonError::into_inner);
+        for (y, row) in (band * span..).zip(rows.iter_mut()) {
+            field_row(scene, field, hover, y, &mut row[LEFT..LEFT + W * SCALE]);
         }
-    }
+    });
     gates(data, lab.gates);
     if lab.show_flow {
         power_arrows(data, lab, tick);

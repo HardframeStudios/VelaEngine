@@ -10,6 +10,7 @@
 //! --walls mixed|classic|<material>, --sealed and --no-absorption work live too.
 //! --music file.ogg streams a soundtrack with the matching audio-* codec.
 //! --benchmark --save measures the renderer and finite-difference solver.
+//! The window redraws uncapped; --vsync paces it to the display.
 pub mod bench;
 pub mod flow;
 pub mod materials;
@@ -203,7 +204,7 @@ fn main() -> Result<()> {
         (false, false, None, 950usize, None, None);
     let mut gates = [false; 3];
     let mut walls = Walls::default();
-    let mut sealed = false;
+    let (mut sealed, mut vsync) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--benchmark" => benchmark = true,
@@ -247,6 +248,7 @@ fn main() -> Result<()> {
                 };
             }
             "--save" => save = true,
+            "--vsync" => vsync = true,
             "--output" => output = Some(args.next().context("expected PPM path")?),
             "--music" => music = Some(args.next().context("expected music path")?),
             "--tick" => tick = args.next().context("expected tick")?.parse()?,
@@ -286,5 +288,5 @@ fn main() -> Result<()> {
         return Ok(());
     }
     ensure!(frames != Some(0), "expected positive frame count");
-    window::run(music, frames, gates, walls)
+    window::run(music, frames, vsync, gates, walls)
 }

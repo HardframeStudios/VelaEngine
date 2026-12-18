@@ -126,6 +126,8 @@ pub struct Host {
     pub frames: Option<u64>,
     pub count: u64,
     pub error: Option<anyhow::Error>,
+    pub vsync: bool,
+    pub pacer: vela::pacing::FramePacer,
 }
 impl Host {
     pub fn open(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -148,6 +150,7 @@ impl Host {
         Ok(())
     }
     pub fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        self.pacer.window_event(&event);
         let Some(win) = &self.window else {
             return Ok(());
         };
@@ -208,92 +211,103 @@ impl Host {
                     _ => {}
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.lab.flush_playback();
-                let dt = self
-                    .clock
-                    .elapsed()
-                    .max(Duration::from_micros(1))
-                    .as_secs_f32();
-                self.clock = Instant::now();
-                let req = self.inspector.recorder.pending();
-                let mut step = false;
-                if let Some(request) = &req
-                    && let Command::Control(action) = &request.command
-                {
-                    self.inspector.set_paused(!matches!(action, Action::Resume));
-                    step = matches!(action, Action::Step);
-                }
-                if step {
-                    self.phase += STRIDE as f32;
-                } else if !self.inspector.paused {
-                    self.phase += dt.min(0.1) * 300.;
-                }
-                if self.phase >= STEPS as f32 {
-                    self.phase = 0.;
-                    self.lab.play();
-                }
-                let tick = self.phase as usize;
-                let image = &mut self.image;
-                view::draw(&self.lab, tick, dt.recip(), self.lab.tx.is_none(), image);
-                let surface = self.surface.as_mut().context("surface")?;
-                surface
-                    .resize(
-                        NonZeroU32::new(size.width).context("width")?,
-                        NonZeroU32::new(size.height).context("height")?,
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let mut buffer = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-                if [w, h] == SIZE {
-                    buffer.copy_from_slice(image);
-                } else {
-                    for (y, row) in buffer.chunks_exact_mut(w).enumerate() {
-                        for (x, c) in row.iter_mut().enumerate() {
-                            *c = image[y * SIZE[1] / h * SIZE[0] + x * SIZE[0] / w];
-                        }
-                    }
-                }
-                win.pre_present_notify();
-                buffer.present().map_err(|e| anyhow::anyhow!("{e}"))?;
-                self.count += 1;
-                if self.count % 6 == 1 || req.is_some() {
-                    let mut frame = Frame::default();
-                    frame.sample.frame = self.count;
-                    frame.sample.wall_ms = f64::from(dt) * 1000.;
-                    frame
-                        .metric("Acoustic time (ms)", tick as f32 * self.lab.room.dt * 1000.)
-                        .metric("Solve (ms)", self.lab.elapsed_ms)
-                        .metric(
-                            "Gates open",
-                            self.lab.gates.iter().filter(|&&g| g).count() as u32,
-                        )
-                        .metric("Probe peak", self.lab.peak)
-                        .metric("Panel links", self.lab.room.panels.len() as u32)
-                        .metric("Pulse (Hz)", u32::from(self.lab.walls.hz))
-                        .metric("Transmission", self.lab.walls.transmit)
-                        .metric("Absorption", self.lab.walls.absorb)
-                        .metric("Challenge solved", self.lab.solved())
-                        .metric("Binaural", self.lab.dry);
-                    let seq = self
-                        .inspector
-                        .recorder
-                        .publish(frame, self.inspector.paused);
-                    if let Some(r) = req {
-                        let _ = r.reply.send(match r.command {
-                            Command::Control(_) => {
-                                Ok(json!({"capture":seq,"paused":self.inspector.paused}))
-                            }
-                            Command::Edit(_) => Err(anyhow::anyhow!("no scene nodes")),
-                        });
-                    }
-                }
-                if self.frames == Some(self.count) {
-                    events.exit();
-                } else {
-                    win.request_redraw();
+            WindowEvent::RedrawRequested => self.frame(events)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Step the playhead, paint the field and present it.
+    pub fn frame(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some(win) = self.window.clone() else {
+            return Ok(());
+        };
+        let size = win.inner_size();
+        let (w, h) = (size.width as usize, size.height as usize);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.lab.flush_playback();
+        let dt = self
+            .clock
+            .elapsed()
+            .max(Duration::from_micros(1))
+            .as_secs_f32();
+        self.clock = Instant::now();
+        let req = self.inspector.recorder.pending();
+        let mut step = false;
+        if let Some(request) = &req
+            && let Command::Control(action) = &request.command
+        {
+            self.inspector.set_paused(!matches!(action, Action::Resume));
+            step = matches!(action, Action::Step);
+        }
+        if step {
+            self.phase += STRIDE as f32;
+        } else if !self.inspector.paused {
+            self.phase += dt.min(0.1) * 300.;
+        }
+        if self.phase >= STEPS as f32 {
+            self.phase = 0.;
+            self.lab.play();
+        }
+        let tick = self.phase as usize;
+        let image = &mut self.image;
+        view::draw(&self.lab, tick, dt.recip(), self.lab.tx.is_none(), image);
+        let surface = self.surface.as_mut().context("surface")?;
+        surface
+            .resize(
+                NonZeroU32::new(size.width).context("width")?,
+                NonZeroU32::new(size.height).context("height")?,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut buffer = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if [w, h] == SIZE {
+            buffer.copy_from_slice(image);
+        } else {
+            for (y, row) in buffer.chunks_exact_mut(w).enumerate() {
+                for (x, c) in row.iter_mut().enumerate() {
+                    *c = image[y * SIZE[1] / h * SIZE[0] + x * SIZE[0] / w];
                 }
             }
-            _ => {}
+        }
+        win.pre_present_notify();
+        buffer.present().map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.count += 1;
+        if self.count % 6 == 1 || req.is_some() {
+            let mut frame = Frame::default();
+            frame.sample.frame = self.count;
+            frame.sample.wall_ms = f64::from(dt) * 1000.;
+            frame
+                .metric("Acoustic time (ms)", tick as f32 * self.lab.room.dt * 1000.)
+                .metric("Solve (ms)", self.lab.elapsed_ms)
+                .metric(
+                    "Gates open",
+                    self.lab.gates.iter().filter(|&&g| g).count() as u32,
+                )
+                .metric("Probe peak", self.lab.peak)
+                .metric("Panel links", self.lab.room.panels.len() as u32)
+                .metric("Pulse (Hz)", u32::from(self.lab.walls.hz))
+                .metric("Transmission", self.lab.walls.transmit)
+                .metric("Absorption", self.lab.walls.absorb)
+                .metric("Challenge solved", self.lab.solved())
+                .metric("Binaural", self.lab.dry);
+            let seq = self
+                .inspector
+                .recorder
+                .publish(frame, self.inspector.paused);
+            if let Some(r) = req {
+                let _ = r.reply.send(match r.command {
+                    Command::Control(_) => {
+                        Ok(json!({"capture":seq,"paused":self.inspector.paused}))
+                    }
+                    Command::Edit(_) => Err(anyhow::anyhow!("no scene nodes")),
+                });
+            }
+        }
+        if self.frames == Some(self.count) {
+            events.exit();
+        } else {
+            self.pacer.presented(&win, self.vsync);
         }
         Ok(())
     }
@@ -311,10 +325,21 @@ impl ApplicationHandler for Host {
             events.exit();
         }
     }
+    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.window.is_some()
+            && self.pacer.about_to_wait(events, self.vsync)
+            && let Err(e) = self.frame(events)
+        {
+            self.error = Some(e);
+            events.exit();
+        }
+    }
 }
 pub fn run(
     music: Option<String>,
     frames: Option<u64>,
+    vsync: bool,
     gates: [bool; 3],
     walls: Walls,
 ) -> Result<()> {
@@ -341,6 +366,8 @@ pub fn run(
         frames,
         count: 0,
         error: None,
+        vsync,
+        pacer: vela::pacing::FramePacer::new(),
     };
     EventLoop::new()?.run_app(&mut host)?;
     host.error.map_or(Ok(()), Err)

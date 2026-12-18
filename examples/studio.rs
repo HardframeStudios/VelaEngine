@@ -1,4 +1,4 @@
-//! cargo run --release --example studio --features ui-charts
+//! cargo run --release --example studio
 //! Tab / Shift-Tab or up/down to focus; Space / Enter activates. Left/right,
 //! Home and End adjust a slider or move the caret. Drag, type, or click.
 //! `--output /tmp/studio.ppm`, `--compact`, `--day`, `--benchmark --save`.

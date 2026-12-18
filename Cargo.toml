@@ -24,7 +24,7 @@ test = false
 [features]
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
-    "devtools", "input", "events", "navigation", "ui",
+    "devtools", "input", "events", "navigation", "ui-charts",
     "lighting", "taa", "optics", "example-sound",
 ]
 software = ["vela-lighting?/software"]

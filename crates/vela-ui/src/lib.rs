@@ -5,7 +5,7 @@
 //! Enable `kit` (engine: `ui-kit`) for `kit::Surface` and composable function
 //! components, forms, responsive layout, theming and custom drawing. Add
 //! `charts` (engine: `ui-charts`) for `bars`, `waveform` and `sparkline`.
-//! Run `cargo run --release --example studio --features ui-charts` for a live editor.
+//! Run `cargo run --release --example studio` for a live editor.
 //!
 //! ```
 //! use vela_ui::{Ui, UiInput, column, text, button};

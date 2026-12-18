@@ -72,6 +72,7 @@ pub struct Layout<M> {
 
 pub struct Tree<M> {
     pub nodes: Vec<Layout<M>>,
+    pub dialog: Option<usize>,
     pub labels: String,
     #[cfg(feature = "charts")]
     pub samples: Vec<f32>,
@@ -85,6 +86,7 @@ impl<M> Tree<M> {
     pub fn with_capacity(nodes: usize, bytes: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(nodes),
+            dialog: None,
             labels: String::with_capacity(bytes),
             #[cfg(feature = "charts")]
             samples: Vec::with_capacity(256),
@@ -92,12 +94,16 @@ impl<M> Tree<M> {
     }
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.dialog = None;
         self.labels.clear();
         #[cfg(feature = "charts")]
         self.samples.clear();
     }
     pub fn begin(&mut self, role: Role, label: &str, id: Option<M>, style: Style) -> usize {
         let index = self.nodes.len();
+        if role == Role::Dialog {
+            self.dialog = Some(index);
+        }
         let start = self.labels.len();
         self.labels.push_str(label);
         self.nodes.push(Layout {
@@ -128,10 +134,14 @@ impl<M> Tree<M> {
             let axis = usize::from(!matches!(node.role, Role::Row | Role::Tabs));
             let mut i = 0;
             while let Some(child) = children.get(i) {
-                if i != 0 {
-                    size[axis] += style.gap;
+                if node.role == Role::Layers {
+                    size[axis] = size[axis].max(child.size[axis]);
+                } else {
+                    if i != 0 {
+                        size[axis] += style.gap;
+                    }
+                    size[axis] += child.size[axis];
                 }
-                size[axis] += child.size[axis];
                 size[1 - axis] = size[1 - axis].max(child.size[1 - axis]);
                 node.weight += child.style.grow;
                 i = child.end - index - 1;
@@ -171,6 +181,21 @@ impl<M> Tree<M> {
         let [px, py] = style.padding;
         let mut pos = [x + px, y + py];
         let inner = [w - 2. * px, h - 2. * py];
+        if node.role == Role::Layers {
+            while i < end {
+                let child = &self.nodes[i];
+                let next = child.end;
+                let bounds = if child.role == Role::Dialog {
+                    let [cw, ch] = child.size;
+                    [x + (w - cw) * 0.5, y + (h - ch) * 0.5, cw, ch]
+                } else {
+                    [pos[0], pos[1], inner[0], inner[1]]
+                };
+                self.arrange(i, bounds, disabled, accent);
+                i = next;
+            }
+            return;
+        }
         let a = usize::from(!matches!(node.role, Role::Row | Role::Tabs));
         let b = 1 - a;
         let extra = if node.weight > 0. {

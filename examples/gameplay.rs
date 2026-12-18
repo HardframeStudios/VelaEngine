@@ -607,7 +607,7 @@ fn main() -> Result<()> {
             "direction_ns": direction_ns, "sensor_ns": sensor_ns,
             "targets": targets.len(), "scalar_ns": scalar_ns, "nearest_ns": nearest_ns,
             "route_ns": route_ns, "expanded": game.search.expanded, "frames": frames,
-            "wall_ms": wall_ms,
+            "wall_ms": wall_ms, "resolution": SIZE,
             "steer_ns": steer_ns, "moving_ns": moving_ns,
             "tap_ns_small": tap_ns_small, "tap_ns_large": tap_ns_large,
             "label_ns": [short_ns, long_ns, multiline_ns],

@@ -89,6 +89,75 @@ fn slider_replays_release_drag_and_keyboard_without_mutating_props() {
 }
 
 #[test]
+fn missed_release_does_not_mask_a_later_slider_tap() {
+    let mut s = Surface::default();
+    s.build(
+        [0., 0., 116., 100.],
+        column((button("ok", 0), slider(0., 1))),
+    );
+    let edges = [
+        Edge::Press(Some([8., 8.])),
+        Edge::Release(Some([250., 0.])),
+        Edge::Press(Some([8., 55.])),
+        Edge::Release(Some([58., 55.])),
+        Edge::Press(Some([8., 8.])),
+    ];
+    let event = s.update(UiInput {
+        transitions: &edges,
+        ..Default::default()
+    });
+    assert_eq!(event, Some(Event::Change(1, 0.5)));
+    assert_eq!(s.ui.capture, Some(0));
+}
+
+#[test]
+fn modal_is_centered_traps_input_and_restores_focus() {
+    let mut s = Surface::default();
+    let view = |open: bool| {
+        layers((
+            row((button("One", 1), button("Two", 2))),
+            open.then(|| dialog(3, row((button("No", 3), primary("Yes", 4))))),
+        ))
+    };
+    let bounds = [5., 15., 400., 200.];
+    s.build(bounds, view(false));
+    let nav = |navigate| UiInput {
+        navigate,
+        ..Default::default()
+    };
+    s.update(nav(1));
+    assert_eq!(s.ui.focus, Some(2));
+    s.ui.capture = Some(2);
+    s.build(bounds, view(true));
+    assert!(s.ui.capture.is_none());
+    assert_eq!(s.ui.buttons.len(), 2);
+    assert!(s.tree.nodes.iter().any(|n| n.role == Role::Dialog
+        && n.rect[0] + n.rect[2] * 0.5 == 200.
+        && n.rect[1] + n.rect[3] * 0.5 == 100.));
+    assert_eq!(
+        s.update(UiInput {
+            pointer: Some([10., 105.]),
+            pressed: true,
+            released: true,
+            ..Default::default()
+        }),
+        None
+    );
+    assert_eq!(s.ui.focus, Some(3));
+    s.update(nav(-1));
+    assert_eq!(s.ui.focus, Some(4));
+    assert_eq!(
+        s.update(Input {
+            command: Some(Command::Dismiss),
+            ..Default::default()
+        }),
+        Some(Event::Click(3))
+    );
+    s.build(bounds, view(false));
+    s.update(nav(0));
+    assert_eq!(s.ui.focus, Some(2));
+}
+#[test]
 fn groups_use_one_stop_skip_disabled_and_wrap() {
     let mut s = Surface::default();
     s.build(

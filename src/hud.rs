@@ -46,7 +46,7 @@ impl crate::ui::Painter for Hud {
             rect: [x * dx - 1., y * dy + 1., -w * dx, h * dy],
             color: paint.top,
             rows: [
-                fixed(paint.radius) | (fixed(paint.stroke) << 16),
+                fixed(paint.radius) | (fixed(paint.stroke).max(u32::from(paint.stroke > 0.)) << 16),
                 u32::from_le_bytes(paint.bottom),
             ],
         });

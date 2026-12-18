@@ -36,6 +36,7 @@ pub const ROOT_SWITCHES: &[Switch] = &[
     ("VELA_MATERIALS", false, None),
     ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),
     ("VELA_MORPHS", cfg!(feature = "morph-targets"), None),
+    ("VELA_PANELS", cfg!(feature = "ui-kit"), None),
 ];
 
 /// Switches of `crates/vela-lighting/build.rs`.

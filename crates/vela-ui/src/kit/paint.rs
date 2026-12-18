@@ -159,7 +159,7 @@ impl<M: Copy + Eq> Surface<M> {
         let t = self.palette;
         let style = node.style;
         let mut label = &self.tree.labels[node.label.clone()];
-        let interactive = !node.disabled && node.id.is_some();
+        let interactive = !node.disabled && node.id.is_some() && node.role != Dialog;
         let focused = interactive && node.id == self.ui.focus;
         let hover = interactive && node.id == self.ui.hover;
         let down = interactive && node.id == self.ui.capture;
@@ -187,7 +187,10 @@ impl<M: Copy + Eq> Surface<M> {
         };
         let mut center = false;
         match node.role {
-            Card => {
+            Card | Dialog => {
+                if node.role == Dialog {
+                    p.rect(self.tree.nodes[0].rect, [0, 0, 0, 155]);
+                }
                 p.panel([x, y + 4., w, h], Paint::solid(t.shadow, 18.));
                 bg(p, Paint::solid(t.card, 18.));
                 p.panel(node.rect, Paint::solid(t.line, 18.).outline(1.));
@@ -195,6 +198,7 @@ impl<M: Copy + Eq> Surface<M> {
             Button | Primary | Chip(_) | Badge | Keycap | Avatar | Tab(_) => {
                 center = true;
                 let fill = match node.role {
+                    Primary | Avatar if node.disabled => Paint::solid(t.raised, radius),
                     Primary | Avatar => {
                         ink = t.on_accent;
                         if node.role == Avatar {

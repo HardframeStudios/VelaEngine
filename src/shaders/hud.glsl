@@ -35,6 +35,12 @@ layout(location = 1) flat in vec4 v_rgba;
 layout(location = 2) flat in uvec2 v_rows;
 #ifdef VELA_PANELS
 layout(location = 3) flat in uint v_panel;
+// Evaluate the 8x8 mask without a texture. At fractional scales each screen
+// pixel can straddle a texel boundary on either axis.
+float maskAt(uvec2 p) {
+    uint bits = (p.y < 4u) ? v_rows.x : v_rows.y;
+    return float((bits >> ((p.y & 3u) * 8u + p.x)) & 1u);
+}
 #endif
 
 layout(location = 0) out vec4 o_color;
@@ -57,7 +63,20 @@ void main() {
         o_color.a *= clamp(0.5 - dist, 0.0, 1.0);
         return;
     }
-#endif
+    if (any(notEqual(v_rows, uvec2(0xffffffffu)))) {
+        vec2 span = clamp(pixel * 8.0, vec2(1e-6), vec2(1.0));
+        vec2 lo = max(v_uv * 8.0 - 0.5 * span, vec2(0.0));
+        uvec2 a = min(uvec2(lo), uvec2(7u));
+        uvec2 b = min(a + 1u, uvec2(7u));
+        vec2 wa = min((1.0 - fract(lo)) / span, vec2(1.0));
+        float top = mix(maskAt(uvec2(b.x, a.y)), maskAt(a), wa.x);
+        float bottom = mix(maskAt(b), maskAt(uvec2(a.x, b.y)), wa.x);
+        o_color = v_rgba;
+        o_color.a *= mix(bottom, top, wa.y);
+        return;
+    }
+    o_color = v_rgba;
+#else
     uvec2 px = min(uvec2(max(v_uv * 8.0, vec2(0.0))), uvec2(7u));
     uint bits = ((px.y >> 2u) != 0u) ? v_rows.y : v_rows.x;
     uint bit = (px.y & 3u) * 8u + px.x;
@@ -65,5 +84,6 @@ void main() {
         discard;
     }
     o_color = v_rgba;
+#endif
 }
 #endif

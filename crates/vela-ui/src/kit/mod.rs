@@ -2,6 +2,18 @@
 //! Pass props into ordinary functions, return `impl View<Message>`, and reduce
 //! the event after rendering. No hooks, global IDs, captured callbacks or boxed
 //! children. Use a unique, stable message per mounted control, including lists.
+//! With `vela::prelude::*` use `kit::row`, `kit::button`, etc. to distinguish
+//! these owned children from the basic borrowed-slice API.
+//!
+//! - Layout: `row`, `column`, `card`, `spacer`, `divider`, `layers`, `dialog`.
+//! - Typography and status: `heading`, `text`, `caption`, `badge`, `keycap`,
+//!   `avatar`, `meter`, `progress`.
+//! - Actions and choices: `button`, `primary`, `checkbox`, `switch`, `chip`,
+//!   `disclosure`, `swatch`, `tabs` + `tab`, `radio_group` + `radio`.
+//! - Input: `slider` emits a normalized `Change`; `field` emits `Edit` for
+//!   `Editor::apply`. Use `Input` to supply editing and keyboard commands.
+//! - Graphics: `canvas` with `Surface::paint_with`; `charts` adds `bars`,
+//!   `sparkline` and `waveform` over normalized samples.
 //!
 //! ```
 //! use vela_ui::{UiInput, kit::*};

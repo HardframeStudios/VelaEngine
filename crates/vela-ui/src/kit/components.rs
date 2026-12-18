@@ -17,6 +17,8 @@ pub enum Role {
     Tabs,
     RadioGroup,
     Card,
+    Layers,
+    Dialog,
     Text,
     Caption,
     Badge,
@@ -192,6 +194,19 @@ pub fn card<M, C>(children: C) -> Node<'static, M, C> {
     Node::new(Role::Card, "", None, children)
         .padding(20.)
         .gap(14.)
+}
+/// Paint back-to-front in one shared rectangle. The topmost hit wins.
+/// Dialogs are centered at their intrinsic size rather than stretched.
+pub fn layers<M, C>(children: C) -> Node<'static, M, C> {
+    Node::new(Role::Layers, "", None, children)
+}
+/// Put one conditional dialog last in `layers((page, open.then(...)))`.
+/// Only its children receive input. Put the safe action first, and handle
+/// `Event::Click(dismiss)` in the reducer to close it on `Command::Dismiss`.
+pub fn dialog<M, C>(dismiss: M, children: C) -> Node<'static, M, C> {
+    Node::new(Role::Dialog, "", Some(dismiss), children)
+        .padding(26.)
+        .gap(18.)
 }
 pub fn text<M>(label: &str) -> Node<'_, M> {
     Node::new(Role::Text, label, None, ())

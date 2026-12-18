@@ -685,9 +685,10 @@ pub fn render_markdown(root: &Value) -> String {
         );
     }
     if let Some(r) = root.get("gameplay") {
+        let (width, height) = resolution(r);
         let _ = writeln!(
             out,
-            "\n## Gameplay\n\nA* route ({} expanded): {} ns. Nearest of {} targets: {} ns SIMD, {} ns scalar.",
+            "\n## Gameplay ({width}x{height})\n\nA* route ({} expanded): {} ns. Nearest of {} targets: {} ns SIMD, {} ns scalar.",
             r["expanded"],
             opt_f(r.get("route_ns"), 2),
             r["targets"],

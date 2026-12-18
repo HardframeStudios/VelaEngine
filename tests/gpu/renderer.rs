@@ -1977,6 +1977,8 @@ fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> R
             Paint::gradient([255, 0, 0, 255], [0, 0, 255, 255], 8.),
         );
         hud.panel([20., 0., 16., 16.], Paint::solid([255; 4], 4.).outline(2.));
+        // One lit texel at scale 1.5 covers one pixel and half its neighbor.
+        hud.push([40., 0., 12., 12.], [255; 4], [1, 0]);
     }
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -2006,6 +2008,9 @@ fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> R
         assert!(rgb(8, 2)[0] > rgb(8, 2)[2] && rgb(8, 13)[0] < rgb(8, 13)[2]);
         assert_eq!(rgb(28, 8), [0; 3]);
         assert!(rgb(28, 1)[0] > 200);
+        assert!(rgb(40, 0)[0] > 245);
+        assert!((100..200).contains(&rgb(41, 0)[0]));
+        assert_eq!(rgb(42, 0), [0; 3]);
     }
     let rect_px = &hud_px[(24 * width as usize + 32) * 4..][..3];
     assert!(

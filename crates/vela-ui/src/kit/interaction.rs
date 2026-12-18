@@ -10,6 +10,8 @@ pub enum Command<'a> {
     Insert(&'a str),
     Backspace,
     Delete,
+    /// Escape or platform Back. Dispatch the active dialog's dismissal message.
+    Dismiss,
     /// Byte offset; snapped down to a character boundary.
     Place(usize),
 }
@@ -126,16 +128,25 @@ pub struct Surface<M> {
     pub palette: Palette,
     pub zoom: f32,
     pub origin: Point,
+    /// Active dismissal message and focus to restore on close.
+    pub dialog: Option<(M, Option<M>)>,
 }
 impl<M> Default for Surface<M> {
     fn default() -> Self {
+        Self::with_capacity(64, 16, 512)
+    }
+}
+impl<M> Surface<M> {
+    /// Preallocate for the largest expected frame, including the implicit root.
+    pub fn with_capacity(nodes: usize, controls: usize, label_bytes: usize) -> Self {
         Self {
-            ui: Ui::default(),
-            stops: Vec::with_capacity(16),
-            tree: Tree::default(),
+            ui: Ui::with_capacity(controls),
+            stops: Vec::with_capacity(controls),
+            tree: Tree::with_capacity(nodes, label_bytes),
             palette: Palette::default(),
             zoom: 1.,
             origin: [0.; 2],
+            dialog: None,
         }
     }
 }
@@ -160,9 +171,23 @@ impl<M: Copy + Eq> Surface<M> {
         }
         self.tree
             .arrange(0, [0., 0., w / self.zoom, h / self.zoom], false, None);
+        let scope = self.tree.dialog.and_then(|i| {
+            let node = &self.tree.nodes[i];
+            Some((node.id?, i + 1..node.end))
+        });
+        let dismiss = scope.as_ref().map(|(id, _)| *id);
+        if dismiss != self.dialog.map(|(id, _)| id) {
+            let restore = self.dialog.map_or(self.ui.focus, |(_, focus)| focus);
+            self.ui.capture = None;
+            self.ui.hover = None;
+            self.ui.focus = if dismiss.is_none() { restore } else { None };
+            self.dialog = dismiss.map(|id| (id, restore));
+        }
+        let active = scope.map_or(0..self.tree.nodes.len(), |(_, range)| range);
         let mut group_end = 0;
         let mut group_start = 0;
-        for (index, node) in self.tree.nodes.iter().enumerate() {
+        for index in active {
+            let node = &self.tree.nodes[index];
             if matches!(node.role, Role::Tabs | Role::RadioGroup) {
                 group_end = node.end;
                 group_start = self.ui.buttons.len();
@@ -196,10 +221,16 @@ impl<M: Copy + Eq> Surface<M> {
         self.tree
             .nodes
             .iter()
-            .find(|n| n.id == Some(id) && !n.disabled)
+            .find(|n| n.id == Some(id) && !n.disabled && n.role != Role::Dialog)
     }
     pub fn update<'a>(&mut self, input: impl Into<Input<'a>>) -> Option<Event<'a, M>> {
         let Input { mut ui, command } = input.into();
+        if command == Some(Command::Dismiss)
+            && let Some((dismiss, _)) = self.dialog
+        {
+            self.ui.capture = None;
+            return Some(Event::Click(dismiss));
+        }
         if self.ui.buttons.len() != self.stops.len() {
             let current = self
                 .ui
@@ -215,8 +246,16 @@ impl<M: Copy + Eq> Surface<M> {
             }
         }
         let mut release = None;
-        let click = self.ui.interact(ui, |id, point| {
-            if release.is_none() {
+        let click = self.ui.interact(ui, |id, point, inside| {
+            if release.is_none()
+                && point.is_some()
+                && (inside
+                    || self
+                        .tree
+                        .nodes
+                        .iter()
+                        .any(|n| n.id == Some(id) && matches!(n.role, Role::Slider { .. })))
+            {
                 release = Some((id, point));
             }
         });

@@ -235,11 +235,16 @@ pub struct Ui<M> {
 }
 impl<M> Default for Ui<M> {
     fn default() -> Self {
+        Self::with_capacity(8)
+    }
+}
+impl<M> Ui<M> {
+    pub fn with_capacity(controls: usize) -> Self {
         Self {
             focus: None,
             capture: None,
             hover: None,
-            buttons: Vec::with_capacity(8),
+            buttons: Vec::with_capacity(controls),
             theme: Theme::default(),
         }
     }
@@ -253,16 +258,17 @@ impl<M: Copy + Eq> Ui<M> {
                 self.buttons.push((id, r));
             }
         });
-        self.interact(input, |_, _| {})
+        self.interact(input, |_, _, _| {})
     }
 
-    /// Resolve input against `buttons` in paint order. Captured releases are
-    /// reported even outside their target, so a drag can commit its final value.
+    /// Resolve input against `buttons` in paint order. Report each captured
+    /// release through the first click with its position and hit status, so a
+    /// drag can commit outside its target. Later edges still update capture.
     #[inline]
     pub fn interact(
         &mut self,
         input: UiInput<'_>,
-        mut release: impl FnMut(M, Option<Point>),
+        mut release: impl FnMut(M, Option<Point>, bool),
     ) -> Option<M> {
         let hit = |point: Option<Point>| {
             let [px, py] = point?;
@@ -307,10 +313,11 @@ impl<M: Copy + Eq> Ui<M> {
             }
             PointerTransition::Release(point) => {
                 if let Some(id) = self.capture.take() {
-                    release(id, point);
                     released_capture = true;
-                    if activated.is_none() && edge_hit(point) == Some(id) {
-                        activated = Some(id);
+                    if activated.is_none() {
+                        let inside = edge_hit(point) == Some(id);
+                        release(id, point, inside);
+                        activated = inside.then_some(id);
                     }
                 }
             }

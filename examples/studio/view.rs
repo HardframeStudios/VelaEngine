@@ -22,6 +22,8 @@ pub enum Msg {
     Mist,
     Elevation,
     Reset,
+    Cancel,
+    Confirm,
     Details,
     Speed(usize),
     Grid,
@@ -41,6 +43,7 @@ pub struct Model {
     pub phase: f32,
     pub speed: usize,
     pub details: bool,
+    pub confirming: bool,
     pub wave: [f32; 96],
     pub readouts: [String; 4],
 }
@@ -62,6 +65,7 @@ impl Default for Model {
             phase: 0.,
             speed: 1,
             details: true,
+            confirming: false,
             wave: [0.; 96],
             readouts: std::array::from_fn(|_| String::with_capacity(48)),
         }
@@ -102,7 +106,15 @@ impl Model {
             Event::Click(Reflections) => self.reflections = !self.reflections,
             Event::Click(Grid) => self.grid = !self.grid,
             Event::Click(Details) => self.details = !self.details,
-            Event::Click(Reset) => self.reduce(Event::Click(Scene(self.scene))),
+            Event::Click(Reset) => self.confirming = true,
+            Event::Click(Cancel) => self.confirming = false,
+            Event::Click(Confirm) => {
+                self.confirming = false;
+                self.stars = true;
+                self.reflections = true;
+                self.grid = false;
+                self.reduce(Event::Click(Scene(self.scene)));
+            }
             Event::Change(Elevation, v) => self.elevation = v,
             Event::Change(Mist, v) => self.mist = v,
             Event::Edit(Name, command) => self.name.apply(command),
@@ -225,7 +237,7 @@ pub fn studio(m: &Model, compact: bool) -> impl View<Msg> + '_ {
                 .map(|(i, s)| tab(s, i == m.scene, Msg::Scene(i))),
         ))
     };
-    column((
+    let page = column((
         row((
             avatar("F").scale(2.),
             heading("FARLIGHT").scale(2.),
@@ -252,7 +264,27 @@ pub fn studio(m: &Model, compact: bool) -> impl View<Msg> + '_ {
         )),
     ))
     .padding(28.)
-    .gap(20.)
+    .gap(20.);
+    layers((
+        page,
+        m.confirming.then(|| {
+            dialog(
+                Msg::Cancel,
+                (
+                    row((badge("SCENE"), spacer(), keycap("ESC"))),
+                    heading("Reset atmosphere?").scale(2.),
+                    caption("Replace the name, colors and lighting\nwith the original preset."),
+                    divider(),
+                    row((
+                        button("Keep edits", Msg::Cancel),
+                        spacer(),
+                        primary("Reset", Msg::Confirm),
+                    )),
+                ),
+            )
+            .width(440.)
+        }),
+    ))
 }
 
 /// A tiny procedural landscape, entirely in the HUD's one instanced draw.
@@ -278,7 +310,7 @@ pub fn landscape(m: &Model, p: &mut impl Painter, [x, y, w, h]: Rect) {
     }
     let r = h.min(w) * 0.17;
     for i in (1..=4).rev() {
-        let d = r * (1. + i as f32 * 0.2);
+        let d = r + (cy - y - r).min(r * 0.8) * i as f32 * 0.25;
         p.panel(
             [cx - d, cy - d, 2. * d, 2. * d],
             Paint::solid([tone[0], tone[1], tone[2], 16], d),

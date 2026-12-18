@@ -127,6 +127,8 @@ pub mod prelude {
     #[cfg(feature = "time")]
     pub use crate::time::TimeScale;
     pub use crate::time::{FixedStep, FramePacing, Interpolation, SimulationTick};
+    #[cfg(feature = "ui-kit")]
+    pub use crate::ui::kit;
     #[cfg(feature = "ui")]
     pub use crate::ui::{Ui, UiInput, button, column, menu, row, text};
     #[cfg(feature = "audio-scene")]

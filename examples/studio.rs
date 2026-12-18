@@ -37,6 +37,7 @@ struct Options {
     output: Option<String>,
     vsync: bool,
     compact: bool,
+    dialog: bool,
     day: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,10 @@ impl Input {
                     return Ok(());
                 };
                 let command = match key {
+                    Escape if demo.model.confirming => {
+                        demo.command = Some(Command::Dismiss);
+                        None
+                    }
                     Escape => {
                         events.exit();
                         None
@@ -175,8 +180,10 @@ impl Chamber {
             .bind(Accept, KeyCode::Enter)
             .bind(Accept, KeyCode::Space)
             .bind(Tab, KeyCode::Tab);
+        let screen = Surface::with_capacity(96, 24, 512);
         let model = Model {
             day: opts.day,
+            confirming: opts.dialog,
             ..Model::default()
         };
         Ok(Self {
@@ -192,7 +199,7 @@ impl Chamber {
             actions,
             reverse: false,
             command: None,
-            screen: Surface::default(),
+            screen,
             model,
             frames: FrameTimes::default(),
             cpu: FrameTimes::default(),
@@ -285,6 +292,7 @@ fn main() -> Result<()> {
             "--save" => opts.save = true,
             "--vsync" => opts.vsync = true,
             "--day" => opts.day = true,
+            "--dialog" => opts.dialog = true,
             "--compact" => opts.compact = true,
             "--output" => opts.output = Some(args.next().context("output")?),
             "--frames" => opts.frames = Some(args.next().context("frames")?.parse()?),

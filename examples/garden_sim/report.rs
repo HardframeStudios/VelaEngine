@@ -690,6 +690,15 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
+    if let Some(ns) = root.pointer("/gameplay/label_ns") {
+        let _ = writeln!(
+            out,
+            "\nUI label measurement (median ns): {} short, {} 256-byte, {} multiline.",
+            opt_f(ns.get(0), 2),
+            opt_f(ns.get(1), 2),
+            opt_f(ns.get(2), 2)
+        );
+    }
     if let Some(r) = root.get("luna") {
         let (width, height) = resolution(r);
         let _ = writeln!(

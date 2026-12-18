@@ -557,6 +557,14 @@ fn main() -> Result<()> {
             actions.bind(id, Control::Key(id as u32));
         }
         let tap_ns_large = tap_ns::<16>(&mut actions);
+        let label_ns = |label: &str| {
+            median_ns(|| {
+                black_box(text::<()>(black_box(label)).size);
+            })
+        };
+        let short_ns = label_ns("Continue");
+        let long_ns = label_ns(&"Mission control ".repeat(16));
+        let multiline_ns = label_ns(&"Telemetry online\n".repeat(8));
         let mut offset_grid = NavGrid::new([32, 32], 0.75).context("offset grid")?;
         offset_grid.origin = Vec2::splat(-6.);
         let offset_cell_ns = median_ns(|| {
@@ -602,6 +610,7 @@ fn main() -> Result<()> {
             "wall_ms": wall_ms,
             "steer_ns": steer_ns, "moving_ns": moving_ns,
             "tap_ns_small": tap_ns_small, "tap_ns_large": tap_ns_large,
+            "label_ns": [short_ns, long_ns, multiline_ns],
         });
         println!("{payload}");
         if demo.opts.save {

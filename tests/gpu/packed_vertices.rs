@@ -1,5 +1,6 @@
 use crate::support;
 use vela::{
+    geometry::packed::{pack_normals, pack_positions, pack_uvs},
     gpu::wgpu::{self as w, util::DeviceExt},
     shader::{
         AttrFormat, ShaderContract, ShaderError, VertexAttrSpec, VertexStep, compile_glsl_str,
@@ -82,12 +83,27 @@ fn native_fetch_preserves_unsigned_positions_signed_normals_and_half_uvs() -> an
         return Ok(());
     };
     let (device, queue, _cache) = lease.open()?;
-    let module =
-        compile_glsl_str(SOURCE, &[], contract(16, &ATTRS))?.create_shader_module(&device, None);
+    let mut streams = ShaderContract::new("compact streams")
+        .vertex_entry("packed_vs")
+        .fragment_entry("packed_fs");
+    streams.vertex_buffers.reserve(ATTRS.len());
+    for mut attr in ATTRS {
+        attr.offset = 0;
+        let stride = wgpu_attr_format(attr.format).size();
+        streams = streams.vertex_stream(attr.location, stride, VertexStep::Vertex, &[attr]);
+    }
     let attrs = ATTRS.map(|a| w::VertexAttribute {
         format: wgpu_attr_format(a.format),
-        offset: a.offset,
+        offset: 0,
         shader_location: a.location,
+    });
+    let module = compile_glsl_str(SOURCE, &[], streams)?.create_shader_module(&device, None);
+    let layouts = attrs.each_ref().map(|a| {
+        Some(w::VertexBufferLayout {
+            array_stride: a.format.size(),
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: std::slice::from_ref(a),
+        })
     });
     let format = w::TextureFormat::Rgba8Unorm;
     let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -97,11 +113,7 @@ fn native_fetch_preserves_unsigned_positions_signed_normals_and_half_uvs() -> an
             module: &module,
             entry_point: Some("packed_vs"),
             compilation_options: Default::default(),
-            buffers: &[Some(w::VertexBufferLayout {
-                array_stride: 16,
-                step_mode: w::VertexStepMode::Vertex,
-                attributes: &attrs,
-            })],
+            buffers: &layouts,
         },
         primitive: Default::default(),
         depth_stencil: None,
@@ -116,12 +128,26 @@ fn native_fetch_preserves_unsigned_positions_signed_normals_and_half_uvs() -> an
         cache: None,
     });
     // Three corners of clip space, direction -X, UV (0.5, -0.25).
-    let vertices = [[0u16, 0], [65535, 0], [0, 65535]]
-        .map(|[x, y]| [x, y, 65535, 0, 0x0081, 0, 0x3800, 0xb400]);
-    let buffer = device.create_buffer_init(&w::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::cast_slice(&vertices),
-        usage: w::BufferUsages::VERTEX,
+    let mut p = [[0; 4]; 8];
+    let mut n = [[0; 4]; 8];
+    let mut t = [[0; 2]; 8];
+    let mut points = [[0., 0., 1.]; 8];
+    points[1][0] = 1.;
+    points[2][1] = 1.;
+    pack_positions(&mut p, &points, [0.; 3], [1.; 3])?;
+    pack_normals(&mut n, &[[-1., 0., 0.]; 8])?;
+    pack_uvs(&mut t, &[[0.5, -0.25]; 8])?;
+    let buffers = [
+        bytemuck::cast_slice(&p),
+        bytemuck::cast_slice(&n),
+        bytemuck::cast_slice(&t),
+    ]
+    .map(|contents| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage: w::BufferUsages::VERTEX,
+        })
     });
     let target = support::target(&device, format, [2, 2]);
     let view = target.create_view(&Default::default());
@@ -137,7 +163,9 @@ fn native_fetch_preserves_unsigned_positions_signed_normals_and_half_uvs() -> an
             ..Default::default()
         });
         pass.set_pipeline(&pipeline);
-        pass.set_vertex_buffer(0, buffer.slice(..));
+        for (slot, buffer) in buffers.iter().enumerate() {
+            pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+        }
         pass.draw(0..3, 0..1);
     }
     queue.submit([encoder.finish()]);

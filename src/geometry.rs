@@ -3,6 +3,9 @@
 use glam::{Affine3A, Vec3};
 use std::{fmt, sync::Arc};
 
+#[cfg(feature = "packed-vertices")]
+pub mod packed;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 #[cfg_attr(

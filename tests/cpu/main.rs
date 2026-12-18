@@ -14,6 +14,8 @@ pub mod devtools;
 pub mod gameplay;
 pub mod lighting;
 pub mod lighting_brdf;
+#[cfg(feature = "packed-vertices")]
+pub mod packed_vertices;
 pub mod regressions;
 #[path = "../shared/scene.rs"]
 pub mod scene;

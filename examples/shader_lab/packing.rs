@@ -2,13 +2,7 @@
 use std::{hint::black_box, time::Instant};
 use vela::cloud::f32_to_f16;
 
-#[cfg(all(
-    target_arch = "aarch64",
-    target_feature = "neon",
-    target_endian = "little"
-))]
-#[path = "packing_neon.rs"]
-pub mod neon;
+use vela::geometry::packed::{pack_normals, pack_positions, pack_uvs};
 
 pub const COUNT: usize = 256 * 1024;
 pub const MIN: [f32; 3] = [-12., -5., -3.];
@@ -22,16 +16,16 @@ pub struct Interleaved {
     pub uv: [u16; 2],
 }
 
-pub fn median_ms(mut pack: impl FnMut()) -> f64 {
+pub fn median_ms(mut pack: impl FnMut() -> anyhow::Result<()>) -> anyhow::Result<f64> {
     let mut times = [0.; 51];
-    pack();
+    pack()?;
     for sample in &mut times {
         let start = Instant::now();
-        pack();
+        pack()?;
         *sample = start.elapsed().as_secs_f64() * 1e3;
     }
     times.sort_by(f64::total_cmp);
-    times[times.len() / 2]
+    Ok(times[times.len() / 2])
 }
 
 pub fn benchmark() -> anyhow::Result<vela::devtools::Value> {
@@ -72,19 +66,15 @@ pub fn benchmark() -> anyhow::Result<vela::devtools::Value> {
             };
         }
         black_box(&vertices);
-    });
+        Ok(())
+    })?;
     let streams = median_ms(|| {
-        for (dst, &v) in p.iter_mut().zip(&positions) {
-            *dst = position(v);
-        }
-        for (dst, &v) in n.iter_mut().zip(&normals) {
-            *dst = normal(v);
-        }
-        for (dst, &v) in t.iter_mut().zip(&uvs) {
-            *dst = v.map(f32_to_f16);
-        }
+        pack_positions(&mut p, &positions, MIN, EXTENT)?;
+        pack_normals(&mut n, &normals)?;
+        pack_uvs(&mut t, &uvs)?;
         black_box((&p, &n, &t));
-    });
+        Ok(())
+    })?;
     for (i, v) in vertices.iter().enumerate() {
         anyhow::ensure!(
             (p[i], n[i], t[i]) == (v.position, v.normal, v.uv),
@@ -92,22 +82,9 @@ pub fn benchmark() -> anyhow::Result<vela::devtools::Value> {
         );
     }
     println!(
-        "   {COUNT} vertices CPU p50: interleaved {interleaved:.4} ms, streams {streams:.4} ms"
+        "   {COUNT} vertices CPU p50: scalar interleaved {interleaved:.4} ms, packed streams {streams:.4} ms"
     );
-    let result = vela::devtools::json!({"count": COUNT, "interleaved_ms": interleaved, "streams_ms": streams});
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))]
-    let result = {
-        // SAFETY: the target_feature gate above guarantees NEON support.
-        let [a, b] = unsafe { neon::compare(&positions, &normals, &uvs, &vertices)? };
-        println!("   {COUNT} vertices NEON p50: interleaved {a:.4} ms, streams {b:.4} ms");
-        let mut data = result;
-        data["neon_interleaved_ms"] = vela::devtools::json!(a);
-        data["neon_streams_ms"] = vela::devtools::json!(b);
-        data
-    };
-    Ok(result)
+    Ok(vela::devtools::json!({
+        "count": COUNT, "scalar_interleaved_ms": interleaved, "packed_streams_ms": streams
+    }))
 }

@@ -623,19 +623,11 @@ pub fn render_markdown(root: &Value) -> String {
         if let Some(packing) = section.get("packing") {
             let _ = writeln!(
                 out,
-                "\nCPU packing ({} vertices, p50): interleaved {} ms, streams {} ms.",
+                "\nCPU packing ({} vertices, p50): scalar interleaved {} ms, packed streams {} ms.",
                 packing["count"],
-                opt_f(packing.get("interleaved_ms"), 4),
-                opt_f(packing.get("streams_ms"), 4)
+                opt_f(packing.get("scalar_interleaved_ms"), 4),
+                opt_f(packing.get("packed_streams_ms"), 4)
             );
-            if let Some(a) = packing.get("neon_interleaved_ms") {
-                let _ = writeln!(
-                    out,
-                    "\nNEON packing (p50): interleaved {} ms, streams {} ms.",
-                    opt_f(Some(a), 4),
-                    opt_f(packing.get("neon_streams_ms"), 4)
-                );
-            }
         }
     }
     for (key, label) in [

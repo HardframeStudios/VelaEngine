@@ -2,6 +2,14 @@
 use std::{hint::black_box, time::Instant};
 use vela::cloud::f32_to_f16;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[path = "packing_neon.rs"]
+pub mod neon;
+
 pub const COUNT: usize = 256 * 1024;
 pub const MIN: [f32; 3] = [-12., -5., -3.];
 pub const EXTENT: [f32; 3] = [24., 10., 6.];
@@ -86,7 +94,20 @@ pub fn benchmark() -> anyhow::Result<vela::devtools::Value> {
     println!(
         "   {COUNT} vertices CPU p50: interleaved {interleaved:.4} ms, streams {streams:.4} ms"
     );
-    Ok(
-        vela::devtools::json!({"count": COUNT, "interleaved_ms": interleaved, "streams_ms": streams}),
-    )
+    let result = vela::devtools::json!({"count": COUNT, "interleaved_ms": interleaved, "streams_ms": streams});
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    let result = {
+        // SAFETY: the target_feature gate above guarantees NEON support.
+        let [a, b] = unsafe { neon::compare(&positions, &normals, &uvs, &vertices)? };
+        println!("   {COUNT} vertices NEON p50: interleaved {a:.4} ms, streams {b:.4} ms");
+        let mut data = result;
+        data["neon_interleaved_ms"] = vela::devtools::json!(a);
+        data["neon_streams_ms"] = vela::devtools::json!(b);
+        data
+    };
+    Ok(result)
 }

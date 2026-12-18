@@ -628,6 +628,14 @@ pub fn render_markdown(root: &Value) -> String {
                 opt_f(packing.get("interleaved_ms"), 4),
                 opt_f(packing.get("streams_ms"), 4)
             );
+            if let Some(a) = packing.get("neon_interleaved_ms") {
+                let _ = writeln!(
+                    out,
+                    "\nNEON packing (p50): interleaved {} ms, streams {} ms.",
+                    opt_f(Some(a), 4),
+                    opt_f(packing.get("neon_streams_ms"), 4)
+                );
+            }
         }
     }
     for (key, label) in [

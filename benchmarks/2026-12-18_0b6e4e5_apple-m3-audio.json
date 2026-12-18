@@ -1,0 +1,106 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 43333,
+      "p95_ns": 43583
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 39459,
+      "p95_ns": 45292
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 10625,
+      "p95_ns": 11334
+    },
+    {
+      "count": 256,
+      "name": "spatial, 16 winners",
+      "p50_ns": 11459,
+      "p95_ns": 12084
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 3959,
+      "p95_ns": 4084
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 75000,
+      "p95_ns": 83500
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 51167,
+      "p95_ns": 53250
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 37750,
+      "p95_ns": 38417
+    },
+    {
+      "count": 1,
+      "name": "5:2 decimation",
+      "p50_ns": 58375,
+      "p95_ns": 68083
+    },
+    {
+      "count": 1,
+      "name": "fractional unity",
+      "p50_ns": 7709,
+      "p95_ns": 7833
+    },
+    {
+      "count": 1,
+      "name": "96 to 44.1 kHz",
+      "p50_ns": 52833,
+      "p95_ns": 66542
+    },
+    {
+      "count": 8,
+      "name": "moving speakers",
+      "p50_ns": 9083,
+      "p95_ns": 9125
+    },
+    {
+      "count": 8,
+      "name": "moving hrtf",
+      "p50_ns": 83875,
+      "p95_ns": 88042
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 13333,
+      "p95_ns": 13625
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 15542,
+      "p95_ns": 15917
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 775167,
+      "p95_ns": 1315792
+    }
+  ],
+  "block": 256,
+  "commit": "0b6e4e519416b87cfccdf9bbaaabf571585c20f9920368a260423cecc7822fb7",
+  "cpu": "Apple M3",
+  "date": "2026-12-18",
+  "rate": 48000,
+  "runs": 301
+}

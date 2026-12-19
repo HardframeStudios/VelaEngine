@@ -14,16 +14,16 @@ pub use crate::shader_contracts::{
     instance_scatter_contract, scene_contract,
 };
 pub use vela_shader::{
-    AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, MaterialContext,
-    NodeMaterial, OverrideSpec, SampleKind, SamplerKind, ScalarKind, ShaderContract, ShaderError,
-    Stage, StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexAttrSpec,
-    VertexContext, VertexStep, VertexStreamSpec, contract, error, material, tsl, tsl_ctrl, tsl_ops,
-    tsl_wgsl,
+    AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, LIGHTING_GLSL, LOD_GLSL,
+    MATERIAL_MAPS_GLSL, MaterialContext, NodeMaterial, OverrideSpec, SampleKind, SamplerKind,
+    ScalarKind, ShaderContract, ShaderError, Stage, StageMask, StorageFormat, StorageTextureAccess,
+    TextureDim, VertexAttrSpec, VertexContext, VertexStep, VertexStreamSpec, contract, error,
+    material, tsl, tsl_ctrl, tsl_ops, tsl_wgsl,
 };
 #[cfg(feature = "glsl")]
 pub use vela_shader::{
     compile_glsl_file, compile_glsl_str, glsl, ir_atomic, ir_calls, ir_link, ir_remap,
-    preprocess_file, preprocess_str,
+    preprocess_file, preprocess_str, shared_include_dir,
 };
 
 /// Direct `wgpu` helpers bridging [`ShaderContract`] and [`CompiledShader`] with fast pipeline defaults.

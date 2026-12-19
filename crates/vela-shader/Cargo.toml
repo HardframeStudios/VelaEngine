@@ -1,9 +1,10 @@
 [package]
 name = "vela-shader"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
 description = "Vela GLSL and TSL shader compiler, common binding/layout contract, and WGSL emitter"
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.

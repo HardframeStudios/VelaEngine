@@ -734,10 +734,7 @@ fn glsl_and_tsl_common_contract_gpu_parity() -> TestResult {
     assert!(tsl_c.wgsl.contains("for (var ") && tsl_c.wgsl.contains("if ("));
     assert_clean_wgsl("parity_compute_tsl", &tsl_c.wgsl);
 
-    let lighting_inc = [(
-        "lighting.glsl",
-        include_str!("../../src/shaders/lighting.glsl"),
-    )];
+    let lighting_inc = [("lighting.glsl", shader::LIGHTING_GLSL)];
     let glsl_s = compile_glsl_str(ANIMATED_SCENE_GLSL, &lighting_inc, shader::scene_contract())?;
     let node_mat = NodeMaterial::standard()
         .position_node(|v| {

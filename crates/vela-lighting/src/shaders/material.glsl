@@ -1,5 +1,5 @@
 #ifdef VELA_MATERIALS
-#include "../../../../src/shaders/material_maps.glsl"
+#include "material_maps.glsl"
 
 #if defined(ENTRY_vertex) || defined(ENTRY_prepass_vs) || defined(ENTRY_depth_masked) || defined(ENTRY_vertex_virtual) || defined(ENTRY_prepass_vs_virtual) || defined(ENTRY_depth_virtual)
 layout(std430, set = 1, binding = 2) readonly buffer MapIds { uint map_ids[]; };

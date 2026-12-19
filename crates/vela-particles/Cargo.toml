@@ -1,8 +1,10 @@
 [package]
 name = "vela-particles"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+description = "Fixed-capacity GPU compute particle emitters for Vela"
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.
@@ -11,10 +13,10 @@ test = false
 [dependencies]
 wgpu = "30.0.2"
 bytemuck = "1.25.2"
-vela-shader = { path = "../vela-shader", default-features = false }
+vela-shader = { path = "../vela-shader", version = "0.1.0", default-features = false }
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", features = ["glsl"] }
+vela-shader = { path = "../vela-shader", version = "0.1.0", features = ["glsl"] }
 
 [lints]
 workspace = true

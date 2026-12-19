@@ -1,8 +1,10 @@
 [package]
 name = "vela-animation"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+description = "Shared skeletons, clips, pose mixing, skinning, morph targets and root motion for Vela"
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.
@@ -20,7 +22,7 @@ collision = ["dep:vela-physics"]
 archive = ["skinning", "morph-targets"]
 
 [dependencies]
-vela-physics = { path = "../vela-physics", optional = true, default-features = false }
+vela-physics = { path = "../vela-physics", version = "0.1.0", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 
 [lints]

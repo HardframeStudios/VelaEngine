@@ -26,7 +26,7 @@ use vela::{
     },
 };
 
-pub const LIGHTING_GLSL: &str = include_str!("../../src/shaders/lighting.glsl");
+pub const LIGHTING_GLSL: &str = vela::shader::LIGHTING_GLSL;
 pub const SCENE_GLSL: &str = include_str!("../../src/shaders/scene.glsl");
 pub const HUD_GLSL: &str = include_str!("../../src/shaders/hud.glsl");
 pub const COMPILE_ITERS: usize = 50;

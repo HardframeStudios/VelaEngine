@@ -1,10 +1,27 @@
 # Vela
 
+## Installation
+
+```toml
+[dependencies]
+vela-engine = "0.1"
+```
+
+The library crate is named `vela`, so imports use `vela::...`. Companion crates are published separately as `vela-shader`, `vela-lighting`, `vela-audio`, `vela-physics`, `vela-animation`, `vela-optics`, `vela-post`, `vela-texture`, `vela-ibl`, `vela-time`, `vela-ui`, `vela-navigation`, `vela-particles`, `vela-devtools` and `vela-bake`.
+
+## License
+
+Vela is licensed under the **Vela Public License v1.0** (`LICENSE`), a custom copyleft license based on the GNU GPLv3. It is not the GNU GPL and is not published, approved or endorsed by the Free Software Foundation.
+
+- **Commercial use is permitted** — sell copies, charge for services, or use Vela in commercial products and network services.
+- **No hidden development** — every use of Vela (private, internal, commercial or as a network service) requires publishing the complete corresponding source under the Vela Public License within 30 days (section 2a).
+- **Author exception** — the engine authors (Rinat, Yahook) are exempt from the license conditions and may use, relicense or dual-license their own work under any terms (section 18).
+
 ## Architecture & Invariants
 
 - **Coordinates & depth:** right-handed, `+Y` up, `-Z` camera forward, radians, linear RGB, Reverse-Z `[1..0]`.
 - **API & safety:** all engine modules, types, fields, and functions are `pub`; workspace denies `unwrap_used`, `expect_used`, `allow_attributes`, and `too_many_arguments` (`clippy.toml`).
-- **Shaders:** unified **GLSL (`#version 450`) + TSL (`NodeMaterial` Rust arena) → `ShaderContract` → WGSL → `wgpu`** pipeline via `vela-shader`. Built-in engine shaders (`src/shaders/*.glsl`, `crates/vela-lighting/src/shaders/*.glsl`) compile and validate at build time in `build.rs` into `OUT_DIR` WGSL; custom materials compile at build time or runtime through `vela::shader`, `NodeMaterial`, `Renderer::with_glsl`, and `Renderer::with_node_material`.
+- **Shaders:** unified **GLSL (`#version 450`) + TSL (`NodeMaterial` Rust arena) → `ShaderContract` → WGSL → `wgpu`** pipeline via `vela-shader`. Built-in engine shaders (`src/shaders/*.glsl`, `crates/vela-lighting/src/shaders/*.glsl`) compile and validate at build time in `build.rs` into `OUT_DIR` WGSL; shared headers (`lighting.glsl`, `lod.glsl`, `material_maps.glsl`) live in `crates/vela-shader/shaders` and resolve through `vela_shader::preprocess_file`; custom materials compile at build time or runtime through `vela::shader`, `NodeMaterial`, `Renderer::with_glsl`, and `Renderer::with_node_material`.
 
 ## Modules
 

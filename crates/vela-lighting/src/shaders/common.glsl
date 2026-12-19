@@ -1,7 +1,7 @@
 #pragma once
 // Shared Vela lighting math helpers compiled into GLSL shaders.
 
-#include "../../../../src/shaders/lighting.glsl"
+#include "lighting.glsl"
 
 // Separate emitter decay from the smooth range window. Keep this in sync
 // with cluster::distance_attenuation for surfaces, froxels and ray marches.
@@ -18,7 +18,7 @@ float distance_attenuation(float d2, float ratio2, float decay, float window_exp
     return window / max(power, 0.01);
 }
 
-#include "../../../../src/shaders/lod.glsl"
+#include "lod.glsl"
 
 // Fast polynomial arccos over [-1, 1] (~9.0e-3 rad peak error).
 float acos_fast(float in_x) {

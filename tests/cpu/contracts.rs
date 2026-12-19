@@ -887,3 +887,19 @@ fn simd_math_local_planes_spheres_cones_lod_and_octahedral() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[cfg(feature = "glsl")]
+#[test]
+fn shared_shader_headers_resolve_from_vela_shader() -> anyhow::Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(vela::shader::LIGHTING_GLSL.contains("vec3 tonemap("));
+    assert!(vela::shader::LOD_GLSL.contains("float spatial_noise("));
+    assert!(vela::shader::MATERIAL_MAPS_GLSL.contains("struct SurfaceMaps"));
+    let scene = vela::shader::preprocess_file(root.join("src/shaders/scene.glsl"))?;
+    assert!(scene.source.contains("vec3 tonemap("));
+    let lighting = vela::shader::preprocess_file(
+        root.join("crates/vela-lighting/src/shaders/forward_lit.glsl"),
+    )?;
+    assert!(lighting.source.contains("vec3 tonemap("));
+    Ok(())
+}

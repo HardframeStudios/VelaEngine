@@ -10,6 +10,13 @@
 //! Enable `glsl` for `#version 450` GLSL preprocessing, atomic upgrading, multi-entry IR linking,
 //! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
 
+/// Shared GLSL header bundled with `vela-shader` (`shaders/lighting.glsl`): tone mapping and BRDF fits.
+pub const LIGHTING_GLSL: &str = include_str!("../shaders/lighting.glsl");
+/// Shared GLSL header bundled with `vela-shader` (`shaders/lod.glsl`): spatial noise and LOD helpers.
+pub const LOD_GLSL: &str = include_str!("../shaders/lod.glsl");
+/// Shared GLSL header bundled with `vela-shader` (`shaders/material_maps.glsl`): PBR material map bindings.
+pub const MATERIAL_MAPS_GLSL: &str = include_str!("../shaders/material_maps.glsl");
+
 pub mod background;
 pub mod contract;
 pub mod error;
@@ -40,7 +47,9 @@ pub use contract::{
 };
 pub use error::ShaderError;
 #[cfg(feature = "glsl")]
-pub use glsl::{compile_glsl_file, compile_glsl_str, preprocess_file, preprocess_str};
+pub use glsl::{
+    compile_glsl_file, compile_glsl_str, preprocess_file, preprocess_str, shared_include_dir,
+};
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{

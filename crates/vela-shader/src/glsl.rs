@@ -218,10 +218,26 @@ impl<'a> Preprocessor<'a> {
             IncludeSource::FileSystem => {
                 let dir = base_dir.unwrap_or_else(|| Path::new("."));
                 let requested = dir.join(target);
-                let path = requested.canonicalize().map_err(|err| ShaderError::Io {
-                    path: requested.display().to_string(),
-                    message: err.to_string(),
-                })?;
+                let path = match requested.canonicalize() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        // A missing bare name falls back to the shared headers shipped inside
+                        // this crate, so engine crates resolve `lighting.glsl` and friends from
+                        // one packaged copy on crates.io.
+                        let mut components = Path::new(target).components();
+                        let bare_name = matches!(
+                            (components.next(), components.next()),
+                            (Some(std::path::Component::Normal(_)), None)
+                        );
+                        let bundled = bare_name
+                            .then(|| shared_include_dir().join(target).canonicalize().ok())
+                            .flatten();
+                        bundled.ok_or(ShaderError::Io {
+                            path: requested.display().to_string(),
+                            message: err.to_string(),
+                        })?
+                    }
+                };
                 let canonical_key = path.to_string_lossy().into_owned();
                 if self.once_guards.contains(&canonical_key) {
                     return Ok(());
@@ -250,6 +266,15 @@ pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
     let rest = trimmed.strip_prefix("#include")?.trim();
     let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
     (!inner.is_empty()).then_some(inner)
+}
+
+/// Directory of the shared GLSL headers bundled with `vela-shader` (`lighting.glsl`,
+/// `lod.glsl`, `material_maps.glsl`).
+///
+/// [`preprocess_file`] falls back to this directory for a bare `#include "name.glsl"` that is
+/// not found next to the including file.
+pub fn shared_include_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders")
 }
 
 /// Preprocess a GLSL file on disk, expanding `#include "..."` directives recursively.

@@ -9,15 +9,23 @@ too_many_arguments = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 
-[package]
-name = "vela"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
+repository = "https://github.com/HardframeStudios/VelaEngine"
+
+[package]
+name = "vela-engine"
+version.workspace = true
+edition.workspace = true
 description = "Vector Engine for Live Agents — a scene and simulation core with native rendering hooks"
-publish = false
-include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "Cargo.toml", "Cargo.lock"]
+license-file.workspace = true
+repository.workspace = true
+include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
 [lib]
+name = "vela"
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.
 test = false
 
@@ -147,22 +155,22 @@ volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
 [build-dependencies]
-vela-shader = { path = "crates/vela-shader", default-features = false }
+vela-shader = { path = "crates/vela-shader", version = "0.1.0", default-features = false }
 
 [dependencies]
-vela-time = { path = "crates/vela-time", default-features = false }
-vela-audio = { path = "crates/vela-audio", optional = true, default-features = false }
-vela-navigation = { path = "crates/vela-navigation", optional = true }
-vela-ui = { path = "crates/vela-ui", optional = true }
-vela-particles = { path = "crates/vela-particles", optional = true }
-vela-physics = { path = "crates/vela-physics", optional = true, default-features = false }
-vela-optics = { path = "crates/vela-optics", optional = true }
-vela-animation = { path = "crates/vela-animation", optional = true, default-features = false }
-vela-texture = { path = "crates/vela-texture", optional = true }
-vela-post = { path = "crates/vela-post", optional = true }
-vela-devtools = { path = "crates/vela-devtools", optional = true, features = ["devtools"] }
-vela-lighting = { path = "crates/vela-lighting", optional = true }
-vela-shader = { path = "crates/vela-shader", default-features = false }
+vela-time = { path = "crates/vela-time", version = "0.1.0", default-features = false }
+vela-audio = { path = "crates/vela-audio", version = "0.1.0", optional = true, default-features = false }
+vela-navigation = { path = "crates/vela-navigation", version = "0.1.0", optional = true }
+vela-ui = { path = "crates/vela-ui", version = "0.1.0", optional = true }
+vela-particles = { path = "crates/vela-particles", version = "0.1.0", optional = true }
+vela-physics = { path = "crates/vela-physics", version = "0.1.0", optional = true, default-features = false }
+vela-optics = { path = "crates/vela-optics", version = "0.1.0", optional = true }
+vela-animation = { path = "crates/vela-animation", version = "0.1.0", optional = true, default-features = false }
+vela-texture = { path = "crates/vela-texture", version = "0.1.0", optional = true }
+vela-post = { path = "crates/vela-post", version = "0.1.0", optional = true }
+vela-devtools = { path = "crates/vela-devtools", version = "0.1.0", optional = true, features = ["devtools"] }
+vela-lighting = { path = "crates/vela-lighting", version = "0.1.0", optional = true }
+vela-shader = { path = "crates/vela-shader", version = "0.1.0", default-features = false }
 font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 wgpu = { version = "30.0.2", optional = true }

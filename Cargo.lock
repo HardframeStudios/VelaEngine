@@ -2495,36 +2495,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
-name = "vela"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "font8x8",
- "gilrs",
- "glam",
- "naga",
- "pollster",
- "softbuffer",
- "tobj",
- "vela-animation",
- "vela-audio",
- "vela-devtools",
- "vela-lighting",
- "vela-navigation",
- "vela-optics",
- "vela-particles",
- "vela-physics",
- "vela-post",
- "vela-shader",
- "vela-texture",
- "vela-time",
- "vela-ui",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "vela-animation"
 version = "0.1.0"
 dependencies = [
@@ -2554,8 +2524,8 @@ dependencies = [
  "image",
  "texture-compressor",
  "urlencoding",
- "vela",
  "vela-devtools",
+ "vela-engine",
  "vela-ibl",
 ]
 
@@ -2568,6 +2538,36 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "vela-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "font8x8",
+ "gilrs",
+ "glam",
+ "naga",
+ "pollster",
+ "softbuffer",
+ "tobj",
+ "vela-animation",
+ "vela-audio",
+ "vela-devtools",
+ "vela-lighting",
+ "vela-navigation",
+ "vela-optics",
+ "vela-particles",
+ "vela-physics",
+ "vela-post",
+ "vela-shader",
+ "vela-texture",
+ "vela-time",
+ "vela-ui",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

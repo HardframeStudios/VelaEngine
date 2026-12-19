@@ -1,8 +1,10 @@
 [package]
 name = "vela-audio"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+description = "Stereo f32 audio mixer with voices, HRTF spatialization, occlusion, reverb and streamed decoding for Vela"
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.

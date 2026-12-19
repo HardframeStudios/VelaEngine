@@ -10,6 +10,8 @@ use glam::{Quat, Vec3};
 
 #[cfg(feature = "asset-cache")]
 pub mod cache;
+#[cfg(feature = "asset-scene")]
+pub mod components;
 #[cfg(feature = "range-streaming")]
 pub mod instances;
 #[cfg(feature = "async-asset")]
@@ -218,6 +220,8 @@ pub struct AssetData<N, I> {
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, N)>,
+    #[cfg(feature = "asset-scene")]
+    pub components: Vec<components::Component>,
     pub images: [Option<I>; IMAGE_SLOTS],
     /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
@@ -265,6 +269,11 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                 return Err(SceneError::Full);
             }
             objects.push(id);
+        }
+        #[cfg(feature = "asset-scene")]
+        for c in &self.components {
+            let i = (c.node - 1) as usize;
+            c.attach(scene, objects[i], &self.nodes[i].0)?;
         }
         Ok(objects)
     }

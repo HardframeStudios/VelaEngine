@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Instant};
 use vela::asset::Asset;
 use vela_bake::Bake;
 
-pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
+pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .blend (blend feature + Blender 5), .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
 
 pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
     let mut runs = [0u64; 31];

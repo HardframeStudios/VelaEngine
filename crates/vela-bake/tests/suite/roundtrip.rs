@@ -378,3 +378,74 @@ fn mobile_profiles_keep_rgba_mips_and_validate_tags() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "gltf")]
+#[test]
+fn normal_y_conversion() {
+    for len in 0..65 {
+        let mut rgba: Vec<_> = (0..len).collect();
+        let mut expected = rgba.clone();
+        for p in expected.chunks_exact_mut(4) {
+            p[1] = 255 - p[1];
+        }
+        vela_bake::gltf::materials::flip_green(&mut rgba);
+        assert_eq!(rgba, expected);
+    }
+}
+
+#[cfg(feature = "blend")]
+#[test]
+fn scene_components_round_trip() -> Result<()> {
+    use vela::asset::{Node, components::*};
+    let mut bake = Bake::default();
+    let mut bytes = Vec::with_capacity(512);
+    for (kind, value, params) in [
+        (CAMERA, 55., [0.01, 100.]),
+        (SUN, 3., [0.01, 0.]),
+        (POINT, 8., [0., 0.]),
+        (SPOT, 6., [0.5, 0.1]),
+        (AREA, 10., [2., 1.]),
+        (WORLD, 0.1, [0., 0.]),
+    ] {
+        bytes.extend_from_slice(bytemuck::cast_slice(&[3u32, kind]));
+        bytes.extend_from_slice(bytemuck::cast_slice(&Node::default().translation));
+        bytes.extend_from_slice(bytemuck::cast_slice(&Node::default().rotation));
+        bytes.extend_from_slice(bytemuck::cast_slice(&[
+            1f32, 0.5, 0., value, params[0], params[1],
+        ]));
+        bytes.extend_from_slice(b"obj");
+    }
+    vela_bake::blend::add_components(&mut bake, &bytes)?;
+    let mut data = bake.encode()?;
+    let asset = Asset::read(&data)?;
+    assert_eq!(asset.components, bake.components);
+    let mut scene = Scene::new();
+    let objects = asset.instantiate(&mut scene)?;
+    assert_eq!(scene.iter::<Camera>().count(), 1);
+    assert_eq!(scene.iter::<PointLight>().count(), 1);
+    assert_eq!(scene.iter::<SpotLight>().count(), 2);
+    assert_eq!(scene.iter::<HemisphereLight>().count(), 1);
+    assert_eq!(
+        scene.get::<Component>(objects[4]),
+        Some(&asset.components[4])
+    );
+    assert_eq!(
+        scene
+            .get::<DirectionalLight>(objects[1])
+            .context("sun")?
+            .target,
+        Vec3::NEG_Z
+    );
+    #[cfg(feature = "async-asset")]
+    assert_eq!(
+        vela::asset::cache::ResourceCache::default()
+            .decode(data.clone())?
+            .components,
+        asset.components
+    );
+    let offset = data.len() - size_of::<Component>();
+    data[offset..offset + 4].fill(0);
+    assert!(Asset::read(&data).is_err());
+    assert!(Asset::read(&data[..offset]).is_err());
+    Ok(())
+}

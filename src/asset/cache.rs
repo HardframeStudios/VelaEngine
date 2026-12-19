@@ -206,6 +206,8 @@ impl ResourceCache {
             geometries,
             images,
             diffuse: asset.diffuse,
+            #[cfg(feature = "asset-scene")]
+            components: asset.components,
             nodes: asset
                 .nodes
                 .into_iter()

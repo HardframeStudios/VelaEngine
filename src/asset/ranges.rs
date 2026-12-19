@@ -71,6 +71,11 @@ impl Source {
             let n: Node = index.record()?;
             index.append(u64::from(n.name_len))?;
         }
+        #[cfg(feature = "asset-scene")]
+        if h.version == components::SCENE_VERSION {
+            let count: u32 = index.record()?;
+            index.append(u64::from(count) * size_of::<components::Component>() as u64)?;
+        }
         let mut images = [const { None }; IMAGE_SLOTS];
         let empty = Arc::new(Vec::default());
         for _ in 0..h.textures {
@@ -109,6 +114,8 @@ impl Source {
             materials: asset.materials,
             geometries: asset.geometries,
             diffuse: asset.diffuse,
+            #[cfg(feature = "asset-scene")]
+            components: asset.components,
             nodes: asset
                 .nodes
                 .into_iter()

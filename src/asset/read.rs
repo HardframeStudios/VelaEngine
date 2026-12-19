@@ -209,6 +209,8 @@ impl<'a> Asset<'a> {
         let slots = match h.version {
             VERSION => 5,
             PROFILE_VERSION => IMAGE_SLOTS,
+            #[cfg(feature = "asset-scene")]
+            components::SCENE_VERSION => IMAGE_SLOTS,
             BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
             version => return Err(AssetError::UnsupportedVersion(version)),
         };
@@ -243,12 +245,31 @@ impl<'a> Asset<'a> {
                 std::str::from_utf8(r.take(n.name_len as usize)?).map_err(|_| AssetError::Node)?;
             nodes.push((n, name));
         }
+        #[cfg(feature = "asset-scene")]
+        let components = if h.version == components::SCENE_VERSION {
+            let count: u32 = r.pod()?;
+            if count > h.nodes {
+                return Err(AssetError::Node);
+            }
+            let records = r.array::<components::Component>(count)?;
+            let mut last = 0;
+            for record in &records {
+                if record.node <= last || record.node > h.nodes {
+                    return Err(AssetError::Node);
+                }
+                record.validate(&nodes[(record.node - 1) as usize].0)?;
+                last = record.node;
+            }
+            records
+        } else {
+            Vec::default()
+        };
         let mut images = [const { None }; IMAGE_SLOTS];
         let mut diffuse = None;
         for _ in 0..h.textures {
             let header: ImageHeader = r.pod()?;
             let index = header.binding();
-            if header.profile().is_none() || (h.version != PROFILE_VERSION && header.slot >= 256) {
+            if header.profile().is_none() || (h.version < PROFILE_VERSION && header.slot >= 256) {
                 return Err(AssetError::Texture);
             }
             let slot = Slot::semantic(index).ok_or(AssetError::Texture)?;
@@ -320,6 +341,8 @@ impl<'a> Asset<'a> {
             materials,
             geometries,
             nodes,
+            #[cfg(feature = "asset-scene")]
+            components,
             images,
             diffuse,
         })

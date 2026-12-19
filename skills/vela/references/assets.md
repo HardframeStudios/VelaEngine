@@ -7,6 +7,13 @@ Formats (match `.vela` bake profile to app + GPU):
 - `.ktx2` → native GPU container (`ktx2`, `zstd` optional): `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; target-native blocks, top-left `rd`, identity `rgba`, no transcoding/color conversion (`crates/vela-texture/src/container.rs`).
 - `.png/.hdr/.gltf/.glb` are bake inputs, not runtime reads; glTF textures bake into profiles. `.obj` is both a bake input and runtime-decodable: `obj` feature exposes `vela::obj::decode_groups(&bytes)?` / `decode(&bytes)?` (`src/obj.rs`).
 
+Static Blender scenes (Blender 5, `blender` on PATH or `VELA_BLENDER`):
+```sh
+cargo run --release -p vela-bake --features blend,texture-buckets -- scene.blend /tmp/scene.vela
+cargo run --release --example baked --features asset-scene,texture-buckets,showcase,profile-bc -- /tmp/scene.vela /tmp/preview.png
+```
+`blend` uses an isolated background export with auto-execution disabled. Use trusted files. Evaluated geometry, active UVs, packed images and Principled metallic/roughness materials go through glTF. Procedural inputs fall back to reachable maps or socket defaults, not Cycles shading; transmission, arbitrary node groups and world textures are not reproduced. V4 (`asset-scene`) adds a count and ordered `Component` records after node names. `instantiate` restores perspective cameras (active first), sun, points, spots, area lights (wide spot approximation retaining dimensions), and constant world as hemisphere. Enable `clustered-lights` to draw local lights. No Blender runtime dependency.
+
 Bake (`cargo install vela-bake`; `--features profile-astc --force` to switch):
 ```sh
 cargo install vela-bake

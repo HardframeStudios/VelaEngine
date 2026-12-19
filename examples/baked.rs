@@ -90,16 +90,24 @@ pub fn main() -> Result<()> {
         .context("no geometry")?;
     let r = bounds.half_size.length().max(0.001);
     let [x, y, z] = (bounds.center + Vec3::new(0.5, 0.35, 2.85) * r).to_array();
-    let camera = scene
-        .add("camera")
-        .at(x, y, z)
-        .look_at(bounds.center)
-        .with(Camera::perspective(45., 0.01 * r, 10. * r))
-        .id();
-    scene
-        .add("key")
-        .at(x + r, y + 2. * r, z)
-        .with(DirectionalLight::new(Vec3::ONE, 3.).with_target(bounds.center));
+    let imported = scene.iter::<Camera>().next().map(|(id, _)| id);
+    let camera = imported.unwrap_or_else(|| {
+        scene
+            .add("camera")
+            .at(x, y, z)
+            .look_at(bounds.center)
+            .with(Camera::perspective(45., 0.01 * r, 10. * r))
+            .id()
+    });
+    if scene.iter::<DirectionalLight>().next().is_none()
+        && scene.iter::<PointLight>().next().is_none()
+        && scene.iter::<SpotLight>().next().is_none()
+    {
+        scene
+            .add("key")
+            .at(x + r, y + 2. * r, z)
+            .with(DirectionalLight::new(Vec3::ONE, 3.).with_target(bounds.center));
+    }
     #[cfg(not(feature = "resource-streaming"))]
     {
         if !asset.materials.is_empty() {

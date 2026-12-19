@@ -24,6 +24,7 @@ devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]
 async-asset = ["vela/async-asset"]
 obj = ["vela/obj"]
+blend = ["gltf", "vela/asset-scene", "dep:tempfile"]
 gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
 animation = ["gltf", "vela/animation-asset"]
 audio = ["vela/audio-asset", "vela/audio-wav"]
@@ -38,6 +39,7 @@ vela = { package = "vela-engine", path = "../..", version = "0.1.0", default-fea
 vela-devtools = { path = "../vela-devtools", version = "0.1.0", optional = true, features = ["devtools"] }
 vela-ibl = { path = "../vela-ibl", version = "0.1.0", optional = true }
 anyhow = "1"
+tempfile = { version = "3", optional = true }
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }
 gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }

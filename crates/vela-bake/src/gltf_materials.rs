@@ -153,9 +153,7 @@ pub fn import_selected(
                 // with its upper-left texture origin. Convert before filtering.
                 (Slot::Normal, Some(i), _) => {
                     let mut normal = images[i].clone();
-                    for pixel in normal.pixels_mut() {
-                        pixel[1] = 255 - pixel[1];
-                    }
+                    flip_green(normal.as_mut());
                     Cow::Owned(normal)
                 }
                 (_, Some(i), _) => Cow::Borrowed(&images[i]),
@@ -188,4 +186,22 @@ pub fn orm(ao: Option<&RgbaImage>, mr: Option<&RgbaImage>) -> RgbaImage {
         let channels = b.as_ref().or(mr).map_or([255; 4], |p| p.get_pixel(x, y).0);
         Rgba([occlusion, channels[1], channels[2], 255])
     })
+}
+/// Flip normal-map Y in place, preserving red, blue and alpha exactly.
+pub fn flip_green(bytes: &mut [u8]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let bytes = {
+        use std::arch::aarch64::*;
+        let (blocks, tail) = bytes.as_chunks_mut::<16>();
+        let mask = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 255, 0, 0])));
+        for block in blocks {
+            // SAFETY: NEON is enabled; each exclusive block spans exactly one
+            // unaligned 16-byte load and store. No access touches the tail.
+            unsafe { vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), mask)) };
+        }
+        tail
+    };
+    for p in bytes.chunks_exact_mut(4) {
+        p[1] = !p[1];
+    }
 }

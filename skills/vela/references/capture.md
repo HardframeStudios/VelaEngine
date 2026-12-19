@@ -37,7 +37,7 @@ Use the matching simulation `Time` instead of the zero-time snapshot for a runni
 
 ## Read the final color, not a depth or HDR intermediate
 
-`examples/atom_sim/readback.rs::save` is a blocking **example function** for an RGBA8 sRGB texture → PPM. It uses a second encoder after submission. For other encoders or formats:
+Texture readback:
 
 1. Compute `row = width * 4` for RGBA8/BGRA8, `stride = row.next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT)`. Allocate a `COPY_DST | MAP_READ` buffer of `u64::from(stride) * u64::from(height)` bytes. Width 641 tests padding (2564 → 2816 bytes).
 2. After the overlay pass ends, `copy_texture_to_buffer` with `bytes_per_row: Some(stride)` and the original texture extent. Submit before requesting `map_async`. Drive `device.poll` on native and check both poll and mapping results. Don't block the interactive frame loop on every draw.

@@ -52,4 +52,4 @@ pipe.settings.set_stage(STAGE_FROXEL_FOG, true);
 | Sun contact near a foot | `STAGE_CONTACT_SHADOWS`, `contact.enabled = true`, `contact.num_steps` (8), `contact.ray_length` (0.075 of view depth; meters if `world_space_length = true`) | `DebugView::ContactShadows`. `Mesh::with_contact_shadows(false)` selects `non_casting_intensity` (default 0.3); set that to 0 to eliminate it. No lamp shadows. |
 | Reflections | Add `ssr`, `pipe.settings.set_stage(vela::lighting::STAGE_SSR, true);` | `DebugView::Lit` only. One current-frame bounce on opaque surfaces; check `ssr.max_roughness` (0.5), `distance`, `thickness`, `steps` and `strength`. Offscreen misses use environment specular. |
 
-Restore `DebugView::Lit` for SSR and post. Compare identical poses. See `examples/volumetrics_sim/scene.rs`, `examples/garden.rs`, `tests/gpu/ssr.rs` and `crates/vela-lighting/src/shaders/god_rays.glsl`.
+Restore `DebugView::Lit` for SSR and post. Compare identical poses. See `tests/gpu/ssr.rs` and `crates/vela-lighting/src/shaders/god_rays.glsl`.

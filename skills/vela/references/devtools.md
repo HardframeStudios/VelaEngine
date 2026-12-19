@@ -26,7 +26,7 @@ Retain a `RenderList` for the probe. On an unwatched tick the app can advance **
 
 ## Custom host: metrics only, no Scene
 
-See `examples/embedded/main.rs`. Service **one** `inspector.recorder.pending()` request per host iteration, including when paused. Don't call blocking `Hub::send` from the thread that answers it. Start with `advance = !inspector.paused`. For `Command::Control(action)` retain `request.reply` and apply:
+Service **one** `inspector.recorder.pending()` request per host iteration, including when paused. Don't call blocking `Hub::send` from the thread that answers it. Start with `advance = !inspector.paused`. For `Command::Control(action)` retain `request.reply` and apply:
 
 | `Action` | Advance this iteration | Remain paused |
 | --- | --- | --- |

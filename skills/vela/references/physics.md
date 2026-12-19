@@ -41,4 +41,4 @@ sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4); // dt > 0 finite
 
 - **Dynamics/pitfalls:** `Body { sphere, velocity, inverse_mass, restitution, friction }` (`0` pins); `impulse`, `move_in`, `move_projected`, `sweep_integrated`; `step` = gravity + static CCD + positional `Distance` links; no rotation, dynamic pairs, stacking or articulation; set `sim.filter`; `filter.ignore` must equal collider `id`; spawn outside solids.
 
-Tests/examples: `crates/vela-physics/tests/queries.rs`, `tests/cpu/collision.rs`, `examples/gameplay.rs`.
+Tests: `crates/vela-physics/tests/queries.rs`, `tests/cpu/collision.rs`.

@@ -25,7 +25,7 @@ fn panel<'a>(title: &'a str, editor: &'a Editor) -> impl View<Msg> + 'a {
 - `surface.ui.buttons` contains physical hit rectangles. `surface.tree.nodes` uses logical coordinates: physical point = `surface.origin + surface.zoom × logical`. Layout shrinks the whole view to fit; width/height are minima, not scrolling. Page long lists and use stable IDs across pages and reorderings.
 - `canvas(key)` with `paint_with` receives a logical rectangle and a `Scaled` painter. Draw custom diagrams there without applying scale twice. For a sampled image use a [GPU pass](hud.md). `Editor` uses UTF-8 byte offsets; the bitmap `Hud` only displays ASCII.
 - Feed [Actions](input.md) every window event. Preserve ordered `UiInput.transitions` or single-tap edge positions. While `surface.ui.capture` is set, a slider owns the drag even outside its track. Test panel background bounds too: `hover` tracks controls, not every painted pixel. An open dialog restricts kit focus, not unrelated host shortcuts.
-- `update` returns at most one event. For a focused editor apply every incoming key in order, including repeats, as in `examples/studio.rs`. Don't overwrite several inserts/deletions with one pending command, send a handled key twice, or replay pointer edges per key. On focus loss cancel capture and release [camera grab](desktop.md).
+- `update` returns at most one event. For a focused editor apply every incoming key in order, including repeats. Don't overwrite several inserts/deletions with one pending command, send a handled key twice, or replay pointer edges per key. On focus loss cancel capture and release [camera grab](desktop.md).
 
 ## Check interaction without a window
 

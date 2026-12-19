@@ -33,7 +33,7 @@ let mesh = Mesh::new(nav, mat).as_static().with_clusters_enabled(true);
 let groups = mesh.geometry.dag().map_or(0, |d| d.groups.len());
 ```
 - `clustered(max_triangles)` reorders triangles into spatial clusters (CPU ranges of up to `max_triangles`) for flat frustum/Hi-Z culling; `max_triangles` is not capped at 128, but each GPU virtual-cluster descriptor holds at most `MAX_GPU_CLUSTER_TRIANGLES = 128` triangles (`512` local verts), so larger runs are packed into multiple descriptors. `CLUSTER_TRIANGLES = 128` is only the default/recommended size. `virtualized(max_triangles)` / `virtualized_with(DagBuildConfig { max_triangles, max_vertices, group_size, fem_normals, quantize_vertices })` builds a watertight coarse-to-fine `ClusterDag` (`src/clusters.rs`, `src/dag.rs`). Both reject deformable meshes (`GeometryError::Deformable`); `max_triangles == 0` → `InvalidDimension`. `textured-geometry` preserves UVs through DAG simplification.
-- Budgeted DAG pages → [streaming](streaming.md). `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));` (`gpu` + lighting feature) enables Hi-Z culling; `pipe.supports_gpu_cull()` checks the GPU-driven path. Examples: `examples/terrain.rs`, `examples/garden.rs`, `examples/shaders.rs` (`virtualized(96)`).
+- Budgeted DAG pages → [streaming](streaming.md). `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));` (`gpu` + lighting feature) enables Hi-Z culling; `pipe.supports_gpu_cull()` checks the GPU-driven path.
 
 Packed vertex streams (`packed-vertices`; custom shader contracts → [shaders](shaders.md)):
 ```rust
@@ -52,6 +52,6 @@ let cloud = SphereCloud::from_spheres(vec![
 scene.add("dust").with(cloud);
 ```
 - `CloudData::new(spheres).with_lod(pinned, density)` is `Arc`-shared (`SphereCloud::from_data`/`set_data`, `CloudInstance::from_affine` for batches); `CloudSphere::with_orbital`/`volume` (`Orbital`, `src/cloud.rs`). Use similarity transforms (translation/rotation/uniform scale, optional mirror); `lod_counts` selects pinned/shell density by projected diameter (full detail at >= 240 px).
-- `gpu::Renderer` and `LightingPipeline` lazily render scene `SphereCloud`s; manual path: `view.extract(...)`, `CloudRenderer::new(&device, format)`, `cloud.encode(&queue, &mut encoder, CloudEncode { list, light, width, height })`, `cloud.draw(&mut pass)` (`src/gpu_cloud.rs`, `examples/atom.rs`). `Raycaster` includes clouds.
+- `gpu::Renderer` and `LightingPipeline` lazily render scene `SphereCloud`s; manual path: `view.extract(...)`, `CloudRenderer::new(&device, format)`, `cloud.encode(&queue, &mut encoder, CloudEncode { list, light, width, height })`, `cloud.draw(&mut pass)` (`src/gpu_cloud.rs`). `Raycaster` includes clouds.
 
 Checks / symptoms: `Deformable` → finish skinning/morphs or use `GpuSkin`; missing UV samples (0,0); `InvalidDimension` → bad radius/segments or zero `max_triangles`; LOD not switching → error must be positive finite and `lod_pixels > 0`; cloud missing → verify similarity world transform and view bounds; packed stride mismatch → match shader contract in [shaders](shaders.md).

@@ -1,6 +1,6 @@
 # Native desktop: surface, pacing, mouse capture
 
-`devtools` includes `desktop` (winit 0.30, wgpu 30). Use `vela::winit`, `vela::gpu::{self, wgpu as w}`, `vela::pacing::FramePacer`. No Vela `App` required. Start at `examples/embedded/window.rs`; `examples/afterlight/window.rs` shows a complete `ApplicationHandler` with vsync and uncapped modes. Headless? [Skip the window](embedding.md).
+`devtools` includes `desktop` (winit 0.30, wgpu 30). Use `vela::winit`, `vela::gpu::{self, wgpu as w}`, `vela::pacing::FramePacer`. No Vela `App` required. Headless? [Skip the window](embedding.md).
 
 ## Create once, in `resumed`
 

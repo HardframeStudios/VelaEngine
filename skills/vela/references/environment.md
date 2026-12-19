@@ -12,7 +12,7 @@ For a rotating sun, update the light **and** any directional feature in the envi
 
 ## Generate a three-color sky
 
-`vela::lighting::ibl::Probe::bake` takes linear RGB, not display bytes. Row-major equirectangular input: +Y up, −Z at center, +X at u=.75. This gradient is symmetric around Y, so yaw won't change it. Use `examples/shared/outdoors.rs::skylight` for a directional glow.
+`vela::lighting::ibl::Probe::bake` takes linear RGB, not display bytes. Row-major equirectangular input: +Y up, −Z at center, +X at u=.75. This gradient is symmetric around Y, so yaw won't change it.
 
 ```rust
 use vela::{glam::Vec3, lighting::ibl::Probe};

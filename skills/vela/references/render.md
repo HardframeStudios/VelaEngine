@@ -33,7 +33,7 @@ let target = output.create_view(&Default::default());
 
 Choose **one**:
 
-- Forward: `let mut renderer = gpu::Renderer::new(&device, format, 1024);` then each frame `renderer.render(&queue, &mut scene, camera, &target)?;`. The last constructor argument is shadow size (1 disables). For custom materials see [shaders](shaders.md). Example `examples/shader_lab`.
+- Forward: `let mut renderer = gpu::Renderer::new(&device, format, 1024);` then each frame `renderer.render(&queue, &mut scene, camera, &target)?;`. The last constructor argument is shadow size (1 disables). For custom materials see [shaders](shaders.md).
 - Full: paste the [lit scene](lighting.md) here. Add [fog or contact](atmosphere.md), [materials](materials.md), [optics](optics.md) or [post](post.md) individually. `render` on either backend updates transforms, extracts, encodes and submits. Wait for completion or [read back](capture.md) before reporting results; a surface host presents after submission.
 - CPU **instead of the GPU setup**: `let mut c = vela::software::Canvas::new(width, height)?; c.render(&mut scene, camera)?; c.write_ppm(out)?;` where `out: impl std::io::Write`. `pixels()` is top-down packed sRGB. Also `render_list(&list, Light::from_scene(&scene), scene.background)`, `render_lit` with `ShadowMap`, `render_volumetric` with scratch (`csm` or `hdr`).
 
@@ -41,7 +41,7 @@ Choose **one**:
 
 - Overlay only: `pipe.render_with(&queue, &mut scene, camera, &target, |encoder| { /* Load target, draw HUD */ })?;` [HUD](hud.md) follows post, in the same submission.
 - For [streaming](streaming.md) or [animation](animation.md) call `pipe.capture_view(&mut scene, camera, &target)?`, inspect the list, then **without editing transforms** `pipe.render_captured(&queue, &mut scene, camera, &target, overlay)?`. Don't call `render` and extract again.
-- `render_captured_with(..., compute, overlay)` inserts `|pipe, encoder| -> Result<(), RenderError>` before geometry. `render_captured_with_effects(..., (compute, effects), overlay)` additionally calls `|pipe, list, encoder|` after transparents, before post (jittered list). See `examples/animation/live.rs`.
+- `render_captured_with(..., compute, overlay)` inserts `|pipe, encoder| -> Result<(), RenderError>` before geometry. `render_captured_with_effects(..., (compute, effects), overlay)` additionally calls `|pipe, list, encoder|` after transparents, before post (jittered list).
 - Low-level forward: `renderer.prepare(&queue, &list, light, shadow)?` uploads. `draw_shadows(&mut encoder)`, then `draw(&mut pass)` or split `draw_opaque`/`draw_blended` (`pbr`). `gpu::begin_pass_fast` discards depth; don't use if a later pass reads it. Submit before preparing again.
 - Share uploads on one device with `let shared = gpu::GpuScene::shared(&device);` and `renderer.share_gpu_scene(shared.clone()); pipe.share_gpu_scene(shared);`. Keep `gpu::lock_scene` scopes short; release before reentering a renderer.
 

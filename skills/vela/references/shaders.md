@@ -4,7 +4,7 @@
 
 `NodeMaterial` configures a whole `gpu::Renderer`, not a slot in a [lit material table](materials.md). Use table maps and scalar factors for per-mesh variation. For a custom effect in `LightingPipeline`, choose a [pass insertion point](render.md) by the inputs and output it needs.
 
-- Change the whole forward `gpu::Renderer` material at setup: `let mat = vela::shader::NodeMaterial::standard().color_node(|c| c.base_color * 0.8);` then `vela::gpu::Renderer::with_node_material(&device, format, 1024, &mat)?`. TSL builds an arena, not GLSL strings. Or use `Renderer::with_glsl(&device, format, 1024, source, &[("lighting.glsl", lighting)])?`. Start from `examples/shader_lab/orbital.glsl`; match `vela::shader::scene_contract()` and `ENTRY_depth`, `ENTRY_vertex`, `ENTRY_fragment`. Deform depth and color identically; row = `i_row & 0x03ffffffu`.
+- Change the whole forward `gpu::Renderer` material at setup: `let mat = vela::shader::NodeMaterial::standard().color_node(|c| c.base_color * 0.8);` then `vela::gpu::Renderer::with_node_material(&device, format, 1024, &mat)?`. TSL builds an arena, not GLSL strings. Or use `Renderer::with_glsl(&device, format, 1024, source, &[("lighting.glsl", lighting)])?`. Match `vela::shader::scene_contract()` and `ENTRY_depth`, `ENTRY_vertex`, `ENTRY_fragment`. Deform depth and color identically; row = `i_row & 0x03ffffffu`.
 - Need different vertex streams, attachments, bindings or passes? Use your own `ShaderContract` and [embed](embedding.md). Don't force custom packets into the scene contract. `glsl` enables compilation; `gpu` adds wgpu helpers and implies `glsl`.
 
 ## One source, multiple entry points
@@ -65,4 +65,4 @@ pass.set_bind_group(0, &group, &[offset]);
 
 Supply **one offset per dynamic binding**, even zero, in [ascending binding order](https://docs.rs/wgpu/30.0.2/wgpu/struct.RenderPass.html#method.set_bind_group). Two dynamic bindings might need `&[draw_offset, 0]`, not `&[]`. Remove unused group binds. Keep `base + offset + bytes` within the allocation. `BufferSize::new` already returns `Option`.
 
-A shadow pass writing depth cannot bind the same subresource as sampled, even through a group intended for a later draw. Give the shadow pipeline a smaller frame layout/group (uniform only), end that pass, then bind the sampled shadow in the color pass. **Same encoder is fine.** Submit a real draw after each layout change; `cargo check` cannot validate it.
+A shadow pass writing depth cannot bind the same subresource as sampled, even through a group intended for a later draw. Give the shadow pipeline a smaller frame layout/group (uniform only), end that pass, then bind the sampled shadow in the color pass. **Same encoder is fine.** `cargo check` cannot validate a GPU draw.

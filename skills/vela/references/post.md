@@ -18,7 +18,7 @@ pipe.render(&queue, &mut scene, camera, &target)?;
 
 ## With your own renderer
 
-`examples/embedded/main.rs` + `scene.glsl` are the complete path. Use an sRGB output view and leave `settings.color.gamma = 1.`; the attachment applies the display transfer. Inputs are **single-sample** and share the scene extent. Allocate once, resize on extent change:
+Use an sRGB output view and leave `settings.color.gamma = 1.`; the attachment applies the display transfer. Inputs are **single-sample** and share the scene extent. Allocate once, resize on extent change:
 
 ```rust
 use vela::{gpu::wgpu as w, post::{self, PostFrame, PostInputs, PostProcessor, PostSettings}};

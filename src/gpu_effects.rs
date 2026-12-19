@@ -1,5 +1,6 @@
 //! Single-pass reverse-Z effects. Upload once before submitting a draw; no
 //! readback or per-particle draw calls. Both paths accept linear HDR targets.
+#[cfg(any(feature = "gpu-water", feature = "particle-sprites"))]
 use crate::view::RenderList;
 use wgpu as w;
 
@@ -22,6 +23,27 @@ impl Stream {
         uniform_size: u64,
         bytes: u64,
         blend: Option<w::BlendState>,
+    ) -> Option<Self> {
+        Self::with_targets(
+            device,
+            source,
+            uniform_size,
+            bytes,
+            &[Some(w::ColorTargetState {
+                format,
+                blend,
+                write_mask: w::ColorWrites::ALL,
+            })],
+            blend.is_none(),
+        )
+    }
+    pub fn with_targets(
+        device: &w::Device,
+        source: impl Into<std::borrow::Cow<'static, str>>,
+        uniform_size: u64,
+        bytes: u64,
+        targets: &[Option<w::ColorTargetState>],
+        write_depth: bool,
     ) -> Option<Self> {
         if bytes == 0
             || bytes
@@ -48,17 +70,13 @@ impl Stream {
             fragment: Some(w::FragmentState {
                 module: &module,
                 entry_point: Some("fragment"),
-                targets: &[Some(w::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: w::ColorWrites::ALL,
-                })],
+                targets,
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: Some(w::DepthStencilState {
                 format: super::DEPTH_FORMAT,
-                depth_write_enabled: Some(blend.is_none()),
+                depth_write_enabled: Some(write_depth),
                 depth_compare: Some(w::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),

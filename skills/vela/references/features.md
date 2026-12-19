@@ -2,6 +2,8 @@
 
 `Cargo.toml` defines Vela's feature graph (`cargo add vela-engine`, lib `vela`; crates.io `vela` is unrelated). `src/lib.rs` defines the public namespaces and prelude. `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Check effective features with `cargo tree -e features -i vela-engine`.
 
+`pelagia` is enabled by default. To omit the meteor simulation stack, disable defaults and select only the capabilities you need.
+
 ## Native app recipes (`default-features = false`)
 
 `vela-engine = { version = "0.1", default-features = false, features = [...] }`, or `cargo add vela-engine --no-default-features --features devtools,taa`.
@@ -41,10 +43,10 @@ All names are under `vela::`. **Base** means available with no default features;
 | `shader`, `shader_contracts`, `vela_shader` | base; `glsl` for compiler, `gpu` for wgpu bridge | [GLSL & TSL](shaders.md) |
 | `optics`, `post` | `transmission`, `post` respectively | [Glass](optics.md) · [HDR & TAA](post.md) |
 | `animation`, `particles` | `animation`, `particles`, `aetherloom`, `gpu-particles`, `particle-sprites` | [Clips, poses & FX](animation.md) |
-| `fluid`, `water` | `fluid`, `liquid`, `liquid-surface`, `water`, `ripples`, `droplet`, `gpu-water`, `pelagia` | [Flows, free surfaces & Pelagia](animation.md#water-and-effects) |
+| `fluid`, `water` | `fluid`, `liquid`, `gpu-liquid`, `liquid-surface`, `water`, `ripples`, `droplet`, `gpu-water`, `pelagia` | [Flows, free surfaces & Pelagia](animation.md#water-and-effects) |
 | `winit`, `pacing` | `desktop` on native desktop, not wasm/iOS/Android | [Window & pacing](desktop.md) |
 | `input`, `events`, `navigation` | same-named features; `gamepad` adds controllers | [Input](input.md) · [Gameplay](gameplay.md) |
-| `physics`, `collision` | `collision`; add `spatial`, `character` or `dynamics` | [Queries & movement](physics.md) |
+| `physics`, `collision` | `collision`; add `spatial`, `character`, `fracture` or `dynamics` | [Queries & movement](physics.md) |
 | `audio`, `audio_scene` | `audio`, `audio-scene` | [Sound](audio.md) |
 | `hud`, `ui`, `hud_kit` | `hud` for GPU; `ui` for both UI namespaces, `ui-kit`, `ui-charts` extend widgets | [Text](hud.md) · [Interaction](ui.md) |
 | `devtools` | `devtools` | [Inspector, recorder & MCP](devtools.md) |

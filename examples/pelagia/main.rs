@@ -1,9 +1,11 @@
-//! cargo run --release --example pelagia --features pelagia
-//! Left-click throws water, right-drag orbits, wheel zooms. 1/2/3 wave lab, 4 drift.
+//! cargo run --release --example pelagia
+//! B fires a missile salvo, left-click throws water, right-drag orbits, wheel zooms. R restores the meteor.
 //! --throw 600 440 --output /tmp/drift.ppm --frames 60 | --benchmark --save
 mod asteroid;
+mod barrage;
+mod cells;
 mod cryosphere;
-use asteroid::DRIFT;
+mod fracture;
 #[path = "../atom_sim/readback.rs"]
 mod readback;
 mod render;
@@ -14,7 +16,7 @@ mod tank;
 mod window;
 use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
-use tank::{MODES, Tank};
+use tank::Tank;
 use vela::{
     devtools::{Inspector, json, web},
     gpu::{self, wgpu as w},
@@ -31,19 +33,17 @@ const TITLE: &str = "Vela / Pelagia   ·   Water in microgravity";
 #[derive(Default)]
 struct Options {
     frames: Option<u32>,
-    mode: usize,
     vsync: bool,
     headless: bool,
     benchmark: bool,
     save: bool,
     no_hud: bool,
     output: Option<String>,
-    throws: Vec<Vec2>,
+    throws: Vec<(Vec2, bool)>,
 }
 impl Options {
     fn parse() -> Result<Self> {
         let mut o = Self {
-            mode: DRIFT,
             throws: Vec::with_capacity(asteroid::CAPACITY),
             ..Self::default()
         };
@@ -54,20 +54,13 @@ impl Options {
                     .with_context(|| format!("missing value for {arg}"))
             };
             match arg.as_str() {
-                "--mode" => {
-                    let mode = value()?;
-                    o.mode = MODES
-                        .iter()
-                        .position(|m| m.eq_ignore_ascii_case(&mode))
-                        .context("expected drift, lake, ocean or river")?;
-                }
-                "--throw" => {
+                "--throw" | "--barrage" => {
                     let p = Vec2::new(value()?.parse()?, value()?.parse()?);
                     ensure!(
                         p.is_finite() && o.throws.len() < asteroid::CAPACITY,
                         "invalid throw"
                     );
-                    o.throws.push(p);
+                    o.throws.push((p, arg == "--barrage"));
                     o.headless = true;
                 }
                 "--frames" => o.frames = Some(value()?.parse()?),
@@ -110,12 +103,25 @@ impl Input {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     match key {
                         KeyCode::Escape => events.exit(),
-                        KeyCode::Digit1 => tank.select(0),
-                        KeyCode::Digit2 => tank.select(1),
-                        KeyCode::Digit3 => tank.select(2),
-                        KeyCode::Digit4 => tank.select(DRIFT),
+                        KeyCode::KeyR => {
+                            *tank = Tank::new()?;
+                            demo.yaw = 0.;
+                            demo.pitch = 0.;
+                            demo.distance = 20.8;
+                        }
                         KeyCode::Space => tank.paused = !tank.paused,
-                        KeyCode::KeyJ => tank.jets = !tank.jets,
+                        KeyCode::KeyB if !tank.paused => {
+                            let size = demo.renderer.depth.texture().size();
+                            let core = demo
+                                .list
+                                .view_projection()
+                                .project_point3(tank.body.mass.center);
+                            let target = Vec2::new(
+                                (1. + core.x) * size.width as f32,
+                                (1. - core.y) * size.height as f32,
+                            ) * 0.5;
+                            demo.fire(self.cursor.unwrap_or(target), true)?;
+                        }
                         KeyCode::KeyH => demo.opts.no_hud = !demo.opts.no_hud,
                         _ => (),
                     }
@@ -136,7 +142,7 @@ impl Input {
                     && !tank.paused
                     && let Some(p) = self.cursor
                 {
-                    demo.throw(p)?;
+                    demo.fire(p, false)?;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -182,7 +188,7 @@ impl Chamber {
         size: [u32; 2],
         opts: Options,
     ) -> Result<Self> {
-        let tank = Tank::new(opts.mode)?;
+        let tank = Tank::new()?;
         let renderer = render::Renderer::new(adapter, format, size, &tank.body)?;
         let mut app = App::new();
         let camera = app
@@ -217,7 +223,7 @@ impl Chamber {
             fps: 60.,
         })
     }
-    fn throw(&mut self, p: Vec2) -> Result<()> {
+    fn fire(&mut self, p: Vec2, barrage: bool) -> Result<()> {
         let size = self.renderer.depth.texture().size();
         let uv = p / Vec2::new(size.width as f32, size.height as f32);
         let target = self
@@ -232,32 +238,26 @@ impl Chamber {
             .inverse()
             .transform_vector3(Vec3::new(0.83, -1.48, 0.));
         let tank = self.app.world.resources.get_mut::<Tank>().context("tank")?;
-        if tank.mode == DRIFT {
+        if barrage {
+            let basis = self.list.view_matrix().inverse();
+            tank.body.salvo(
+                eye,
+                target - eye,
+                basis.transform_vector3(Vec3::X),
+                basis.transform_vector3(Vec3::Y),
+            );
+        } else {
             tank.body.launch(eye, target - eye, offset);
-        } else if target.y < eye.y {
-            let at = eye + (target - eye) * (eye.y / (eye.y - target.y));
-            tank.disturb(Vec2::new(at.x, at.z));
         }
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, dt: Duration) -> Result<()> {
         let size = target.texture().size();
         let tank = self.app.world.resources.get::<Tank>().context("tank")?;
-        let (focus, yaw, pitch, distance) = if tank.mode == DRIFT {
-            (
-                tank.body.mass.center + Vec3::X * 2.7,
-                self.yaw,
-                self.pitch,
-                self.distance,
-            )
-        } else {
-            (
-                Vec3::NEG_Y * 0.73,
-                self.yaw + 0.53,
-                (self.pitch + 0.405).clamp(0.09, 1.52),
-                self.distance + 2.6,
-            )
-        };
+        let follow = (tank.body.fracture.age * 0.56).min(1.);
+        let focus = tank.body.mass.center + Vec3::X * (2.7 * (1. - follow));
+        let distance = self.distance + (tank.body.fracture.age * 2.4).min(18.);
+        let (yaw, pitch) = (self.yaw, self.pitch);
         let camera = self.app.world.scene.transform_mut(self.camera)?;
         camera.position =
             focus + Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch) * Vec3::Z * distance;
@@ -269,11 +269,14 @@ impl Chamber {
             if let Some(t) = app.world.resources.get::<Tank>() {
                 frame
                     .metric("Particles", t.live())
-                    .metric("Impacts", t.impacts)
+                    .metric("Fragments", t.body.fracture.count())
                     .metric("Water hits", t.body.hits)
+                    .metric("Detonations", t.body.barrage.hits)
+                    .metric("Ejected parcels", t.body.barrage.ejected)
                     .metric("Liquid parcels", t.body.liquid.parcels.len())
                     .metric("Merged parcels", t.body.absorbed)
-                    .metric("Misses", t.body.misses)
+                    .metric("Core hits", t.body.fracture.core_hits)
+                    .metric("Misses", t.body.misses + t.body.barrage.misses)
                     .metric("Waves (ms)", t.wave_ms)
                     .metric("Simulation (ms)", t.sim_ms);
             }
@@ -294,6 +297,7 @@ impl Chamber {
             render::telemetry(
                 &mut self.renderer.hud,
                 tank,
+                &self.list,
                 [size.width, size.height],
                 (!self.opts.headless).then_some(self.fps),
             );
@@ -333,13 +337,14 @@ fn main() -> Result<()> {
         .unwrap_or(if demo.opts.benchmark { 180 } else { 60 });
     let warmup = if demo.opts.benchmark { 12 } else { 0 };
     let dt = demo.app.schedule.fixed;
+    let water_only = demo.opts.throws.iter().all(|(_, barrage)| !barrage);
     let mut samples = Vec::with_capacity(frames as usize);
     for frame in 0..frames + warmup {
         let start = Instant::now();
         demo.draw(&view, dt)?;
         if frame == 0 {
-            for p in std::mem::take(&mut demo.opts.throws) {
-                demo.throw(p)?;
+            for (p, barrage) in std::mem::take(&mut demo.opts.throws) {
+                demo.fire(p, barrage)?;
             }
         }
         demo.renderer
@@ -352,13 +357,17 @@ fn main() -> Result<()> {
     }
     let tank = demo.app.world.resources.get::<Tank>().context("tank")?;
     ensure!(
-        tank.ticks == (frames + warmup) as usize && tank.live() > 0 && tank.fx.lost_events == 0,
+        tank.ticks == (frames + warmup) as usize
+            && tank.live() > 0
+            && tank.body.fx.lost_events == 0,
         "invalid simulation budget"
     );
     ensure!(
-        tank.ripples.rows().flatten().all(|v| v.is_finite())
-            && tank.flow.divergence_rms().is_finite()
-            && tank.body.mass.points.iter().all(|p| p.is_finite())
+        tank.body.mass.points.iter().all(|p| p.is_finite())
+            && tank.body.fracture.pieces.iter().all(|p| p.volume > 0.
+                && p.center.is_finite()
+                && p.rotation.is_finite()
+                && p.velocity.is_finite())
             && tank
                 .body
                 .liquid
@@ -367,17 +376,48 @@ fn main() -> Result<()> {
                 .all(|p| p.position.is_finite() && p.velocity.is_finite()),
         "non-finite solution"
     );
+    let f = &tank.body.fracture;
+    if water_only {
+        ensure!(
+            f.integrity() == 1. && f.drives.is_empty() && f.core_hits == 0 && f.pieces.is_empty(),
+            "liquid caused brittle damage"
+        );
+        let body = &tank.body;
+        let free = body.liquid.parcels.len() + body.retired;
+        let parcel = asteroid::SPACING.powi(3);
+        let gain = body.mass.volume - body.mass.rest_volume;
+        // Account for rounding each parcel addition to the f32 body volume.
+        let tolerance =
+            body.mass.volume * f32::EPSILON * (1 + body.injected + body.barrage.ejected) as f32;
+        ensure!(
+            body.barrage.ejected <= body.absorbed
+                && (gain + (free as f32 - body.injected as f32) * parcel).abs() <= tolerance,
+            "unbalanced liquid exchange"
+        );
+    }
+    if f.broken() {
+        ensure!(
+            f.indices.len() <= cells::MAX_INDICES
+                && f.vertices.len() <= cells::MAX_VERTICES
+                && f.indices.iter().all(|&i| (i as usize) < f.vertices.len())
+                && f.vertices.iter().flatten().flatten().all(|v| v.is_finite())
+                && (f.pieces.iter().map(|p| p.volume).sum::<f32>() - tank.body.mass.volume).abs()
+                    < 0.01,
+            "invalid fracture geometry or mass balance"
+        );
+    }
     if let Some(path) = &demo.opts.output {
         readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
     }
     let mut summary = |i: usize| {
         samples.sort_unstable_by(|a, b| a[i].total_cmp(&b[i]));
-        json!({"mean":samples.iter().map(|v|v[i]).sum::<f64>()/samples.len() as f64,"p95":samples[(samples.len()*95).div_ceil(100)-1][i]})
+        json!({"mean":samples.iter().map(|v|v[i]).sum::<f64>()/samples.len() as f64,"p95":samples[(samples.len()*95).div_ceil(100)-1][i],"max":samples[samples.len()-1][i]})
     };
     let payload = json!({
-        "frames":frames, "warmup":warmup, "resolution":SIZE, "mode":MODES[tank.mode],
-        "particles":tank.live(), "wave_grid":tank::N, "flow_grid":tank::FLOW,
-        "asteroid":{"hits":tank.body.hits,"merged":tank.body.absorbed,"misses":tank.body.misses,"parcels":tank.body.liquid.parcels.len(),"volume":tank.body.mass.volume,"nodes":tank.body.mass.nodes.len()},
+        "frames":frames, "warmup":warmup, "resolution":SIZE, "mode":"DRIFT",
+        "particles":tank.live(), "fracture":{"pieces":tank.body.fracture.count(),"triangles":f.indices.len()/3,"penetrating":f.drives.len(),"core_hits":tank.body.fracture.core_hits,"age":tank.body.fracture.age,"energy_j_kg":tank.body.fracture.specific},
+        "barrage":{"impacts":tank.body.barrage.hits,"misses":tank.body.barrage.misses,"in_flight":tank.body.barrage.flight.len(),"ejected":tank.body.barrage.ejected,"peak_parcels":tank.body.barrage.peak},
+        "asteroid":{"hits":tank.body.hits,"merged":tank.body.absorbed,"misses":tank.body.misses,"parcels":tank.body.liquid.parcels.len(),"injected":tank.body.injected,"retired":tank.body.retired,"volume":tank.body.mass.volume,"nodes":tank.body.mass.nodes.len()},
         "waves_ms":summary(0),"simulation_ms":summary(1),"frame_ms":summary(2)
     });
     println!("{payload}");

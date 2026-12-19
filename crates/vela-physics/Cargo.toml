@@ -13,6 +13,7 @@ test = false
 [features]
 default = []
 simd = []
+fracture = ["glam/f64"]
 spatial = []
 character = ["spatial"]
 dynamics = ["spatial"]

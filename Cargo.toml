@@ -33,7 +33,7 @@ test = false
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
     "devtools", "input", "events", "navigation", "ui-charts",
-    "lighting", "taa", "optics", "example-sound",
+    "lighting", "taa", "optics", "example-sound", "pelagia",
 ]
 software = ["vela-lighting?/software"]
 audio = ["dep:vela-audio", "vela-audio/simd"]
@@ -63,12 +63,14 @@ gpu-particles = ["gpu", "dep:vela-particles", "vela-particles/gpu"]
 particle-sprites = ["particles", "gpu"]
 fluid = ["dep:vela-fluid"]
 liquid = ["fluid", "vela-fluid/liquid"]
+gpu-liquid = ["liquid", "gpu"]
 liquid-surface = ["liquid", "vela-fluid/surface"]
 water = ["dep:vela-water"]
 ripples = ["water", "vela-water/ripples"]
 gpu-water = ["water", "gpu"]
 droplet = ["water", "vela-water/droplet"]
-pelagia = ["devtools", "gpu-water", "ripples", "droplet", "liquid-surface", "aetherloom", "particle-sprites"]
+fracture = ["collision", "vela-physics/fracture"]
+pelagia = ["devtools", "fracture", "spatial", "droplet", "gpu-liquid", "aetherloom", "particle-sprites"]
 animation-demo = ["advanced-lighting", "texture-rgba8", "csm", "animation-state", "root-motion", "gpu-skinning", "morph-targets", "character", "gpu-particles", "taa", "motion-vectors", "devtools"]
 animation-state = ["animation-blending", "vela-animation/state-machine"]
 root-motion = ["animation-blending", "vela-animation/root-motion"]

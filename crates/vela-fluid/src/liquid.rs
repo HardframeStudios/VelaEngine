@@ -139,6 +139,13 @@ impl Liquid {
             self.scratch[i].next = self.buckets[index].replace(i);
         }
     }
+    /// Rebuild pairs from current positions after compaction or emission.
+    pub fn refresh_neighbors(&mut self) {
+        for (p, s) in self.parcels.iter().zip(&mut self.scratch) {
+            s.predicted = p.position;
+        }
+        self.neighbors();
+    }
     /// One fixed substep. Apply boundaries to `parcels` after each call.
     pub fn step(&mut self, dt: f32, acceleration: impl Fn(Vec3) -> Vec3) {
         if dt <= 0. || !dt.is_finite() {
@@ -194,14 +201,28 @@ impl Liquid {
         for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
             p.position = s.predicted;
         }
-        // Symmetric XSPH viscosity and short-range cohesion preserve net momentum.
+        // A pressure-only free surface can collapse into pairs below rest
+        // density. Reverse the attractive force below 0.8 spacing. Accumulate
+        // symmetric impulses from the same velocity field (Jacobi XSPH).
+        let viscosity = (self.viscosity * dt * 180.).clamp(0., 0.5);
+        for s in &mut *rows {
+            s.sum = Vec3::ZERO;
+        }
         for pair in &self.pairs {
             let (a, b) = (pair.a, pair.b);
+            let distance = rows[a].predicted.distance(rows[b].predicted) / self.spacing;
+            let tension = (5. * (distance - 0.8)).clamp(-1., 1.);
+            // Bound the sum of viscosity weights even in a compressed jet.
+            // Both endpoints use the same divisor to conserve momentum.
+            let density = rows[a].density.max(rows[b].density).max(1.);
             let dv = (self.parcels[b].velocity - self.parcels[a].velocity)
-                * (pair.weight * self.viscosity)
-                + pair.gradient * (dt * self.cohesion);
-            self.parcels[a].velocity += dv;
-            self.parcels[b].velocity -= dv;
+                * (pair.weight * viscosity / density)
+                + pair.gradient * (dt * self.cohesion * tension);
+            rows[a].sum += dv;
+            rows[b].sum -= dv;
+        }
+        for (p, s) in self.parcels.iter_mut().zip(rows) {
+            p.velocity += s.sum;
         }
     }
 }

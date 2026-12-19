@@ -1,32 +1,53 @@
 //! In the co-moving frame of a drifting body. Material leaving the surface
 //! becomes free ice. Liquid parcels feel gravity and exchange momentum on contact.
+use super::barrage::{Barrage, ROCKS, SPRAY};
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use vela::{
     aetherloom::{Aetherloom, Emitter, Module},
     fluid::Liquid,
     particles::{Shape, Source, Style},
     prelude::*,
-    water::Droplet,
+    water::{Droplet, droplet::SurfaceContact},
 };
 
-pub const DRIFT: usize = 3;
+use super::fracture::Fracture;
 pub const CAPACITY: usize = 24;
 pub const PARCELS: usize = 4096;
 pub const ICE: usize = 2400;
 pub const SPACING: f32 = 0.14;
 
+pub struct Splash {
+    pub surface: SurfaceContact,
+    pub count: usize,
+    pub normal_energy: f32,
+    pub tangent: Vec3,
+    pub start: f32,
+}
 pub struct Shot {
+    pub splash: Option<Splash>,
     pub id: u64,
     pub remaining: usize,
     pub hit: bool,
     pub age: f32,
 }
+pub struct Launch {
+    pub center: Vec3,
+    pub velocity: Vec3,
+    pub offset: Vec3,
+}
 pub struct Asteroid {
+    pub fracture: Fracture,
+    pub barrage: Barrage,
     pub mass: Droplet,
     pub liquid: Liquid,
     pub fx: Aetherloom,
     pub shots: Vec<Shot>,
+    pub pending: VecDeque<Launch>,
+    pub cooldown: f32,
     pub launched: u64,
+    pub injected: usize,
+    pub retired: usize,
     pub hits: usize,
     pub misses: usize,
     pub absorbed: usize,
@@ -51,7 +72,7 @@ impl Asteroid {
         })
         .context("free surface")?;
         let liquid = Liquid::new(PARCELS, SPACING).context("liquid capacity")?;
-        let mut fx = Aetherloom::new(2, ICE);
+        let mut fx = Aetherloom::new(5, ICE);
         let mut ice = Emitter::new(
             ICE,
             6723,
@@ -117,12 +138,62 @@ impl Asteroid {
         });
         fx.add(ice.with(drift));
         fx.add(snow.with(drift));
+        fx.add(Emitter::new(
+            ROCKS,
+            913,
+            Source {
+                shape: Shape::Sphere { radius: 0.14 },
+                lifetime: [1.9, 4.],
+                ..Default::default()
+            },
+        ));
+        for (seed, lifetime, start, end, radius, shutter) in [
+            (
+                247,
+                [0.09, 0.51],
+                Vec4::new(4.2, 2.2, 0.8, 1.),
+                Vec4::new(1., 0.11, 0.02, 0.),
+                [0.098, 0.024],
+                0.028,
+            ),
+            (
+                641,
+                [0.27, 1.8],
+                Vec4::new(0.72, 0.91, 1., 0.72),
+                Vec4::new(0.29, 0.59, 0.93, 0.),
+                [0.057, 0.022],
+                0.012,
+            ),
+        ] {
+            let mut e = Emitter::new(
+                10000,
+                seed,
+                Source {
+                    shape: Shape::Sphere { radius: 0.18 },
+                    lifetime,
+                    ..Default::default()
+                },
+            );
+            e.style = Style {
+                start,
+                end,
+                radius,
+                shutter,
+            };
+            fx.add(e);
+        }
         Ok(Self {
+            fracture: Fracture::new(),
+            barrage: Barrage::new(),
             mass,
             liquid,
             fx,
             shots: Vec::with_capacity(CAPACITY),
+            pending: VecDeque::with_capacity(CAPACITY),
+            cooldown: 0.,
             launched: 0,
+            injected: 0,
+            retired: 0,
             hits: 0,
             misses: 0,
             absorbed: 0,
@@ -130,7 +201,7 @@ impl Asteroid {
         })
     }
     pub fn launch(&mut self, eye: Vec3, ray: Vec3, offset: Vec3) {
-        if self.shots.len() >= CAPACITY || self.liquid.parcels.len() + 128 > PARCELS {
+        if self.shots.len() + self.pending.len() >= CAPACITY {
             return;
         }
         let Some(direction) = ray.try_normalize() else {
@@ -139,28 +210,72 @@ impl Asteroid {
         // Start at the lower edge of the camera and aim at the cursor on the
         // focal plane. The aim ray is not a hit test. Never snap onto the target.
         let center = eye + direction * 4.8 + offset;
-        let focus = eye + direction * (eye.distance(self.mass.center) - 3.);
+        let focus = eye + direction * (eye.distance(self.mass.center));
         let velocity = (focus - center).normalize_or_zero() * 25.;
+        self.pending.push_back(Launch {
+            center,
+            velocity,
+            offset,
+        });
+    }
+    pub fn discharge(&mut self, dt: f32) {
+        // A second incompressible slug cannot occupy the first one's volume.
+        // Allow the 1.6 m slug plus one kernel diameter to clear the nozzle.
+        self.cooldown = (self.cooldown - dt).max(0.);
+        if self.cooldown > 0.
+            || self.shots.len() >= CAPACITY
+            || self.liquid.parcels.len() + 180 > PARCELS
+        {
+            return;
+        }
+        let Some(Launch {
+            center,
+            velocity,
+            offset,
+        }) = self.pending.pop_front()
+        else {
+            return;
+        };
+        self.cooldown = 0.08;
         let id = self.launched;
-        let remaining = self.liquid.ball(center, 0.394, velocity, id);
+        let remaining = self.liquid.ball(center, 0.46, velocity, id);
         if remaining > 0 {
             let start = self.liquid.parcels.len() - remaining;
+            // Tip the slug across the line of sight so the rotating neck is
+            // visible even when firing straight at the centre of the body.
+            let axis = (velocity.normalize_or_zero() - 0.94 * offset.normalize_or_zero())
+                .normalize_or_zero();
+            let (x, y) = axis.any_orthonormal_pair();
+            // A stretched, curling slug exiting the nozzle. Shear each slice;
+            // the axial stretch cancels the cross-section compression.
             for p in &mut self.liquid.parcels[start..] {
                 let r = p.position - center;
-                p.velocity +=
-                    Vec3::new(0.86, 1.1, 0.42).cross(r) + r * Vec3::new(0.44, -0.19, -0.25);
+                let z = r.z / 0.46;
+                let slice = x * r.x + y * r.y;
+                let bend = x * (0.24 * z * z) + y * (0.085 * (4. * z).sin());
+                p.position = center + axis * (1.69 * r.z) + slice / 1.3 + bend;
+                p.velocity += axis.cross(slice) * 2.2
+                    + bend * 1.3
+                    + axis * (0.9 * z - 2.1 * z.min(0.).powi(2));
             }
             self.shots.push(Shot {
                 id,
+                splash: None,
                 remaining,
                 hit: false,
                 age: 0.,
             });
             self.launched += 1;
+            self.injected += remaining;
+            self.barrage.peak = self.barrage.peak.max(self.liquid.parcels.len());
         }
     }
     pub fn step(&mut self, dt: f32) {
+        self.discharge(dt);
         self.fx.step(dt, &());
+        self.propagate(dt);
+        self.advance_salvo(dt);
+
         for shot in &mut self.shots {
             shot.age += dt;
         }
@@ -169,66 +284,110 @@ impl Asteroid {
         self.phase += dt * 0.64;
         let (s, c) = self.phase.sin_cos();
         let tide = Vec3::new(c, s, 0.);
-        for node in &mut mass.nodes {
-            node.speed += dt * 0.25 * (3. * node.axis.dot(tide).powi(2) - 1.);
+        if !self.fracture.broken() {
+            for node in &mut mass.nodes {
+                node.speed += dt * 0.25 * (3. * node.axis.dot(tide).powi(2) - 1.);
+            }
         }
         let volume = SPACING.powi(3);
-        let substeps = (dt * 25. / SPACING).ceil().max(1.) as usize;
+        let max_speed = self
+            .liquid
+            .parcels
+            .iter()
+            .map(|p| p.velocity.length_squared())
+            .fold(0., f32::max)
+            .sqrt();
+        let substeps = (dt * max_speed / (SPACING * 0.8)).ceil().clamp(1., 16.) as usize;
+        // G times density (1000 kg/m³). At this scale surface forces dominate.
+        let gm = 6.6743e-8 * mass.volume;
         for _ in 0..substeps {
             if self.liquid.parcels.is_empty() {
                 break;
             }
             self.liquid.step(dt / substeps as f32, |p| {
                 let d = mass.center - p;
-                d * (38. / (d.length_squared() + 0.3).powf(1.5))
+                let r2 = d.length_squared().max(0.01);
+                d * (gm / (r2 * r2.sqrt()))
             });
             self.liquid.parcels.retain_mut(|p| {
                 let Some(shot) = self.shots.iter_mut().find(|s| s.id == p.tag) else {
                     return false;
                 };
                 let v = p.position - mass.center;
-                if shot.age > 3. || (v.length_squared() > 18. * 18. && v.dot(p.velocity) > 0.) {
+                // Retire outbound water in the co-moving frame. Keep slow
+                // spray around for return contacts, with a bounded lifetime.
+                if shot.age > 12.
+                    || (v.length_squared() > 18. * 18. && v.dot(p.velocity - mass.velocity) > 0.)
+                {
+                    self.retired += 1;
                     shot.remaining -= 1;
                     return false;
                 }
-                if v.length_squared() > 8.5 * 8.5 * mass.scale * mass.scale {
+                let Some((h, owner)) = self.fracture.inside(mass, p.position) else {
                     return true;
-                }
-                let index = mass.nearest(p.position);
-                let n = mass.normals[index];
-                let distance = (v - mass.points[index]).dot(n);
-                if distance > 0. {
-                    return true;
-                }
+                };
+                let n = h.normal;
                 if !shot.hit {
                     self.hits += 1;
                     shot.hit = true;
-                    let e = &mut self.fx.emitters[0];
-                    e.burst(
-                        Source {
-                            origin: p.position,
-                            velocity: n * 3.7,
-                            ..e.source
-                        },
-                        148,
-                        &(),
-                    );
                 }
-                let speed = (p.velocity - mass.velocity).dot(n);
+                let relative = p.velocity - h.velocity;
+                let speed = relative.dot(n);
                 // Glancing parcels skim across the surface. The impulse on
                 // the body is equal and opposite; normal arrivals coalesce.
-                if speed < -1. && speed.abs() < 0.68 * p.velocity.length() {
+                if speed < -1. && speed.abs() < 0.68 * relative.length() {
                     let impulse = n * (-1.27 * speed);
                     p.velocity += impulse;
-                    p.position += n * (0.025 - distance);
-                    mass.velocity -= impulse * (volume / mass.volume);
+                    p.position = h.position + n * 0.04;
+                    if let Some(i) = owner {
+                        let b = &mut self.fracture.pieces[i];
+                        b.velocity -= impulse * (volume / b.volume);
+                        b.spin -= (h.position - b.center).cross(impulse) * (volume / b.inertia);
+                    } else {
+                        mass.velocity -= impulse * (volume / mass.volume);
+                    }
                     return true;
                 }
-                mass.absorb(index, volume, p.velocity);
-                self.absorbed += 1;
+                if let Some(i) = owner {
+                    let b = &mut self.fracture.pieces[i];
+                    b.spin += (h.position - b.center).cross(p.velocity - h.velocity)
+                        * (volume / b.inertia);
+                    b.volume += volume;
+                    b.velocity += (p.velocity - b.velocity) * (volume / b.volume);
+                    mass.volume += volume;
+                } else {
+                    // Water joins water. Only coalescing parcels feed the
+                    // sheet; a skim or a secondary drop cannot excavate it.
+                    if p.tag & SPRAY == 0 && speed < 0. {
+                        let s = shot.splash.get_or_insert(Splash {
+                            surface: h,
+                            count: 0,
+                            normal_energy: 0.,
+                            tangent: Vec3::ZERO,
+                            start: shot.age,
+                        });
+                        s.count += 1;
+                        s.normal_energy += speed * speed;
+                        s.tangent += relative - n * speed;
+                    }
+                    mass.absorb(h.index, volume, p.velocity);
+                }
+                if p.tag & SPRAY == 0 {
+                    self.absorbed += 1;
+                }
                 shot.remaining -= 1;
                 false
             });
+        }
+        let mut splashes: [Option<Splash>; CAPACITY] = std::array::from_fn(|_| None);
+        for (slot, shot) in splashes.iter_mut().zip(&mut self.shots) {
+            if shot
+                .splash
+                .as_ref()
+                .is_some_and(|s| shot.remaining == 0 || shot.age - s.start >= 0.05)
+            {
+                *slot = shot.splash.take();
+            }
         }
         self.shots.retain(|s| {
             if s.remaining == 0 && !s.hit {
@@ -236,6 +395,28 @@ impl Asteroid {
             }
             s.remaining != 0
         });
+        if !self.fracture.broken() {
+            for s in splashes.into_iter().flatten() {
+                // Ring populations are 12, 19, 25, 31 at the rest spacing.
+                // Bound ejecta by arriving volume. A gentle contact only merges.
+                let rows = match s.count {
+                    87.. => 4,
+                    56.. => 3,
+                    31.. => 2,
+                    _ => continue,
+                };
+                let normal = (s.normal_energy / s.count as f32).sqrt();
+                if normal < 2. {
+                    continue;
+                }
+                let drift = s.tangent * (0.27 / s.count as f32);
+                self.crown(s.surface, rows, normal * 0.22, drift);
+            }
+        }
+        self.barrage.peak = self.barrage.peak.max(self.liquid.parcels.len());
+        if !self.liquid.parcels.is_empty() {
+            self.liquid.refresh_neighbors();
+        }
     }
 }
 fn noise(p: Vec3) -> f32 {

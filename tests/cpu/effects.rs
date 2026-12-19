@@ -182,5 +182,91 @@ fn welded_surface_absorbs_volume_and_momentum_across_seams() -> anyhow::Result<(
     assert!((d.mesh_volume() - d.rest_volume - 0.01).abs() < 1e-5);
     assert!((d.velocity.y * d.volume + 0.02).abs() < 1e-6);
     assert!(d.nodes[hit].height < 0.);
+    for (id, tri) in d.triangles.iter().enumerate() {
+        let [a, b, c] = tri.map(|i| d.points[i as usize]);
+        let p = a * 0.4 + b * 0.23 + c * 0.37;
+        let h = d.contact(d.center + p * 1.1);
+        assert_eq!(h.triangle, id);
+        assert!(h.position.distance(d.center + p) < 1e-5);
+        assert!((h.distance - p.length() * 0.1).abs() < 1e-5);
+        assert!(h.normal.dot(p) > 0.8);
+    }
+    let momentum = d.velocity * d.volume;
+    let out = Vec3::new(-3., 4., 7.);
+    assert!(!d.eject(d.volume, out));
+    assert!(!d.eject(0.01, Vec3::NAN));
+    assert!(d.eject(0.01, out));
+    assert!((d.velocity * d.volume + out * 0.01).distance(momentum) < 1e-6);
+    d.step(0.01);
+    assert!((d.mesh_volume() - d.rest_volume).abs() < 1e-5);
     Ok(())
+}
+
+#[cfg(feature = "liquid")]
+#[test]
+fn tension_repels_close_pairs_and_binds_a_free_sheet() -> anyhow::Result<()> {
+    let mut f = vela::fluid::Liquid::new(3, 0.1).context("liquid")?;
+    for (gap, sign) in [(0.05, -1.), (0.13, 1.)] {
+        f.parcels.clear();
+        for x in [0., gap, 1.] {
+            f.ball(Vec3::X * x, 0., Vec3::ZERO, 0);
+        }
+        f.step(1. / 180., |_| Vec3::ZERO);
+        assert!(f.parcels[0].velocity.x * sign > 0.);
+        assert_eq!(f.parcels[0].velocity, -f.parcels[1].velocity);
+        f.parcels.swap_remove(0);
+        f.refresh_neighbors();
+        assert!(f.pairs.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fracture")]
+#[test]
+fn fracture_pairs_cut_faces_and_preserves_volume() {
+    use vela::{
+        glam::{Vec3, Vec4},
+        physics::{Aabb, fracture::Voronoi},
+    };
+    let mut cutter = Voronoi::new(5, 1);
+    let bounds = Aabb {
+        center: Vec3::ZERO,
+        half: Vec3::ONE,
+    };
+    let mut volumes = [0.; 5];
+    let mut area = [Vec3::ZERO; 5];
+    let sites = [
+        Vec3::ZERO,
+        Vec3::X * 0.35,
+        Vec3::Y * 0.6,
+        -Vec3::Z * 0.2,
+        Vec3::splat(-0.52),
+    ];
+    let mut shared = 0;
+    assert!(
+        cutter.fracture(bounds, &[Vec4::new(1., 1., 1., 2.)], &sites, |face| {
+            let a = face.polygon[0];
+            for edge in face.polygon[1..].windows(2) {
+                let normal = (edge[0] - a).cross(edge[1] - a);
+                assert!(normal.dot(face.plane.truncate()) >= -1e-6);
+                let volume = a.dot(normal) / 6.;
+                volumes[face.cell] += volume;
+                area[face.cell] += normal;
+                if let Some(i) = face.neighbor {
+                    assert!(i > face.cell);
+                    shared += 1;
+                    volumes[i] -= volume;
+                    area[i] -= normal;
+                }
+            }
+        })
+    );
+    assert!(shared > 0 && volumes.iter().all(|v| *v > 0.));
+    assert!(area.iter().all(|n| n.length() < 1e-5));
+    assert!((volumes.iter().sum::<f32>() - (8. - 1. / 6.)).abs() < 1e-5);
+    for invalid in [[Vec3::X, Vec3::X], [Vec3::ZERO, Vec3::NAN]] {
+        assert!(!cutter.fracture(bounds, &[], &invalid, |_| panic!(
+            "invalid input emitted geometry"
+        )));
+    }
 }

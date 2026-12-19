@@ -1,4 +1,6 @@
 //! Y-up, world-space queries. No renderer, animation, or global simulation clock.
+#[cfg(feature = "fracture")]
+pub mod fracture;
 pub mod shapes;
 pub use shapes::*;
 #[cfg(feature = "spatial")]

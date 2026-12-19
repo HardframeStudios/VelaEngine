@@ -686,6 +686,22 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
         if drift {
+            if let Some(b) = r.get("barrage") {
+                let _ = writeln!(
+                    out,
+                    "\n{} detonations, {} missile misses, {} ejected parcels, {} peak liquid parcels.",
+                    b["impacts"], b["misses"], b["ejected"], b["peak_parcels"]
+                );
+            }
+            if let Some(f) = r.get("fracture") {
+                let _ = writeln!(
+                    out,
+                    "\n{} core hits, {} pieces, {} J/kg coupled energy.",
+                    f["core_hits"],
+                    f["pieces"],
+                    opt_f(f.get("energy_j_kg"), 3)
+                );
+            }
             let body = &r["asteroid"];
             let _ = writeln!(
                 out,

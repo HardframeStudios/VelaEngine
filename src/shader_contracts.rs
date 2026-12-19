@@ -213,12 +213,28 @@ pub fn sprites_contract() -> ShaderContract {
         .fragment_entry("fragment")
 }
 
+#[cfg(feature = "gpu-liquid")]
+pub fn liquid_contract() -> ShaderContract {
+    ShaderContract::new("liquid")
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(48))
+        .storage_ro(0, 1, "drops", StageMask::VERTEX, Some(64))
+        .texture_2d(0, 2, "scene", StageMask::FRAGMENT, false)
+        .texture_2d(0, 3, "front", StageMask::FRAGMENT, false)
+        .texture_2d(0, 4, "column", StageMask::FRAGMENT, false)
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+        .vertex_entry("screen")
+        .fragment_entry("resolve")
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
         scene_contract(),
         #[cfg(feature = "gpu-water")]
         water_contract(),
+        #[cfg(feature = "gpu-liquid")]
+        liquid_contract(),
         #[cfg(feature = "particle-sprites")]
         sprites_contract(),
         #[cfg(feature = "textures")]

@@ -1,15 +1,11 @@
 use super::tank::*;
 use super::{
-    asteroid::{Asteroid, DRIFT},
+    asteroid::{Asteroid, PARCELS},
     cryosphere::Cryosphere,
 };
 use anyhow::{Context, Result};
 use vela::{
-    gpu::{
-        self,
-        effects::{Sprites, WaterPatch},
-        wgpu as w,
-    },
+    gpu::{self, effects::Sprites, liquid::LiquidPass, wgpu as w},
     hud::Hud,
     prelude::*,
     shader::{ShaderContract, compile_glsl_str},
@@ -18,7 +14,7 @@ use vela::{
 pub struct Renderer {
     pub device: w::Device,
     pub queue: w::Queue,
-    pub patch: WaterPatch,
+    pub liquid: LiquidPass,
     pub cryosphere: Cryosphere,
     pub sprites: Sprites,
     pub sky: w::RenderPipeline,
@@ -33,11 +29,6 @@ impl Renderer {
         body: &Asteroid,
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
-        let mut patch =
-            WaterPatch::new(&device, format, [N as u32; 2], DX).context("water capacity")?;
-        patch.origin = ORIGIN;
-        patch.grid = 0.37;
-        patch.sides = true;
         let cryosphere = Cryosphere::new(&device, format, body)?;
         let sprites = Sprites::new(&device, format, 39000).context("sprite capacity")?;
         let compiled = compile_glsl_str(
@@ -76,13 +67,16 @@ impl Renderer {
             multiview_mask: None,
         });
         let depth = Self::depth(&device, size);
+        let mut liquid = LiquidPass::new(&device, format, depth.texture().size(), PARCELS as u32)
+            .context("liquid stream")?;
+        liquid.shutter = 0.032;
         let mut hud = Hud::new(&device, format);
         hud.glyphs.reserve(640);
         Ok(Self {
             device,
             queue,
-            patch,
             cryosphere,
+            liquid,
             sprites,
             sky,
             depth,
@@ -112,37 +106,56 @@ impl Renderer {
         if self.depth.texture().size() != size {
             self.depth = Self::depth(&self.device, [size.width, size.height]);
         }
-        self.sprites.instances.clear();
-        if tank.mode == DRIFT {
-            self.cryosphere
-                .upload(&self.queue, view, &tank.body, tank.time);
-            let snow = &tank.body.fx.emitters[1];
-            self.sprites.append(&snow.pool.live, snow.style);
-        } else {
-            for (y, row) in self
-                .patch
-                .cells
-                .as_chunks_mut::<N>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                let start = tank.ripples.index(0, y);
-                for (x, cell) in row.iter_mut().enumerate() {
-                    let i = start + x;
-                    let dye = tank.flow.density(Vec2::new(x as f32, y as f32) * DX);
-                    *cell = [tank.ripples.elevation[i], tank.ripples.velocity[i], dye, 0.];
-                }
-            }
-            self.patch
-                .upload(&self.queue, view, &tank.water, tank.time, true);
-            for e in &tank.fx.emitters {
-                self.sprites.append(&e.pool.live, e.style);
-            }
+        let wet = !tank.body.liquid.parcels.is_empty();
+        if wet {
+            self.liquid.resize(&self.device, size);
+            assert!(self.liquid.upload(&self.queue, view, &tank.body.liquid));
         }
+        self.sprites.instances.clear();
+        self.cryosphere
+            .upload(&self.queue, view, &tank.body, tank.time);
+        for i in [1, 3, 4] {
+            let e = &tank.body.fx.emitters[i];
+            self.sprites.append(&e.pool.live, e.style);
+        }
+        tank.body.barrage.glow(&mut self.sprites);
         self.sprites.upload(&self.queue, view);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: if wet { &self.liquid.scene } else { target },
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::BLACK),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(w::Operations {
+                        load: w::LoadOp::Clear(0.),
+                        store: if wet {
+                            w::StoreOp::Store
+                        } else {
+                            w::StoreOp::Discard
+                        },
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.sky);
+            pass.draw(0..3, 0..1);
+            self.cryosphere.draw(&mut pass);
+            self.sprites.draw(&mut pass);
+            if !wet {
+                self.hud.draw(&self.device, &self.queue, &mut pass);
+            }
+        }
+        if wet {
+            self.liquid.accumulate(&mut encoder, &self.depth);
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 color_attachments: &[Some(w::RenderPassColorAttachment {
                     view: target,
@@ -156,111 +169,139 @@ impl Renderer {
                 depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(w::Operations {
-                        load: w::LoadOp::Clear(0.),
+                        load: w::LoadOp::Load,
                         store: w::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.sky);
-            pass.draw(0..3, 0..1);
-            if tank.mode == DRIFT {
-                self.cryosphere.draw(&mut pass);
-            } else {
-                self.patch.draw(&mut pass);
-            }
-            self.sprites.draw(&mut pass);
+            self.liquid.draw(&mut pass);
             self.hud.draw(&self.device, &self.queue, &mut pass);
         }
         self.queue.submit([encoder.finish()]);
     }
 }
 
-pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: Option<f32>) {
+pub fn telemetry(
+    h: &mut Hud,
+    tank: &Tank,
+    view: &RenderList,
+    [width, height]: [u32; 2],
+    fps: Option<f32>,
+) {
     let (w, b) = (width as f32, height as f32);
-    let s = (w / 1500.).min(b / 850.).clamp(0.62, 2.5);
-    let cyan = [84, 235, 232, 255];
-    let muted = [138, 172, 203, 255];
-    let white = [228, 246, 255, 255];
-    let amber = [255, 190, 105, 255];
-    let m = 36. * s;
-    h.rect([m, m, 4. * s, 57. * s], cyan);
-    h.text([m + 17. * s, m], 3.5 * s, white, "P E L A G I A");
+    let s = (w / 1450.).min(b / 810.).min(2.5);
+    let unit = |v: f32| v * s;
+    let m = unit(32.);
+    let ink = [1, 3, 8, 207];
+    let white = [223, 241, 255, 255];
+    let muted = [110, 151, 192, 255];
+    let ice = [66, 206, 255, 255];
+    let warm = [255, 144, 62, 255];
+    let f = &tank.body.fracture;
+    let (status, tint) = if tank.paused {
+        ("PAUSED", warm)
+    } else if f.broken() {
+        ("DISRUPTED", warm)
+    } else if !f.drives.is_empty() {
+        ("PENETRATING", warm)
+    } else if !tank.body.barrage.flight.is_empty() || tank.body.shots.iter().any(|shot| !shot.hit) {
+        ("IN FLIGHT", ice)
+    } else if tank.body.shots.iter().any(|s| s.hit && s.age < 1.2) {
+        ("SPLASH", ice)
+    } else if f.specific > 0. {
+        ("FRACTURED", warm)
+    } else {
+        ("FREE DRIFT", ice)
+    };
+    if !f.broken() && f.drives.is_empty() && !tank.paused {
+        let p = view.view_projection().project_point3(tank.body.mass.center);
+        let (x, y) = ((1. + p.x) * w * 0.5, (1. - p.y) * b * 0.5);
+        // An aiming reference in screen space, not a target lock.
+        for (dx, dy) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
+            let u = x + dx * unit(18.);
+            let v = y + dy * unit(18.);
+            for (d, t) in [(3.5, [2, 9, 20, 157]), (1.5, [154, 227, 255, 224])] {
+                h.rect(
+                    [u - unit(4. + 4. * dx), v - unit(d / 2.), unit(8.), unit(d)],
+                    t,
+                );
+                h.rect(
+                    [u - unit(d / 2.), v - unit(4. + 4. * dy), unit(d), unit(8.)],
+                    t,
+                );
+            }
+        }
+        h.rect([x - unit(28.), y + unit(27.), unit(56.), unit(17.)], ink);
+        h.text([x - unit(20.), y + unit(31.)], 1.25 * s, ice, "CORE");
+    }
+    h.rect([m, m, unit(242.), unit(76.)], ink);
+    h.rect([m, m, unit(3.), unit(76.)], tint);
+    h.text([m + unit(18.), m + unit(13.)], 3. * s, white, "PELAGIA");
+    h.text([m + unit(19.), m + unit(49.)], 1.5 * s, tint, status);
+    let x = w - m - unit(256.);
+    h.rect([x, m, unit(256.), unit(106.)], ink);
+    let x = x + unit(16.);
+    let y = m + unit(14.);
+    h.text([x, y], 1.5 * s, muted, "CORE INTEGRITY");
+    let integrity = f.integrity();
     h.text(
-        [m + 17. * s, m + 43. * s],
+        [x + unit(174.), y],
         1.5 * s,
-        cyan,
-        "HYDRODYNAMICS   /   01",
+        tint,
+        &format!("{:3.0}%", 100. * integrity),
     );
-    let x = w - m - 228. * s;
-    h.text([x, m], 1.5 * s, muted, "AETHERLOOM  /  LIVE");
-    h.text(
-        [x, m + 26. * s],
-        2. * s,
-        white,
-        &format!("{:05} TRACERS", tank.live()),
-    );
-    h.text(
-        [x, m + 53. * s],
-        1.5 * s,
-        amber,
-        &match fps {
-            Some(fps) => format!("{:03} FPS   {:4.2} MS", fps.round() as u32, tank.sim_ms),
-            None => format!("FIXED   {:4.2} MS", tank.sim_ms),
-        },
-    );
-    if tank.mode == DRIFT {
-        h.text(
-            [m, b - m - 56. * s],
-            1.65 * s,
-            cyan,
-            &format!(
-                "HIT {:02}   MISS {:02}   LIQUID {:04}",
-                tank.body.hits,
-                tank.body.misses,
-                tank.body.liquid.parcels.len()
-            ),
+    for i in 0..20 {
+        h.rect(
+            [x + unit(11.3 * i as f32), y + unit(23.), unit(9.), unit(6.)],
+            if (i as f32) < 20. * integrity {
+                ice
+            } else {
+                [17, 32, 50, 255]
+            },
         );
-        h.text(
-            [m, b - m - 15. * s],
-            1.5 * s,
-            white,
-            "LMB  THROW WATER    RMB  ORBIT    SPACE  HOLD    H  HUD",
-        );
-        h.text([x, b - m - 56. * s], 1.65 * s, cyan, "04   /   ICE DRIFT");
-        h.text([x, b - m - 15. * s], 1.5 * s, muted, "1 2 3   WAVE LAB");
-        return;
     }
     h.text(
-        [m, b - m - 80. * s],
-        1.5 * s,
-        muted,
-        "WAVE BASIN   /   12 M",
-    );
-    h.text([m, b - m - 54. * s], 2.5 * s, cyan, MODES[tank.mode]);
-    h.text(
-        [m, b - m - 15. * s],
+        [x, y + unit(44.)],
         1.5 * s,
         white,
-        "1 2 3   WATER    4   DRIFT    J   JETS    SPACE   HOLD    H   HUD",
+        &format!("{:02} PCS  {:05} FX", f.count(), tank.live()),
     );
-    h.text([x, b - m - 15. * s], 1.5 * s, muted, "LMB   PULSE");
-    h.text([x, b - m - 91. * s], 1.5 * s, cyan, "ELEVATION   /   X");
-    for (i, v) in tank.ripples.elevation[tank.ripples.index(0, N / 2)..][..N]
-        .iter()
-        .step_by(2)
-        .enumerate()
-    {
-        let len = (v * 520.).clamp(-24., 24.);
-        h.rect(
-            [
-                x + i as f32 * 1.75 * s,
-                b - m - (51. + len.max(0.)) * s,
-                1.5 * s,
-                (1. + len.abs()) * s,
-            ],
-            if len < 0. { muted } else { cyan },
+    let rate = fps.map_or_else(|| "FIXED".to_owned(), |v| format!("{:3.0} FPS", v));
+    h.text(
+        [x, y + unit(68.)],
+        1.5 * s,
+        muted,
+        &format!("{}  {:4.2} MS", rate, tank.sim_ms),
+    );
+    let y = b - m - unit(48.);
+    let mut x = (w - unit(1110.)) * 0.5;
+    h.rect([x, y, unit(1110.), unit(48.)], ink);
+    x += unit(18.);
+    for (key, label, width) in [
+        ("LMB", "WATER", 161.),
+        ("B", "SALVO", 132.),
+        ("RMB", "ORBIT", 155.),
+        ("WHEEL", "ZOOM", 170.),
+        ("SPACE", if tank.paused { "PLAY" } else { "PAUSE" }, 194.),
+        ("R", "RESET", 140.),
+        ("H", "HUD", 110.),
+    ] {
+        let key_w = unit(16. + 12. * key.len() as f32);
+        let tint = if key == "B" || (key == "R" && f.broken()) {
+            warm
+        } else {
+            ice
+        };
+        h.rect([x, y + unit(11.), key_w, unit(26.)], [9, 22, 39, 245]);
+        h.text([x + unit(8.), y + unit(18.)], 1.5 * s, tint, key);
+        h.text(
+            [x + key_w + unit(10.), y + unit(18.)],
+            1.5 * s,
+            white,
+            label,
         );
+        x += unit(width);
     }
 }

@@ -8,6 +8,11 @@ pub fn import(path: &Path, profile: Profile) -> Result<Bake> {
     let dir = tempfile::tempdir()?;
     let script = dir.path().join("export.py");
     fs::write(&script, include_str!("blend.py"))?;
+    #[cfg(feature = "blend-shaders")]
+    fs::write(
+        dir.path().join("blend_shaders.py"),
+        include_str!("blend_shaders.py"),
+    )?;
     let output = Command::new(std::env::var_os("VELA_BLENDER").unwrap_or_else(|| "blender".into()))
         .args(["--background", "--factory-startup", "--disable-autoexec"])
         .arg(path.canonicalize()?)
@@ -37,7 +42,7 @@ pub fn import(path: &Path, profile: Profile) -> Result<Bake> {
 
 pub fn add_components(bake: &mut Bake, bytes: &[u8]) -> Result<()> {
     let mut r = Reader(bytes);
-    let capacity = bytes.len() / 60;
+    let capacity = bytes.len() / 64;
     bake.components.reserve(capacity);
     bake.nodes.reserve(capacity);
     while !r.0.is_empty() {
@@ -54,6 +59,7 @@ pub fn add_components(bake: &mut Bake, bytes: &[u8]) -> Result<()> {
             color: r.pod()?,
             value: r.pod()?,
             params: r.pod()?,
+            aspect: r.pod()?,
         };
         let name = std::str::from_utf8(r.take(len as usize)?)?;
         component.validate(&node).with_context(|| name.to_owned())?;

@@ -15,11 +15,11 @@ axes = Matrix.Rotation(-math.pi / 2, 4, 'X')
 counts = collections.Counter()
 
 
-def component(stream, name, matrix, kind, rgb, power, a=0, b=0):
+def component(stream, name, matrix, kind, rgb, power, a=0, b=0, aspect=0):
     position, q, _ = (axes @ matrix).decompose()
     label = name.encode()
-    stream.write(struct.pack('<II13f', len(label), kind, *position, q.x, q.y, q.z, q.w,
-                             *rgb, power, a, b))
+    stream.write(struct.pack('<II14f', len(label), kind, *position, q.x, q.y, q.z, q.w,
+                             *rgb, power, a, b, aspect))
     stream.write(label)
 
 
@@ -37,7 +37,7 @@ with (out / 'components').open('wb') as stream:
                                           scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
             fov = math.degrees(2 * math.atan(1 / proj[1][1]))
             component(stream, obj.name, obj.matrix_world, 5, (0, 0, 0), fov,
-                      data.clip_start, data.clip_end)
+                      data.clip_start, data.clip_end, proj[1][1] / proj[0][0])
             counts['cameras'] += 1
         elif obj.type == 'LIGHT':
             kind = {'SUN': 1, 'POINT': 2, 'SPOT': 3, 'AREA': 4}[data.type]
@@ -62,6 +62,11 @@ with (out / 'components').open('wb') as stream:
             component(stream, scene.world.name, Matrix.Identity(4), 6,
                       bg.inputs['Color'].default_value[:3], bg.inputs['Strength'].default_value)
 
+if (out / 'blend_shaders.py').exists():
+    sys.path.insert(0, str(out))
+    from blend_shaders import bake_colors
+    counts['Cycles color bakes'] = bake_colors(scene, graph)
+
 # glTF recognizes direct Principled connections, not arbitrary procedural
 # groups. Recover the underlying PBR inputs without changing the saved file.
 for mat in bpy.data.materials:
@@ -75,6 +80,11 @@ for mat in bpy.data.materials:
             if not target.is_linked or target.links[0].from_node.type in types:
                 continue
             counts['approximated inputs'] += 1
+            source = target.links[0].from_node
+            if socket == 'Base Color' and source.type == 'VALTORGB':
+                tree.links.remove(target.links[0])
+                target.default_value = source.color_ramp.evaluate(0.5)
+                continue
             pending = collections.deque([target.links[0]])
             seen = set()
             while pending:

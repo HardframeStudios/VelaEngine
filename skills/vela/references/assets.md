@@ -9,10 +9,10 @@ Formats (match `.vela` bake profile to app + GPU):
 
 Static Blender scenes (Blender 5, `blender` on PATH or `VELA_BLENDER`):
 ```sh
-cargo run --release -p vela-bake --features blend,texture-buckets -- scene.blend /tmp/scene.vela
+cargo run --release -p vela-bake --features blend-shaders,texture-buckets -- scene.blend /tmp/scene.vela
 cargo run --release --example baked --features asset-scene,texture-buckets,showcase,profile-bc -- /tmp/scene.vela /tmp/preview.png
 ```
-`blend` uses an isolated background export with auto-execution disabled. Use trusted files. Evaluated geometry, active UVs, packed images and Principled metallic/roughness materials go through glTF. Procedural inputs fall back to reachable maps or socket defaults, not Cycles shading; transmission, arbitrary node groups and world textures are not reproduced. V4 (`asset-scene`) adds a count and ordered `Component` records after node names. `instantiate` restores perspective cameras (active first), sun, points, spots, area lights (wide spot approximation retaining dimensions), and constant world as hemisphere. Enable `clustered-lights` to draw local lights. No Blender runtime dependency.
+`blend` uses an isolated background export with auto-execution disabled. Use trusted files. Evaluated geometry, active UVs, packed images and Principled metallic/roughness materials go through glTF. `blend-shaders` also uses Cycles to bake direct color ramps on UV-less mesh props into a shared 2048² albedo atlas. Other procedural inputs fall back to reachable maps or socket defaults, not Cycles shading; transmission, arbitrary node groups and world textures are not reproduced. V4 (`asset-scene`) adds a count and ordered `Component` records after node names. `instantiate` restores perspective cameras (active first), sun, points, spots, area lights (wide spot approximation retaining dimensions), and constant world as hemisphere. Enable `clustered-lights` to draw local lights. No Blender runtime dependency.
 
 Bake (`cargo install vela-bake`; `--features profile-astc --force` to switch):
 ```sh

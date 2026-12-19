@@ -385,7 +385,7 @@ fn normal_y_conversion() {
     for len in 0..65 {
         let mut rgba: Vec<_> = (0..len).collect();
         let mut expected = rgba.clone();
-        for p in expected.chunks_exact_mut(4) {
+        for p in expected.as_chunks_mut::<4>().0 {
             p[1] = 255 - p[1];
         }
         vela_bake::gltf::materials::flip_green(&mut rgba);
@@ -413,6 +413,7 @@ fn scene_components_round_trip() -> Result<()> {
         bytes.extend_from_slice(bytemuck::cast_slice(&[
             1f32, 0.5, 0., value, params[0], params[1],
         ]));
+        bytes.extend_from_slice(&f32::from(kind == CAMERA).to_le_bytes());
         bytes.extend_from_slice(b"obj");
     }
     vela_bake::blend::add_components(&mut bake, &bytes)?;

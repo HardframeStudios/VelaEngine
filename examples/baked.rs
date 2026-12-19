@@ -19,7 +19,7 @@ pub fn main() -> Result<()> {
     let output = args.next().unwrap_or_else(|| "preview.png".into());
     #[cfg(feature = "resource-streaming")]
     let handle = vela::asset::loader::AssetLoader {
-        metadata_budget: Some(256 << 20),
+        metadata_budget: Some(512 << 20),
         ..Default::default()
     }
     .request(path)?;
@@ -30,7 +30,19 @@ pub fn main() -> Result<()> {
     let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
+    // Only this one-shot capture waits after GPU setup. Interactive frames
+    // poll handle.get() and continue rendering their current scene.
+    #[cfg(feature = "resource-streaming")]
+    let asset = handle.wait().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
     let (width, height) = (960, 720);
+    #[cfg(feature = "asset-scene")]
+    let height = asset
+        .components
+        .iter()
+        .find(|c| c.kind == vela::asset::components::CAMERA)
+        .map_or(height, |c| {
+            (width as f32 / c.aspect).round().clamp(1., 4096.) as u32
+        });
     let target = device.create_texture(&w::TextureDescriptor {
         label: Some("baked preview"),
         size: w::Extent3d {
@@ -53,10 +65,6 @@ pub fn main() -> Result<()> {
         pipe.prewarm(false);
         pipe
     });
-    // Only this one-shot capture waits after GPU setup. Interactive frames
-    // poll handle.get() and continue rendering their current scene.
-    #[cfg(feature = "resource-streaming")]
-    let asset = handle.wait().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
     #[cfg(feature = "resource-streaming")]
     let mut manager = {
         use vela::asset::residency::{ResidencyManager, ResourceBudget};

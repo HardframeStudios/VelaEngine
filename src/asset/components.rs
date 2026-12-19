@@ -27,12 +27,14 @@ pub struct Component {
     pub value: f32,
     /// Sun radius, spot half-angle/penumbra, area width/height or near/far.
     pub params: [f32; 2],
+    /// Render aspect ratio for perspective cameras; zero otherwise.
+    pub aspect: f32,
 }
 impl Component {
     pub fn validate(&self, node: &Node) -> Result<(), AssetError> {
         let [a, b] = self.params;
         let valid = match self.kind {
-            CAMERA => self.value > 0. && self.value < 180. && a > 0. && b > a,
+            CAMERA => self.aspect > 0. && self.value > 0. && self.value < 180. && a > 0. && b > a,
             SUN => a >= 0.,
             POINT | WORLD => true,
             SPOT => a > 0. && a <= FRAC_PI_2 && (0. ..=1.).contains(&b),
@@ -45,7 +47,7 @@ impl Component {
             || !self
                 .color
                 .into_iter()
-                .chain([self.value, a, b])
+                .chain([self.value, a, b, self.aspect])
                 .all(|x| x.is_finite() && x >= 0.)
         {
             return Err(AssetError::Node);

@@ -9,6 +9,8 @@ import bpy
 from mathutils import Matrix
 
 out = pathlib.Path(sys.argv[-1])
+if not bpy.data.filepath or not pathlib.Path(bpy.data.filepath).samefile(sys.argv[-2]):
+    raise RuntimeError('Blender did not load the requested scene')
 scene = bpy.context.scene
 graph = bpy.context.evaluated_depsgraph_get()
 axes = Matrix.Rotation(-math.pi / 2, 4, 'X')

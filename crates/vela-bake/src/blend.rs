@@ -13,12 +13,14 @@ pub fn import(path: &Path, profile: Profile) -> Result<Bake> {
         dir.path().join("blend_shaders.py"),
         include_str!("blend_shaders.py"),
     )?;
+    let path = path.canonicalize()?;
     let output = Command::new(std::env::var_os("VELA_BLENDER").unwrap_or_else(|| "blender".into()))
         .args(["--background", "--factory-startup", "--disable-autoexec"])
-        .arg(path.canonicalize()?)
+        .arg(&path)
         .args(["--python-exit-code", "1", "--python"])
         .arg(script)
         .arg("--")
+        .arg(path)
         .arg(dir.path())
         .output()
         .context("start Blender 5 (set VELA_BLENDER to its executable)")?;

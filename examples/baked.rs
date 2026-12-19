@@ -119,7 +119,20 @@ pub fn main() -> Result<()> {
     #[cfg(not(feature = "resource-streaming"))]
     {
         if !asset.materials.is_empty() {
-            pipe.set_materials(asset.upload_materials(&device, &queue)?)?;
+            let mut materials = asset.upload_materials(&device, &queue)?;
+            if imported.is_some() {
+                // Preserve texture detail at grazing angles in architectural views.
+                materials.base.sampler = device.create_sampler(&w::SamplerDescriptor {
+                    address_mode_u: w::AddressMode::Repeat,
+                    address_mode_v: w::AddressMode::Repeat,
+                    mag_filter: w::FilterMode::Linear,
+                    min_filter: w::FilterMode::Linear,
+                    mipmap_filter: w::MipmapFilterMode::Linear,
+                    anisotropy_clamp: 8,
+                    ..Default::default()
+                });
+            }
+            pipe.set_materials(materials)?;
         }
         asset.upload_environment(&mut pipe.renderer, &queue)?;
     }

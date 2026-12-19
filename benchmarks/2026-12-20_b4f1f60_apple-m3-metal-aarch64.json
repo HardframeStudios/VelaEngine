@@ -1,0 +1,48 @@
+{
+  "metadata": {
+    "commit": "b4f1f6081eb90b7368eecdbe02c8fb4619dabaf5e8bc81952377a557c7dac691",
+    "commit_short": "b4f1f60",
+    "date": "2026-12-20",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "pelagia": {
+    "flow_grid": 96,
+    "frame_ms": {
+      "mean": 3.2700921,
+      "p95": 4.574916
+    },
+    "frames": 180,
+    "mode": "OCEAN",
+    "particles": 18010,
+    "resolution": [
+      1600,
+      900
+    ],
+    "simulation_ms": {
+      "mean": 1.205962738888889,
+      "p95": 1.352333
+    },
+    "warmup": 12,
+    "wave_grid": 257,
+    "waves_ms": {
+      "mean": 0.04644142222222221,
+      "p95": 0.056
+    }
+  }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "vela-devtools"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 description = "Vela frame recorder, browser debugger and MCP tools"
 license-file.workspace = true

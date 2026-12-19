@@ -176,12 +176,14 @@ impl LiquidPass {
         }
     }
     /// Call `liquid.refresh_neighbors()` after editing or compacting parcels.
-    /// Returns false for an unsupported projection or an exceeded parcel budget.
+    /// Returns false for an unsupported projection, exceeded parcel budget or
+    /// out-of-range neighbour pair in a nonempty liquid.
     pub fn upload(&mut self, queue: &w::Queue, view: &RenderList, liquid: &Liquid) -> bool {
         self.upload_layers(queue, view, &[liquid])
     }
     /// Composite multiple resolutions of one material in the same depth and
     /// optical thickness pass. Fit normals at the coarsest active spacing.
+    /// Empty layers contribute neither instances nor neighbour data.
     pub fn upload_layers(
         &mut self,
         queue: &w::Queue,
@@ -197,9 +199,10 @@ impl LiquidPass {
             return false;
         }
         for layer in layers {
-            if !layer.parcels.is_empty() {
-                spacing = spacing.max(layer.spacing);
+            if layer.parcels.is_empty() {
+                continue;
             }
+            spacing = spacing.max(layer.spacing);
             if !self.append(view, layer) {
                 self.instances.clear();
                 return false;

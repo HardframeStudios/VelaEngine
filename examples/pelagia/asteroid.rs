@@ -373,7 +373,8 @@ impl Asteroid {
             }
         }
         self.barrage.peak = self.barrage.peak.max(self.liquid.parcels.len());
-        if !self.liquid.parcels.is_empty() {
+        // Retiring the last spray can leave pairs from the final substep.
+        if !self.liquid.parcels.is_empty() || !self.liquid.pairs.is_empty() {
             self.liquid.refresh_neighbors();
         }
     }

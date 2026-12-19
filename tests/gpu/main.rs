@@ -4,6 +4,8 @@ pub mod animation_gpu;
 pub mod dag_residency;
 pub mod fog_gpu_intervals;
 pub mod light_grid;
+#[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
+pub mod liquid;
 pub mod optics;
 #[cfg(all(
     feature = "packed-vertices",

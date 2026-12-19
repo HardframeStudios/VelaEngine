@@ -3,7 +3,7 @@ use super::{
     asteroid::{Asteroid, PARCELS},
     surface::Surface,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use vela::{
     gpu::{self, effects::Sprites, liquid::LiquidPass, wgpu as w},
     hud::Hud,
@@ -106,7 +106,7 @@ impl Renderer {
             })
             .create_view(&Default::default())
     }
-    pub fn draw(&mut self, target: &w::TextureView, view: &RenderList, tank: &Tank) {
+    pub fn draw(&mut self, target: &w::TextureView, view: &RenderList, tank: &Tank) -> Result<()> {
         let size = target.texture().size();
         if self.depth.texture().size() != size {
             self.depth = Self::depth(&self.device, [size.width, size.height]);
@@ -114,11 +114,15 @@ impl Renderer {
         let wet = tank.body.cavity.open() || !tank.body.liquid.parcels.is_empty();
         if wet {
             self.liquid.resize(&self.device, size);
-            assert!(self.liquid.upload_layers(
-                &self.queue,
-                view,
-                &[&tank.body.liquid, &tank.body.cavity.water]
-            ));
+            let spray = &tank.body.liquid;
+            let bulk = &tank.body.cavity.water;
+            ensure!(
+                self.liquid.upload_layers(&self.queue, view, &[spray, bulk]),
+                "liquid upload rejected: {} spray, {} bulk, parallel projection: {}",
+                spray.parcels.len(),
+                bulk.parcels.len(),
+                view.parallel.is_some()
+            );
         }
         self.sprites.instances.clear();
         self.surface
@@ -188,6 +192,7 @@ impl Renderer {
             self.hud.draw(&self.device, &self.queue, &mut pass);
         }
         self.queue.submit([encoder.finish()]);
+        Ok(())
     }
 }
 

@@ -302,7 +302,7 @@ impl Chamber {
                 (!self.opts.headless).then_some(self.fps),
             );
         }
-        self.renderer.draw(target, &self.list, tank);
+        self.renderer.draw(target, &self.list, tank)?;
         self.clock.frame += 1;
         Ok(())
     }

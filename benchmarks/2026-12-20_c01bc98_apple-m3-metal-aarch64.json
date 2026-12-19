@@ -1,0 +1,74 @@
+{
+  "metadata": {
+    "commit": "c01bc98683ab4e41f3c076538d355ccac61b64c2f4b94db679562406fd854d0f",
+    "commit_short": "c01bc98",
+    "date": "2026-12-20",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1600,
+        900
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  },
+  "pelagia": {
+    "asteroid": {
+      "hits": 0,
+      "injected": 0,
+      "merged": 0,
+      "misses": 0,
+      "nodes": 24578,
+      "parcels": 143,
+      "retired": 293,
+      "volume": 393.8138122558594
+    },
+    "barrage": {
+      "ejected": 436,
+      "impacts": 7,
+      "in_flight": 0,
+      "misses": 0,
+      "peak_parcels": 436
+    },
+    "dispersal": {
+      "age": 2.4999983310699463,
+      "bulk_parcels": 4877,
+      "core_hits": 2,
+      "penetrating": 0,
+      "primary_j_kg": 7.331617832183838,
+      "volume_error_m3": -0.000027179718017578125
+    },
+    "frame_ms": {
+      "max": 17.06925,
+      "mean": 7.020307850000001,
+      "p95": 12.672374999999999
+    },
+    "frames": 180,
+    "mode": "DRIFT",
+    "particles": 18020,
+    "resolution": [
+      1600,
+      900
+    ],
+    "simulation_ms": {
+      "max": 8.414083,
+      "mean": 2.959866722222222,
+      "p95": 4.837709
+    },
+    "warmup": 12,
+    "waves_ms": {
+      "max": 0.5355409999999999,
+      "mean": 0.08276481111111111,
+      "p95": 0.504666
+    }
+  }
+}

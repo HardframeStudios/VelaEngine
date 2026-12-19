@@ -1,6 +1,10 @@
 //! Y-up water surfaces. Positions, wavelengths and optical paths are in metres.
 use glam::{Vec2, Vec3};
 use std::f32::consts::TAU;
+#[cfg(feature = "droplet")]
+pub mod droplet;
+#[cfg(feature = "droplet")]
+pub use droplet::Droplet;
 #[cfg(feature = "ripples")]
 pub mod ripples;
 #[cfg(feature = "ripples")]

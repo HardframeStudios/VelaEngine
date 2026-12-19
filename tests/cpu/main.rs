@@ -11,6 +11,7 @@ pub mod dag_budget;
 pub mod dag_kernels;
 pub mod dag_sheet_topology;
 pub mod devtools;
+pub mod effects;
 pub mod gameplay;
 pub mod lighting;
 pub mod lighting_brdf;

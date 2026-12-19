@@ -6,6 +6,11 @@ description = "Real-time fluid simulation for Vela"
 license-file.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+liquid = ["glam/i32"]
+surface = ["liquid"]
+
 [lib]
 test = false
 

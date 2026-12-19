@@ -667,8 +667,14 @@ pub fn render_markdown(root: &Value) -> String {
             r["frames"],
             r["particles"]
         );
+        let drift = r["mode"] == "DRIFT";
+        let waves = if drift {
+            "Radial free surface"
+        } else {
+            "Wave stencil"
+        };
         for (label, key) in [
-            ("Wave stencil", "waves_ms"),
+            (waves, "waves_ms"),
             ("Coupled simulation", "simulation_ms"),
             ("Full frame", "frame_ms"),
         ] {
@@ -677,6 +683,14 @@ pub fn render_markdown(root: &Value) -> String {
                 "| {label} | {} | {} |",
                 opt_f(r[key].get("mean"), 4),
                 opt_f(r[key].get("p95"), 4)
+            );
+        }
+        if drift {
+            let body = &r["asteroid"];
+            let _ = writeln!(
+                out,
+                "\n{} surface nodes, {} hits, {} misses, {} liquid parcels merged. Full frame includes surface reconstruction.",
+                body["nodes"], body["hits"], body["misses"], body["merged"]
             );
         }
     }

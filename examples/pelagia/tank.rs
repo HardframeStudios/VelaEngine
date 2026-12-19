@@ -1,7 +1,8 @@
+use super::asteroid::{Asteroid, DRIFT};
 use anyhow::{Context, Result};
 use std::{f32::consts::TAU, time::Instant};
 use vela::{
-    aetherloom::*,
+    aetherloom::{Aetherloom, Collision, Contact, Emitter, Fields, Module, Route, Trigger},
     fluid::Fluid,
     particles::{Shape, Source, Style},
     prelude::*,
@@ -13,9 +14,10 @@ pub const FLOW: usize = 96;
 pub const SIDE: f32 = 12.;
 pub const ORIGIN: Vec2 = Vec2::splat(-SIDE * 0.5);
 pub const DX: f32 = SIDE / (N - 1) as f32;
-pub const MODES: [&str; 3] = ["LAKE", "OCEAN", "RIVER"];
+pub const MODES: [&str; 4] = ["LAKE", "OCEAN", "RIVER", "DRIFT"];
 
 pub struct Tank {
+    pub body: Asteroid,
     pub water: Water,
     pub flow: Fluid,
     pub ripples: Ripples,
@@ -132,6 +134,7 @@ impl Tank {
             });
         }
         let mut tank = Self {
+            body: Asteroid::new()?,
             water: Water::lake(),
             flow,
             ripples,
@@ -147,8 +150,10 @@ impl Tank {
         };
         tank.select(mode);
         // Start with developed wakes rather than an empty grid.
-        for _ in 0..155 {
-            tank.step(1. / 60.);
+        if mode != DRIFT {
+            for _ in 0..155 {
+                tank.step(1. / 60.);
+            }
         }
         tank.ticks = 0;
         Ok(tank)
@@ -196,6 +201,14 @@ impl Tank {
         let start = Instant::now();
         self.time += dt;
         self.ticks += 1;
+        if self.mode == DRIFT {
+            self.body.step(dt);
+            let start_wave = Instant::now();
+            self.body.mass.step(dt);
+            self.wave_ms = start_wave.elapsed().as_secs_f64() * 1000.;
+            self.sim_ms = start.elapsed().as_secs_f64() * 1000.;
+            return;
+        }
         let t = self.time;
         for (i, jet) in self.fx.emitters[1..].iter_mut().enumerate() {
             let angle = 1.73 * t + i as f32 * TAU / 3.;
@@ -242,6 +255,16 @@ impl Tank {
         self.sim_ms = start.elapsed().as_secs_f64() * 1000.;
     }
     pub fn live(&self) -> usize {
-        self.fx.emitters.iter().map(|e| e.pool.live.len()).sum()
+        if self.mode == DRIFT {
+            self.body
+                .fx
+                .emitters
+                .iter()
+                .map(|e| e.pool.live.len())
+                .sum::<usize>()
+                + self.body.liquid.parcels.len()
+        } else {
+            self.fx.emitters.iter().map(|e| e.pool.live.len()).sum()
+        }
     }
 }

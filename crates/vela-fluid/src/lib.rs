@@ -2,6 +2,14 @@
 //! metres from the lower left; velocities in m/s. Closed free-slip walls.
 use glam::Vec2;
 use std::mem::swap;
+#[cfg(feature = "liquid")]
+pub mod liquid;
+#[cfg(feature = "liquid")]
+pub use liquid::Liquid;
+#[cfg(feature = "surface")]
+pub mod surface;
+#[cfg(feature = "surface")]
+pub use surface::LiquidSurface;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {

@@ -40,7 +40,8 @@ All names are under `vela::`. **Base** means available with no default features;
 | `lights`, `lighting` | lights base; `csm` or `hdr` exposes lighting; add `gpu` for `LightingPipeline` | [Lighting](lighting.md) · [atmosphere](atmosphere.md) · [IBL](environment.md) |
 | `shader`, `shader_contracts`, `vela_shader` | base; `glsl` for compiler, `gpu` for wgpu bridge | [GLSL & TSL](shaders.md) |
 | `optics`, `post` | `transmission`, `post` respectively | [Glass](optics.md) · [HDR & TAA](post.md) |
-| `animation`, `particles` | `animation`, `gpu-particles` | [Clips, poses & FX](animation.md) |
+| `animation`, `particles` | `animation`, `particles`, `aetherloom`, `gpu-particles`, `particle-sprites` | [Clips, poses & FX](animation.md) |
+| `fluid`, `water` | `fluid`, `liquid`, `liquid-surface`, `water`, `ripples`, `droplet`, `gpu-water`, `pelagia` | [Flows, free surfaces & Pelagia](animation.md#water-and-effects) |
 | `winit`, `pacing` | `desktop` on native desktop, not wasm/iOS/Android | [Window & pacing](desktop.md) |
 | `input`, `events`, `navigation` | same-named features; `gamepad` adds controllers | [Input](input.md) · [Gameplay](gameplay.md) |
 | `physics`, `collision` | `collision`; add `spatial`, `character` or `dynamics` | [Queries & movement](physics.md) |

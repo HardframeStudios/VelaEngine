@@ -1,4 +1,8 @@
 use super::tank::*;
+use super::{
+    asteroid::{Asteroid, DRIFT},
+    cryosphere::Cryosphere,
+};
 use anyhow::{Context, Result};
 use vela::{
     gpu::{
@@ -15,19 +19,26 @@ pub struct Renderer {
     pub device: w::Device,
     pub queue: w::Queue,
     pub patch: WaterPatch,
+    pub cryosphere: Cryosphere,
     pub sprites: Sprites,
     pub sky: w::RenderPipeline,
     pub depth: w::TextureView,
     pub hud: Hud,
 }
 impl Renderer {
-    pub fn new(adapter: &w::Adapter, format: w::TextureFormat, size: [u32; 2]) -> Result<Self> {
+    pub fn new(
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        size: [u32; 2],
+        body: &Asteroid,
+    ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
         let mut patch =
             WaterPatch::new(&device, format, [N as u32; 2], DX).context("water capacity")?;
         patch.origin = ORIGIN;
         patch.grid = 0.37;
         patch.sides = true;
+        let cryosphere = Cryosphere::new(&device, format, body)?;
         let sprites = Sprites::new(&device, format, 39000).context("sprite capacity")?;
         let compiled = compile_glsl_str(
             include_str!("observatory.glsl"),
@@ -71,6 +82,7 @@ impl Renderer {
             device,
             queue,
             patch,
+            cryosphere,
             sprites,
             sky,
             depth,
@@ -100,26 +112,33 @@ impl Renderer {
         if self.depth.texture().size() != size {
             self.depth = Self::depth(&self.device, [size.width, size.height]);
         }
-        for (y, row) in self
-            .patch
-            .cells
-            .as_chunks_mut::<N>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let start = tank.ripples.index(0, y);
-            for (x, cell) in row.iter_mut().enumerate() {
-                let i = start + x;
-                let dye = tank.flow.density(Vec2::new(x as f32, y as f32) * DX);
-                *cell = [tank.ripples.elevation[i], tank.ripples.velocity[i], dye, 0.];
-            }
-        }
-        self.patch
-            .upload(&self.queue, view, &tank.water, tank.time, true);
         self.sprites.instances.clear();
-        for e in &tank.fx.emitters {
-            self.sprites.append(&e.pool.live, e.style);
+        if tank.mode == DRIFT {
+            self.cryosphere
+                .upload(&self.queue, view, &tank.body, tank.time);
+            let snow = &tank.body.fx.emitters[1];
+            self.sprites.append(&snow.pool.live, snow.style);
+        } else {
+            for (y, row) in self
+                .patch
+                .cells
+                .as_chunks_mut::<N>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let start = tank.ripples.index(0, y);
+                for (x, cell) in row.iter_mut().enumerate() {
+                    let i = start + x;
+                    let dye = tank.flow.density(Vec2::new(x as f32, y as f32) * DX);
+                    *cell = [tank.ripples.elevation[i], tank.ripples.velocity[i], dye, 0.];
+                }
+            }
+            self.patch
+                .upload(&self.queue, view, &tank.water, tank.time, true);
+            for e in &tank.fx.emitters {
+                self.sprites.append(&e.pool.live, e.style);
+            }
         }
         self.sprites.upload(&self.queue, view);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -146,7 +165,11 @@ impl Renderer {
             });
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            self.patch.draw(&mut pass);
+            if tank.mode == DRIFT {
+                self.cryosphere.draw(&mut pass);
+            } else {
+                self.patch.draw(&mut pass);
+            }
             self.sprites.draw(&mut pass);
             self.hud.draw(&self.device, &self.queue, &mut pass);
         }
@@ -187,6 +210,28 @@ pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: Optio
             None => format!("FIXED   {:4.2} MS", tank.sim_ms),
         },
     );
+    if tank.mode == DRIFT {
+        h.text(
+            [m, b - m - 56. * s],
+            1.65 * s,
+            cyan,
+            &format!(
+                "HIT {:02}   MISS {:02}   LIQUID {:04}",
+                tank.body.hits,
+                tank.body.misses,
+                tank.body.liquid.parcels.len()
+            ),
+        );
+        h.text(
+            [m, b - m - 15. * s],
+            1.5 * s,
+            white,
+            "LMB  THROW WATER    RMB  ORBIT    SPACE  HOLD    H  HUD",
+        );
+        h.text([x, b - m - 56. * s], 1.65 * s, cyan, "04   /   ICE DRIFT");
+        h.text([x, b - m - 15. * s], 1.5 * s, muted, "1 2 3   WAVE LAB");
+        return;
+    }
     h.text(
         [m, b - m - 80. * s],
         1.5 * s,
@@ -198,9 +243,9 @@ pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: Optio
         [m, b - m - 15. * s],
         1.5 * s,
         white,
-        "1 2 3   WATER    J   JETS    SPACE   HOLD    H   HUD",
+        "1 2 3   WATER    4   DRIFT    J   JETS    SPACE   HOLD    H   HUD",
     );
-    h.text([x, b - m - 15. * s], 1.5 * s, muted, "CLICK   PULSE / DRAG");
+    h.text([x, b - m - 15. * s], 1.5 * s, muted, "LMB   PULSE");
     h.text([x, b - m - 91. * s], 1.5 * s, cyan, "ELEVATION   /   X");
     for (i, v) in tank.ripples.elevation[tank.ripples.index(0, N / 2)..][..N]
         .iter()

@@ -1,6 +1,9 @@
 //! cargo run --release --example pelagia --features pelagia
-//! 1/2/3 water, J jets, click to pulse, right-drag to orbit, wheel to zoom.
-//! --mode ocean --output /tmp/basin.ppm --frames 60 | --benchmark --save
+//! Left-click throws water, right-drag orbits, wheel zooms. 1/2/3 wave lab, 4 drift.
+//! --throw 600 440 --output /tmp/drift.ppm --frames 60 | --benchmark --save
+mod asteroid;
+mod cryosphere;
+use asteroid::DRIFT;
 #[path = "../atom_sim/readback.rs"]
 mod readback;
 mod render;
@@ -24,7 +27,7 @@ use vela::{
 };
 
 const SIZE: [u32; 2] = [1600, 900];
-const TITLE: &str = "Vela / Pelagia   ·   Wave laboratory";
+const TITLE: &str = "Vela / Pelagia   ·   Water in microgravity";
 #[derive(Default)]
 struct Options {
     frames: Option<u32>,
@@ -35,11 +38,13 @@ struct Options {
     save: bool,
     no_hud: bool,
     output: Option<String>,
+    throws: Vec<Vec2>,
 }
 impl Options {
     fn parse() -> Result<Self> {
         let mut o = Self {
-            mode: 1,
+            mode: DRIFT,
+            throws: Vec::with_capacity(asteroid::CAPACITY),
             ..Self::default()
         };
         let mut args = std::env::args().skip(1);
@@ -54,7 +59,16 @@ impl Options {
                     o.mode = MODES
                         .iter()
                         .position(|m| m.eq_ignore_ascii_case(&mode))
-                        .context("expected lake, ocean or river")?;
+                        .context("expected drift, lake, ocean or river")?;
+                }
+                "--throw" => {
+                    let p = Vec2::new(value()?.parse()?, value()?.parse()?);
+                    ensure!(
+                        p.is_finite() && o.throws.len() < asteroid::CAPACITY,
+                        "invalid throw"
+                    );
+                    o.throws.push(p);
+                    o.headless = true;
                 }
                 "--frames" => o.frames = Some(value()?.parse()?),
                 "--vsync" => o.vsync = true,
@@ -78,7 +92,6 @@ impl Options {
 #[derive(Default)]
 struct Input {
     cursor: Option<Vec2>,
-    dragging: bool,
     orbit: bool,
 }
 impl Input {
@@ -100,6 +113,7 @@ impl Input {
                         KeyCode::Digit1 => tank.select(0),
                         KeyCode::Digit2 => tank.select(1),
                         KeyCode::Digit3 => tank.select(2),
+                        KeyCode::Digit4 => tank.select(DRIFT),
                         KeyCode::Space => tank.paused = !tank.paused,
                         KeyCode::KeyJ => tank.jets = !tank.jets,
                         KeyCode::KeyH => demo.opts.no_hud = !demo.opts.no_hud,
@@ -118,11 +132,11 @@ impl Input {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.dragging = state.is_pressed();
-                if self.dragging
+                if state.is_pressed()
+                    && !tank.paused
                     && let Some(p) = self.cursor
                 {
-                    demo.pulse(p)?;
+                    demo.throw(p)?;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -131,10 +145,7 @@ impl Input {
                     && let Some(last) = self.cursor
                 {
                     demo.yaw -= (p.x - last.x) * 0.005;
-                    demo.pitch = (demo.pitch + (p.y - last.y) * 0.005).clamp(0.12, 1.52);
-                }
-                if self.dragging {
-                    demo.pulse(p)?;
+                    demo.pitch = (demo.pitch + (p.y - last.y) * 0.005).clamp(-1.52, 1.52);
                 }
                 self.cursor = Some(p);
             }
@@ -143,7 +154,7 @@ impl Input {
                     MouseScrollDelta::LineDelta(_, y) => y * 0.1,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.002,
                 };
-                demo.distance = (demo.distance * (-dy).exp()).clamp(7., 40.);
+                demo.distance = (demo.distance * (-dy).exp()).clamp(13., 40.);
             }
             _ => (),
         }
@@ -171,7 +182,8 @@ impl Chamber {
         size: [u32; 2],
         opts: Options,
     ) -> Result<Self> {
-        let renderer = render::Renderer::new(adapter, format, size)?;
+        let tank = Tank::new(opts.mode)?;
+        let renderer = render::Renderer::new(adapter, format, size, &tank.body)?;
         let mut app = App::new();
         let camera = app
             .world
@@ -179,8 +191,8 @@ impl Chamber {
             .add("Hydrograph")
             .with(Camera::perspective(34., 0.1, 100.))
             .id();
-        app.world.scene.spawn("Pelagia / 12 m basin");
-        app.world.resources.insert(Tank::new(opts.mode)?);
+        app.world.scene.spawn("Pelagia / water in microgravity");
+        app.world.resources.insert(tank);
         app.add_system(Stage::FixedUpdate, Tank::system);
         let inspector = Inspector::new(32);
         let server = if opts.headless {
@@ -199,13 +211,13 @@ impl Chamber {
             list: RenderList::new(),
             inspector,
             _server: server,
-            yaw: 0.53,
-            pitch: 0.405,
-            distance: 23.4,
+            yaw: 0.,
+            pitch: 0.,
+            distance: 20.8,
             fps: 60.,
         })
     }
-    fn pulse(&mut self, p: Vec2) -> Result<()> {
+    fn throw(&mut self, p: Vec2) -> Result<()> {
         let size = self.renderer.depth.texture().size();
         let uv = p / Vec2::new(size.width as f32, size.height as f32);
         let target = self
@@ -214,27 +226,41 @@ impl Chamber {
             .inverse()
             .project_point3(Vec3::new(uv.x * 2. - 1., 1. - uv.y * 2., 0.5));
         let eye = self.list.eye();
-        let d = target - eye;
-        if d.y < -1e-6 {
-            let at = eye - d * (eye.y / d.y);
-            self.app
-                .world
-                .resources
-                .get_mut::<Tank>()
-                .context("tank")?
-                .disturb(Vec2::new(at.x, at.z));
+        let offset = self
+            .list
+            .view_matrix()
+            .inverse()
+            .transform_vector3(Vec3::new(0.83, -1.48, 0.));
+        let tank = self.app.world.resources.get_mut::<Tank>().context("tank")?;
+        if tank.mode == DRIFT {
+            tank.body.launch(eye, target - eye, offset);
+        } else if target.y < eye.y {
+            let at = eye + (target - eye) * (eye.y / (eye.y - target.y));
+            tank.disturb(Vec2::new(at.x, at.z));
         }
         Ok(())
     }
     fn draw(&mut self, target: &w::TextureView, dt: Duration) -> Result<()> {
         let size = target.texture().size();
-        let focus = Vec3::NEG_Y * 0.73;
+        let tank = self.app.world.resources.get::<Tank>().context("tank")?;
+        let (focus, yaw, pitch, distance) = if tank.mode == DRIFT {
+            (
+                tank.body.mass.center + Vec3::X * 2.7,
+                self.yaw,
+                self.pitch,
+                self.distance,
+            )
+        } else {
+            (
+                Vec3::NEG_Y * 0.73,
+                self.yaw + 0.53,
+                (self.pitch + 0.405).clamp(0.09, 1.52),
+                self.distance + 2.6,
+            )
+        };
         let camera = self.app.world.scene.transform_mut(self.camera)?;
-        camera.position = focus
-            + Quat::from_rotation_y(self.yaw)
-                * Quat::from_rotation_x(-self.pitch)
-                * Vec3::Z
-                * self.distance;
+        camera.position =
+            focus + Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch) * Vec3::Z * distance;
         camera.look_at(focus, Vec3::Y);
         let captured = self.inspector.update(&mut self.app, dt, |app, probe| {
             self.list
@@ -244,6 +270,10 @@ impl Chamber {
                 frame
                     .metric("Particles", t.live())
                     .metric("Impacts", t.impacts)
+                    .metric("Water hits", t.body.hits)
+                    .metric("Liquid parcels", t.body.liquid.parcels.len())
+                    .metric("Merged parcels", t.body.absorbed)
+                    .metric("Misses", t.body.misses)
                     .metric("Waves (ms)", t.wave_ms)
                     .metric("Simulation (ms)", t.sim_ms);
             }
@@ -307,6 +337,11 @@ fn main() -> Result<()> {
     for frame in 0..frames + warmup {
         let start = Instant::now();
         demo.draw(&view, dt)?;
+        if frame == 0 {
+            for p in std::mem::take(&mut demo.opts.throws) {
+                demo.throw(p)?;
+            }
+        }
         demo.renderer
             .device
             .poll(w::PollType::wait_indefinitely())?;
@@ -322,7 +357,14 @@ fn main() -> Result<()> {
     );
     ensure!(
         tank.ripples.rows().flatten().all(|v| v.is_finite())
-            && tank.flow.divergence_rms().is_finite(),
+            && tank.flow.divergence_rms().is_finite()
+            && tank.body.mass.points.iter().all(|p| p.is_finite())
+            && tank
+                .body
+                .liquid
+                .parcels
+                .iter()
+                .all(|p| p.position.is_finite() && p.velocity.is_finite()),
         "non-finite solution"
     );
     if let Some(path) = &demo.opts.output {
@@ -332,7 +374,12 @@ fn main() -> Result<()> {
         samples.sort_unstable_by(|a, b| a[i].total_cmp(&b[i]));
         json!({"mean":samples.iter().map(|v|v[i]).sum::<f64>()/samples.len() as f64,"p95":samples[(samples.len()*95).div_ceil(100)-1][i]})
     };
-    let payload = json!({"frames":frames,"warmup":warmup,"resolution":SIZE,"mode":MODES[tank.mode],"particles":tank.live(),"wave_grid":tank::N,"flow_grid":tank::FLOW,"waves_ms":summary(0),"simulation_ms":summary(1),"frame_ms":summary(2)});
+    let payload = json!({
+        "frames":frames, "warmup":warmup, "resolution":SIZE, "mode":MODES[tank.mode],
+        "particles":tank.live(), "wave_grid":tank::N, "flow_grid":tank::FLOW,
+        "asteroid":{"hits":tank.body.hits,"merged":tank.body.absorbed,"misses":tank.body.misses,"parcels":tank.body.liquid.parcels.len(),"volume":tank.body.mass.volume,"nodes":tank.body.mass.nodes.len()},
+        "waves_ms":summary(0),"simulation_ms":summary(1),"frame_ms":summary(2)
+    });
     println!("{payload}");
     if demo.opts.save {
         report::save_section(report::SaveRequest {

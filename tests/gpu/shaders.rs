@@ -216,6 +216,8 @@ pub fn render_scene_64(
 fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
     let total = 5
+        + usize::from(cfg!(feature = "particle-sprites"))
+        + usize::from(cfg!(feature = "gpu-water"))
         + usize::from(cfg!(feature = "textures"))
         + usize::from(cfg!(feature = "pbr"))
         + usize::from(cfg!(feature = "gpu-skinning"))
@@ -225,6 +227,10 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     for contract in root {
         let wgsl: Cow<'static, str> = match contract.name.as_ref() {
             "scene" => Cow::Borrowed(gpu::SHADER),
+            #[cfg(feature = "particle-sprites")]
+            "sprites" => Cow::Borrowed(gpu::effects::SPRITES_SHADER),
+            #[cfg(feature = "gpu-water")]
+            "water" => Cow::Borrowed(gpu::effects::WATER_SHADER),
             #[cfg(feature = "textures")]
             "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
             #[cfg(feature = "pbr")]

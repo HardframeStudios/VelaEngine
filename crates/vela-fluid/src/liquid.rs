@@ -1,0 +1,207 @@
+//! Equal-volume 3D position-based liquid. Lengths in metres, time in seconds.
+//! Kernels operate in units of the smoothing radius (twice the rest spacing).
+use glam::{IVec3, Vec3};
+use std::f32::consts::PI;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Parcel {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub tag: u64,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Constraint {
+    pub cell: IVec3,
+    pub next: Option<usize>,
+    pub predicted: Vec3,
+    pub sum: Vec3,
+    pub norm: f32,
+    pub density: f32,
+    pub lambda: f32,
+}
+pub struct Pair {
+    pub a: usize,
+    pub b: usize,
+    pub gradient: Vec3,
+    pub weight: f32,
+}
+pub struct Liquid {
+    pub parcels: Vec<Parcel>,
+    pub scratch: Vec<Constraint>,
+    pub buckets: Vec<Option<usize>>,
+    pub pairs: Vec<Pair>,
+    pub spacing: f32,
+    pub iterations: usize,
+    pub viscosity: f32,
+    /// Attractive acceleration at the free surface in m/s².
+    pub cohesion: f32,
+    pub dropped_pairs: usize,
+}
+impl Liquid {
+    pub fn new(capacity: usize, spacing: f32) -> Option<Self> {
+        if capacity == 0 || !(spacing * 2.).is_finite() || spacing <= 0. {
+            return None;
+        }
+        let pairs = capacity.checked_mul(32)?;
+        if pairs > isize::MAX as usize / size_of::<Pair>() {
+            return None;
+        }
+        Some(Self {
+            parcels: Vec::with_capacity(capacity),
+            scratch: vec![Constraint::default(); capacity],
+            buckets: vec![None; capacity.next_power_of_two() * 2],
+            pairs: Vec::with_capacity(pairs),
+            spacing,
+            iterations: 3,
+            viscosity: 0.085,
+            cohesion: 6.,
+            dropped_pairs: 0,
+        })
+    }
+    /// Emit a complete ball or nothing if the remaining capacity is too small.
+    /// No shared state between sources;
+    /// `tag` survives merging and compaction for per-source hit accounting.
+    pub fn ball(&mut self, center: Vec3, radius: f32, velocity: Vec3, tag: u64) -> usize {
+        let r = radius / self.spacing;
+        if !center.is_finite()
+            || !velocity.is_finite()
+            || !r.is_finite()
+            || r < 0.
+            || r > (self.scratch.len() as f32).cbrt()
+        {
+            return 0;
+        }
+        let n = r.floor() as i32;
+        let first = self.parcels.len();
+        for z in -n..=n {
+            for y in -n..=n {
+                for x in -n..=n {
+                    let delta = Vec3::new(x as f32, y as f32, z as f32);
+                    if delta.length_squared() <= r * r {
+                        if self.parcels.len() == self.scratch.len() {
+                            self.parcels.truncate(first);
+                            return 0;
+                        }
+                        self.parcels.push(Parcel {
+                            position: center + delta * self.spacing,
+                            velocity,
+                            tag,
+                        });
+                    }
+                }
+            }
+        }
+        self.parcels.len() - first
+    }
+    pub fn bucket(cell: IVec3, mask: usize) -> usize {
+        let [x, y, z] = cell.to_array().map(|v| v as u32);
+        (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)) as usize
+            & mask
+    }
+    /// Each unordered pair occurs once. Resolve hash collisions by comparing
+    /// full signed cell coordinates, including across the origin.
+    pub fn neighbors(&mut self) {
+        self.pairs.clear();
+        self.buckets.fill(None);
+        self.dropped_pairs = 0;
+        let mask = self.buckets.len() - 1;
+        let h = self.spacing * 2.;
+        for i in 0..self.parcels.len() {
+            let p = self.scratch[i].predicted;
+            let cell = IVec3::from_array((p / h).floor().to_array().map(|v| v as i32));
+            for z in -1..=1 {
+                for y in -1..=1 {
+                    for x in -1..=1 {
+                        let key = cell.wrapping_add(IVec3::new(x, y, z));
+                        let mut cursor = self.buckets[Self::bucket(key, mask)];
+                        while let Some(j) = cursor {
+                            let other = &self.scratch[j];
+                            cursor = other.next;
+                            if other.cell != key || p.distance_squared(other.predicted) >= h * h {
+                                continue;
+                            }
+                            if self.pairs.len() == self.pairs.capacity() {
+                                self.dropped_pairs += 1;
+                                continue;
+                            }
+                            self.pairs.push(Pair {
+                                a: i,
+                                b: j,
+                                gradient: Vec3::ZERO,
+                                weight: 0.,
+                            });
+                        }
+                    }
+                }
+            }
+            let index = Self::bucket(cell, mask);
+            self.scratch[i].cell = cell;
+            self.scratch[i].next = self.buckets[index].replace(i);
+        }
+    }
+    /// One fixed substep. Apply boundaries to `parcels` after each call.
+    pub fn step(&mut self, dt: f32, acceleration: impl Fn(Vec3) -> Vec3) {
+        if dt <= 0. || !dt.is_finite() {
+            return;
+        }
+        let h = self.spacing * 2.;
+        for (p, s) in self.parcels.iter_mut().zip(&mut self.scratch) {
+            p.velocity += acceleration(p.position) * dt;
+            s.predicted = p.position + p.velocity * dt;
+        }
+        self.neighbors();
+        let rows = &mut self.scratch[..self.parcels.len()];
+        // Poly6 density and spiky gradient, with rest volume / h³ = 1/8.
+        const POLY: f32 = 315. / (64. * PI * 8.);
+        const SPIKY: f32 = 45. / (PI * 8.);
+        for _ in 0..self.iterations {
+            for row in &mut *rows {
+                row.sum = Vec3::ZERO;
+                row.density = POLY;
+                row.norm = 0.;
+            }
+            for pair in &mut self.pairs {
+                let (a, b) = (pair.a, pair.b);
+                let delta = (rows[a].predicted - rows[b].predicted) / h;
+                let r2 = delta.length_squared();
+                let r = r2.sqrt();
+                let w = POLY * (1. - r2).max(0.).powi(3);
+                let g = delta * (-SPIKY * (1. - r).max(0.).powi(2) / r.max(1e-6));
+                pair.gradient = g;
+                pair.weight = w;
+                rows[a].density += w;
+                rows[b].density += w;
+                rows[a].sum += g;
+                rows[b].sum -= g;
+                rows[a].norm += g.length_squared();
+                rows[b].norm += g.length_squared();
+            }
+            for s in &mut *rows {
+                s.lambda = -(s.density - 1.).max(0.) / (s.sum.length_squared() + s.norm + 0.1);
+                s.sum = Vec3::ZERO;
+            }
+            for pair in &self.pairs {
+                let (a, b) = (pair.a, pair.b);
+                let dp = pair.gradient * (rows[a].lambda + rows[b].lambda) * h;
+                rows[a].sum += dp;
+                rows[b].sum -= dp;
+            }
+            for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
+                s.predicted += s.sum;
+                p.velocity += s.sum / dt;
+            }
+        }
+        for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
+            p.position = s.predicted;
+        }
+        // Symmetric XSPH viscosity and short-range cohesion preserve net momentum.
+        for pair in &self.pairs {
+            let (a, b) = (pair.a, pair.b);
+            let dv = (self.parcels[b].velocity - self.parcels[a].velocity)
+                * (pair.weight * self.viscosity)
+                + pair.gradient * (dt * self.cohesion);
+            self.parcels[a].velocity += dv;
+            self.parcels[b].velocity -= dv;
+        }
+    }
+}

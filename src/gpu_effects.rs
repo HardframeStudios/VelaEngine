@@ -3,6 +3,11 @@
 use crate::view::RenderList;
 use wgpu as w;
 
+#[cfg(feature = "particle-sprites")]
+pub const SPRITES_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/sprites.wgsl"));
+#[cfg(feature = "gpu-water")]
+pub const WATER_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/water.wgsl"));
+
 pub struct Stream {
     pub pipeline: w::RenderPipeline,
     pub group: w::BindGroup,
@@ -13,7 +18,7 @@ impl Stream {
     pub fn new(
         device: &w::Device,
         format: w::TextureFormat,
-        source: &'static str,
+        source: impl Into<std::borrow::Cow<'static, str>>,
         uniform_size: u64,
         bytes: u64,
         blend: Option<w::BlendState>,
@@ -122,7 +127,7 @@ impl Sprites {
         let stream = Stream::new(
             device,
             format,
-            include_str!(concat!(env!("OUT_DIR"), "/sprites.wgsl")),
+            SPRITES_SHADER,
             80,
             u64::from(capacity) * 48,
             Some(blend),
@@ -195,14 +200,7 @@ impl WaterPatch {
         if count > u64::from(u32::MAX) || count * 4 > device.limits().max_buffer_size {
             return None;
         }
-        let stream = Stream::new(
-            device,
-            format,
-            include_str!(concat!(env!("OUT_DIR"), "/water.wgsl")),
-            416,
-            u64::from(n) * 16,
-            None,
-        )?;
+        let stream = Stream::new(device, format, WATER_SHADER, 416, u64::from(n) * 16, None)?;
         let mut ids = Vec::with_capacity(count as usize);
         for y in 0..height - 1 {
             for x in 0..width - 1 {

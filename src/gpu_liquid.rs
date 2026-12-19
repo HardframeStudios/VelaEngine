@@ -178,9 +178,51 @@ impl LiquidPass {
     /// Call `liquid.refresh_neighbors()` after editing or compacting parcels.
     /// Returns false for an unsupported projection or an exceeded parcel budget.
     pub fn upload(&mut self, queue: &w::Queue, view: &RenderList, liquid: &Liquid) -> bool {
+        self.upload_layers(queue, view, &[liquid])
+    }
+    /// Composite multiple resolutions of one material in the same depth and
+    /// optical thickness pass. Fit normals at the coarsest active spacing.
+    pub fn upload_layers(
+        &mut self,
+        queue: &w::Queue,
+        view: &RenderList,
+        layers: &[&Liquid],
+    ) -> bool {
         self.instances.clear();
+        let Some(first) = layers.first() else {
+            return false;
+        };
+        let mut spacing = 0_f32;
+        if view.parallel.is_some() {
+            return false;
+        }
+        for layer in layers {
+            if !layer.parcels.is_empty() {
+                spacing = spacing.max(layer.spacing);
+            }
+            if !self.append(view, layer) {
+                self.instances.clear();
+                return false;
+            }
+        }
+        if spacing == 0. {
+            spacing = first.spacing;
+        }
+        let camera = view.view_matrix();
+        let p = view.projection_matrix();
+        let light = camera.transform_vector3(self.sun.normalize_or_zero());
+        let frame = [
+            [p.x_axis.x, p.y_axis.y, p.z_axis.z, p.w_axis.z],
+            light.extend(spacing).to_array(),
+            self.absorption.extend(self.ior).to_array(),
+        ];
+        queue.write_buffer(&self.splat.uniform, 0, bytemuck::cast_slice(&frame));
+        queue.write_buffer(&self.splat.data, 0, bytemuck::cast_slice(&self.instances));
+        true
+    }
+    pub fn append(&mut self, view: &RenderList, liquid: &Liquid) -> bool {
         let particles = &liquid.parcels;
-        if view.parallel.is_some() || particles.len() as u64 > self.splat.data.size() / 64 {
+        if (self.instances.len() + particles.len()) as u64 > self.splat.data.size() / 64 {
             return false;
         }
         self.moments.clear();
@@ -243,15 +285,6 @@ impl LiquidPass {
                 inverse.z_axis.extend(0.).to_array(),
             ]);
         }
-        let p = view.projection_matrix();
-        let light = camera.transform_vector3(self.sun.normalize_or_zero());
-        let frame = [
-            [p.x_axis.x, p.y_axis.y, p.z_axis.z, p.w_axis.z],
-            light.extend(liquid.spacing).to_array(),
-            self.absorption.extend(self.ior).to_array(),
-        ];
-        queue.write_buffer(&self.splat.uniform, 0, bytemuck::cast_slice(&frame));
-        queue.write_buffer(&self.splat.data, 0, bytemuck::cast_slice(&self.instances));
         true
     }
     /// Render opaque colour into `scene`, storing its reverse-Z depth first.

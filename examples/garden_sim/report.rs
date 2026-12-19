@@ -693,6 +693,15 @@ pub fn render_markdown(root: &Value) -> String {
                     b["impacts"], b["misses"], b["ejected"], b["peak_parcels"]
                 );
             }
+            if let Some(d) = r.get("dispersal") {
+                let _ = writeln!(
+                    out,
+                    "\n{} core hits, {} bulk water parcels, {} J/kg primary expansion.",
+                    d["core_hits"],
+                    d["bulk_parcels"],
+                    opt_f(d.get("primary_j_kg"), 3)
+                );
+            }
             if let Some(f) = r.get("fracture") {
                 let _ = writeln!(
                     out,

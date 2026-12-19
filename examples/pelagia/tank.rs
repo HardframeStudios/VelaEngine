@@ -32,7 +32,7 @@ impl Tank {
             tank.ticks += 1;
             tank.body.step(dt);
             let wave = Instant::now();
-            if !tank.body.fracture.broken() {
+            if !tank.body.cavity.open() {
                 tank.body.mass.step(dt);
             }
             tank.wave_ms = wave.elapsed().as_secs_f64() * 1000.;
@@ -46,6 +46,7 @@ impl Tank {
             .iter()
             .map(|e| e.pool.live.len())
             .sum::<usize>()
+            + self.body.cavity.water.parcels.len()
             + self.body.liquid.parcels.len()
     }
 }

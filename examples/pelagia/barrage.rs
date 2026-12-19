@@ -10,7 +10,6 @@ use vela::{
 pub const SALVO: usize = 7;
 pub const RACK: usize = 4 * SALVO;
 pub const LIGHTS: usize = 4;
-pub const ROCKS: usize = 960;
 pub const SPRAY: u64 = 1 << 63;
 
 pub struct Missile {
@@ -66,7 +65,7 @@ impl Barrage {
 }
 impl Asteroid {
     pub fn salvo(&mut self, eye: Vec3, ray: Vec3, right: Vec3, up: Vec3) {
-        if self.barrage.flight.len() + self.fracture.drives.len() + SALVO > RACK {
+        if self.barrage.flight.len() + self.cavity.drives.len() + SALVO > RACK {
             return;
         }
         let Some(ray) = ray.try_normalize() else {
@@ -90,6 +89,7 @@ impl Asteroid {
             f.w *= (-14. * dt).exp();
         }
         let mut impacts = [None; RACK];
+        let mut bursts = [None; RACK];
         let mut count = 0;
         let mass = &self.mass;
         self.barrage.flight.retain_mut(|m| {
@@ -98,24 +98,34 @@ impl Asteroid {
                 return true;
             }
             let delta = m.velocity * dt.min(m.age);
-            // Sample more finely than a surface cell, then bisect the first crossing.
-            let steps = (delta.length() / 0.045).ceil().max(1.) as usize;
-            let step = delta / steps as f32;
-            for _ in 0..steps {
-                let mut from = m.nose;
-                m.nose += step;
-                if self.fracture.inside(mass, m.nose).is_some() {
-                    for _ in 0..6 {
-                        let mid = (from + m.nose) * 0.5;
-                        if self.fracture.inside(mass, mid).is_none() {
-                            from = mid;
-                        } else {
-                            m.nose = mid;
-                        }
-                    }
-                    impacts[count] = self.fracture.inside(mass, m.nose).map(|h| (h, m.velocity));
+            if self.cavity.open() {
+                let from = m.nose;
+                m.nose += delta;
+                if let Some(at) = self.cavity.crossing(from, m.nose) {
+                    bursts[count] = Some(at);
                     count += 1;
                     return false;
+                }
+            } else {
+                // Sample more finely than a surface cell, then bisect the first crossing.
+                let steps = (delta.length() / 0.045).ceil().max(1.) as usize;
+                let step = delta / steps as f32;
+                for _ in 0..steps {
+                    let mut from = m.nose;
+                    m.nose += step;
+                    if mass.contact(m.nose).distance <= 0. {
+                        for _ in 0..6 {
+                            let mid = (from + m.nose) * 0.5;
+                            if mass.contact(mid).distance > 0. {
+                                from = mid;
+                            } else {
+                                m.nose = mid;
+                            }
+                        }
+                        impacts[count] = Some((mass.contact(m.nose), m.velocity));
+                        count += 1;
+                        return false;
+                    }
                 }
             }
             if m.age > 1.9 {
@@ -124,37 +134,27 @@ impl Asteroid {
             }
             true
         });
-        for ((hit, owner), velocity) in impacts.into_iter().flatten() {
-            let pos = hit.position + hit.normal * 0.24;
-            if let Some(i) = owner {
-                let piece = &mut self.fracture.pieces[i];
-                let radial = (piece.center - hit.position).normalize_or_zero();
-                // Transfer less impulse to a small spall than a large block.
-                let impulse =
-                    radial * (4. * piece.volume.sqrt()) + (velocity - piece.velocity) * 0.006;
-                piece.velocity += impulse / piece.volume;
-                piece.spin += (hit.position - piece.center).cross(impulse) / piece.inertia;
-                self.barrage.flashes[self.barrage.hits % LIGHTS] = pos.extend(1.);
-                self.barrage.hits += 1;
-            } else {
-                self.fracture.penetrate(hit, velocity, &self.mass);
-                // Treat the casing as a small absorbed projectile (water-equivalent
-                // mass in m³); the pressure pulse has its own stored energy.
-                self.mass.absorb(hit.index, 0.006, velocity);
-                for (p, n) in self.mass.points.iter().zip(&mut self.mass.nodes) {
-                    let q = (*p + self.mass.center).distance_squared(hit.position) / 0.46;
-                    if q < 9. {
-                        n.speed += 11. * (q - 1.) * (-q).exp();
-                    }
-                }
-                self.crown(hit, 7, 6.8, Vec3::ZERO);
+        for at in bursts.into_iter().flatten() {
+            // Secondary impacts couple locally into the moving sheet.
+            for p in &mut self.cavity.water.parcels {
+                let d = p.position - at;
+                p.velocity += d * (9. * (-0.75 * d.length_squared()).exp());
             }
-            for (id, count, speed, width) in [
-                (0, 96, 6., 7.),
-                (2, 38, 4., 5.),
-                (3, if self.fracture.broken() { 320 } else { 48 }, 7., 16.),
-                (4, 520, 4., 8.),
-            ] {
+            self.detonate(at);
+        }
+        for (hit, velocity) in impacts.into_iter().flatten() {
+            let pos = hit.position + hit.normal * 0.24;
+            self.cavity.penetrate(hit, velocity, &self.mass);
+            // Transfer momentum without adding non-water mass to the liquid.
+            self.mass.velocity += (velocity - self.mass.velocity) * (0.006 / self.mass.volume);
+            for (p, n) in self.mass.points.iter().zip(&mut self.mass.nodes) {
+                let q = (*p + self.mass.center).distance_squared(hit.position) / 0.46;
+                if q < 9. {
+                    n.speed += 11. * (q - 1.) * (-q).exp();
+                }
+            }
+            self.crown(hit, 7, 6.8, Vec3::ZERO);
+            for (id, count, speed, width) in [(1, 48, 7., 16.), (2, 520, 4., 8.)] {
                 let e = &mut self.fx.emitters[id];
                 e.burst(
                     Source {
@@ -167,28 +167,6 @@ impl Asteroid {
                     &(),
                 );
             }
-        }
-        // Ballistic solid tracers lose normal speed and transfer a small wave
-        // impulse on re-entry. Ambient wake particles are not impact debris.
-        for i in [0, 2] {
-            self.fx.emitters[i].pool.live.retain_mut(|p| {
-                if p.lifetime > 10. {
-                    return true;
-                }
-                let Some((h, owner)) = self.fracture.inside(&self.mass, p.position) else {
-                    return true;
-                };
-                let approach = (p.velocity - h.velocity).dot(h.normal);
-                if approach < 0. && owner.is_none() {
-                    self.mass.nodes[h.index].speed += 0.04 * approach;
-                }
-                if approach > -1.5 {
-                    return false;
-                }
-                p.position = h.position + h.normal * 0.065;
-                p.velocity -= h.normal * (1.31 * approach);
-                true
-            });
         }
     }
     /// Seed a thin expanding sheet, with a corrugated lip that stretches into

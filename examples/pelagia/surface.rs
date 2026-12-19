@@ -1,7 +1,6 @@
 use super::{
-    asteroid::{Asteroid, ICE},
-    barrage::{LIGHTS, RACK, ROCKS},
-    cells::{MAX_INDICES, MAX_PIECES, MAX_VERTICES},
+    asteroid::Asteroid,
+    barrage::{LIGHTS, RACK},
 };
 use anyhow::{Context, Result};
 use std::{f32::consts::TAU, ops::Range};
@@ -11,35 +10,35 @@ use vela::{
     shader::{ShaderContract, StageMask, compile_glsl_str},
 };
 
-pub struct Cryosphere {
+const DROPS: usize = 460;
+pub struct Surface {
     pub stream: Stream,
     pub indices: w::Buffer,
-    pub fractured: w::Buffer,
-    pub cut_count: u32,
+    pub dispersed: bool,
     pub count: i32,
     pub surface: Range<u32>,
-    pub ice: Range<u32>,
+    pub drops: Range<u32>,
     pub missile: Range<u32>,
     pub vertices: Vec<[f32; 4]>,
     pub instances: Vec<[f32; 4]>,
-    pub shards: u32,
+
     pub bodies: u32,
 }
-impl Cryosphere {
+impl Surface {
     pub fn new(device: &w::Device, format: w::TextureFormat, body: &Asteroid) -> Result<Self> {
         use w::util::DeviceExt;
         let compiled = compile_glsl_str(
-            include_str!("cryosphere.glsl"),
+            include_str!("surface.glsl"),
             &[],
-            ShaderContract::new("cryosphere")
+            ShaderContract::new("surface")
                 .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(192))
                 .storage_ro(0, 1, "points", StageMask::VERTEX, Some(16))
                 .vertex_entry("vertex")
                 .fragment_entry("fragment"),
         )?;
         let count = body.mass.points.len();
-        let mut vertices = Vec::with_capacity(128);
-        let mut ids = Vec::with_capacity(body.mass.triangles.len() * 3 + 600);
+        let mut vertices = Vec::with_capacity(256);
+        let mut ids = Vec::with_capacity(body.mass.triangles.len() * 3 + 1400);
         ids.extend_from_slice(body.mass.triangles.as_flattened());
         let surface = 0..ids.len() as u32;
         let mut hull = |n: u32, rings: &[(f32, f32)]| {
@@ -58,7 +57,11 @@ impl Cryosphere {
             }
             start..ids.len() as u32
         };
-        let ice = hull(5, &[(-1., 0.), (-0.62, 0.94), (0.46, 0.86), (0.74, 0.)]);
+        let rings: [(f32, f32); 10] = std::array::from_fn(|i| {
+            let (s, c) = (i as f32 * TAU / 18.).sin_cos();
+            (-c, s)
+        });
+        let drops = hull(16, &rings);
         let mut missile = hull(
             12,
             &[
@@ -78,57 +81,44 @@ impl Cryosphere {
             }
         }
         missile.end = ids.len() as u32;
-        let capacity = vertices.len() + 2 * (count + ICE + ROCKS + RACK + MAX_PIECES);
+        let capacity = vertices.len() + 2 * (count + DROPS + RACK);
         let stream = Stream::new(
             device,
             format,
             compiled.wgsl,
             192,
-            ((capacity + MAX_VERTICES * 2) * 16) as u64,
+            (capacity * 16) as u64,
             None,
         )
-        .context("cryosphere stream")?;
+        .context("surface stream")?;
         let indices = device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: Some("cryosphere"),
+            label: Some("surface"),
             contents: bytemuck::cast_slice(&ids),
             usage: w::BufferUsages::INDEX,
         });
-        let fractured = device.create_buffer(&w::BufferDescriptor {
-            label: Some("cut faces"),
-            size: (MAX_INDICES * 4) as u64,
-            usage: w::BufferUsages::INDEX | w::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok(Self {
-            fractured,
-            cut_count: 0,
+            dispersed: false,
             count: count as i32,
             stream,
             indices,
             surface,
-            ice,
+            drops,
             missile,
             vertices,
             instances: Vec::with_capacity(capacity),
-            shards: 0,
             bodies: 0,
         })
     }
     pub fn upload(&mut self, queue: &w::Queue, view: &RenderList, body: &Asteroid, time: f32) {
         self.instances.clear();
-        let f = &body.fracture;
-        let mut offset = 0;
-        if f.broken() {
-            if self.cut_count == 0 {
-                queue.write_buffer(&self.fractured, 0, bytemuck::cast_slice(&f.indices));
-                queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&f.vertices));
-                self.cut_count = f.indices.len() as u32;
-            }
-            self.count = f.vertices.len() as i32;
-            offset = 2 * f.vertices.len();
+        let f = &body.cavity;
+        self.dispersed = f.open();
+        self.count = if self.dispersed {
+            0
         } else {
-            self.cut_count = 0;
-            self.count = body.mass.points.len() as i32;
+            body.mass.points.len() as i32
+        };
+        if !self.dispersed {
             for ((p, n), node) in body
                 .mass
                 .points
@@ -142,77 +132,48 @@ impl Cryosphere {
             }
         }
         self.instances.extend_from_slice(&self.vertices);
-        let base = offset + self.instances.len();
-        for i in [0, 2] {
-            for p in &body.fx.emitters[i].pool.live {
-                let u = (p.id.wrapping_mul(7919) % 101) as f32 * 0.01;
-                let seed = (p.id % 1021) as f32 * 2.399963;
-                let (radius, spin) = if p.lifetime > 10. {
-                    (0.028 + 0.26 * u.powi(8), time * (0.24 + 0.57 * u))
-                } else {
-                    let size = if i == 2 {
-                        0.058 + 0.19 * u.powi(3)
-                    } else {
-                        0.027 + 0.114 * u.powi(2)
-                    };
-                    (
-                        size * ((1. - p.phase()) * 5.).min(1.),
-                        p.age * (3.2 + 13. * (1. - u)),
-                    )
-                };
-                self.instances.push(p.position.extend(radius).to_array());
-                self.instances
-                    .push([seed, spin, u, if i == 2 { 2. } else { 1. }]);
-            }
+        let base = self.instances.len();
+        // Sub-resolution beads in the surrounding wake. These are visual
+        // tracers, separate from the simulated impact and cavity parcels.
+        for i in 0..DROPS {
+            let seed = i as f32 * 2.399963;
+            let u = ((i * 7919) % 463) as f32 / 463.;
+            let (s, c) = seed.sin_cos();
+            let a = (i as f32 * 0.7548777).fract();
+            let x = ((a * 22. + time * (0.23 + 0.54 * u)) % 22.) - 9.;
+            let radius = 3.9 + ((i * 97) % 211) as f32 * 0.018;
+            let p = Vec3::new(x, s * radius + 0.13 * x, c * radius * 1.18);
+            self.instances
+                .push(p.extend(0.019 + 0.18 * u.powi(7)).to_array());
+            self.instances.push([seed, time * (0.4 + u), u, 1.]);
         }
-        self.shards = ((offset + self.instances.len() - base) / 2) as u32;
         for m in body.barrage.flight.iter().filter(|m| m.age >= 0.) {
             self.instances.push(m.nose.extend(1.).to_array());
             self.instances
                 .push(m.velocity.normalize_or_zero().extend(3.).to_array());
         }
-        self.bodies = ((offset + self.instances.len() - base) / 2) as u32;
+        self.bodies = ((self.instances.len() - base) / 2) as u32;
         let mut frame = [[0.; 4]; 8 + LIGHTS];
-        if f.broken() {
-            frame[6][3] = (offset + self.instances.len()) as f32;
-            for b in &f.pieces {
-                self.instances
-                    .push((b.center - b.rotation * b.pivot).extend(0.).to_array());
-                self.instances.push(b.rotation.to_array());
-            }
-        } else if let Some(d) = f.drives.first() {
-            frame[6] = d.entry.extend(0.).to_array();
+        if let Some(d) = f.drives.first() {
             frame[7] = d.position.extend(1.).to_array();
         }
         frame[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
         frame[4] = view.eye().extend(time).to_array();
-        frame[5] = [
-            self.count as f32,
-            base as f32,
-            f.glow,
-            if f.broken() { 0. } else { 1. - f.integrity() },
-        ];
+        frame[5] = [self.count as f32, base as f32, body.mass.scale, 0.];
+        frame[6] = body.mass.center.extend(0.).to_array();
         for (row, light) in frame[8..].iter_mut().zip(body.barrage.flashes) {
             *row = light.to_array();
         }
         queue.write_buffer(&self.stream.uniform, 0, bytemuck::cast_slice(&frame));
-        queue.write_buffer(
-            &self.stream.data,
-            (offset * 16) as u64,
-            bytemuck::cast_slice(&self.instances),
-        );
+        queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&self.instances));
     }
     pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
         self.stream.bind(pass);
         pass.set_index_buffer(self.indices.slice(..), w::IndexFormat::Uint32);
-        if self.cut_count > 0 {
-            pass.set_index_buffer(self.fractured.slice(..), w::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.cut_count, 0, 0..1);
-            pass.set_index_buffer(self.indices.slice(..), w::IndexFormat::Uint32);
-        } else {
+        if !self.dispersed {
             pass.draw_indexed(self.surface.clone(), 0, 0..1);
         }
-        pass.draw_indexed(self.ice.clone(), self.count, 0..self.shards);
-        pass.draw_indexed(self.missile.clone(), self.count, self.shards..self.bodies);
+        pass.draw_indexed(self.drops.clone(), self.count, 0..DROPS as u32);
+        pass.draw_indexed(self.missile.clone(), self.count, DROPS as u32..self.bodies);
     }
 }

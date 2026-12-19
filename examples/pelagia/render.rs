@@ -1,7 +1,7 @@
 use super::tank::*;
 use super::{
     asteroid::{Asteroid, PARCELS},
-    cryosphere::Cryosphere,
+    surface::Surface,
 };
 use anyhow::{Context, Result};
 use vela::{
@@ -15,7 +15,7 @@ pub struct Renderer {
     pub device: w::Device,
     pub queue: w::Queue,
     pub liquid: LiquidPass,
-    pub cryosphere: Cryosphere,
+    pub surface: Surface,
     pub sprites: Sprites,
     pub sky: w::RenderPipeline,
     pub depth: w::TextureView,
@@ -29,7 +29,7 @@ impl Renderer {
         body: &Asteroid,
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
-        let cryosphere = Cryosphere::new(&device, format, body)?;
+        let surface = Surface::new(&device, format, body)?;
         let sprites = Sprites::new(&device, format, 39000).context("sprite capacity")?;
         let compiled = compile_glsl_str(
             include_str!("observatory.glsl"),
@@ -67,15 +67,20 @@ impl Renderer {
             multiview_mask: None,
         });
         let depth = Self::depth(&device, size);
-        let mut liquid = LiquidPass::new(&device, format, depth.texture().size(), PARCELS as u32)
-            .context("liquid stream")?;
+        let mut liquid = LiquidPass::new(
+            &device,
+            format,
+            depth.texture().size(),
+            (PARCELS + super::cavity::BULK) as u32,
+        )
+        .context("liquid stream")?;
         liquid.shutter = 0.032;
         let mut hud = Hud::new(&device, format);
         hud.glyphs.reserve(640);
         Ok(Self {
             device,
             queue,
-            cryosphere,
+            surface,
             liquid,
             sprites,
             sky,
@@ -106,16 +111,19 @@ impl Renderer {
         if self.depth.texture().size() != size {
             self.depth = Self::depth(&self.device, [size.width, size.height]);
         }
-        let wet = !tank.body.liquid.parcels.is_empty();
+        let wet = tank.body.cavity.open() || !tank.body.liquid.parcels.is_empty();
         if wet {
             self.liquid.resize(&self.device, size);
-            assert!(self.liquid.upload(&self.queue, view, &tank.body.liquid));
+            assert!(self.liquid.upload_layers(
+                &self.queue,
+                view,
+                &[&tank.body.liquid, &tank.body.cavity.water]
+            ));
         }
         self.sprites.instances.clear();
-        self.cryosphere
+        self.surface
             .upload(&self.queue, view, &tank.body, tank.time);
-        for i in [1, 3, 4] {
-            let e = &tank.body.fx.emitters[i];
+        for e in &tank.body.fx.emitters {
             self.sprites.append(&e.pool.live, e.style);
         }
         tank.body.barrage.glow(&mut self.sprites);
@@ -148,7 +156,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.sky);
             pass.draw(0..3, 0..1);
-            self.cryosphere.draw(&mut pass);
+            self.surface.draw(&mut pass);
             self.sprites.draw(&mut pass);
             if !wet {
                 self.hud.draw(&self.device, &self.queue, &mut pass);
@@ -197,25 +205,23 @@ pub fn telemetry(
     let ink = [1, 3, 8, 207];
     let white = [223, 241, 255, 255];
     let muted = [110, 151, 192, 255];
-    let ice = [66, 206, 255, 255];
+    let aqua = [66, 206, 255, 255];
     let warm = [255, 144, 62, 255];
-    let f = &tank.body.fracture;
+    let f = &tank.body.cavity;
     let (status, tint) = if tank.paused {
         ("PAUSED", warm)
-    } else if f.broken() {
-        ("DISRUPTED", warm)
+    } else if f.open() {
+        ("DISPERSING", warm)
     } else if !f.drives.is_empty() {
         ("PENETRATING", warm)
     } else if !tank.body.barrage.flight.is_empty() || tank.body.shots.iter().any(|shot| !shot.hit) {
-        ("IN FLIGHT", ice)
+        ("IN FLIGHT", aqua)
     } else if tank.body.shots.iter().any(|s| s.hit && s.age < 1.2) {
-        ("SPLASH", ice)
-    } else if f.specific > 0. {
-        ("FRACTURED", warm)
+        ("SPLASH", aqua)
     } else {
-        ("FREE DRIFT", ice)
+        ("LIQUID WATER", aqua)
     };
-    if !f.broken() && f.drives.is_empty() && !tank.paused {
+    if !f.open() && f.drives.is_empty() && !tank.paused {
         let p = view.view_projection().project_point3(tank.body.mass.center);
         let (x, y) = ((1. + p.x) * w * 0.5, (1. - p.y) * b * 0.5);
         // An aiming reference in screen space, not a target lock.
@@ -234,7 +240,7 @@ pub fn telemetry(
             }
         }
         h.rect([x - unit(28.), y + unit(27.), unit(56.), unit(17.)], ink);
-        h.text([x - unit(20.), y + unit(31.)], 1.25 * s, ice, "CORE");
+        h.text([x - unit(20.), y + unit(31.)], 1.25 * s, aqua, "CORE");
     }
     h.rect([m, m, unit(242.), unit(76.)], ink);
     h.rect([m, m, unit(3.), unit(76.)], tint);
@@ -244,29 +250,22 @@ pub fn telemetry(
     h.rect([x, m, unit(256.), unit(106.)], ink);
     let x = x + unit(16.);
     let y = m + unit(14.);
-    h.text([x, y], 1.5 * s, muted, "CORE INTEGRITY");
-    let integrity = f.integrity();
+    let parcels = f.water.parcels.len() + tank.body.liquid.parcels.len();
+    let volume = tank.body.mass.volume
+        + tank.body.liquid.parcels.len() as f32 * super::asteroid::SPACING.powi(3);
+    h.text([x, y], 1.5 * s, muted, "WATER");
     h.text(
-        [x + unit(174.), y],
+        [x + unit(115.), y],
         1.5 * s,
-        tint,
-        &format!("{:3.0}%", 100. * integrity),
+        aqua,
+        &format!("{volume:.1} M3"),
     );
-    for i in 0..20 {
-        h.rect(
-            [x + unit(11.3 * i as f32), y + unit(23.), unit(9.), unit(6.)],
-            if (i as f32) < 20. * integrity {
-                ice
-            } else {
-                [17, 32, 50, 255]
-            },
-        );
-    }
+    h.rect([x, y + unit(24.), unit(224.), unit(1.5)], muted);
     h.text(
-        [x, y + unit(44.)],
+        [x, y + unit(40.)],
         1.5 * s,
         white,
-        &format!("{:02} PCS  {:05} FX", f.count(), tank.live()),
+        &format!("{parcels:04} PBF  {:05} FX", tank.live() - parcels),
     );
     let rate = fps.map_or_else(|| "FIXED".to_owned(), |v| format!("{:3.0} FPS", v));
     h.text(
@@ -289,10 +288,10 @@ pub fn telemetry(
         ("H", "HUD", 110.),
     ] {
         let key_w = unit(16. + 12. * key.len() as f32);
-        let tint = if key == "B" || (key == "R" && f.broken()) {
+        let tint = if key == "B" || (key == "R" && f.open()) {
             warm
         } else {
-            ice
+            aqua
         };
         h.rect([x, y + unit(11.), key_w, unit(26.)], [9, 22, 39, 245]);
         h.text([x + unit(8.), y + unit(18.)], 1.5 * s, tint, key);

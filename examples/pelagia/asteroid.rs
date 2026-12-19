@@ -1,6 +1,9 @@
-//! In the co-moving frame of a drifting body. Material leaving the surface
-//! becomes free ice. Liquid parcels feel gravity and exchange momentum on contact.
-use super::barrage::{Barrage, ROCKS, SPRAY};
+//! Water in a co-moving frame. The intact surface exchanges volume and
+//! momentum with free parcels. During dispersal both phases use PBF.
+use super::{
+    barrage::{Barrage, SPRAY},
+    cavity::Cavity,
+};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use vela::{
@@ -11,10 +14,9 @@ use vela::{
     water::{Droplet, droplet::SurfaceContact},
 };
 
-use super::fracture::Fracture;
 pub const CAPACITY: usize = 24;
 pub const PARCELS: usize = 4096;
-pub const ICE: usize = 2400;
+
 pub const SPACING: f32 = 0.14;
 
 pub struct Splash {
@@ -37,7 +39,7 @@ pub struct Launch {
     pub offset: Vec3,
 }
 pub struct Asteroid {
-    pub fracture: Fracture,
+    pub cavity: Cavity,
     pub barrage: Barrage,
     pub mass: Droplet,
     pub liquid: Liquid,
@@ -55,53 +57,24 @@ pub struct Asteroid {
 }
 impl Asteroid {
     pub fn new() -> Result<Self> {
-        let mass = Droplet::new(64, |d| {
+        let mut mass = Droplet::new(64, |d| {
             let q = Quat::from_rotation_z(-0.26) * d;
             let length = (q / Vec3::new(6.15, 3.58, 4.26)).length().recip();
-            let point = d * length;
-            let a = noise(point * 0.47);
-            let b = noise(point * 1.07 + Vec3::splat(a * 0.63));
-            let c = noise(point * 2.64);
-            let edge = noise(point * 5.2);
-            length * (1. - q.x * 0.082)
-                + a * 0.73
-                + b * 0.43
-                + c * 0.187
-                + edge * 0.092
-                + 0.23 * (d.x * 5. + d.y * 2.1).sin()
+            // Broad capillary folds rather than a rock-like displacement map.
+            length
+                + 0.35 * (4.5 * q.x + 2.1 * q.y).sin() * (4.3 * q.z - 1.7 * q.y).cos()
+                + 0.18 * (7.3 * q.y + 2.4 * q.z).sin() * (5.7 * q.x + 3.4 * q.z).cos()
+                + 0.09 * (11. * q.z + 5. * q.x).cos() * (9. * q.y - 1.2 * q.x).sin()
         })
         .context("free surface")?;
-        let liquid = Liquid::new(PARCELS, SPACING).context("liquid capacity")?;
-        let mut fx = Aetherloom::new(5, ICE);
-        let mut ice = Emitter::new(
-            ICE,
-            6723,
-            Source {
-                shape: Shape::Sphere { radius: 0.062 },
-                spread: Vec3::splat(2.67),
-                radial_speed: 3.23,
-                lifetime: [0.9, 3.6],
-                ..Default::default()
-            },
-        );
-        ice.pool.burst(
-            Source {
-                shape: Shape::Sphere { radius: 1. },
-                spread: Vec3::splat(0.17),
-                velocity: Vec3::X * 0.59,
-                lifetime: [3600.; 2],
-                ..Default::default()
-            },
-            670,
-        );
-        for p in &mut ice.pool.live {
-            let seed = (p.id * 137 % 571) as f32 / 571.;
-            let distance = 1.02 + 0.5 * seed;
-            p.position *= Vec3::new(6.9, 3.96, 4.48) * distance;
-            p.position.x += 8. * seed.powi(2);
-            p.position.y += 0.13 * p.position.x;
+        // Start with a freely oscillating wave packet on the surface.
+        for n in &mut mass.nodes {
+            let d = n.axis;
+            n.speed = 0.46 * (d.x * 8. + d.z * 4.).sin() * (d.y * 9. - d.x * 3.).cos();
         }
-        let mut snow = Emitter::new(
+        let liquid = Liquid::new(PARCELS, SPACING).context("liquid capacity")?;
+        let mut fx = Aetherloom::new(3, 2400);
+        let mut mist = Emitter::new(
             13000,
             441,
             Source {
@@ -114,8 +87,8 @@ impl Asteroid {
                 ..Default::default()
             },
         );
-        snow.pool.burst(snow.source, 13000);
-        snow.style = Style {
+        mist.pool.burst(mist.source, 13000);
+        mist.style = Style {
             start: Vec4::new(0.51, 0.78, 1., 0.067),
             end: Vec4::new(0.9, 0.98, 1., 0.15),
             radius: [0.031, 0.035],
@@ -126,7 +99,7 @@ impl Asteroid {
                 if p.lifetime < 10. {
                     continue;
                 }
-                // Recycle the ice wake in the observation volume.
+                // Recycle the suspended mist in the observation volume.
                 if p.position.x > 16. {
                     p.position.x -= 26.;
                 }
@@ -136,17 +109,7 @@ impl Asteroid {
                 p.velocity.z += (-p.position.z * 0.009 - a * 0.05) * dt;
             }
         });
-        fx.add(ice.with(drift));
-        fx.add(snow.with(drift));
-        fx.add(Emitter::new(
-            ROCKS,
-            913,
-            Source {
-                shape: Shape::Sphere { radius: 0.14 },
-                lifetime: [1.9, 4.],
-                ..Default::default()
-            },
-        ));
+        fx.add(mist.with(drift));
         for (seed, lifetime, start, end, radius, shutter) in [
             (
                 247,
@@ -183,7 +146,7 @@ impl Asteroid {
             fx.add(e);
         }
         Ok(Self {
-            fracture: Fracture::new(),
+            cavity: Cavity::new()?,
             barrage: Barrage::new(),
             mass,
             liquid,
@@ -284,9 +247,9 @@ impl Asteroid {
         self.phase += dt * 0.64;
         let (s, c) = self.phase.sin_cos();
         let tide = Vec3::new(c, s, 0.);
-        if !self.fracture.broken() {
+        if !self.cavity.open() {
             for node in &mut mass.nodes {
-                node.speed += dt * 0.25 * (3. * node.axis.dot(tide).powi(2) - 1.);
+                node.speed += dt * 0.61 * (3. * node.axis.dot(tide).powi(2) - 1.);
             }
         }
         let volume = SPACING.powi(3);
@@ -323,9 +286,20 @@ impl Asteroid {
                     shot.remaining -= 1;
                     return false;
                 }
-                let Some((h, owner)) = self.fracture.inside(mass, p.position) else {
+                if self.cavity.open() {
+                    if self.cavity.entrain(p) && !shot.hit {
+                        self.hits += 1;
+                        shot.hit = true;
+                    }
                     return true;
-                };
+                }
+                if v.length_squared() > (8.5 * mass.scale).powi(2) {
+                    return true;
+                }
+                let h = mass.contact(p.position);
+                if h.distance > 0. {
+                    return true;
+                }
                 let n = h.normal;
                 if !shot.hit {
                     self.hits += 1;
@@ -339,39 +313,24 @@ impl Asteroid {
                     let impulse = n * (-1.27 * speed);
                     p.velocity += impulse;
                     p.position = h.position + n * 0.04;
-                    if let Some(i) = owner {
-                        let b = &mut self.fracture.pieces[i];
-                        b.velocity -= impulse * (volume / b.volume);
-                        b.spin -= (h.position - b.center).cross(impulse) * (volume / b.inertia);
-                    } else {
-                        mass.velocity -= impulse * (volume / mass.volume);
-                    }
+                    mass.velocity -= impulse * (volume / mass.volume);
                     return true;
                 }
-                if let Some(i) = owner {
-                    let b = &mut self.fracture.pieces[i];
-                    b.spin += (h.position - b.center).cross(p.velocity - h.velocity)
-                        * (volume / b.inertia);
-                    b.volume += volume;
-                    b.velocity += (p.velocity - b.velocity) * (volume / b.volume);
-                    mass.volume += volume;
-                } else {
-                    // Water joins water. Only coalescing parcels feed the
-                    // sheet; a skim or a secondary drop cannot excavate it.
-                    if p.tag & SPRAY == 0 && speed < 0. {
-                        let s = shot.splash.get_or_insert(Splash {
-                            surface: h,
-                            count: 0,
-                            normal_energy: 0.,
-                            tangent: Vec3::ZERO,
-                            start: shot.age,
-                        });
-                        s.count += 1;
-                        s.normal_energy += speed * speed;
-                        s.tangent += relative - n * speed;
-                    }
-                    mass.absorb(h.index, volume, p.velocity);
+                // Water joins water. Only coalescing parcels feed the
+                // sheet; a skim or a secondary drop cannot excavate it.
+                if p.tag & SPRAY == 0 && speed < 0. {
+                    let s = shot.splash.get_or_insert(Splash {
+                        surface: h,
+                        count: 0,
+                        normal_energy: 0.,
+                        tangent: Vec3::ZERO,
+                        start: shot.age,
+                    });
+                    s.count += 1;
+                    s.normal_energy += speed * speed;
+                    s.tangent += relative - n * speed;
                 }
+                mass.absorb(h.index, volume, p.velocity);
                 if p.tag & SPRAY == 0 {
                     self.absorbed += 1;
                 }
@@ -395,7 +354,7 @@ impl Asteroid {
             }
             s.remaining != 0
         });
-        if !self.fracture.broken() {
+        if !self.cavity.open() {
             for s in splashes.into_iter().flatten() {
                 // Ring populations are 12, 19, 25, 31 at the rest spacing.
                 // Bound ejecta by arriving volume. A gentle contact only merges.
@@ -418,19 +377,4 @@ impl Asteroid {
             self.liquid.refresh_neighbors();
         }
     }
-}
-fn noise(p: Vec3) -> f32 {
-    let cell = p.floor();
-    let f = p - cell;
-    let t = f * f * (Vec3::splat(3.) - 2. * f);
-    let hash = |q: Vec3| {
-        let [x, y, z] = (cell + q).to_array().map(|v| v as i32);
-        let h = (x as u32).wrapping_mul(1597334677)
-            ^ (y as u32).wrapping_mul(3812015801)
-            ^ (z as u32).wrapping_mul(2798796415);
-        (h ^ (h >> 16)).wrapping_mul(2246822519) as f32 * (2. / u32::MAX as f32) - 1.
-    };
-    let row = |q| hash(q) * (1. - t.x) + hash(q + Vec3::X) * t.x;
-    let plane = |q| row(q) * (1. - t.y) + row(q + Vec3::Y) * t.y;
-    plane(Vec3::ZERO) * (1. - t.z) + plane(Vec3::Z) * t.z
 }

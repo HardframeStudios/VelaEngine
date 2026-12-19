@@ -3,14 +3,13 @@
 //! --throw 600 440 --output /tmp/drift.ppm --frames 60 | --benchmark --save
 mod asteroid;
 mod barrage;
-mod cells;
-mod cryosphere;
-mod fracture;
+mod cavity;
 #[path = "../atom_sim/readback.rs"]
 mod readback;
 mod render;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
+mod surface;
 mod tank;
 #[path = "../afterlight/window.rs"]
 mod window;
@@ -254,9 +253,10 @@ impl Chamber {
     fn draw(&mut self, target: &w::TextureView, dt: Duration) -> Result<()> {
         let size = target.texture().size();
         let tank = self.app.world.resources.get::<Tank>().context("tank")?;
-        let follow = (tank.body.fracture.age * 0.56).min(1.);
+        let follow = (tank.body.cavity.age * 0.56).min(1.);
         let focus = tank.body.mass.center + Vec3::X * (2.7 * (1. - follow));
-        let distance = self.distance + (tank.body.fracture.age * 2.4).min(18.);
+        let expansion = (2. * tank.body.cavity.specific).sqrt() * tank.body.cavity.age;
+        let distance = self.distance + (expansion * 2.6).min(45.);
         let (yaw, pitch) = (self.yaw, self.pitch);
         let camera = self.app.world.scene.transform_mut(self.camera)?;
         camera.position =
@@ -269,13 +269,13 @@ impl Chamber {
             if let Some(t) = app.world.resources.get::<Tank>() {
                 frame
                     .metric("Particles", t.live())
-                    .metric("Fragments", t.body.fracture.count())
+                    .metric("Bulk parcels", t.body.cavity.water.parcels.len())
                     .metric("Water hits", t.body.hits)
                     .metric("Detonations", t.body.barrage.hits)
                     .metric("Ejected parcels", t.body.barrage.ejected)
                     .metric("Liquid parcels", t.body.liquid.parcels.len())
                     .metric("Merged parcels", t.body.absorbed)
-                    .metric("Core hits", t.body.fracture.core_hits)
+                    .metric("Core hits", t.body.cavity.core_hits)
                     .metric("Misses", t.body.misses + t.body.barrage.misses)
                     .metric("Waves (ms)", t.wave_ms)
                     .metric("Simulation (ms)", t.sim_ms);
@@ -362,50 +362,39 @@ fn main() -> Result<()> {
             && tank.body.fx.lost_events == 0,
         "invalid simulation budget"
     );
+    let body = &tank.body;
+    let f = &body.cavity;
     ensure!(
-        tank.body.mass.points.iter().all(|p| p.is_finite())
-            && tank.body.fracture.pieces.iter().all(|p| p.volume > 0.
-                && p.center.is_finite()
-                && p.rotation.is_finite()
-                && p.velocity.is_finite())
-            && tank
-                .body
+        body.mass.points.iter().all(|p| p.is_finite())
+            && body
                 .liquid
                 .parcels
                 .iter()
+                .chain(&f.water.parcels)
                 .all(|p| p.position.is_finite() && p.velocity.is_finite()),
         "non-finite solution"
     );
-    let f = &tank.body.fracture;
     if water_only {
         ensure!(
-            f.integrity() == 1. && f.drives.is_empty() && f.core_hits == 0 && f.pieces.is_empty(),
-            "liquid caused brittle damage"
-        );
-        let body = &tank.body;
-        let free = body.liquid.parcels.len() + body.retired;
-        let parcel = asteroid::SPACING.powi(3);
-        let gain = body.mass.volume - body.mass.rest_volume;
-        // Account for rounding each parcel addition to the f32 body volume.
-        let tolerance =
-            body.mass.volume * f32::EPSILON * (1 + body.injected + body.barrage.ejected) as f32;
-        ensure!(
-            body.barrage.ejected <= body.absorbed
-                && (gain + (free as f32 - body.injected as f32) * parcel).abs() <= tolerance,
-            "unbalanced liquid exchange"
+            !f.open()
+                && f.drives.is_empty()
+                && f.core_hits == 0
+                && body.barrage.ejected <= body.absorbed,
+            "unexpected dispersal"
         );
     }
-    if f.broken() {
-        ensure!(
-            f.indices.len() <= cells::MAX_INDICES
-                && f.vertices.len() <= cells::MAX_VERTICES
-                && f.indices.iter().all(|&i| (i as usize) < f.vertices.len())
-                && f.vertices.iter().flatten().flatten().all(|v| v.is_finite())
-                && (f.pieces.iter().map(|p| p.volume).sum::<f32>() - tank.body.mass.volume).abs()
-                    < 0.01,
-            "invalid fracture geometry or mass balance"
-        );
-    }
+    let free = body.liquid.parcels.len() + body.retired;
+    let bulk = if f.open() {
+        f.water.spacing.powi(3) * f.water.parcels.len() as f32
+    } else {
+        body.mass.volume
+    };
+    let gain = bulk - body.mass.rest_volume;
+    // Count the initial radial body or its replacement parcels, never both.
+    let error = gain + (free as f32 - body.injected as f32) * asteroid::SPACING.powi(3);
+    let tolerance =
+        body.mass.volume * f32::EPSILON * (8 + body.injected + body.barrage.ejected) as f32;
+    ensure!(error.abs() <= tolerance, "unbalanced water volume: {error}");
     if let Some(path) = &demo.opts.output {
         readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
     }
@@ -415,7 +404,7 @@ fn main() -> Result<()> {
     };
     let payload = json!({
         "frames":frames, "warmup":warmup, "resolution":SIZE, "mode":"DRIFT",
-        "particles":tank.live(), "fracture":{"pieces":tank.body.fracture.count(),"triangles":f.indices.len()/3,"penetrating":f.drives.len(),"core_hits":tank.body.fracture.core_hits,"age":tank.body.fracture.age,"energy_j_kg":tank.body.fracture.specific},
+        "particles":tank.live(), "dispersal":{"bulk_parcels":f.water.parcels.len(),"penetrating":f.drives.len(),"core_hits":f.core_hits,"age":f.age,"primary_j_kg":f.specific,"volume_error_m3":error},
         "barrage":{"impacts":tank.body.barrage.hits,"misses":tank.body.barrage.misses,"in_flight":tank.body.barrage.flight.len(),"ejected":tank.body.barrage.ejected,"peak_parcels":tank.body.barrage.peak},
         "asteroid":{"hits":tank.body.hits,"merged":tank.body.absorbed,"misses":tank.body.misses,"parcels":tank.body.liquid.parcels.len(),"injected":tank.body.injected,"retired":tank.body.retired,"volume":tank.body.mass.volume,"nodes":tank.body.mass.nodes.len()},
         "waves_ms":summary(0),"simulation_ms":summary(1),"frame_ms":summary(2)

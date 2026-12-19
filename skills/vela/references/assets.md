@@ -9,8 +9,8 @@ Formats (match `.vela` bake profile to app + GPU):
 
 Bake commands (features before `--`):
 ```sh
-cargo run --manifest-path vendor/vela/crates/vela-bake/Cargo.toml -- model.glb model.vela --environment sky.hdr
-cargo run --manifest-path vendor/vela/crates/vela-bake/Cargo.toml --features profile-astc -- model.glb model.mobile.vela --profile astc
+cargo run -p vela-bake -- model.glb model.vela --environment sky.hdr
+cargo run -p vela-bake --features profile-astc -- model.glb model.mobile.vela --profile astc
 ```
 - Flags: `--environment HDR` (sky cube + SH; omit when none), `--base-color PNG` (replaces the Base slot array with a single layer, clears the secondary Base bucket, and assigns every material's base map layer to 0), `--size 128 --samples 128` (environment bake), `--profile bc|astc|etc2` (baker features `profile-bc|profile-astc|profile-etc2`), `--report FILE.json` (`devtools`), `-o FILE`. Sources `crates/vela-bake/src/main.rs`; Rust API `Bake::open_profile(path,size,samples,profile)` → `.base_map`/`.environment` → `.write(&mut bytes)?` (`crates/vela-bake/src/lib.rs`).
 - Match bake + app + adapter: default BC → app `profile-bc` (`texture-bc5/bc6h/bc7`); `--profile astc` → app `profile-astc`; `--profile etc2` → app `profile-etc2`. Mobile environments store HDR cubes as `Rgba16Float`; BC uses BC6H. Base/emissive sRGB; normals/ORM linear. Missing UV → (0,0). Keep external glTF files under the model directory.
@@ -28,11 +28,11 @@ if !asset.materials.is_empty() {                             // pbr + advanced-l
 asset.upload_environment(&mut pipe.renderer, &queue)?;        // ibl; false when absent
 ```
 - `instantiate` applies `Surface` scalars/base map and (with `pbr`) sets `Mesh::material_id`; every call shares immutable geometry, including baked culling streams. Call `set_materials`/`upload_environment` before the first render; reinstall after table edits. Without `pbr`, mesh `base_map` needs `textures` + `gpu::Renderer::with_textures`; scalar path uses `Material` only. See [materials](materials.md), [render](render.md).
-- Raw bytes/paths: `Asset::read` borrows the buffer; `ResourceCache::decode(Vec<u8>)` (`asset-cache`) returns owned `CachedAsset` and interns identical `Arc<SharedImage>` / `Arc<Data>` by content (`src/asset/cache.rs`). `AssetLoader` (`async-asset`) is single-flight/non-blocking: `let h = loader.request(path)?;` → poll `h.get()` (or `h.wait()` for one-shot); keep `AssetHandle` alive while using it; drop all to cancel/release; `loader.invalidate(path)?`; raise `max_file_bytes` (512 MiB default). Custom packs, atlas/UV transforms and `flipY` → [porting](porting.md); disk-paged/GPU residency lifecycle → [streaming](streaming.md).
+- Raw bytes/paths: `Asset::read` borrows the buffer; `ResourceCache::decode(Vec<u8>)` (`asset-cache`) returns owned `CachedAsset` and interns identical `Arc<SharedImage>` / `Arc<Data>` by content (`src/asset/cache.rs`). `AssetLoader` (`async-asset`) is single-flight/non-blocking: `let h = loader.request(path)?;` → poll `h.get()` (or `h.wait()` for one-shot); keep `AssetHandle` alive while using it; drop all to cancel/release; `loader.invalidate(path)?`; raise `max_file_bytes` (512 MiB default). Custom packs, atlas/UV transforms and row order → [coordinates](coordinates.md); disk-paged/GPU residency lifecycle → [streaming](streaming.md).
 - `ResourceCache` keeps only weak entries; `prune()` removes dead ones. `Arc<SharedImage>` owns **CPU** file bytes/level ranges (and optional `disk` source), not GPU textures; residency may evict uploaded GPU textures independently.
 
 Checks / symptoms:
 - `AssetError::UnsupportedVersion` → rebake with current baker (or enable `texture-buckets` for v2 buckets); `AssetError::Texture/Geometry` → corrupt or wrong version.
 - `TextureError::UnsupportedFormat` at upload → enable matching `texture-*` feature and device feature; bake profile must match adapter (`bc|astc|etc2`).
-- `AssetLoader::request` `Unsupported` → no worker threads (use blocking `read` or [porting](porting.md)); `WouldBlock` → queue full, retry.
+- `AssetLoader::request` `Unsupported` → no worker threads (use blocking `read` or [workers](core.md)); `WouldBlock` → queue full, retry.
 - Missing UVs sample (0,0); profiles baked for another GPU fail `device.features()` checks.

@@ -2,6 +2,8 @@
 
 ## Pick the boundary
 
+`NodeMaterial` configures a whole `gpu::Renderer`, not a slot in a [lit material table](materials.md). Use table maps and scalar factors for per-mesh variation. For a custom effect in `LightingPipeline`, choose a [pass insertion point](render.md) by the inputs and output it needs.
+
 - Change the whole forward `gpu::Renderer` material at setup: `let mat = vela::shader::NodeMaterial::standard().color_node(|c| c.base_color * 0.8);` then `vela::gpu::Renderer::with_node_material(&device, format, 1024, &mat)?`. TSL builds an arena, not GLSL strings. Or use `Renderer::with_glsl(&device, format, 1024, source, &[("lighting.glsl", lighting)])?`. Start from `examples/shader_lab/orbital.glsl`; match `vela::shader::scene_contract()` and `ENTRY_depth`, `ENTRY_vertex`, `ENTRY_fragment`. Deform depth and color identically; row = `i_row & 0x03ffffffu`.
 - Need different vertex streams, attachments, bindings or passes? Use your own `ShaderContract` and [embed](embedding.md). Don't force custom packets into the scene contract. `glsl` enables compilation; `gpu` adds wgpu helpers and implies `glsl`.
 
@@ -45,7 +47,7 @@ Vela preprocesses **each** declared entry (`ENTRY_<name>`, stage macros such as 
 
 - Map normalized color bytes to `AttrFormat::Unorm8x4`, raw IDs to `Uint32` (or `Uint16x4` with `packed-vertices`). Match the index slice separately with `w::IndexFormat::Uint16` or `Uint32`. Check normalized vs raw in the shader; don't convert twice.
 - Albedo: `.texture_2d(1, 0, "albedo", StageMask::FRAGMENT, true).sampler(1, 1, "samp", StageMask::FRAGMENT)` with a filterable sRGB view decodes RGB to linear. For linear data use a non-sRGB format. `queue.write_texture` uploads the specified mip, **not** an entire generated chain. Supply every sampled level or allocate one. For managed uploads see [assets](assets.md).
-- Volume: `.texture_3d(1, 2, "probes", StageMask::FRAGMENT, true)` with GLSL `texture3D` and `sampler3D(probes, samp)`. Allocate `w::TextureDimension::D3`, not a 2D array. Tightly packed RGBA8 XYZ: `bytes_per_row = Some(4 * width)`, `rows_per_image = Some(height)`, `depth_or_array_layers = depth` for `queue.write_texture`. Copy-buffer row alignment is a **different** rule. Verify [axis and atlas orientation](porting.md) independently.
+- Volume: `.texture_3d(1, 2, "probes", StageMask::FRAGMENT, true)` with GLSL `texture3D` and `sampler3D(probes, samp)`. Allocate `w::TextureDimension::D3`, not a 2D array. Tightly packed RGBA8 XYZ: `bytes_per_row = Some(4 * width)`, `rows_per_image = Some(height)`, `depth_or_array_layers = depth` for `queue.write_texture`. Copy-buffer row alignment is a **different** rule. Verify [axis and atlas orientation](coordinates.md) independently.
 - A reverse-Z shadow map uses clear 0, nearer depth greater; for comparison sampling match view, `.comparison_sampler`, `sampler2DShadow` and an appropriate compare op (e.g. `GreaterEqual` for lit receivers). Don't infer shadow depth convention from the main camera if your light has a separate projection.
 
 ## Per-draw uniforms and shadow passes

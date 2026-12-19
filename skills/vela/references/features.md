@@ -1,15 +1,25 @@
 # Find an API or trim a build
 
-Paths below are relative to **the Vela checkout your app uses**. For an existing app inspect `cargo tree -e features -i vela`, the dependency in its `Cargo.toml`, then Vela's `[features]` and `src/lib.rs` at that revision. Feature names go on the dependency; `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Other dependencies can enable features too.
+`Cargo.toml` defines Vela's feature graph. `src/lib.rs` defines the public namespaces and prelude. `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Check effective features with `cargo tree -e features -i vela`.
 
-```toml
-# In the app's [dependencies]; adjust path. Native, own loop, HUD, temporal post and live inspection.
-vela = { path = "vendor/vela", default-features = false, features = ["devtools", "taa"] }
-```
+## Native app recipes (`default-features = false`)
 
-- Standard app: keep defaults, add e.g. `gameplay` for physics + input + events + navigation + prefab + UI. Minimal native lit app: `devtools,lighting,taa`. Minimal custom host: `devtools,taa`. Add `input` for `Actions`. `devtools` brings `diagnostics,desktop,hud,software` but doesn't start a server. `desktop` → `gpu` → `glsl`. `taa` → `post` → `gpu,hdr`. `lighting` **does not** imply `gpu`, `post`, `ibl`, or textured materials.
+| Task | Dependency features (comma separated) |
+| --- | --- |
+| Offscreen HUD + editor, no window created | `devtools,ui-kit` (add `input` for Actions; `ui-charts` includes `ui-kit`) |
+| Custom wgpu passes with temporal post | `devtools,taa` |
+| Forward `gpu::Renderer` + RGBA8 `MaterialTable` | `devtools,pbr,texture-rgba8` |
+| Sun, shadows, clustered lamps, scalar meshes | `devtools,lighting` |
+| Same, textured `LightingPipeline` + sky probe + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
+| Also DAG UVs, sorted Blend and temporal AA | `devtools,lighting,showcase,taa` |
+
+`devtools` brings `diagnostics,desktop,hud,software` but doesn't start a server. `desktop` → `gpu` → `glsl`. `taa` → `post` → `gpu,hdr`. `lighting` **does not** imply `gpu`, `post`, `ibl`, or textured materials. For standard apps keep defaults; add `gameplay` for physics + input + events + navigation + prefab + UI.
+
+Missing `set_materials` with `pbr`? `advanced-lighting` adds the lit bindings and pulls `hdr,pbr`; `pbr` brings `textures` → `gpu`, **not** the RGBA8 format. Both `textured-geometry` and `hdr-transparency` pull `advanced-lighting`. `showcase` is just shorthand, not required for ordinary UV meshes. [Table setup](materials.md) · [array updates](material-arrays.md).
+
+## Imports and examples
 - Reuse `vela::glam`, `vela::gpu::wgpu` (30), `vela::winit` (0.30) and `vela::devtools::json`. `pollster`, `anyhow`, image decoders, etc. used by examples aren't automatically app dependencies. `glam` here uses `std` without its default features; use [Camera](scene.md) rather than assuming particular projection helpers exist.
-- In the engine checkout run `cargo run --release --example embedded --no-default-features --features devtools,taa -- --headless`. In an external app `--features` targets the app; edit the dependency or qualify `vela/feature`. A reduced library check isn't a runnable application. Keep DevTools connected in demos.
+- For a standalone renderer with `devtools,taa` see [the embedded example](embedding.md). For scene rendering start with [the frame setup](render.md).
 
 ## Public namespace → gate → guide
 
@@ -19,12 +29,13 @@ All names are under `vela::`. **Base** means available with no default features;
 | --- | --- | --- |
 | `runtime`, `time`, `glam`, `prelude` | base; `time` for scaling/deadlines, `replay` for logs | [Schedule](app.md) |
 | `scene`, `three`, `view`, `large_world`, `prefab` | base except `prefab` | [Hierarchy, cameras, picking, origins](scene.md) |
-| `store`, `workers`, `simd`, `diagnostics`, `simd_volumetric` | base; `diagnostics` for profiling; volumetric SIMD: `software` + (`hdr` or `csm`) | [Data & performance](core.md) |
+| `store`, `workers`, `simd` | base | [Data & performance](core.md) |
+| `diagnostics`, `simd_volumetric` | `diagnostics`; volumetric SIMD: `software` + (`hdr` or `csm`) | [Profiling & SIMD](core.md) |
 | `geometry`, `clusters`, `dag`, `cloud` | base; `packed-vertices` for compact streams | [Mesh, LOD & clouds](geometry.md) |
 | `obj`, `asset`, `texture` | `obj`, `asset`, `textures` respectively | [Import & bake](assets.md) |
 | `streaming` | `gpu`; select streaming features below | [Residency & cache](streaming.md) |
 | `gpu`, `software` | `gpu`, `software` | [Renderer choice](render.md) · [standalone](embedding.md) |
-| `lights`, `lighting` | lights base; `csm` or `hdr` exposes lighting; add `gpu` for `LightingPipeline` | [Lighting](lighting.md) · [atmosphere](atmosphere.md) |
+| `lights`, `lighting` | lights base; `csm` or `hdr` exposes lighting; add `gpu` for `LightingPipeline` | [Lighting](lighting.md) · [atmosphere](atmosphere.md) · [IBL](environment.md) |
 | `shader`, `shader_contracts`, `vela_shader` | base; `glsl` for compiler, `gpu` for wgpu bridge | [GLSL & TSL](shaders.md) |
 | `optics`, `post` | `transmission`, `post` respectively | [Glass](optics.md) · [HDR & TAA](post.md) |
 | `animation`, `particles` | `animation`, `gpu-particles` | [Clips, poses & FX](animation.md) |

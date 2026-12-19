@@ -11,6 +11,8 @@
 
 ## One offscreen GPU frame
 
+For `LightingPipeline::render_with`, typed overlay closures, `Hud` + DevTools and padded readback, continue with [offscreen capture](capture.md).
+
 Inside a fallible host (`pollster = "0.4"`), or replace this setup with a [window](desktop.md). Keep `format` equal to the actual output view format. Use sRGB for display unless encoding explicitly.
 
 ```rust
@@ -32,8 +34,8 @@ let target = output.create_view(&Default::default());
 Choose **one**:
 
 - Forward: `let mut renderer = gpu::Renderer::new(&device, format, 1024);` then each frame `renderer.render(&queue, &mut scene, camera, &target)?;`. The last constructor argument is shadow size (1 disables). For custom materials see [shaders](shaders.md). Example `examples/shader_lab`.
-- Full: paste the [lit scene](lighting.md) here. Add [fog or contact](atmosphere.md), [materials](materials.md), [optics](optics.md) or [post](post.md) individually. `render` on either backend updates transforms, extracts, encodes and submits. Wait for completion or [read back](embedding.md) before reporting results; a surface host presents after submission.
-- CPU **instead of the GPU setup**: `let mut c = vela::software::Canvas::new(width, height)?; c.render(&mut scene, camera)?; c.write_ppm(out)?;` where `out: impl std::io::Write`. `pixels()` is top-down packed sRGB. Also `render_list(&list, Light::from_scene(&scene), scene.background)`, `render_lit` with `ShadowMap`, `render_volumetric` with scratch (`csm` or `hdr`). See `tests/cpu/threejs.rs`.
+- Full: paste the [lit scene](lighting.md) here. Add [fog or contact](atmosphere.md), [materials](materials.md), [optics](optics.md) or [post](post.md) individually. `render` on either backend updates transforms, extracts, encodes and submits. Wait for completion or [read back](capture.md) before reporting results; a surface host presents after submission.
+- CPU **instead of the GPU setup**: `let mut c = vela::software::Canvas::new(width, height)?; c.render(&mut scene, camera)?; c.write_ppm(out)?;` where `out: impl std::io::Write`. `pixels()` is top-down packed sRGB. Also `render_list(&list, Light::from_scene(&scene), scene.background)`, `render_lit` with `ShadowMap`, `render_volumetric` with scratch (`csm` or `hdr`).
 
 ## Where to insert custom work
 

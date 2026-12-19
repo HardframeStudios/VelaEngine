@@ -1,11 +1,6 @@
 # App, frame loop & host setup
 
-New dependency → from the app root (`crates.io/vela` ≠ VelaEngine):
-```sh
-git clone --depth 1 https://github.com/HardframeStudios/VelaEngine vendor/vela
-cargo add --path vendor/vela
-```
-Default features already include `software`, `desktop`, `lighting`, `optics`, `taa`, `devtools`; add modules with e.g. `--features gameplay,time,replay,pbr`; keep `devtools` on. Full gate list → [features.md](features.md).
+`App`, `World` and `Schedule` are base APIs. [Feature gates](features.md) select optional subsystems.
 
 `App::new()` owns `world.scene`, `world.resources`, `world.time`, `schedule`, systems, plugins and hooks — **not** the window, event loop, GPU device/queue/renderer or surface. Your host owns those: wire winit/surface/renderer with [desktop.md](desktop.md), or embed a custom renderer with [embedding.md](embedding.md). Working references: `examples/gameplay.rs` (simulation), `examples/studio.rs` (App + Inspector + HUD), `examples/afterlight/window.rs` (host loop).
 

@@ -1,5 +1,7 @@
 # HUD: bitmap text, alignment and DPI
 
+`vela::hud_kit` (`ui`) provides `anchor`, `bounds`, `chip`, `meter`, `segments`, `bars` and drawing helpers such as `brackets` and `ticks`. Its `Element` helpers use the borrowed [base UI](ui.md), not `ui::kit::View`. For the final `Load` pass see [overlay & capture](capture.md).
+
 `hud` (included by `devtools`) draws rectangles and 8×8 bitmap glyphs, no layout engine. For buttons, focus, messages and charts use [UI](ui.md). For a photo or textured overlay use a separate fullscreen [shader pass](shaders.md) with alpha blending, after post and before the HUD. Retain `vela::hud::Hud::with_depth_format(&device, format, None)` for a color-only final pass. `Hud::new` also prepares a pipeline using Vela's default depth format.
 
 ```rust

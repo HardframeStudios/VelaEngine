@@ -1,5 +1,7 @@
 # Scene graph, cameras, picking & prefabs
 
+[Procedural subtrees](procedural.md) · [Light nodes and live settings](lighting.md) · [Draw a scene](render.md).
+
 ```rust
 use vela::prelude::*;
 let mut scene = Scene::new();

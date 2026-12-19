@@ -4,7 +4,7 @@ Features (`Cargo.toml`, `crates/vela-animation/Cargo.toml`): `animation` = skele
 
 Bake & read `.vanim` (features before `--`):
 ```sh
-cargo run --manifest-path vendor/vela/crates/vela-bake/Cargo.toml --features animation -- actor.glb actor.vanim
+cargo run -p vela-bake --features animation -- actor.glb actor.vanim
 ```
 ```rust
 use vela::animation::AnimationMixer;

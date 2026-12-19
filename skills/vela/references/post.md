@@ -2,6 +2,8 @@
 
 Choose **one** owner per view. `post` brings `gpu,hdr`; `taa` adds temporal AA. `PostSettings::default()` enables filmic grading, bloom, auto exposure and (with `taa`) feedback 0.9. `bodycam()` adds blur (180° shutter), distortion, grain and grading; `rain()` and `underwater()` add screen effects, not [world fog](atmosphere.md). Use `linear()` to diagnose the input without those effects, metering or TAA.
 
+Camera **EV100** isn't a multiplier. For a physical profile, [normalize lights and exposure together](environment.md). Raising camera EV100 by one halves the manual multiplier; raising `compensation_ev` by one doubles it.
+
 ## With a Scene
 
 ```rust

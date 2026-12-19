@@ -38,6 +38,15 @@ Pass `config.format` to **every final-output pipeline**, post and HUD. Don't har
    - `Lost | Outdated` → reconfigure with current nonzero dimensions, request another redraw. `Timeout | Occluded` → `pacer.starved(&window)`; don't spin. `Validation` → report and stop, not a retry loop.
 4. Propagate callback errors by storing the error on the host, calling `events.exit()` and returning it after `run_app`. If a paused or hidden host accepts [DevTools](devtools.md) commands, keep pumping commands even when not advancing; wake the event loop if needed.
 
+## Window exists, but no frames arrive
+
+Track nonzero extent, `Occluded` changes, redraw requests, actual `RedrawRequested` events, acquisition results, submissions and presents separately. A responsive [DevTools](devtools.md) server is not a present counter.
+
+- No redraw event: a minimized or occluded window (including one on an inactive macOS Space) may not get a display callback. `FramePacer.hidden` makes `about_to_wait` select `Wait` **even without vsync**. `Occluded(false)` or `RedrawRequested` clears `hidden`; request a redraw on becoming visible.
+- Redraw without acquisition: check physical size, last surface result and `starved`. It marks the window hidden and requests another redraw rather than busy-polling.
+- Acquisition without a present: trace errors between encoding, submission and `queue.present`. Check early returns, especially during loading or pause.
+- Frame-count limits cannot expire if draws never start. Use a wall-clock deadline independent of redraws for automated runs. To check rendering without compositor callbacks use [offscreen GPU capture](capture.md); test resize, presentation and pointer input with a visible surface.
+
 ## FPS mouse look
 
 On user gesture, with `use vela::winit::window::CursorGrabMode;`:

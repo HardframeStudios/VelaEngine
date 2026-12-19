@@ -1,5 +1,7 @@
 # Geometry, instancing, LOD, DAG & sphere clouds
 
+For grid winding, continuous terrain normals, local coordinates and replacing live subtrees, see [procedural geometry](procedural.md).
+
 Use `vela::prelude::*` (`Geometry`, `Mesh`, `Vertex`, `Material`, `SurfaceDetail`, `Bounds`, `InstancedMesh`, `Lod`, `SphereCloud`, `CloudData`, `CloudSphere`, `DagBuildConfig`). Sources: `src/geometry.rs`, `src/geometry/packed.rs`, `src/clusters.rs`, `src/dag.rs`, `src/three.rs`, `src/cloud.rs`.
 
 Custom triangles (linear RGB colors, UV/color/tangent per vertex):

@@ -1,5 +1,7 @@
 # UI: kit views, charts, text editing & input
 
+**Returning `impl View` from borrowed state?** See [editor lifetimes, large conditional panels, physical hit testing and interaction checks](editors.md). Keep the `Surface` and each `Editor`, not the temporary view.
+
 Features: `ui` → base `Ui<M>`, borrowed-slice `Element` (`row/column/menu/text/button`), `UiInput`, `Painter`; no `Surface`/`Editor`/charts. `ui-kit` (= `ui` + kit) → composable `View` components, `Surface`, `Editor`, `Input`, `Command`, `Event`, `Palette`, `Paint`; `ui-charts` (= `ui-kit` + charts; default includes) → `bars`/`waveform`/`sparkline`/`chart`. `Hud` construction/begin/draw is [hud.md](hud.md); window pointer/grab is [desktop.md](desktop.md); action mapping is [input.md](input.md).
 
 ```rust

@@ -2,6 +2,10 @@
 
 Start from the [lit box](lighting.md). Use defaults or `devtools,lighting,taa`; add `ssr` for reflections. These GPU effects need `LightingPipeline` with **both** `STAGE_HDR` and `settings.hdr.enabled`. Without HDR, the forward fallback strips the depth-based passes. `lighting` compiles `volumetric-fog`, `gtao` and `contact-shadows`; `STAGE_ALL` includes AO and contact but **not** volumetrics or SSR. Test `pipe.settings.stage_enabled(bit)` and the individual effect settings. Use `set_stage`, not wholesale mask replacement.
 
+**Visible sky vs ambient light:** [an IBL probe](environment.md) does not draw a skybox. With active volumetrics the shader evaluates `sky_radiance` and integrates fog on empty pixels. Positive `fog.sun_angular_radius` adds a disk from directional irradiance and procedural sky detail. It also overrides shadow source radius; it isn't a separate sky brightness control.
+
+Without volumetrics, legacy `settings.fog_density > 0` mixes shaded RGB toward the lighting sky color with transmittance `exp(−(distance × density)²)`. It has no sharp near boundary or independent fog tint. For near/far and color start with `FogSettings::stalker_aerial_haze(near, far, color)` and enable the height stage; verify distances rather than assuming linear fog.
+
 ## Start with visible haze
 
 Configure once. First draw with just the height block. Use a near and a distant object; a 300 m visibility range is subtle inside a 3 m room.

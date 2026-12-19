@@ -2,12 +2,45 @@
 
 use glam::Vec3;
 
+/// Distance-controlled scene-color filtering. Distances are axial, in world units.
+/// Level 0 is sharp, 1 is half resolution and 2 is quarter resolution.
+#[cfg(feature = "mip-blur")]
+#[derive(Clone, Copy, Debug)]
+pub struct MipBlur {
+    pub start: f32,
+    pub end: f32,
+    pub max_lod: f32,
+}
+
+#[cfg(feature = "mip-blur")]
+impl MipBlur {
+    /// Zero slope selects the unfiltered path, including degenerate ranges.
+    pub fn parameters(self) -> [f32; 4] {
+        let start = self.start.max(0.);
+        let span = self.end - start;
+        let lod = self.max_lod.clamp(0., 2.);
+        if self.start.is_finite()
+            && self.max_lod.is_finite()
+            && span > 0.0001
+            && span.is_finite()
+            && lod > 0.
+        {
+            [start, span.recip(), lod, 0.]
+        } else {
+            [0.; 4]
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HdrConfig {
     pub enabled: bool,
     pub exposure: f32,
     /// Filter high-contrast subpixel silhouettes after ACES. Lit view only.
     pub edge_aa: bool,
+    /// Built-in lit resolve only. External linear HDR consumers own their filtering.
+    #[cfg(feature = "mip-blur")]
+    pub mip_blur: Option<MipBlur>,
     /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
     /// for an external post-processing chain. Overrides `edge_aa`.
     pub linear_output: bool,
@@ -19,6 +52,8 @@ impl Default for HdrConfig {
             enabled: true,
             exposure: 1.0,
             edge_aa: false,
+            #[cfg(feature = "mip-blur")]
+            mip_blur: None,
             linear_output: false,
         }
     }

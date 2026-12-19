@@ -175,6 +175,12 @@ impl LitRenderer {
         };
 
         let lit = LitFrameUniform {
+            #[cfg(feature = "mip-blur")]
+            mip_blur: s
+                .hdr
+                .mip_blur
+                .filter(|_| self.vis_resolve.mips.is_some())
+                .map_or([0., 0., 0., 1.], crate::MipBlur::parameters),
             #[cfg(feature = "transmission-shadows")]
             shadows: self.optical_shadows,
             #[cfg(feature = "ssr")]
@@ -366,6 +372,8 @@ impl LitRenderer {
                 } else {
                     edge_aa
                 };
+            #[cfg(feature = "mip-blur")]
+            let edge_aa = edge_aa | (u32::from(self.vis_resolve.mips.is_some()) << 2);
             let ru = ResolveUniform {
                 exposure,
                 debug_view: s.debug_view.as_u32(),

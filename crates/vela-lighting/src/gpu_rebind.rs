@@ -101,11 +101,20 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         {
+            let view = &self.screen.hdr_view;
+            #[cfg(feature = "mip-blur")]
+            let pyramid = self
+                .vis_resolve
+                .mips
+                .as_ref()
+                .map(|_| self.screen.hdr_texture.create_view(&Default::default()));
+            #[cfg(feature = "mip-blur")]
+            let view = pyramid.as_ref().unwrap_or(view);
             self.resolve_bg = build_resolve_bg(
                 &self.device,
                 &self.resolve_bgl,
                 &self.resolve_uniform,
-                &self.screen.hdr_view,
+                view,
                 gtao_v,
                 contact_v,
                 &self.linear_sampler,

@@ -42,6 +42,8 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 /// Switches of `crates/vela-lighting/build.rs`.
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub const LIGHTING_SWITCHES: &[Switch] = &[
+    ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
+    ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
     ("VELA_SSR", cfg!(feature = "ssr"), None),
     (
         "VELA_LATE_HDR",
@@ -76,7 +78,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 8] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 9] = [
+    ("mip_blur", cfg!(feature = "mip-blur")),
     ("liquid", cfg!(feature = "gpu-liquid")),
     ("water", cfg!(feature = "gpu-water")),
     ("sprites", cfg!(feature = "particle-sprites")),

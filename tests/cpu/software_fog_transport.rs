@@ -17,6 +17,70 @@ use vela::{
     software::{srgb, tonemap},
 };
 
+#[cfg(feature = "mip-blur")]
+#[test]
+fn weighted_mips_reject_near_color_and_fold_odd_edges() {
+    use vela::{lighting::MipBlur, simd_volumetric::mip_blur::Pyramid};
+    let config = MipBlur {
+        start: 5.,
+        end: 15.,
+        max_lod: 8.,
+    };
+    assert_eq!(config.parameters(), [5., 0.1, 2., 0.]);
+    for end in [0., 5., f32::NAN, f32::INFINITY] {
+        assert_eq!(MipBlur { end, ..config }.parameters(), [0.; 4]);
+    }
+    let mut mips = Pyramid::default();
+    for (w, h) in [(9, 5), (7, 7), (4, 4)] {
+        mips.base = (0..w * h)
+            .map(|i| {
+                if i % w == 1 {
+                    Vec4::X
+                } else {
+                    Vec4::new(0., (i % 2) as f32, 0., 2.)
+                }
+            })
+            .collect();
+        mips.base[w * h - 1] = Vec4::new(0., 0., 1., 1.5);
+        let mut pixels = vec![0; 3 * w * h];
+        mips.resolve(&mut pixels, w, h);
+        assert_eq!(&pixels[3..6], &[255, 0, 0]);
+        assert!(pixels[0] == 0 && pixels[1] > 0 && pixels[1] < 255);
+        assert!(pixels[3 * w * h - 1] > 0);
+        assert!(mips.quarter.iter().all(|p| p.x == 0.));
+    }
+}
+
+#[cfg(feature = "aerial-perspective")]
+#[test]
+fn aerial_curve_preserves_contrast_without_a_flat_cutoff() {
+    let mut fog = FogSettings {
+        curve: FogFalloffCurve::Aerial,
+        start_distance: 3.,
+        max_opacity: 0.75,
+        ..Default::default()
+    };
+    fog.layers[0].density = 0.1;
+    let ctx = SimdHeightFogCtx::new(fog, 0., Vec3::Y, Vec3::ZERO, Vec3::ZERO, 0.);
+    let rays = SimdRayPacket {
+        dir_x: &[0.; 5],
+        dir_y: &[0.; 5],
+        dir_z: &[-1.; 5],
+        dist: &[2., 13., 23., 43., 1000.],
+    };
+    let mut t = [0.; 5];
+    eval_height_fog_paths::<true>(
+        &ctx,
+        &rays,
+        &HeightFogPaths::default(),
+        &mut [[0.; 3]; 5],
+        &mut t,
+    );
+    for (actual, tau) in t.into_iter().zip([0_f32, 1., 2., 4., 99.7]) {
+        assert!((actual - (0.25 + 0.75 * (-tau).exp())).abs() < 1e-5);
+    }
+}
+
 #[test]
 fn ellipsoid_optical_depth_is_additive_and_clipped_per_lane() {
     let vol = LocalFogVolume {

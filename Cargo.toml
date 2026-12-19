@@ -33,7 +33,7 @@ test = false
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
     "devtools", "input", "events", "navigation", "ui-charts",
-    "lighting", "taa", "optics", "example-sound", "pelagia",
+    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "taa", "optics", "example-sound", "pelagia",
 ]
 software = ["vela-lighting?/software"]
 audio = ["dep:vela-audio", "vela-audio/simd"]
@@ -165,6 +165,9 @@ gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
 clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
+aerial-perspective = ["hdr", "vela-lighting/aerial-perspective"]
+mip-blur = ["hdr", "vela-lighting/mip-blur"]
+mesh-fade = []
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
 [build-dependencies]
@@ -252,7 +255,7 @@ required-features = ["desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "garden"
-required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
+required-features = ["lighting", "mesh-fade", "aerial-perspective", "mip-blur", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "terrain"

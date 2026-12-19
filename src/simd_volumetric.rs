@@ -25,12 +25,16 @@ use glam::{Affine3A, Mat4, Vec3, Vec4};
 use std::{hint::black_box, time::Instant};
 
 pub mod frame;
+#[cfg(feature = "mip-blur")]
+pub mod mip_blur;
 
 /// Reusable scene extraction and linear radiance for [`Canvas::render_volumetric`].
 pub struct SoftwareVolumetricScratch {
     pub extractor: SceneLightingExtractor,
     pub froxel_grid: SoftwareFroxelGrid,
     pub hdr: Vec<Vec3>,
+    #[cfg(feature = "mip-blur")]
+    pub mips: mip_blur::Pyramid,
     #[cfg(feature = "clustered-lights")]
     pub lights: Vec<(Vec3, Vec3, crate::lighting::LocalLight)>,
 }
@@ -61,6 +65,8 @@ impl SoftwareVolumetricScratch {
             extractor: SceneLightingExtractor::new(),
             froxel_grid: SoftwareFroxelGrid::new(),
             hdr: Vec::with_capacity(0),
+            #[cfg(feature = "mip-blur")]
+            mips: mip_blur::Pyramid::default(),
             #[cfg(feature = "clustered-lights")]
             lights: Vec::with_capacity(32),
         }
@@ -193,6 +199,8 @@ pub fn resolve_volumetric_hdr(
     if shafts {
         height_ctx.shaft_end = god_cfg.max_distance.max(1.0);
     }
+    #[cfg(feature = "aerial-perspective")]
+    let aerial = shared_fog && eff_fog.curve == crate::lighting::FogFalloffCurve::Aerial;
     let sky_distance = eff_fog.sky_max_distance.max(1.0);
     let sky_fade = eff_fog.sky_fade_start > 0.0 && sky_distance > eff_fog.sky_fade_start;
     #[cfg(feature = "hdr")]
@@ -200,6 +208,23 @@ pub fn resolve_volumetric_hdr(
     #[cfg(not(feature = "hdr"))]
     let exposure = settings.exposure.max(0.01);
     let hdr = &scratch.hdr;
+    #[cfg(feature = "mip-blur")]
+    let blur = settings
+        .hdr
+        .mip_blur
+        .filter(|_| {
+            settings.hdr.enabled
+                && !settings.hdr.linear_output
+                && settings.stage_enabled(crate::lighting::STAGE_HDR)
+                && settings.debug_view == DebugView::Lit
+                && w.min(h) >= 4
+        })
+        .map(crate::lighting::MipBlur::parameters)
+        .filter(|p| p[1] > 0.)
+        .map(|params| {
+            scratch.mips.base.resize(texels, Vec4::ZERO);
+            (params, mip_blur::TileWriter(scratch.mips.base.as_mut_ptr()))
+        });
     let view_rel = Mat4::from(cam.view) * Mat4::from_translation(cam.eye);
     let inv_clip_rel = (cam.projection * view_rel).inverse();
     let depth_values = &canvas.depth.values;
@@ -422,6 +447,11 @@ pub fn resolve_volumetric_hdr(
                         let idx = row_off + x;
                         let is_sky = depth_values[idx] <= 1e-7;
                         let mut base = hdr[idx];
+                        #[cfg(feature = "aerial-perspective")]
+                        if aerial && !is_sky {
+                            let luma = base.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                            base = Vec3::splat(luma).lerp(base, acc_t);
+                        }
                         if is_sky || fade[k] > 0.0 {
                             let sky = frame::sky_radiance(
                                 frame.clear_color,
@@ -453,7 +483,21 @@ pub fn resolve_volumetric_hdr(
                             }
                             _ => composed,
                         };
-                        let out_rgb = srgb(tonemap(result * exposure));
+                        let color = tonemap(result * exposure);
+                        #[cfg(feature = "mip-blur")]
+                        if let Some(([start, inv_span, limit, _], writer)) = &blur {
+                            let lod = if is_sky {
+                                0.
+                            } else {
+                                frame::smoothstep(0., 1., (view_zs[k] - start) * inv_span) * limit
+                            };
+                            // SAFETY: workers own disjoint tile rows; the base
+                            // level has texels entries and is not resized until join.
+                            unsafe { writer.write(idx, color.extend(lod)) };
+                            k += 1;
+                            continue;
+                        }
+                        let out_rgb = srgb(color);
                         // SAFETY: the target has exactly 3*w*h bytes (checked above), and worker row bands are disjoint.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
@@ -481,6 +525,10 @@ pub fn resolve_volumetric_hdr(
         });
     } else {
         work(0, tile_rows);
+    }
+    #[cfg(feature = "mip-blur")]
+    if blur.is_some() {
+        scratch.mips.resolve(&mut canvas.pixels, w, h);
     }
 }
 

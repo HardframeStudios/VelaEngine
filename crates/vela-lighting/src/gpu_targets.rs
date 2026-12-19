@@ -97,7 +97,7 @@ pub struct ScreenTargets {
     #[cfg(feature = "materials")]
     pub surface_view: w::TextureView,
     #[cfg(feature = "hdr")]
-    /// Full-size only for edge-AA or explicit forward HDR draws.
+    /// Full-size only for filtered resolves or explicit forward HDR draws.
     pub hdr_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub hdr_view: w::TextureView,
@@ -142,7 +142,10 @@ impl ScreenTargets {
         } else {
             (1, 1)
         };
-        if self.hdr_texture.width() == w && self.hdr_texture.height() == h {
+        if self.hdr_texture.width() == w
+            && self.hdr_texture.height() == h
+            && self.hdr_texture.mip_level_count() == 1
+        {
             return false;
         }
         self.hdr_texture = Self::hdr_color(device, w, h);

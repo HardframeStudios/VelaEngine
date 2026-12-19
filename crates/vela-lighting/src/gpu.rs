@@ -191,7 +191,7 @@ impl LitRenderer {
             label: Some("vela-lighting linear"),
             min_filter: w::FilterMode::Linear,
             mag_filter: w::FilterMode::Linear,
-            #[cfg(feature = "ibl")]
+            #[cfg(any(feature = "ibl", feature = "mip-blur"))]
             mipmap_filter: w::MipmapFilterMode::Linear,
             ..Default::default()
         });
@@ -830,7 +830,34 @@ impl LitRenderer {
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
-            dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
+            #[cfg(feature = "mip-blur")]
+            let filtered = hdr_on
+                && !settings.hdr.linear_output
+                && settings.debug_view == crate::DebugView::Lit
+                && w.min(h) >= 4
+                && settings
+                    .hdr
+                    .mip_blur
+                    .is_some_and(|blur| blur.parameters()[1] > 0.);
+            #[cfg(not(feature = "mip-blur"))]
+            let filtered = false;
+            if !filtered {
+                dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
+                #[cfg(feature = "mip-blur")]
+                {
+                    self.vis_resolve.mips = None;
+                }
+            }
+            #[cfg(feature = "mip-blur")]
+            if filtered && self.screen.set_mip_scratch(&self.device) {
+                use crate::gpu_mip_blur::MipPass;
+                if let Some(mips) = &mut self.vis_resolve.mips {
+                    mips.group = MipPass::bind(&self.device, &mips.pipeline, &self.screen);
+                } else {
+                    self.vis_resolve.mips = Some(MipPass::new(&self.device, &self.screen));
+                }
+                dirty = true;
+            }
         }
 
         #[cfg(feature = "csm")]

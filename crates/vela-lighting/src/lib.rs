@@ -33,6 +33,10 @@ pub mod cluster;
 #[cfg(feature = "clustered-lights")]
 pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight};
 
+#[cfg(all(feature = "gpu", feature = "mip-blur"))]
+pub mod gpu_mip_blur;
+#[cfg(feature = "mip-blur")]
+pub use split::MipBlur;
 pub mod volumetric;
 pub use volumetric::{
     FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape,
@@ -502,6 +506,8 @@ impl LightingSettings {
             })
             | (if cfg!(feature = "volumetric-fog") {
                 STAGE_VOLUMETRICS
+            } else if cfg!(feature = "aerial-perspective") {
+                STAGE_HEIGHT_FOG
             } else {
                 0
             })

@@ -1,7 +1,44 @@
 //! Low-detail woodland surrounding the detailed plots of the near field.
-use super::world::{Plant, Rng, SIZE, ground_grid};
+use super::{
+    flora::{Shape, radial},
+    world::{Plant, Plot, Rng, SIZE, ground_grid},
+};
 use anyhow::Result;
-use vela::prelude::*;
+use vela::{lighting::FogSettings, prelude::*};
+
+// Cover half the tile diagonal before retiring individual trees. Finish
+// before the nearest row can wrap at 240 m, even on a diagonal approach.
+pub const HANDOFF: vela::view::lod::MeshFade = vela::view::lod::MeshFade {
+    near_layers: 2,
+    far_layers: 4,
+    start: 124.,
+    end: 194.,
+    overlap: 36.,
+};
+
+pub const BLUR: vela::lighting::MipBlur = vela::lighting::MipBlur {
+    start: 32.,
+    end: 285.,
+    max_lod: 1.7,
+};
+
+/// Keep the residual canopy contrast until the last stretch of recycled plots.
+pub fn atmosphere() -> FogSettings {
+    FogSettings {
+        curve: FogFalloffCurve::Aerial,
+        start_distance: 4.,
+        max_opacity: 0.84,
+        inscatter_color: Vec3::new(0.124, 0.157, 0.205),
+        sky_max_distance: super::world::HORIZON,
+        sky_fade_start: super::world::HORIZON * 0.73,
+        sun_angular_radius: 0.021,
+        sky_dissolve: 0.32,
+        sun_inscatter_intensity: 0.058,
+        sun_inscatter_start: 15.,
+        phase: PhaseModel::HenyeyGreenstein { g: 0.56 },
+        ..FogSettings::dual_layer_valley(0.0046, 1.4, 0.078, 12.)
+    }
+}
 
 // Each plot owns the eight equivalent cells in a 3x3 tiling. Only the slots
 // crossing a boundary are moved, so the distant canopy stays put when walking.
@@ -43,25 +80,24 @@ impl Grove {
 /// Share the actual outer canopy tiers with the inner grid. Trunks retain
 /// their lean and height; small limbs, bark markings and wind are near-only.
 pub fn proxy(parts: &[Mesh]) -> Result<[Mesh; 3]> {
-    let crown = |part: &Mesh| -> Result<Mesh> {
-        let mut tiers = part.lods().skip(2);
+    let outer = |part: &Mesh, skip| -> Result<Mesh> {
+        let mut tiers = part.lods().skip(skip);
         let (_, first) = tiers
             .next()
             .ok_or_else(|| anyhow::anyhow!("missing outer canopy"))?;
         let mut mesh = Mesh::new(first.clone(), part.material)
             .with_surface_detail(part.surface_detail)
             .as_static();
+        mesh.layers = HANDOFF.near_layers;
         for (error, geometry) in tiers {
             mesh.add_level(geometry.clone(), error)?;
         }
         Ok(mesh)
     };
     Ok([
-        Mesh::new(parts[0].select(f32::MAX).clone(), parts[0].material)
-            .with_surface_detail(parts[0].surface_detail)
-            .as_static(),
-        crown(&parts[1])?,
-        crown(&parts[2])?,
+        outer(&parts[0], 0)?,
+        outer(&parts[1], 2)?,
+        outer(&parts[2], 2)?,
     ])
 }
 
@@ -70,12 +106,139 @@ pub fn soils(material: Material) -> Result<Vec<Mesh>> {
         .map(|i| {
             let x = (i % 2) as f32 * SIZE;
             let z = (i / 2) as f32 * SIZE;
-            Ok(Mesh::new(ground_grid(x, z, 14)?, material)
+            let mut mesh = Mesh::new(ground_grid(x, z, 14)?, material)
                 .with_surface_detail(SurfaceDetail::Soil)
                 .with_lod(ground_grid(x, z, 7)?, 0.19)?
-                .as_static())
+                .as_static();
+            mesh.layers = HANDOFF.near_layers;
+            Ok(mesh)
         })
         .collect()
+}
+
+// Each outer mesh merges sixteen plots. Both levels share every treetop;
+// the coarser cut drops the irregular secondary boughs, not entire trees.
+pub const TILE: f32 = 4. * SIZE;
+pub const RADIUS: i32 = 19;
+pub const WIDTH: i32 = 2 * RADIUS + 1;
+pub const TILES: usize = (WIDTH * WIDTH) as usize;
+
+pub fn canopy_mesh(plots: &[Plot], variant: usize) -> Result<Mesh> {
+    let mut rng = Rng::cell([variant as i32, 31]);
+    let mut full = Shape::new(16 * 7 * 8 + 2);
+    let mut coarse = Shape::new(16 * 7 * 4 + 2);
+    for shape in [&mut full, &mut coarse] {
+        for p in [Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::X + Vec3::Z] {
+            shape.vertices.push(Vertex::new(p * TILE, Vec3::Y));
+        }
+        shape.indices.extend([0, 1, 2, 2, 1, 3]);
+    }
+    // Offset by whole terrain periods so the deer trail isn't stamped on every tile.
+    let off_trail = Vec3::X * (20. * SIZE);
+    for (i, plot) in plots.iter().enumerate() {
+        let origin = Vec3::new((i % 4) as f32 * SIZE, 0., (i / 4) as f32 * SIZE);
+        let mut poses = Rng::cell(plot.cell);
+        for plant in plot.plants.iter().take_while(|p| p.sway > 0.) {
+            let (p, _, rotation, scale) = plant.pose(origin + off_trail, &mut poses);
+            if plant.size < 0.5 {
+                continue;
+            }
+            let foot = p - off_trail;
+            let fir = plant.name == "spruce";
+            let height = scale.y * if fir { 16. } else { 11.5 };
+            let width = scale.x * if fir { 2.35 } else { 3.15 };
+            let tip = foot + Vec3::Y * height;
+            for axis in [Vec3::X, Vec3::Z] {
+                let side = rotation * axis * width;
+                let normal = side.cross(Vec3::Y).normalize();
+                let shoulder = foot + Vec3::Y * height * if fir { 0.35 } else { 0.69 };
+                let verts = [
+                    Vertex::new(tip, Vec3::Y),
+                    Vertex::new(shoulder - side, (normal - side).normalize()),
+                    Vertex::new(shoulder + side, (normal + side).normalize()),
+                    Vertex::new(foot, normal),
+                ];
+                for shape in [&mut full, &mut coarse] {
+                    let j = shape.vertices.len() as u32;
+                    shape.vertices.extend(verts);
+                    shape.indices.extend([j, j + 1, j + 2, j + 2, j + 1, j + 3]);
+                }
+                let offset = radial(rng.range(0., std::f32::consts::TAU)) * width * 0.44;
+                full.leaf(
+                    shoulder + offset,
+                    Vec3::Y * (height * 0.28) + side * 0.38,
+                    width * 0.76,
+                );
+            }
+        }
+    }
+    let green = rng.range(0.076, 0.114);
+    let mut mesh = full
+        .mesh([0.043, green, 0.031], None)?
+        .with_lod(Geometry::new(coarse.vertices, coarse.indices)?, 0.57)?
+        .with_shadows(false)
+        .with_contact_shadows(false)
+        .as_static();
+    mesh.layers = HANDOFF.far_layers;
+    Ok(mesh)
+}
+
+pub struct Canopy {
+    pub cells: Vec<([i32; 2], Object)>,
+    pub center: [i32; 2],
+}
+
+impl Canopy {
+    pub fn build(scene: &mut Scene, plots: &[Plot]) -> Result<Self> {
+        let meshes = plots
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, group)| canopy_mesh(group, i))
+            .collect::<Result<Vec<_>>>()?;
+        let mut cells = Vec::with_capacity(TILES);
+        for x in -RADIUS..=RADIUS {
+            for z in -RADIUS..=RADIUS {
+                let variant = Rng::cell([x, z]).next_u64() as usize % meshes.len();
+                let id = scene.add("canopy").with(meshes[variant].clone()).id();
+                cells.push(([x, z], id));
+            }
+        }
+        let mut forest = Self {
+            cells,
+            center: [0, 0],
+        };
+        forest.place(scene)?;
+        Ok(forest)
+    }
+
+    /// Wrap only past the fog horizon. Keep stable world coordinates for all
+    /// visible trees, including when stepping backwards across a tile boundary.
+    pub fn place(&mut self, scene: &mut Scene) -> Result<()> {
+        for (cell, id) in &mut self.cells {
+            for (coord, center) in cell.iter_mut().zip(self.center) {
+                let low = center - RADIUS;
+                *coord = low + (*coord - low).rem_euclid(WIDTH);
+            }
+            let [x, z] = *cell;
+            let origin = Vec3::new(x as f32 * TILE, -1., z as f32 * TILE);
+            if scene.transform(*id)?.position != origin {
+                scene.transform_mut(*id)?.position = origin;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stream(&mut self, scene: &mut Scene, eye: Vec3) -> Result<()> {
+        let center = [(eye.x / TILE).floor() as i32, (eye.z / TILE).floor() as i32];
+        if center != self.center {
+            self.center = center;
+            self.place(scene)?;
+        }
+        Ok(())
+    }
 }
 
 /// Smooth lattice noise for rock fractures and woodland clearings.

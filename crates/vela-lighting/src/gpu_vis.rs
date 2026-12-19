@@ -126,6 +126,8 @@ pub struct VisResolveState {
     pub pipeline: w::RenderPipeline,
     pub shader: w::ShaderModule,
     pub filtered_pipeline: Option<w::RenderPipeline>,
+    #[cfg(feature = "mip-blur")]
+    pub mips: Option<crate::gpu_mip_blur::MipPass>,
     pub edge_aa: bool,
     pub linear_output: bool,
     pub dummy_instances: w::Buffer,
@@ -185,6 +187,8 @@ impl VisResolveState {
             pipeline,
             shader: lit_mod.clone(),
             filtered_pipeline: None,
+            #[cfg(feature = "mip-blur")]
+            mips: None,
             edge_aa: false,
             linear_output: false,
             dummy_instances,
@@ -209,7 +213,12 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
-        let (output, pipeline) = if self.vis_resolve.edge_aa || self.vis_resolve.linear_output {
+        #[cfg(feature = "mip-blur")]
+        let blur = self.vis_resolve.mips.is_some();
+        #[cfg(not(feature = "mip-blur"))]
+        let blur = false;
+        let filter = self.vis_resolve.edge_aa || blur;
+        let (output, pipeline) = if filter || self.vis_resolve.linear_output {
             let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
                 create_vis_resolve_pipeline(
                     &self.device,
@@ -233,7 +242,7 @@ impl LitRenderer {
             r: tc.x as f64,
             g: tc.y as f64,
             b: tc.z as f64,
-            a: 1.0,
+            a: if blur { 0.0 } else { 1.0 },
         };
         let ts = self
             .timers
@@ -272,7 +281,15 @@ impl LitRenderer {
         pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
-        if self.vis_resolve.edge_aa {
+        #[cfg(feature = "mip-blur")]
+        if let Some(mips) = &self.vis_resolve.mips {
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_TONEMAP));
+            mips.encode(encoder, &self.screen, ts);
+        }
+        if filter {
             self.encode_tonemap(encoder, target);
         }
     }

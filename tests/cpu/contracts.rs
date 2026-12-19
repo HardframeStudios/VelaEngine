@@ -201,6 +201,73 @@ fn lod_bands_keep_one_object_and_at_most_two_adjacent_draws() -> anyhow::Result<
     Ok(())
 }
 
+#[cfg(feature = "mesh-fade")]
+#[test]
+fn mesh_handoff_reverses_without_holes_or_duplicate_lod_ranks() -> anyhow::Result<()> {
+    use vela::view::lod::{DEFAULT_FADE, FADE_STEPS, LodCut, MeshFade, ROW_BITS};
+    let fade = MeshFade {
+        near_layers: 2,
+        far_layers: 4,
+        start: 10.,
+        end: 20.,
+        overlap: 2.,
+    };
+    let mut scene = Scene::new();
+    let camera = scene.add("camera").with(Camera::default()).id();
+    let mut mesh = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
+    mesh.layers = fade.near_layers;
+    let near = scene.add("near").at(0., 0., -22.).with(mesh.clone()).id();
+    mesh.layers = fade.far_layers;
+    let far = scene.add("far").at(0., 0., -22.).with(mesh).id();
+    let mut list = RenderList {
+        lod_fade: DEFAULT_FADE,
+        mesh_fade: Some(fade),
+        ..RenderList::new()
+    };
+    for d in [10., 16., 22., 16., 10.] {
+        scene.transform_mut(camera)?.position.z = d - 22.;
+        list.capture(&mut scene, camera, 320, 180)?;
+        if d == 16. {
+            assert_eq!(list.objects, [near, far]);
+            let high = list.lod_rows[0] >> ROW_BITS;
+            let low = (list.lod_rows[1] >> ROW_BITS) - u32::from(FADE_STEPS);
+            assert!(high > 0 && high < low);
+            assert_eq!(list.stats().culled, 0);
+        } else {
+            assert_eq!(list.objects, [if d == 10. { near } else { far }]);
+            assert!(list.lod_rows.is_empty());
+        }
+    }
+    list.extract_casters(&scene, camera, 320, 180)?;
+    assert_eq!(list.objects, [near, far]);
+    assert!(list.lod_rows.is_empty());
+    for near in [true, false] {
+        for split in 1..FADE_STEPS {
+            let mut previous = FADE_STEPS;
+            for step in 0..=100 {
+                let cut = LodCut {
+                    first: 1,
+                    second: Some((2, split)),
+                };
+                let d = step as f32 * 0.1;
+                let visible = fade.coverage(if near { 12. + d } else { 20. - d }, near, cut);
+                let count = visible.map_or(0, |(cut, tag)| {
+                    let low = cut.second.map_or(0, |(_, split)| split);
+                    if tag >= FADE_STEPS {
+                        return tag - FADE_STEPS;
+                    }
+                    assert!(low <= tag);
+                    FADE_STEPS - tag + low
+                });
+                assert!(count <= previous && previous - count <= 1);
+                previous = count;
+            }
+            assert_eq!(previous, 0);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
     let mat = Material {

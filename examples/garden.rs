@@ -1,6 +1,7 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
+//! Start above the canopy with `--altitude 24` to see the forest LODs.
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;
@@ -45,8 +46,8 @@ use vela::{
     gpu::wgpu as w,
     hud::Hud,
     lighting::{
-        FogSettings, GodRayConfig, LightingPipeline, LightingSettings, PhaseModel, STAGE_CSM,
-        STAGE_GOD_RAYS, STAGE_HDR, STAGE_HEIGHT_FOG, SceneLightingExtractor, gpu::Occlusion,
+        GodRayConfig, LightingPipeline, LightingSettings, STAGE_CSM, STAGE_GOD_RAYS, STAGE_HDR,
+        STAGE_HEIGHT_FOG, SceneLightingExtractor, gpu::Occlusion,
     },
     prelude::*,
 };
@@ -292,17 +293,7 @@ impl GardenDemo {
         let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
         let mut settings = LightingSettings {
             surface_grain: 0.94,
-            fog: FogSettings {
-                inscatter_color: Vec3::new(0.118, 0.152, 0.179),
-                sky_max_distance: world::HORIZON,
-                sky_fade_start: world::HORIZON * 0.6,
-                sun_angular_radius: 0.021,
-                sky_dissolve: 0.,
-                sun_inscatter_intensity: 0.045,
-                sun_inscatter_start: 15.,
-                phase: PhaseModel::HenyeyGreenstein { g: 0.56 },
-                ..FogSettings::dual_layer_valley(0.009, 1.4, 0.098, 12.)
-            },
+            fog: horizon::atmosphere(),
             god_rays: GodRayConfig {
                 intensity: world::SHAFT_INTENSITY,
                 max_distance: 38.,
@@ -321,6 +312,7 @@ impl GardenDemo {
         // and outer trees with increasingly coarse, overlapping cuts.
         settings.set_stage(ATMOSPHERE, true);
         settings.hdr.edge_aa = opts.edge_aa;
+        settings.hdr.mip_blur = Some(horizon::BLUR);
         settings.csm.max_distance = 108.;
         settings.csm.caster_back_distance = 112.;
         settings.csm.distribution_ratio = 2.25;
@@ -378,6 +370,7 @@ impl GardenDemo {
         let altitude = opts.altitude;
         let mut view = RenderList::new();
         view.lod_fade = opts.lod_fade;
+        view.mesh_fade = Some(horizon::HANDOFF);
         view.table.force_rebuild = !opts.retained_table;
 
         Ok(Self {
@@ -847,7 +840,25 @@ pub fn run_headless(opts: Options) -> Result<()> {
 pub fn run_software(opts: Options) -> Result<()> {
     let mut world = build_world_with(0, opts.lights.min(256), None)?;
     let mut canvas = Canvas::new(640, 360)?;
-    canvas.render(&mut world.scene, world.camera)?;
+    canvas.list.mesh_fade = Some(horizon::HANDOFF);
+    let tr = world.scene.transform_mut(world.camera)?;
+    tr.position = world::START + Vec3::Y * opts.altitude;
+    let (s, c) = world::flight_pitch(opts.altitude).sin_cos();
+    tr.look_at(tr.position + Vec3::new(0., s, -c), Vec3::Y);
+    let mut settings = LightingSettings {
+        stages: STAGE_HDR | STAGE_HEIGHT_FOG,
+        fog: horizon::atmosphere(),
+        ..Default::default()
+    };
+    let mut scratch = vela::simd_volumetric::SoftwareVolumetricScratch::new();
+    settings.hdr.mip_blur = Some(horizon::BLUR);
+    canvas.render_volumetric(
+        &mut world.scene,
+        world.camera,
+        &settings,
+        None,
+        &mut scratch,
+    )?;
     let path = opts.output.as_deref().unwrap_or("garden_cpu.ppm");
     canvas.write_ppm(std::fs::File::create(path)?)?;
     println!(

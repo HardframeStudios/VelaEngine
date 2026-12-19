@@ -50,6 +50,9 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     uvec4 grid_dims;    // tiles_x, tiles_y, z_slices, pixel_shift
     uvec4 flags;        // stage_mask, cascade_count, debug_view, cache_hit_mask
     vec4 environment;   // fog density, surface grain, sky fade start, solar radius
+#ifdef VELA_MIP_BLUR
+    vec4 mip_blur;      // start distance, inverse span, maximum level, opaque bypass
+#endif
 #ifdef VELA_SSR
     vec4 ssr;       // distance, thickness, roughness cutoff, strength
     vec4 ssr_range; // near, far, steps, unused
@@ -357,6 +360,11 @@ vec4 evaluate_volumetric_stack(
             } else if (curve == 2u) {
                 trans = 1.0 - clamp((ray_dist - start) / max(cutoff - start, 1.0), 0.0, 1.0);
             }
+#ifdef VELA_AERIAL
+            if (curve == 3u) {
+                trans = mix(trans, 1.0, fog_u.inscatter_params.w);
+            }
+#endif
             trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
             float fog_f = 1.0 - trans;
             float lit_start = max(end_gr, fog_u.distance_params.w);
@@ -640,44 +648,7 @@ struct Surface {
 
 #include "surface_detail.glsl"
 
-// Angular separation via chord length retains precision at the solar limb.
-// Geometry occludes the disk before the atmosphere attenuates its radiance.
-vec3 sky_radiance(vec3 ray_dir) {
-    vec3 sky = fog_u.clear_and_observer.rgb;
-    float radius = frame.environment.w;
-    if (radius > 0.0) {
-        // The direct-light input is normal irradiance E. A uniform disk of
-        // angular radius theta subtends projected solid angle pi*sin^2(theta).
-        // Smooth symmetrically in projected area to retain its flux. Chord
-        // length avoids cancellation for small angles: sin^2(t) = c^2(1-c^2/4).
-        float sin_radius = sin(clamp(radius, 1e-6, 1.57079633));
-        float sin2 = sin_radius * sin_radius;
-        vec3 chord = ray_dir - frame.sun.xyz;
-        float c2 = dot(chord, chord);
-        float projected = c2 * (1.0 - 0.25 * c2);
-        float edge = max(min(0.1 * sin2, 1.0 - sin2), 1e-15);
-        float disk = (c2 < 2.0) ? smoothstep(-edge, edge, sin2 - projected) : 0.0;
-        // At grazing solar elevations, long paths through the atmosphere
-        // tint the horizon while preserving the original color overhead.
-        float dusk = 1.0 - smoothstep(0.0, 0.4, abs(frame.sun.y));
-        float haze = exp(-4.5 * abs(ray_dir.y)) * dusk;
-        vec3 amber = frame.radiance.rgb * vec3(0.147, 0.105, 0.060);
-        sky = mix(sky, amber, haze);
-        // Long, wind-stretched wisps on the upper hemisphere. Use direction
-        // rather than screen UVs so the pattern stays put while looking around.
-        // The wisps end at the horizon: below it every term is weighted by zero.
-        if (ray_dir.y > 0.0) {
-            vec3 p = ray_dir * vec3(3.2, 19.0, 3.2);
-            float banks = grain_noise(p);
-            float streaks = grain_noise(p * 3.1 + vec3(1.8 * banks));
-            float mist = smoothstep(0.46, 0.73, 0.67 * banks + 0.33 * streaks);
-            sky = mix(sky, mix(vec3(0.88), amber * 1.29, dusk), mist * 0.38 * smoothstep(0.0, 0.14, ray_dir.y));
-        }
-        sky += frame.radiance.rgb * (disk / (3.14159265 * sin2));
-    }
-    return sky;
-}
-
+#include "sky.glsl"
 #include "transmission_shadows.glsl"
 // All lighting of one surface point: sun with cascaded and contact shadows,
 // clustered local lights, ambient with occlusion, and the debug views.
@@ -819,36 +790,56 @@ Lighting shade(Surface i, vec4 reflection) {
 }
 
 // Apply view-dependent fog and debug modes once, never on the secondary ray.
-vec4 finish_surface(Surface i, Lighting lit) {
+// Sky and geometry share the atmosphere evaluation. For sky pixels p holds
+// the unit ray instead of a world position; there is no surface to shade.
+vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
     vec3 direct_total = lit.direct;
     vec3 indirect_total = lit.indirect;
     uint cell_light_count = lit.light_count;
     float sun_vis = lit.csm.x;
     uint cascade_idx = uint(lit.csm.y);
-    vec3 hdr = i.glow.rgb + indirect_total + direct_total;
-    vec2 screen_uv = i.pixel * frame.viewport.zw;
-    vec3 to_eye = frame.eye.xyz - i.p;
+    vec3 hdr = glow + indirect_total + direct_total;
+    vec2 screen_uv = pixel * frame.viewport.zw;
+    vec3 to_eye = frame.eye.xyz - p;
     float cam_dist = length(to_eye);
     vec3 v = (frame.parallel.w > 0.0) ? frame.parallel.xyz : (to_eye / max(cam_dist, 1e-5));
-    float view_depth = max(dot(frame.view_z_row, vec4(i.p, 1.0)), 0.001);
+    float view_depth = max(dot(frame.view_z_row, vec4(p, 1.0)), 0.001);
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
     if (fog_u.vol_flags.x != 0u) {
-        vec3 ray_dir = -v;
+        vec3 ray_dir = sky ? p : -v;
         float start = frame.environment.z;
         float end = fog_u.distance_params.z;
-        float fog_dist = frame.parallel.w > 0.0 ? view_depth : cam_dist;
-        if (start > 0.0 && end > start && fog_dist > start) {
-            hdr = mix(hdr, sky_radiance(ray_dir), smoothstep(start, end, fog_dist));
-            fog_dist = min(fog_dist, end);
+        float dist = frame.parallel.w > 0.0 ? view_depth : cam_dist;
+        bool fade = start > 0.0 && end > start && dist > start;
+        float fog_dist = sky ? end : (fade ? min(dist, end) : dist);
+        vol_result = evaluate_volumetric_stack(pixel, screen_uv, ray_dir, fog_dist, tile_lfv_count);
+#ifdef VELA_AERIAL
+        if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u && fog_u.layer0_albedo.w == 3.0) {
+            // Retain T of surface luminance but only T² of its chroma.
+            float luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+            hdr = mix(vec3(luma), hdr, vol_result.a);
         }
-        vol_result = evaluate_volumetric_stack(i.pixel, screen_uv, ray_dir, fog_dist, tile_lfv_count);
+#endif
+        if (sky || fade) {
+            hdr = mix(hdr, sky_radiance(ray_dir), sky ? 1.0 : smoothstep(start, end, dist));
+        }
         hdr = hdr * vol_result.a + vol_result.rgb;
     } else if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }
     uint debug_mode = frame.flags.z;
+    if (sky) {
+        if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
+            hdr = vec3(vol_result.a);
+        } else if (debug_mode == DEBUG_VOLUMETRIC_INSCATTER) {
+            hdr = vol_result.rgb;
+        } else if (debug_mode == DEBUG_LOCAL_FOG_TILES) {
+            hdr = tile_lfv_count > 0u ? heatmap_color(float(tile_lfv_count) / 8.0) : vec3(0.05);
+        }
+        return vec4(hdr, 1.0);
+    }
     if (debug_mode == DEBUG_CASCADES) {
         vec3 tint = cascade_color(cascade_idx);
         hdr = mix(hdr * 0.45, tint * (0.35 + 0.65 * sun_vis), 0.65);
@@ -915,7 +906,8 @@ void main() {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
-    o_color = vec4(min(finish_surface(surface,shade(surface,vec4(0.0))).rgb, vec3(65504.0)), alpha);
+    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface,vec4(0.0)), false);
+    o_color = vec4(min(color.rgb, vec3(65504.0)), alpha);
 }
 #endif
 
@@ -961,39 +953,38 @@ void main() {
 
     ivec2 px = ivec2(gl_FragCoord.xy);
     uvec4 vis = texelFetch(vis_tex, px, 0);
-    if (vis.x == 0u) {
+    bool sky = vis.x == 0u;
+    vec3 p;
+    vec3 glow = vec3(0.0);
+    Lighting lit = Lighting(vec3(0.0), vec3(0.0), vec2(0.0), 0u);
+    if (sky) {
         if (fog_u.vol_flags.x == 0u) {
             discard;
         }
         vec2 sky_ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);
         vec4 sh = frame.inv_clip_rel * vec4(sky_ndc.x, sky_ndc.y, 0.0, 1.0);
         float sw = (abs(sh.w) < 1e-18) ? ((sh.w < 0.0) ? -1e-18 : 1e-18) : sh.w;
-        vec3 ray_dir = frame.parallel.w > 0.0 ? -frame.parallel.xyz : normalize(sh.xyz / sw);
-        float sky_dist = fog_u.distance_params.z;
-        uint sky_lfv_count = 0u;
-        vec4 vol = evaluate_volumetric_stack(gl_FragCoord.xy, screen_uv, ray_dir, sky_dist, sky_lfv_count);
-        vec3 sky_hdr = sky_radiance(ray_dir) * vol.a + vol.rgb;
-        if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {
-            sky_hdr = vec3(vol.a);
-        } else if (debug_mode == DEBUG_VOLUMETRIC_INSCATTER) {
-            sky_hdr = vol.rgb;
-        } else if (debug_mode == DEBUG_LOCAL_FOG_TILES) {
-            vec3 heat = heatmap_color(float(sky_lfv_count) / 8.0);
-            sky_hdr = (sky_lfv_count > 0u) ? heat : vec3(0.05);
+        p = frame.parallel.w > 0.0 ? -frame.parallel.xyz : normalize(sh.xyz / sw);
+    } else {
+        if (debug_mode == DEBUG_GEOMETRY_CLUSTERS) {
+            o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
+            return;
         }
-        o_color = vec4(resolve_color(sky_hdr), 1.0);
-        return;
-    }
-    if (debug_mode == DEBUG_GEOMETRY_CLUSTERS) {
-        o_color = cluster_debug(vis.x & 0x7FFFFFFFu, unpack_oct_normal(vis.y));
-        return;
-    }
-    Surface receiver = visible_surface(px,gl_FragCoord.xy,vis);
+        Surface receiver = visible_surface(px,gl_FragCoord.xy,vis);
+        p = receiver.p;
+        glow = receiver.glow.rgb;
 #ifdef VELA_SSR
-    Lighting lit = shade_reflection(receiver);
+        lit = shade_reflection(receiver);
 #else
-    Lighting lit = shade(receiver,vec4(0.0));
+        lit = shade(receiver,vec4(0.0));
 #endif
-    o_color = vec4(resolve_color(finish_surface(receiver,lit).rgb), 1.0);
+    }
+    vec4 color = finish_surface(p, glow, gl_FragCoord.xy, lit, sky);
+    o_color = vec4(resolve_color(color.rgb), 1.0);
+#ifdef VELA_MIP_BLUR
+    float z = sky ? 0.0 : dot(frame.view_z_row, vec4(p, 1.0));
+    float t = smoothstep(0.0, 1.0, (z - frame.mip_blur.x) * frame.mip_blur.y);
+    o_color.a = frame.mip_blur.w + t * frame.mip_blur.z;
+#endif
 }
 #endif

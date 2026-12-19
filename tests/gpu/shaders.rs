@@ -266,7 +266,9 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     #[cfg(feature = "lighting")]
     {
         use vela::lighting::{contracts::all_lighting_contracts, gpu as lg};
-        let table: [(&str, &str); 16] = [
+        let table = [
+            #[cfg(feature = "mip-blur")]
+            ("mip_blur", vela::lighting::gpu_mip_blur::SHADER),
             ("forward_lit", lg::FORWARD_LIT_SHADER),
             ("depth_pyramid", lg::DEPTH_PYRAMID_SHADER),
             ("occlusion", lg::OCCLUSION_SHADER),
@@ -285,7 +287,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             ("froxel_integrate", lg::FROXEL_INTEGRATE_SHADER),
         ];
         let lighting = all_lighting_contracts();
-        assert_eq!(lighting.len(), 16);
+        assert_eq!(lighting.len(), table.len());
         for contract in lighting {
             let wgsl = table
                 .iter()

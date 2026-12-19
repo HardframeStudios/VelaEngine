@@ -34,6 +34,10 @@ pub enum FogFalloffCurve {
     Gaussian = 1,
     /// Linear transmittance ramp between `start_distance` and `cutoff_distance`.
     Linear = 2,
+    /// Keep a residual silhouette at infinity without a hard opacity plateau.
+    /// Surface chroma recedes faster than luminance, before the sky crossfade.
+    #[cfg(feature = "aerial-perspective")]
+    Aerial = 3,
 }
 
 /// Physically normalized participating-media scattering phase functions.
@@ -287,6 +291,7 @@ pub struct FogSettings {
     /// Distance beyond which surface fog is disabled (`0.0` or `+inf` means unlimited).
     pub cutoff_distance: f32,
     /// Upper clamp on fog opacity `1 - T` in `[0, 1]`.
+    /// For aerial perspective this scales `1 - exp(-tau)` instead of clipping it.
     pub max_opacity: f32,
     /// iX-Ray quadratic horizon sky-dissolve factor `0..=1`.
     pub sky_dissolve: f32,

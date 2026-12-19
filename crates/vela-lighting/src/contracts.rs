@@ -1,4 +1,4 @@
-//! Build-time and runtime [`ShaderContract`] definitions for all 13 compiled GPU shaders
+//! Build-time and runtime [`ShaderContract`] definitions for compiled GPU shaders
 //! in `vela-lighting`.
 //!
 //! This module has zero `wgpu` dependency and is shared directly between `build.rs`
@@ -94,6 +94,7 @@ pub fn forward_lit_contract() -> ShaderContract {
             StageMask::VERTEX_FRAGMENT,
             Some(
                 960 + 32 * u64::from(cfg!(feature = "ssr"))
+                    + 16 * u64::from(cfg!(feature = "mip-blur"))
                     + 1040 * u64::from(cfg!(feature = "transmission-shadows")),
             ),
         )
@@ -424,7 +425,30 @@ pub fn froxel_integrate_contract() -> ShaderContract {
         .compute_entry("froxel_integrate_cs", [8, 8, 1])
 }
 
-/// Return all 16 compiled `vela-lighting` shader contracts.
+#[cfg(feature = "mip-blur")]
+pub fn mip_blur_contract() -> ShaderContract {
+    ShaderContract::new("mip_blur")
+        .texture_2d(0, 0, "src", StageMask::COMPUTE, false)
+        .storage_texture_2d(
+            0,
+            1,
+            "level1",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .storage_texture_2d(
+            0,
+            2,
+            "level2",
+            StageMask::COMPUTE,
+            StorageFormat::Rgba16Float,
+            StorageTextureAccess::WriteOnly,
+        )
+        .compute_entry("mip_blur_cs", [8, 8, 1])
+}
+
+/// Return the lighting shader contracts for this feature set.
 pub fn all_lighting_contracts() -> Vec<ShaderContract> {
     vec![
         forward_lit_contract(),
@@ -437,6 +461,8 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         shadow_depth_contract(),
         prepass_contract(),
         tonemap_contract(),
+        #[cfg(feature = "mip-blur")]
+        mip_blur_contract(),
         gtao_contract(),
         contact_shadows_contract(),
         light_grid_contract(),

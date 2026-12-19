@@ -169,6 +169,8 @@ pub struct LitFrameUniform {
     pub grid_dims: [u32; 4],
     pub flags: [u32; 4],
     pub environment: [f32; 4],
+    #[cfg(feature = "mip-blur")]
+    pub mip_blur: [f32; 4],
     #[cfg(feature = "ssr")]
     pub ssr: [f32; 4],
     #[cfg(feature = "ssr")]
@@ -389,8 +391,6 @@ pub fn shader_module(device: &w::Device, label: &str, source: &str) -> w::Shader
     })
 }
 
-/// Create an unchecked `wgpu::ShaderModule` for build-time Naga-validated lighting shaders.
-///
 /// # Safety
 /// The caller must guarantee `source` was validated at build time against its contract, all
 /// storage/texture indices are explicitly bounds-checked, and all loops terminate.

@@ -303,6 +303,9 @@ pub struct RenderList {
     /// GPU crossfade half-width relative to each LOD threshold (0 = hard cuts).
     /// Leave zero for software rendering or exact single-level extraction.
     pub lod_fade: f32,
+    /// Fade selected layers out before a streaming boundary, independently of LOD error.
+    #[cfg(feature = "mesh-fade")]
+    pub mesh_fade: Option<lod::MeshFade>,
     /// Packed GPU draw rows, empty when no mesh is transitioning.
     pub lod_rows: Vec<u32>,
     /// Coverage and polarity in classification order, before batch placement.
@@ -599,12 +602,18 @@ impl RenderList {
             self.stats.refreshed = self.table.sync(scene);
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             let fading = self.table.any_lod && self.fade_width() > 0. && !casters_only;
+            #[cfg(feature = "mesh-fade")]
+            let mesh_fade = self.mesh_fade.filter(|f| !casters_only && f.valid());
             if fading && found > u32::MAX as usize / 2 {
                 return Err(ViewError::TooManyInstances);
             }
             self.visible.reserve(if fading { found * 2 } else { found });
             if fading {
                 self.lod_tags.reserve(found * 2);
+            }
+            #[cfg(feature = "mesh-fade")]
+            if !fading && mesh_fade.is_some() && self.fade_width() > 0. {
+                self.lod_tags.reserve(found);
             }
             let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             let view3 = view_affine.matrix3;
@@ -614,6 +623,8 @@ impl RenderList {
                 .chain([x.dot(y), x.dot(z), y.dot(z)])
                 .all(|skew| skew.abs() <= 1e-5);
             let ctx = MeshExtractCtx {
+                #[cfg(feature = "mesh-fade")]
+                mesh_fade,
                 view_affine,
                 view3,
                 rigid,
@@ -656,7 +667,7 @@ impl RenderList {
             }
             self.objects.resize(self.visible.len(), camera);
             self.rows.resize(self.visible.len(), 0);
-            if self.stats.fading > 0 {
+            if !self.lod_tags.is_empty() {
                 self.lod_rows.resize(self.visible.len(), 0);
                 self.lod_tags.resize(self.visible.len(), 0);
                 if self.gpu_clusters
@@ -719,6 +730,8 @@ pub use pick::{Hit, intersects};
 
 /// Camera state shared by mesh classification and LOD selection.
 pub struct MeshExtractCtx {
+    #[cfg(feature = "mesh-fade")]
+    pub mesh_fade: Option<lod::MeshFade>,
     pub view_affine: Affine3A,
     pub view3: Mat3A,
     /// The view neither scales nor shears: world and view lengths agree.

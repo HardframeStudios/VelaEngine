@@ -203,6 +203,8 @@ pub fn eval_height_fog_paths<const SIMD: bool>(
         let physical_t = height_exp::<SIMD>(tau.map(|t| -t));
         let raw_t = match s.curve {
             FogFalloffCurve::Exponential => physical_t,
+            #[cfg(feature = "aerial-perspective")]
+            FogFalloffCurve::Aerial => physical_t.map(|t| min_t + (1.0 - min_t) * t),
             FogFalloffCurve::Gaussian => height_exp::<SIMD>(tau.map(|t| -t * t)),
             FogFalloffCurve::Linear => std::array::from_fn(|j| {
                 1.0 - ((end[j] - start[j]) / (s.cutoff_distance - start[j]).max(1.0))

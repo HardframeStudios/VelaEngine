@@ -48,6 +48,7 @@ pub struct GardenWorld {
     pub preset_index: usize,
     pub stats: WorldStats,
     pub plots: Vec<Plot>,
+    pub canopy: horizon::Canopy,
     pub center: [i32; 2],
 }
 
@@ -136,8 +137,8 @@ pub const SHAFT_INTENSITY: f32 = 0.47;
 pub fn flight_pitch(altitude: f32) -> f32 {
     START_PITCH - altitude * 0.0058
 }
-/// Finish dissolving silhouettes before the closest edge of the moving 3x3 grid.
-pub const HORIZON: f32 = (3 * SIDE / 2 - 2) as f32 * SIZE;
+/// The outermost tile row can wrap only beyond the end of the sky fade.
+pub const HORIZON: f32 = horizon::RADIUS as f32 * horizon::TILE;
 pub fn height(x: f32, z: f32) -> f32 {
     let a = PI / SIZE;
     let trail = trail_center(z);
@@ -333,6 +334,7 @@ impl Plot {
     }
 }
 pub fn stream(world: &mut GardenWorld, eye: Vec3) -> Result<bool> {
+    world.canopy.stream(&mut world.scene, eye)?;
     let center = [(eye.x / SIZE).floor() as i32, (eye.z / SIZE).floor() as i32];
     if center == world.center {
         return Ok(false);
@@ -391,7 +393,7 @@ pub fn build_world_with(
     let count = (SIDE * SIDE) as usize;
     const TREES: usize = 9;
     const OUTER_MESHES: usize = horizon::NEIGHBOURS.len() * (1 + TREES * 3);
-    scene.reserve(count * (patches + 88 + OUTER_MESHES) + light_count + 6);
+    scene.reserve(count * (patches + 88 + OUTER_MESHES) + horizon::TILES + light_count + 6);
     let mut rng = Rng(0xbad5eed);
     let bedrock = super::bedrock::Bedrock::shared(cluster)?;
     let trees = tree_library(&mut rng, cluster)?;
@@ -605,6 +607,8 @@ pub fn build_world_with(
                 .with(Firefly(p));
         }
     }
+    let canopy = horizon::Canopy::build(&mut scene, &plots)?;
+    stats.static_meshes += horizon::TILES;
     let camera = scene
         .add("camera")
         .at(0., START.y, 0.)
@@ -638,6 +642,7 @@ pub fn build_world_with(
         preset_index,
         stats,
         plots,
+        canopy,
         center: [0, 0],
     })
 }

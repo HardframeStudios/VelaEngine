@@ -280,24 +280,57 @@ impl InstanceTable {
     pub fn kind_of(&self, row: usize) -> &MeshKind {
         &self.kinds.kinds[self.kind[row] as usize]
     }
-    /// Kind and level cut of a visible row, or `None` for a row the view filters out.
+    /// Kind, level cut and first coverage tag, or `None` for a filtered row.
     #[inline]
     pub fn row_cut(
         &self,
         ctx: &MeshExtractCtx,
         row: usize,
         width: f32,
-    ) -> Option<(&MeshKind, LodCut)> {
+    ) -> Option<(&MeshKind, LodCut, u8)> {
         let kind = self.kind_of(row);
         if kind.layers & ctx.cam_layers == 0 || (ctx.casters_only && !kind.cast_shadows) {
             return None;
         }
+        #[cfg(feature = "mesh-fade")]
+        let fade = if let Some(fade) = ctx
+            .mesh_fade
+            .filter(|f| (f.near_layers | f.far_layers) & kind.layers != 0)
+        {
+            let center = Vec3::new(self.cx[row], self.cy[row], self.cz[row]);
+            let distance = ctx.view_affine.transform_point3(center).length();
+            let near = fade.near_layers & kind.layers != 0;
+            let d = if near {
+                distance - fade.overlap
+            } else {
+                distance
+            };
+            let mid = fade.start.midpoint(fade.end);
+            let (start, end) = if width > 0. {
+                (fade.start, fade.end)
+            } else {
+                (mid, mid)
+            };
+            if (near && d >= end) || (!near && d < start) {
+                return None;
+            }
+            (width > 0.).then_some((fade, distance, near, d >= start && d < end))
+        } else {
+            None
+        };
         let cut = if kind.levels.len() > 1 && ctx.budget > 0. {
             self.cut(ctx, kind, row, width)
         } else {
             LodCut::single(0)
         };
-        Some((kind, cut))
+        #[cfg(feature = "mesh-fade")]
+        if let Some((fade, distance, near, partial)) = fade
+            && (partial || cut.second.is_some())
+        {
+            let (cut, tag) = fade.coverage(distance, near, cut)?;
+            return Some((kind, cut, tag));
+        }
+        Some((kind, cut, cut.second.map_or(0, |(_, split)| split)))
     }
     /// Recount the rows of every kind after all of `kind` was rewritten.
     pub fn count_kinds(&mut self) {
@@ -385,6 +418,7 @@ pub struct KindChunk {
     pub draws: Vec<(u32, u32, u8, bool)>,
     pub simplified: usize,
     pub fading: usize,
+    pub masked: bool,
     pub clusters: usize,
 }
 impl KindChunk {
@@ -407,14 +441,15 @@ impl KindChunk {
         let found: usize = mask.iter().map(|word| word.count_ones() as usize).sum();
         draws.reserve(found * if width > 0. { 2 } else { 1 });
         let (mut simplified, mut fading, mut clustered) = (0, 0, 0);
+        let mut masked = false;
         simd::for_each_bit(mask, |offset| {
             let row = first + offset;
-            let Some((kind, cut)) = table.row_cut(ctx, row, width) else {
+            let Some((kind, cut, tag)) = table.row_cut(ctx, row, width) else {
                 return;
             };
             simplified += usize::from(cut.simplified(kind));
             fading += usize::from(cut.second.is_some());
-            let tag = cut.second.map_or(0, |(_, split)| split);
+            masked |= tag != 0;
             for (rank, tag) in std::iter::once((cut.first, tag))
                 .chain(cut.second.map(|(rank, split)| (rank, split | FADE_STEPS)))
             {
@@ -435,6 +470,7 @@ impl KindChunk {
             }
         });
         self.draws = draws;
+        self.masked = masked;
         (self.simplified, self.fading, self.clusters) = (simplified, fading, clustered);
     }
 }
@@ -443,10 +479,11 @@ impl LodCut {
     /// Whether the cut draws mostly something else than the base geometry of `kind`.
     #[inline]
     pub fn simplified(&self, kind: &MeshKind) -> bool {
-        kind.levels[self.first as usize].geometry.key() != kind.levels[0].geometry.key()
-            || self
-                .second
-                .is_some_and(|(_, split)| split >= FADE_STEPS / 2)
+        let rank = match self.second {
+            Some((rank, split)) if split >= FADE_STEPS / 2 => rank,
+            _ => self.first,
+        };
+        kind.levels[rank as usize].geometry.key() != kind.levels[0].geometry.key()
     }
 }
 
@@ -479,14 +516,17 @@ impl RenderList {
         self.slot_batches
             .resize(self.table.kinds.slots as usize, None);
         simd::for_each_bit(&mask, |row| {
-            let Some((kind, cut)) = self.table.row_cut(ctx, row, width) else {
+            let Some((kind, cut, tag)) = self.table.row_cut(ctx, row, width) else {
                 return;
             };
             self.stats.simplified += usize::from(cut.simplified(kind));
-            if let Some((_, split)) = cut.second {
-                self.stats.fading += 1;
+            if tag != 0 {
                 self.lod_tags.resize(self.visible.len(), 0);
-                self.lod_tags.extend([split, split | FADE_STEPS]);
+                self.lod_tags.push(tag);
+                if let Some((_, split)) = cut.second {
+                    self.stats.fading += 1;
+                    self.lod_tags.push(split | FADE_STEPS);
+                }
             }
             let (first_slot, use_clusters) = (kind.first_slot, kind.use_clusters);
             for rank in std::iter::once(cut.first).chain(cut.second.map(|(rank, _)| rank)) {
@@ -549,7 +589,7 @@ impl RenderList {
         });
         let fading = chunks
             .iter_mut()
-            .any(|c| c.get_mut().unwrap_or_else(PoisonError::into_inner).fading > 0);
+            .any(|c| c.get_mut().unwrap_or_else(PoisonError::into_inner).masked);
         for chunk in chunks {
             let chunk = chunk.get_mut().unwrap_or_else(PoisonError::into_inner);
             self.stats.simplified += chunk.simplified;

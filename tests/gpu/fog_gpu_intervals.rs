@@ -12,6 +12,95 @@ use vela::{
     prelude::*,
 };
 
+#[cfg(feature = "mip-blur")]
+#[test]
+fn far_mips_soften_emissive_edges_without_near_color_leaks() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 97, 55, 512);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.hdr.edge_aa = false;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let glow = |emissive| Material {
+        color: Vec3::ZERO,
+        emissive,
+        ..Default::default()
+    };
+    scene.add("background").at(0., 0., -22.).with(Mesh::new(
+        Geometry::box_geometry(80., 40., 1.)?,
+        glow(Vec3::ZERO),
+    ));
+    scene.add("distant light").at(-6., 0., -20.).with(Mesh::new(
+        Geometry::box_geometry(3., 20., 1.)?,
+        glow(Vec3::Y),
+    ));
+    scene.add("near light").at(0., 0., -3.).with(Mesh::new(
+        Geometry::box_geometry(0.3, 2., 0.1)?,
+        glow(Vec3::X),
+    ));
+    scene.update_world();
+    let blur = vela::lighting::MipBlur {
+        start: 4.,
+        end: 16.,
+        max_lod: 2.,
+    };
+    for [w, h] in [[97, 55], [128, 64]] {
+        let tex = support::target(&device, format, [w, h]);
+        let view = tex.create_view(&Default::default());
+        let mut render = |filter| -> Result<Vec<u8>> {
+            pipe.settings.hdr.mip_blur = filter;
+            pipe.render(&queue, &mut scene, cam, &view)?;
+            support::read_pixels(&device, &queue, &tex)
+        };
+        let sharp = render(None)?;
+        let soft = render(Some(blur))?;
+        let row = (w * (h / 2) * 4) as usize;
+        let pairs = sharp[row..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(soft[row..].as_chunks::<4>().0)
+            .take(w as usize);
+        let mut changed = false;
+        for (a, b) in pairs {
+            assert!(
+                a[0].abs_diff(b[0]) <= 1,
+                "foreground leaked: {a:?} -> {b:?}"
+            );
+            assert_eq!(b[3], 255);
+            changed |= a[1].abs_diff(b[1]) > 10;
+        }
+        assert!(changed);
+        assert_eq!(
+            render(Some(vela::lighting::MipBlur {
+                end: blur.start,
+                ..blur
+            }))?,
+            sharp
+        );
+        assert_eq!(render(None)?, sharp);
+        assert_eq!(render(Some(blur))?, soft);
+        assert_eq!(pipe.renderer.screen.hdr_texture.mip_level_count(), 3);
+    }
+    pipe.settings.hdr.linear_output = true;
+    let tex = support::target(&device, format, [128, 64]);
+    pipe.render(
+        &queue,
+        &mut scene,
+        cam,
+        &tex.create_view(&Default::default()),
+    )?;
+    assert_eq!(pipe.renderer.screen.hdr_texture.mip_level_count(), 1);
+    Ok(())
+}
+
 #[test]
 fn one_medium_across_shrinking_grid_sky_and_geometry() -> Result<()> {
     let Some(lease) = support::lease() else {

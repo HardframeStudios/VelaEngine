@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let all = contracts::all_lighting_contracts();
         compile("forward_lit", &all)?;
+        #[cfg(feature = "mip-blur")]
+        compile("mip_blur", &all)?;
         compile("depth_pyramid", &all)?;
         compile("occlusion", &all)?;
         compile("cluster_cull", &all)?;
@@ -53,6 +55,8 @@ fn compile(
     let mut source = vela_shader::preprocess_file(format!("src/shaders/{name}.glsl"))?;
     let defines = [
         (cfg!(feature = "ssr"), "VELA_SSR"),
+        (cfg!(feature = "aerial-perspective"), "VELA_AERIAL"),
+        (cfg!(feature = "mip-blur"), "VELA_MIP_BLUR"),
         (cfg!(feature = "ibl"), "VELA_IBL"),
         (cfg!(feature = "materials"), "VELA_MATERIALS"),
         (cfg!(feature = "buckets"), "VELA_BUCKETS"),

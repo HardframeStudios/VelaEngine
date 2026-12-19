@@ -90,6 +90,24 @@ void main() {
         o_color = vec4(vec3(cs), 1.0);
         return;
     }
+#ifdef VELA_MIP_BLUR
+    // Alpha in level zero carries continuous LOD. Coarser levels store
+    // weighted color and coverage, excluding sharp foliage and the sky.
+    if ((r.edge_aa & 4u) != 0u) {
+        vec4 source = texelFetch(hdr_tex, ivec2(gl_FragCoord.xy), 0);
+        float lod = source.a;
+        vec3 c = source.rgb;
+        if (lod < 1.0 && (r.edge_aa & 1u) != 0u) { c = edge_filter(v_uv); }
+        if (lod > 0.0) {
+            float level = 1.0 + smoothstep(1.0, 2.0, lod);
+            vec4 mip = textureLod(sampler2D(hdr_tex, linear_sampler), v_uv, level);
+            float blend = smoothstep(0.0, 1.0, lod) * smoothstep(0.0, 0.1, mip.a);
+            c = mix(c, mip.rgb / max(mip.a, 1e-5), blend);
+        }
+        o_color = vec4(c, 1.0);
+        return;
+    }
+#endif
     if (r.edge_aa != 0u) {
         // Filter in display space, applying exposure and ACES exactly once.
         o_color = vec4(edge_filter(v_uv), 1.0);

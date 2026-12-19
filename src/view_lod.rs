@@ -20,6 +20,68 @@ pub const ROW_BITS: u32 = 26;
 pub const ROW_MASK: u32 = (1 << ROW_BITS) - 1;
 pub const FADE_STEPS: u8 = 32;
 
+/// Crossfade camera layers by distance to mesh bounds centers. Far meshes
+/// enter over [start, end], near meshes leave over the same interval shifted
+/// by `overlap` to cover differences in silhouettes and batch size.
+/// Shadow views are independent. Zero `lod_fade` selects hard midpoint cuts.
+#[cfg(feature = "mesh-fade")]
+#[derive(Clone, Copy, Debug)]
+pub struct MeshFade {
+    pub near_layers: u32,
+    pub far_layers: u32,
+    pub start: f32,
+    pub end: f32,
+    pub overlap: f32,
+}
+
+#[cfg(feature = "mesh-fade")]
+impl MeshFade {
+    pub fn valid(self) -> bool {
+        self.near_layers & self.far_layers == 0
+            && self.start >= 0.
+            && self.end > self.start
+            && self.overlap >= 0.
+            && (self.end + self.overlap).is_finite()
+    }
+
+    /// Partition the surviving ranks between adjacent levels. Each level
+    /// keeps its polarity even as it goes from second to first draw across
+    /// consecutive bands. Leave the unused ranks to the background.
+    #[inline]
+    pub fn coverage(self, distance: f32, near: bool, mut cut: LodCut) -> Option<(LodCut, u8)> {
+        let span = self.end - self.start;
+        let t = if near {
+            self.end + self.overlap - distance
+        } else {
+            distance - self.start
+        };
+        let t = (t / span).clamp(0., 1.);
+        let keep = (t * t * (3. - 2. * t) * f32::from(FADE_STEPS) + 0.5) as u8;
+        if keep == 0 {
+            return None;
+        }
+        if cut.first.is_multiple_of(2) != near {
+            if let Some((rank, split)) = cut.second {
+                cut.second = Some((cut.first, FADE_STEPS - split));
+                cut.first = rank;
+            } else if keep < FADE_STEPS {
+                return Some((cut, keep | FADE_STEPS));
+            }
+        }
+        let mut high = keep;
+        if let Some((rank, split)) = cut.second {
+            let steps = u16::from(FADE_STEPS);
+            let low = ((u16::from(split) * u16::from(keep) + steps / 2) / steps) as u8;
+            high -= low;
+            if high == 0 {
+                return Some((LodCut::single(rank), low | FADE_STEPS));
+            }
+            cut.second = (low > 0).then_some((rank, low));
+        }
+        Some((cut, FADE_STEPS - high))
+    }
+}
+
 /// First draw owns the high ranks, second the low ranks. At the endpoints
 /// emit just one unmasked draw, even when rounding hits an endpoint early.
 pub struct LodDraws<'a> {

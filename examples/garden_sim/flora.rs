@@ -15,8 +15,8 @@ pub enum Cards {
 
 /// Screen and shadow error thresholds in object metres. Interleave the
 /// two crown layers so a tree never changes all its foliage at once.
-pub const SHADE_ERRORS: [f32; 7] = [0.013, 0.024, 0.041, 0.063, 0.093, 0.14, 0.22];
-pub const SUN_ERRORS: [f32; 7] = [0.017, 0.031, 0.049, 0.078, 0.115, 0.17, 0.265];
+pub const SHADE_ERRORS: [f32; 8] = [0.013, 0.024, 0.041, 0.063, 0.093, 0.14, 0.22, 0.32];
+pub const SUN_ERRORS: [f32; 8] = [0.017, 0.031, 0.049, 0.078, 0.115, 0.17, 0.265, 0.37];
 pub const GROUND_ERRORS: [f32; 5] = [0.009, 0.018, 0.032, 0.054, 0.082];
 
 #[derive(Clone, Copy)]
@@ -259,6 +259,7 @@ pub struct TreeShapes {
     pub kind: usize,
     pub trunk: Shape,
     pub distant_trunk: Shape,
+    pub far_trunk: Shape,
     pub shade: Shape,
     pub sun: Shape,
     pub wood: Shape,
@@ -276,6 +277,7 @@ pub fn tree_shapes(kind: usize, rng: &mut Rng) -> TreeShapes {
     let mut limbs = Shape::new(600);
     let mut twigs = Shape::new(3360);
     let mut distant_trunk = Shape::new(72);
+    let mut far_trunk = Shape::new(12);
     let mut trunk = Shape::new(3840);
     let mut markings = Shape::new(if birch { 4240 } else { 0 });
     let mut leaves = [Shape::new(24000), Shape::new(24000)];
@@ -313,6 +315,9 @@ pub fn tree_shapes(kind: usize, rng: &mut Rng) -> TreeShapes {
             6,
         );
     }
+    // Keep the trunk's lean and midpoint once the bark is subpixel.
+    far_trunk.tube(stem(0.), stem(0.5), r, r * 0.6, 3);
+    far_trunk.tube(stem(0.5), stem(1.), r * 0.6, 0.01, 3);
     // Continuous rings share vertices even where the trunk curves.
     let sides = 40;
     for i in 0..=48 {
@@ -487,6 +492,7 @@ pub fn tree_shapes(kind: usize, rng: &mut Rng) -> TreeShapes {
         kind,
         trunk,
         distant_trunk,
+        far_trunk,
         shade,
         sun,
         wood,
@@ -503,6 +509,7 @@ impl TreeShapes {
             kind,
             trunk,
             distant_trunk,
+            far_trunk,
             shade,
             sun,
             wood,
@@ -536,10 +543,14 @@ impl TreeShapes {
             Ok(mesh.with_surface_detail(SurfaceDetail::Bark).as_static())
         };
         let cards = if fir { Cards::Leaf } else { Cards::Blade };
-        parts.push(virtual_part(trunk, bark)?.with_lod(
-            Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
-            0.105,
-        )?);
+        parts.push(
+            virtual_part(trunk, bark)?
+                .with_lod(
+                    Geometry::new(distant_trunk.vertices, distant_trunk.indices)?,
+                    0.105,
+                )?
+                .with_lod(Geometry::new(far_trunk.vertices, far_trunk.indices)?, 0.23)?,
+        );
         parts.push(
             shade
                 .card_mesh(dark, cards, Layer::Shade)?

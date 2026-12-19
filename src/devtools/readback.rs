@@ -170,17 +170,43 @@ pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
         use std::arch::aarch64::*;
         let (input, tail) = src.as_chunks::<64>();
         let (output, rest) = dst.as_chunks_mut::<48>();
+        // Each 16-byte output spans two neighboring input vectors. Index
+        // channel n at 4*(n/3) + channel - 16*block, reversing RGB for BGRA.
         for (pixels, rgb) in input.iter().zip(output) {
-            // SAFETY: NEON is enabled at compile time. Each unaligned interleaved
-            // load reads 16x4 bytes; the disjoint mutable store writes exactly 16x3.
+            // SAFETY: NEON is enabled at compile time. The 64-byte input holds
+            // four full vectors, and all three unaligned stores fit in 48 bytes.
             unsafe {
-                let rgba = vld4q_u8(pixels.as_ptr());
-                let (r, b) = if bgra {
-                    (rgba.2, rgba.0)
+                let p = pixels.as_ptr();
+                let q = rgb.as_mut_ptr();
+                let a = vld1q_u8(p);
+                let b = vld1q_u8(p.add(16));
+                let c = vld1q_u8(p.add(32));
+                let d = vld1q_u8(p.add(48));
+                let indices = if bgra {
+                    [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22]
                 } else {
-                    (rgba.0, rgba.2)
+                    [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20]
                 };
-                vst3q_u8(rgb.as_mut_ptr(), uint8x16x3_t(r, rgba.1, b));
+                let i = vld1q_u8(indices.as_ptr());
+                let indices = if bgra {
+                    [5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22, 21, 20, 26, 25]
+                } else {
+                    [5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25]
+                };
+                let j = vld1q_u8(indices.as_ptr());
+                let indices = if bgra {
+                    [
+                        8, 14, 13, 12, 18, 17, 16, 22, 21, 20, 26, 25, 24, 30, 29, 28,
+                    ]
+                } else {
+                    [
+                        10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30,
+                    ]
+                };
+                let k = vld1q_u8(indices.as_ptr());
+                vst1q_u8(q, vqtbl2q_u8(uint8x16x2_t(a, b), i));
+                vst1q_u8(q.add(16), vqtbl2q_u8(uint8x16x2_t(b, c), j));
+                vst1q_u8(q.add(32), vqtbl2q_u8(uint8x16x2_t(c, d), k));
             }
         }
         (tail, rest)

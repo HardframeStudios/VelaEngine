@@ -23,7 +23,8 @@
 Missing `set_materials` with `pbr`? `advanced-lighting` adds the lit bindings and pulls `hdr,pbr`; `pbr` brings `textures` → `gpu`, **not** the RGBA8 format. Both `textured-geometry` and `hdr-transparency` pull `advanced-lighting`. `showcase` is just shorthand, not required for ordinary UV meshes. [Table setup](materials.md) · [array updates](material-arrays.md).
 
 ## Imports
-- Reuse `vela::glam`, `vela::gpu::wgpu` (30), `vela::winit` (0.30) and `vela::devtools::json`. `pollster`, `anyhow`, image decoders, etc. used by examples aren't automatically app dependencies. `glam` here uses `std` without its default features; use [Camera](scene.md) rather than assuming particular projection helpers exist.
+
+`vela::` re-exports: `glam` (base), `bytemuck` (`asset` or `gpu`), `wgpu` (`gpu`), `font8x8` (`hud`), `winit` (`desktop`), `devtools::json` (`devtools`).
 
 ## Public namespace → gate → guide
 

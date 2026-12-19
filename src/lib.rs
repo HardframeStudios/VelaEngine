@@ -2,10 +2,16 @@
 //! Coordinates are right handed, Y up. Cameras look along local -Z.
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
+#[cfg(any(feature = "asset", feature = "gpu"))]
+pub use bytemuck;
+#[cfg(feature = "hud")]
+pub use font8x8;
 pub use glam;
 #[cfg(feature = "audio")]
 pub use vela_audio as audio;
 pub use vela_time as time;
+#[cfg(feature = "gpu")]
+pub use wgpu;
 #[cfg(feature = "audio-scene")]
 pub mod audio_scene;
 #[cfg(feature = "events")]

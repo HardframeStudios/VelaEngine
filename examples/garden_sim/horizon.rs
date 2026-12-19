@@ -123,8 +123,10 @@ pub const RADIUS: i32 = 19;
 pub const WIDTH: i32 = 2 * RADIUS + 1;
 pub const TILES: usize = (WIDTH * WIDTH) as usize;
 
-pub fn canopy_mesh(plots: &[Plot], variant: usize) -> Result<Mesh> {
+pub fn canopy_mesh(scene: &Scene, plots: &[Plot], variant: usize) -> Result<Mesh> {
     let mut rng = Rng::cell([variant as i32, 31]);
+    let mut color = Vec3::ZERO;
+    let mut area = 0.;
     let mut full = Shape::new(16 * 7 * 8 + 2);
     let mut coarse = Shape::new(16 * 7 * 4 + 2);
     for shape in [&mut full, &mut coarse] {
@@ -147,16 +149,30 @@ pub fn canopy_mesh(plots: &[Plot], variant: usize) -> Result<Mesh> {
             let fir = plant.name == "spruce";
             let height = scale.y * if fir { 16. } else { 11.5 };
             let width = scale.x * if fir { 2.35 } else { 3.15 };
+            // Integrate the actual two leaf materials in linear space. Weight
+            // by projected crown area so a sapling cannot tint a whole tile.
+            let crown = |part| {
+                scene
+                    .get::<Mesh>(part)
+                    .map(|m| m.material.color)
+                    .ok_or_else(|| anyhow::anyhow!("missing crown material"))
+            };
+            let albedo = crown(plant.parts[1])?.lerp(crown(plant.parts[2])?, 0.38);
+            color += albedo * (width * height);
+            area += width * height;
             let tip = foot + Vec3::Y * height;
             for axis in [Vec3::X, Vec3::Z] {
                 let side = rotation * axis * width;
-                let normal = side.cross(Vec3::Y).normalize();
+                // Model a crown's broad upper surface, not the vertical plane
+                // of the crossed triangles. Keep lighting independent of scale.
+                let edge = side.normalize();
+                let normal = edge.cross(Vec3::Y) + Vec3::Y * 1.3;
                 let shoulder = foot + Vec3::Y * height * if fir { 0.35 } else { 0.69 };
                 let verts = [
                     Vertex::new(tip, Vec3::Y),
-                    Vertex::new(shoulder - side, (normal - side).normalize()),
-                    Vertex::new(shoulder + side, (normal + side).normalize()),
-                    Vertex::new(foot, normal),
+                    Vertex::new(shoulder - side, (normal - edge).normalize()),
+                    Vertex::new(shoulder + side, (normal + edge).normalize()),
+                    Vertex::new(foot, edge.cross(Vec3::Y)),
                 ];
                 for shape in [&mut full, &mut coarse] {
                     let j = shape.vertices.len() as u32;
@@ -172,9 +188,10 @@ pub fn canopy_mesh(plots: &[Plot], variant: usize) -> Result<Mesh> {
             }
         }
     }
-    let green = rng.range(0.076, 0.114);
+    anyhow::ensure!(area > 0., "empty canopy tile");
     let mut mesh = full
-        .mesh([0.043, green, 0.031], None)?
+        .mesh((color / area).to_array(), None)?
+        .with_surface_detail(SurfaceDetail::Foliage)
         .with_lod(Geometry::new(coarse.vertices, coarse.indices)?, 0.57)?
         .with_shadows(false)
         .with_contact_shadows(false)
@@ -196,7 +213,7 @@ impl Canopy {
             .iter()
             .take(6)
             .enumerate()
-            .map(|(i, group)| canopy_mesh(group, i))
+            .map(|(i, group)| canopy_mesh(scene, group, i))
             .collect::<Result<Vec<_>>>()?;
         let mut cells = Vec::with_capacity(TILES);
         for x in -RADIUS..=RADIUS {

@@ -1,0 +1,108 @@
+{
+  "garden": {
+    "ab_features": [
+      {
+        "cluster_ranges": 0,
+        "clusters_total": 4751,
+        "clusters_visible": 0,
+        "cpu_ms_p50": 2.463,
+        "cpu_ms_p95": 8.21,
+        "fading_meshes": 1908,
+        "features": {
+          "camera_move": false,
+          "clustered_shadows": true,
+          "clusters": true,
+          "edge_aa": true,
+          "edit_meshes": 0,
+          "frozen": false,
+          "occlusion": true,
+          "receiver_culling": true,
+          "retained_table": true
+        },
+        "frame_ms_p50": 48.207,
+        "frame_ms_p95": 103.291,
+        "frames": 80,
+        "geometry": {
+          "evicted_groups": 0,
+          "gpu_ms_p50": 6.974,
+          "gpu_ms_p95": 49.629,
+          "peak_resident_bytes": 2717932,
+          "stream_budget_kb": 4096,
+          "stream_cap_mb": 96,
+          "streamed_bytes": 0
+        },
+        "gpu_ms_p50": {
+          "contact": 1.059,
+          "god_rays": 1.656,
+          "gtao": 1.383,
+          "light_grid": null,
+          "lighting": 5.536,
+          "occlusion_early": 0.204,
+          "occlusion_late": 0.046,
+          "prepass": 5.802,
+          "prepass_late": 0.102,
+          "pyramid": 0.125,
+          "shadows": 2.239,
+          "tonemap": 0.319,
+          "total": 14.231
+        },
+        "label": "custom",
+        "lod_fade": 0.10000000149011612,
+        "movable_shadow_instances": 331,
+        "movable_updates": [
+          80,
+          80,
+          40,
+          40
+        ],
+        "occlusion_stats": {
+          "candidates": 15699,
+          "early_drawn": 11442,
+          "late_drawn": 0,
+          "skipped": 4257
+        },
+        "shadow_ms_mean": 5.035,
+        "shadow_ms_p95": 15.682,
+        "stages_mask": 767,
+        "static_rebuilds": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_meshes": 96894,
+        "triangles": 1773128,
+        "updated_movable_layers": 3,
+        "uploaded_bytes": 102832,
+        "visible_meshes": 12825,
+        "wall_fps": 18.9,
+        "warmup": 30
+      }
+    ],
+    "micro": null,
+    "shaders": null,
+    "stages": []
+  },
+  "metadata": {
+    "commit": "b356809fe0b1f9b7007322b46e42e7c3648e2c3a5605292c652ee0192b06ea76",
+    "commit_short": "b356809",
+    "date": "2026-12-20",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M3",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M3",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m3-metal-aarch64"
+    }
+  }
+}

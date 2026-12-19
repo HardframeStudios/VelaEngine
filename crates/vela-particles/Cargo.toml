@@ -1,6 +1,6 @@
 [package]
 name = "vela-particles"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 description = "Fixed-capacity CPU and GPU particles and Aetherloom effect systems for Vela"
 license-file.workspace = true

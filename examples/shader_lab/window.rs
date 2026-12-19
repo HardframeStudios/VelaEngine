@@ -50,6 +50,10 @@ impl Session {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("no surface config")?;
+        #[cfg(feature = "devtools-capture")]
+        {
+            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
+        }
         config.format = caps
             .formats
             .iter()
@@ -107,6 +111,12 @@ impl Session {
         self.lab
             .draw(&view, self.config.width, self.config.height, false)?;
         self.window.pre_present_notify();
+        #[cfg(feature = "devtools-capture")]
+        self.lab.dt_bridge.inspector.capture_surface(
+            &self.lab.device,
+            &self.lab.queue,
+            &frame.texture,
+        );
         self.lab.queue.present(frame);
         self.rendered += 1;
         let done = self.lab.opts.frames == Some(self.rendered);

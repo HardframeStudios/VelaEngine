@@ -338,6 +338,12 @@ impl Demo {
         )?;
         let camera = self.renderer.draw(target, self.time, dt, &self.hud)?;
 
+        #[cfg(feature = "devtools-capture")]
+        self.inspector.capture_surface(
+            &self.renderer.device,
+            &self.renderer.queue,
+            target.texture(),
+        );
         let recorder = &mut self.inspector.recorder;
         if reply.is_some() || recorder.sequence == 0 || recorder.hub.watch.watched() {
             let mut frame = Frame::default();
@@ -365,7 +371,13 @@ pub fn headless(options: Options) -> Result<()> {
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = Demo::new(&adapter, format, SIZE)?;
-    let target = graph::image_with_format(&demo.renderer.device, "headless", SIZE, false, format);
+    let target = graph::image_with_usage(
+        &demo.renderer.device,
+        "headless",
+        SIZE,
+        format,
+        w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+    );
     let frames = options.frames.unwrap_or(8);
     for _ in 0..frames {
         demo.render(&target, Some(1. / 60.))?;

@@ -2,8 +2,7 @@
 //!
 //! On stdio, messages are newline-delimited JSON-RPC 2.0 values, one per line. The server
 //! writes one response line per request, flushes, and never logs to stdout.
-//! Arguments for Hub-backed tools are validated by `Query::parse`; only the
-//! screenshot route is checked here.
+//! Media tools use typed arguments separately from `Query::parse`.
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -28,10 +27,14 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// Exact names of the tools exposed by this server.
 #[rustfmt::skip]
-pub const TOOL_NAMES: [&str; 9] = ["timeline", "frame", "scene", "inspect", "pick", "diff", "control", "edit", "screenshot"];
+pub const TOOL_NAMES: &[&str] = &[
+    "timeline", "frame", "scene", "inspect", "pick", "diff", "control", "edit", "screenshot",
+    #[cfg(feature = "capture")] "comic",
+    #[cfg(feature = "video")] "video",
+];
 
 pub const INSTRUCTIONS: &str = "Inspect the running Vela scene: timeline, frame, scene, inspect, pick, \
-     diff, control, edit and screenshot tools are available.";
+     diff, control, edit and screenshot. See tools/list for optional comic and video capture.";
 
 /// Serve MCP over a pair of streams until `input` reaches end-of-file.
 pub fn serve(hub: crate::Hub, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
@@ -228,23 +231,40 @@ pub fn call_tool(hub: &crate::Hub, params: Option<&Value>) -> Result<Value, RpcE
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
     };
+    #[cfg(feature = "video")]
+    if name == "video" {
+        let spec = serde_json::from_value(Value::Object(arguments))
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        return Ok(match hub.video(spec) {
+            Ok(mp4) => json!({"content":[{"type":"resource","resource":{
+                "uri":"vela://capture/clip.mp4", "mimeType":"video/mp4", "blob":BASE64.encode(mp4)
+            }}]}),
+            Err(e) => tool_failure(e.to_string()),
+        });
+    }
+    #[cfg(feature = "capture")]
+    if name == "comic" {
+        let spec = serde_json::from_value(Value::Object(arguments))
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        return Ok(image_result(hub.comic(spec)));
+    }
     if name == "screenshot" {
         validate_screenshot(&arguments)?;
         let capture = arguments.get("capture").and_then(Value::as_u64);
-        return match hub.screenshot(capture) {
-            Ok(png) => Ok(json!({
-                "content": [{
-                    "type": "image",
-                    "data": BASE64.encode(&png[..]),
-                    "mimeType": "image/png",
-                }],
-            })),
-            Err(message) => Ok(tool_failure(message.to_string())),
-        };
+        return Ok(image_result(hub.screenshot(capture)));
     }
     match hub.query_json(name, Value::Object(arguments)) {
         Ok(text) => Ok(tool_success(text)),
         Err(message) => Ok(tool_failure(message.to_string())),
+    }
+}
+
+pub fn image_result(result: anyhow::Result<std::sync::Arc<[u8]>>) -> Value {
+    match result {
+        Ok(png) => {
+            json!({"content":[{"type":"image", "data":BASE64.encode(png), "mimeType":"image/png"}]})
+        }
+        Err(e) => tool_failure(e.to_string()),
     }
 }
 
@@ -310,7 +330,7 @@ pub fn nonnegative_vector_schema(length: usize, description: &str) -> Value {
 /// The MCP `tools/list` payload.
 #[rustfmt::skip]
 pub fn tools() -> Value {
-    json!([
+    let tools = vec![
         tool("timeline", "Frame samples oldest first: timing, counts, culling, triangles, draws and any native selection.", vec![("limit", json!({"type":"integer","minimum":1,"description":"Return only the most recent N samples."}))], &[]),
         tool("frame", "Snapshot: sample, camera, batches, systems, metrics, resources, warnings and optionally nodes. Set include_nodes=false for profiling large scenes.", vec![("capture", capture_schema()), ("include_nodes",json!({"type":"boolean","default":true}))], &[]),
         tool("scene", "Compact page of scene objects, optionally filtered by name, id or component. Returns stable ids for inspect and edit.", vec![
@@ -347,6 +367,24 @@ pub fn tools() -> Value {
             ("metalness", json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Metalness value."})),
             ("layers", json!({"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "u32 mesh layer mask."})),
         ], &["id"]),
-        tool("screenshot", "Latest or specified frame as PNG. Returns MCP image content with image/png base64 data.", vec![("capture", capture_schema())], &[]),
-    ])
+        tool("screenshot", "Live frame (or latest attached pixels) as PNG. Explicit capture IDs require retained pixels. Returns MCP image content with image/png base64 data.", vec![("capture", capture_schema())], &[]),
+    ];
+    #[cfg(feature = "capture")]
+    let tools = {
+        let mut tools = tools;
+        let skip = json!({"type":"integer","minimum":0,"maximum":120,"default":0,"description":"Frames to omit between samples. 2 takes frames 0, 3, 6…"});
+        tools.push(tool("comic", "Tile upcoming rendered frames into one PNG, left to right. Optional capture starts at a retained pixel snapshot instead. Limit 32 megapixels.", vec![
+            ("frames",json!({"type":"integer","minimum":1,"maximum":32})),
+            ("columns",json!({"type":"integer","minimum":1,"maximum":32})),
+            ("skip",skip.clone()), ("capture",json!({"type":"integer","minimum":1})),
+        ], &["frames","columns"]));
+        #[cfg(feature = "video")]
+        tools.push(tool("video", "Record upcoming rendered frames as an embedded silent MP4. fps sets playback speed, not sampling. Requires ffmpeg with libx264. Limit 30 seconds of capture and 32 MiB.", vec![
+            ("frames",json!({"type":"integer","minimum":1,"maximum":600})),
+            ("fps",json!({"type":"integer","minimum":1,"maximum":120})),
+            ("skip",skip),
+        ], &["frames","fps"]));
+        tools
+    };
+    Value::Array(tools)
 }

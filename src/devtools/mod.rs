@@ -1,6 +1,8 @@
 //! Opt-in owner-thread debugger. No listener is started by enabling a feature.
 //! See `examples/atom_sim/devtools.rs` for a host with HTTP and MCP support.
 pub mod capture;
+#[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+pub mod readback;
 pub use capture::*;
 pub use vela_devtools::*;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
@@ -14,6 +16,10 @@ pub fn ms(t: Duration) -> f64 {
 }
 
 pub struct Inspector {
+    #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+    pub fallback: Option<(Instant, wgpu::TextureView)>,
+    #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+    pub staging: readback::Pool,
     pub recorder: Recorder,
     pub probe: Probe,
     pub paused: bool,
@@ -23,6 +29,10 @@ pub struct Inspector {
 impl Inspector {
     pub fn new(capacity: usize) -> Self {
         Self {
+            #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+            fallback: None,
+            #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+            staging: Default::default(),
             recorder: Recorder::new(capacity),
             probe: Probe::default(),
             paused: false,

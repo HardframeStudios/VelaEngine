@@ -1,6 +1,8 @@
 //! Every test of the GPU path. One binary, because each one links the engine, wgpu and naga.
 pub mod advanced_lighting;
 pub mod animation_gpu;
+#[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+pub mod capture;
 pub mod dag_residency;
 pub mod fog_gpu_intervals;
 pub mod light_grid;

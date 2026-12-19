@@ -32,7 +32,7 @@ test = false
 [features]
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
-    "devtools", "input", "events", "navigation", "ui-charts",
+    "devtools", "devtools-capture", "input", "events", "navigation", "ui-charts",
     "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "example-sound", "pelagia",
 ]
 software = ["vela-lighting?/software"]
@@ -108,6 +108,8 @@ profile-bc = ["asset", "texture-bc5", "texture-bc6h", "texture-bc7"]
 profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
 profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
 diagnostics = []
+devtools-capture = ["devtools", "vela-devtools/capture"]
+devtools-video = ["devtools-capture", "vela-devtools/video"]
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "software", "dep:softbuffer"]
 glsl = ["vela-shader/glsl"]
 packed-vertices = ["vela-shader/packed-vertices"]

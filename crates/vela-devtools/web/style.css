@@ -894,3 +894,15 @@ dialog code {
     background: var(--base);
   }
 }
+#dismiss { float: right; }
+#captureForm { width: min(340px, 72vw); }
+#captureForm label:not([hidden]) {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+#captureForm input { width: 80px; }
+#captureForm select { color-scheme: dark; padding: 5px; }
+#captureHint { line-height: 1.5; white-space: normal; }
+#captureStatus { color: var(--mint); }

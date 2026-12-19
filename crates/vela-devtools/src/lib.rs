@@ -4,8 +4,12 @@
 
 #[cfg(feature = "devtools")]
 pub mod mcp;
+#[cfg(feature = "capture")]
+pub mod media;
 pub mod model;
 pub mod query;
+#[cfg(feature = "video")]
+pub mod video;
 #[cfg(feature = "web")]
 pub mod web;
 pub use model::*;
@@ -39,6 +43,8 @@ pub struct History {
 
 #[derive(Clone)]
 pub struct Hub {
+    #[cfg(feature = "capture")]
+    pub media: Arc<media::Media>,
     pub history: Arc<RwLock<History>>,
     pub commands: mpsc::SyncSender<Request>,
     pub watch: Arc<Audience>,
@@ -98,6 +104,8 @@ impl Recorder {
         let (tx, rx) = mpsc::sync_channel(16);
         Self {
             hub: Hub {
+                #[cfg(feature = "capture")]
+                media: Arc::default(),
                 history: Arc::new(RwLock::new(History {
                     capacity: capacity.max(1),
                     paused: false,
@@ -117,6 +125,13 @@ impl Recorder {
         self.sequence += 1;
         frame.sample.capture = self.sequence;
         let frame = Arc::new(frame);
+        #[cfg(feature = "capture")]
+        if frame.image.is_some() && !self.hub.media.live.load(Ordering::Relaxed) {
+            self.hub.media.offer(|| {
+                let frame = frame.clone();
+                Box::new(move || Ok(frame))
+            });
+        }
         let mut history = self.hub.history.write().unwrap_or_else(|e| e.into_inner());
         history.paused = paused;
         history.selection = None;
@@ -176,7 +191,17 @@ impl Hub {
         }
     }
     pub fn screenshot(&self, capture: Option<u64>) -> anyhow::Result<Arc<[u8]>> {
-        let frame = self.frame(capture)?;
+        let frame = self.frame(capture);
+        // The listener can accept a request before the first presentation. In
+        // that case arm the stream now rather than returning "no captures yet".
+        #[cfg(feature = "capture")]
+        let frame =
+            if capture.is_none() && (self.media.live.load(Ordering::Acquire) || frame.is_err()) {
+                self.media.subscribe(1, 0)?.next_frame()
+            } else {
+                frame
+            };
+        let frame = frame?;
         frame
             .image
             .as_ref()

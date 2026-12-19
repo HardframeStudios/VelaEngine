@@ -47,6 +47,10 @@ impl Session {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("no surface configuration")?;
         let caps = surface.get_capabilities(&adapter);
+        #[cfg(feature = "devtools-capture")]
+        {
+            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
+        }
         config.format = caps
             .formats
             .into_iter()
@@ -88,6 +92,12 @@ impl Session {
                 )?;
                 self.last = now;
                 self.window.pre_present_notify();
+                #[cfg(feature = "devtools-capture")]
+                self.demo.inspector.capture_surface(
+                    &self.demo.renderer.device,
+                    &self.demo.renderer.queue,
+                    &frame.texture,
+                );
                 self.demo.renderer.queue.present(frame);
                 if self.demo.opts.frames.map(u64::from) == Some(self.demo.clock.frame) {
                     events.exit();
@@ -99,7 +109,24 @@ impl Session {
                     .configure(&self.demo.renderer.device, &self.config);
                 self.window.request_redraw();
             }
-            Timeout | Occluded => self.pacer.starved(&self.window),
+            Timeout | Occluded => {
+                #[cfg(feature = "devtools-capture")]
+                if let Some(view) = self
+                    .demo
+                    .inspector
+                    .occluded_target(&self.demo.renderer.device, &self.config)
+                {
+                    let now = Instant::now();
+                    self.demo.draw(&view, now - self.last)?;
+                    self.last = now;
+                    self.demo.inspector.capture_surface(
+                        &self.demo.renderer.device,
+                        &self.demo.renderer.queue,
+                        view.texture(),
+                    );
+                }
+                self.pacer.starved(&self.window);
+            }
             Validation => bail!("surface validation failed"),
         }
         Ok(())

@@ -25,9 +25,11 @@ pub struct Timeline {
     pub capacity: usize,
     pub frames: Vec<TimelineSample>,
     pub mcp: bool,
+    pub media: bool,
     pub paused: bool,
     pub retained: usize,
     pub selection: Option<Value>,
+    pub video: bool,
 }
 
 /// Preserve the sorted keys and f32 promotion of the former JSON Value path.
@@ -227,6 +229,8 @@ pub fn timeline_data(hub: &Hub, limit: Option<usize>) -> anyhow::Result<Timeline
         selection,
         frames: samples,
         mcp: cfg!(feature = "devtools"),
+        media: cfg!(feature = "capture"),
+        video: cfg!(feature = "video"),
     })
 }
 

@@ -2,6 +2,8 @@
 
 A `LightingPipeline` renders to a `wgpu::TextureView`. Only target acquisition and presentation need a window. `App::step` advances the model; `Inspector` captures state; neither reads pixels. Use the same scene, settings, draw function and overlay for offscreen and surface views of the same format.
 
+For on-demand screenshots, comic strips and video from a running host use the [DevTools live media hook](devtools.md#live-media).
+
 ## Draw a complete frame
 
 1. Create the [offscreen texture](render.md) and [lit scene](lighting.md). Keep the `output` texture, not only its view. For a screenshot use a single-sample `Rgba8UnormSrgb` output with `RENDER_ATTACHMENT | COPY_SRC`.

@@ -48,6 +48,10 @@ impl Session {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("surface has no default configuration")?;
         let caps = surface.get_capabilities(&adapter);
+        #[cfg(feature = "devtools-capture")]
+        {
+            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
+        }
         config.format = caps
             .formats
             .into_iter()
@@ -89,7 +93,17 @@ impl Session {
                     .configure(&self.demo.renderer.device, &self.config);
                 self.window.request_redraw();
             }
-            Timeout | Occluded => self.pacer.starved(&self.window),
+            Timeout | Occluded => {
+                #[cfg(feature = "devtools-capture")]
+                if let Some(view) = self
+                    .demo
+                    .inspector
+                    .occluded_target(&self.demo.renderer.device, &self.config)
+                {
+                    self.demo.render(&view, None)?;
+                }
+                self.pacer.starved(&self.window);
+            }
             Validation => bail!("surface validation failed"),
         }
         Ok(())

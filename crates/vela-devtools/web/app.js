@@ -119,6 +119,8 @@ function status() {
 
 function syncMcp() {
   const enabled = timeline.mcp === true;
+  $('record').hidden = !timeline.media;
+  $('mp4').disabled = !timeline.video;
   $('mcp').hidden = !enabled;
   $('mcp').disabled = !enabled;
 }
@@ -264,13 +266,13 @@ function render(reveal = false) {
   render.replay = historical();
   const s = current.sample;
   $('stamp').textContent = `#${s.capture} / frame ${s.frame}`;
-  $('resolution').textContent = current.size?.join(' × ') || 'No host pixels';
+  $('resolution').textContent = current.size?.join(' × ') || 'Unknown resolution';
   $('camera').textContent = '◉ ' + title(nodes.get(current.camera));
   $('camera').title = `Inspect view camera · ${current.camera}`;
   $('clock').textContent = `T + ${
     (s.elapsed_ms / 1000).toFixed(3)
   }s   ·   Tick ${s.tick}   ·   ${samples().length}/${timeline.capacity} captures`;
-  $('save').disabled = !current.size;
+  $('save').disabled = !timeline.media && !current.size;
   const { mean, p95, count } = statsFor(samples());
   $('stats').innerHTML = [
     kpi('FPS', mean ? (1000 / mean).toFixed(1) : '—', 'mint', 'rolling mean', `${count} wall intervals`),
@@ -931,6 +933,7 @@ function anchorDownload(url, name) {
   a.remove();
 }
 $('save').onclick = () => {
+  if (timeline.media) return captureMedia('screenshot', historical() ? { capture: target } : {});
   if (!current?.size) return;
   anchorDownload(`/image/${current.sample.capture}`, `vela-${current.sample.capture}.png`);
 };
@@ -941,7 +944,7 @@ $('export').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 document.onkeydown = (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || $('guide').open) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || $('guide').open || $('media').open) return;
   if (e.key === 'Escape') {
     $('search').value = '';
     $('search').blur();

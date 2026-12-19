@@ -183,7 +183,7 @@ fn stdio_recovers_and_returns_native_image_content() -> Result<()> {
     assert_eq!(messages[1]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
         messages[2]["result"]["tools"].as_array().map(Vec::len),
-        Some(9)
+        Some(mcp::TOOL_NAMES.len())
     );
     assert!(
         messages[3]["result"]["content"][0]["data"]
@@ -275,6 +275,88 @@ fn devtools_serves_panel_and_mcp_on_one_listener() -> Result<()> {
     assert_eq!(
         timeline.as_str(),
         Some(recorder.hub.query_json("timeline", json!({}))?.as_str())
+    );
+    Ok(())
+}
+
+#[cfg(feature = "devtools-capture")]
+#[test]
+fn comic_samples_exact_frames_and_preserves_blank_cells() -> Result<()> {
+    let mut recorder = Recorder::new(5);
+    let hub = recorder.hub.clone();
+    let mut stream = hub.media.subscribe(3, 1)?;
+    assert!(hub.media.subscribe(1, 0).is_err());
+    for red in 1..=5 {
+        let mut frame = Frame::default();
+        frame.pixels(Image::new(1, 1, vec![red, 0, 0])?);
+        recorder.publish(frame, false);
+    }
+    for id in [1, 3, 5] {
+        assert_eq!(stream.next_frame()?.sample.capture, id);
+    }
+    drop(stream);
+    let args = json!({"capture":1,"frames":3,"columns":2,"skip":1});
+    let expected = Image::new(2, 2, vec![1, 0, 0, 3, 0, 0, 5, 0, 0, 0, 0, 0])?
+        .png()
+        .map_err(Error::msg)?;
+    assert_eq!(hub.comic(serde_json::from_value(args.clone())?)?, expected);
+    let call = |args| {
+        mcp::handle_message(
+            &hub,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"comic","arguments":args}}),
+        )
+    };
+    assert_eq!(
+        call(args)
+            .as_ref()
+            .and_then(|m| m.pointer("/result/content/0/mimeType"))
+            .and_then(Value::as_str),
+        Some("image/png")
+    );
+    for args in [
+        json!({"capture":1,"frames":3,"columns":0}),
+        json!({"capture":1,"frames":3,"columns":1,"skip":3}),
+        json!({"frames":0,"columns":1}),
+    ] {
+        assert!(hub.comic(serde_json::from_value(args)?).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "devtools-capture")]
+#[test]
+fn capture_queue_overload_is_explicit_and_recoverable() -> Result<()> {
+    let media = media::Media::default();
+    let mut stream = media.subscribe(media::QUEUE + 1, 0)?;
+    for _ in 0..=media::QUEUE {
+        media.present(|| Box::new(|| Ok(std::sync::Arc::default())));
+    }
+    for _ in 0..media::QUEUE {
+        stream.next_frame()?;
+    }
+    assert!(stream.next_frame().is_err());
+    drop(stream);
+    media.present(|| panic!("idle capture prepared a readback"));
+    assert!(media.subscribe(1, 0).is_ok());
+    Ok(())
+}
+
+#[cfg(feature = "devtools-video")]
+#[test]
+fn video_rejects_invalid_limits_before_arming() -> Result<()> {
+    let hub = Recorder::new(1).hub;
+    for (frames, fps, skip) in [
+        (0, 30, 1),
+        (601, 30, 1),
+        (1, 0, 0),
+        (1, 121, 0),
+        (1, 30, 121),
+    ] {
+        assert!(hub.video(video::Video { frames, fps, skip }).is_err());
+    }
+    assert!(
+        serde_json::from_value::<video::Video>(json!({"frames":1,"fps":30,"path":"invalid"}))
+            .is_err()
     );
     Ok(())
 }

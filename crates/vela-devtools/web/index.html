@@ -6,6 +6,7 @@
     <title>Vela · DevTools</title>
     <link rel="stylesheet" href="/style.css">
     <script defer src="/app.js"></script>
+    <script defer src="/media.js"></script>
   </head>
   <body>
     <header>
@@ -52,6 +53,7 @@
           </div>
           <div class="actions">
             <button id="camera" class="camera-link" title="Inspect the view camera">◉ camera</button>
+            <button id="record" hidden>Capture…</button>
             <button id="save" title="Download this capture as a PNG (no preview is loaded)">↓ PNG</button>
           </div>
         </div>
@@ -116,6 +118,24 @@
       <span id="notice" role="alert"></span>
       <span>Space play / pause · ← → scrub · . step · / find</span>
     </footer>
+    <dialog id="media">
+      <button id="dismiss">Close</button>
+      <h2>Capture frames</h2>
+      <form id="captureForm">
+        <label>Output <select id="format">
+          <option value="screenshot">Screenshot · PNG</option>
+          <option value="comic">Comic · PNG</option>
+          <option value="video" id="mp4">Video · MP4</option>
+        </select></label>
+        <label>Frames <input id="frames" type="number" min="1" required value="4"></label>
+        <label>Skip between frames <input id="skip" type="number" min="0" max="120" required value="2"></label>
+        <label>Columns <input id="columns" type="number" min="1" required value="2"></label>
+        <label>Playback FPS <input id="fps" type="number" min="1" max="120" required value="30"></label>
+        <p class="hint" id="captureHint"></p>
+        <button id="download" type="submit">Capture &amp; download</button>
+        <p role="status" id="captureStatus"></p>
+      </form>
+    </dialog>
     <dialog id="guide">
       <button id="close">Close</button>
       <h2>DevTools</h2>
@@ -131,7 +151,7 @@
         link selects the active view camera. Edits apply to the latest capture and pause the host.
       </p>
       <p>
-        The PNG button requests <code>/image/{capture}</code> only when you click it. No pixels are loaded
+        PNG takes a live screenshot or requests retained pixels when scrubbing. Capture opens comic and video options when enabled. No pixels are loaded
         automatically. Colors are linear RGB, rotations use XYZW quaternions, time is in milliseconds and
         camera depth is reverse-Z.
       </p>

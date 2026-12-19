@@ -318,6 +318,25 @@ impl Host {
                 }
             }
         }
+        #[cfg(feature = "devtools-capture")]
+        {
+            let media = &self.inspector.recorder.hub.media;
+            media.present(|| {
+                if buffer.len() > vela::devtools::media::MAX_PIXELS {
+                    return Box::new(|| anyhow::bail!("capture exceeds 9 megapixels"));
+                }
+                let pixels = buffer.to_vec();
+                Box::new(move || {
+                    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+                    for pixel in pixels {
+                        rgb.extend_from_slice(&pixel.to_be_bytes()[1..]);
+                    }
+                    let mut frame = Frame::default();
+                    frame.pixels(vela::devtools::Image::new(w as u32, h as u32, rgb)?);
+                    Ok(std::sync::Arc::new(frame))
+                })
+            });
+        }
         win.pre_present_notify();
         buffer.present().map_err(|e| anyhow::anyhow!("{e}"))?;
         self.count += 1;

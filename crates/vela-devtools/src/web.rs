@@ -357,6 +357,13 @@ pub fn route(hub: &crate::Hub, request: &HttpRequest) -> Reply {
     match (request.method.as_str(), request.target.as_str()) {
         ("GET", "/") => asset(INDEX_HTML, "text/html; charset=utf-8"),
         ("GET", "/style.css") => asset(STYLE_CSS, "text/css; charset=utf-8"),
+        ("GET", "/media.js") => {
+            #[cfg(feature = "capture")]
+            let script = include_str!("../web/media.js");
+            #[cfg(not(feature = "capture"))]
+            let script = "";
+            asset(script, "text/javascript; charset=utf-8")
+        }
         ("GET", "/app.js") => asset(APP_JS, "text/javascript; charset=utf-8"),
         #[cfg(feature = "devtools")]
         ("POST", "/mcp") => mcp_response(hub, request),
@@ -404,7 +411,7 @@ pub fn post_response(hub: &crate::Hub, request: &HttpRequest) -> Reply {
     };
     if tool.is_empty()
         || tool.len() > 64
-        || tool == "screenshot"
+        || (tool == "screenshot" && !cfg!(feature = "capture"))
         || !tool
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -420,9 +427,51 @@ pub fn post_response(hub: &crate::Hub, request: &HttpRequest) -> Reply {
     if !arguments.is_object() {
         return error(400);
     }
+    #[cfg(feature = "capture")]
+    match tool {
+        "screenshot" => {
+            if let Some(map) = arguments.as_object()
+                && let Err(e) = crate::mcp::validate_screenshot(map)
+            {
+                return error_message(400, &e.message);
+            }
+            return binary(
+                "image/png",
+                hub.screenshot(arguments.get("capture").and_then(crate::Value::as_u64))
+                    .map(|b| b.to_vec()),
+            );
+        }
+        "comic" => {
+            return binary(
+                "image/png",
+                serde_json::from_value(arguments)
+                    .map_err(Into::into)
+                    .and_then(|spec| hub.comic(spec))
+                    .map(|b| b.to_vec()),
+            );
+        }
+        #[cfg(feature = "video")]
+        "video" => {
+            return binary(
+                "video/mp4",
+                serde_json::from_value(arguments)
+                    .map_err(Into::into)
+                    .and_then(|spec| hub.video(spec)),
+            );
+        }
+        _ => {}
+    }
     match hub.query_json(tool, arguments) {
         Ok(text) => (200, "application/json", text.into_bytes()),
         Err(message) => error_message(400, &message.to_string()),
+    }
+}
+
+#[cfg(feature = "capture")]
+pub fn binary(mime: &'static str, result: anyhow::Result<Vec<u8>>) -> Reply {
+    match result {
+        Ok(bytes) => (200, mime, bytes),
+        Err(e) => error_message(400, &e.to_string()),
     }
 }
 

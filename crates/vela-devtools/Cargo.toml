@@ -13,6 +13,8 @@ test = false
 [features]
 default = []
 web = []
+capture = ["devtools"]
+video = ["capture"]
 devtools = ["web", "dep:base64"]
 
 [dependencies]

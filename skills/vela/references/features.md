@@ -8,6 +8,7 @@
 
 | Task | Dependency features (comma separated) |
 | --- | --- |
+| [Live PNG and comics](devtools.md#live-media), optional H.264 clips | `devtools-capture` (default); `devtools-video` adds FFmpeg pipe |
 | Offscreen HUD + editor, no window created | `devtools,ui-kit` (add `input` for Actions; `ui-charts` includes `ui-kit`) |
 | Custom wgpu passes with temporal post | `devtools,taa` |
 | Forward `gpu::Renderer` + RGBA8 `MaterialTable` | `devtools,pbr,texture-rgba8` |

@@ -703,6 +703,10 @@ impl InteractiveApp {
                 },
             );
         }
+        #[cfg(feature = "devtools-capture")]
+        self.dt_bridge
+            .inspector
+            .capture_surface(dev, queue, &frame_tex.texture);
         queue.present(frame_tex);
         if let Some(win) = &self.window {
             self.pacer.presented(win, false);
@@ -754,6 +758,10 @@ impl ApplicationHandler for InteractiveApp {
             event_loop.exit();
             return;
         };
+        #[cfg(feature = "devtools-capture")]
+        {
+            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
+        }
         config.format = format;
         config.present_mode = w::PresentMode::AutoNoVsync;
         surface.configure(&device, &config);

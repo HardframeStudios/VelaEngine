@@ -56,6 +56,7 @@ fn compile(
     let defines = [
         (cfg!(feature = "ssr"), "VELA_SSR"),
         (cfg!(feature = "aerial-perspective"), "VELA_AERIAL"),
+        (cfg!(feature = "sunset-clouds"), "VELA_SUNSET_CLOUDS"),
         (cfg!(feature = "mip-blur"), "VELA_MIP_BLUR"),
         (cfg!(feature = "ibl"), "VELA_IBL"),
         (cfg!(feature = "materials"), "VELA_MATERIALS"),

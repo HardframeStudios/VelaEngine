@@ -44,6 +44,7 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 pub const LIGHTING_SWITCHES: &[Switch] = &[
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
     ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
+    ("VELA_SUNSET_CLOUDS", cfg!(feature = "sunset-clouds"), None),
     ("VELA_SSR", cfg!(feature = "ssr"), None),
     (
         "VELA_LATE_HDR",

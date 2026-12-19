@@ -280,6 +280,37 @@ impl Default for HeightFogLayer {
     }
 }
 
+/// Directional sunset sky. Offset is in cloud cells, independent of the camera.
+/// Advance it with simulation time, not frame number, to freeze or replay wind.
+#[cfg(feature = "sunset-clouds")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunsetClouds {
+    pub offset: glam::Vec2,
+    /// Fractional cover, 0 for a cloudless sunset.
+    pub coverage: f32,
+}
+
+#[cfg(feature = "sunset-clouds")]
+impl SunsetClouds {
+    /// The last lane selects this sky model without changing the solar radius.
+    pub fn parameters(self) -> [f32; 4] {
+        // Bound the highest octave before conversion to signed lattice cells.
+        if self.offset.abs().max_element() <= 65536.0
+            && self.offset.is_finite()
+            && self.coverage.is_finite()
+        {
+            [
+                self.offset.x,
+                self.offset.y,
+                self.coverage.clamp(0., 1.),
+                1.,
+            ]
+        } else {
+            [0.; 4]
+        }
+    }
+}
+
 /// Composable analytic global fog configuration (Impl 1 & Impl 2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FogSettings {
@@ -303,6 +334,8 @@ pub struct FogSettings {
     /// Apparent solar radius in radians for the HDR sky and shaft penumbra.
     /// Zero keeps the plain background and point-sampled shadow rays.
     pub sun_angular_radius: f32,
+    #[cfg(feature = "sunset-clouds")]
+    pub sunset: Option<SunsetClouds>,
     /// Directional sun in-scattering multiplier using `phase`.
     pub sun_inscatter_intensity: f32,
     /// Start distance for directional sun in-scattering cone.
@@ -323,6 +356,8 @@ impl Default for FogSettings {
             sky_max_distance: 600.0,
             sky_fade_start: 0.0,
             sun_angular_radius: 0.0,
+            #[cfg(feature = "sunset-clouds")]
+            sunset: None,
             sun_inscatter_intensity: 0.85,
             sun_inscatter_start: 4.0,
             phase: PhaseModel::default(),

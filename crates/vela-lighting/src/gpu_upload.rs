@@ -175,6 +175,11 @@ impl LitRenderer {
         };
 
         let lit = LitFrameUniform {
+            #[cfg(feature = "sunset-clouds")]
+            sunset: s
+                .fog
+                .sunset
+                .map_or([0.; 4], crate::SunsetClouds::parameters),
             #[cfg(feature = "mip-blur")]
             mip_blur: s
                 .hdr

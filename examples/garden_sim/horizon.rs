@@ -28,14 +28,18 @@ pub fn atmosphere() -> FogSettings {
         curve: FogFalloffCurve::Aerial,
         start_distance: 4.,
         max_opacity: 0.84,
-        inscatter_color: Vec3::new(0.124, 0.157, 0.205),
+        inscatter_color: Vec3::new(0.179, 0.097, 0.153),
         sky_max_distance: super::world::HORIZON,
         sky_fade_start: super::world::HORIZON * 0.73,
-        sun_angular_radius: 0.021,
+        sun_angular_radius: super::world::SUN_RADIUS,
+        sunset: Some(vela::lighting::SunsetClouds {
+            offset: Vec2::new(4.3, 1.7),
+            coverage: 0.57,
+        }),
         sky_dissolve: 0.32,
-        sun_inscatter_intensity: 0.058,
+        sun_inscatter_intensity: 0.165,
         sun_inscatter_start: 15.,
-        phase: PhaseModel::HenyeyGreenstein { g: 0.56 },
+        phase: PhaseModel::HenyeyGreenstein { g: 0.78 },
         ..FogSettings::dual_layer_valley(0.0046, 1.4, 0.078, 12.)
     }
 }

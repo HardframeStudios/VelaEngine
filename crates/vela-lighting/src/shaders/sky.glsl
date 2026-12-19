@@ -1,3 +1,6 @@
+#ifdef VELA_SUNSET_CLOUDS
+#include "sunset.glsl"
+#endif
 // Angular separation via chord length retains precision at the solar limb.
 // Geometry occludes the disk before the atmosphere attenuates its radiance.
 vec3 sky_radiance(vec3 ray_dir) {
@@ -15,6 +18,11 @@ vec3 sky_radiance(vec3 ray_dir) {
         float projected = c2 * (1.0 - 0.25 * c2);
         float edge = max(min(0.1 * sin2, 1.0 - sin2), 1e-15);
         float disk = (c2 < 2.0) ? smoothstep(-edge, edge, sin2 - projected) : 0.0;
+#ifdef VELA_SUNSET_CLOUDS
+        if (frame.sunset.w > 0.0) {
+            return sunset_sky(ray_dir, frame.radiance.rgb * (disk / (3.14159265 * sin2)), frame.sunset);
+        }
+#endif
         // At grazing solar elevations, long paths through the atmosphere
         // tint the horizon while preserving the original color overhead.
         float dusk = 1.0 - smoothstep(0.0, 0.4, abs(frame.sun.y));

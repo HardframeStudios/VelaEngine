@@ -33,7 +33,7 @@ test = false
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
     "devtools", "input", "events", "navigation", "ui-charts",
-    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "taa", "optics", "example-sound", "pelagia",
+    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "example-sound", "pelagia",
 ]
 software = ["vela-lighting?/software"]
 audio = ["dep:vela-audio", "vela-audio/simd"]
@@ -167,6 +167,7 @@ clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
 aerial-perspective = ["hdr", "vela-lighting/aerial-perspective"]
 mip-blur = ["hdr", "vela-lighting/mip-blur"]
+sunset-clouds = ["hdr", "vela-lighting/sunset-clouds"]
 mesh-fade = []
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
@@ -255,7 +256,7 @@ required-features = ["desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "garden"
-required-features = ["lighting", "mesh-fade", "aerial-perspective", "mip-blur", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
+required-features = ["lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "desktop", "hud", "diagnostics", "devtools", "input", "ui"]
 
 [[example]]
 name = "terrain"

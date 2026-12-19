@@ -17,6 +17,32 @@ use vela::{
     software::{srgb, tonemap},
 };
 
+#[cfg(feature = "sunset-clouds")]
+#[test]
+fn sunset_clouds_preserve_the_horizon_and_filter_the_disk() {
+    use vela::{lighting::SunsetClouds, simd_volumetric::sunset};
+    for seeds in [[0, 1, 2, 3], [u32::MAX, 1 << 31, 1597334677, 3812015801]] {
+        assert_eq!(sunset::hash_x4(seeds), sunset::hash_scalar(seeds));
+    }
+    let mut deck = SunsetClouds {
+        offset: Vec2::new(4.3, 1.7),
+        coverage: 0.,
+    };
+    let sun = SunLight {
+        direction: Vec3::new(0., 0.4, -1.).normalize(),
+        ..Default::default()
+    };
+    let sample = |ray, deck: SunsetClouds| sunset::sky(sun, ray, 0.014, deck.parameters());
+    let disk = sample(sun.direction, deck);
+    let horizon = sample(Vec3::NEG_Z, deck);
+    assert!(horizon.x > horizon.y && horizon.y > horizon.z);
+    deck.coverage = 1.;
+    assert_eq!(sample(Vec3::NEG_Z, deck), horizon);
+    assert!(sample(sun.direction, deck).length() < disk.length() * 0.01);
+    deck.offset.x = f32::NAN;
+    assert_eq!(deck.parameters(), [0.; 4]);
+}
+
 #[cfg(feature = "mip-blur")]
 #[test]
 fn weighted_mips_reject_near_color_and_fold_odd_edges() {

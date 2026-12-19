@@ -27,6 +27,8 @@ use std::{hint::black_box, time::Instant};
 pub mod frame;
 #[cfg(feature = "mip-blur")]
 pub mod mip_blur;
+#[cfg(feature = "sunset-clouds")]
+pub mod sunset;
 
 /// Reusable scene extraction and linear radiance for [`Canvas::render_volumetric`].
 pub struct SoftwareVolumetricScratch {
@@ -201,6 +203,11 @@ pub fn resolve_volumetric_hdr(
     }
     #[cfg(feature = "aerial-perspective")]
     let aerial = shared_fog && eff_fog.curve == crate::lighting::FogFalloffCurve::Aerial;
+    #[cfg(feature = "sunset-clouds")]
+    let deck = eff_fog
+        .sunset
+        .map(crate::lighting::SunsetClouds::parameters)
+        .filter(|p| p[3] > 0. && eff_fog.sun_angular_radius > 0.);
     let sky_distance = eff_fog.sky_max_distance.max(1.0);
     let sky_fade = eff_fog.sky_fade_start > 0.0 && sky_distance > eff_fog.sky_fade_start;
     #[cfg(feature = "hdr")]
@@ -453,12 +460,14 @@ pub fn resolve_volumetric_hdr(
                             base = Vec3::splat(luma).lerp(base, acc_t);
                         }
                         if is_sky || fade[k] > 0.0 {
-                            let sky = frame::sky_radiance(
-                                frame.clear_color,
-                                sun,
-                                rd,
-                                eff_fog.sun_angular_radius,
-                            );
+                            let radius = eff_fog.sun_angular_radius;
+                            let background =
+                                || frame::sky_radiance(frame.clear_color, sun, rd, radius);
+                            #[cfg(feature = "sunset-clouds")]
+                            let sky =
+                                deck.map_or_else(background, |p| sunset::sky(sun, rd, radius, p));
+                            #[cfg(not(feature = "sunset-clouds"))]
+                            let sky = background();
                             if is_sky {
                                 base += sky - frame.clear_color;
                             } else {

@@ -1,7 +1,7 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
-//! Start above the canopy with `--altitude 24` to see the forest LODs.
+//! Start at the sunset overlook, or pass `--altitude 0` to start on the trail.
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;
@@ -128,7 +128,7 @@ impl Default for Options {
             frozen: false,
             sun_move: false,
             camera_move: false,
-            altitude: 0.,
+            altitude: 36.,
             frames: None,
             output: None,
             json: None,
@@ -272,6 +272,7 @@ pub struct GardenDemo {
     pub detailed_hud: bool,
     pub overlay: hud::Overlay,
     pub keys: [bool; 10],
+    pub hovering: bool,
     pub altitude: f32,
     pub destination: Option<Vec3>,
     pub last: Option<Instant>,
@@ -391,6 +392,7 @@ impl GardenDemo {
             detailed_hud: false,
             overlay: hud::Overlay::default(),
             keys: [false; 10],
+            hovering: altitude > 0.,
             altitude,
             destination: None,
             last: None,
@@ -545,9 +547,15 @@ impl GardenDemo {
             self.pitch = world::flight_pitch(self.altitude) + 0.15 * (t * 1.1).sin();
         } else if !self.opts.headless {
             let speed = seconds * (5. + k[9] * 12.);
-            self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
             if self.keys[..5].contains(&true) {
                 self.destination = None;
+                self.hovering = false;
+            }
+            if self.destination.is_some() {
+                self.hovering = false;
+            }
+            if !self.hovering {
+                self.altitude = (self.altitude + seconds * (k[4] * 14. - 7.)).clamp(0., 36.);
             }
             if let Some(target) = self.destination {
                 let mut delta = target - self.cam_pos;
@@ -574,6 +582,9 @@ impl GardenDemo {
         if dt > 0.0 {
             self.time.tick += 1;
             step_world(&mut self.world, dt, self.opts.sun_move);
+            if let Some(clouds) = &mut self.settings.fog.sunset {
+                clouds.offset += Vec2::new(0.012, -0.003) * dt;
+            }
         }
         self.update_camera()?;
         // The shaft pass integrates homogeneous mist. Above the canopy the

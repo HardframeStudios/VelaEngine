@@ -53,6 +53,9 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
 #ifdef VELA_MIP_BLUR
     vec4 mip_blur;      // start distance, inverse span, maximum level, opaque bypass
 #endif
+#ifdef VELA_SUNSET_CLOUDS
+    vec4 sunset;        // wind offset.xy, coverage, enabled
+#endif
 #ifdef VELA_SSR
     vec4 ssr;       // distance, thickness, roughness cutoff, strength
     vec4 ssr_range; // near, far, steps, unused

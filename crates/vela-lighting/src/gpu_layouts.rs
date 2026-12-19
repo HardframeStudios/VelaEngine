@@ -171,6 +171,8 @@ pub struct LitFrameUniform {
     pub environment: [f32; 4],
     #[cfg(feature = "mip-blur")]
     pub mip_blur: [f32; 4],
+    #[cfg(feature = "sunset-clouds")]
+    pub sunset: [f32; 4],
     #[cfg(feature = "ssr")]
     pub ssr: [f32; 4],
     #[cfg(feature = "ssr")]
@@ -178,7 +180,6 @@ pub struct LitFrameUniform {
     #[cfg(feature = "transmission-shadows")]
     pub shadows: crate::gpu::OpticalShadows,
 }
-
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShadowViewUniform {

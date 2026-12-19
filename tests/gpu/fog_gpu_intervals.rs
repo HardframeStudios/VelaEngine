@@ -12,6 +12,60 @@ use vela::{
     prelude::*,
 };
 
+#[cfg(all(feature = "sunset-clouds", feature = "software"))]
+#[test]
+fn sunset_direction_and_wind_match_software() -> Result<()> {
+    use vela::{
+        lighting::{SunsetClouds, sun_from_light},
+        simd_volumetric::sunset,
+        software::{srgb, tonemap},
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(90., 0.1, 100.))
+        .id();
+    scene
+        .add("sun")
+        .at(0., 0.06, -1.)
+        .with(DirectionalLight::new(Vec3::ONE, 1.));
+    scene.update_world();
+    let sun = sun_from_light(vela::view::Light::from_scene(&scene), 0.014);
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 512);
+    pipe.settings.stages = STAGE_HDR | STAGE_HEIGHT_FOG;
+    pipe.settings.fog.sun_angular_radius = 0.014;
+    for offset in [Vec2::new(4.3, 1.7), Vec2::new(-0.25, 2.)] {
+        let deck = SunsetClouds {
+            offset,
+            coverage: 0.57,
+        };
+        pipe.settings.fog.sunset = Some(deck);
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let pixels = support::read_pixels(&device, &queue, &target)?;
+        for (x, y) in [(17, 2), (32, 10), (45, 14), (8, 27), (22, 32)] {
+            let ray = Vec3::new(x as f32 - 31.5, 31.5 - y as f32, -32.).normalize();
+            let expected = srgb(tonemap(sunset::sky(sun, ray, 0.014, deck.parameters())));
+            let i = 4 * (y * 64 + x);
+            let actual = &pixels[i..i + 3];
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, b)| a.abs_diff(b) <= 3),
+                "sky ({x}, {y}): {actual:?} vs {expected:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "mip-blur")]
 #[test]
 fn far_mips_soften_emissive_edges_without_near_color_leaks() -> Result<()> {

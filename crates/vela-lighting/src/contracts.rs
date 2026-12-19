@@ -95,6 +95,7 @@ pub fn forward_lit_contract() -> ShaderContract {
             Some(
                 960 + 32 * u64::from(cfg!(feature = "ssr"))
                     + 16 * u64::from(cfg!(feature = "mip-blur"))
+                    + 16 * u64::from(cfg!(feature = "sunset-clouds"))
                     + 1040 * u64::from(cfg!(feature = "transmission-shadows")),
             ),
         )

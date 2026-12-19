@@ -114,15 +114,15 @@ pub fn place_sun(scene: &mut Scene, sun_object: Object, sun: &SunLight) {
 }
 
 pub fn sun_from_angles(azimuth: f32, elevation: f32) -> SunLight {
-    let el = elevation.clamp(0.12, 1.42);
+    let el = elevation.clamp(0.015, 1.42);
     let (se, ce) = el.sin_cos();
     let (sa, ca) = azimuth.sin_cos();
     SunLight {
         direction: Vec3::new(ce * ca, se, ce * sa).normalize(),
-        radiance: Vec3::new(10.2, 5.25, 1.87),
-        sky: Vec3::new(0.204, 0.267, 0.338),
-        ground: Vec3::new(0.097, 0.072, 0.048),
-        source_radius: 0.021,
+        radiance: Vec3::new(9.3, 3.35, 1.12),
+        sky: Vec3::new(0.246, 0.188, 0.33),
+        ground: Vec3::new(0.113, 0.065, 0.058),
+        source_radius: SUN_RADIUS,
     }
 }
 
@@ -130,12 +130,13 @@ pub const SIZE: f32 = 12.;
 pub const SIDE: i32 = 14;
 pub const START: Vec3 = Vec3::new(0., 1.46, 0.);
 pub const START_PITCH: f32 = -0.024;
-pub const SUN_AZIMUTH: f32 = -1.277;
-pub const SUN_ELEVATION: f32 = 0.156;
+pub const SUN_AZIMUTH: f32 = -1.51;
+pub const SUN_ELEVATION: f32 = 0.062;
+pub const SUN_RADIUS: f32 = 0.014;
 pub const SHAFT_INTENSITY: f32 = 0.47;
 /// Keep the low sun in frame during the recorded flight over the canopy.
 pub fn flight_pitch(altitude: f32) -> f32 {
-    START_PITCH - altitude * 0.0058
+    START_PITCH + altitude * 0.0016
 }
 /// The outermost tile row can wrap only beyond the end of the sky fade.
 pub const HORIZON: f32 = horizon::RADIUS as f32 * horizon::TILE;
@@ -209,14 +210,14 @@ impl Plant {
         if self.sway > 0. {
             // A strip of younger growth lets low light reach the path. World
             // coordinates keep its irregular margins fixed across plot swaps.
-            let across = p.x + 0.30 * p.z;
+            let across = p.x + p.z * (SUN_AZIMUTH + PI * 0.5).tan();
             let bank = horizon::noise(p.x * 0.22, p.z * 0.13);
-            let edge = (across.abs() + 2.9 * bank - 4.12).clamp(0., 3.) / 3.;
-            let reach = ((p.z + 94.) / 22.).clamp(0., 1.) * ((-p.z - 1.) / 6.).clamp(0., 1.);
+            let edge = ((across.abs() + 2.9 * bank - 5.) / 3.).clamp(0., 1.);
+            let reach = ((p.z + 182.) / 52.).clamp(0., 1.) * (-p.z / 4.).clamp(0., 1.);
             // As the sunbeam climbs above the forest floor, allow taller
             // trees beneath it instead of cutting a straight corridor.
-            let clearance = ((-p.z - 18.) * 0.005).clamp(0., 0.32);
-            scale *= 1. - (1. - edge) * reach * (0.807 + 0.16 * bank - clearance);
+            let clearance = ((-p.z - 12.) * 0.002).clamp(0., 0.32);
+            scale *= 1. - (1. - edge) * reach * (0.93 + 0.058 * bank - clearance);
         } else if self.name == "herbs" {
             let wet = horizon::noise(p.x * 0.54, p.z * 0.54);
             scale.y *= 0.51 + wet * 0.94;

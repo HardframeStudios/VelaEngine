@@ -13,6 +13,7 @@
 | Forward `gpu::Renderer` + RGBA8 `MaterialTable` | `devtools,pbr,texture-rgba8` |
 | Sun, shadows, clustered lamps, scalar meshes | `devtools,lighting` |
 | Analytic aerial perspective, no volume compute passes | `devtools,aerial-perspective` (add `mip-blur` for distance filtering) |
+| Directional sunset and wind-driven clouds in the HDR sky | `devtools,sunset-clouds` (no volume compute passes or cloud assets) |
 | Layer handoff for streamed mesh LODs | `mesh-fade` (GPU coverage with nonzero `RenderList::lod_fade`) |
 | Same, textured `LightingPipeline` + sky probe + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
 | Also DAG UVs, sorted Blend and temporal AA | `devtools,lighting,showcase,taa` |

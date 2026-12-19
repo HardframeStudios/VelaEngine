@@ -6,6 +6,20 @@ Start from the [lit box](lighting.md). Use defaults or `devtools,lighting,taa`; 
 
 Without volumetrics, legacy `settings.fog_density > 0` mixes shaded RGB toward the lighting sky color with transmittance `exp(−(distance × density)²)`. It has no sharp near boundary or independent fog tint. For near/far and color start with `FogSettings::stalker_aerial_haze(near, far, color)` and enable the height stage; verify distances rather than assuming linear fog.
 
+## Sunset above the canopy
+
+`sunset-clouds` enables an optional world-direction sky in the existing HDR resolve and `Canvas::render_volumetric`. Enable `STAGE_HEIGHT_FOG` even with zero density. Aim the directional light just above the horizon; set its color and the hemisphere ambient separately from the visible sky.
+
+```rust
+pipe.settings.set_stage(vela::lighting::STAGE_HEIGHT_FOG, true);
+pipe.settings.fog.sun_angular_radius = 0.014;
+pipe.settings.fog.sunset = Some(vela::lighting::SunsetClouds {
+    offset: Vec2::new(4.3, 1.7), coverage: 0.57,
+});
+```
+
+Advance `offset` in cloud cells per simulated second. Coverage 0 keeps a clear sunset; `None` restores the original sky. Radius 0 bypasses both. The deck projects `ray.xz * 2.05 / (max(ray.y, 0) + 0.14)` before wind. A shorter density probe toward the sun lights the edges. This is a distant sky, not a fly-through volume or cloud shadow map. Fog attenuates sky and fading geometry together. Garden starts hovering at 36 m; move to descend, hold Space to climb, P to pause wind, or launch with `--altitude 0` for the trail.
+
 ## Start with visible haze
 
 Configure once. First draw with just the height block. Use a near and a distant object; a 300 m visibility range is subtle inside a 3 m room.

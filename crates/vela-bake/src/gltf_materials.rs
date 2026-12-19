@@ -193,7 +193,8 @@ pub fn flip_green(bytes: &mut [u8]) {
     let bytes = {
         use std::arch::aarch64::*;
         let (blocks, tail) = bytes.as_chunks_mut::<16>();
-        let mask = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 255, 0, 0])));
+        // SAFETY: this block is compiled only for targets with NEON enabled.
+        let mask = unsafe { vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 255, 0, 0]))) };
         for block in blocks {
             // SAFETY: NEON is enabled; each exclusive block spans exactly one
             // unaligned 16-byte load and store. No access touches the tail.

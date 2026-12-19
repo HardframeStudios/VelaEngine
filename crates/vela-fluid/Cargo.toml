@@ -1,0 +1,16 @@
+[package]
+name = "vela-fluid"
+version.workspace = true
+edition.workspace = true
+description = "Real-time fluid simulation for Vela"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+test = false
+
+[dependencies]
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

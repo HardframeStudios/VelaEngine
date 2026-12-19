@@ -1,6 +1,6 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui"]
+members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-water"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -57,7 +57,15 @@ example-sound = ["audio-voices", "audio-output"]
 audio-demo = ["devtools", "ui", "input", "audio-room", "audio-output", "audio-hrtf", "audio-stream", "audio-scene", "audio-reverb"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
 animation-blending = ["animation", "vela-animation/blending"]
-gpu-particles = ["gpu", "dep:vela-particles"]
+particles = ["dep:vela-particles", "vela-particles/cpu"]
+aetherloom = ["particles", "vela-particles/aetherloom"]
+gpu-particles = ["gpu", "dep:vela-particles", "vela-particles/gpu"]
+particle-sprites = ["particles", "gpu"]
+fluid = ["dep:vela-fluid"]
+water = ["dep:vela-water"]
+ripples = ["water", "vela-water/ripples"]
+gpu-water = ["water", "gpu"]
+pelagia = ["devtools", "gpu-water", "ripples", "fluid", "aetherloom", "particle-sprites"]
 animation-demo = ["advanced-lighting", "texture-rgba8", "csm", "animation-state", "root-motion", "gpu-skinning", "morph-targets", "character", "gpu-particles", "taa", "motion-vectors", "devtools"]
 animation-state = ["animation-blending", "vela-animation/state-machine"]
 root-motion = ["animation-blending", "vela-animation/root-motion"]
@@ -162,7 +170,9 @@ vela-time = { path = "crates/vela-time", version = "0.1.0", default-features = f
 vela-audio = { path = "crates/vela-audio", version = "0.1.0", optional = true, default-features = false }
 vela-navigation = { path = "crates/vela-navigation", version = "0.1.0", optional = true }
 vela-ui = { path = "crates/vela-ui", version = "0.1.0", optional = true }
-vela-particles = { path = "crates/vela-particles", version = "0.1.0", optional = true }
+vela-particles = { path = "crates/vela-particles", version = "0.1.0", optional = true, default-features = false }
+vela-water = { path = "crates/vela-water", version = "0.1.0", optional = true }
+vela-fluid = { path = "crates/vela-fluid", version = "0.1.0", optional = true }
 vela-physics = { path = "crates/vela-physics", version = "0.1.0", optional = true, default-features = false }
 vela-optics = { path = "crates/vela-optics", version = "0.1.0", optional = true }
 vela-animation = { path = "crates/vela-animation", version = "0.1.0", optional = true, default-features = false }
@@ -206,6 +216,10 @@ required-features = ["devtools", "ui-charts", "input"]
 [[example]]
 name = "gameplay"
 required-features = ["devtools", "gameplay"]
+
+[[example]]
+name = "pelagia"
+required-features = ["devtools", "pelagia"]
 
 [[example]]
 name = "swarm"

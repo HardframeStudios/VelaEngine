@@ -658,6 +658,28 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
+    if let Some(r) = root.get("pelagia") {
+        let (width, height) = resolution(r);
+        let _ = writeln!(
+            out,
+            "\n## Pelagia — {} ({width}x{height})\n\n{} frames, {} live particles at end. One fixed tick per frame, including GPU completion for full frames.\n\n| Workload | Mean (ms) | p95 (ms) |\n| --- | ---: | ---: |",
+            r["mode"].as_str().unwrap_or("basin"),
+            r["frames"],
+            r["particles"]
+        );
+        for (label, key) in [
+            ("Wave stencil", "waves_ms"),
+            ("Coupled simulation", "simulation_ms"),
+            ("Full frame", "frame_ms"),
+        ] {
+            let _ = writeln!(
+                out,
+                "| {label} | {} | {} |",
+                opt_f(r[key].get("mean"), 4),
+                opt_f(r[key].get("p95"), 4)
+            );
+        }
+    }
     if let Some(r) = root.get("swarm") {
         let (width, height) = resolution(r);
         let _ = writeln!(

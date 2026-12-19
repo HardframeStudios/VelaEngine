@@ -9,6 +9,9 @@ use std::ops::Range;
 #[cfg(feature = "pipeline-cache")]
 pub use vela_shader::cache::PipelineLibrary;
 pub use wgpu;
+#[cfg(any(feature = "gpu-water", feature = "particle-sprites"))]
+#[path = "gpu_effects.rs"]
+pub mod effects;
 #[cfg(feature = "gpu-skinning")]
 #[path = "gpu_skinning.rs"]
 pub mod skinning;

@@ -76,7 +76,9 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 5] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 7] = [
+    ("water", cfg!(feature = "gpu-water")),
+    ("sprites", cfg!(feature = "particle-sprites")),
     ("photons", cfg!(feature = "caustics")),
     ("scene_textured", cfg!(feature = "textures")),
     ("scene_pbr", cfg!(feature = "pbr")),

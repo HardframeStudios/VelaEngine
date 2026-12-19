@@ -1,0 +1,300 @@
+//! Single-pass reverse-Z effects. Upload once before submitting a draw; no
+//! readback or per-particle draw calls. Both paths accept linear HDR targets.
+use crate::view::RenderList;
+use wgpu as w;
+
+pub struct Stream {
+    pub pipeline: w::RenderPipeline,
+    pub group: w::BindGroup,
+    pub uniform: w::Buffer,
+    pub data: w::Buffer,
+}
+impl Stream {
+    pub fn new(
+        device: &w::Device,
+        format: w::TextureFormat,
+        source: &'static str,
+        uniform_size: u64,
+        bytes: u64,
+        blend: Option<w::BlendState>,
+    ) -> Option<Self> {
+        if bytes == 0
+            || bytes
+                > device
+                    .limits()
+                    .max_storage_buffer_binding_size
+                    .min(device.limits().max_buffer_size)
+        {
+            return None;
+        }
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("effect"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: Some("effect"),
+            layout: None,
+            vertex: w::VertexState {
+                module: &module,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(w::FragmentState {
+                module: &module,
+                entry_point: Some("fragment"),
+                targets: &[Some(w::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: w::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(w::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(blend.is_none()),
+                depth_compare: Some(w::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            cache: vela_shader::pipeline_cache!(device),
+            multiview_mask: None,
+        });
+        let make = |size, usage| {
+            device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size,
+                usage: usage | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let uniform = make(uniform_size, w::BufferUsages::UNIFORM);
+        let data = make(bytes, w::BufferUsages::STORAGE);
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: data.as_entire_binding(),
+                },
+            ],
+        });
+        Some(Self {
+            pipeline,
+            group,
+            uniform,
+            data,
+        })
+    }
+    pub fn bind(&self, pass: &mut w::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+    }
+}
+
+#[cfg(feature = "particle-sprites")]
+pub struct Sprites {
+    pub stream: Stream,
+    pub instances: Vec<[[f32; 4]; 3]>,
+}
+#[cfg(feature = "particle-sprites")]
+impl Sprites {
+    pub fn new(device: &w::Device, format: w::TextureFormat, capacity: u32) -> Option<Self> {
+        let blend = w::BlendState {
+            color: w::BlendComponent {
+                src_factor: w::BlendFactor::One,
+                dst_factor: w::BlendFactor::One,
+                operation: w::BlendOperation::Add,
+            },
+            alpha: w::BlendComponent {
+                src_factor: w::BlendFactor::Zero,
+                dst_factor: w::BlendFactor::One,
+                operation: w::BlendOperation::Add,
+            },
+        };
+        let stream = Stream::new(
+            device,
+            format,
+            include_str!(concat!(env!("OUT_DIR"), "/sprites.wgsl")),
+            80,
+            u64::from(capacity) * 48,
+            Some(blend),
+        )?;
+        Some(Self {
+            stream,
+            instances: Vec::with_capacity(capacity as usize),
+        })
+    }
+    /// Clear `instances` once per frame; append as many styled pools as fit.
+    pub fn append(
+        &mut self,
+        rows: &[crate::particles::Particle],
+        style: crate::particles::Style,
+    ) -> usize {
+        let n = rows
+            .len()
+            .min(((self.stream.data.size() / 48) as usize).saturating_sub(self.instances.len()));
+        self.instances.extend(rows[..n].iter().map(|p| {
+            let (color, radius) = style.sample(p.phase());
+            [
+                p.position.extend(radius).to_array(),
+                p.velocity.extend(style.shutter).to_array(),
+                color.to_array(),
+            ]
+        }));
+        n
+    }
+    pub fn upload(&self, queue: &w::Queue, view: &RenderList) {
+        let [a, b, c, d] = view.view_projection().to_cols_array_2d();
+        let p = view.projection_matrix();
+        let frame = [a, b, c, d, [p.x_axis.x, p.y_axis.y, 0., 0.]];
+        queue.write_buffer(&self.stream.uniform, 0, bytemuck::cast_slice(&frame));
+        queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&self.instances));
+    }
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
+        self.stream.bind(pass);
+        pass.draw(0..6, 0..self.instances.len() as u32);
+    }
+}
+
+#[cfg(feature = "gpu-water")]
+pub struct WaterPatch {
+    pub stream: Stream,
+    pub indices: w::Buffer,
+    pub top_indices: u32,
+    pub size: [u32; 2],
+    pub origin: glam::Vec2,
+    pub spacing: f32,
+    /// Row-major [vertical displacement, vertical speed, dye, foam].
+    pub cells: Vec<[f32; 4]>,
+    pub sun: glam::Vec3,
+    pub grid: f32,
+    pub sides: bool,
+}
+#[cfg(feature = "gpu-water")]
+impl WaterPatch {
+    pub fn new(
+        device: &w::Device,
+        format: w::TextureFormat,
+        [width, height]: [u32; 2],
+        spacing: f32,
+    ) -> Option<Self> {
+        use w::util::DeviceExt;
+        let n = width.checked_mul(height)?;
+        if width.min(height) < 2 || !spacing.is_finite() || spacing <= 0. {
+            return None;
+        }
+        let count = 6 * (u64::from(width + 1) * u64::from(height + 1) - 4);
+        if count > u64::from(u32::MAX) || count * 4 > device.limits().max_buffer_size {
+            return None;
+        }
+        let stream = Stream::new(
+            device,
+            format,
+            include_str!(concat!(env!("OUT_DIR"), "/water.wgsl")),
+            416,
+            u64::from(n) * 16,
+            None,
+        )?;
+        let mut ids = Vec::with_capacity(count as usize);
+        for y in 0..height - 1 {
+            for x in 0..width - 1 {
+                let i = y * width + x;
+                ids.extend_from_slice(&[i, i + width, i + 1, i + 1, i + width, i + width + 1]);
+            }
+        }
+        let top_indices = ids.len() as u32;
+        let mut skirt =
+            |a, b| ids.extend_from_slice(&[a + n, b + n, a + 2 * n, b + n, b + 2 * n, a + 2 * n]);
+        for x in 0..width - 1 {
+            skirt(x, x + 1);
+            skirt(n - width + x, n - width + x + 1);
+        }
+        for i in (0..n - width).step_by(width as usize) {
+            skirt(i, i + width);
+            skirt(i + width - 1, i + 2 * width - 1);
+        }
+        let indices = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("water patch"),
+            contents: bytemuck::cast_slice(&ids),
+            usage: w::BufferUsages::INDEX,
+        });
+        Some(Self {
+            stream,
+            indices,
+            top_indices,
+            size: [width, height],
+            origin: glam::Vec2::ZERO,
+            spacing,
+            cells: vec![[0.; 4]; n as usize],
+            sun: glam::Vec3::new(-0.68, 0.46, -0.58).normalize(),
+            grid: 0.,
+            sides: false,
+        })
+    }
+    /// Set `dynamic` to false for purely analytic waves or a static cell map.
+    pub fn upload(
+        &self,
+        queue: &w::Queue,
+        view: &RenderList,
+        water: &crate::water::Water,
+        time: f32,
+        dynamic: bool,
+    ) {
+        let mut frame = [[0.; 4]; 26];
+        frame[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
+        frame[4] = view
+            .parallel()
+            .unwrap_or_else(|| view.eye())
+            .extend(time)
+            .to_array();
+        frame[5] = [self.origin.x, self.origin.y, self.spacing, water.level];
+        frame[6] = [
+            self.size[0] as f32,
+            self.size[1] as f32,
+            water.depth,
+            water.waves.len().min(8) as f32,
+        ];
+        frame[7] = water.scatter.extend(water.roughness).to_array();
+        frame[8] = water.absorption.extend(self.grid).to_array();
+        frame[9] = self
+            .sun
+            .extend(f32::from(view.parallel().is_some()))
+            .to_array();
+        for (pair, w) in frame[10..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&water.waves)
+        {
+            pair[0] = [w.direction.x, w.direction.y, w.k, w.amplitude];
+            pair[1] = [
+                w.horizontal,
+                w.phase - time * (w.omega + w.k * w.direction.dot(water.current)),
+                0.,
+                0.,
+            ];
+        }
+        queue.write_buffer(&self.stream.uniform, 0, bytemuck::cast_slice(&frame));
+        if dynamic {
+            queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&self.cells));
+        }
+    }
+    pub fn draw(&self, pass: &mut w::RenderPass<'_>) {
+        self.stream.bind(pass);
+        pass.set_index_buffer(self.indices.slice(..), w::IndexFormat::Uint32);
+        let count = if self.sides {
+            (self.indices.size() / 4) as u32
+        } else {
+            self.top_indices
+        };
+        pass.draw_indexed(0..count, 0, 0..1);
+    }
+}

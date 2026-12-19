@@ -16,14 +16,20 @@ pub mod input;
 pub mod prefab;
 #[cfg(feature = "animation")]
 pub use vela_animation as animation;
+#[cfg(feature = "fluid")]
+pub use vela_fluid as fluid;
 #[cfg(feature = "navigation")]
 pub use vela_navigation as navigation;
 #[cfg(feature = "transmission")]
 pub use vela_optics as optics;
-#[cfg(feature = "gpu-particles")]
+#[cfg(any(feature = "particles", feature = "gpu-particles"))]
 pub use vela_particles as particles;
+#[cfg(feature = "aetherloom")]
+pub use vela_particles::aetherloom;
 #[cfg(feature = "ui")]
 pub use vela_ui as ui;
+#[cfg(feature = "water")]
+pub use vela_water as water;
 #[cfg(feature = "collision")]
 pub mod collision;
 #[cfg(feature = "collision")]

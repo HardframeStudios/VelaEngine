@@ -195,10 +195,32 @@ pub fn deformation_contract() -> ShaderContract {
     contract
 }
 
+#[cfg(feature = "gpu-water")]
+pub fn water_contract() -> ShaderContract {
+    ShaderContract::new("water")
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(416))
+        .storage_ro(0, 1, "cells", StageMask::VERTEX, Some(16))
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+}
+
+#[cfg(feature = "particle-sprites")]
+pub fn sprites_contract() -> ShaderContract {
+    ShaderContract::new("sprites")
+        .uniform(0, 0, "frame", StageMask::VERTEX, Some(80))
+        .storage_ro(0, 1, "sprites", StageMask::VERTEX, Some(48))
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
         scene_contract(),
+        #[cfg(feature = "gpu-water")]
+        water_contract(),
+        #[cfg(feature = "particle-sprites")]
+        sprites_contract(),
         #[cfg(feature = "textures")]
         scene_textured_contract(),
         #[cfg(feature = "pbr")]

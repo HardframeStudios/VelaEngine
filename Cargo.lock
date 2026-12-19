@@ -2556,6 +2556,7 @@ dependencies = [
  "vela-animation",
  "vela-audio",
  "vela-devtools",
+ "vela-fluid",
  "vela-lighting",
  "vela-navigation",
  "vela-optics",
@@ -2566,8 +2567,16 @@ dependencies = [
  "vela-texture",
  "vela-time",
  "vela-ui",
+ "vela-water",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "vela-fluid"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]
@@ -2611,6 +2620,7 @@ name = "vela-particles"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "vela-shader",
  "wgpu",
 ]
@@ -2657,6 +2667,13 @@ version = "0.1.0"
 [[package]]
 name = "vela-ui"
 version = "0.1.0"
+
+[[package]]
+name = "vela-water"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
 
 [[package]]
 name = "version_check"

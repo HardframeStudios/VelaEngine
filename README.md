@@ -14,6 +14,13 @@ cargo install vela-bake      # offline asset baker
 `crates.io` `vela` is an unrelated crate. Keep `devtools` enabled. For a trimmed build:
 `cargo add vela-engine --no-default-features --features devtools,lighting,advanced-lighting,texture-rgba8,ibl,post`.
 
+## Skill
+
+```sh
+npx skills add HardframeStudios/VelaEngine --skill vela -y       # project
+npx skills add HardframeStudios/VelaEngine --skill vela -g -y    # global
+```
+
 ## Bake
 
 ```sh

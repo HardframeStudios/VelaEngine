@@ -154,7 +154,7 @@ impl Renderer {
     }
 }
 
-pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: f32) {
+pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: Option<f32>) {
     let (w, b) = (width as f32, height as f32);
     let s = (w / 1500.).min(b / 850.).clamp(0.62, 2.5);
     let cyan = [84, 235, 232, 255];
@@ -182,7 +182,10 @@ pub fn telemetry(h: &mut Hud, tank: &Tank, [width, height]: [u32; 2], fps: f32) 
         [x, m + 53. * s],
         1.5 * s,
         amber,
-        &format!("{:03} FPS   {:4.2} MS", fps.round() as u32, tank.sim_ms),
+        &match fps {
+            Some(fps) => format!("{:03} FPS   {:4.2} MS", fps.round() as u32, tank.sim_ms),
+            None => format!("FIXED   {:4.2} MS", tank.sim_ms),
+        },
     );
     h.text(
         [m, b - m - 80. * s],

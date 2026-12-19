@@ -132,6 +132,12 @@ impl Water {
         }
         w
     }
+    /// Conservative world Y bound for broad-phase collision rejection.
+    pub fn crest(&self) -> f32 {
+        self.waves
+            .iter()
+            .fold(self.level, |y, w| y + w.amplitude.abs())
+    }
     pub fn transmittance(&self, distance: f32) -> Vec3 {
         (-self.absorption * distance.max(0.)).exp()
     }

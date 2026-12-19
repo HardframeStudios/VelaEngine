@@ -8,6 +8,10 @@ pub trait Fields {
     fn velocity(&self, _point: Vec3) -> Vec3 {
         Vec3::ZERO
     }
+    /// Upper bound on all surface heights for this tick. Queried once.
+    fn ceiling(&self) -> f32 {
+        f32::INFINITY
+    }
     fn surface(&self, _xz: Vec2) -> Option<Contact> {
         None
     }
@@ -85,6 +89,9 @@ pub struct Route {
     pub count: usize,
     pub inherit_velocity: f32,
 }
+/// Initialize only the newly allocated rows, before update modules run.
+pub type Initializer = fn(&mut [Particle], &dyn Fields);
+
 #[derive(Debug)]
 pub struct Emitter {
     pub pool: Pool,
@@ -95,7 +102,7 @@ pub struct Emitter {
     pub acceleration: Vec3,
     pub drag: f32,
     pub collision: Collision,
-    pub spawn: Vec<Module>,
+    pub spawn: Vec<Initializer>,
     pub update: Vec<Module>,
 }
 impl Emitter {
@@ -117,15 +124,17 @@ impl Emitter {
         self.update.push(module);
         self
     }
-    pub fn on_spawn(mut self, module: Module) -> Self {
+    pub fn on_spawn(mut self, module: Initializer) -> Self {
         self.spawn.push(module);
         self
     }
     pub fn burst(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
         let first = self.pool.live.len();
         let n = self.pool.burst(source, count);
-        for module in &self.spawn {
-            module.apply(&mut self.pool.live[first..], 0., fields);
+        if n != 0 {
+            for init in &self.spawn {
+                init(&mut self.pool.live[first..], fields);
+            }
         }
         n
     }
@@ -173,6 +182,7 @@ impl Aetherloom {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
+        let ceiling = fields.ceiling();
         for (emitter, e) in self.emitters.iter_mut().enumerate() {
             let births = e.fraction + f64::from(e.rate.max(0.)) * f64::from(dt);
             e.fraction = births.fract();
@@ -196,6 +206,7 @@ impl Aetherloom {
             };
             e.pool.live.retain_mut(|p| {
                 if !matches!(e.collision, Collision::Ignore)
+                    && p.position.y <= ceiling
                     && let Some(contact) = fields.surface(Vec2::new(p.position.x, p.position.z))
                     && p.position.y <= contact.height
                 {

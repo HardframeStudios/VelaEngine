@@ -265,7 +265,7 @@ impl Chamber {
                 &mut self.renderer.hud,
                 tank,
                 [size.width, size.height],
-                self.fps,
+                (!self.opts.headless).then_some(self.fps),
             );
         }
         self.renderer.draw(target, &self.list, tank);

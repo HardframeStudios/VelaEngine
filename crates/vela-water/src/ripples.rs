@@ -51,6 +51,20 @@ impl Ripples {
             .take(self.height)
             .map(|r| &r[1..=self.width])
     }
+    /// Maximum over physical cells only. Bilinear probes are convex
+    /// combinations of these heights, so this also bounds every probe.
+    pub fn max_elevation(&self) -> f32 {
+        let mut peak = glam::Vec4::splat(f32::NEG_INFINITY);
+        let mut edge = f32::NEG_INFINITY;
+        for row in self.rows() {
+            let (blocks, tail) = row.as_chunks::<4>();
+            for &v in blocks {
+                peak = peak.max(glam::Vec4::from_array(v));
+            }
+            edge = tail.iter().copied().fold(edge, f32::max);
+        }
+        peak.max_element().max(edge)
+    }
     /// A central impulse with an equal, opposite annulus. Even corner hits
     /// don't add water. Strength is vertical speed, not displacement per tick.
     pub fn splash(&mut self, point: Vec2, radius: f32, speed: f32) -> bool {
@@ -65,7 +79,7 @@ impl Ripples {
         {
             return false;
         }
-        let r = (radius / self.spacing).max(1.5);
+        let r = (radius / self.spacing).max(2.);
         let lo = p - Vec2::splat(r);
         let hi = p + Vec2::splat(r);
         let xs = lo.x as usize..=(hi.x as usize).min(self.width - 1);
@@ -146,7 +160,7 @@ impl Ripples {
             let interior = stride + 1..(self.height + 1) * stride - 1;
             // The two halo columns between successive rows are overwritten
             // before reads; their computed values never feed a physical cell.
-            scalar(
+            stencil(
                 h,
                 &mut self.velocity[interior.clone()],
                 &mut self.next[interior],
@@ -159,6 +173,72 @@ impl Ripples {
         }
         count
     }
+}
+
+/// Advance a contiguous run starting at `stride + 1` in a halo-padded field.
+/// The velocity and destination slices are the run itself, without end halos.
+pub fn stencil(
+    h: &[f32],
+    velocity: &mut [f32],
+    out: &mut [f32],
+    stride: usize,
+    k: f32,
+    damping: f32,
+    dt: f32,
+) {
+    assert_eq!(velocity.len(), out.len());
+    let n = velocity.len();
+    assert!(stride > 0 && h.len() > n && stride <= (h.len() - n - 1) / 2);
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    ))]
+    let done = {
+        #[cfg(target_arch = "aarch64")]
+        use std::arch::aarch64::{
+            vaddq_f32 as add, vdupq_n_f32 as splat, vld1q_f32 as load, vmulq_f32 as mul,
+            vst1q_f32 as store, vsubq_f32 as sub,
+        };
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{
+            _mm_add_ps as add, _mm_loadu_ps as load, _mm_mul_ps as mul, _mm_set1_ps as splat,
+            _mm_storeu_ps as store, _mm_sub_ps as sub,
+        };
+        let (speeds, _) = velocity.as_chunks_mut::<4>();
+        let (heights, _) = out.as_chunks_mut::<4>();
+        // SAFETY: the target enables the selected ISA. Each pair contains
+        // four disjoint writable floats. For i in 0..n the five reads range
+        // from i+1 to i+2*stride+1 inclusive, within h by the assertion above.
+        // Loads/stores permit unaligned addresses; h cannot alias either output.
+        unsafe {
+            let (k, damping, dt) = (splat(k), splat(damping), splat(dt));
+            for (i, (v, next)) in speeds.iter_mut().zip(heights).enumerate() {
+                let p = h.as_ptr().add(4 * i + stride + 1);
+                let center = load(p);
+                let x = add(load(p.sub(1)), load(p.add(1)));
+                let z = add(load(p.sub(stride)), load(p.add(stride)));
+                let lap = sub(add(x, z), mul(splat(4.), center));
+                let speed = mul(add(load(v.as_ptr()), mul(lap, k)), damping);
+                store(v.as_mut_ptr(), speed);
+                store(next.as_mut_ptr(), add(center, mul(speed, dt)));
+            }
+        }
+        speeds.len() * 4
+    };
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    let done = 0;
+    scalar(
+        &h[done..],
+        &mut velocity[done..],
+        &mut out[done..],
+        stride,
+        k,
+        damping,
+        dt,
+    );
 }
 
 pub fn scalar(

@@ -36,6 +36,9 @@ struct Coupling<'a> {
     time: f32,
 }
 impl Fields for Coupling<'_> {
+    fn ceiling(&self) -> f32 {
+        self.water.crest() + self.ripples.max_elevation().max(0.) + 1e-5
+    }
     fn surface(&self, xz: Vec2) -> Option<Contact> {
         if (xz - ORIGIN).min_element() < 0. || (xz - ORIGIN).max_element() > SIDE {
             return None;

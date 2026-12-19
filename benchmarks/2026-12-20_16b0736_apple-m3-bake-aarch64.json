@@ -1,0 +1,20 @@
+{
+  "commit": "16b0736eb606b22a21eade56af7706e7225718fbf2e3bd4c8eaf0748f508fff8",
+  "cpu": "Apple M3",
+  "date": "2026-12-20",
+  "scene": "world_heat",
+  "bake_ms": 31354.280959,
+  "triangles": 3457445,
+  "bytes": 553941158,
+  "normal_y_1024_square_p50_ns": {
+    "scalar": 363250,
+    "neon": 96125
+  },
+  "materials": 139,
+  "meshlets": 39509,
+  "native_read_ns": {
+    "p50": 51426125,
+    "p95": 63930750
+  },
+  "texture_arrays": 6
+}

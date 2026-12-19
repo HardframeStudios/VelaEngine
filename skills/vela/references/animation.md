@@ -2,9 +2,10 @@
 
 Features (`Cargo.toml`, `crates/vela-animation/Cargo.toml`): `animation` = skeleton/pose/clips/tracks; `animation-blending` = `AnimationMixer`; `animation-state` = `Locomotion` (`vela-animation/state-machine`); `root-motion`; `skinning` = `Skin`/`BonePalette`/`Influence`; `morph-targets` = `MorphTargets`; `animation-asset` = `.vanim` archive (`skinning + morph-targets`); `gpu-skinning` = `gpu::skinning` (needs `gpu`); `gpu-particles` = `vela::particles`; `animation-demo` = state/root-motion/gpu-skinning/morphs/character/particles/TAA/motion-vectors/devtools (does **not** include `animation-asset`).
 
-Bake & read `.vanim` (features before `--`):
+Bake & read `.vanim`:
 ```sh
-cargo run -p vela-bake --features animation -- actor.glb actor.vanim
+cargo install vela-bake --features animation
+vela-bake actor.glb actor.vanim
 ```
 ```rust
 use vela::animation::AnimationMixer;

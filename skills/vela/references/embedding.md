@@ -4,7 +4,7 @@ Use this path if you already own cameras, passes, asset packs or simulation. `Ap
 
 ## Start from a running host
 
-In the Vela workspace:
+From the `vela-engine` crate source:
 
 ```sh
 cargo run --release --example embedded --no-default-features --features devtools,taa -- --headless --frames 8

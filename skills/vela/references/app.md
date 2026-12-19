@@ -1,5 +1,15 @@
 # App, frame loop & host setup
 
+## Install
+
+```sh
+cargo add vela-engine          # crates.io vela-engine; library vela (crates.io vela is unrelated)
+cargo add vela-engine --no-default-features --features devtools,lighting,advanced-lighting,texture-rgba8,ibl,post
+cargo install vela-bake        # --features animation|audio|profile-astc; --force to switch
+```
+
+Keep `devtools` on; defaults cover standard apps. Gates → [features.md](features.md). Examples/tests: crate source in cargo registry cache; `cargo doc -p vela-engine --open`.
+
 `App`, `World` and `Schedule` are base APIs. [Feature gates](features.md) select optional subsystems.
 
 `App::new()` owns `world.scene`, `world.resources`, `world.time`, `schedule`, systems, plugins and hooks — **not** the window, event loop, GPU device/queue/renderer or surface. Your host owns those: wire winit/surface/renderer with [desktop.md](desktop.md), or embed a custom renderer with [embedding.md](embedding.md). Working references: `examples/gameplay.rs` (simulation), `examples/studio.rs` (App + Inspector + HUD), `examples/afterlight/window.rs` (host loop).

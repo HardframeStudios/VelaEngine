@@ -7,10 +7,11 @@ Formats (match `.vela` bake profile to app + GPU):
 - `.ktx2` → native GPU container (`ktx2`, `zstd` optional): `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; target-native blocks, top-left `rd`, identity `rgba`, no transcoding/color conversion (`crates/vela-texture/src/container.rs`).
 - `.png/.hdr/.gltf/.glb` are bake inputs, not runtime reads; glTF textures bake into profiles. `.obj` is both a bake input and runtime-decodable: `obj` feature exposes `vela::obj::decode_groups(&bytes)?` / `decode(&bytes)?` (`src/obj.rs`).
 
-Bake commands (features before `--`):
+Bake (`cargo install vela-bake`; `--features profile-astc --force` to switch):
 ```sh
-cargo run -p vela-bake -- model.glb model.vela --environment sky.hdr
-cargo run -p vela-bake --features profile-astc -- model.glb model.mobile.vela --profile astc
+cargo install vela-bake
+vela-bake model.glb model.vela --environment sky.hdr
+vela-bake model.glb model.mobile.vela --profile astc
 ```
 - Flags: `--environment HDR` (sky cube + SH; omit when none), `--base-color PNG` (replaces the Base slot array with a single layer, clears the secondary Base bucket, and assigns every material's base map layer to 0), `--size 128 --samples 128` (environment bake), `--profile bc|astc|etc2` (baker features `profile-bc|profile-astc|profile-etc2`), `--report FILE.json` (`devtools`), `-o FILE`. Sources `crates/vela-bake/src/main.rs`; Rust API `Bake::open_profile(path,size,samples,profile)` → `.base_map`/`.environment` → `.write(&mut bytes)?` (`crates/vela-bake/src/lib.rs`).
 - Match bake + app + adapter: default BC → app `profile-bc` (`texture-bc5/bc6h/bc7`); `--profile astc` → app `profile-astc`; `--profile etc2` → app `profile-etc2`. Mobile environments store HDR cubes as `Rgba16Float`; BC uses BC6H. Base/emissive sRGB; normals/ORM linear. Missing UV → (0,0). Keep external glTF files under the model directory.

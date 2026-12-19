@@ -3,7 +3,7 @@ name: vela
 description: Build, profile and debug Rust games and applications with VelaEngine. Use for Vela APIs, scene graphs, procedural geometry, lighting, sky/IBL, shadows, PBR, wgpu, GLSL/TSL, post-processing, assets, gameplay, audio, UI and DevTools.
 ---
 
-**[Public API → feature → guide index](references/features.md)** · [Frame ownership](references/render.md). Source and example paths are relative to the Vela revision in use. Load the card for the current task.
+**[Public API → feature → guide index](references/features.md)** · [Frame ownership](references/render.md) · [Install](references/app.md#install). `cargo add vela-engine` (lib `vela`, not crates.io `vela`); `cargo install vela-bake`; `examples/…` and `tests/…` are in the crate source (cargo registry cache). Load the card for the current task.
 
 | Goal | Start here | Working example |
 | --- | --- | --- |

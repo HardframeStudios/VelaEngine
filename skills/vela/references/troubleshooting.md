@@ -4,7 +4,7 @@ Reproduce in one small scene on the same adapter and enabled features. Capture t
 
 | Symptom | First check and action |
 | --- | --- |
-| Module or method missing; “two different types” | Inspect `cargo tree -e features -i vela` and `cargo tree -d`. Use [Vela's re-exports](features.md), not a second wgpu/winit/glam version. For `Mat4::look_at_rh` use [the camera helpers](embedding.md). |
+| Module or method missing; “two different types” | Inspect `cargo tree -e features -i vela-engine` and `cargo tree -d`. Use [Vela's re-exports](features.md), not a second wgpu/winit/glam version. For `Mat4::look_at_rh` use [the camera helpers](embedding.md). |
 | Window opens but doesn't draw, or stays capped | Separate redraw, acquisition, submission and present. Check `FramePacer.hidden` even when uncapped. [Surface recovery](desktop.md) · [Offscreen capture](capture.md). |
 | `FnOnce` not general enough on overlay | Annotate `encoder: &mut w::CommandEncoder` at [closure creation](capture.md). |
 | Panel lifetime error, lost edits or drag moves camera | Check [borrowed views, command order and capture](editors.md). |

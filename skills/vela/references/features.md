@@ -1,8 +1,10 @@
 # Find an API or trim a build
 
-`Cargo.toml` defines Vela's feature graph. `src/lib.rs` defines the public namespaces and prelude. `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Check effective features with `cargo tree -e features -i vela`.
+`Cargo.toml` defines Vela's feature graph (`cargo add vela-engine`, lib `vela`; crates.io `vela` is unrelated). `src/lib.rs` defines the public namespaces and prelude. `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Check effective features with `cargo tree -e features -i vela-engine`.
 
 ## Native app recipes (`default-features = false`)
+
+`vela-engine = { version = "0.1", default-features = false, features = [...] }`, or `cargo add vela-engine --no-default-features --features devtools,taa`.
 
 | Task | Dependency features (comma separated) |
 | --- | --- |

@@ -2,7 +2,7 @@
 //! optional constant-map folding, resolution capping, and Toksvig roughness mips.
 use super::resource;
 use crate::{Bake, BakeOptions, maps};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use gltf::{Document, material::AlphaMode};
 use image::{
     Rgba, RgbaImage,
@@ -139,21 +139,26 @@ pub fn import_selected_with_options(
         let ao = m.occlusion_texture();
         let mr = pbr.metallic_roughness_texture();
         let emissive = m.emissive_texture();
-        macro_rules! source {
-            ($map:ident) => {{
-                if let Some(t) = &$map {
-                    ensure!(t.tex_coord() == 0, "Vela materials require TEXCOORD_0");
-                    Some(t.texture().source().index())
-                } else {
-                    None
-                }
-            }};
-        }
         let maps = [
-            layer(&mut keys[0], Sources(source!(base), None)),
-            layer(&mut keys[1], Sources(source!(normal), None)),
-            layer(&mut keys[2], Sources(source!(ao), source!(mr))),
-            layer(&mut keys[3], Sources(source!(emissive), None)),
+            layer(
+                &mut keys[0],
+                Sources(base.map(|t| t.texture().source().index()), None),
+            ),
+            layer(
+                &mut keys[1],
+                Sources(normal.as_ref().map(|t| t.texture().source().index()), None),
+            ),
+            layer(
+                &mut keys[2],
+                Sources(
+                    ao.as_ref().map(|t| t.texture().source().index()),
+                    mr.map(|t| t.texture().source().index()),
+                ),
+            ),
+            layer(
+                &mut keys[3],
+                Sources(emissive.map(|t| t.texture().source().index()), None),
+            ),
         ];
         bake.materials.push(Surface {
             base: pbr.base_color_factor(),

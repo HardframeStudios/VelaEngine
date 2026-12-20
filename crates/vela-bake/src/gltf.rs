@@ -110,8 +110,10 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for ext in doc.extensions_required() {
-        let supported = ext == "KHR_materials_emissive_strength"
-            || (cfg!(feature = "scene") && ext == "KHR_lights_punctual");
+        let supported = matches!(
+            ext,
+            "KHR_materials_emissive_strength" | "KHR_texture_transform"
+        ) || (cfg!(feature = "scene") && ext == "KHR_lights_punctual");
         ensure!(supported, "unsupported required extension: {ext}");
     }
     let mut buffers = Vec::with_capacity(doc.buffers().len());
@@ -261,7 +263,7 @@ pub fn static_scene_with_options(
                 .with_context(|| format!("mesh {} primitive {}", mesh.index(), p.index()))?;
             ensure!(
                 g.uvs().is_some() || bake.materials[material as usize - 1].maps == [0; 4],
-                "mapped primitive lacks TEXCOORD_0"
+                "mapped primitive lacks the selected TEXCOORD attribute"
             );
             bake.geometries.push(g);
             parts.push((u32::try_from(bake.geometries.len())?, material));
@@ -419,17 +421,80 @@ pub fn geometry(
     geometry_with_options(p, buffers, corner_map, &BakeOptions::default())
 }
 
-fn material_uv_transform(m: &gltf::Material<'_>) -> Option<([f32; 2], f32, [f32; 2])> {
+/// Vela stores one UV stream per primitive. Resolve overrides before comparing
+/// maps, including the identity mapping of slots without the extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MaterialUv {
+    pub set: u32,
+    pub transform: vela::glam::Affine2,
+}
+
+pub fn material_uv_transform(m: &gltf::Material<'_>) -> Result<MaterialUv> {
+    use gltf::json::{deserialize, extensions::texture::TextureTransform};
+    use vela::glam::Affine2;
+
+    let mut selected = None;
+    let mut select = |set, offset: [f32; 2], rotation, scale: [f32; 2]| -> Result<()> {
+        let transform =
+            Affine2::from_scale_angle_translation(scale.into(), rotation, offset.into());
+        ensure!(transform.is_finite(), "non-finite KHR_texture_transform");
+        let uv = MaterialUv { set, transform };
+        ensure!(
+            selected.is_none_or(|other| other == uv),
+            "material {:?} requires different UV sets or transforms; Vela stores one UV stream",
+            m.index()
+        );
+        selected = Some(uv);
+        Ok(())
+    };
     let pbr = m.pbr_metallic_roughness();
-    let xf = pbr
-        .base_color_texture()
-        .and_then(|t| t.texture_transform())
-        .or_else(|| {
-            pbr.metallic_roughness_texture()
-                .and_then(|t| t.texture_transform())
-        })
-        .or_else(|| m.emissive_texture().and_then(|t| t.texture_transform()))?;
-    Some((xf.offset(), xf.rotation(), xf.scale()))
+    for t in [
+        pbr.base_color_texture(),
+        pbr.metallic_roughness_texture(),
+        m.emissive_texture(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(xf) = t.texture_transform() {
+            select(
+                xf.tex_coord().unwrap_or(t.tex_coord()),
+                xf.offset(),
+                xf.rotation(),
+                xf.scale(),
+            )?;
+        } else {
+            select(t.tex_coord(), [0.; 2], 0., [1.; 2])?;
+        }
+    }
+    // gltf exposes normal and occlusion transforms as untyped extensions.
+    let normal = m.normal_texture();
+    let ao = m.occlusion_texture();
+    let extension = "KHR_texture_transform";
+    for (set, value) in [
+        normal
+            .as_ref()
+            .map(|t| (t.tex_coord(), t.extension_value(extension))),
+        ao.as_ref()
+            .map(|t| (t.tex_coord(), t.extension_value(extension))),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let xf: TextureTransform = value
+            .cloned()
+            .map(deserialize::from_value)
+            .transpose()
+            .context("invalid KHR_texture_transform")?
+            .unwrap_or_default();
+        select(
+            xf.tex_coord.unwrap_or(set),
+            xf.offset.0,
+            xf.rotation.0,
+            xf.scale.0,
+        )?;
+    }
+    Ok(selected.unwrap_or_default())
 }
 
 pub fn geometry_with_options(
@@ -442,12 +507,15 @@ pub fn geometry_with_options(
         .get(&Semantic::Positions)
         .context("missing POSITION")?
         .count();
+    let uv = material_uv_transform(&p.material())?;
     for (semantic, a) in p.attributes() {
         let kind = (a.data_type(), a.dimensions());
         let valid = match semantic {
             Semantic::Positions | Semantic::Normals => kind == (D::F32, Dim::Vec3),
             Semantic::Tangents => kind == (D::F32, Dim::Vec4),
-            Semantic::TexCoords(0) => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec2)),
+            Semantic::TexCoords(set) if set == uv.set => {
+                matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec2))
+            }
             Semantic::Colors(0) => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
             _ => continue,
         };
@@ -497,19 +565,13 @@ pub fn geometry_with_options(
         }
         _ => bail!("only triangle primitives are supported"),
     }
-    let uv_xform = material_uv_transform(&p.material());
-    let uvs: Option<Arc<[[f32; 2]]>> = reader.read_tex_coords(0).map(|v| {
-        if let Some(([ox, oy], rot, [sx, sy])) = uv_xform {
-            let (s, c) = rot.sin_cos();
-            v.into_f32()
-                .map(|[u, w]| {
-                    let su = u * sx;
-                    let sw = w * sy;
-                    [su * c + sw * s + ox, -su * s + sw * c + oy]
-                })
-                .collect()
-        } else {
+    let uvs: Option<Arc<[[f32; 2]]>> = reader.read_tex_coords(uv.set).map(|v| {
+        if uv.transform == vela::glam::Affine2::IDENTITY {
             v.into_f32().collect()
+        } else {
+            v.into_f32()
+                .map(|p| uv.transform.transform_point2(p.into()).to_array())
+                .collect()
         }
     });
     let mut attrs = VertexAttributes {

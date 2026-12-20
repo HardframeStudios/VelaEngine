@@ -272,6 +272,27 @@ fn embedded_gltf_and_glb_share_mesh_and_materials() -> Result<()> {
         ),
     );
     let baked = import(text.as_bytes(), None)?.encode()?;
+    // All four slots must agree on a single UV stream. The extension overrides
+    // the fallback set; rotate (1,0) after scaling, before applying the offset.
+    let transformed = text
+        .replace(r#""asset":"#, r#""extensionsRequired":["KHR_texture_transform"],"extensionsUsed":["KHR_texture_transform"],"asset":"#)
+        .replace(r#""TEXCOORD_0":1"#, r#""TEXCOORD_1":1"#)
+        .replace(r#"{"index":0}"#, r#"{"index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,"rotation":1.57079632679,"offset":[0.25,0.5],"scale":[2,3]}}}"#);
+    let rotated = import(transformed.as_bytes(), None)?;
+    let uvs = rotated.geometries[0].uvs().context("transformed UVs")?;
+    for (actual, expected) in uvs.iter().zip([[0.25, 0.5], [0.25, 2.5], [-2.75, 0.5]]) {
+        assert!(Vec2::from_array(*actual).abs_diff_eq(Vec2::from_array(expected), 1e-6));
+    }
+    let conflicting = transformed.replacen(r#""texCoord":1"#, r#""texCoord":0"#, 1);
+    assert!(
+        import(conflicting.as_bytes(), None)
+            .is_err_and(|e| format!("{e:#}").contains("different UV sets"))
+    );
+    let conflicting = transformed.replacen(r#""scale":[2,3]"#, r#""scale":[2,4]"#, 1);
+    assert!(
+        import(conflicting.as_bytes(), None)
+            .is_err_and(|e| format!("{e:#}").contains("different UV sets"))
+    );
     let mut chunk = json.replace("@URI@", "").into_bytes();
     chunk.resize(chunk.len().next_multiple_of(4), b' ');
     let size = 28 + chunk.len() + bin.len();

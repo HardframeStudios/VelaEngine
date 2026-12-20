@@ -43,7 +43,7 @@ vela-texture = { path = "../vela-texture", version = "0.1.1", optional = true, d
 anyhow = "1"
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }
-gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_texture_transform"] }
+gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "extras", "extensions", "KHR_materials_emissive_strength", "KHR_texture_transform"] }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
 urlencoding = { version = "2", optional = true }

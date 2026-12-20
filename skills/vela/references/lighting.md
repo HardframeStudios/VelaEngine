@@ -1,5 +1,7 @@
 # Lighting: Sun, Fill, Local Lights, Area Lights, Local Shadows & HDR Cameras
 
+Changing `CascadeConfig::shadow_layers` forces a page rebuild even with unchanged camera and caster revision.
+
 Local shadow slots reuse culling only for unchanged, non-deforming caster tables. Reallocating the atlas invalidates depth. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws; the same-camera coarse tail stays conservative.
 
 Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`.

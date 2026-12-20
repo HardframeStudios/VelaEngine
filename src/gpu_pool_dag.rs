@@ -276,6 +276,13 @@ impl GeometryPool {
             .push(VirtualSlab::new(device, cap));
     }
 
+    /// Non-evictable DAG storage: hierarchy and two u32 words per group
+    /// (residency and feedback). Streamed cluster payloads are tracked separately.
+    pub fn dag_metadata_bytes(tiles: u32, groups: u32) -> u64 {
+        u64::from(tiles) * u64::from(GPU_DAG_TILE_VEC4S) * 16
+            + u64::from(groups) * (u64::from(GPU_DAG_GROUP_VEC4S) * 16 + 8)
+    }
+
     /// Upload a [`ClusterDag`]'s hierarchy (`tiles + groups`), initialize `group_residency`,
     /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned
     /// terminal cut (`StreamingPolicy::Budgeted`).

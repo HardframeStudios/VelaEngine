@@ -1,5 +1,7 @@
 # Bake & Load Assets (`.vela`, `.vanim`, `.vaud`, `.ktx2`, `.obj`)
 
+`ResidencyManager::prepare_view` charges the DAG hierarchy, feedback, residency and pinned cut for GPU-only clustered batches. CPU draws and mixed batches also need indexed data. Retry `Ok(false)` on the next frame; `BufferTooLarge` needs a larger cap.
+
 `vela-bake` enables CPU-only `dag-uv` so V5 virtual meshes retain UVs even without a renderer. `ResourceCache` differentiates flat and virtual bakes of identical indexed data.
 
 Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.

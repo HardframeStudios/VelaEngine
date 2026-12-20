@@ -451,6 +451,19 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     assert_eq!(p2.rebuild_static_mask, 0);
     assert_eq!(p2.composite_clean_mask, 0x0F);
 
+    let masked = CascadeConfig {
+        shadow_layers: !cfg.shadow_layers,
+        ..cfg
+    };
+    let mut different_layers = c2;
+    let mut masked_cache = cache;
+    assert_eq!(
+        masked_cache
+            .evaluate(&cache_cfg, &masked, sun, 1, &mut different_layers)
+            .frame_hits,
+        0
+    );
+
     // A sub-texel sun change keeps each pinned projection intact. Movable
     // culling still uses a single live basis, never the older page bases.
     let tiny_sun = (sun + Vec3::new(0.000001, 0.0, 0.0)).normalize();

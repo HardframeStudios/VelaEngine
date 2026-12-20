@@ -117,7 +117,9 @@ impl LitRenderer {
                 | STAGE_CONTACT_SHADOWS
                 | crate::STAGE_VOLUMETRICS);
         }
+        #[cfg(any(feature = "csm", feature = "contact-shadows"))]
         let sun_active = inputs.sun.radiance.max_element() > 1e-6;
+        #[cfg(feature = "csm")]
         let sun_debug = matches!(
             s.debug_view,
             crate::DebugView::Cascades | crate::DebugView::CacheStatus

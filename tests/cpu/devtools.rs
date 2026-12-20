@@ -455,3 +455,38 @@ fn mcp_scene_parent_batches_and_custom_commands() -> Result<()> {
     assert_eq!(resp["moved"], 42);
     Ok(())
 }
+
+#[test]
+fn resized_capture_picks_the_selected_lod() -> Result<()> {
+    let mut app = App::new();
+    let scene = &mut app.world.scene;
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(10., 0.1, 100.))
+        .id();
+    let fine = Geometry::sphere_geometry(1., 16, 8)?;
+    let coarse = Geometry::box_geometry(1., 1., 1.)?;
+    scene
+        .add("test")
+        .at(0., 0., -5.)
+        .with(Mesh::new(fine.clone(), Vec3::ONE).with_lod(coarse.clone(), 0.1)?);
+    let probe = Probe::default();
+    let mut view = RenderList::new();
+    for (size, geometry) in [(32, coarse), (512, fine)] {
+        view.capture(&mut app.world.scene, camera, size, size)?;
+        assert_eq!(view.batches()[0].geometry.key(), geometry.key());
+        let frame = probe.capture(&app.world, camera, &view)?;
+        assert_eq!(
+            frame.sample.triangles,
+            (geometry.indices().len() / 3) as u64
+        );
+        let cache = probe.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let picked = cache
+            .last_pick
+            .as_ref()
+            .and_then(|p| p.list.as_ref())
+            .map(|l| l.batches()[0].geometry.key());
+        assert_eq!(picked, Some(geometry.key()));
+    }
+    Ok(())
+}

@@ -55,6 +55,7 @@ pub struct CascadeCacheEntry {
     pub sun_direction: Vec3,
     pub static_revision: u64,
     pub shadow_size: u32,
+    pub shadow_layers: u32,
     pub caster_back_distance: f32,
     pub cached_slice: CascadeSlice,
 }
@@ -68,6 +69,7 @@ impl Default for CascadeCacheEntry {
             sun_direction: Vec3::Y,
             static_revision: 0,
             shadow_size: 0,
+            shadow_layers: 0,
             caster_back_distance: 0.0,
             cached_slice: CascadeSlice::default(),
         }
@@ -195,6 +197,7 @@ impl ShadowCache {
             let hit = entry.static_valid
                 && entry.static_revision == static_revision
                 && entry.shadow_size == csm_cfg.shadow_size
+                && entry.shadow_layers == csm_cfg.shadow_layers
                 && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
                 && entry.cached_slice.radius <= max_cached_radius
                 && (entry.sun_direction == sun
@@ -259,6 +262,7 @@ impl ShadowCache {
                 entry.sun_direction = sun;
                 entry.static_revision = static_revision;
                 entry.shadow_size = csm_cfg.shadow_size;
+                entry.shadow_layers = csm_cfg.shadow_layers;
                 entry.caster_back_distance = csm_cfg.caster_back_distance;
                 entry.cached_slice = padded;
                 cascades.slices[i] = padded;

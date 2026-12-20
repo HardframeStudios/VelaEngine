@@ -1,5 +1,7 @@
 # DevTools: `Inspector`, `Probe`, MCP & Live Media
 
+`Sample.triangles` counts indexed triangles, CPU-selected cluster runs and GPU cluster candidates per instance, before GPU rejection. Use renderer readback for actual GPU submissions. Historical picking retains the selected geometry even across same-aspect resizes.
+
 Features: `devtools`, `devtools-capture` (default: `readback`/`capture_surface`/`occluded_target`/`screenshot`/`comic`), `devtools-video` (`ffmpeg`).
 `use vela::devtools::{Action, Command, Error, Frame, Image, Inspector, Probe, Reply, json, web};`
 

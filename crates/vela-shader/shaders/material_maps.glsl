@@ -255,7 +255,9 @@ vec2 parallax_uv(SurfaceMaps mat, vec2 uv, vec3 n, vec3 view_dir, vec3 px, vec3 
     float mid_depth = mix(cur_depth, prev_depth, weight);
     float mid_h = 1.0 - orm_sample_rgba(mat.layers.z, hit_uv, dx, dy).a;
     float refine = clamp((mid_h - mid_depth) / max(abs(after - before), 1e-4), -0.5, 0.5);
-    return hit_uv + uv_step * (refine * 0.5);
+    // Increasing depth moves along -uv_step. Keep the corrected sample
+    // between the last two steps even near steep height discontinuities.
+    return cur_uv + uv_step * clamp(weight - refine * 0.5, 0.0, 1.0);
 }
 #endif
 

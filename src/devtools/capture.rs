@@ -291,6 +291,12 @@ impl Probe {
         );
         let pooled = if cache.last_pick_key == pick_key
             && let Some(existing) = &cache.last_pick
+            // Equal aspect ratios can still produce different LOD cuts after
+            // resizing. Compare retained handles, not a lossy projection hash.
+            && let Some(last) = &existing.list
+            && last.batches().len() == view.batches().len()
+            && last.batches().iter().zip(view.batches()).all(|(a,b)|
+                a.geometry.key() == b.geometry.key() && a.instances == b.instances)
         {
             Arc::clone(existing)
         } else {
@@ -382,11 +388,7 @@ impl Probe {
                 visible: view.objects().len(),
                 culled: stats.culled,
                 simplified: stats.simplified,
-                triangles: if stats.triangles > 0 {
-                    stats.triangles
-                } else {
-                    batches.iter().map(|b| b.triangles as u64).sum()
-                },
+                triangles: stats.triangles,
                 draws: batches.len(),
                 stream_bytes: if !view.instances().is_empty() {
                     std::mem::size_of_val(view.instances())

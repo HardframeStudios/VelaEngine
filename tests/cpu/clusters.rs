@@ -170,6 +170,10 @@ fn a_partly_visible_clustered_mesh_draws_only_its_clusters_in_view() -> Result<(
     );
     assert!(!list.clusters.is_empty());
 
+    scene
+        .add("duplicate")
+        .at(3., 0., -2.)
+        .with(Mesh::new(geometry.clone(), Vec3::ONE));
     list.cluster_group = 0;
     list.gpu_clusters = true;
     list.capture(&mut scene, camera, 160, 90)?;
@@ -180,10 +184,14 @@ fn a_partly_visible_clustered_mesh_draws_only_its_clusters_in_view() -> Result<(
         .context("ground batch with gpu_clusters")?;
     assert_eq!(
         (ground_batch.instances.len(), ground_batch.clustered),
-        (1, 1)
+        (2, 2)
     );
     assert!(list.clusters.is_empty());
-    assert_eq!(list.stats().clusters, clusters.len());
+    assert_eq!(list.stats().clusters, clusters.len() * 2);
+    assert_eq!(
+        list.stats().triangles,
+        12 + 2 * (geometry.indices().len() / 3) as u64
+    );
     Ok(())
 }
 

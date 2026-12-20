@@ -467,6 +467,57 @@ fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {
                 .count(),
             1
         );
+        if device
+            .features()
+            .contains(w::Features::INDIRECT_FIRST_INSTANCE)
+        {
+            let mut scene = Scene::new();
+            let camera = scene.add("camera").with(Camera::default()).id();
+            let geometry = Geometry::sphere_geometry(1., 48, 24)?.virtualized(64)?;
+            let dag = geometry.dag().ok_or(AssetError::Geometry)?;
+            let fixed = gpu::GeometryPool::dag_metadata_bytes(
+                dag.tiles.len() as u32,
+                dag.groups.len() as u32,
+            );
+            let pages = dag.pinned_group_count();
+            let pinned = (0..pages).map(|i| dag.group_payload_bytes(i)).sum::<u64>();
+            let upload = fixed + pinned + 4 * pages as u64;
+            scene
+                .add("virtual")
+                .at(0., 0., -6.)
+                .with(Mesh::new(geometry.clone(), Vec3::ONE));
+            list.gpu_clusters = true;
+            list.capture(&mut scene, camera, 200, 200)?;
+            m.budget.geometry_bytes = fixed + pinned;
+            m.budget.upload_bytes_per_frame = upload;
+            m.begin_frame(&mut pool);
+            m.stats.instance_uploaded = 1;
+            assert!(!m.prepare_view(&mut pool, &mapped, &list, 200)?);
+            assert!(pool.slot(geometry.key()).is_none());
+            m.begin_frame(&mut pool);
+            assert!(m.prepare_view(&mut pool, &mapped, &list, 200)?);
+            assert_eq!(m.stats.geometry_uploaded, upload);
+            assert_eq!(m.remaining_upload(), 0);
+            assert_eq!(pool.slot(geometry.key()).map(|s| s.index_count), Some(0));
+            m.begin_frame(&mut pool);
+            assert!(m.prepare_view(&mut pool, &mapped, &list, 200)?);
+            assert_eq!(m.stats.geometry_uploaded, 0);
+            assert_eq!(m.stats.geometry_bytes, fixed + pinned);
+            // Add an indexed instance of that same geometry: charge only its
+            // missing base ranges, not another cut or nonexistent flat clusters.
+            scene
+                .add("fallback")
+                .at(0., 0., -6.)
+                .with(Mesh::new(geometry.clone(), Vec3::ONE).with_clusters_enabled(false));
+            list.capture(&mut scene, camera, 200, 200)?;
+            let base = geometry.vertices().len() as u64 * 32 + geometry.indices().len() as u64 * 4;
+            m.budget.geometry_bytes += base;
+            m.budget.upload_bytes_per_frame = base;
+            assert!(m.prepare_view(&mut pool, &mapped, &list, 200)?);
+            assert_eq!(m.stats.geometry_uploaded, base);
+            m.begin_frame(&mut pool);
+            assert_eq!(m.stats.geometry_bytes, fixed + pinned + base);
+        }
     }
     #[cfg(feature = "pipeline-cache")]
     {

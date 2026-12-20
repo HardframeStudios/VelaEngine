@@ -267,6 +267,8 @@ pub struct ViewStats {
     pub simplified: usize,
     /// Visible objects drawing two levels in the current transition band.
     pub fading: usize,
+    /// Indexed triangles plus CPU-visible cluster ranges or GPU candidates
+    /// before device culling. This is not a GPU readback.
     pub triangles: u64,
     pub spheres_considered: usize,
     pub spheres_visible: usize,
@@ -663,7 +665,10 @@ impl RenderList {
                 for b in &mut self.batches {
                     let count = b.instances.end;
                     let whole = count - b.clustered;
-                    self.stats.triangles += whole as u64 * (b.geometry.indices().len() / 3) as u64;
+                    // CPU cluster runs already added their surviving index ranges.
+                    let candidates = if self.gpu_clusters { count } else { whole };
+                    self.stats.triangles +=
+                        u64::from(candidates) * (b.geometry.indices().len() / 3) as u64;
                     b.instances = offset..offset;
                     self.tails.push(offset + whole);
                     offset += count;

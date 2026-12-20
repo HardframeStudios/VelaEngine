@@ -304,6 +304,7 @@ pub struct ResidencyManager {
     pub frame: u64,
     pub generation: u64,
     pub sequence: u64,
+    /// Fixed geometry payload: indexed ranges, flat clusters and DAG metadata.
     pub flat_bytes: u64,
     #[cfg(feature = "range-streaming")]
     pub pages: super::ranges::PageCache,
@@ -356,6 +357,7 @@ impl ResidencyManager {
             .map(|s| {
                 u64::from(s.vertex_count) * (GeometryPool::VERTEX_BYTES + 8)
                     + u64::from(s.index_count) * 4
+                    + GeometryPool::dag_metadata_bytes(s.dag_tile_count, s.dag_group_count)
                     + u64::from(s.cluster_count) * GeometryPool::CLUSTER_BYTES
                     + (u64::from(s.cluster_vert_count) + u64::from(s.cluster_tri_count)) * 4
             })
@@ -421,7 +423,7 @@ impl ResidencyManager {
             }
             let bytes = g.vertices().len() as u64 * (GeometryPool::VERTEX_BYTES + 8)
                 + g.indices().len() as u64 * 4
-                + g.clusters().map_or(0, |c| {
+                + g.clusters().filter(|c| c.dag.is_none()).map_or(0, |c| {
                     c.gpu_clusters.len() as u64 * GeometryPool::CLUSTER_BYTES
                         + (c.local_verts.len() + c.local_tris.len()) as u64 * 4
                 });

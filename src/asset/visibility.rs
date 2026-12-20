@@ -5,7 +5,10 @@ use super::{
     cache::{CachedAsset, SharedImage},
     residency::ResidencyManager,
 };
-use crate::view::RenderList;
+use crate::{
+    gpu::{BufferTooLarge, GeometryPool},
+    view::RenderList,
+};
 use std::sync::Arc;
 
 /// Four independent positive pixel diameters and nearest camera-space depths.
@@ -105,10 +108,78 @@ impl ResidencyManager {
         view: &RenderList,
         height: u32,
     ) -> Result<bool, crate::gpu::BufferTooLarge> {
-        let ready = self.prepare_meshes(pool, view.batches().iter().map(|b| &b.geometry))?;
+        // Mirror Stream::upload: CPU runs need indices, GPU-only DAG tails
+        // need only their pinned cut. Mixed batches require both forms.
+        let gpu = view.gpu_clusters
+            && view.clusters.is_empty()
+            && self
+                .device
+                .features()
+                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        let indexed = view.batches().iter().filter(|b| {
+            !gpu || b.clustered as usize != b.instances.len() || b.geometry.dag().is_none()
+        });
+        let mut indexed = indexed.map(|b| &b.geometry).peekable();
+        let mut ready = indexed.peek().is_none() || self.prepare_meshes(pool, indexed)?;
+        if ready && gpu {
+            for batch in view.batches().iter().filter(|b| b.clustered != 0) {
+                if !self.prepare_dag(pool, &batch.geometry)? {
+                    ready = false;
+                    break;
+                }
+            }
+        }
         self.request_view(asset, view, height);
         Ok(ready)
     }
+    /// Admit the hierarchy and initial cut atomically, before refinements or
+    /// textures spend the frame allowance. Already resident cuts are free.
+    pub fn prepare_dag(
+        &mut self,
+        pool: &mut GeometryPool,
+        geometry: &crate::geometry::Geometry,
+    ) -> Result<bool, BufferTooLarge> {
+        let Some(dag) = geometry.dag() else {
+            return Ok(true);
+        };
+        if pool
+            .slot(geometry.key())
+            .is_some_and(|s| s.dag_group_count > 0)
+        {
+            return Ok(true);
+        }
+        let metadata =
+            GeometryPool::dag_metadata_bytes(dag.tiles.len() as u32, dag.groups.len() as u32);
+        let groups = pool.policy.initial_group_count(dag);
+        let payload = (0..groups).map(|i| dag.group_payload_bytes(i)).sum::<u64>();
+        let bytes = metadata + payload;
+        // Each page publishes its address after the initial residency clear.
+        let upload = bytes + groups as u64 * 4;
+        let limit = self.budget.upload_bytes_per_frame;
+        if upload > limit {
+            return Err(BufferTooLarge {
+                required: upload,
+                limit,
+            });
+        }
+        if upload > self.remaining_upload() {
+            return Ok(false);
+        }
+        self.trim_geometry(pool, self.flat_bytes + bytes);
+        let required = self.stats.geometry_bytes + bytes;
+        if required > self.budget.geometry_bytes {
+            return Err(BufferTooLarge {
+                required,
+                limit: self.budget.geometry_bytes,
+            });
+        }
+        pool.ensure(&self.device, &self.queue, geometry)?;
+        self.flat_bytes += metadata;
+        self.stats.geometry_uploaded += upload;
+        self.stats.geometry_bytes = required;
+        Ok(true)
+    }
+
     /// For a view using this asset's material table. Multiple cameras may
     /// contribute before update. For independent tables use `projected` directly.
     pub fn request_view(&mut self, asset: &CachedAsset, view: &RenderList, height: u32) {

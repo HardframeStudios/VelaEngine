@@ -1,37 +1,28 @@
-# Input
+# Input: `Actions<A>`, Mouse Look, Gamepad & UI
 
-Features on `vela`: `input` (`Actions`, `Control`, `State`); `desktop` adds `vela::winit` (`KeyCode`, `MouseButton`, `window_event`); `gamepad` = `input` + `gilrs`; `ui` + `input` adds `ui_input`. Downstream `#[cfg(feature = "gamepad")]` checks your crate, not vela's: omit it or forward your feature.
+Features: `input` (`Actions`, `Control`, `State`), `desktop` (`KeyCode`, `MouseButton`, `window_event`), `gamepad` (`gilrs`), `ui`+`input` (`ui_input`).
+
+## Invariants
+
+- **No `vela::input::Input` struct** — use `Actions<A>` with your `Copy + Eq` action enum `A`.
+- **Mouse-look double-count:** `actions.window_event` converts `WindowEvent::CursorMoved` deltas into `Control::MotionX/Y`; if you feed `DeviceEvent::MouseMotion` while grabbed, **skip** forwarding `CursorMoved` to `window_event`.
+- **Clamping rules:** relative `Control::{MotionX, MotionY, WheelX, WheelY}` accumulate **unbounded** `(raw + val) * scale` (no `[-1, 1]` clamp, no `dead_zone`) and zero in `end_frame()`. Non-relative controls clamp `raw` to `[-1, 1]`, apply `dead_zone`, then `* scale`. Read `actions.state(look_x).value` (not clamped `direction()`).
+- **FixedUpdate latching:** latch `pressed` edges per rendered frame, consume once via `std::mem::take` in `FixedUpdate`, call `actions.end_frame()` **once per rendered frame** after UI and gameplay.
 
 ```rust
-use vela::prelude::*;
-use vela::winit::{event::MouseButton, keyboard::KeyCode};
+// Control::{ Key(u32), Mouse(u32), MotionX, MotionY, WheelX, WheelY, PadButton(usize,u16), PadAxis(usize,u16) }
+// State   { value: f32, pressed: bool, released: bool, #[cfg(ui)] pointer_pressed, pointer_released, pressed_at, released_at } // .down() = value != 0.
+use vela::{prelude::*, winit::{event::MouseButton, keyboard::KeyCode}};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Act { X, Y, Use, Click, Prev, Next, Accept }
+enum Act { X, Y, Use, LookX, LookY, Click, Prev, Next, Accept }
 let mut actions = Actions::default();
 actions
     .bind(Act::X, KeyCode::KeyD).axis(Act::X, KeyCode::KeyA, -1., 0.)
     .bind(Act::Y, KeyCode::KeyS).axis(Act::Y, KeyCode::KeyW, -1., 0.)
     .bind(Act::Use, KeyCode::KeyE).bind(Act::Click, MouseButton::Left)
-    .bind(Act::Prev, KeyCode::ArrowUp).bind(Act::Next, KeyCode::ArrowDown)
-    .bind(Act::Accept, KeyCode::Enter);
+    .axis(Act::LookX, Control::MotionX, 1., 0.).axis(Act::LookY, Control::MotionY, 1., 0.)
+    .bind(Act::Prev, KeyCode::ArrowUp).bind(Act::Next, KeyCode::ArrowDown).bind(Act::Accept, KeyCode::Enter);
+// Gamepad (`gamepad`): create `Gilrs::new().ok()` ONCE; drain `pad.next_event()` into `actions.gamepad_event(&ev)`.
+// UI first: feed `actions.ui_input(Act::Click, Act::Prev, Act::Next, Act::Accept)`, suppress gameplay click if UI captures, then `actions.end_frame()`.
 ```
-
-```rust
-// vela feature "gamepad": create Gilrs once, never per frame.
-use vela::input::gamepad::{Axis, Button, Gilrs};
-let mut pad = Gilrs::new().ok();
-actions
-    .axis(Act::X, (0, Axis::LeftStickX), 1., 0.15)
-    .axis(Act::Y, (0, Axis::LeftStickY), -1., 0.15)
-    .bind(Act::Use, (0, Button::South));
-if let Some(pad) = pad.as_mut() { // each frame
-    while let Some(e) = pad.next_event() { actions.gamepad_event(e); }
-}
-```
-
-- **Frame:** feed events; each frame read `actions.direction(x, y)` (clamp 1), `actions.state(id)` (`State { value, pressed, released, .. }`, `down()`), `actions.ui_input(Click, Prev, Next, Accept)`, then `actions.end_frame()` once after all consumers (never in FixedUpdate). Edges latch until then (a tap may set both `pressed`/`released`; consume via `mem::take`/`|=`); relative controls and pointer transitions clear, absolute holds remain.
-- **Bindings:** `bind` = `axis(id, ctrl, 1., 0.)`; `axis` needs finite scale and `0 <= dead_zone < 1` (invalid ignored). Bindings compose, negative scale inverts, opposites cancel. `Control::{Key(u32), Mouse(u32), MotionX/Y, WheelX/Y, PadButton(usize,u16), PadAxis(usize,u16)}`; `feed(ctrl, val)` drives them. `remap` clears old sources (waits next sample); `unbind`; `disconnect(pad)`; these recompose bindings and append `Cancel` only when the composed persistent pointer-down state changes. `cancel()` clears transitions, cursor and states without a click.
-- **Events/gamepad:** call `window_event(&event)` once per incoming event; it handles physical non-synthetic non-repeat keys, mouse, `CursorMoved` (first sets `cursor`; later MotionX/Y), wheel, `CursorLeft`, `Focused(false)`→`cancel()` (sets `UiInput.cancel` until `end_frame`). Scale cursor to virtual resolution first. `gamepad_event` handles `ButtonChanged`/`AxisChanged`/`Disconnected` only (ignores press/release; off on wasm/mobile).
-- **UI:** `ui_input` → `UiInput { pointer, transitions, pressed, released, navigate, accept, cancel, .. }` (`pointer` from `actions.cursor`; `navigate = next.pressed - previous.pressed`). UI consumes actions first; ignore UI clicks with `vela::ui::hit_test(&ui.buttons, point)` after layout. Release inside captured control commits; remap/unbind/disconnect → `Cancel` only when composed persistent pointer-down changes; focus loss clears transitions and sets `UiInput.cancel`. Don't bind `MotionX/Y` to UI pointer.
-
-Tests: `tests/cpu/gameplay.rs`.

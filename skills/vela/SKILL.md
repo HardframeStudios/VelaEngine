@@ -1,14 +1,26 @@
 ---
 name: vela
-description: VelaEngine Rust APIs, rendering, simulation, gameplay, tooling and debugging.
+description: VelaEngine (`vela-engine`, lib `vela`) & `vela-bake`: Scene/App/winit/wgpu, LightingPipeline (PBR, CSM, RectAreaLight, local shadows, IBL, fog, optics, TAA/AgX post), GpuSkin/animation, SpatialWorld physics, Liquid/water/particles, audio, UI kit, GLSL 450 ShaderContract, DevTools MCP.
 ---
 
-`vela-engine` imports as `vela`. [API & features](references/features.md) · [App](references/app.md) · [Rendering](references/render.md) · [Troubleshooting](references/troubleshooting.md)
+`vela-engine` (0.1.5) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).
+Re-exports: `use vela::{glam, bytemuck, wgpu, winit, font8x8, devtools::json};` · check: `cargo tree -e features -i vela-engine`.
+Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RGB (`0xRRGGBB` sRGB→lin), tangent normals `+dP/dv` (`vela-bake` auto-flips glTF G).
 
-[Re-exports](references/features.md#imports): `use vela::{bytemuck, font8x8, glam, wgpu};`
+## Hard Invariants
 
-## Examples
+- `App::step` updates state/transforms only (no window/GPU/render). `#[cfg(feature = "...")]` in your binary checks *your* crate.
+- Built-in GPU shaders read `Vertex { position, normal }` + `uvs` only (`with_colors`/`with_tangents` ignored); no per-mesh custom shader in `LightingPipeline` (use GLSL `#version 450` + `ShaderContract` in `render_captured_with_effects`).
+- `.vanim` drops UVs & uses glTF DFS node order → `.with_uvs()` **before** `GpuSkin::new`; max `65_536` bones; all 4 `Influence.joints < bones` even when weight `0`.
+- `prelude::Sphere` = `CloudSphere` (not `physics::Sphere`); `Capsule` is Y-only; `separation` returns `depth < 0` when separated; `SpatialWorld.dynamic` is O(N); `rebuild()` reorders `colliders`; `Dynamics` has no rotation/body-body; `Liquid` has no world bounds.
+- `world_matrix`/`is_visible` need `scene.update_world()`; input is `Actions<A>` (no `Input`); `SpotLight` angle = half-angle rad; `Camera::perspective` = vertical deg.
+- Keep `devtools` on; verify via MCP/offscreen captures & `DebugView`; pass exact `references/*.md` paths to read-only subagents.
 
-`afterlight`, `animation`, `atom`, `audio`, `baked`, `embedded`, `gameplay`, `garden`, `large_world`, `optics`, `pelagia`, `shaders`, `studio`, `swarm`, `terrain`, `volumetrics`
+## References (1-Hop)
 
-Sources: `examples/` · Targets and features: `Cargo.toml`
+- **Core:** [features](references/features.md) · [app](references/app.md) · [scene](references/scene.md) · [core](references/core.md) · [desktop](references/desktop.md)
+- **Geometry & Assets:** [geometry](references/geometry.md) · [procedural](references/procedural.md) · [assets](references/assets.md) · [streaming](references/streaming.md)
+- **Rendering:** [render](references/render.md) · [lighting](references/lighting.md) · [materials](references/materials.md) · [material-arrays](references/material-arrays.md) · [environment](references/environment.md) · [atmosphere](references/atmosphere.md) · [optics](references/optics.md) · [post](references/post.md) · [shaders](references/shaders.md) · [embedding](references/embedding.md)
+- **Animation & Sim:** [animation](references/animation.md) · [physics](references/physics.md) · [fluids-water](references/fluids-water.md) · [particles](references/particles.md)
+- **Gameplay, Audio, UI:** [input](references/input.md) · [gameplay](references/gameplay.md) · [audio](references/audio.md) · [hud](references/hud.md) · [ui](references/ui.md) · [editors](references/editors.md)
+- **Verify & Debug:** [devtools](references/devtools.md) · [capture](references/capture.md) · [coordinates](references/coordinates.md) · [troubleshooting](references/troubleshooting.md)

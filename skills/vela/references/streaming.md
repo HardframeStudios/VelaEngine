@@ -1,33 +1,42 @@
-# Streaming, residency & budgets
+# Streaming, Residency & Budgets
 
-Feature ladder (`Cargo.toml`; sources `src/asset/*.rs`, `src/streaming.rs`):
-- `asset` = `.vela` decode; `asset-cache` = `ResourceCache` CPU interning (`CachedAsset`, `SharedImage`); `async-asset` = `AssetLoader`; `texture-streaming` = `ResidencyManager`, `ResourceBudget` (upload tails); `range-streaming` = file-index `Source` + `PageCache` + `InstanceStream` (required for `AssetLoader::metadata_budget`/`SharedImage.disk`); `visibility-streaming` = `prepare_view`/`request_view` projected demand (`pbr`); `texture-buckets` = second resolution array; `resource-streaming` = `range-streaming + texture-buckets + visibility-streaming`; `mip-reuse` = on-device copy of preserved mips; `gpu-driven` + `pipeline-cache` = GPU culling fast path; `profile-bc` = BC format features; `streaming-demo` bundles streaming + gpu-driven + pipeline-cache + profile-bc + textured-geometry + mip-reuse.
-- Also enable `pbr`/`advanced-lighting` for `manager.materials`, `ibl` for environment install, `textured-geometry` for DAG UVs, and match bake profile → app profile ([assets](assets.md)). DAG/occlusion setup → [geometry](geometry.md); material table → [materials](materials.md); raw upload orientation → [coordinates](coordinates.md).
+Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-asset` (`AssetLoader`), `texture-streaming` (`ResidencyManager`/`ResourceBudget`), `range-streaming` (`Source`/`PageCache`/`InstanceStream`, `metadata_budget`), `visibility-streaming` (`prepare_view`/`request_view`, needs `pbr`), `texture-buckets`, `resource-streaming` (`range+buckets+visibility`), `mip-reuse`, `gpu-driven`, `pipeline-cache`.
 
-Lifecycle:
-1. Load: `let loader = AssetLoader { metadata_budget: Some(256 << 20), ..Default::default() };` (field requires `range-streaming`; set before first request; indexing reads only record prefix + image headers, mip payloads stay on disk). `let handle = loader.request("model.vela")?;` (`async-asset`). Poll `handle.get()` without blocking; one-shot tools may `handle.wait()`. Keep `AssetHandle` alive while using it — dropping all handles cancels queued work and releases the CPU asset. Call `loader.invalidate(path)` before reloading a changed file; `ResourceCache::prune()` drops dead interned entries. No worker threads → `Unsupported`; queue full → `WouldBlock` ([workers](core.md)).
-2. Setup: once `handle.get()` yields `Some(Ok(asset))` (borrow `&CachedAsset`), call `asset.instantiate(&mut scene)?` (shares `Geometry`/`SharedImage` Arcs) and `scene.update_world()`. Create `ResidencyManager::new(&device, &queue, ResourceBudget { geometry_bytes: 128 << 20, texture_bytes: 256 << 20, upload_bytes_per_frame: 8 << 20 })` (`ResourceBudget::default()` uses these defaults). Set `manager.display_bytes` (persistent atlas storage) before planning, `detail_side` for two-tier displays, and `eviction_limit`/`creation_limit` if needed. `texture_bytes` must include `display_bytes` or `update` returns `TextureError::InvalidSize`.
-3. Each frame, after scene transforms are settled:
+## Invariants
+
+- Keep `AssetHandle` alive while using the asset (dropping all handles cancels work & releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
+- `ResourceBudget.texture_bytes` **must** include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
+- Never draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. Single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
+- Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/env only when `manager.generation` changes.
+
+## Setup & Frame Loop
+
 ```rust
-pipe.capture_view(&mut scene, camera, &target)?; // once; do not mutate transforms afterward
-let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-manager.begin_frame(&mut gpu.pool); // resets stats, polls pages, trims pool
-let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?; // mesh LODs + material mips
-// optional: manager.stream_instances(stream, allowance)?;
-let stats = manager.update(&mut gpu.pool)?; // uploads textures, sets pool upload budget
-drop(gpu); // unlock BEFORE submit/draw
+// Default ResourceBudget: { geometry_bytes: 128<<20, texture_bytes: 256<<20, upload_bytes_per_frame: 8<<20 }
+let loader = AssetLoader { metadata_budget: Some(256 << 20), ..Default::default() }; // range-streaming
+let handle = loader.request("world.vela")?; // poll handle.get() (or handle.wait() for tools)
+// Once Some(Ok(asset)): asset.instantiate(&mut scene)?; scene.update_world();
+let mut manager = ResidencyManager::new(&device, &queue, ResourceBudget::default());
+
+// Per frame after transforms settle:
+pipe.capture_view(&mut scene, camera, &target)?; // do NOT mutate transforms after
+let mut gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+manager.begin_frame(&mut gpu.pool);
+let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?; // mesh LODs + projected mips
+let stats = manager.update(&mut gpu.pool)?; // writes queue, sets Budgeted pool policy
+drop(gpu);
+if !ready { queue.submit([]); return Ok(()); }
+if manager.generation != last_gen {
+    if !asset.materials.is_empty() { pipe.set_materials(manager.materials(asset)?)?; }
+    if let Some(img) = &asset.images[Slot::Environment as usize]
+        && let Some(tex) = manager.texture(img) && let Some(sh) = &asset.diffuse {
+        vela::asset::upload::install_environment(&mut pipe.renderer, &queue, tex, sh);
+    }
+    last_gen = manager.generation;
+}
+pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?;
 ```
-- `prepare_view` (`visibility-streaming`) admits the `RenderList`'s selected mesh LODs and requests material mips using projected screen pixels per row; multiple views may call `request_projected` before `update`. `prepare_meshes` returns `Ok(false)` when this frame's allowance cannot admit a mesh and `Err(BufferTooLarge { required, limit })` when one mesh exceeds `upload_bytes_per_frame` or `geometry_bytes`; `prepare_view` = `prepare_meshes` + `request_view`. On `!ready`: `queue.submit([]);` and retry next frame — never draw missing meshes.
-- `begin_frame`/`update` switch `gpu.pool.policy` to `StreamingPolicy::Budgeted` with geometry cap `geometry_bytes` and the remaining upload budget; queue writes happen inside `update`. `stream_instances` runs after mesh admission and before `update`; pass an allowance and call `stream.request(offset, priority)` (`InstanceStream::new(&device, source, page_bytes, capacity)`, `page_bytes % 4 == 0`; instance uploads advance in 4-byte increments and only fully written pages join `stream.active`, unlike flat meshes which upload atomically).
-- Rebind only on `manager.generation` change: `if !asset.materials.is_empty() { pipe.set_materials(manager.materials(asset)?)?; }`; for environment `if let Some(image) = &asset.images[Slot::Environment as usize] && let Some(tex) = manager.texture(image) && let Some(sh) = &asset.diffuse { vela::asset::upload::install_environment(&mut pipe.renderer, &queue, tex, sh); }`; then record the generation. Old material snapshots retain GPU allocations. Finally `pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?` (same submission; see [render](render.md)).
-- `ResourceStats` (`stats`): `texture_bytes`, `geometry_bytes`, `texture_uploaded`, `geometry_uploaded`, `instance_uploaded`, `texture_copied`, `pending`, `denied`, `evicted`, `cache_hits`, `resident`. All host uploads share `upload_bytes_per_frame` (`remaining_upload()` subtracts geometry/instance/texture uploads). A coarse tail stays visible while a replacement is pending: pending ≠ missing; `stats.pending` is not an error.
 
-Page cache / images:
-- `SharedImage` tails are the largest valid mip suffix within budget/device limit (`tail`, `resolution` with 85% hysteresis; `can_replace` requires full upload before replacing an old tail). `range-streaming` pages compressed mips via `PageCache` (default 32 MiB, `WINDOW = 4 MiB`, polled in `begin_frame`; CPU budget covers resident + outstanding compressed pages, not pinned metadata/decoded meshes). Files must stay immutable until the last request retires; `Source::index_limited(path, metadata_limit, max_file_bytes)` returns a `CachedAsset` whose `SharedImage`s each carry `disk: Option<Arc<Source>>`.
-- On-disk payloads are read with `Source::read` on shared workers; no worker pool → `Unsupported`; max 64 pending pages. `upload_bytes_per_frame < 16` cannot upload one BC block and stalls refinement (previews may still queue). `atomic_swap` entries cannot hold old + new tails simultaneously and swap only on a complete transfer.
-- `mip-reuse` copies retained smaller mips on-device (`stats.texture_copied`, no host bandwidth); otherwise they are re-uploaded. Display tile caches can key on `manager.generation` and track `display_bytes`.
-
-DAG streaming:
-- Default `GeometryPool.policy = StreamingPolicy::Immediate` uploads all DAG groups on `ensure`. For budgeted pages set `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (`src/streaming.rs`): the terminal coarse cut (`ClusterDag::pinned_group_count`) is pinned first; finer groups stream top-down on GPU demand and leaf groups evict first above the cap; admission fade lasts `ADMISSION_FRAMES = 8`. Pinned coarse pages may exceed `max_resident_bytes`; pool `StreamingStats` exposes counters for HUD/DevTools. Combining with `ResidencyManager` makes `update` own the pool budget.
-
-Checks / symptoms: `BufferTooLarge` → raise `upload_bytes_per_frame`/`geometry_bytes` (flat meshes are atomic; instance pages upload incrementally in 4-byte steps); textures stuck coarse → check `texture_bytes` cap, pending `PageCache` reads, worker pool and `upload_bytes_per_frame >= 16`; geometry/table stale after promotion → rebind on `generation` (`materials`/`install_environment`); black/placeholder frames while loading → keep the coarse fallback, do not treat pending as missing; `InvalidSize` from `update` → `display_bytes` over `texture_bytes`; `Unsupported` from `AssetLoader`/`PageCache` → no helpers ([workers](core.md)); instance pages missing → ensure `stream_instances` runs after `prepare_meshes`, before `update`, and offsets fit `source.len`.
+- **`InstanceStream` (`range-streaming`):** `InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)` → `stream.request(offset, prio)` → `manager.stream_instances(stream, allowance)?` before `update`.
+- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`).
+- **Diagnostics:** `stats` (`ResourceStats`), `gpu.pool.streaming_stats()`, `pipe.supports_gpu_cull()`.

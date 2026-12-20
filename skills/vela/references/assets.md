@@ -1,46 +1,40 @@
-# Bake, load & stream assets
+# Bake & Load Assets (`.vela`, `.vanim`, `.vaud`, `.ktx2`, `.obj`)
 
-Formats (match `.vela` bake profile to app + GPU):
-- `.vela` → `Asset` container: `Surface`s, shared `Geometry`s, nodes, images in `Slot::{Base,Normal,Orm,Emissive,Environment}`; `Asset::read(&bytes)?` (`asset`). Meshes restore flat GPU meshlets (descriptors + local vertex/triangle tables), **not** a baked DAG; the CPU fallback is expanded from meshlets on read. V1/V2 imply BC; V3 tags the codec (`PROFILE_VERSION`); bucket arrays need `texture-buckets` (`BUCKET_VERSION`, `IMAGE_SLOTS = 9`). See `src/asset/mod.rs`, `src/asset/read.rs`.
-- `.vanim` → animation bundle: `--features animation`; read `vela::animation::archive::AnimationAsset::read(&bytes)?` (`animation-asset`); see [animation](animation.md).
-- `.vaud` → audio archive: `--features audio`; runtime `Clip::from_archive(&bytes)?` (`audio-asset`); see [audio](audio.md).
-- `.ktx2` → native GPU container (`ktx2`, `zstd` optional): `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; target-native blocks, top-left `rd`, identity `rgba`, no transcoding/color conversion (`crates/vela-texture/src/container.rs`).
-- `.png/.hdr/.gltf/.glb` are bake inputs, not runtime reads; glTF textures bake into profiles. `.obj` is both a bake input and runtime-decodable: `obj` feature exposes `vela::obj::decode_groups(&bytes)?` / `decode(&bytes)?` (`src/obj.rs`).
+Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 
-Static glTF scenes with cameras and lights (`scene` feature on `vela-bake`, `asset-scene` on `vela-engine`):
+## Invariants & glTF Fidelity Checklist
+
+- **Pure-Rust `vela-bake`** (glTF/GLB, OBJ, PNG, HDR, WAV/FLAC/Opus/Vorbis — no external DCC CLI or Python).
+- **Automatic conversions (never apply twice):**
+  - Normals: `vela-bake` auto-flips glTF green (`flip_green`) from `-dP/dv` → Vela **`+dP/dv`** before mip filtering.
+  - Lights (`scene` feature): glTF `KHR_lights_punctual` point/spot candela × **`4π`** → V4 `Component.value`; `Component::attach` divides by `4π` back to `PointLight`/`SpotLight`.
+  - `WORLD` component spawns `HemisphereLight` (visible hemispheres sum — check `asset.components` before adding fill).
+- **glTF limits:** `KHR_texture_transform` is **not** applied (bake UVs into `TEXCOORD_0`); `COLOR_0` is stored in `.vela` but **ignored by standard GPU shaders**; `.vanim` ignores external image URIs ([animation.md](animation.md)).
+- **Inspect without Python binary parsers:** use `vela-bake ... --report out.json` (`devtools`) + `jq`, or `Asset::read(&bytes)?` in Rust. Match bake profile to app (`bc`→`profile-bc`, `astc`→`profile-astc`, `etc2`→`profile-etc2`).
+
+## Bake & Load
+
 ```sh
-cargo run --release -p vela-bake --features scene,texture-buckets -- scene.glb /tmp/scene.vela
-cargo run --release --example baked --features asset-scene,texture-buckets,showcase,profile-bc -- /tmp/scene.vela /tmp/preview.png
+cargo install vela-bake --features scene,texture-buckets,animation,audio
+vela-bake scene.glb scene.vela --environment sky.hdr --report scene.json # + --profile astc|etc2 --base-color PNG --size 128 --samples 128
+vela-bake actor.glb actor.vanim
+vela-bake clip.wav clip.vaud --audio-rate 48000
 ```
-`scene` imports perspective cameras and `KHR_lights_punctual` directional/point/spot lights straight from `.gltf`/`.glb` in pure Rust (zero external tools). V4 (`asset-scene`) stores ordered `Component` records after node names: perspective cameras, sun, points, spots, area lights (`AREA` → `RectAreaLight`), hemisphere world, and scene color management (`VIEW_COLOR` → `asset.color_management()`, apply via `cm.apply(&mut post.settings)`). Enable `clustered-lights` (and `area-lights` for native `RectAreaLight`) to draw local lights.
 
-Bake (`cargo install vela-bake`; `--features profile-astc --force` to switch):
-```sh
-cargo install vela-bake
-vela-bake model.glb model.vela --environment sky.hdr
-vela-bake model.glb model.mobile.vela --profile astc
-```
-- Flags: `--environment HDR` (sky cube + SH; omit when none), `--base-color PNG` (replaces the Base slot array with a single layer, clears the secondary Base bucket, and assigns every material's base map layer to 0), `--size 128 --samples 128` (environment bake), `--profile bc|astc|etc2` (baker features `profile-bc|profile-astc|profile-etc2`), `--report FILE.json` (`devtools`), `-o FILE`. Sources `crates/vela-bake/src/main.rs`; Rust API `Bake::open_profile` → `.base_map`/`.environment` → `.write(&mut bytes)?` (`crates/vela-bake/src/lib.rs`).
-- Match bake + app + adapter: default BC → app `profile-bc` (`texture-bc5/bc6h/bc7`); `--profile astc` → app `profile-astc`; `--profile etc2` → app `profile-etc2`. Mobile environments store HDR cubes as `Rgba16Float`; BC uses BC6H. Base/emissive sRGB; normals/ORM linear. Missing UV → (0,0). Keep external glTF files under the model directory.
-
-Load once:
 ```rust
-use vela::prelude::*;
-let bytes = std::fs::read("model.vela")?;
-let asset = vela::asset::Asset::read(&bytes)?;               // asset
-let ids = asset.instantiate(&mut scene)?;                    // shares Geometry Arcs
-scene.update_world();
-if !asset.materials.is_empty() {                             // pbr + advanced-lighting
-    pipe.set_materials(asset.upload_materials(&device, &queue)?)?; // or upload_materials_with_extra(&device, &queue, &extra)
-}
-asset.upload_environment(&mut pipe.renderer, &queue)?;        // ibl; false when absent
-```
-- `instantiate` applies `Surface` scalars/base map and (with `pbr`) sets `Mesh::material_id`; every call shares immutable geometry, including baked culling streams. Call `set_materials`/`upload_environment` before the first render; reinstall after table edits. Without `pbr`, mesh `base_map` needs `textures` + `gpu::Renderer::with_textures`; scalar path uses `Material` only. See [materials](materials.md), [render](render.md).
-- Raw bytes/paths: `Asset::read` borrows the buffer; `ResourceCache::decode(Vec<u8>)` (`asset-cache`) returns owned `CachedAsset` and interns identical `Arc<SharedImage>` / `Arc<Data>` by content (`src/asset/cache.rs`). `AssetLoader` (`async-asset`) is single-flight/non-blocking: `let h = loader.request(path)?;` → poll `h.get()` (or `h.wait()` for one-shot); keep `AssetHandle` alive while using it; drop all to cancel/release; `loader.invalidate(path)?`; raise `max_file_bytes` (512 MiB default). Custom packs, atlas/UV transforms and row order → [coordinates](coordinates.md); disk-paged/GPU residency lifecycle → [streaming](streaming.md).
-- `ResourceCache` keeps only weak entries; `prune()` removes dead ones. `Arc<SharedImage>` owns **CPU** file bytes/level ranges (and optional `disk` source), not GPU textures; residency may evict uploaded GPU textures independently.
+// AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>, #[cfg(asset-scene)] components: Vec<Component>, images, diffuse }
+// vela::asset::components: SUN=1, POINT=2, SPOT=3, AREA=4 (RectAreaLight), CAMERA=5, WORLD=6, VIEW_COLOR=7
+// ColorManagement { view_transform: ViewTransform, look: ViewLook, exposure: f32, gamma: f32 }
+use vela::{asset::Asset, prelude::*};
 
-Checks / symptoms:
-- `AssetError::UnsupportedVersion` → rebake with current baker (or enable `texture-buckets` for v2 buckets); `AssetError::Texture/Geometry` → corrupt or wrong version.
-- `TextureError::UnsupportedFormat` at upload → enable matching `texture-*` feature and device feature; bake profile must match adapter (`bc|astc|etc2`).
-- `AssetLoader::request` `Unsupported` → no worker threads (use blocking `read` or [workers](core.md)); `WouldBlock` → queue full, retry.
-- Missing UVs sample (0,0); profiles baked for another GPU fail `device.features()` checks.
+let bytes = std::fs::read("scene.vela")?;
+let asset = Asset::read(&bytes)?;
+let ids = asset.instantiate(&mut scene)?; // shares Geometry Arcs + V4 components
+scene.update_world();
+if !asset.materials.is_empty() {
+    pipe.set_materials(asset.upload_materials(&device, &queue)?)?; // or upload_materials_with_extra
+}
+asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
+if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post
+```
+- Runtime containers: `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`; caching/async → [streaming.md](streaming.md).

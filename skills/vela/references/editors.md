@@ -44,4 +44,4 @@ let event = surface.update(vela::ui::UiInput {
 assert!(matches!(event, Some(Event::Click(Msg::Apply))));
 ```
 
-Also check release outside, cancellation, Tab and accept, Escape in a dialog, `Insert("ab") → Backspace → Insert("c")` → `ac`, and model changes after reduction. Build populated panels at compact and normal sizes. A [capture](capture.md) with default input verifies paint, not interaction. Sources: `crates/vela-ui/src/kit/{layout,interaction}.rs`, `tests/cpu/gameplay.rs`.
+Also check release outside, cancellation, Tab and accept, Escape in a dialog, `Insert("ab") → Backspace → Insert("c")` → `ac`, and model changes after reduction. Build populated panels at compact and normal sizes. A [capture](capture.md) with default input verifies paint, not interaction. Module: `vela::ui::kit`.

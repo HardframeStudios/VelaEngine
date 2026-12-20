@@ -1,60 +1,38 @@
-# Native desktop: surface, pacing, mouse capture
+# Desktop Window, `FramePacer`, macOS Occlusion & Mouse Grab
 
-`devtools` includes `desktop` (winit 0.30, wgpu 30). Use `vela::winit`, `vela::gpu::{self, wgpu as w}`, `vela::pacing::FramePacer`. No Vela `App` required. Headless? [Skip the window](embedding.md).
+Feature: `desktop` (`vela::winit`, `vela::pacing::FramePacer`; native desktop only).
+`use vela::{gpu::{self, wgpu as w}, pacing::FramePacer, winit::{event::{DeviceEvent, StartCause, WindowEvent}, event_loop::ControlFlow, window::{CursorGrabMode, Window}}};`
 
-## Create once, in `resumed`
+## Invariants
 
-`EventLoop::new()?.run_app(&mut host)?` on the main thread. Guard against repeated `resumed`; hold window, surface, config, renderer and pacer together. This fragment uses `events: &ActiveEventLoop`, `anyhow::Context`, `pollster`, `std::sync::Arc` and `vela::winit::window::Window`.
+- **macOS occlusion spin & MCP deadlock:** When occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio. `inspector.occluded_target()` is `Some` **only during active media capture** (60 Hz cap), so `frame`/`scene`/`control` still time out unless you set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
+- **Create `Surface` BEFORE `request_adapter`**, pass `config.format` (may be BGRA8 sRGB) to all output pipelines, and OR `COPY_SRC` into `config.usage` for live DevTools capture. Skip acquire at `0×0`; never `configure` with a live frame.
+- **No double-counted mouse look:** while grabbed & feeding `DeviceEvent::MouseMotion`, do NOT forward `WindowEvent::CursorMoved` to `actions.window_event` ([input.md](input.md)).
+
+## Surface Init & Event Loop
 
 ```rust
-let window = Arc::new(events.create_window(Window::default_attributes())?);
+let window = std::sync::Arc::new(events.create_window(Window::default_attributes())?);
 let mut desc = w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
 desc.flags = gpu::instance_flags();
 let instance = w::Instance::new(desc);
 let surface = instance.create_surface(window.clone())?;
-let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-    compatible_surface: Some(&surface), ..Default::default()
-}))?;
+let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))?;
 let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
 let size = window.inner_size();
 let caps = surface.get_capabilities(&adapter);
-let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))
-    .context("no surface config")?;
-config.format = caps.formats.into_iter().find(w::TextureFormat::is_srgb)
-    .context("need sRGB output or explicit display encoding")?;
+let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).ok_or("surface")?;
+config.format = caps.formats.into_iter().find(w::TextureFormat::is_srgb).ok_or("srgb")?;
+config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
 config.present_mode = gpu::pick_present_mode(&caps.present_modes, vsync);
 surface.configure(&device, &config);
 window.request_redraw();
 ```
 
-Pass `config.format` to **every final-output pipeline**, post and HUD. Don't hardcode RGBA: surfaces can be BGRA. Moving an `Arc` clone into `create_surface` allows `w::Surface<'static>` without borrowing a field. Adapter selection comes **after** surface creation. `..Default::default()` fills version-specific options like `apply_limit_buckets`.
-
-## Drive one frame
-
-1. Forward **every** `WindowEvent` to `pacer.window_event(&event)` first. Feed [input](input.md). Exit on `CloseRequested`. On `Resized` with nonzero physical size update config, reconfigure, recreate matching scene attachments and request redraw. Skip acquisition at zero size; never configure with a live old surface texture.
-2. Draw on `RedrawRequested`. Also draw from `about_to_wait` **only if** `pacer.about_to_wait(events, vsync)` returns true: this selects Poll for a visible uncapped window, Wait otherwise. Changing present mode alone may still leave redraws display-paced.
-3. Match `surface.get_current_texture()` (`w::CurrentSurfaceTexture`, not an older `Result`):
-   - `Success(frame) | Suboptimal(frame)` → create view, advance once, render and submit, `window.pre_present_notify(); queue.present(frame); pacer.presented(&window, vsync);`.
-   - `Lost | Outdated` → reconfigure with current nonzero dimensions, request another redraw. `Timeout | Occluded` → `pacer.starved(&window)`; don't spin. `Validation` → report and stop, not a retry loop.
-4. Propagate callback errors by storing the error on the host, calling `events.exit()` and returning it after `run_app`. If a paused or hidden host accepts [DevTools](devtools.md) commands, keep pumping commands even when not advancing; wake the event loop if needed.
-
-## Window exists, but no frames arrive
-
-Track nonzero extent, `Occluded` changes, redraw requests, actual `RedrawRequested` events, acquisition results, submissions and presents separately. A responsive [DevTools](devtools.md) server is not a present counter.
-
-- No redraw event: a minimized or occluded window (including one on an inactive macOS Space) may not get a display callback. `FramePacer.hidden` makes `about_to_wait` select `Wait` **even without vsync**. `Occluded(false)` or `RedrawRequested` clears `hidden`; request a redraw on becoming visible.
-- Redraw without acquisition: check physical size, last surface result and `starved`. It marks the window hidden and requests another redraw rather than busy-polling.
-- Acquisition without a present: trace errors between encoding, submission and `queue.present`. Check early returns, especially during loading or pause.
-- Frame-count limits cannot expire if draws never start. Use a wall-clock deadline independent of redraws for automated runs. To check rendering without compositor callbacks use [offscreen GPU capture](capture.md); test resize, presentation and pointer input with a visible surface.
-
-## FPS mouse look
-
-On user gesture, with `use vela::winit::window::CursorGrabMode;`:
-
-```rust
-let grabbed = window.set_cursor_grab(CursorGrabMode::Locked)
-    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok();
-window.set_cursor_visible(!grabbed);
-```
-
-Store `grabbed`. While focused and grabbed, use `ApplicationHandler::device_event` → `DeviceEvent::MouseMotion { delta: (dx, dy) }` for relative look, not absolute `CursorMoved` as well. Clamp pitch. Confined is a fallback, not a guarantee of raw input. On Escape or `Focused(false)` release with `CursorGrabMode::None`, restore visibility, clear capture/held state and accumulated deltas. On failure leave a visible cursor and offer drag-to-look.
+1. **`window_event`:** `pacer.window_event(&event)` first; feed `Actions`; on `Resized` (nonzero) reconfigure + recreate scene targets + redraw; on `CloseRequested` call `events.exit()`.
+2. **`about_to_wait`:** draw iff `pacer.about_to_wait(events, vsync)` returns `true`. If `pacer.hidden`, set `ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))`.
+3. **`new_events`:** on `StartCause::ResumeTimeReached { .. }` while `pacer.hidden`, pump `inspector`; if `let Some(v) = inspector.occluded_target(&device, &config)`, render to `v` and call `inspector.capture_surface(&device, &queue, v.texture())`.
+4. **`RedrawRequested`:** match `surface.get_current_texture()` (`w::CurrentSurfaceTexture`):
+   - `Success(f) | Suboptimal(f)` → advance once, render, `inspector.capture_surface(&device, &queue, &f.texture)`, `window.pre_present_notify(); queue.present(f); pacer.presented(&window, vsync);`
+   - `Lost | Outdated` → reconfigure + redraw · `Timeout | Occluded` → `pacer.hidden = true` · `Validation` → record error + `events.exit()`.
+5. **FPS grab:** `let g = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok(); window.set_cursor_visible(!g);` — read `DeviceEvent::MouseMotion { delta }` while focused; release + `actions.cancel()` on Esc/`Focused(false)`.

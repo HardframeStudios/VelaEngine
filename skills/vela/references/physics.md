@@ -1,44 +1,60 @@
-# Physics
+# Physics: Collision, SpatialWorld, Character, Dynamics & Fracture
 
-Features: `collision` → `physics`/`collision` (`Aabb`, `OrientedBox`, `Sphere`, `Capsule`, `Shape`, `Contact`, mesh); `spatial` → `SpatialWorld`, BVH, raycast, sweeps; `character` → `Character`; `dynamics` → `Body`, `Dynamics`, `Distance`; `gameplay` includes character only. Y-up, right-handed, world-space. Prelude's `Sphere` is cloud `CloudSphere`: import physics `Sphere` explicitly/aliased.
+Features: `collision`, `spatial`, `character`, `dynamics`, `fracture` (`gameplay` pulls `character`). 3D fluid/spatial-hash → [fluids-water](fluids-water.md).
+**Imports:** `use vela::physics::{Aabb, Capsule, Character, Collider, Contact, Filter, OrientedBox, Ray, RayHit, Shape, SpatialWorld, Sphere as PhysSphere, SweepHit, narrowphase};` (`prelude::Sphere` is `CloudSphere`!)
+
+## Math & Invariants
+
+- **`Capsule` is strictly Y-aligned:** segment `[center - Y*half_segment, center + Y*half_segment]` (`half_segment` excludes caps). Rotate rays/segments into link space for arbitrary axes.
+- **`Capsule::separation(Shape) -> Option<Contact>` sign convention:** `signed_separation = -depth`; `normal` pushes capsule out of obstacle; **`depth > 0` hit, `depth == 0` touch, `depth < 0` gap → ALWAYS filter `depth >= 0.`** (or use `space.overlap_capsule`).
+- **BVH rules:** `SpatialWorld::rebuild()` **reorders `colliders` in place** (key by `Collider.id`, never index). `space.dynamic` scans linearly O(N) (keep small). Batch multi-node entities with 1 `space.query(union_aabb, ...)` instead of per-node `overlap_capsule`.
+- **`Character::step(space, motion_xz, jump, dt)`:** `motion` is **XZ displacement** (Y ignored); does not continuously sweep rotating obstacles. **`Dynamics`:** swept spheres + `Distance` links only (no rotation, no body-body).
+
+## Public API Cheat-Sheet
 
 ```rust
-use vela::prelude::*;
-use vela::physics::{Aabb, Capsule, Character, Collider, Filter, Shape, SpatialWorld};
+Shape::{ Box(Aabb), OrientedBox(OrientedBox), Sphere(PhysSphere), Capsule(Capsule), Triangle([Vec3; 3]) } // .bounds() -> Aabb
+Aabb { center, half } // from_min_max, overlaps, contact, sweep, move_and_slide, transformed, swept, attached(pose,j,m)
+OrientedBox { center, half, rotation: Quat } // new, from_aabb, from_transform(local_aabb, pos, rot), valid, bounds
+PhysSphere { center, radius } // contact(Sphere), contact_box(Aabb), contact_oriented_box(OrientedBox)
+Ray { origin, direction } // slab(aabb,lim), oriented_box(obb,lim), relative_slabs(lo,hi,lim), triangle(tri), capsule(c), hit(col,lim)
+Collider { id: u32, layers: u32, shape: Shape }   // new(id, shape) -> layers = u32::MAX
+Filter   { layers: u32, ignore: Option<u32> }     // Default: all layers, None
+// narrowphase::{ point_triangle(p, tri), edge_delta(c, a, b), segment_box_delta(a, v, half), capsule_oriented_box(c, obb) }
+// Character::new(body) defaults: gravity=19.6, jump_speed=6.2, slope_limit=45°(rad), snap=0.12, step_height=0., skin=0.001
+// Geometry::append_colliders(&self, world: Affine3A, id, &mut Vec<Collider>); Geometry::contact_sphere(world, sphere)
+```
 
-let space = SpatialWorld::new(vec![Collider::new(0, Shape::Box(Aabb {
-    center: Vec3::new(0., -0.5, 0.), half: Vec3::new(20., 0.5, 20.),
-}))]);
-let mut player = Character::new(Capsule { center: Vec3::Y, radius: 0.35, half_segment: 0.65 });
-player.step_height = 0.3; // 0 disables step-up
+## Kinematic Door (`OrientedBox`) + Batched Swarm Query
 
-fn step_actor(scene: &mut Scene, actor: Object, space: &SpatialWorld, player: &mut Character,
-              motion: Vec3, jump: bool, dt: f32) -> Result<(), SceneError> {
-    player.step(space, motion, jump, dt); // displacement, not velocity
-    scene.transform_mut(actor)?.position = player.body.center; // local transform
-    scene.update_world(); // before sensors/render
-    Ok(())
+```rust
+let mut space = SpatialWorld::new(static_colliders); // exclude moving leaf from static append_colliders
+space.dynamic.push(Collider::new(DOOR_ID, Shape::OrientedBox(OrientedBox::from_transform(door_aabb, pos, rot))));
+let next = OrientedBox::from_transform(door_aabb, pos, next_rot);
+if player.body.separation(Shape::OrientedBox(next)).is_none_or(|c| c.depth < 0.01) {
+    space.dynamic[door_idx].shape = Shape::OrientedBox(next);
+    scene.transform_mut(door_obj)?.rotation = next_rot;
+}
+player.step(&space, move_xz, jump, dt);
+scene.transform_mut(player_obj)?.position = player.body.center;
+scene.update_world();
+
+// Batched BVH query (1 traversal per entity instead of N):
+candidates.clear();
+space.query(entity_union_aabb, filter, |c| candidates.push(c.shape));
+for p in &mut chain_nodes {
+    let probe = Capsule { center: *p, half_segment: 0., radius: link_r };
+    for &s in &candidates { if let Some(h) = probe.separation(s) && h.depth > 0. { *p += h.normal * h.depth; } }
 }
 ```
 
-- **Runtime fracture:** `fracture` → `physics::fracture::Voronoi::new(site_count, cut_count)`. `fracture(aabb, &cuts, &sites, |face| ...)` clips in 3D. Extra planes use `n.dot(p) <= w`. Provide distinct finite sites, non-redundant cuts. Faces wind outward from `face.cell`; reverse for `face.neighbor` if present. The callback borrows scratch: copy before returning. Empty cells emit nothing. Sum `a.dot(b.cross(c))/6` over oriented triangles for volume, multiply each term by `(a+b+c)/4` before summing for the first moment.
-- **World/queries:** `Collider { id, layers, shape }` (`layers` all default); `id` identifies the owner, so IDs need not be unique — all triangles of one mesh share its ID. `new` builds BVH; `rebuild()` after static edits; never mutate while borrowed; `dynamic` scans linearly. `Filter { layers, ignore }` intersects layers and skips `ignore == Some(id)`. `raycast(origin, dir, limit, filter) -> Option<RayHit { id, distance, normal, point }>` (dir need not normalize; inside = 0); `query(aabb, filter, |c|)`; `query_limits([min, max], filter, |c|)`; `sweep_capsule(capsule, delta, filter) -> Option<(u32, SweepHit)>`; `sweep_capsule_hits(capsule, delta, filter, |id, hit|)`; `overlap_capsule(capsule, filter, |id, contact|)`; `Capsule::separation(Shape)`; `Capsule::sweep(Shape, delta)`. `SweepHit { fraction, contact: Contact { normal, depth } }` (positive depth = initial overlap).
-- **Character:** `step(&space, motion, jump, dt) -> Vec3` handles slopes/walls/snap; `motion` is XZ displacement and its Y component is ignored; gravity `19.6`, `jump_speed` `6.2`, `slope_limit` in radians (`0..=π/2`, default `45°` = `0.785398`), `snap` `0.12`, `skin` `0.001`, `step_height` `0`. Invalid input → `ZERO`; jump requires `ground.is_some()`. Filter out own collider; copy `body.center`/`feet()` to scene; `climb` handles curbs.
-- **Primitives/meshes:** `Aabb::sweep(Aabb, delta)`, `Aabb::move_and_slide(&mut self, &[Aabb], delta) -> Movement { displacement, normals }`, `Aabb::contact`, `Aabb::overlaps`, `Sphere::contact`/`contact_box`, `Aabb::from_min_max`, `OrientedBox::from_transform(local_aabb, translation, rotation)` (single hinged/rotated box collider for rays, capsule separation and sweeps without rebuilding static BVH). `Geometry::append_colliders(&self, world: Affine3A, id, &mut Vec<Collider>)` (`spatial`, one triangle collider per face, all sharing `id`) before `SpatialWorld::new`; `Geometry::contact_sphere(&self, world: Affine3A, sphere) -> Option<MeshContact { contact, point, triangle }>` CPU deepest contact (nonuniform ok; `Aabb::attached` for GPU-deform).
+## `Dynamics` & `Voronoi` Fracture
 
 ```rust
-// Dynamics (feature `dynamics`): translation-only swept spheres, no angular solver.
 use vela::physics::{Sphere as PhysSphere, dynamics::{Body, Dynamics}, solver::Distance};
 let mut sim = Dynamics::default();
-let body = |center, inverse_mass| Body {
-    sphere: PhysSphere { center, radius: 0.5 },
-    velocity: Vec3::ZERO, inverse_mass, restitution: 0.4, friction: 0.5,
-};
-sim.bodies.extend([body(Vec3::Y, 1.), body(Vec3::Y * 2., 0.)]); // 0 pins
-sim.constraints.push(Distance { a: 0, b: 1, length: 2. }); // valid body indices
-sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4); // dt > 0 finite
+sim.bodies.push(Body { sphere: PhysSphere { center: Vec3::Y, radius: 0.5 }, velocity: Vec3::ZERO, inverse_mass: 1., restitution: 0.4, friction: 0.5 }); // inv_mass=0 pins
+sim.constraints.push(Distance { a: 0, b: 1, length: 2. });
+sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
-
-- **Dynamics/pitfalls:** `Body { sphere, velocity, inverse_mass, restitution, friction }` (`0` pins); `impulse`, `move_in`, `move_projected`, `sweep_integrated`; `step` = gravity + static CCD + positional `Distance` links; no rotation, dynamic pairs, stacking or articulation; set `sim.filter`; `filter.ignore` must equal collider `id`; spawn outside solids.
-
-Tests: `crates/vela-physics/tests/queries.rs`, `tests/cpu/collision.rs`.
+- **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts, &sites, |face| ...)` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).

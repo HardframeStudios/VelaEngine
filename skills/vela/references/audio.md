@@ -1,22 +1,33 @@
-# Audio: mixer, voices, scene, streaming & output
+# Audio: `Playback`, `AudioControl`, `Decoder`, `Output` & `AudioScene`
 
-Add `vela` features as needed: `audio` → `Clip`/`Mixer`/`Voice` (resident offline core). `audio-voices` → `AudioRenderer::channel`, `AudioControl`, `AudioHandle`, `Playback`, `AudioBus`, `VoiceBudget`, `AudioError` (`AudioRenderer` is **not** in bare `audio`). `audio-output` → `Output::system/play` (cpal). `audio-spatial` → `Emitter`/`Listener`. `audio-scene` (= voices + spatial) → `AudioScene`, `AudioSource`, `AudioListener`. `audio-occlusion` (= scene + physics `spatial`) → `Occlusion`, `sync_occluded`. `audio-hrtf` binaural, `audio-reverb` tail, `audio-room` 2D wave solver, `audio-stream` ring queue, `audio-asset` VAUD, `audio-vorbis/opus/flac/wav` → `decode::Decoder`. `audio-demo` bundles the demo features (not codec/archive).
+Features: `audio` (`Clip`,`Mixer`,`Voice`), `audio-voices` (`Playback`,`AudioControl`,`AudioRenderer`,`AudioCommand`,`VoiceBudget`), `audio-output` (`Output`), `audio-spatial`, `audio-scene`, `audio-occlusion`, `audio-hrtf`, `audio-reverb`, `audio-room`, `audio-asset` (`.vaud`), `audio-stream`, `audio-{wav,flac,opus,vorbis}`.
+
+## Invariants
+
+- **`AudioControl` has ONLY 4 methods (`play`, `send`, `contains`, `collect`):** live stop/gain/pitch/bus edits go through **`control.send(AudioCommand::...)`**!
+- **File vs in-memory decode:** `Decoder::open(path)` decodes WAV/FLAC/Opus/Vorbis from disk. `Decoder::new` expects `Box<dyn symphonia::core::io::MediaSource>` (`symphonia` is NOT re-exported) → for embedded/in-memory bytes, bake `.vaud` and load **`Clip::from_archive(&bytes)?`** (`audio-asset`).
+- **Keep `cpal::Stream` alive on owner thread** (dropping stops playback); `Output::play` callback is `FnMut(&mut [Frame]) + Send + 'static` (no locks/alloc/I/O).
+- **Slots & queues:** `AudioError::{InvalidClip, NoSlots, QueueFull, Disconnected}`. Renderer must keep running to reclaim finished slots (`collect()`). On `QueueFull`, retry next frame. `renderer.voice(handle)` is `None` until `render` processes `Play`.
+
+## Structs & Live Spatial Recipe
 
 ```rust
-use vela::audio::{AudioRenderer, Playback};
-let (mut control, mut renderer) = AudioRenderer::channel(rate, [clip], 4, 4, 8); // rate, clips, slots, budget, queue
-// budget==0 mutes all voices; slots=live handles; queue=command ring
-let handle = control.play(0, Playback::default())?; // Result<AudioHandle, AudioError>
-let mut block = [[0.; 2]; 2048];
-renderer.render(&mut block); // Δt = 2048/rate; applies queued commands, mixes, recycles finished slots
+// Playback { route: AudioBus::Effects, priority: 0, gain: 1., pitch: 1., looping: false, #[cfg(spatial)] emitter: None }
+// Occlusion { filter: physics::Filter::default(), transmission: 0.25, radius: 0. } // radius>0 adds 4 disk rays (5 total)
+use vela::{audio::{decode::Decoder, output::Output}, prelude::*};
+
+let out = Output::system()?;
+let rate = out.config.sample_rate();
+let clip = Decoder::open("shot.wav")?.clip()?.resampled(rate); // or Clip::from_archive(&vaud_bytes)?
+let (mut renderer, control) = AudioRenderer::channel(rate, vec![clip], 32, 16, 128);
+let _stream = out.play(move |blk| renderer.render(blk), |e| eprintln!("audio: {e}"))?;
+
+let mut audio = AudioScene::new(control);
+let h = audio.control.play(0, Playback { gain: 0.8, pitch: 1.05, ..Default::default() })?;
+scene.add("cam").with(AudioListener::default());
+scene.add("src").at(3., 1., -4.).with(AudioSource::new(h));
+// In Extract after scene.update_world():
+audio.sync(&scene)?; // or audio.sync_occluded(&scene, &space)?
 ```
-
-- **Offline mixer:** `let mut mixer = Mixer::new(rate, capacity); mixer.voices.push(Voice::new(clip));` `mixer.render(&mut block)` overwrites the block, leaves headroom unclipped; `bus.rate == 0` preserves state. `Clip::new(rate, frames)` / `Clip::mono(rate, &samples)`. `Voice` fields `gain`, `pitch`, `looping`, `playing`, `emitter` (needs `audio-spatial`) and `binaural` (needs `audio-hrtf`); `route`/`priority` and `Mixer.bus.gains[AudioBus as usize]` exist only with `audio-voices`. Methods `.repeat()`, `.at(pos)` (requires `audio-spatial`), `.restart()`, `.seek(frame)`. `Mixer.bus.gain` master; feature `audio-stream` adds `mixer.music`. `renderer.voice(handle) -> Option<&mut Voice>` is `None` until `renderer.render` has processed the queued `Play`. `VoiceBudget` keeps top priority/loudest active voices and advances virtualized clocks; `AudioRenderer::channel` installs `VoiceBudget::new(budget.min(slots))`.
-- **Live output:** `let out = vela::audio::output::Output::system()?; let rate = out.config.sample_rate();` build `AudioRenderer::channel(rate, clips, ..)` at that rate, then `let stream = out.play(move |block| renderer.render(block), |err| eprintln!("audio: {err}"))?;` Retain `stream`; dropping stops the device. Callback is `FnMut(&mut [Frame]) + Send + 'static`: no locks, allocation or blocking. `Output::play` adapts F32/I16/I24/I32/U16/U24 and channels via `render_into`; the callback always receives stereo frames (`output.rs:1-105`).
-- **Errors:** `AudioControl::play` → `InvalidClip` (bad clip index), `NoSlots` (no free live slot), `QueueFull` (command ring full), `Disconnected` (renderer dropped). Nothing is reserved on `QueueFull`; retry/defer next frame (coalesce movement), never block the audio thread. `NoSlots`: the renderer only reports a finished slot during `render`, then `control.collect()` (also called by `play`/`AudioScene`) frees it — render even when silent. Handles are generation-checked: stale handles do nothing (`voices.rs:259-458`).
-- **Spatial scene:** `let mut audio = AudioScene::new(control);` play via `audio.control.play(..)?`; attach `AudioSource::new(handle)` to emitters and one `AudioListener::default()` to the camera/listener node. Call `audio.sync(&scene)?` in `Stage::Extract` **after** `scene.update_world()`; unchanged poses send no commands, first `AudioListener` in scene iteration order wins. `AudioSource` position is a local offset transformed by world matrix; listener pose is local head pose rigidly transformed (parent scale/shear does not skew panner). Source removal stops that handle's generation. `QueueFull` from `sync`: call again next frame (round-robin retries the blocked slot). Units are metres/seconds/Hz; listener looks −Z, speed 343 m/s default; emitter defaults reference 1 m, rolloff 1, doppler 1 (`src/audio_scene.rs:43-190`).
-- **Occlusion:** feature `audio-occlusion`; add `.with(Occlusion { filter, transmission: 0.25, radius: 0. })` to the source and call `audio.sync_occluded(&scene, &world)?` with `vela::physics::SpatialWorld`. Only the listener→source segment is raycast; set `filter.ignore = Some(own_id)` or layers to exclude the actor's body. `transmission` is linear gain through obstruction; `radius > 0` tests 4 extra disk rays (5 total). Direct-path wall loss only, not reflections (`src/audio_scene.rs:14-128`, `tests/cpu/audio_scene.rs`).
-- **HRTF vs. reverb vs. room:** `audio-hrtf` (also add `audio-voices` for `AudioRenderer`/`renderer.voice`): `let bank = Bank::measured(rate, renderer.mixer.bus.sinc); renderer.voice(handle)?.binaural = Some(Binaural::new(bank));` — `voice()` is `None` until `renderer.render` processes the queued `Play`; offline call `renderer.render(&mut [])` first. Needs `emitter`/`Playback.emitter` or `AudioScene` for direction; binaural convolution only, not reflections. `audio-reverb`: `let mut rv = Reverb::new(rate, ReverbSettings::default()).ok_or(..)?; rv.process(&mut block);` adds wet in place; keep feeding silence for tail; `rv.reset()` on teleport; rate 8–384 kHz and valid sizes/decay. `audio-room`: `Room::new(w, h, spacing, speed) -> Option`; `walls: Vec<Option<f32>>` (solid=absorption), call `room.prepare()` after edits, `room.step(source_cell, drive)` each tick (`dt = COURANT*spacing/speed`, 0.7); 2D horizontal FDTD, ≥12 cells/wavelength, no ray visibility, not 3D reverberation (`reverb.rs:80-240`, `room.rs:1-261`).
-- **Streams, codecs, assets:** VAUD bake: `cargo install vela-bake --features audio`; `vela-bake clip.wav clip.vaud --audio-rate 48000` (`audio-asset` in app; `Clip::from_archive(&bytes)?`, `clip.write`, `clip.resampled`). File decode needs `audio-vorbis`/`audio-opus`/`audio-flac`/`audio-wav` (fixed-rate mono/stereo): short clip `Decoder::open(path)?.clip()?`; long music `let (mut track, worker) = Decoder::open(path)?.stream(out_rate, capacity)?; mixer.music.push(track);` keep `worker` JoinHandle to observe decode errors; drop `Music` to cancel a blocked writer. Raw queue: `let (mut tx, music) = Music::channel(capacity);` push `tx` frames, `mixer.music.push(music)`; `music.finished()` / `underruns`. Decode worker sleeps only via `retry_delay`; callback never waits (`decode.rs:78-360`, `stream.rs`).
-
-Tests: `tests/cpu/audio_scene.rs`.
+- **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`).
+- **DSP:** `Reverb::new(rate, ReverbSettings::default())` → `rv.process(&mut blk)` (`rv.reset()` on teleport); `Bank::measured(rate, mixer.bus.sinc)` → `Binaural::new(bank)`; `Room::new(w, h, dx, c)` (`dt = 0.7 * dx / c`, `prepare()` after `walls` edits).

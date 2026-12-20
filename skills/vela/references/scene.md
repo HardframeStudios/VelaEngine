@@ -1,29 +1,35 @@
-# Scene graph, cameras, picking & prefabs
+# Scene, Transforms, Cameras, Picking & Prefabs
 
-[Procedural subtrees](procedural.md) · [Light nodes and live settings](lighting.md) · [Draw a scene](render.md).
+`use vela::prelude::*;` (`use vela::view::Projection;` to match variants). Base except `prefab`.
+**Gotchas:** `world_matrix(id) -> Option<Affine3A>` is `None` and `is_visible(id)` is `false` until `scene.update_world()` (use `local_visibility(id)?` for local flag). Never edit transforms between `capture_view` and `render_captured`. Keep `Object` handles, never indices.
+
+## Math & Public Structs
 
 ```rust
-use vela::prelude::*;
-let mut scene = Scene::new();
-let camera = scene.add("eye").at(0., 0., 5.).with(Camera::perspective(60., 0.1, 100.)).id();
-let root = scene.group("rig").id();
-let mesh = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, 0xff8800);
-scene.child(root, "box")?.with(mesh);
-scene.transform_mut(root)?.rotation = Quat::from_rotation_y(0.2);
-let mut list = RenderList::new(); // retain per view
-list.capture(&mut scene, camera, 640, 360)?;
-assert!(list.pick(Vec2::ZERO).is_some()); // or Raycaster::from_camera(Vec2::ZERO, &list)
+Transform { pub position: Vec3, pub rotation: Quat, pub scale: Vec3 } // IDENTITY, from_xyz, look_at(t, up), affine()
+Camera { pub projection: Projection, pub near: f32, pub far: f32, pub layers: u32, pub lod_pixels: f32 }
+// Default: Perspective { fov: 55. }, near: 0.05, far: 1000., layers: u32::MAX, lod_pixels: 1.
+// Projection::{ Perspective { fov }, Orthographic { height }, OrthographicOffCenter { left, right, top, bottom } }
+// Reverse-Z perspective (RH, cam -Z, fov = vertical deg):
+//   y = 1 / tan(fov.to_radians() * 0.5)
+//   P = cols([y/aspect,0,0,0], [0,y,0,0], [0,0,n/(f-n),-1], [0,0,n*f/(f-n),0])  // near→1, far→0
+// RenderList fields: clip: Mat4 (jittered in effects hook), view: Affine3A, projection: Mat4,
+//                    near, far, eye: Vec3, parallel: Option<Vec3>, objects, rows, instances, batches, clusters, lod_fade
 ```
 
-- Coordinates: right-handed, +Y up, camera looks −Z; rotations in radians; `Color::hex`/`Mesh::new(..., 0xRRGGBB)` convert sRGB → linear RGB; scene colors are linear. Reverse-Z depth 1 near → 0 far. `Transform::look_at(target, up)` aims local −Z at a parent-space target (coincident points leave rotation unchanged); `Builder::look_at` uses +Y.
-- Camera helpers: `Transform::from_xyz`, `Transform::affine`, `Builder::{at, rotate, scale, look_at}`; `Object::debug_id` is stable across slot reuse (`resolve_debug_id` parses it).
+```rust
+let mut scene = Scene::new();
+let cam = scene.add("cam").at(0., 2., 6.).look_at(Vec3::ZERO)
+    .with(Camera::perspective(55., 0.1, 200.)).id();
+let rig = scene.add("rig").at(0., 1., 0.).id();
+let node = scene.add("box").child_of(rig).with(Mesh::new(Geometry::box_geometry(1.,1.,1.)?, 0xcccccc)).id();
+scene.transform_mut(node)?.position.y += 0.5; // marks subtree dirty
+scene.update_world();
+let mut list = RenderList::default();
+list.extract(&scene, cam, 640, 360)?;
+let hit = list.pick(&scene, 320., 180., 640, 360); // Mesh + InstancedMesh tris
+```
 
-- Graph: `spawn`/`add`; `child(parent, name)?`; `group(name)` (adds `Group`); `set_parent(id, Option<Object>)` keeps local TRS and rejects cycles and parented `WorldPos`; `parent`/`children`/`traverse`/`get_object_by_name`/`resolve_debug_id`; `remove` despawns the whole subtree and generations never wrap; `contains`/`is_visible`/`local_visibility` (`is_visible` is false until synced). `Object` = scene:slot:generation; stale/foreign → `SceneError::Missing`. Keep `Object` handles across frames, never row indices (removal swap-moves columns). `scene.reserve(n)` preallocates.
-- Components: `insert`/`get`/`get_mut`/`take`/`iter`/`iter_mut`/`animate`; `Builder::with(component)`. `transform_mut`, `set_visible`, `set_parent`, `remove`, `animate` mark nodes dirty; ordinary component `insert`/`get_mut`/`take` do not dirty the graph except `WorldPos` (its `insert` writes local position and marks the node). Writing `node.local`/column fields directly bypasses tracking. `update_world()` syncs dirty subtrees + inherited visibility, compacts columns, returns recomputed count; `is_dirty()`; `capture` does it for you, while `app.step` syncs before `Extract`. `scene.background` is the linear clear color.
-- Cameras: `Camera::perspective(fov, near, far)` — vertical FOV in degrees, `0 < fov < 180`, `near > 0`, `far > near`, finite. `Camera::orthographic(height, near, far)` — `height > 0`, `near >= 0`; `Camera::orthographic_off_center(left, right, top, bottom, near, far)` requires `right != left`, `top != bottom`. `Camera::default()` = perspective 55°, 0.05..1000. `projection_matrix(aspect) -> Result<Mat4, ViewError>`; aspect comes from the extraction viewport. `layers: u32` defaults to all (mesh/cloud layer masks; `layers & cam.layers`); `lod_pixels = 1.` by default, `0.` forces original meshes. Invalid params/world matrix/singular transform → `ViewError::InvalidCamera`.
-- Extraction: `RenderList` is an owned snapshot (not borrowing the scene); keep one per view/camera. `capture(&mut scene, camera, w, h)` syncs then extracts; `extract(&scene, camera, w, h)` needs a clean scene (`ViewError::DirtyScene`), non-zero viewport (`EmptyViewport`) and a camera component (`MissingCamera`). `extract_many(&scene, &mut [(&mut list, cam, w, h), ...])` runs views in parallel for large clean scenes; `extract_casters`/`capture_casters` keep only `Mesh::cast_shadows` casters. Inspect `stats()` (`considered`, `culled`, `simplified`, `fading`, `triangles`, `refreshed`), `instances()`, `objects()`, `batches()`, `view_projection()`, `view_matrix()`, `projection_matrix()`, `eye()`, `parallel()`. `snapshot()` keeps draw streams for software/picking only (GPU renderers draw none of its meshes). Pixel `(x, y)` from top-left → NDC `(2x/W − 1, 1 − 2y/H)` (+Y up).
-- Picking: `list.pick(ndc: Vec2) -> Option<Hit>` does exact two-sided triangle + analytical sphere picking on the selected LOD, remaps clustered/virtualized `Hit::triangle` to the source triangle, and requires NDC in `[-1, 1]²`. `Raycaster::new(origin, direction)` normalizes (zero → −Z; default near 0, far ∞, all layers); `Raycaster::from_camera(ndc, &list) -> Option<Raycaster>`; `set_from_camera(&mut self, ndc, &scene, camera, aspect)` (clean scene); `intersect_list(&list) -> Option<Hit>` closest hit; `intersect_scene(&scene) -> Vec<Hit>` returns all visible hits sorted near→far and honors `mesh.layers & raycaster.layers`. `Hit { object, instance, triangle, raw_triangle, position, barycentric, cloud_sphere }`; `position` is scene-origin-relative f32.
-- Picking caveats: `list.pick` uses the retained snapshot (re-extract after scene edits) and the camera near/far clip; `intersect_scene` needs a clean scene and skips hidden/non-finite/singular nodes. Use `list.world_hit_position` for large-world f64 coordinates.
-- Prefabs (feature `prefab`, not default; implied by `gameplay`; import `MeshKey`/`Props` via `use vela::prefab::{MeshKey, Props};` — not in the prelude): `Prefab::capture(&scene, root: Option<Object>)` captures hierarchy, local TRS, visibility, `WorldPos` anchors, `Camera`, `Trigger`, `Mesh`, `MeshKey` and `Props` — not arbitrary components. `encode() -> Result<Vec<u8>, Error>` is little-endian and needs `MeshKey` on every mesh (`Error::MissingKey`); `decode(&bytes)` starts mesh-less and rejects keyed meshes (`Error::MissingMesh`), while `decode_with(&bytes, |key| Option<Mesh>)` resolves keys; malformed/truncated data → `Error::Invalid`. `instantiate(&mut dst, parent: Option<Object>) -> Result<Vec<Object>, Error>` validates before mutating, keeps the destination's own origin, rebuilds hierarchy and returns IDs in document order; `level() -> Result<Scene, Error>` builds a new scene with the prefab origin/background. Persist `MeshKey` in the asset library, store app payload in `Props(Vec<u8>)`, rebuild custom components via returned IDs. Parented roots carrying anchors fail (`ParentedAnchor`). Tests: `tests/cpu/gameplay.rs`.
-- Prefab edge cases: `capture` validates and rejects `WorldPos` edits that lose f32 precision (`Error::Invalid`); `encode` without a key or `decode` with an unresolved key fails before spawning; `instantiate` validates before touching the destination, so call `scene.update_world()` once after batching instances.
-- Large-world origins: use `WorldPos([f64; 3])` for planetary coordinates. `scene.spawn_at_world(name, [f64; 3])` attaches `WorldPos` and sets local `Transform::position = wp − scene.origin`; `set_world_pos(id, [f64; 3])` (root only; parented → `SceneError::ParentedAnchor`); `world_pos(id) -> Option<[f64; 3]>` returns the exact f64 coordinate (folds local edits via `WorldPos::with_local`); nodes without `WorldPos` stay origin-relative f32. Spawn/move the camera as a `WorldPos` root. Before extraction call `scene.rebase_origin(anchor_f64, quantum)` (e.g. `256.0`, or `1024.0` for km cells): crossing the cell shifts `scene.origin`, bumps `scene.origin_generation` (auto-invalidates static shadow cache) and rebases only root `WorldPos` nodes; inside the dead band it returns `false` with no work. Sync (`update_world`/`step`) and re-extract after. `list.world_hit_position(&hit, &scene)` converts an origin-relative hit to f64 world. Prefab anchors preserve sub-f32 remainders. Tests: `tests/cpu/dag.rs`, `tests/cpu/gameplay.rs`.
+- **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `despawn(id)` is recursive; `slot_visible_world(id)` is unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`).
+- **`Prefab` (`prefab`):** `Prefab::from_scene(&scene, root)?.with_component::<T>().instantiate(&mut scene)?`.
+- **`WorldPos` (`large_world`):** `DVec3` world coords + `scene.rebase_origin(focus)` eliminates `f32` jitter; `scene.world_position(id) -> Option<DVec3>`. Live replacement → [procedural.md](procedural.md).

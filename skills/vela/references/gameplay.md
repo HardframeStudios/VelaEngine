@@ -51,4 +51,3 @@ match route.steer(&grid, agent_xz, speed * dt) {
 - **Replay:** enable `replay` (implies `time`). `let mut log = Replay::<Input>::with_capacity(1024);` record per executed fixed tick: `log.record(world.time.simulation_tick(), input)` (`Err(input)` on earlier tick). Play `log.at(world.time.simulation_tick())`: exact tick, insertion order, multiple inputs allowed. Tick 0 is initial; only executed fixed updates advance it. Same initial state, seed, schedule and fixed Δt; render splits never enter the log.
 - **Pitfalls:** gameplay mutates only in fixed systems; sensors after `update_world()`; drain once; clear latches, not edges; shared UI/gameplay clicks need UI or `hit_test` first.
 
-Tests: `tests/cpu/gameplay.rs`, `tests/cpu/simulation.rs`.

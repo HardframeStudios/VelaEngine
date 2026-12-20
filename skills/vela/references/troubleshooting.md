@@ -1,25 +1,31 @@
-# Symptom → first check → fix
+# Troubleshooting: Symptom → Fix
 
-Reproduce in one small scene on the same adapter and enabled features. Capture the first error with pass, group and binding labels. Change one thing, then run the failing draw or control again.
-
-| Symptom | First check and action |
+| Symptom | Fix |
 | --- | --- |
-| Module or method missing; “two different types” | Inspect `cargo tree -e features -i vela-engine` and `cargo tree -d`. Use [Vela's re-exports](features.md), not a second wgpu/winit/glam version. For `Mat4::look_at_rh` use [the camera helpers](embedding.md). |
-| Window opens but doesn't draw, or stays capped | Separate redraw, acquisition, submission and present. Check `FramePacer.hidden` even when uncapped. [Surface recovery](desktop.md) · [Offscreen capture](capture.md). |
-| `FnOnce` not general enough on overlay | Annotate `encoder: &mut w::CommandEncoder` at [closure creation](capture.md). |
-| Panel lifetime error, lost edits or drag moves camera | Check [borrowed views, command order and capture](editors.md). |
-| Textures change after adding a material | Trace [entry IDs, layer indices, mip order and capacity](material-arrays.md) across the replacement. |
-| Fill disappears or sky stays flat with IBL | An [environment](environment.md) replaces hemisphere lighting, not background pixels. Zero gain is different from uninstalling. |
-| Clear color only | Verify camera faces −Z in local space, transforms synced, layers visible, indices/winding, near/far, reverse-Z clear 0 + Greater. Temporarily draw unlit geometry. [Scene](scene.md). |
-| Sun works, lamp doesn't | `gpu::Renderer` and `Canvas` don't apply clustered lamps. Check [LightingPipeline](lighting.md), stage, light grid, radius, spot direction and `visible_local_lights` before raising intensity. |
-| No fog, rays or reflections | Compiling a stage doesn't enable it. Check [stage bits, HDR, density and debug view](atmosphere.md); `STAGE_ALL` excludes volumetrics and SSR. |
-| Dark room, inverted poster, wrong sign row | Show unlit atlas tile IDs first. Check [texture orientation](coordinates.md) once, separately for image and volume. |
-| GLSL helper missing or contract mismatch | Inspect **each entry's** preprocessed source and include names. Match stage visibility, set, binding, type, location, stride and host bytes. [Derive layouts](shaders.md) rather than duplicating them. |
-| “expects 2 dynamic offsets … 0” | Supply offsets in ascending dynamic binding order, even for offset 0, or remove the unused group bind. Check payload size vs aligned stride. [Uniform rings](shaders.md). |
-| `RESOURCE` conflicts with `DEPTH_STENCIL_WRITE` | Remove the shadow sampler/view from the **writing pass's** group and layout. Sample in a subsequent pass; no second encoder required. |
-| Post absent or depth binding rejected | In Scene mode check HDR + `DebugView::Lit`. In custom passes supply filterable HDR and a matching **float color** reverse-depth texture, not a depth attachment. [Post inputs](post.md). |
-| Grey target appears ignored | Fix exposure manually (`middle_grey = 0.`), disable flare/bloom and check midtones. Restore auto and test for a gain floor/ceiling. [Exposure math](post.md). |
-| TAA swims, smears after teleport | Jitter raster once, give post unjittered matrices and matching UV displacement, reset history on cuts. Separate motion blur from TAA. |
-| HUD disappears, scene erased, clicks offset | Draw after post, Load the same target, match depth mode. Convert logical and physical coordinates once. [HUD](hud.md) · [input](input.md). |
-| Frame endpoint works but controls time out or Step freezes | Retain server; pump pending requests even while paused. Step advances once **and** stays paused. Publish before replying. Empty nodes are expected for a [metrics-only host](devtools.md). |
-| Offscreen works, live output differs | Check actual present format, post history, overlay path, dimensions, camera, clock and resize. A headless draw doesn't test surface presentation. [Comparison checklist](coordinates.md). |
+| Missing symbol / "two different types" | `cargo tree -e features -i vela-engine` & `cargo tree -d`; use `vela::{wgpu,winit,glam,bytemuck}` ([features](features.md)). |
+| `Mat4::perspective_rh` or `f32::lerp` missing | `Camera::perspective(fov,n,f).projection_matrix(aspect)?`; `use vela::glam::FloatExt;` ([embedding](embedding.md)). |
+| `Sphere` or `button`/`row` collision | Physics: `vela::physics::Sphere as PhysSphere`; UI kit: `use vela::ui::kit::*;`. |
+| `vela::input::Input` not found | Use `Actions<A>` + `Control` ([input](input.md)). |
+| `git =` fails (`client sha1; server sha256`) | Use crates.io `vela-engine = "0.1"` or local `path`. |
+| `clippy::chunks_exact_to_as_chunks` | Dynamic stride → `chunks_exact(stride)`; const `N` → `as_chunks::<N>()` ([capture](capture.md)). |
+| `FnOnce` not general enough on overlay | Annotate `\|encoder: &mut w::CommandEncoder\|` ([capture](capture.md)). |
+| `is_visible` `false` / `world_matrix` `None` | Call `scene.update_world()` first (or `local_visibility(id)`) ([scene](scene.md)). |
+| `with_colors` / `with_tangents` invisible | Ignored by built-in GPU shaders; use `MaterialTable` or custom pass ([geometry](geometry.md)). |
+| `GeometryError::Deformable` | Call `.with_uvs(uvs)?` **before** `GpuSkin::new` ([animation](animation.md)). |
+| `.vanim` untextured or scrambled UVs | `.vanim` strips UVs & uses glTF DFS order; match `skeleton.joints[mesh.node].name` ([animation](animation.md)). |
+| `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook ([animation](animation.md)). |
+| `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` ([material-arrays](material-arrays.md)). |
+| Normal map inverted vertically | Vela uses `+dP/dv` (DirectX G); `vela-bake` auto-flips glTF, runtime uploads must match ([materials](materials.md)). |
+| Clear color only | Cam faces `−Z`, `update_world()`, `cam.layers & mesh.layers != 0`, reverse-Z clear `0` + `Greater` ([scene](scene.md)). |
+| Sun works, lamps don't | Use `LightingPipeline` (`clustered-lights`, `area-lights`), `STAGE_CLUSTERED_LIGHTS`, `light_grid.enabled` ([lighting](lighting.md)). |
+| Spot 2× too wide / giant-feeling camera | `SpotLight` angle = half-angle rad (`deg.to_radians()*0.5`); `Camera::perspective` = vertical deg. |
+| Fill vanishes with IBL / no fog or SSR | `Probe` replaces hemisphere fill; `STAGE_ALL` excludes fog/SSR; `STAGE_HEIGHT_FOG` skips local lights ([atmosphere](atmosphere.md)). |
+| GLSL Naga error only at runtime | Cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u`, lowercase `inversesqrt`, no `saturate`, avoid `near`/`far`/`packed`; unit-test `compile_glsl_str` ([shaders](shaders.md)). |
+| Dynamic offsets / depth-write hazard | Pass all dynamic offsets in ascending binding order (incl. `0`); never sample a depth target in its writing pass ([shaders](shaders.md)). |
+| Post absent / exposure stuck / TAA smear | Custom post needs `Rgba16Float` + `R32Float` reverse-Z (not `Depth32Float`); check `min/max_gain` & `bodycam()` lift/contrast; `reset_history()` on cuts ([post](post.md)). |
+| `Capsule::separation` hits in air | Returns `Some` with `depth < 0` when separated; filter `depth >= 0.` ([physics](physics.md)). |
+| Slow swarm collision / `Liquid` drops pairs | Batch `space.query(union_aabb, ...)`, keep `dynamic` small ([physics](physics.md)); `pairs.try_reserve(dropped_pairs)` ([fluids-water](fluids-water.md)). |
+| Mouse look 2× speed | Don't feed `MouseMotion` while forwarding `CursorMoved` to `actions.window_event` ([input](input.md)). |
+| macOS occlusion 100% CPU / MCP timeout | Don't loop `starved()`; use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` is media-only) ([desktop](desktop.md), [devtools](devtools.md)). |
+| MCP `ECONNREFUSED` / escape-wrapped PNG | Poll `/api/frame` on startup; `POST /api/screenshot` returns raw `image/png` bytes ([devtools](devtools.md)). |
+| HUD gone / UI clicks off / offscreen ≠ live | HUD loads target after post; match `config.format` (BGRA) & logical/physical coords ([hud](hud.md), [editors](editors.md), [coordinates](coordinates.md)). |

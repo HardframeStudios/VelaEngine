@@ -1,63 +1,45 @@
-# Find an API or trim a build
+# Features, Prelude & Crate Layout
 
-`Cargo.toml` defines Vela's feature graph (`cargo add vela-engine`, lib `vela`; crates.io `vela` is unrelated). `src/lib.rs` defines the public namespaces and prelude. `#[cfg(feature = "taa")]` in your binary tests a feature of **your binary**, not Vela. Check effective features with `cargo tree -e features -i vela-engine`.
+`vela-engine = { version = "0.1", default-features = false, features = [...] }` (lib `vela`). Never `git =` on SHA-256 repos.
+Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `cargo tree -d`.
+`glam 0.34`: no `Mat4::perspective_rh` → `Camera::perspective(fov, n, f).projection_matrix(aspect)?`; `f32::lerp`/`move_towards` → `use vela::glam::FloatExt;`.
 
-## Native app recipes (`default-features = false`)
+## Recipes (`default-features = false`)
 
-`vela-engine = { version = "0.1", default-features = false, features = [...] }`, or `cargo add vela-engine --no-default-features --features devtools,taa`.
-
-| Task | Dependency features (comma separated) |
+| Need | Features |
 | --- | --- |
-| [Live PNG and comics](devtools.md#live-media), optional H.264 clips | `devtools-capture` (default); `devtools-video` adds FFmpeg pipe |
-| Offscreen HUD + editor, no window created | `devtools,ui-kit` (add `input` for Actions; `ui-charts` includes `ui-kit`) |
-| Custom wgpu passes with temporal post | `devtools,taa` |
-| Forward `gpu::Renderer` + RGBA8 `MaterialTable` | `devtools,pbr,texture-rgba8` |
-| Sun, shadows, clustered lamps, scalar meshes | `devtools,lighting` |
-| Analytic aerial perspective, no volume compute passes | `devtools,aerial-perspective` (add `mip-blur` for distance filtering) |
-| Directional sunset and wind-driven clouds in the HDR sky | `devtools,sunset-clouds` (no volume compute passes or cloud assets) |
-| Layer handoff for streamed mesh LODs | `mesh-fade` (GPU coverage with nonzero `RenderList::lod_fade`) |
-| Same, textured `LightingPipeline` + sky probe + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
-| Also DAG UVs, sorted Blend and temporal AA | `devtools,lighting,showcase,taa` |
+| Live PNG/comic; H.264 | `devtools-capture` (default); `devtools-video` (`ffmpeg`) |
+| Offscreen HUD + editor | `devtools,ui-kit` (+ `input`, `ui-charts`) |
+| Custom passes + TAA | `devtools,taa` (`taa`→`post`→`gpu,hdr`) |
+| Forward PBR RGBA8 | `devtools,pbr,texture-rgba8` |
+| Lit scalar / +area & local shadows | `devtools,lighting` / `devtools,lighting,area-lights,local-shadows` |
+| Textured lit + IBL + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
+| Baked V4 glTF scene (BC) | `devtools,asset-scene,texture-buckets,lighting,advanced-lighting,profile-bc,ibl,post` |
+| DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
+| Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
+| 3D liquid + sprites | `pelagia` (`devtools,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
 
-`devtools` brings `diagnostics,desktop,hud,software` but doesn't start a server. `desktop` → `gpu` → `glsl`. `taa` → `post` → `gpu,hdr`. `lighting` **does not** imply `gpu`, `post`, `ibl`, or textured materials. `gameplay` bundles physics, input, events, navigation, prefabs and UI.
+Gotchas: `devtools`→`diagnostics,desktop,hud,software` (`desktop`→`gpu`→`glsl`); `lighting` **does not** pull `gpu,post,ibl,pbr`; `pbr` pulls `textures` (**not** `texture-rgba8`); `set_materials` needs `advanced-lighting`. `lighting` = `csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`. `showcase` = `texture-rgba8,textured-geometry,ibl,hdr-transparency`. `gameplay` = `character,input,events,prefab,navigation,ui`.
 
-Missing `set_materials` with `pbr`? `advanced-lighting` adds the lit bindings and pulls `hdr,pbr`; `pbr` brings `textures` → `gpu`, **not** the RGBA8 format. Both `textured-geometry` and `hdr-transparency` pull `advanced-lighting`. `showcase` is just shorthand, not required for ordinary UV meshes. [Table setup](materials.md) · [array updates](material-arrays.md).
+## `vela::prelude::*` vs Explicit Imports
 
-## Imports
+- **Always in `prelude`:** `App, Hook, Plugin, Resources, Schedule, Stage, Time, World`, `Object, Scene, SceneError, Transform`, `Camera, CloudBatch, Hit, Light, RenderList, ViewError`, `Bounds, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex, VertexAttributes`, `DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight`, `Clock, Group, InstancedMesh, Lod, Raycaster`, `CloudData, CloudInstance, CloudSphere, Orbital, Sphere` *(cloud!)*, `SphereCloud`, `ClusterDag, DagBuildConfig`, `WorldPos`, `BoundingSphere`, `FixedStep, FramePacing, Interpolation, SimulationTick`, `CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl`, `glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4}`.
+- **Gated in `prelude`:** `Animation{Clip,Track,Mixer}, Pose, Skeleton, Skin, MorphTargets`, `Clip, Mixer, Voice, Playback, Audio{Bus,Command,Control,Error,Handle,Renderer,Listener,Source,Scene}, Emitter, Listener, Occlusion, Reverb*`, `Events, GameplayEvent, Trigger`, `Actions, Control`, `NavGrid, Pathfinder, Route`, `Prefab`, `Dielectric`, `Canvas`, `AlphaMode, MaterialTable, PbrMaterial`, `TimeScale, Replay`, `Ui, UiInput, button, column, menu, row, text, kit`, `FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogVolume, PhaseModel, WeatherZone`.
+- **Import explicitly (NOT in `prelude`):** `vela::{physics, fluid, water, particles, aetherloom, gpu, lighting::LightingPipeline, post, asset, texture, devtools, hud, glam::FloatExt}`.
 
-`vela::` re-exports: `glam` (base), `bytemuck` (`asset` or `gpu`), `wgpu` (`gpu`), `font8x8` (`hud`), `winit` (`desktop`), `devtools::json` (`devtools`).
+## Namespace → Gate → Guide
 
-## Public namespace → gate → guide
+- `runtime, time, glam` (base; `time`, `replay`) → [app](app.md) · `scene, three, view, large_world, prefab` → [scene](scene.md) · `store, workers, simd, diagnostics` → [core](core.md)
+- `geometry, clusters, dag, cloud` (`packed-vertices`) → [geometry](geometry.md) · [procedural](procedural.md)
+- `obj, asset, texture, streaming` (`asset-scene`, `profile-{bc,astc,etc2}`, `texture-buckets`, `ktx2`, `resource-streaming`, `gpu-driven`, `mip-reuse`) → [assets](assets.md) · [materials](materials.md) · [material-arrays](material-arrays.md) · [streaming](streaming.md)
+- `gpu, software` → [render](render.md) · [embedding](embedding.md) · `shader, vela_shader` (`glsl,gpu`) → [shaders](shaders.md)
+- `lights, lighting, optics, post` (`csm|hdr`, `area-lights`, `local-shadows`, `ibl`, `transmission`, `post`, `taa`) → [lighting](lighting.md) · [atmosphere](atmosphere.md) · [environment](environment.md) · [optics](optics.md) · [post](post.md)
+- `animation` (`animation-asset`, `gpu-skinning`) → [animation](animation.md) · `fluid, water` → [fluids-water](fluids-water.md) · `particles, aetherloom` → [particles](particles.md)
+- `physics, collision` (`spatial`, `character`, `dynamics`, `fracture`) → [physics](physics.md) · `winit, pacing` (`desktop`) → [desktop](desktop.md)
+- `input, events, navigation, audio, hud, ui, devtools` → [input](input.md) · [gameplay](gameplay.md) · [audio](audio.md) · [hud](hud.md) · [ui](ui.md) · [editors](editors.md) · [devtools](devtools.md) · [capture](capture.md)
 
-All names are under `vela::`. **Base** means available with no default features; individual methods/types may need more. `prelude::*` is a convenience subset, not the full API.
+## Source Layout (If Reading Crate Source)
 
-| Namespace | Feature or scope | Task |
-| --- | --- | --- |
-| `runtime`, `time`, `glam`, `prelude` | base; `time` for scaling/deadlines, `replay` for logs | [Schedule](app.md) |
-| `scene`, `three`, `view`, `large_world`, `prefab` | base except `prefab` | [Hierarchy, cameras, picking, origins](scene.md) |
-| `store`, `workers`, `simd` | base | [Data & performance](core.md) |
-| `diagnostics`, `simd_volumetric` | `diagnostics`; volumetric SIMD: `software` + (`hdr` or `csm`) | [Profiling & SIMD](core.md) |
-| `geometry`, `clusters`, `dag`, `cloud` | base; `packed-vertices` for compact streams | [Mesh, LOD & clouds](geometry.md) |
-| `obj`, `asset`, `texture` | `obj`, `asset`, `textures` respectively | [Import & bake](assets.md) |
-| `streaming` | `gpu`; select streaming features below | [Residency & cache](streaming.md) |
-| `gpu`, `software` | `gpu`, `software` | [Renderer choice](render.md) · [standalone](embedding.md) |
-| `lights`, `lighting` | lights base; `csm` or `hdr` exposes lighting; add `gpu` for `LightingPipeline` | [Lighting](lighting.md) · [atmosphere](atmosphere.md) · [IBL](environment.md) |
-| `shader`, `shader_contracts`, `vela_shader` | base; `glsl` for compiler, `gpu` for wgpu bridge | [GLSL & TSL](shaders.md) |
-| `optics`, `post` | `transmission`, `post` respectively | [Glass](optics.md) · [HDR & TAA](post.md) |
-| `animation`, `particles` | `animation`, `particles`, `aetherloom`, `gpu-particles`, `particle-sprites` | [Clips, poses & FX](animation.md) |
-| `fluid`, `water` | `fluid`, `liquid`, `gpu-liquid`, `liquid-surface`, `water`, `ripples`, `droplet`, `gpu-water`, `pelagia` | [Flows & free surfaces](animation.md#water-and-effects) |
-| `winit`, `pacing` | `desktop` on native desktop, not wasm/iOS/Android | [Window & pacing](desktop.md) |
-| `input`, `events`, `navigation` | same-named features; `gamepad` adds controllers | [Input](input.md) · [Gameplay](gameplay.md) |
-| `physics`, `collision` | `collision`; add `spatial`, `character`, `fracture` or `dynamics` | [Queries & movement](physics.md) |
-| `audio`, `audio_scene` | `audio`, `audio-scene` | [Sound](audio.md) |
-| `hud`, `ui`, `hud_kit` | `hud` for GPU; `ui` for both UI namespaces, `ui-kit`, `ui-charts` extend widgets | [Text](hud.md) · [Interaction](ui.md) |
-| `devtools` | `devtools` | [Inspector, recorder & MCP](devtools.md) |
-
-## Feature bundles
-
-- **Lighting:** `lighting` bundles `csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`. Separate: `area-lights` (native `RectAreaLight`), `local-shadows` (budgeted local shadow maps with static caching), `ssr`, `motion-vectors`, `temporal-upscaling`, `dynamic-resolution`. `optics` bundles `transmission` with `rough-transmission`, `dispersion`, `iridescence`, `volume-scattering`, `transmission-shadows`, `caustics`. Compiled ≠ enabled in settings.
-- **[Materials](materials.md):** `pbr` for forward, `advanced-lighting` for lit materials. `showcase` groups `texture-rgba8,textured-geometry,ibl,hdr-transparency`. Texture containers (`ktx2`, `zstd`) ≠ GPU formats: choose `profile-bc`, `profile-astc`, `profile-etc2` or `texture-rgba8`, `texture-r8`, `texture-rg8`, `texture-r16`, `texture-rgba16f`, `texture-rgb9e5`, `texture-bc4`, `texture-bc5`, `texture-bc6h`, `texture-bc7`, `texture-etc2`, `texture-astc`, `texture-astc-hdr`. `texture-all` compiles all, not a guarantee of hardware support.
-- **Streaming:** `asset-cache` → add `async-asset` for jobs. `resource-streaming` combines `range-streaming`, `texture-buckets`, `visibility-streaming` including `texture-streaming`. `mip-reuse`, `gpu-driven`, `pipeline-cache` are separate.
-- **Animation:** `animation-blending`, `animation-state`, `root-motion`, `skinning`, `morph-targets`, `animation-asset`, `gpu-skinning` select different stages.
-- **Sound:** `audio-voices`, `audio-output`, `audio-spatial`, `audio-hrtf`, `audio-occlusion`, `audio-room`, `audio-reverb`, `audio-asset`, `audio-stream` plus `audio-wav`, `audio-flac`, `audio-opus` or `audio-vorbis` as needed.
-- `default`, `example-sound`, `atom`, `audio-demo`, `animation-demo`, `streaming-demo` are bundles, not module names.
+Root `vela-engine/src/` is **flat** (no `src/gpu/`, `src/lighting/`, `src/prelude.rs`, `src/camera.rs`; no `vela-gpu`, `vela-scene`, `vela-view`, `vela-aetherloom` crates):
+`lib.rs` (`prelude`), `scene.rs`, `view.rs` (`Camera`/`RenderList`), `geometry.rs`, `collision.rs`, `lights.rs`, `lighting*.rs`, `gpu_{skinning,effects,liquid,pool,pbr}.rs`, `skin_bounds.rs`, `input.rs`, `pacing.rs`, `shader.rs`, `audio_scene.rs`, `asset/*.rs`, `devtools/*.rs`.
+Crates: `vela-physics`, `vela-fluid` *(not in physics)*, `vela-water`, `vela-animation` (`lib.rs`=`Pose`), `vela-particles` (`aetherloom.rs`), `vela-lighting` (`contracts.rs`, `shaders/common.glsl`=`pack/unpack_oct_normal`), `vela-post`, `vela-shader`, `vela-texture`, `vela-ibl`, `vela-optics`, `vela-devtools`, `vela-audio`, `vela-navigation`, `vela-ui`, `vela-time`, `vela-bake`.

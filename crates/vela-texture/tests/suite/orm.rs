@@ -49,6 +49,13 @@ fn simd_bc_encoders_and_mip_chain_contracts() -> Result<(), TextureError> {
             rgba[i + 1] = 255 - t;
             rgba[i + 2] = (t / 2).saturating_add(64);
             rgba[i + 3] = 240;
+            if x < 4 && y < 4 {
+                rgba[i..i + 4].copy_from_slice(if (x + y) % 2 == 0 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 255, 0, 255]
+                });
+            }
         }
     }
     let mips = encode::generate_mips_rgba8(w, h, &rgba, true)?;
@@ -58,6 +65,20 @@ fn simd_bc_encoders_and_mip_chain_contracts() -> Result<(), TextureError> {
 
     let bc1 = encode::encode_bc1(w, h, &rgba)?;
     assert_eq!(bc1.len(), 4 * 8); // 2x2 blocks * 8 B
+    assert_eq!(&bc1[..4], &[0, 248, 224, 7]);
+    let stride = 1usize << (usize::BITS - 1);
+    assert!(encode::encode_bc4(w, h, &rgba, stride, 0).is_err());
+    assert!(encode::encode_bc5(w, h, &rgba, stride).is_err());
+    let mut odd = [0; 12];
+    odd[8..].fill(255);
+    assert_eq!(encode::generate_mips_rgba8(3, 1, &odd, false)?[1], [85; 4]);
+    assert_eq!(
+        encode::generate_mips_rgba8(1, 3, &odd, true)?[1],
+        [156, 156, 156, 85]
+    );
+    let mut even = [0; 64];
+    even[0] = 1;
+    assert_eq!(encode::generate_mips_rgba8(8, 2, &even, false)?[1], [0; 16]);
     let bc4 = encode::encode_bc4(w, h, &rgba, 4, 0)?;
     assert_eq!(bc4.len(), 4 * 8);
     let bc5 = encode::encode_bc5(w, h, &rgba, 4)?;

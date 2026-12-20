@@ -289,6 +289,12 @@ fn layered_mixer_subtree_mask_and_trusted_palette() -> Result<()> {
     assert!((mixer.pose.local[3].translation.y - 5.0).abs() < 1e-3);
     assert!((mixer.pose.local[3].translation.z + 0.5).abs() < 1e-3);
 
+    mixer.layers.remove(0); // no override to hide an incorrectly doubled additive delta
+    mixer.update(0., AnimationLod::default())?;
+    mixer.play(Arc::clone(&mixer.clip), 1.);
+    mixer.update(0., AnimationLod::default())?;
+    assert!((mixer.pose.local[3].translation.z + 0.5).abs() < 1e-3);
+
     let lod = AnimationLod::for_screen_height_with(60.0, 0, AnimationLodThresholds::default());
     assert_eq!(lod.stride, 2);
 

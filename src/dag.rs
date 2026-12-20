@@ -187,7 +187,7 @@ pub fn unpack_full_vertex(words: [u32; 6]) -> Vertex {
 }
 
 /// One cluster node inside a [`ClusterDag`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DagCluster {
     pub center: [f32; 3],
     pub radius: f32,
@@ -210,7 +210,7 @@ pub struct DagCluster {
 }
 
 /// One atomic simplification and streaming group (`1..=16` clusters) in a [`ClusterDag`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DagGroup {
     pub sphere: BoundingSphere,
     /// Strictly monotone object-space geometric error (`f32::MAX` for the pinned coarsest pages).
@@ -232,7 +232,7 @@ pub struct DagGroup {
 
 /// Prefix counts at a group error. A cluster enters the orthographic cut
 /// at its generating group's error and exits at its storage group's error.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutEvent {
     pub error: f32,
     pub generated: [u32; 2],
@@ -243,7 +243,7 @@ pub struct CutEvent {
 pub const DAG_CUT_BUCKETS: usize = 16;
 
 /// Complete multi-level watertight cluster DAG ordered coarse-to-fine (pinned coarsest pages first).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClusterDag {
     pub lattice: DyadicLattice,
     pub clusters: Vec<DagCluster>,
@@ -418,7 +418,7 @@ impl ClusterDag {
             + u64::from(g.tri_count) * 4
     }
 
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     pub fn cluster_uvs(
         &self,
         cluster: usize,
@@ -549,7 +549,7 @@ pub fn pack_dag_cluster_from_meshlet(
 ) -> DagCluster {
     pack_meshlet_attributes(
         vertices,
-        #[cfg(feature = "textured-geometry")]
+        #[cfg(feature = "dag-uv")]
         None,
         m,
         lattice,
@@ -563,7 +563,7 @@ pub fn pack_dag_cluster_from_meshlet(
 /// Adjacent pages must encode a shared UV identically even across LODs.
 pub fn pack_meshlet_attributes(
     vertices: &[Vertex],
-    #[cfg(feature = "textured-geometry")] uvs: Option<(&[[f32; 2]], bool)>,
+    #[cfg(feature = "dag-uv")] uvs: Option<(&[[f32; 2]], bool)>,
     m: &MeshletRaw,
     lattice: &DyadicLattice,
     quantize: bool,
@@ -582,7 +582,7 @@ pub fn pack_meshlet_attributes(
     } else {
         vert_words.reserve(6 * (m.tris.len() * 3).min(MAX_CLUSTER_VERTICES));
     }
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     let mut sources = [0u32; MAX_CLUSTER_VERTICES];
     let mut keys = [u32::MAX; 512];
     let mut vals = [0u16; 512];
@@ -602,7 +602,7 @@ pub fn pack_meshlet_attributes(
                     keys[h] = gi;
                     vals[h] = next;
                     local_count += 1;
-                    #[cfg(feature = "textured-geometry")]
+                    #[cfg(feature = "dag-uv")]
                     {
                         sources[usize::from(next)] = gi;
                     }
@@ -622,7 +622,7 @@ pub fn pack_meshlet_attributes(
         local_tris.push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
     }
 
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     if let Some((uvs, packed)) = uvs {
         vert_words.reserve(usize::from(local_count) * if packed { 1 } else { 2 });
         let ordered = sources[..usize::from(local_count)]
@@ -796,7 +796,7 @@ pub fn dag_group_refines(
     }
 }
 
-#[cfg(feature = "textured-geometry")]
+#[cfg(feature = "dag-uv")]
 impl DagCluster {
     pub fn packed_uvs(&self) -> bool {
         self.quantized && self.vert_word_count == 4 + 4 * u32::from(self.vert_count)

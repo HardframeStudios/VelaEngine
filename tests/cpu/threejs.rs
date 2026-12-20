@@ -580,7 +580,7 @@ fn mesh_distance_screen_culling_and_lod_group() -> Result<()> {
         .id();
     let grp = scene
         .add("group")
-        .at(0.0, 0.0, -8.0)
+        .at(0.0, 0.0, -80.0)
         .with(
             LodGroup::new(1.0)
                 .with_hysteresis(0.0)
@@ -589,6 +589,11 @@ fn mesh_distance_screen_culling_and_lod_group() -> Result<()> {
                 .add_level(15.0, vec![lo]),
         )
         .id();
+    scene.update_world();
+    assert_eq!(LodGroup::update_all(&mut scene, cam, 360)?, 1);
+    assert!(!scene.is_visible(hi) && !scene.is_visible(lo));
+    assert_eq!(LodGroup::update_all(&mut scene, cam, 360)?, 0);
+    scene.transform_mut(grp)?.position.z = -8.0;
     scene.update_world();
     LodGroup::update_all(&mut scene, cam, 360)?;
     assert!(scene.is_visible(hi) && !scene.is_visible(lo));

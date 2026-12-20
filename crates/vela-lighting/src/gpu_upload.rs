@@ -385,7 +385,11 @@ impl LitRenderer {
                     edge_aa
                 };
             #[cfg(feature = "mip-blur")]
-            let edge_aa = edge_aa | (u32::from(self.vis_resolve.mips.is_some()) << 2);
+            // Rough transmission also allocates mips, but its linear HDR
+            // output still needs the final exposure and tone map.
+            let edge_aa = edge_aa
+                | (u32::from(self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output)
+                    << 2);
             let ru = ResolveUniform {
                 exposure,
                 debug_view: s.debug_view.as_u32(),

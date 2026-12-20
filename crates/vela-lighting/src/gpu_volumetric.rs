@@ -808,8 +808,12 @@ impl LitRenderer {
 
         if (vol_mask & STAGE_FROXEL_FOG) != 0 {
             let jitter = froxel_jitter(self.frame_index);
+            let pyramid = self
+                .occlusion
+                .as_ref()
+                .map_or(&self.volumetric.vol_pyramid, |o| &o.pyramid);
             let hiz_mip = (froxel_dims[3].saturating_sub(1))
-                .min(self.volumetric.vol_pyramid.levels.len().saturating_sub(1) as u32);
+                .min(pyramid.levels.len().saturating_sub(1) as u32);
             let key = FroxelHistoryKey {
                 camera: *cam,
                 fog: s.fog,

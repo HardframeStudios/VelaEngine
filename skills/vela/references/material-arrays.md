@@ -1,5 +1,7 @@
 # Dynamic Material Arrays, Extra Layers & Buckets
 
+Runtime RGBA8 mips include odd edges: for 2n+1 → n, output i weights input 2i..=2i+2 by (n−i, n, i+1) in linear space. Toksvig variance is shared by reference; a shared ORM with conflicting normals gets no variance correction.
+
 Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
 
 ## Mixed-Format Extra Layers (No Runtime BC7 Needed!)

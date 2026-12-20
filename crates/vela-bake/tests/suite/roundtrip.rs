@@ -576,6 +576,21 @@ fn vela_v5_dag_and_instantiate_with_lods_roundtrip() -> Result<()> {
     assert!(!dag.clusters.is_empty());
     assert!(!dag.groups.is_empty());
     assert!(!dag.tiles.is_empty());
+    assert!(
+        dag.cluster_uvs(0)
+            .context("missing offline UVs")?
+            .any(|uv| uv != [0.; 2])
+    );
+    #[cfg(feature = "async-asset")]
+    {
+        let cache = vela::asset::cache::ResourceCache::default();
+        let mut flat = bake;
+        flat.build_dag = false;
+        let indexed = cache.decode(flat.encode()?)?;
+        let virtualized = cache.decode(bytes.clone())?;
+        assert!(indexed.geometries[0].dag().is_none());
+        assert_eq!(virtualized.geometries[0].dag(), Some(dag));
+    }
 
     let mut scene = vela::scene::Scene::new();
     let objs = asset.instantiate_with_lods(&mut scene, &[0.05])?;

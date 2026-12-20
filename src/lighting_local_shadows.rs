@@ -69,6 +69,10 @@ pub struct LocalShadowKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalShadowSlotCache {
     pub key: LocalShadowKey,
+    /// The caster version is meaningful only within the same synced table.
+    pub table_id: u32,
+    pub caster_version: u64,
+    pub any_deformable: bool,
     pub budget: u32,
     pub resolution: u32,
     pub static_rev: u64,
@@ -238,9 +242,8 @@ impl LocalShadowExtractState {
             telemetry.local_shadow_slots = 0;
             telemetry.local_shadow_renders = 0;
             telemetry.local_shadow_cache_hits = 0;
-            if budget == 0 {
-                self.invalidate();
-            }
+            // prepare_local_shadows(0) discards the backing array.
+            self.invalidate();
             return;
         }
 
@@ -265,7 +268,7 @@ impl LocalShadowExtractState {
             let score = (c.flux / d2) * if retained { hysteresis } else { 1.0 };
             self.ranked.push((score, i));
         }
-        self.ranked.sort_by(|&(sa, ia), &(sb, ib)| {
+        self.ranked.sort_unstable_by(|&(sa, ia), &(sb, ib)| {
             sb.total_cmp(&sa)
                 .then_with(|| candidates[ia].key_id.cmp(&candidates[ib].key_id))
         });
@@ -283,6 +286,9 @@ impl LocalShadowExtractState {
             if need > remaining_budget {
                 continue;
             }
+            // Reserve by rank before considering placement. A retained dim
+            // light must not consume a brighter newcomer's pending slot.
+            remaining_budget -= need;
             if let Some(&(_, prev_base, prev_count)) = self
                 .last_owners
                 .iter()
@@ -297,25 +303,33 @@ impl LocalShadowExtractState {
                         *s = true;
                     }
                     self.assigned.push((ci, base));
-                    remaining_budget -= need;
                     continue;
                 }
             }
             self.pending.push(ci);
         }
 
-        for &ci in &self.pending {
+        for (index, &ci) in self.pending.iter().enumerate() {
             let need = candidates[ci].slot_count();
-            if need > remaining_budget {
-                continue;
-            }
             if let Some(base) = (0..=budget - need).find(|&b| (b..b + need).all(|s| !slot_used[s]))
             {
                 for s in &mut slot_used[base..base + need] {
                     *s = true;
                 }
                 self.assigned.push((ci, base));
-                remaining_budget -= need;
+            } else {
+                // Fragmentation only: a point light needs six consecutive
+                // faces. Pack the already selected lights, not lower ranks.
+                self.assigned
+                    .extend(self.pending[index..].iter().map(|&i| (i, 0)));
+                let mut cursor = 0;
+                for (i, base) in &mut self.assigned {
+                    *base = cursor;
+                    cursor += candidates[*i].slot_count();
+                }
+                slot_used.fill(false);
+                slot_used[..cursor].fill(true);
+                break;
             }
         }
 
@@ -385,11 +399,41 @@ impl LocalShadowExtractState {
                     }
                 };
 
+                let key = LocalShadowKey {
+                    light_id: cand.key_id,
+                    face: face as u8,
+                    apex_bits: apex.to_array().map(f32::to_bits),
+                    dir_bits: dir.to_array().map(f32::to_bits),
+                    frustum_bits: [fov.to_bits(), near.to_bits(), far.to_bits()],
+                };
+                let matching = self.slot_cache[slot].filter(|prev| {
+                    prev.key == key
+                        && prev.budget == budget_u32
+                        && prev.resolution == res
+                        && prev.static_rev == static_rev
+                        && prev.shadow_layers == shadow_layers
+                        && prev.lod_texels_bits == lod_texels.to_bits()
+                });
+                let texel_per_m = 2.0 * (fov * 0.5).tan() * inv_res;
+                let normal_bias_per_m = cfg.normal_bias.max(0.0) * texel_per_m;
+                // Camera motion and receiver bias do not affect the depth
+                // layers. Deformation, however, can bypass table updates.
+                if matching.is_some_and(|prev| {
+                    !prev.any_deformable
+                        && table.id != 0
+                        && prev.table_id == table.id
+                        && prev.caster_version == table.caster_version
+                }) {
+                    let params = &mut self.uniform.slots[slot].params;
+                    params[0] = cfg.depth_bias.max(0.0);
+                    params[1] = normal_bias_per_m;
+                    hits += 1;
+                    continue;
+                }
+
                 let view_m = look_to_rh(apex, dir, up);
                 let proj_m = reverse_z_perspective(fov, 1.0, near, far);
                 let vp = proj_m * view_m;
-                let normal_bias_per_m =
-                    cfg.normal_bias.max(0.0) * 2.0 * (fov * 0.5).tan() * inv_res;
 
                 // SIMD frustum cull casters against this local shadow frustum.
                 let planes = frustum_planes_from_vp(vp);
@@ -404,7 +448,8 @@ impl LocalShadowExtractState {
                     if !kind.cast_shadows || (kind.layers & shadow_layers) == 0 {
                         return;
                     }
-                    if kind.static_caster && !kind.deformable {
+                    // Static revision tracks Mesh rows, not expanded instances.
+                    if row < table.base_mesh_rows && kind.static_caster && !kind.deformable {
                         static_count += 1;
                     } else {
                         movable_count += 1;
@@ -412,6 +457,9 @@ impl LocalShadowExtractState {
                             any_deformable = true;
                         }
                         movable_digest = fnv_mix(movable_digest, row as u64);
+                        movable_digest = fnv_mix(movable_digest, kind.key.geometry as u64);
+                        movable_digest = fnv_mix(movable_digest, kind.key.levels as u64);
+                        movable_digest = fnv_mix(movable_digest, u64::from(kind.key.lod_bias));
                         for v in &table.instances[row].rows {
                             for &f in v {
                                 movable_digest = fnv_mix(movable_digest, u64::from(f.to_bits()));
@@ -438,15 +486,11 @@ impl LocalShadowExtractState {
                     ],
                 };
 
-                let key = LocalShadowKey {
-                    light_id: cand.key_id,
-                    face: face as u8,
-                    apex_bits: apex.to_array().map(f32::to_bits),
-                    dir_bits: dir.to_array().map(f32::to_bits),
-                    frustum_bits: [fov.to_bits(), near.to_bits(), far.to_bits()],
-                };
                 let next_cache = LocalShadowSlotCache {
                     key,
+                    table_id: table.id,
+                    caster_version: table.caster_version,
+                    any_deformable,
                     budget: budget_u32,
                     resolution: res,
                     static_rev,
@@ -456,22 +500,17 @@ impl LocalShadowExtractState {
                     shadow_layers,
                     lod_texels_bits: lod_texels.to_bits(),
                 };
-                let static_hit = self.slot_cache[slot].is_some_and(|prev| {
-                    prev.key == key
-                        && prev.budget == budget_u32
-                        && prev.resolution == res
-                        && prev.static_rev == static_rev
-                        && prev.static_count == static_count
-                        && prev.shadow_layers == shadow_layers
-                        && prev.lod_texels_bits == lod_texels.to_bits()
-                });
+                let static_hit = matching.is_some_and(|prev| prev.static_count == static_count);
                 let full_hit = static_hit
                     && !any_deformable
-                    && self.slot_cache[slot].is_some_and(|prev| {
-                        prev.movable_count == movable_count && prev.movable_digest == movable_digest
+                    && matching.is_some_and(|prev| {
+                        !prev.any_deformable
+                            && prev.movable_count == movable_count
+                            && prev.movable_digest == movable_digest
                     });
+                self.slot_cache[slot] = Some(next_cache);
 
-                let persp_err_per_m = 2.0 * (fov * 0.5).tan() * inv_res * lod_texels;
+                let persp_err_per_m = texel_per_m * lod_texels;
                 let push_persp = |list: &mut CasterList, row: usize| {
                     let kind = table.kind_of(row);
                     let error = if persp_err_per_m > 0.0 && kind.levels.len() > 1 {
@@ -502,6 +541,7 @@ impl LocalShadowExtractState {
                             let kind = table.kind_of(row);
                             if kind.cast_shadows
                                 && (kind.layers & shadow_layers) != 0
+                                && row < table.base_mesh_rows
                                 && kind.static_caster
                                 && !kind.deformable
                             {
@@ -518,7 +558,9 @@ impl LocalShadowExtractState {
                             let kind = table.kind_of(row);
                             if kind.cast_shadows
                                 && (kind.layers & shadow_layers) != 0
-                                && !(kind.static_caster && !kind.deformable)
+                                && (row >= table.base_mesh_rows
+                                    || !kind.static_caster
+                                    || kind.deformable)
                             {
                                 push_persp(mlist, row);
                             }
@@ -533,7 +575,6 @@ impl LocalShadowExtractState {
                         clip: vp.to_cols_array_2d(),
                         origin: [0; 4],
                     };
-                    self.slot_cache[slot] = Some(next_cache);
                     self.dirty_mask |= 1u32 << slot;
                     renders += 1;
                 }
@@ -541,7 +582,7 @@ impl LocalShadowExtractState {
         }
 
         // Clear unused slot cache entries so evicted layers cleanly rebuild if reused later.
-        for (s, used) in slot_used.iter().enumerate().take(budget) {
+        for (s, used) in slot_used.iter().enumerate() {
             if !used {
                 self.slot_cache[s] = None;
             }
@@ -550,7 +591,7 @@ impl LocalShadowExtractState {
         self.active_count = max_slot_end as u32;
         self.allocated_budget = if max_slot_end > 0 { budget_u32 } else { 0 };
         self.uniform.counts = [self.active_count, res, 0, 0];
-        telemetry.local_shadow_slots = self.active_count;
+        telemetry.local_shadow_slots = (budget - remaining_budget) as u32;
         telemetry.local_shadow_renders = renders;
         telemetry.local_shadow_cache_hits = hits;
     }

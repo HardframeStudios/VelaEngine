@@ -351,7 +351,7 @@ impl Geometry {
             self.indices(),
             self.bounds(),
             cfg,
-            #[cfg(feature = "textured-geometry")]
+            #[cfg(feature = "dag-uv")]
             self.uvs(),
         );
         clusters.dag = Some(Arc::new(dag));

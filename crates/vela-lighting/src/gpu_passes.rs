@@ -172,6 +172,25 @@ impl LitRenderer {
         }
     }
 
+    /// A full pyramid built by this frame's early pass remains conservative:
+    /// late depth writes only add occluders. Refresh just the prefix used by
+    /// fog, retaining the coarse tail only for that same two-phase prepass.
+    #[cfg(feature = "volumetric-fog")]
+    pub fn encode_volume_depth(&mut self, encoder: &mut w::CommandEncoder, two_phase: bool) {
+        let full = self
+            .occlusion
+            .as_ref()
+            .filter(|o| two_phase && o.pyramid.valid)
+            .map(|o| (o.pyramid.texture_generation, o.pyramid.clip));
+        self.encode_volumetrics(encoder);
+        if let (Some((generation, clip)), Some(occ)) = (full, &mut self.occlusion)
+            && occ.pyramid.texture_generation == generation
+            && occ.pyramid.clip == clip
+        {
+            occ.pyramid.valid = true;
+        }
+    }
+
     pub fn encode_main_legacy(
         &mut self,
         encoder: &mut w::CommandEncoder,
@@ -252,6 +271,8 @@ impl LitRenderer {
             }
         }
 
+        // Volume bind groups reference the shared pyramid, not the private fallback.
+        self.occlusion = occlusion;
         #[cfg(feature = "clustered-lights")]
         self.encode_light_grid(encoder);
 
@@ -267,7 +288,7 @@ impl LitRenderer {
 
         #[cfg(feature = "volumetric-fog")]
         if hdr_on {
-            self.encode_volumetrics(encoder);
+            self.encode_volume_depth(encoder, late_stream.is_some());
         }
 
         #[cfg(feature = "hdr")]
@@ -292,10 +313,9 @@ impl LitRenderer {
                 false,
             );
         }
-        if let Some(occ) = &mut occlusion {
+        if let Some(occ) = &mut self.occlusion {
             occ.finish_stats(encoder);
         }
-        self.occlusion = occlusion;
     }
 
     #[cfg(feature = "csm")]

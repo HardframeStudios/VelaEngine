@@ -708,3 +708,71 @@ fn rect_area_radiometry_packing_and_color_management() {
         assert!((settings.color.gamma - 1.05).abs() < 1e-6);
     }
 }
+
+#[cfg(feature = "local-shadows")]
+#[test]
+fn local_shadow_reallocation_priority_and_transform_log_rollover() -> Result<()> {
+    use vela::lighting::STAGE_CLUSTERED_LIGHTS;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let cube = Geometry::box_geometry(0.1, 0.1, 0.1)?;
+    let block = scene
+        .add("block")
+        .at(0., 0., -5.)
+        .with(Mesh::new(cube.clone(), Vec3::ONE).as_static())
+        .id();
+    let lamp = scene
+        .add("lamp")
+        .with(SpotLight::new(Vec3::ONE, 1., 50., 1., 0.2).with_shadows(true))
+        .id();
+    let mut view = RenderList::new();
+    let mut ex = SceneLightingExtractor::new();
+    let mut opts = LightingSettings {
+        stages: STAGE_CLUSTERED_LIGHTS,
+        ..Default::default()
+    };
+    opts.local_shadows.budget = 1;
+    let capture = |ex: &mut SceneLightingExtractor,
+                   scene: &mut Scene,
+                   view: &mut RenderList,
+                   opts: &LightingSettings|
+     -> Result<(), anyhow::Error> {
+        view.capture(scene, cam, 640, 360)?;
+        ex.extract(scene, view, SunLight::default(), opts, 640, 360);
+        Ok(())
+    };
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    assert_eq!(ex.telemetry.local_shadow_cache_hits, 1);
+    scene.transform_mut(block)?.position.x = 1.;
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    scene.transform_mut(block)?.position.x = 0.;
+    scene.update_world();
+    for _ in 0..5 {
+        scene.transform_mut(cam)?.position.x += 0.01;
+        scene.update_world();
+    }
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    assert_ne!(
+        ex.local_shadows.dirty_mask, 0,
+        "returning to A after the transform log rolls over"
+    );
+    scene.set_visible(lamp, false)?;
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    scene.set_visible(lamp, true)?;
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    assert_ne!(
+        ex.local_shadows.dirty_mask, 0,
+        "reallocated atlas has no cached depth"
+    );
+    let bright = scene
+        .add("bright")
+        .with(SpotLight::new(Vec3::ONE, 100., 50., 1., 0.2).with_shadows(true))
+        .id();
+    capture(&mut ex, &mut scene, &mut view, &opts)?;
+    assert_eq!(ex.local_shadows.last_owners[0].0 as u32, bright.slot);
+    Ok(())
+}

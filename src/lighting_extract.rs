@@ -49,6 +49,8 @@ pub struct RowCasterMeta {
     #[cfg(feature = "advanced-lighting")]
     pub material_id: Option<u32>,
     pub geometry_key: usize,
+    pub layers: u32,
+    pub lod_bias_bits: u32,
     pub static_caster: bool,
     pub cast_shadows: bool,
 }
@@ -66,7 +68,9 @@ impl RowCasterMeta {
             #[cfg(feature = "advanced-lighting")]
             material_id: mesh.material_id,
             geometry_key,
-            static_caster: mesh.static_caster && !mesh.deformable(),
+            layers: mesh.layers,
+            lod_bias_bits: mesh.lod_bias.to_bits(),
+            static_caster: mesh.cast_shadows && mesh.static_caster && !mesh.deformable(),
             cast_shadows: mesh.cast_shadows,
         }
     }
@@ -139,6 +143,8 @@ pub struct SceneLightingExtractor {
     pub last_origin_generation: u64,
     pub last_static_count: usize,
     pub last_static_digest: u64,
+    /// Incremental caster mutations advance the revision without a full hash.
+    pub static_digest_stale: bool,
     pub initialized: bool,
     pub movable_rows: Vec<u32>,
     /// Per-cascade bitsets of non-static casters drawn into that static page.
@@ -314,6 +320,7 @@ impl SceneLightingExtractor {
                             let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
                             if row != VACANT
                                 && let Some(mesh) = meshes.values.get(row as usize)
+                                && mesh.cast_shadows
                                 && mesh.static_caster
                                 && !mesh.deformable()
                             {
@@ -359,6 +366,9 @@ impl SceneLightingExtractor {
                 }
                 if static_mutated {
                     self.static_revision = self.static_revision.wrapping_add(1);
+                    // On log overflow A -> B -> A must not reuse B's depth
+                    // just because the last full digest still describes A.
+                    self.static_digest_stale = true;
                 }
                 self.last_graph_epoch = scene.graph.epoch;
                 self.last_mesh_epoch = mesh_epoch;
@@ -375,7 +385,6 @@ impl SceneLightingExtractor {
             static_digest ^= v;
             static_digest = static_digest.wrapping_mul(0x0000_0100_0000_01B3);
         };
-        let had_settled = self.settled_pages.iter().any(|p| p.iter().any(|&w| w != 0));
         self.movable_rows.clear();
         self.row_caster_meta.clear();
         if let Some(meshes) = meshes {
@@ -389,7 +398,7 @@ impl SceneLightingExtractor {
                     mix(meta.geometry_key as u64);
                     #[cfg(feature = "advanced-lighting")]
                     mix(meta.material_id.map_or(u64::MAX, u64::from));
-                    mix(u64::from(meta.cast_shadows));
+                    mix((u64::from(meta.layers) << 32) | u64::from(meta.lod_bias_bits));
                     let vis = scene.graph.inherited.get(id.index()).copied().unwrap_or(0);
                     mix(u64::from(vis));
                     if let Some(world) = scene.slot_world(id) {
@@ -410,11 +419,12 @@ impl SceneLightingExtractor {
             }
         }
         let digest_changed = self.initialized
-            && (static_count != self.last_static_count || static_digest != self.last_static_digest);
+            && (self.static_digest_stale
+                || static_count != self.last_static_count
+                || static_digest != self.last_static_digest);
         let mutated = self.initialized && (scene_changed || origin_changed || digest_changed);
-        if mutated || (had_settled && (scene_changed || removals_changed || origin_changed)) {
-            self.drop_settled_shadows();
-        }
+        // Without a complete change log we cannot certify baked movable poses.
+        self.drop_settled_shadows();
         if mutated {
             self.static_revision = self.static_revision.wrapping_add(1);
         }
@@ -429,6 +439,7 @@ impl SceneLightingExtractor {
         self.last_origin_generation = scene.origin_generation;
         self.last_static_count = static_count;
         self.last_static_digest = static_digest;
+        self.static_digest_stale = false;
         self.initialized = true;
         self.static_revision
     }
@@ -813,7 +824,7 @@ impl SceneLightingExtractor {
                     let moving = dirty_bits
                         .get(row >> 6)
                         .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    let baked = kind.static_caster
+                    let baked = (row < base_rows && kind.static_caster && !kind.deformable)
                         || (static_pass
                             && !kind.deformable
                             && table.instanced_meta.is_empty()

@@ -1,5 +1,7 @@
 # Bake & Load Assets (`.vela`, `.vanim`, `.vaud`, `.ktx2`, `.obj`)
 
+`vela-bake` enables CPU-only `dag-uv` so V5 virtual meshes retain UVs even without a renderer. `ResourceCache` differentiates flat and virtual bakes of identical indexed data.
+
 Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 
 ## Invariants & glTF Fidelity Checklist

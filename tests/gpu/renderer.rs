@@ -601,6 +601,11 @@ fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
         } else {
             pipeline.renderer.occlusion = Some(Occlusion::new(&device));
         }
+        #[cfg(feature = "volumetric-fog")]
+        {
+            // A late fog prefix must not destroy the coarse Hi-Z tail.
+            pipeline.settings.stages |= vela::lighting::STAGE_GOD_RAYS;
+        }
         for (position, yaw) in poses {
             let transform = scene.transform_mut(camera)?;
             transform.position = position;

@@ -367,7 +367,16 @@ fn local_shadow_budget_occludes_spot_and_area_and_caches_static_slots() -> anyho
     assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 0);
     assert_eq!(pipe.extractor.telemetry.local_shadow_cache_hits, 2);
 
-    // 4. Frame 3: move the movable spot blocker out of the cone -> only spot slot re-renders!
+    // Dropping the backing array must evict both cached slots.
+    let stages = pipe.settings.stages;
+    pipe.settings.stages &= !vela::lighting::STAGE_CLUSTERED_LIGHTS;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.renderer.local_shadows.budget, 0);
+    pipe.settings.stages = stages;
+    assert!(sample_at(&mut pipe, &mut scene, 32, 32)? < spot_lit_edge / 4);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 2);
+
+    // Move the movable spot blocker out of the cone -> only spot slot re-renders!
     scene.transform_mut(cam)?.position.x = 0.0;
     scene.transform_mut(spot_blocker)?.position.z = 8.0;
     pipe.render(&queue, &mut scene, cam, &view)?;

@@ -600,7 +600,7 @@ impl InstanceTable {
             if meshes
                 .values
                 .get(row)
-                .is_some_and(|m| m.static_caster && !m.deformable())
+                .is_some_and(|m| m.cast_shadows && m.static_caster && !m.deformable())
             {
                 self.moved_static_caster = true;
             }

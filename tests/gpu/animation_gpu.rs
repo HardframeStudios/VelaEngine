@@ -126,6 +126,14 @@ fn compute_matches_cpu_across_pool_growth() -> Result<()> {
             );
         }
     }
+    skin.prepare(&mut scene, &[follower], &palette, weights[0])?;
+    assert!(!skin.pending);
+    palette.current[0].w_axis.y += 0.0000005;
+    skin.prepare(&mut scene, &[follower], &palette, weights[0])?;
+    assert!(
+        skin.pending,
+        "motion threshold must not suppress geometry updates"
+    );
     Ok(())
 }
 

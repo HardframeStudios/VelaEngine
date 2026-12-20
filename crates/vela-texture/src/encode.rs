@@ -2,7 +2,7 @@
 //! and RGBA8 mipmap generation (`aarch64` NEON + `x86_64` SSE2/SSSE3 + scalar).
 
 use crate::{TextureError, TextureFormat};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Remap linear quantized 3-bit index (0 = min/e1 .. 7 = max/e0) to BC4 palette order.
 const BC4_REMAP: [u8; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
@@ -45,8 +45,7 @@ struct SrgbLuts {
 }
 
 fn srgb_luts() -> &'static SrgbLuts {
-    static LUTS: OnceLock<SrgbLuts> = OnceLock::new();
-    LUTS.get_or_init(|| {
+    static LUTS: LazyLock<SrgbLuts> = LazyLock::new(|| {
         let mut to_lin = [0.0f32; 256];
         for (i, slot) in to_lin.iter_mut().enumerate() {
             let x = i as f32 * (1.0 / 255.0);
@@ -67,7 +66,8 @@ fn srgb_luts() -> &'static SrgbLuts {
             *slot = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
         SrgbLuts { to_lin, to_srgb }
-    })
+    });
+    &LUTS
 }
 
 /// Generate a complete RGBA8 mipmap chain (largest-first) using SIMD linear box
@@ -94,7 +94,9 @@ pub fn generate_mips_rgba8(
         let nw = (w >> 1).max(1);
         let nh = (h >> 1).max(1);
         let prev = mips.last().map(Vec::as_slice).unwrap_or(&[]);
-        let next = if srgb {
+        let next = if (w > 1 && !w.is_multiple_of(2)) || (h > 1 && !h.is_multiple_of(2)) {
+            downsample_odd(prev, w, h, nw, nh, srgb)
+        } else if srgb {
             downsample_rgba8_srgb(prev, w, h, nw, nh)
         } else {
             downsample_rgba8_linear(prev, w, h, nw, nh)
@@ -104,6 +106,56 @@ pub fn generate_mips_rgba8(
         h = nh;
     }
     Ok(mips)
+}
+
+/// Exact box overlap for odd extents. For 2n+1 -> n the output
+/// interval i overlaps texels 2i..=2i+2 in the ratio (n-i):n:(i+1).
+pub fn downsample_odd(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    srgb: bool,
+) -> Vec<u8> {
+    let weights = |size: usize, i: usize| match size {
+        1 => [1, 0, 0],
+        s if s.is_multiple_of(2) => [1, 1, 0],
+        s => [s / 2 - i, s / 2, i + 1],
+    };
+    let luts = srgb.then(srgb_luts);
+    let mut dst = Vec::with_capacity(dw * dh * 4);
+    for y in 0..dh {
+        let wy = weights(sh, y);
+        for x in 0..dw {
+            let wx = weights(sw, x);
+            let mut sum = [0.0; 4];
+            let mut total = 0.0;
+            for (dy, &v) in wy.iter().enumerate().take_while(|&(_, &v)| v != 0) {
+                for (dx, &u) in wx.iter().enumerate().take_while(|&(_, &u)| u != 0) {
+                    let pos = ((2 * y + dy) * sw + 2 * x + dx) * 4;
+                    let weight = (u * v) as f32;
+                    total += weight;
+                    for (c, value) in sum.iter_mut().enumerate() {
+                        let byte = src[pos + c];
+                        *value += weight
+                            * match luts {
+                                Some(lut) if c < 3 => lut.to_lin[byte as usize],
+                                _ => f32::from(byte),
+                            };
+                    }
+                }
+            }
+            for (c, value) in sum.into_iter().enumerate() {
+                let avg = value / total;
+                dst.push(match luts {
+                    Some(lut) if c < 3 => lut.to_srgb[(avg.clamp(0., 1.) * 4095.).round() as usize],
+                    _ => avg.round() as u8,
+                });
+            }
+        }
+    }
+    dst
 }
 
 fn downsample_rgba8_linear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
@@ -152,19 +204,19 @@ fn downsample_rgba8_linear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usiz
                     let p01 = _mm_loadu_si128(r0.as_ptr().add(x * 8 + 16).cast());
                     let p10 = _mm_loadu_si128(r1.as_ptr().add(x * 8).cast());
                     let p11 = _mm_loadu_si128(r1.as_ptr().add(x * 8 + 16).cast());
-                    let v0 = _mm_avg_epu8(p00, p10);
-                    let v1 = _mm_avg_epu8(p01, p11);
-                    let even = _mm_castps_si128(_mm_shuffle_ps(
-                        _mm_castsi128_ps(v0),
-                        _mm_castsi128_ps(v1),
-                        0x88,
-                    ));
-                    let odd = _mm_castps_si128(_mm_shuffle_ps(
-                        _mm_castsi128_ps(v0),
-                        _mm_castsi128_ps(v1),
-                        0xDD,
-                    ));
-                    let avg = _mm_avg_epu8(even, odd);
+                    // Widen before adding. Two rounded byte averages bias
+                    // 2x2 footprints upward relative to scalar and NEON.
+                    let reduce = |a, b| {
+                        let zero = _mm_setzero_si128();
+                        let lo =
+                            _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+                        let hi =
+                            _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+                        let pair = |v| _mm_add_epi16(v, _mm_srli_si128::<8>(v));
+                        let sums = _mm_unpacklo_epi64(pair(lo), pair(hi));
+                        _mm_srli_epi16::<2>(_mm_add_epi16(sums, _mm_set1_epi16(2)))
+                    };
+                    let avg = _mm_packus_epi16(reduce(p00, p10), reduce(p01, p11));
                     _mm_storeu_si128(out.as_mut_ptr().add(x * 4).cast(), avg);
                 }
                 x += 4;
@@ -298,6 +350,14 @@ fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[
     block
 }
 
+/// Validate the full source extent before any row offset arithmetic.
+pub fn source_size(w: usize, h: usize, stride: usize) -> Result<usize, TextureError> {
+    w.checked_mul(h)
+        .and_then(|n| n.checked_mul(stride))
+        .filter(|&n| n != 0)
+        .ok_or(TextureError::InvalidSize)
+}
+
 /// Encode single-channel data (with arbitrary `pixel_stride` and `channel_offset`) into BC4.
 pub fn encode_bc4(
     width: u32,
@@ -308,7 +368,7 @@ pub fn encode_bc4(
 ) -> Result<Vec<u8>, TextureError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || channel_offset >= pixel_stride || src.len() < w * h * pixel_stride {
+    if channel_offset >= pixel_stride || src.len() < source_size(w, h, pixel_stride)? {
         return Err(TextureError::InvalidSize);
     }
     let bw = w.div_ceil(4);
@@ -340,7 +400,7 @@ pub fn encode_bc5(
 ) -> Result<Vec<u8>, TextureError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || pixel_stride < 2 || src.len() < w * h * pixel_stride {
+    if pixel_stride < 2 || src.len() < source_size(w, h, pixel_stride)? {
         return Err(TextureError::InvalidSize);
     }
     let bw = w.div_ceil(4);
@@ -401,18 +461,10 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
     mean[2] *= 1.0 / 16.0;
 
     let mut cov = [0.0f32; 6];
-    let mut min_c = [255.0f32; 3];
-    let mut max_c = [0.0f32; 3];
     for p in px {
         let r = f32::from(p[0]);
         let g = f32::from(p[1]);
         let b = f32::from(p[2]);
-        min_c[0] = min_c[0].min(r);
-        min_c[1] = min_c[1].min(g);
-        min_c[2] = min_c[2].min(b);
-        max_c[0] = max_c[0].max(r);
-        max_c[1] = max_c[1].max(g);
-        max_c[2] = max_c[2].max(b);
         let dr = r - mean[0];
         let dg = g - mean[1];
         let db = b - mean[2];
@@ -423,12 +475,16 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
         cov[4] += dg * db;
         cov[5] += db * db;
     }
-    let mut axis = [
-        max_c[0] - min_c[0],
-        max_c[1] - min_c[1],
-        max_c[2] - min_c[2],
-    ];
-    for _ in 0..3 {
+    // Start power iteration from the highest-variance component. An
+    // unsigned range vector can be orthogonal to the entire color line.
+    let mut axis = if cov[0] >= cov[3] && cov[0] >= cov[5] {
+        [cov[0], cov[1], cov[2]]
+    } else if cov[3] >= cov[5] {
+        [cov[1], cov[3], cov[4]]
+    } else {
+        [cov[2], cov[4], cov[5]]
+    };
+    for _ in 0..2 {
         let nx = cov[0] * axis[0] + cov[1] * axis[1] + cov[2] * axis[2];
         let ny = cov[1] * axis[0] + cov[3] * axis[1] + cov[4] * axis[2];
         let nz = cov[2] * axis[0] + cov[4] * axis[1] + cov[5] * axis[2];
@@ -489,7 +545,7 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
 pub fn encode_bc1(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, TextureError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    if rgba.len() < source_size(w, h, 4)? {
         return Err(TextureError::InvalidSize);
     }
     let bw = w.div_ceil(4);
@@ -534,16 +590,12 @@ fn quantize_bc7_endpoint(c: [f32; 4]) -> ([u8; 4], u8) {
 #[inline]
 pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
     let mut mean = [0.0f32; 4];
-    let mut min_c = [255.0f32; 4];
-    let mut max_c = [0.0f32; 4];
     let mut fpx = [[0.0f32; 4]; 16];
     for (i, p) in px.iter().enumerate() {
         for c in 0..4 {
             let v = f32::from(p[c]);
             fpx[i][c] = v;
             mean[c] += v;
-            min_c[c] = min_c[c].min(v);
-            max_c[c] = max_c[c].max(v);
         }
     }
     for m in &mut mean {
@@ -570,13 +622,18 @@ pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
         cov[8] += d[2] * d[3];
         cov[9] += d[3] * d[3];
     }
-    let mut axis = [
-        max_c[0] - min_c[0],
-        max_c[1] - min_c[1],
-        max_c[2] - min_c[2],
-        max_c[3] - min_c[3],
-    ];
-    for _ in 0..3 {
+    // Start power iteration from the highest-variance component. An
+    // unsigned range vector can be orthogonal to the entire color line.
+    let mut axis = if cov[0] >= cov[4] && cov[0] >= cov[7] && cov[0] >= cov[9] {
+        [cov[0], cov[1], cov[2], cov[3]]
+    } else if cov[4] >= cov[7] && cov[4] >= cov[9] {
+        [cov[1], cov[4], cov[5], cov[6]]
+    } else if cov[7] >= cov[9] {
+        [cov[2], cov[5], cov[7], cov[8]]
+    } else {
+        [cov[3], cov[6], cov[8], cov[9]]
+    };
+    for _ in 0..2 {
         let n0 = cov[0] * axis[0] + cov[1] * axis[1] + cov[2] * axis[2] + cov[3] * axis[3];
         let n1 = cov[1] * axis[0] + cov[4] * axis[1] + cov[5] * axis[2] + cov[6] * axis[3];
         let n2 = cov[2] * axis[0] + cov[5] * axis[1] + cov[7] * axis[2] + cov[8] * axis[3];
@@ -711,7 +768,7 @@ pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
 pub fn encode_bc7_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, TextureError> {
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    if rgba.len() < source_size(w, h, 4)? {
         return Err(TextureError::InvalidSize);
     }
     let bw = w.div_ceil(4);
@@ -734,40 +791,20 @@ pub fn encode_rgba8_to_format(
     height: u32,
     rgba: &[u8],
 ) -> Result<Vec<u8>, TextureError> {
+    let count = source_size(width as usize, height as usize, 4)? / 4;
+    if rgba.len() != count * 4 {
+        return Err(TextureError::InvalidSize);
+    }
     match format {
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
-            let expected = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or(TextureError::InvalidSize)?;
-            if rgba.len() != expected {
-                return Err(TextureError::InvalidSize);
-            }
-            Ok(rgba.to_vec())
-        }
+        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => Ok(rgba.to_vec()),
         TextureFormat::Rg8Unorm => {
-            let count = (width as usize)
-                .checked_mul(height as usize)
-                .ok_or(TextureError::InvalidSize)?;
-            if rgba.len() != count * 4 {
-                return Err(TextureError::InvalidSize);
-            }
             let mut out = Vec::with_capacity(count * 2);
             for px in rgba.as_chunks::<4>().0 {
-                out.push(px[0]);
-                out.push(px[1]);
+                out.extend_from_slice(&px[..2]);
             }
             Ok(out)
         }
-        TextureFormat::R8Unorm => {
-            let count = (width as usize)
-                .checked_mul(height as usize)
-                .ok_or(TextureError::InvalidSize)?;
-            if rgba.len() != count * 4 {
-                return Err(TextureError::InvalidSize);
-            }
-            Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect())
-        }
+        TextureFormat::R8Unorm => Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect()),
         TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => {
             encode_bc1(width, height, rgba)
         }

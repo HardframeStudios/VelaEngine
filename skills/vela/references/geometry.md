@@ -1,5 +1,7 @@
 # Geometry, Primitives, `Mesh`, Instancing, LOD & DAG
 
+`LodGroup::update_all` initializes visibility even if the first result is culled (`active == None`). Use `Scene::set_visible` to change visibility without invalidating an unchanged row.
+
 `use vela::prelude::*;` · Base; optional `packed-vertices`, `textured-geometry`, `mesh-fade`, `textures`, `pbr`. Procedural grids/normals → [procedural.md](procedural.md).
 
 ## Invariants

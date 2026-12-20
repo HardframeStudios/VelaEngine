@@ -186,6 +186,13 @@ impl ResourceCache {
             ] {
                 key = key.rotate_left(13) ^ stream.map_or(0, fingerprint);
             }
+            // Flat and virtual bakes can have identical indexed streams.
+            // Include both packed streams here and verify all metadata below.
+            if let Some(dag) = mesh.dag() {
+                key = key.rotate_left(13)
+                    ^ fingerprint(bytemuck::cast_slice(&dag.vert_words))
+                    ^ fingerprint(bytemuck::cast_slice(&dag.local_tris)).rotate_left(29);
+            }
             let mut cache = self
                 .meshes
                 .lock()
@@ -240,6 +247,7 @@ pub fn same_mesh(a: &Data, b: &Data) -> bool {
         && a.attributes.uvs == b.attributes.uvs
         && a.attributes.colors == b.attributes.colors
         && a.attributes.tangents == b.attributes.tangents
+        && c.dag == d.dag
         && c.local_verts == d.local_verts
         && c.local_tris == d.local_tris
         && c.source_triangles == d.source_triangles

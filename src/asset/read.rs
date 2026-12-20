@@ -159,7 +159,7 @@ impl<'a> Reader<'a> {
             return Err(BadMesh);
         }
         let quantum = 2.0_f32.powi(dh.exp);
-        let inv_quantum = 2.0_f32.powi(-dh.exp);
+        let inv_quantum = 2.0_f32.powi(dh.exp.checked_neg().ok_or(BadMesh)?);
         if !(quantum.is_finite() && quantum > 0.0 && inv_quantum.is_finite()) {
             return Err(BadMesh);
         }
@@ -177,15 +177,33 @@ impl<'a> Reader<'a> {
                 .tri_offset
                 .checked_add(u32::from(r.tri_count))
                 .ok_or(Size)?;
-            if !valid_box(r.center, r.half)
+            let n = u32::from(r.vert_count);
+            let words = r.vert_word_count;
+            let valid_stride = if r.quantized == 1 {
+                words == 4 + 3 * n || words == 4 + 4 * n || words == 4 + 5 * n
+            } else {
+                words == 6 * n || words == 8 * n
+            };
+            if !valid_stride
+                || !(3..=crate::dag::MAX_CLUSTER_VERTICES).contains(&usize::from(r.vert_count))
+                || !(1..=crate::clusters::MAX_GPU_CLUSTER_TRIANGLES)
+                    .contains(&usize::from(r.tri_count))
+                || !valid_box(r.center, r.half)
                 || !Vec3::from(r.sphere_center).is_finite()
                 || !(r.radius.is_finite() && r.radius >= 0.0)
                 || !(r.sphere_radius.is_finite() && r.sphere_radius >= 0.0)
                 || r.storage_group >= dh.groups
-                || (r.generating_group != INVALID_GROUP && r.generating_group >= dh.groups)
+                || (r.generating_group != INVALID_GROUP
+                    && (r.generating_group >= dh.groups || r.generating_group <= r.storage_group))
                 || r.quantized > 1
                 || vw_end > dh.vert_words
                 || tri_end > dh.local_tris
+            {
+                return Err(BadMesh);
+            }
+            if local_tris[r.tri_offset as usize..tri_end as usize]
+                .iter()
+                .any(|&tri| tri & 511 >= n || (tri >> 9) & 511 >= n || tri >> 18 >= n)
             {
                 return Err(BadMesh);
             }
@@ -210,7 +228,7 @@ impl<'a> Reader<'a> {
             });
         }
         let mut groups = Vec::with_capacity(g_recs.len());
-        for r in g_recs {
+        for (gid, r) in (0u32..).zip(g_recs) {
             let c_end = r
                 .first_cluster
                 .checked_add(u32::from(r.cluster_count))
@@ -222,7 +240,8 @@ impl<'a> Reader<'a> {
             let tri_end = r.tri_offset.checked_add(r.tri_count).ok_or(Size)?;
             if !Vec3::from(r.sphere_center).is_finite()
                 || !(r.sphere_radius.is_finite() && r.sphere_radius >= 0.0)
-                || r.error.is_nan()
+                || !r.error.is_finite()
+                || !(1..=crate::dag::DAG_GROUP_SIZE).contains(&usize::from(r.cluster_count))
                 || r.error < 0.0
                 || c_end > dh.clusters
                 || vw_end > dh.vert_words
@@ -230,7 +249,13 @@ impl<'a> Reader<'a> {
                 || r.parent_count > 16
                 || r.parents[..r.parent_count as usize]
                     .iter()
-                    .any(|&p| p >= dh.groups)
+                    .any(|&p| p >= gid)
+                // Streaming patches cluster offsets relative to this group.
+                || clusters[r.first_cluster as usize..c_end as usize].iter().any(|c| {
+                    c.storage_group != gid || c.vert_word_offset < r.vert_word_offset
+                        || c.vert_word_offset + c.vert_word_count > vw_end
+                        || c.tri_offset < r.tri_offset || c.tri_offset + u32::from(c.tri_count) > tri_end
+                })
             {
                 return Err(BadMesh);
             }

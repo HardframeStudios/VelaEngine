@@ -192,32 +192,45 @@ pub fn import_selected_with_options(
             continue;
         }
         let max_dim = opts.effective_max_size(slot);
-        let mut decoded_cache: HashMap<usize, RgbaImage> = HashMap::new();
-        let mut fetch = |img_idx: usize| -> Result<RgbaImage> {
-            if let Some(cached) = decoded_cache.get(&img_idx) {
-                return Ok(cached.clone());
-            }
-            let mut img = decode_image(doc, buffers, root, img_idx)?;
-            if let Some(scaled) = maps::clamp_extent(&img, max_dim) {
-                img = scaled;
-            }
-            decoded_cache.insert(img_idx, img.clone());
-            Ok(img)
+        // Base, normal and emissive source IDs are already unique. Only
+        // ORM pairs can reuse an image. Release it at its last use instead
+        // of retaining a second copy of every decoded layer.
+        let fetch = |img_idx| -> Result<RgbaImage> {
+            let img = decode_image(doc, buffers, root, img_idx)?;
+            Ok(maps::clamp_extent(&img, max_dim).unwrap_or(img))
         };
-
-        let mut raw_layers: Vec<RgbaImage> = Vec::with_capacity(sources.len());
+        let mut remaining = HashMap::with_capacity(sources.len());
+        if slot == Slot::Orm {
+            for &Sources(a, b) in sources {
+                for id in a.into_iter().chain(b) {
+                    *remaining.entry(id).or_insert(0usize) += 1;
+                }
+            }
+        }
+        let mut decoded = HashMap::with_capacity(remaining.len());
+        let mut raw_layers = Vec::with_capacity(sources.len());
         for &Sources(first, second) in sources {
-            let mut img = match (slot, first, second) {
-                (Slot::Orm, ao_i, mr_i) => {
-                    let ao_img = match ao_i {
-                        Some(i) => Some(fetch(i)?),
-                        None => None,
-                    };
-                    let mr_img = match mr_i {
-                        Some(i) => Some(fetch(i)?),
-                        None => None,
-                    };
-                    orm(ao_img.as_ref(), mr_img.as_ref())
+            let img = match (slot, first, second) {
+                (Slot::Orm, ao, mr) => {
+                    for id in ao.into_iter().chain(mr) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = decoded.entry(id)
+                        {
+                            entry.insert(fetch(id)?);
+                        }
+                    }
+                    let img = orm(
+                        ao.and_then(|i| decoded.get(&i)),
+                        mr.and_then(|i| decoded.get(&i)),
+                    );
+                    for id in ao.into_iter().chain(mr) {
+                        if let Some(count) = remaining.get_mut(&id) {
+                            *count -= 1;
+                            if *count == 0 {
+                                decoded.remove(&id);
+                            }
+                        }
+                    }
+                    img
                 }
                 // Vela reconstructs +dP/dv; glTF's tangent +Y is -dP/dv with upper-left origin.
                 (Slot::Normal, Some(i), _) => {
@@ -228,13 +241,8 @@ pub fn import_selected_with_options(
                 (_, Some(i), _) => fetch(i)?,
                 _ => anyhow::bail!("missing image"),
             };
-            if let Some(scaled) = maps::clamp_extent(&img, max_dim) {
-                img = scaled;
-            }
             raw_layers.push(img);
         }
-        // Release raw source cache immediately before dedup/compression.
-        drop(decoded_cache);
 
         // Content-hash deduplication + optional constant-map folding.
         let mut unique_layers: Vec<RgbaImage> = Vec::with_capacity(raw_layers.len());
@@ -253,7 +261,10 @@ pub fn import_selected_with_options(
                         c[0].abs_diff(128) <= 2 && c[1].abs_diff(128) <= 2 && c[2] >= 250
                     }
                     // Fold constant base/ORM/emissive maps into Surface scalar factors.
-                    Slot::Base | Slot::Orm | Slot::Emissive => true,
+                    Slot::Base | Slot::Emissive => true,
+                    // Strength is ignored without a sampled AO map. A constant
+                    // roughness can still vary across Toksvig-corrected mips.
+                    Slot::Orm => c[0] == 255 && normal_variances.is_empty(),
                     Slot::Environment => false,
                 };
                 if foldable {
@@ -295,8 +306,7 @@ pub fn import_selected_with_options(
                         mat.base[3] *= a;
                     }
                     Slot::Orm => {
-                        let [ao, rough, metal, _] = c.map(|v| f32::from(v) / 255.0);
-                        mat.occlusion_strength *= 1.0 - (1.0 - ao);
+                        let [_, rough, metal, _] = c.map(|v| f32::from(v) / 255.0);
                         mat.roughness *= rough;
                         mat.metallic *= metal;
                     }
@@ -321,21 +331,25 @@ pub fn import_selected_with_options(
         }
 
         // Pair each unique ORM layer with its unique NormalVariancePyramid when uniquely linked.
-        let orm_toksvig: Option<Vec<Option<maps::NormalVariancePyramid>>> =
+        let orm_toksvig: Option<Vec<Option<&maps::NormalVariancePyramid>>> =
             if slot == Slot::Orm && opts.toksvig_strength > 0.0 && !normal_variances.is_empty() {
                 let mut paired: Vec<Option<usize>> = vec![None; unique_layers.len()];
                 let mut conflict = vec![false; unique_layers.len()];
                 for (mat_i, mat) in bake.materials.iter().enumerate() {
                     let orm_id = mat.maps[2] as usize;
                     let orig_n = orig_normal_maps[mat_i] as usize;
-                    if orm_id == 0 || orig_n == 0 {
+                    if orm_id == 0 {
                         continue;
                     }
                     let n_dedup = normal_layer_map.get(orig_n).copied().unwrap_or(0) as usize;
+                    let o_idx = orm_id - 1;
                     if n_dedup == 0 {
+                        // One material lacks a normal map. Its shared ORM must
+                        // not inherit variance from another material.
+                        conflict[o_idx] = true;
+                        paired[o_idx] = None;
                         continue;
                     }
-                    let o_idx = orm_id - 1;
                     let n_idx = n_dedup - 1;
                     if let Some(prev) = paired[o_idx] {
                         if prev != n_idx {
@@ -349,7 +363,7 @@ pub fn import_selected_with_options(
                 Some(
                     paired
                         .into_iter()
-                        .map(|ni| ni.and_then(|i| normal_variances.get(i).and_then(Clone::clone)))
+                        .map(|ni| ni.and_then(|i| normal_variances.get(i).and_then(Option::as_ref)))
                         .collect(),
                 )
             } else {
@@ -358,6 +372,7 @@ pub fn import_selected_with_options(
 
         let capture_var =
             slot == Slot::Normal && opts.toksvig_strength > 0.0 && !keys[2].is_empty();
+        let mut captured = capture_var.then(|| Vec::with_capacity(unique_layers.len()));
         #[cfg(feature = "texture-buckets")]
         maps::bucket_with_options(
             &mut bake,
@@ -367,15 +382,12 @@ pub fn import_selected_with_options(
             maps::ToksvigArgs {
                 input: orm_toksvig.as_deref(),
                 strength: opts.toksvig_strength,
-                output: capture_var.then_some(&mut normal_variances),
+                output: captured.as_mut(),
             },
         )?;
         #[cfg(not(feature = "texture-buckets"))]
         {
             let cutoffs = maps::alpha_masks(slot, &bake.materials, unique_layers.len());
-            let toksvig_refs: Option<Vec<Option<&maps::NormalVariancePyramid>>> = orm_toksvig
-                .as_ref()
-                .map(|v| v.iter().map(Option::as_ref).collect());
             bake.textures[s_idx] = Some(maps::compress_layers_with_options(
                 slot,
                 &unique_layers,
@@ -383,12 +395,15 @@ pub fn import_selected_with_options(
                     profile,
                     effort,
                     masks: &cutoffs,
-                    toksvig_in: toksvig_refs.as_deref(),
+                    toksvig_in: orm_toksvig.as_deref(),
                     toksvig_strength: opts.toksvig_strength,
                     compress_bc1: opts.compress_bc1,
                 },
-                capture_var.then_some(&mut normal_variances),
+                captured.as_mut(),
             )?);
+        }
+        if let Some(output) = captured {
+            normal_variances = output;
         }
     }
     Ok(bake)

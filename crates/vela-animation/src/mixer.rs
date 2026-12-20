@@ -122,7 +122,7 @@ impl AnimationLayer {
         self
     }
 
-    fn advance(&mut self, dt: f32) {
+    pub fn advance(&mut self, dt: f32) {
         let duration = f64::from(self.clip.duration);
         let t = self.time + f64::from(dt) * f64::from(self.speed);
         self.time = if !t.is_finite() || duration <= 0. {
@@ -135,7 +135,7 @@ impl AnimationLayer {
     }
 }
 
-/// Each fade starts from the last displayed pose, so interrupting a fade
+/// Each fade starts from the last displayed base pose, so interrupting a fade
 /// preserves continuity without creating another player.
 pub struct AnimationMixer {
     #[cfg(feature = "root-motion")]
@@ -155,7 +155,11 @@ pub struct AnimationMixer {
     pub visible: bool,
     /// Optional masked override and additive layers evaluated in order after the base clip.
     pub layers: Vec<AnimationLayer>,
-    scratch: Option<Pose>,
+    pub scratch: Option<Pose>,
+    /// Snapshot before layers, so interrupted fades never apply recoil twice.
+    pub layered_base: Vec<Local>,
+    #[cfg(feature = "morph-targets")]
+    pub layered_weights: Vec<f32>,
 }
 impl AnimationMixer {
     pub fn new(skeleton: Arc<Skeleton>, clip: Arc<AnimationClip>) -> Result<Self> {
@@ -179,6 +183,9 @@ impl AnimationMixer {
             visible: false,
             layers: Vec::new(),
             scratch: None,
+            layered_base: Vec::new(),
+            #[cfg(feature = "morph-targets")]
+            layered_weights: Vec::new(),
         })
     }
 
@@ -188,6 +195,7 @@ impl AnimationMixer {
             self.scratch = Some(Pose::new(Arc::clone(&self.pose.skeleton)));
         }
         let idx = self.layers.len();
+        self.layers.reserve(1);
         self.layers.push(layer);
         idx
     }
@@ -201,9 +209,18 @@ impl AnimationMixer {
     }
 
     pub fn play(&mut self, clip: Arc<AnimationClip>, fade_seconds: f32) -> &mut Self {
-        self.from.copy_from_slice(&self.pose.local);
+        self.from.copy_from_slice(if self.layered_base.is_empty() {
+            &self.pose.local
+        } else {
+            &self.layered_base
+        });
         #[cfg(feature = "morph-targets")]
-        self.from_weights.copy_from_slice(&self.pose.weights);
+        self.from_weights
+            .copy_from_slice(if self.layered_weights.is_empty() {
+                &self.pose.weights
+            } else {
+                &self.layered_weights
+            });
         self.fade_duration = fade_seconds.max(0.);
         self.fade_elapsed = 0.;
         #[cfg(feature = "root-motion")]
@@ -314,10 +331,16 @@ impl AnimationMixer {
         Ok(true)
     }
 
-    fn apply_layers(&mut self) -> Result<()> {
+    pub fn apply_layers(&mut self) -> Result<()> {
         if self.layers.is_empty() {
+            self.layered_base.clear();
+            #[cfg(feature = "morph-targets")]
+            self.layered_weights.clear();
             return Ok(());
         }
+        self.layered_base.clone_from(&self.pose.local);
+        #[cfg(feature = "morph-targets")]
+        self.layered_weights.clone_from(&self.pose.weights);
         let scratch = self
             .scratch
             .get_or_insert_with(|| Pose::new(Arc::clone(&self.pose.skeleton)));

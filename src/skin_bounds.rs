@@ -197,7 +197,9 @@ impl GpuSkin {
             }
             dst[0] = w;
         }
-        if !self.history || self.pose_moved(1e-6) {
+        // The motion-vector threshold is not a geometry tolerance. Even
+        // sub-micron deltas can accumulate while displayed GPU vertices lag.
+        if !self.history || self.pose_moved(0.0) {
             self.pending = true;
         }
         Ok(bounds)

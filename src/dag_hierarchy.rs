@@ -73,7 +73,7 @@ impl PackSlotPtr {
 pub struct LevelSimplifyInputs<'a> {
     pub cur_clusters: &'a [MeshletRaw],
     pub level_verts: &'a [Vertex],
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     pub uvs: Option<&'a [[f32; 2]]>,
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
@@ -119,7 +119,7 @@ pub fn simplify_level_groups(
             });
             let ctx = GroupSimplifyCtx {
                 vertices: inp.level_verts,
-                #[cfg(feature = "textured-geometry")]
+                #[cfg(feature = "dag-uv")]
                 uvs: inp.uvs,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
@@ -167,7 +167,7 @@ pub fn simplify_level_groups(
             });
             let ctx = GroupSimplifyCtx {
                 vertices: inp.level_verts,
-                #[cfg(feature = "textured-geometry")]
+                #[cfg(feature = "dag-uv")]
                 uvs: inp.uvs,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
@@ -285,7 +285,7 @@ pub fn build_cluster_dag(
         indices,
         bounds,
         cfg,
-        #[cfg(feature = "textured-geometry")]
+        #[cfg(feature = "dag-uv")]
         None,
     )
 }
@@ -295,9 +295,9 @@ pub fn build_cluster_dag_attributes(
     indices: &[u32],
     bounds: Bounds,
     cfg: DagBuildConfig,
-    #[cfg(feature = "textured-geometry")] uvs: Option<&[[f32; 2]]>,
+    #[cfg(feature = "dag-uv")] uvs: Option<&[[f32; 2]]>,
 ) -> (Vec<u32>, crate::clusters::Clusters, ClusterDag) {
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     let mut level_uvs = uvs
         .filter(|u| u.len() == vertices.len())
         .map(std::borrow::Cow::Borrowed);
@@ -312,14 +312,14 @@ pub fn build_cluster_dag_attributes(
     let mut lod_level = 0u16;
     let max_t = (cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let group_limit = (cfg.group_size as usize).clamp(2, DAG_GROUP_SIZE);
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     let packed_uvs = cfg.quantize_vertices
         && level_uvs
             .as_ref()
             .is_some_and(|uvs| uvs.iter().flatten().all(|x| (0.0..=1.0).contains(x)));
     // Extra words per vertex: shrink coarse pages in proportion to the
     // geometry stride so a refinement still fits a typical upload budget.
-    #[cfg(feature = "textured-geometry")]
+    #[cfg(feature = "dag-uv")]
     let group_limit = if level_uvs.is_some() {
         let stride = if cfg.quantize_vertices { 3 } else { 6 };
         group_limit.min((DAG_GROUP_SIZE * stride).div_ceil(stride + if packed_uvs { 1 } else { 2 }))
@@ -355,7 +355,7 @@ pub fn build_cluster_dag_attributes(
         let inp = LevelSimplifyInputs {
             cur_clusters: &cur_clusters,
             level_verts: &level_verts,
-            #[cfg(feature = "textured-geometry")]
+            #[cfg(feature = "dag-uv")]
             uvs: level_uvs.as_deref(),
             pos_remap: &pos_remap,
             locked_canon: &locked_canon,
@@ -393,7 +393,7 @@ pub fn build_cluster_dag_attributes(
             let inp_shifted = LevelSimplifyInputs {
                 cur_clusters: &cur_clusters,
                 level_verts: &level_verts,
-                #[cfg(feature = "textured-geometry")]
+                #[cfg(feature = "dag-uv")]
                 uvs: level_uvs.as_deref(),
                 pos_remap: &pos_remap,
                 locked_canon: &locked_canon,
@@ -431,7 +431,7 @@ pub fn build_cluster_dag_attributes(
                 }
                 let mut dc = pack_meshlet_attributes(
                     &level_verts,
-                    #[cfg(feature = "textured-geometry")]
+                    #[cfg(feature = "dag-uv")]
                     level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
                     c,
                     &lattice,
@@ -494,7 +494,7 @@ pub fn build_cluster_dag_attributes(
         bu_groups.append(&mut packed_level);
 
         let vert_parts: Vec<&[Vertex]> = results.iter().map(|r| r.vertices.as_slice()).collect();
-        #[cfg(feature = "textured-geometry")]
+        #[cfg(feature = "dag-uv")]
         if level_uvs.is_some() {
             let parts: Vec<_> = results.iter().map(|r| r.uvs.as_slice()).collect();
             level_uvs = Some(std::borrow::Cow::Owned(crate::workers::parallel_concat(
@@ -545,7 +545,7 @@ pub fn build_cluster_dag_attributes(
             }
             let mut dc = pack_meshlet_attributes(
                 &level_verts,
-                #[cfg(feature = "textured-geometry")]
+                #[cfg(feature = "dag-uv")]
                 level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
                 c,
                 &lattice,
@@ -676,7 +676,7 @@ pub fn build_cluster_dag_attributes(
 /// Pair both sides of a seam by triangle adjacency, not by normal similarity:
 /// a smooth surface may share normals across completely different charts.
 /// Pin junctions and reject the whole collapse if either chart would fold.
-#[cfg(feature = "textured-geometry")]
+#[cfg(feature = "dag-uv")]
 pub fn collapse_uv(
     ws: &mut crate::dag::SimplifyWorkspace,
     uvs: &mut [[f32; 2]],
@@ -718,7 +718,7 @@ pub fn collapse_uv(
     true
 }
 
-#[cfg(feature = "textured-geometry")]
+#[cfg(feature = "dag-uv")]
 pub fn collapsed_uv(
     ws: &crate::dag::SimplifyWorkspace,
     uvs: &[[f32; 2]],

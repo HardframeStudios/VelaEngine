@@ -1,5 +1,7 @@
 # Animation, `.vanim` & GPU Skinning
 
+`AnimationMixer::play` fades from the last sampled base pose, before additive/override layers. Skin motion thresholds control velocity history, not geometry uploads.
+
 Features: `animation`, `animation-blending`, `animation-state`, `root-motion`, `skinning`, `morph-targets`, `animation-asset`, `gpu-skinning`. Fluids → [fluids-water](fluids-water.md); particles → [particles](particles.md).
 
 ## Invariants & Formulas

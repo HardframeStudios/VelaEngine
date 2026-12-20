@@ -232,7 +232,7 @@ pub struct CompressOptions<'a> {
 
 #[cfg(feature = "texture-buckets")]
 pub struct ToksvigArgs<'a> {
-    pub input: Option<&'a [Option<NormalVariancePyramid>]>,
+    pub input: Option<&'a [Option<&'a NormalVariancePyramid>]>,
     pub strength: f32,
     pub output: Option<&'a mut Vec<Option<NormalVariancePyramid>>>,
 }
@@ -347,17 +347,17 @@ pub fn bucket_with_options(
         }
         let mut refs = Vec::with_capacity(group.len());
         let mut cutoffs = Vec::with_capacity(group.len());
-        let mut group_indices = Vec::with_capacity(group.len());
         let mut group_toksvig: Vec<Option<&NormalVariancePyramid>> =
             Vec::with_capacity(group.len());
         for &i in group {
             cutoffs.push(masks[i]);
             refs.push(layers[i].borrow());
-            group_indices.push(i);
-            group_toksvig.push(toksvig_in.and_then(|t| t.get(i)).and_then(Option::as_ref));
+            group_toksvig.push(toksvig_in.and_then(|t| t.get(i)).copied().flatten());
             remap[i + 1] = refs.len() as u32 | BUCKET_FLAGS[tier];
         }
-        let mut group_var = variance_out.as_ref().map(|_| Vec::new());
+        let mut group_var = variance_out
+            .as_ref()
+            .map(|_| Vec::with_capacity(group.len()));
         let mut data = compress_layers_with_options(
             slot,
             &refs,
@@ -372,7 +372,7 @@ pub fn bucket_with_options(
             group_var.as_mut(),
         )?;
         if let (Some(dst), Some(src)) = (variance_out.as_deref_mut(), group_var) {
-            for (idx, var) in group_indices.into_iter().zip(src) {
+            for (idx, var) in group.iter().copied().zip(src) {
                 dst[idx] = var;
             }
         }
@@ -545,6 +545,8 @@ pub fn compress_layers_with_options(
                 .count();
             (cutoff, n as f64 / (src.len() / 4) as f64)
         });
+        let layer_toksvig = toksvig_in.and_then(|t| t.get(layer)).copied().flatten();
+        let fold_toksvig = slot == Slot::Orm && layer_toksvig.is_some() && toksvig_strength > 0.0;
         let (sw, sh) = src.dimensions();
         let mut raw_f = vec![0.0f32; sw as usize * sh as usize * 4];
         for (px, dst) in src
@@ -580,11 +582,7 @@ pub fn compress_layers_with_options(
                 let r = f32::from(px[1]) * (1.0 / 255.0);
                 let r2 = r * r;
                 dst[0] = f32::from(px[0]) * (1.0 / 255.0);
-                dst[1] = if toksvig_in.is_some() && toksvig_strength > 0.0 {
-                    r2 * r2
-                } else {
-                    r
-                };
+                dst[1] = if fold_toksvig { r2 * r2 } else { r };
                 dst[2] = f32::from(px[2]) * (1.0 / 255.0);
                 dst[3] = f32::from(px[3]) * (1.0 / 255.0);
             } else {
@@ -601,8 +599,6 @@ pub fn compress_layers_with_options(
             .map(|_| NormalVariancePyramid {
                 mips: Vec::with_capacity(header.mip_count() as usize),
             });
-        let layer_toksvig = toksvig_in.and_then(|t| t.get(layer)).and_then(|x| *x);
-        let fold_toksvig = slot == Slot::Orm && toksvig_in.is_some() && toksvig_strength > 0.0;
         let mut offset = 0;
         for mip in 0..header.mip_count() {
             let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
@@ -617,8 +613,11 @@ pub fn compress_layers_with_options(
                 coverage_scale(&img, cutoff, coverage)
             });
             rgba.clear();
+            // ORM only reads variance for filtered mips. Keep the index
+            // aligned without allocating width * height floats for mip zero.
             let mut mip_inv_kappa = normal_var
                 .as_ref()
+                .filter(|_| mip > 0)
                 .map(|_| Vec::with_capacity(w as usize * h as usize));
             for (idx, sample) in img.as_raw().as_chunks::<4>().0.iter().enumerate() {
                 let mut p = [sample[0], sample[1], sample[2], sample[3]];
@@ -642,7 +641,7 @@ pub fn compress_layers_with_options(
                     ]);
                 } else if slot == Slot::Normal {
                     let avg = Vec3::new(p[0], p[1], p[2]);
-                    if let Some(ref mut vbuf) = mip_inv_kappa {
+                    if let Some(vbuf) = &mut mip_inv_kappa {
                         let r2 = avg.length_squared().min(1.0);
                         let inv_r = r2.max(1e-6).sqrt().recip();
                         let inv_kappa = (inv_r * ((1.0 - r2) / (3.0 - r2))).max(0.0);
@@ -681,8 +680,8 @@ pub fn compress_layers_with_options(
                     ]);
                 }
             }
-            if let (Some(nv), Some(vbuf)) = (normal_var.as_mut(), mip_inv_kappa) {
-                nv.mips.push((w, h, vbuf));
+            if let Some(nv) = &mut normal_var {
+                nv.mips.push((w, h, mip_inv_kappa.unwrap_or_default()));
             }
             let len = header.level_bytes(mip).context("image too large")?;
             let stride = len / header.layers as usize;

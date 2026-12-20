@@ -11,7 +11,7 @@ use glam::Vec3;
 pub const DAG_TILE_GROUPS: usize = 32;
 
 /// Spatial 32-group macro-BVH tile for O(1) frustum, Hi-Z subtree occlusion, and LOD-error pruning on the GPU.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DagTile {
     pub sphere: BoundingSphere,
     pub aabb_center: [f32; 3],

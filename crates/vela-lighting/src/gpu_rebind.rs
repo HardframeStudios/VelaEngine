@@ -111,7 +111,11 @@ impl LitRenderer {
             lfv_tiles: &self.volumetric.lfv_tiles,
             froxel_lut: self.volumetric.froxel_lut_view(),
             god_rays_view: self.volumetric.god_rays_view(),
-            half_depth_view: self.volumetric.half_depth_view(),
+            half_depth_view: self
+                .occlusion
+                .as_ref()
+                .and_then(|o| o.pyramid.levels.first())
+                .unwrap_or_else(|| self.volumetric.half_depth_view()),
         });
 
         #[cfg(feature = "hdr")]

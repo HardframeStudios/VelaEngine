@@ -147,6 +147,14 @@ impl Graph {
             .get(id.index())
             .filter(|n| n.live && n.generation == id.generation)
     }
+    /// Set visibility of a live handle belonging to this graph.
+    #[inline]
+    pub fn set_visible(&mut self, id: Object, visible: bool) {
+        if self.nodes[id.index()].visible != visible {
+            self.nodes[id.index()].visible = visible;
+            self.mark(id);
+        }
+    }
     /// Invariant: if a node is dirty its entire subtree is already queued.
     /// Traversing just the newly appended tail makes overlapping edits cheap.
     /// `id` and the handles below must be live: they index `nodes` directly.
@@ -548,10 +556,8 @@ impl Scene {
     }
     #[inline]
     pub fn set_visible(&mut self, id: Object, visible: bool) -> Result<(), SceneError> {
-        if self.node(id)?.visible != visible {
-            self.graph.nodes[id.index()].visible = visible;
-            self.graph.mark(id);
-        }
+        self.node(id)?;
+        self.graph.set_visible(id, visible);
         Ok(())
     }
     /// Refresh inherited visibility, matrices, and slot-ordered component compaction.

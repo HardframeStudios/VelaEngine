@@ -220,7 +220,7 @@ impl LitRenderer {
 
         #[cfg(feature = "volumetric-fog")]
         if hdr_on {
-            self.encode_volumetrics(encoder);
+            self.encode_volume_depth(encoder, run_two_phase);
         }
 
         #[cfg(feature = "hdr")]

@@ -93,6 +93,8 @@ pub struct LodGroup {
     pub levels: Vec<LodGroupEntry>,
     /// Currently active band index (`None` when culled or not yet evaluated).
     pub active: Option<usize>,
+    /// `None` is a valid selection: initially culled groups still need to hide their children.
+    pub initialized: bool,
 }
 
 impl LodGroup {
@@ -104,6 +106,7 @@ impl LodGroup {
             hysteresis: 0.05,
             levels: Vec::new(),
             active: None,
+            initialized: false,
         }
     }
 
@@ -142,6 +145,7 @@ impl LodGroup {
             0.0
         };
         let idx = self.levels.partition_point(|e| e.min_distance < d);
+        self.initialized = false;
         self.levels.insert(
             idx,
             LodGroupEntry {
@@ -165,6 +169,7 @@ impl LodGroup {
             0.0
         };
         let idx = self.levels.partition_point(|e| e.min_screen_pixels > px);
+        self.initialized = false;
         self.levels.insert(
             idx,
             LodGroupEntry {
@@ -243,7 +248,7 @@ impl LodGroup {
     }
 
     /// Evaluate every [`LodGroup`] in `scene` against `camera` and update child visibility.
-    /// Returns the number of groups whose active level changed.
+    /// Returns the number of groups initialized or switched.
     pub fn update_all(
         scene: &mut Scene,
         camera: Object,
@@ -267,45 +272,42 @@ impl LodGroup {
         } else {
             0.0
         };
-        let group_ids: Vec<Object> = scene.iter::<LodGroup>().map(|(id, _)| id).collect();
-        struct GroupUpdate {
-            id: Object,
-            next: Option<usize>,
-            toggles: Vec<(Object, bool)>,
-        }
-        let mut updates: Vec<GroupUpdate> = Vec::new();
-        for gid in group_ids {
-            let Some(world) = scene.world_matrix(gid) else {
-                continue;
-            };
-            let Some(group) = scene.get::<LodGroup>(gid) else {
-                continue;
-            };
+        let Some(groups) = scene.components.get_mut::<Self>() else {
+            return Ok(0);
+        };
+        // Visibility edits mark subtrees but cannot change world positions
+        // during this pass. Read the dense column without staging allocations.
+        let graph = &mut scene.graph;
+        let mut changed = 0;
+        for row in 0..groups.values.len() {
+            let world = &graph.worlds[groups.ids[row].index()];
             let dist = Vec3::from(world.translation).distance(cam_pos);
+            let group = &groups.values[row];
             let next = group.select(dist, screen_px_per_unit, perspective);
-            if next == group.active {
+            if group.initialized && next == group.active {
                 continue;
             }
-            let mut toggles = Vec::new();
+            groups.touch_row(row as u32);
+            let group = &mut groups.values[row];
+            group.initialized = true;
+            group.active = next;
+            changed += 1;
+            // Enable the selected band last so shared objects stay visible.
             for (i, entry) in group.levels.iter().enumerate() {
-                let show = next == Some(i);
-                for &obj in &entry.objects {
-                    toggles.push((obj, show));
+                if Some(i) != next {
+                    for &obj in &entry.objects {
+                        if obj.scene == scene.id && graph.node(obj).is_some() {
+                            graph.set_visible(obj, false);
+                        }
+                    }
                 }
             }
-            updates.push(GroupUpdate {
-                id: gid,
-                next,
-                toggles,
-            });
-        }
-        let changed = updates.len();
-        for u in updates {
-            if let Some(group) = scene.get_mut::<LodGroup>(u.id) {
-                group.active = u.next;
-            }
-            for (obj, show) in u.toggles {
-                let _ = scene.set_visible(obj, show);
+            if let Some(i) = next {
+                for &obj in &group.levels[i].objects {
+                    if obj.scene == scene.id && graph.node(obj).is_some() {
+                        graph.set_visible(obj, true);
+                    }
+                }
             }
         }
         if changed > 0 {

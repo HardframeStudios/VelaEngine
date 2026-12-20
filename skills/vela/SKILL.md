@@ -1,6 +1,6 @@
 ---
 name: vela
-description: VelaEngine (`vela-engine`, lib `vela`) & `vela-bake`: Scene/App/winit/wgpu, LightingPipeline (PBR, CSM, RectAreaLight, local shadows, IBL, fog, optics, TAA/AgX post), GpuSkin/animation, SpatialWorld physics, Liquid/water/particles, audio, UI kit, GLSL 450 ShaderContract, DevTools MCP.
+description: "VelaEngine (vela-engine, lib vela) and vela-bake — Scene/App/winit/wgpu, LightingPipeline (PBR, CSM, RectAreaLight, local shadows, IBL, fog, optics, TAA/AgX post), GpuSkin/animation, SpatialWorld physics, Liquid/water/particles, audio, UI kit, GLSL 450 ShaderContract, DevTools MCP."
 ---
 
 `vela-engine` (0.1.5) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).

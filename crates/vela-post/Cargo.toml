@@ -1,6 +1,6 @@
 [package]
 name = "vela-post"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 description = "Temporal HDR, photographic optics and GPU post-processing for Vela"
 license-file.workspace = true

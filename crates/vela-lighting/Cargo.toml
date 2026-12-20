@@ -1,6 +1,6 @@
 [package]
 name = "vela-lighting"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Vela multi-stage directional and clustered lighting pipeline"
 license-file.workspace = true

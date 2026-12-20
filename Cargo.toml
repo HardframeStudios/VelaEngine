@@ -17,7 +17,7 @@ repository = "https://github.com/HardframeStudios/VelaEngine"
 
 [package]
 name = "vela-engine"
-version = "0.1.5"
+version = "0.1.6"
 edition.workspace = true
 description = "Vector Engine for Live Agents — a scene and simulation core with native rendering hooks"
 license-file.workspace = true
@@ -168,7 +168,7 @@ gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
 clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 area-lights = ["clustered-lights", "vela-lighting/area-lights"]
-local-shadows = ["clustered-lights", "csm", "vela-lighting/local-shadows"]
+local-shadows = ["gpu", "clustered-lights", "csm", "vela-lighting/local-shadows"]
 volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
 aerial-perspective = ["hdr", "vela-lighting/aerial-perspective"]
 mip-blur = ["hdr", "vela-lighting/mip-blur"]
@@ -186,14 +186,14 @@ vela-navigation = { path = "crates/vela-navigation", version = "0.1.0", optional
 vela-ui = { path = "crates/vela-ui", version = "0.1.0", optional = true }
 vela-particles = { path = "crates/vela-particles", version = "0.1.1", optional = true, default-features = false }
 vela-water = { path = "crates/vela-water", version = "0.1.0", optional = true }
-vela-fluid = { path = "crates/vela-fluid", version = "0.1.0", optional = true }
-vela-physics = { path = "crates/vela-physics", version = "0.1.1", optional = true, default-features = false }
+vela-fluid = { path = "crates/vela-fluid", version = "0.1.1", optional = true }
+vela-physics = { path = "crates/vela-physics", version = "0.1.2", optional = true, default-features = false }
 vela-optics = { path = "crates/vela-optics", version = "0.1.0", optional = true }
 vela-animation = { path = "crates/vela-animation", version = "0.1.0", optional = true, default-features = false }
-vela-texture = { path = "crates/vela-texture", version = "0.1.0", optional = true }
-vela-post = { path = "crates/vela-post", version = "0.1.0", optional = true }
+vela-texture = { path = "crates/vela-texture", version = "0.1.1", optional = true }
+vela-post = { path = "crates/vela-post", version = "0.1.1", optional = true }
 vela-devtools = { path = "crates/vela-devtools", version = "0.1.2", optional = true, features = ["devtools"] }
-vela-lighting = { path = "crates/vela-lighting", version = "0.1.1", optional = true }
+vela-lighting = { path = "crates/vela-lighting", version = "0.1.2", optional = true }
 vela-shader = { path = "crates/vela-shader", version = "0.1.0", default-features = false }
 font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }

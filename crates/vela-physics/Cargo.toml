@@ -1,6 +1,6 @@
 [package]
 name = "vela-physics"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "World-space collision queries, broadphase, raycasts, character movement and rigid-body dynamics for Vela"
 license-file.workspace = true

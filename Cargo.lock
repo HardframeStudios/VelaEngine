@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "vela-bake"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "vela-engine"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "vela-fluid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
 ]
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "vela-lighting"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2627,14 +2627,14 @@ dependencies = [
 
 [[package]]
 name = "vela-physics"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "vela-post"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "vela-texture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ktx2",
  "ruzstd",

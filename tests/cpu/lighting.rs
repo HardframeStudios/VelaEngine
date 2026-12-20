@@ -663,3 +663,48 @@ fn froxel_z_bijection_multibounce_and_spot_attenuation() {
         0.0
     );
 }
+
+#[test]
+fn rect_area_radiometry_packing_and_color_management() {
+    use vela::lighting::cluster::{GpuLocalLight, pack_oct_normal_f32};
+    let rect =
+        RectAreaLight::new(Vec3::new(1.0, 0.8, 0.6), 31.415_926, 2.0, 0.5).with_shadows(true);
+    let rad = rect.radiance();
+    let expected_rad = Vec3::new(1.0, 0.8, 0.6) * (rect.intensity / (std::f32::consts::PI * 1.0));
+    assert!((rad - expected_rad).length() < 1e-4);
+    assert!(rect.effective_radius() > 1.0);
+    assert!(rect.cast_shadow);
+
+    let mut gpu = GpuLocalLight::pack_rect_area(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::NEG_Y,
+        Vec3::X,
+        rad,
+        1.0,
+        0.25,
+        rect.effective_radius(),
+    );
+    assert!(gpu.is_rect_area());
+    assert_eq!(gpu.shadow_slot(), None);
+    gpu.set_shadow_slot(Some(5));
+    assert_eq!(gpu.shadow_slot(), Some(5));
+    assert_eq!(gpu.attenuation[3], pack_oct_normal_f32(Vec3::X));
+
+    #[cfg(all(feature = "asset-scene", feature = "post"))]
+    {
+        use vela::asset::components::{ColorManagement, ViewLook, ViewTransform};
+        use vela::post::{AgxLook, PostSettings};
+        let cm = ColorManagement {
+            view_transform: ViewTransform::Agx,
+            look: ViewLook::MediumHighContrast,
+            exposure: -0.75,
+            gamma: 1.05,
+        };
+        let mut settings = PostSettings::default();
+        cm.apply(&mut settings);
+        assert_eq!(settings.color.agx, Some(AgxLook::MediumHighContrast));
+        assert!(!settings.color.filmic);
+        assert_eq!(settings.exposure.compensation_ev, -0.75);
+        assert!((settings.color.gamma - 1.05).abs() < 1e-6);
+    }
+}

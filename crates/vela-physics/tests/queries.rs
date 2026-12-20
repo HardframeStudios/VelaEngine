@@ -750,3 +750,254 @@ fn crossing_triangle_resolves_through_the_nearest_prism_face() {
         }
     }
 }
+
+#[test]
+fn oriented_box_matches_axis_aligned_and_triangle_door_across_rotations() {
+    use glam::Quat;
+    let half = Vec3::new(0.45, 1.05, 0.04);
+    let local = Aabb {
+        center: Vec3::new(0.45, 1.05, 0.),
+        half,
+    };
+    let hinge = Vec3::new(2.0, 0.0, -1.5);
+
+    // Build the exact 12-triangle mesh of a transformed box for reference checks.
+    let box_triangles = |b: OrientedBox| -> Vec<Collider> {
+        let q = b.rotation.normalize();
+        let h = b.half;
+        let corners = [
+            Vec3::new(-h.x, -h.y, -h.z),
+            Vec3::new(h.x, -h.y, -h.z),
+            Vec3::new(h.x, h.y, -h.z),
+            Vec3::new(-h.x, h.y, -h.z),
+            Vec3::new(-h.x, -h.y, h.z),
+            Vec3::new(h.x, -h.y, h.z),
+            Vec3::new(h.x, h.y, h.z),
+            Vec3::new(-h.x, h.y, h.z),
+        ]
+        .map(|p| b.center + q * p);
+        let faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        faces
+            .into_iter()
+            .map(|[i, j, k]| {
+                Collider::new(1, Shape::Triangle([corners[i], corners[j], corners[k]]))
+            })
+            .collect()
+    };
+
+    // Identity rotation matches Shape::Box identically.
+    let aligned_aabb = Aabb {
+        center: hinge + local.center,
+        half,
+    };
+    let aligned_obb = OrientedBox::from_transform(local, hinge, Quat::IDENTITY);
+    for offset in [
+        Vec3::new(0.8, 0.5, 0.6),
+        Vec3::new(0.0, 0.0, 0.15),
+        Vec3::new(0.42, 1.3, 0.02),
+        Vec3::new(0.55, 1.3, 0.02),
+        Vec3::new(0.02, 0.02, 0.01),
+    ] {
+        let cap = Capsule {
+            center: aligned_aabb.center + offset,
+            half_segment: 0.55,
+            radius: 0.3,
+        };
+        let ca = cap.separation(Shape::Box(aligned_aabb));
+        let co = cap.separation(Shape::OrientedBox(aligned_obb));
+        assert!(
+            ca.zip(co).is_some_and(|(a, o)| {
+                a.normal.abs_diff_eq(o.normal, 1e-5) && (a.depth - o.depth).abs() < 1e-5
+            }),
+            "offset={offset:?} box={ca:?} obb={co:?}"
+        );
+    }
+
+    // Test yawed hinged door and arbitrarily tilted OBBs against 12-triangle mesh.
+    let rotations = [
+        Quat::from_rotation_y(0.0),
+        Quat::from_rotation_y(0.45),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+        Quat::from_rotation_y(1.2),
+        Quat::from_euler(glam::EulerRot::YXZ, 0.7, 0.35, -0.4),
+    ];
+    for q in rotations {
+        let obb = OrientedBox::from_transform(local, hinge, q);
+        let mut obb_world = SpatialWorld::default();
+        obb_world
+            .dynamic
+            .push(Collider::new(1, Shape::OrientedBox(obb)));
+        let tri_world = SpatialWorld {
+            dynamic: box_triangles(obb),
+            ..SpatialWorld::default()
+        };
+
+        // Raycasts from surrounding directions + interior start.
+        for &(o, d) in &[
+            (obb.center + Vec3::new(0., 0.1, 2.0), Vec3::NEG_Z),
+            (
+                obb.center + Vec3::new(2.0, -0.2, 2.0),
+                Vec3::new(-1., 0.05, -1.),
+            ),
+            (
+                obb.center + Vec3::new(-1.5, 0.4, -1.5),
+                Vec3::new(1., -0.1, 1.),
+            ),
+            (obb.center + Vec3::new(0., 3.0, 0.), Vec3::NEG_Y),
+            (obb.center + Vec3::new(3.0, 3.0, 3.0), Vec3::X),
+        ] {
+            let ho = obb_world.raycast(o, d, 10., Filter::default());
+            let ht = tri_world.raycast(o, d, 10., Filter::default());
+            match (ho, ht) {
+                (Some(a), Some(b)) => {
+                    assert!(
+                        (a.distance - b.distance).abs() < 1e-4
+                            && a.normal.abs_diff_eq(b.normal, 1e-4)
+                            && a.point.abs_diff_eq(b.point, 1e-4),
+                        "q={q:?} o={o:?} d={d:?} obb={a:?} tri={b:?}"
+                    );
+                }
+                (None, None) => {}
+                other => panic!("ray mismatch q={q:?} o={o:?} d={d:?}: {other:?}"),
+            }
+        }
+        // Ray starting strictly inside returns distance 0 and -dir normal.
+        let inside = obb_world.raycast(obb.center, Vec3::X, 5., Filter::default());
+        assert!(
+            inside.is_some_and(|h| h.distance == 0. && h.normal.abs_diff_eq(Vec3::NEG_X, 1e-5)),
+            "inside={inside:?}"
+        );
+
+        // Swept capsule against OBB vs 12-triangle door (both short and long casts).
+        for &(start_off, delta) in &[
+            (Vec3::new(0., 0., 1.8), Vec3::new(0., 0., -3.0)),
+            (Vec3::new(1.5, 0.2, 1.5), Vec3::new(-3.0, -0.1, -3.0)),
+            (Vec3::new(-1.2, -0.3, 1.2), Vec3::new(2.4, 0.2, -2.4)),
+            (Vec3::new(0., 0., 5000.), Vec3::new(0., 0., -10000.)),
+        ] {
+            let body = Capsule {
+                center: obb.center + start_off,
+                half_segment: 0.55,
+                radius: 0.28,
+            };
+            let ho = obb_world.sweep_capsule(body, delta, Filter::default());
+            let ht = tri_world.sweep_capsule(body, delta, Filter::default());
+            match (ho, ht) {
+                (Some((_, a)), Some((_, b))) => {
+                    assert!(
+                        (a.fraction - b.fraction).abs() < 2e-3
+                            && a.contact.normal.dot(b.contact.normal) > 0.99,
+                        "sweep mismatch q={q:?} start={start_off:?} obb={a:?} tri={b:?}"
+                    );
+                }
+                (None, None) => {}
+                other => panic!("sweep hit mismatch q={q:?}: {other:?}"),
+            }
+        }
+
+        // Deep penetration separation resolves cleanly outside the OBB in one push.
+        for pen in [
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.2, 0.01),
+            Vec3::new(-0.2, -0.4, -0.02),
+            q * Vec3::new(0.4, 0.9, 0.03),
+        ] {
+            let mut body = Capsule {
+                center: obb.center + pen,
+                half_segment: 0.55,
+                radius: 0.28,
+            };
+            let c = body.separation(Shape::OrientedBox(obb));
+            assert!(
+                c.is_some_and(|c| c.depth > 0. && c.normal.is_normalized()),
+                "{c:?}"
+            );
+            if let Some(c) = c {
+                body.center += c.normal * (c.depth + 1e-4);
+                let after = body.separation(Shape::OrientedBox(obb));
+                assert!(
+                    after.is_some_and(|a| a.depth <= 1e-3),
+                    "did not separate: pen={pen:?} push={c:?} after={after:?}"
+                );
+            }
+        }
+    }
+
+    // Static BVH with oriented boxes exercises SIMD Packet::ray_mask (including AArch64 NEON).
+    let static_obbs: Vec<_> = (0..64)
+        .map(|i| {
+            let x = (i % 8) as f32 * 3.0;
+            let z = (i / 8) as f32 * 3.0;
+            Collider::new(
+                i as u32,
+                Shape::OrientedBox(OrientedBox::from_transform(
+                    local,
+                    Vec3::new(x, 0., z),
+                    Quat::from_rotation_y(i as f32 * 0.21),
+                )),
+            )
+        })
+        .collect();
+    let bvh = SpatialWorld::new(static_obbs);
+    let hit = bvh.raycast(Vec3::new(0.45, 1.0, -3.0), Vec3::Z, 20., Filter::default());
+    assert!(hit.is_some_and(|h| h.id == 0 && h.distance > 0.), "{hit:?}");
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn character_slides_along_angled_hinged_door_without_snagging() {
+    use glam::Quat;
+    let floor = Collider::new(
+        0,
+        Shape::Box(Aabb {
+            center: Vec3::new(0., -0.5, 0.),
+            half: Vec3::new(20., 0.5, 20.),
+        }),
+    );
+    let mut world = SpatialWorld::new(vec![floor]);
+    let door = OrientedBox::from_transform(
+        Aabb {
+            center: Vec3::new(0.5, 1.0, 0.),
+            half: Vec3::new(0.5, 1.0, 0.05),
+        },
+        Vec3::new(0., 0., 0.),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+    );
+    world
+        .dynamic
+        .push(Collider::new(1, Shape::OrientedBox(door)));
+    let mut player = Character::new(Capsule {
+        center: Vec3::new(0.35, 1.0, 0.9),
+        half_segment: 0.65,
+        radius: 0.35,
+    });
+    for _ in 0..30 {
+        player.step(&world, Vec3::new(0., 0., -0.08), false, 1. / 60.);
+    }
+    // Player should slide diagonally along the 45-degree door leaf rather than tunneling through.
+    assert!(
+        player.body.center.x > 0.5,
+        "expected diagonal slide along hinged leaf: {:?}",
+        player.body.center
+    );
+    assert!(
+        player
+            .body
+            .separation(Shape::OrientedBox(door))
+            .is_some_and(|c| c.depth <= 1e-3),
+        "character penetrated door"
+    );
+}

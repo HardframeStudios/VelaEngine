@@ -19,6 +19,8 @@ pub struct LocalLight {
     pub spot_cos_outer: f32,
     /// `1.0 / (cos_inner - cos_outer)` for smooth spot cone attenuation.
     pub spot_inv_cos_diff: f32,
+    /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
+    pub cast_shadow: bool,
 }
 
 impl Default for LocalLight {
@@ -38,6 +40,7 @@ impl LocalLight {
             spot_direction: None,
             spot_cos_outer: -2.0,
             spot_inv_cos_diff: 1.0,
+            cast_shadow: false,
         }
     }
 
@@ -55,6 +58,7 @@ impl LocalLight {
             spot_direction: None,
             spot_cos_outer: cos_outer,
             spot_inv_cos_diff: 1.0 / (cos_inner - cos_outer).max(1e-4),
+            cast_shadow: false,
         }
     }
 
@@ -70,6 +74,11 @@ impl LocalLight {
 
     pub fn with_falloff_exponent(mut self, exponent: f32) -> Self {
         self.falloff_exponent = exponent.max(0.0);
+        self
+    }
+
+    pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
         self
     }
 
@@ -117,12 +126,133 @@ impl LocalLight {
 pub struct GpuLocalLight {
     /// `xyz` = world position, `w` = influence radius (meters).
     pub world_pos_radius: [f32; 4],
-    /// `xyz` = linear RGB intensity, `w` = custom window exponent.
+    /// `xyz` = linear RGB intensity (or surface radiance for rect area), `w` = custom window exponent.
     pub color_falloff: [f32; 4],
-    /// `xyz` = unit world emission axis, `w` = `cos(outer_half_angle)` (`-2` = point light).
+    /// `xyz` = unit world emission axis, `w` = `cos(outer)` (`-2` = point, `-3` = rect area).
     pub spot_dir_cos: [f32; 4],
-    /// `x` = distance decay, `yz` reserved, `w` = `1 / (cos_inner - cos_outer)`.
+    /// Point/Spot: `x` = decay, `y` = shadow slot+1 bits, `z` = 0, `w` = `1 / (cos_inner - cos_outer)`.
+    /// Rect area (`spot_dir_cos.w < -2.5`): `x` = half_w, `y` = shadow slot+1 bits, `z` = half_h,
+    /// `w` = octahedral-packed unit right axis bits.
     pub attenuation: [f32; 4],
+}
+
+/// Lossless 24-bit octahedral encoding stored as an exact integer in `f32`
+/// (`0..=16_777_215`, immune to GPU flush-to-zero denormals and NaN bit patterns).
+#[inline]
+pub fn pack_oct_normal_f32(n: Vec3) -> f32 {
+    let n = n.normalize_or(Vec3::X);
+    let inv_l1 = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-7).recip();
+    let mut ox = n.x * inv_l1;
+    let mut oy = n.y * inv_l1;
+    if n.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - oy.abs()) * sx;
+        let ny = (1.0 - ox.abs()) * sy;
+        ox = nx;
+        oy = ny;
+    }
+    let qx = ((ox * 0.5 + 0.5).clamp(0.0, 1.0) * 4095.0).round() as u32;
+    let qy = ((oy * 0.5 + 0.5).clamp(0.0, 1.0) * 4095.0).round() as u32;
+    ((qx << 12) | qy) as f32
+}
+
+impl GpuLocalLight {
+    /// Pack a one-sided rectangular area light into the 64-byte local light record.
+    #[inline]
+    pub fn pack_rect_area(
+        world_pos: Vec3,
+        emit_dir: Vec3,
+        right_axis: Vec3,
+        radiance: Vec3,
+        half_w: f32,
+        half_h: f32,
+        radius: f32,
+    ) -> Self {
+        let dir = emit_dir.normalize_or(Vec3::NEG_Y);
+        let right = (right_axis - dir * right_axis.dot(dir)).normalize_or(if dir.y.abs() < 0.99 {
+            dir.cross(Vec3::Y).normalize_or(Vec3::X)
+        } else {
+            dir.cross(Vec3::Z).normalize_or(Vec3::X)
+        });
+        Self {
+            world_pos_radius: [world_pos.x, world_pos.y, world_pos.z, radius.max(0.05)],
+            color_falloff: [radiance.x, radiance.y, radiance.z, 0.0],
+            spot_dir_cos: [dir.x, dir.y, dir.z, -3.0],
+            attenuation: [
+                half_w.max(5e-4),
+                0.0,
+                half_h.max(5e-4),
+                pack_oct_normal_f32(right),
+            ],
+        }
+    }
+
+    #[inline]
+    pub fn is_rect_area(&self) -> bool {
+        self.spot_dir_cos[3] < -2.5
+    }
+
+    /// Encode optional 0-based local shadow slot index as an exact `f32` integer
+    /// (`0.0` = unshadowed, `1.0..=16.0` = `slot + 1`).
+    #[inline]
+    pub fn set_shadow_slot(&mut self, slot: Option<u32>) {
+        self.attenuation[1] = slot.map_or(0.0, |s| (s + 1) as f32);
+    }
+
+    #[inline]
+    pub fn shadow_slot(&self) -> Option<u32> {
+        let v = self.attenuation[1];
+        if v >= 0.5 {
+            Some((v + 0.5) as u32 - 1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Maximum simultaneous local shadow map layers (`Depth32Float` 2D array).
+pub const MAX_LOCAL_SHADOWS: usize = 16;
+
+/// Optional budgeted local shadow maps for spot, rectangular area, and point lights.
+#[cfg(feature = "local-shadows")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalShadowConfig {
+    /// Active shadow layer budget (`0` disables local shadow allocation and passes; max `16`).
+    pub budget: u32,
+    /// Square depth map resolution per slot (`64..=2048`).
+    pub resolution: u32,
+    /// Constant Reverse-Z depth bias in NDC units.
+    pub depth_bias: f32,
+    /// World-space normal offset multiplier scaled by receiver texel width.
+    pub normal_bias: f32,
+    /// Score multiplier (`>= 1.0`) favoring lights that already hold a cached shadow slot.
+    pub retention_hysteresis: f32,
+    /// Virtual back-offset frustum field of view in degrees for `RectAreaLight` shadows (`60..=165`).
+    pub rect_fov_degrees: f32,
+    /// Near plane as a fraction of light influence radius before clamping to `min_near..=max_near`.
+    pub near_fraction: f32,
+    /// Minimum local shadow frustum near plane in meters.
+    pub min_near: f32,
+    /// Maximum local shadow frustum near plane in meters.
+    pub max_near: f32,
+}
+
+#[cfg(feature = "local-shadows")]
+impl Default for LocalShadowConfig {
+    fn default() -> Self {
+        Self {
+            budget: 0,
+            resolution: 512,
+            depth_bias: 0.0005,
+            normal_bias: 1.5,
+            retention_hysteresis: 1.15,
+            rect_fov_degrees: 130.0,
+            near_fraction: 0.005,
+            min_near: 0.05,
+            max_near: 0.25,
+        }
+    }
 }
 
 /// Configuration for the 3D logarithmic froxel light culling grid.

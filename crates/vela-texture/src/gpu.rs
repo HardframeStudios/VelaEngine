@@ -82,13 +82,117 @@ impl Texture {
         })
     }
 
+    /// Upload precomputed base levels plus per-layer extra mip chains into one
+    /// texture array without copying the base payload into staging buffers.
+    pub fn upload_with_extra(
+        device: &w::Device,
+        queue: &w::Queue,
+        base_layout: TextureLayout,
+        base_levels: &[impl AsRef<[u8]>],
+        extra_layers: &[&[&[u8]]],
+    ) -> Result<Self, TextureError> {
+        if base_levels.len() != base_layout.mip_count as usize {
+            return Err(TextureError::InvalidMipCount);
+        }
+        for (mip, data) in (0..base_layout.mip_count).zip(base_levels) {
+            base_layout.level(mip)?.check(data.as_ref().len() as u64)?;
+        }
+        let extra_count =
+            u32::try_from(extra_layers.len()).map_err(|_| TextureError::InvalidSize)?;
+        let base_layers = base_layout.size.depth_or_array_layers;
+        let total_layers = base_layers
+            .checked_add(extra_count)
+            .ok_or(TextureError::InvalidSize)?;
+        let single = TextureLayout {
+            size: w::Extent3d {
+                depth_or_array_layers: 1,
+                ..base_layout.size
+            },
+            ..base_layout
+        };
+        for &layer_mips in extra_layers {
+            if layer_mips.len() != single.mip_count as usize {
+                return Err(TextureError::InvalidMipCount);
+            }
+            for (mip, data) in (0..single.mip_count).zip(layer_mips) {
+                single.level(mip)?.check(data.len() as u64)?;
+            }
+        }
+        let total = TextureLayout {
+            size: w::Extent3d {
+                depth_or_array_layers: total_layers,
+                ..base_layout.size
+            },
+            ..base_layout
+        };
+        let result = Self::allocate(device, total)?;
+        for (mip, data) in (0..base_layout.mip_count).zip(base_levels) {
+            result.write_at(queue, 0, base_layout.level(mip)?, data.as_ref());
+        }
+        for (offset, &layer_mips) in extra_layers.iter().enumerate() {
+            let z = base_layers + offset as u32;
+            for (mip, data) in (0..single.mip_count).zip(layer_mips) {
+                result.write_at(queue, z, single.level(mip)?, data);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Upload a texture array from separate per-layer mip chains without
+    /// repacking layers into contiguous per-mip staging buffers.
+    pub fn upload_per_layer(
+        device: &w::Device,
+        queue: &w::Queue,
+        single_layout: TextureLayout,
+        layers: &[&[&[u8]]],
+    ) -> Result<Self, TextureError> {
+        let count = u32::try_from(layers.len())
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(TextureError::InvalidSize)?;
+        let single = TextureLayout {
+            size: w::Extent3d {
+                depth_or_array_layers: 1,
+                ..single_layout.size
+            },
+            ..single_layout
+        };
+        for &layer_mips in layers {
+            if layer_mips.len() != single.mip_count as usize {
+                return Err(TextureError::InvalidMipCount);
+            }
+            for (mip, data) in (0..single.mip_count).zip(layer_mips) {
+                single.level(mip)?.check(data.len() as u64)?;
+            }
+        }
+        let total = TextureLayout {
+            size: w::Extent3d {
+                depth_or_array_layers: count,
+                ..single.size
+            },
+            ..single
+        };
+        let result = Self::allocate(device, total)?;
+        for (z, &layer_mips) in layers.iter().enumerate() {
+            for (mip, data) in (0..single.mip_count).zip(layer_mips) {
+                result.write_at(queue, z as u32, single.level(mip)?, data);
+            }
+        }
+        Ok(result)
+    }
+
     /// Write one validated level of this texture (all layers).
     pub fn write(&self, queue: &w::Queue, level: MipLayout, data: &[u8]) {
+        self.write_at(queue, 0, level, data);
+    }
+
+    /// Write one validated level starting at array layer `first_layer`.
+    pub fn write_at(&self, queue: &w::Queue, first_layer: u32, level: MipLayout, data: &[u8]) {
+        let mut dst = self.texture.as_image_copy();
+        dst.mip_level = level.mip;
+        dst.origin.z = first_layer;
         queue.write_texture(
-            w::TexelCopyTextureInfo {
-                mip_level: level.mip,
-                ..self.texture.as_image_copy()
-            },
+            dst,
             data,
             w::TexelCopyBufferLayout {
                 offset: 0,
@@ -97,5 +201,52 @@ impl Texture {
             },
             level.physical,
         );
+    }
+
+    /// Validate and write a full mip chain for one array layer.
+    pub fn write_layer(
+        &self,
+        queue: &w::Queue,
+        layer: u32,
+        levels: &[impl AsRef<[u8]>],
+    ) -> Result<(), TextureError> {
+        self.write_layers_at(queue, layer, 1, levels)
+    }
+
+    /// Validate every mip before writing `layer_count` contiguous array layers
+    /// starting at `first_layer`.
+    pub fn write_layers_at(
+        &self,
+        queue: &w::Queue,
+        first_layer: u32,
+        layer_count: u32,
+        levels: &[impl AsRef<[u8]>],
+    ) -> Result<(), TextureError> {
+        let raw = &self.texture;
+        if layer_count == 0
+            || first_layer
+                .checked_add(layer_count)
+                .is_none_or(|end| end > raw.depth_or_array_layers())
+        {
+            return Err(TextureError::InvalidSize);
+        }
+        let layout = TextureLayout {
+            size: w::Extent3d {
+                depth_or_array_layers: layer_count,
+                ..raw.size()
+            },
+            format: raw.format(),
+            mip_count: raw.mip_level_count(),
+        };
+        if levels.len() != layout.mip_count as usize {
+            return Err(TextureError::InvalidMipCount);
+        }
+        for (mip, data) in (0..layout.mip_count).zip(levels) {
+            layout.level(mip)?.check(data.as_ref().len() as u64)?;
+        }
+        for (mip, data) in (0..layout.mip_count).zip(levels) {
+            self.write_at(queue, first_layer, layout.level(mip)?, data.as_ref());
+        }
+        Ok(())
     }
 }

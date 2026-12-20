@@ -67,6 +67,10 @@ pub struct LightingPipeline {
     pub movable_streams: [Stream; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub combined_streams: [Stream; csm::MAX_CASCADES],
+    #[cfg(feature = "local-shadows")]
+    pub local_shadow_streams: [Stream; vela_lighting::MAX_LOCAL_SHADOWS],
+    #[cfg(feature = "local-shadows")]
+    pub local_shadow_draws: [Vec<gpu::IndexedDraw>; vela_lighting::MAX_LOCAL_SHADOWS],
     #[cfg(feature = "csm")]
     pub movable_layer_valid: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -170,6 +174,10 @@ impl LightingPipeline {
             movable_streams: std::array::from_fn(|_| Stream::default()),
             #[cfg(feature = "csm")]
             combined_streams: std::array::from_fn(|_| Stream::default()),
+            #[cfg(feature = "local-shadows")]
+            local_shadow_streams: std::array::from_fn(|_| Stream::default()),
+            #[cfg(feature = "local-shadows")]
+            local_shadow_draws: std::array::from_fn(|_| Vec::new()),
             #[cfg(feature = "csm")]
             movable_layer_valid: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
@@ -254,19 +262,11 @@ impl LightingPipeline {
         camera: crate::scene::Object,
         target: &w::TextureView,
     ) -> Result<(), RenderError> {
-        self.list.gpu_clusters = self.supports_gpu_cull();
-        self.list.cluster_group = if !self.list.gpu_clusters && self.renderer.occlusion.is_some() {
-            crate::clusters::OCCLUSION_GROUP
-        } else {
-            0
-        };
-        self.list.capture(
+        self.capture_extent(
             scene,
             camera,
-            target.texture().width(),
-            target.texture().height(),
-        )?;
-        Ok(())
+            [target.texture().width(), target.texture().height()],
+        )
     }
     /// Draw the scene into `target` through every stage enabled in `settings` and
     /// submit, like three.js `renderer.render(scene, camera)`.
@@ -342,137 +342,15 @@ impl LightingPipeline {
         ),
         overlay: impl FnOnce(&mut w::CommandEncoder),
     ) -> Result<(), RenderError> {
-        #[cfg(not(feature = "post"))]
-        let _ = camera;
         let size = target.texture().size();
-        let (width, height) = (size.width, size.height);
-        let (list, mut extractor) = (
-            std::mem::take(&mut self.list),
-            std::mem::take(&mut self.extractor),
-        );
-        let settings = self.settings;
-        #[cfg(feature = "post")]
-        let (settings, post_active) = {
-            let mut settings = settings;
-            let active = self.post.is_some()
-                && settings.hdr.enabled
-                && settings.stage_enabled(STAGE_HDR)
-                && settings.debug_view == DebugView::Lit;
-            settings.hdr.linear_output |= active;
-            let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
-            if self.post_camera != id
-                && let Some(post) = &mut self.post
-            {
-                if self
-                    .post_camera
-                    .zip(id)
-                    .is_some_and(|((a, b, _), (c, d, _))| (a, b) == (c, d))
-                {
-                    // An origin shift invalidates reprojection, not exposure.
-                    post.previous = None;
-                } else {
-                    post.reset_history();
-                }
-            }
-            if !active {
-                self.motion.transforms.clear();
-            }
-            self.post_camera = id;
-            (settings, active)
-        };
-        #[cfg(feature = "post")]
-        let mut post_frame = None;
-        #[cfg(feature = "temporal-upscaling")]
-        let [width, height] = {
-            let render = self.scene_extent([width, height], post_active);
-            self.texture_gradient_scale = render[0] as f32 / width.max(1) as f32;
-            render
-        };
-        let light = Light::from_scene(scene);
-        #[cfg(feature = "transmission")]
-        let settings = self.prepare_optics(scene, settings, light);
-        self.sync_shadow_cache(&mut extractor);
-        #[cfg(feature = "post")]
-        let mut list = list;
-        let prepared = (|| -> Result<Light, RenderError> {
-            let default_r = SunLight::default().source_radius;
-            let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
-                self.sun_radius,
-                |(_, s)| {
-                    if (self.sun_radius - default_r).abs() > 1e-6
-                        && (s.source_radius - default_r).abs() <= 1e-6
-                    {
-                        self.sun_radius
-                    } else {
-                        s.source_radius
-                    }
-                },
-            );
-            let sun = sun_from_light(light, radius);
-            extractor.extract(scene, &list, sun, &settings, width, height);
-            #[cfg(feature = "post")]
-            if post_active && let Some(post) = &self.post {
-                let frame = crate::post::PostFrame {
-                    view: glam::Mat4::from(list.view),
-                    projection: list.projection,
-                    jitter_uv: post.jitter_uv([width, height]),
-                    sun_direction: sun.direction,
-                    sun_radiance: sun.radiance,
-                    sun_radius: sun.angular_radius(settings.fog.sun_angular_radius),
-                    exposure: settings.exposure * settings.hdr.exposure,
-                    delta_seconds: self.post_delta_seconds,
-                };
-                // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
-                list.projection = crate::post::jitter_projection(frame.projection, frame.jitter_uv);
-                list.clip = list.projection * frame.view;
-                post_frame = Some(frame);
-            }
-            self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
-            Ok(light)
-        })();
-        let mut cloud_res = Ok(());
-        if let Ok(light) = prepared {
-            let mut encoder = self
-                .renderer
-                .device
-                .create_command_encoder(&Default::default());
-            cloud_res = compute(self, &mut encoder).and_then(|()| {
-                self.encode_clouds(queue, &mut encoder, &list, light, [width, height])
-                    .map_err(RenderError::from)
-            });
-            if cloud_res.is_ok() {
-                #[cfg(feature = "dynamic-resolution")]
-                if let Some(timers) = &mut self.renderer.timers {
-                    timers.defer_finish = post_active
-                        && self
-                            .post
-                            .as_ref()
-                            .is_some_and(|p| p.resolution.view.is_some());
-                }
-                self.encode_opaque(&mut encoder, target, &mut extractor, scene.background);
-                self.draw_clouds(&mut encoder, target);
-                #[cfg(feature = "transmission")]
-                self.draw_optics(queue, &mut encoder, &list, light);
-                #[cfg(feature = "hdr-transparency")]
-                self.draw_transparent(&mut encoder, target);
-                #[cfg(feature = "transmission")]
-                self.finish_optics(&mut encoder, target);
-                effects(self, &list, &mut encoder);
-                #[cfg(feature = "post")]
-                if let Some(frame) = post_frame {
-                    self.encode_post(queue, &mut encoder, scene, &list, target, frame);
-                }
-                overlay(&mut encoder);
-                queue.submit([encoder.finish()]);
-            }
-        }
-        #[cfg(feature = "post")]
-        if let Some(frame) = post_frame {
-            list.projection = frame.projection;
-            list.clip = frame.projection * frame.view;
-        }
-        (self.list, self.extractor) = (list, extractor);
-        prepared.map(|_| ()).and(cloud_res)
+        self.render_captured_core(
+            queue,
+            scene,
+            camera,
+            (Some(target), [size.width, size.height]),
+            (compute, effects),
+            overlay,
+        )
     }
 
     pub fn depth_view(&self) -> &w::TextureView {
@@ -511,6 +389,38 @@ impl LightingPipeline {
         #[cfg(feature = "csm")]
         let csm_state =
             self.upload_csm_streams(&device, queue, &mut gpu.pool, extracted, &settings)?;
+        #[cfg(feature = "local-shadows")]
+        {
+            self.renderer.prepare_local_shadows(
+                settings.local_shadows.budget,
+                settings.local_shadows.resolution,
+            );
+            self.renderer
+                .local_shadows
+                .upload_uniform(queue, &extracted.local_shadows.uniform);
+            let mut mask = extracted.local_shadows.dirty_mask;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.renderer.local_shadows.upload_view(
+                    queue,
+                    slot,
+                    &extracted.local_shadows.views[slot],
+                );
+                let list = &extracted.local_shadows.lists[slot];
+                self.local_shadow_streams[slot].upload(
+                    &device,
+                    queue,
+                    crate::gpu::StreamInput {
+                        rows: list.draw_rows(),
+                        batches: &list.batches,
+                        clusters: &[],
+                        boxes: &[],
+                    },
+                    &mut gpu.pool,
+                )?;
+            }
+        }
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
@@ -800,6 +710,16 @@ impl LightingPipeline {
         extracted: &mut SceneLightingExtractor,
         clear: Vec3,
     ) {
+        self.encode_opaque_into(encoder, Some(target), extracted, clear);
+    }
+
+    pub fn encode_opaque_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        extracted: &mut SceneLightingExtractor,
+        clear: Vec3,
+    ) {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         #[cfg(not(feature = "csm"))]
@@ -892,8 +812,39 @@ impl LightingPipeline {
             #[cfg(not(feature = "csm"))]
             let shadow_inputs = gpu::ShadowPassInputs::default();
 
+            #[cfg(feature = "local-shadows")]
+            if extracted.local_shadows.dirty_mask != 0 {
+                let mut local_draws = std::mem::take(&mut self.local_shadow_draws);
+                let mut passes = Vec::with_capacity(vela_lighting::MAX_LOCAL_SHADOWS);
+                let mut mask = extracted.local_shadows.dirty_mask;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    resolve_shadow_draws(
+                        &self.local_shadow_streams[slot],
+                        &extracted.local_shadows.lists[slot],
+                        pool,
+                        &mut local_draws[slot],
+                    );
+                }
+                let mut mask = extracted.local_shadows.dirty_mask;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    passes.push(vela_lighting::gpu_local_shadows::LocalShadowPassInput {
+                        slot,
+                        stream: stream_ref(
+                            buffers,
+                            &self.local_shadow_streams[slot],
+                            &local_draws[slot],
+                        ),
+                    });
+                }
+                self.renderer.encode_local_shadows(encoder, &passes);
+                self.local_shadow_draws = local_draws;
+            }
             self.renderer
-                .encode_opaque_passes(encoder, target, &main_ref, &shadow_inputs, clear);
+                .encode_opaque_into(encoder, target, &main_ref, &shadow_inputs, clear);
             #[cfg(feature = "hdr-transparency")]
             let finish = self.materials.blended.is_empty();
             #[cfg(not(feature = "hdr-transparency"))]
@@ -947,3 +898,9 @@ pub use stream::*;
 #[cfg(feature = "gpu")]
 #[path = "lighting_clouds.rs"]
 pub mod clouds;
+
+#[cfg(feature = "gpu")]
+#[path = "lighting_hdr.rs"]
+pub mod hdr_target;
+#[cfg(all(feature = "gpu", feature = "hdr"))]
+pub use hdr_target::HdrTarget;

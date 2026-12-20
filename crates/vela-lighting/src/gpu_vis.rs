@@ -213,25 +213,39 @@ impl LitRenderer {
         stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
+        self.encode_vis_resolve_into(encoder, Some(target), stream, clear);
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn encode_vis_resolve_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+    ) {
         #[cfg(feature = "mip-blur")]
-        let blur = self.vis_resolve.mips.is_some();
+        let blur = self.vis_resolve.mips.is_some() && target.is_some();
         #[cfg(not(feature = "mip-blur"))]
         let blur = false;
-        let filter = self.vis_resolve.edge_aa || blur;
-        let (output, pipeline) = if filter || self.vis_resolve.linear_output {
-            let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
-                create_vis_resolve_pipeline(
-                    &self.device,
-                    &self.lit_bgl,
-                    &self.instances_bgl,
-                    &self.vis_resolve.bgl,
-                    &self.vis_resolve.shader,
-                    crate::gpu_targets::HDR_FORMAT,
-                )
-            });
-            (&self.screen.hdr_view, &*pipeline)
-        } else {
-            (target, &self.vis_resolve.pipeline)
+        let filter = (self.vis_resolve.edge_aa || blur) && target.is_some();
+        let (output, pipeline) = match target {
+            Some(target) if !filter && !self.vis_resolve.linear_output => {
+                (target, &self.vis_resolve.pipeline)
+            }
+            _ => {
+                let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
+                    create_vis_resolve_pipeline(
+                        &self.device,
+                        &self.lit_bgl,
+                        &self.instances_bgl,
+                        &self.vis_resolve.bgl,
+                        &self.vis_resolve.shader,
+                        crate::gpu_targets::HDR_FORMAT,
+                    )
+                });
+                (&self.screen.hdr_view, &*pipeline)
+            }
         };
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))
@@ -289,7 +303,7 @@ impl LitRenderer {
                 .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_TONEMAP));
             mips.encode(encoder, &self.screen, ts);
         }
-        if filter {
+        if filter && let Some(target) = target {
             self.encode_tonemap(encoder, target);
         }
     }

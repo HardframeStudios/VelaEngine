@@ -2,13 +2,76 @@
 pub trait JointTransforms {
     fn joint_matrix(&self, joint: usize) -> Option<Mat4>;
 }
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Aabb {
     pub center: Vec3,
     pub half: Vec3,
 }
+/// World-space oriented box. Keeps `Shape` compact (`Quat` instead of `Mat3`)
+/// so adding hinged colliders does not bloat static triangle BVHs.
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedBox {
+    pub center: Vec3,
+    pub half: Vec3,
+    /// Unit rotation from box-local space to world space.
+    pub rotation: Quat,
+}
+
+impl OrientedBox {
+    pub fn unit(q: Quat) -> Quat {
+        if q.is_finite() && q.length_squared() > 0. {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    }
+
+    pub fn new(center: Vec3, half: Vec3, rotation: Quat) -> Self {
+        Self {
+            center,
+            half,
+            rotation: Self::unit(rotation),
+        }
+    }
+
+    pub fn from_aabb(aabb: Aabb, rotation: Quat) -> Self {
+        Self::new(aabb.center, aabb.half, rotation)
+    }
+
+    /// Place a local-space AABB at world `translation` and `rotation` (e.g. a hinged leaf).
+    pub fn from_transform(local: Aabb, translation: Vec3, rotation: Quat) -> Self {
+        let q = Self::unit(rotation);
+        Self {
+            center: translation + q * local.center,
+            half: local.half,
+            rotation: q,
+        }
+    }
+
+    pub fn valid(self) -> bool {
+        self.center.is_finite()
+            && self.half.is_finite()
+            && self.half.cmpge(Vec3::ZERO).all()
+            && self.rotation.is_finite()
+            && self.rotation.length_squared() > 0.
+    }
+
+    /// Tight world-space AABB enclosing this oriented box.
+    pub fn bounds(self) -> Aabb {
+        let q = Self::unit(self.rotation);
+        let m = Mat3::from_quat(q);
+        let half = m.x_axis.abs() * self.half.x
+            + m.y_axis.abs() * self.half.y
+            + m.z_axis.abs() * self.half.z;
+        Aabb {
+            center: self.center,
+            half,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Sphere {
     pub center: Vec3,
@@ -175,6 +238,23 @@ impl Sphere {
             radius: 0.,
         })
     }
+    pub fn contact_oriented_box(self, obstacle: OrientedBox) -> Option<Contact> {
+        if !obstacle.valid() {
+            return None;
+        }
+        let q = obstacle.rotation.normalize();
+        let local_center = q.conjugate() * (self.center - obstacle.center);
+        let mut contact = Self {
+            center: local_center,
+            radius: self.radius,
+        }
+        .contact_box(Aabb {
+            center: Vec3::ZERO,
+            half: obstacle.half,
+        })?;
+        contact.normal = (q * contact.normal).normalize();
+        Some(contact)
+    }
 }
 
 /// Vertical line segment swept by a sphere; `half_segment` excludes both caps.
@@ -211,6 +291,7 @@ impl From<Sphere> for Capsule {
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
     Box(Aabb),
+    OrientedBox(OrientedBox),
     Sphere(Sphere),
     Capsule(Capsule),
     Triangle([Vec3; 3]),
@@ -219,6 +300,7 @@ impl Shape {
     pub fn bounds(self) -> Aabb {
         match self {
             Self::Box(b) => b,
+            Self::OrientedBox(b) => b.bounds(),
             Self::Sphere(s) => Capsule::from(s).bounds(),
             Self::Capsule(c) => c.bounds(),
             Self::Triangle([a, b, c]) => Aabb::from_min_max(a.min(b).min(c), a.max(b).max(c)),

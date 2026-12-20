@@ -234,3 +234,160 @@ fn grazing_plane_and_soft_blocker_in_the_rendered_image() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "local-shadows", feature = "area-lights"))]
+#[test]
+fn local_shadow_budget_occludes_spot_and_area_and_caches_static_slots() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use vela::gpu::wgpu as w;
+    use vela::lighting::{LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_HDR};
+    use vela::prelude::*;
+    let Some(lease) = crate::support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = crate::support::target(&device, format, [128, 64]);
+    let view = target.create_view(&Default::default());
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let mut lens = Camera::orthographic(8., 0.1, 20.);
+    lens.layers = 1;
+    let cam = scene
+        .add("cam")
+        .at(0., 6., 0.)
+        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+        .with(lens)
+        .id();
+    // Wide matte white floor at y = 0.
+    let floor_mat = Material {
+        color: Vec3::ONE,
+        roughness: 1.0,
+        ..Default::default()
+    };
+    scene
+        .add("floor")
+        .at(0., -0.05, 0.)
+        .with(Mesh::new(Geometry::box_geometry(24., 0.1, 12.)?, floor_mat).as_static());
+
+    // Left half (-4, 0, 0): SpotLight at (-4, 3, 0) shining -Y with a movable blocker (range 5.5m).
+    scene
+        .add("spot")
+        .at(-4., 3., 0.)
+        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+        .with(SpotLight::new(Vec3::ONE, 60., 5.5, 0.7, 0.2).with_shadows(true));
+    let spot_blocker = scene
+        .add("spot_blocker")
+        .at(-4., 1.2, 0.)
+        .with(Mesh::new(
+            Geometry::box_geometry(0.9, 0.2, 0.9)?,
+            Vec3::ZERO,
+        ))
+        .id();
+
+    // Right half (+4, 0, 0): RectAreaLight at (+4, 3, 0) shining -Y with a static blocker (range 5.5m).
+    scene
+        .add("area")
+        .at(4., 3., 0.)
+        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+        .with(
+            RectAreaLight::new(Vec3::ONE, 180., 1.0, 0.4)
+                .with_distance(5.5)
+                .with_shadows(true),
+        );
+    scene
+        .add("area_blocker")
+        .at(4., 1.2, 0.)
+        .with(Mesh::new(Geometry::box_geometry(0.9, 0.2, 0.9)?, Vec3::ZERO).as_static());
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 64, 64);
+    pipe.settings.stages = STAGE_HDR | STAGE_CLUSTERED_LIGHTS;
+    pipe.settings.exposure = 1.;
+
+    let sample_at =
+        |pipe: &mut LightingPipeline, scene: &mut Scene, px: u32, py: u32| -> Result<u8> {
+            pipe.render(&queue, scene, cam, &view)?;
+            let mut copy = target.as_image_copy();
+            copy.origin = w::Origin3d { x: px, y: py, z: 0 };
+            Ok(crate::support::read_rect(&device, &queue, copy, [1, 1])?[0])
+        };
+
+    // Shadow-only blockers on layer 2 so camera inspects the floor directly underneath.
+    scene
+        .get_mut::<Mesh>(spot_blocker)
+        .context("spot blocker")?
+        .layers = 2;
+    let area_blocker = scene
+        .iter::<Mesh>()
+        .find(|&(id, _)| scene.name(id) == Some("area_blocker"))
+        .map(|(id, _)| id)
+        .context("area_blocker")?;
+    scene
+        .get_mut::<Mesh>(area_blocker)
+        .context("area blocker")?
+        .layers = 2;
+
+    // 1. budget == 0: zero allocation, zero shadow slots, light passes through blockers.
+    pipe.settings.local_shadows.budget = 0;
+    let unlit_spot = sample_at(&mut pipe, &mut scene, 32, 32)?;
+    let unlit_area = sample_at(&mut pipe, &mut scene, 96, 32)?;
+    assert_eq!(pipe.renderer.local_shadows.budget, 0);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_slots, 0);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 0);
+    assert!(
+        unlit_spot > 60 && unlit_area > 60,
+        "budget=0 must not shadow: spot={unlit_spot}, area={unlit_area}"
+    );
+
+    // 2. Enable budget = 4, resolution = 256: both spot & rect area cast shadows on Frame 1.
+    pipe.settings.local_shadows.budget = 4;
+    pipe.settings.local_shadows.resolution = 256;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.telemetry.local_shadow_slots, 2);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 2);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_cache_hits, 0);
+    let img = crate::support::read_rect(&device, &queue, target.as_image_copy(), [128, 64])?;
+    let spot_center = img[(32 * 128 + 32) * 4];
+    let spot_lit_edge = img[(16 * 128 + 32) * 4];
+    let area_center = img[(32 * 128 + 96) * 4];
+    let area_lit_edge = img[(16 * 128 + 96) * 4];
+    assert!(
+        spot_center < spot_lit_edge / 4 && spot_lit_edge > 50,
+        "spot shadow failed: center={spot_center}, edge={spot_lit_edge}"
+    );
+    assert!(
+        area_center < area_lit_edge / 4 && area_lit_edge > 50,
+        "area shadow failed: center={area_center}, edge={area_lit_edge}"
+    );
+
+    // 3. Frame 2 with camera pan (scene stationary): 100% cache hit (0 renders, 2 hits).
+    scene.transform_mut(cam)?.position.x = 0.05;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 0);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_cache_hits, 2);
+
+    // 4. Frame 3: move the movable spot blocker out of the cone -> only spot slot re-renders!
+    scene.transform_mut(cam)?.position.x = 0.0;
+    scene.transform_mut(spot_blocker)?.position.z = 8.0;
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 1);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_cache_hits, 1);
+    let img2 = crate::support::read_rect(&device, &queue, target.as_image_copy(), [128, 64])?;
+    let spot_unblocked = img2[(32 * 128 + 32) * 4];
+    let area_still_blocked = img2[(32 * 128 + 96) * 4];
+    assert!(
+        spot_unblocked > 60,
+        "moved blocker should clear spot shadow: {spot_unblocked}"
+    );
+    assert!(
+        area_still_blocked < area_lit_edge / 4,
+        "cached area shadow must remain occluded: {area_still_blocked}"
+    );
+
+    // 5. Frame 4: steady again -> 100% cache hit.
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(pipe.extractor.telemetry.local_shadow_renders, 0);
+    assert_eq!(pipe.extractor.telemetry.local_shadow_cache_hits, 2);
+    Ok(())
+}

@@ -3,7 +3,7 @@ use std::{path::PathBuf, time::Instant};
 use vela::asset::Asset;
 use vela_bake::Bake;
 
-pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: static .blend (blend feature + Blender 5), .gltf/.glb, .obj, .png, .hdr (feature dependent). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
+pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: .gltf/.glb, .obj, .png, .hdr (feature dependent; --features scene imports glTF cameras and KHR_lights_punctual). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
 
 pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
     let mut runs = [0u64; 31];
@@ -126,10 +126,12 @@ pub fn main() -> Result<()> {
         "expected .vela output"
     );
     let start = Instant::now();
+    #[cfg(any(feature = "png", feature = "hdr"))]
+    let mut bake = Bake::open_profile(&input, size, samples, profile)
+        .with_context(|| input.display().to_string())?;
+    #[cfg(not(any(feature = "png", feature = "hdr")))]
     let bake = Bake::open_profile(&input, size, samples, profile)
         .with_context(|| input.display().to_string())?;
-    #[cfg(any(feature = "png", feature = "hdr"))]
-    let mut bake = bake;
     #[cfg(feature = "png")]
     if let Some(path) = base {
         bake.base_map(&path)?;

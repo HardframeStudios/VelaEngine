@@ -5,6 +5,8 @@ use wgpu as w;
 
 pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
 pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "hdr")]
+pub static NEXT_HDR_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 #[cfg(feature = "materials")]
@@ -101,6 +103,9 @@ pub struct ScreenTargets {
     pub hdr_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub hdr_view: w::TextureView,
+    /// Monotonic generation token bumped whenever `hdr_texture`/`hdr_view` is allocated or resized.
+    #[cfg(feature = "hdr")]
+    pub hdr_generation: u64,
     #[cfg(feature = "gtao")]
     pub gtao_width: u32,
     #[cfg(feature = "gtao")]
@@ -150,6 +155,7 @@ impl ScreenTargets {
         }
         self.hdr_texture = Self::hdr_color(device, w, h);
         self.hdr_view = self.hdr_texture.create_view(&Default::default());
+        self.hdr_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -250,6 +256,8 @@ impl ScreenTargets {
             hdr_texture,
             #[cfg(feature = "hdr")]
             hdr_view,
+            #[cfg(feature = "hdr")]
+            hdr_generation: NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed),
             #[cfg(feature = "gtao")]
             gtao_width,
             #[cfg(feature = "gtao")]

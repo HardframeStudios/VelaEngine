@@ -248,6 +248,8 @@ pub struct GridUniform {
 pub struct LitBindInputs<'a> {
     #[cfg(feature = "ibl")]
     pub environment: &'a crate::gpu_ibl::Environment,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadows: &'a crate::gpu_local_shadows::LocalShadowGpu,
     pub device: &'a w::Device,
     pub layout: &'a w::BindGroupLayout,
     pub uniform: &'a w::Buffer,
@@ -282,6 +284,16 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
             w::BindGroupEntry {
                 binding: 19,
                 resource: i.environment.uniform.as_entire_binding(),
+            },
+            #[cfg(feature = "local-shadows")]
+            w::BindGroupEntry {
+                binding: 20,
+                resource: w::BindingResource::TextureView(&i.local_shadows.array_view),
+            },
+            #[cfg(feature = "local-shadows")]
+            w::BindGroupEntry {
+                binding: 21,
+                resource: i.local_shadows.uniform.as_entire_binding(),
             },
             w::BindGroupEntry {
                 binding: 0,
@@ -445,9 +457,20 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
 }
 
 pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
+    let frag = w::ShaderStages::FRAGMENT;
+    let depth_array = |binding| w::BindGroupLayoutEntry {
+        binding,
+        visibility: frag,
+        ty: w::BindingType::Texture {
+            sample_type: w::TextureSampleType::Depth,
+            view_dimension: w::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    };
     let blocker_array = |binding| w::BindGroupLayoutEntry {
         binding,
-        visibility: w::ShaderStages::FRAGMENT,
+        visibility: frag,
         ty: w::BindingType::Texture {
             sample_type: w::TextureSampleType::Float { filterable: false },
             view_dimension: w::TextureViewDimension::D2Array,
@@ -457,7 +480,7 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
     };
     let ro_storage = |binding| w::BindGroupLayoutEntry {
         binding,
-        visibility: w::ShaderStages::FRAGMENT,
+        visibility: frag,
         ty: w::BindingType::Buffer {
             ty: w::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -465,86 +488,37 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
         },
         count: None,
     };
+    let sampler_entry = |binding, ty| w::BindGroupLayoutEntry {
+        binding,
+        visibility: frag,
+        ty: w::BindingType::Sampler(ty),
+        count: None,
+    };
     device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela-lighting lit bgl"),
         entries: &[
-            w::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Depth,
-                    view_dimension: w::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Float { filterable: true },
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Float { filterable: true },
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
-                count: None,
-            },
+            uniform_entry(0, w::ShaderStages::VERTEX_FRAGMENT),
+            depth_array(1),
+            sampler_entry(2, w::SamplerBindingType::Comparison),
+            tex2d_entry(3, frag, true),
+            tex2d_entry(4, frag, true),
+            sampler_entry(5, w::SamplerBindingType::Filtering),
             ro_storage(6),
             ro_storage(7),
             ro_storage(8),
-            w::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Depth,
-                    view_dimension: w::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            uniform_entry(10, w::ShaderStages::FRAGMENT),
+            depth_array(9),
+            uniform_entry(10, frag),
             ro_storage(11),
             ro_storage(12),
-            tex3d_entry(13, w::ShaderStages::FRAGMENT, true),
-            tex2d_entry(14, w::ShaderStages::FRAGMENT, true),
-            tex2d_entry(15, w::ShaderStages::FRAGMENT, false),
+            tex3d_entry(13, frag, true),
+            tex2d_entry(14, frag, true),
+            tex2d_entry(15, frag, false),
             blocker_array(16),
             blocker_array(17),
             #[cfg(feature = "ibl")]
             w::BindGroupLayoutEntry {
                 binding: 18,
-                visibility: w::ShaderStages::FRAGMENT,
+                visibility: frag,
                 ty: w::BindingType::Texture {
                     sample_type: w::TextureSampleType::Float { filterable: true },
                     view_dimension: w::TextureViewDimension::Cube,
@@ -553,7 +527,11 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
                 count: None,
             },
             #[cfg(feature = "ibl")]
-            uniform_entry(19, w::ShaderStages::FRAGMENT),
+            uniform_entry(19, frag),
+            #[cfg(feature = "local-shadows")]
+            depth_array(20),
+            #[cfg(feature = "local-shadows")]
+            uniform_entry(21, frag),
         ],
     })
 }

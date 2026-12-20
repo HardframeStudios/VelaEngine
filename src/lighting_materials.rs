@@ -251,6 +251,15 @@ impl LightingPipeline {
 
     #[cfg(feature = "hdr-transparency")]
     pub fn draw_transparent(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        self.draw_transparent_into(encoder, Some(target));
+    }
+
+    #[cfg(feature = "hdr-transparency")]
+    pub fn draw_transparent_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+    ) {
         if self.materials.blended.is_empty() {
             return;
         }
@@ -302,7 +311,9 @@ impl LightingPipeline {
         if self.optics.active {
             return;
         }
-        if self.materials.tonemap {
+        if self.materials.tonemap
+            && let Some(target) = target
+        {
             self.renderer.encode_tonemap(encoder, target);
         }
         if let Some(timers) = &mut self.renderer.timers {

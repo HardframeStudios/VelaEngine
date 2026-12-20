@@ -1,4 +1,4 @@
-use crate::{Aabb, Capsule, Collider, Filter, Shape, SpatialWorld};
+use crate::{Aabb, Capsule, Collider, Filter, OrientedBox, Shape, SpatialWorld};
 use glam::Vec3;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +18,27 @@ impl Ray {
     pub fn slab(self, b: Aabb, limit: f32) -> Option<(f32, Vec3)> {
         let offset = b.center - self.origin;
         self.relative_slabs(offset - b.half, offset + b.half, limit)
+    }
+    /// Transform into box-local space where distance is invariant under unit rotation.
+    pub fn oriented_box(self, b: OrientedBox, limit: f32) -> Option<(f32, Vec3)> {
+        if !b.valid() {
+            return None;
+        }
+        let q = b.rotation.normalize();
+        let inv = q.conjugate();
+        let local_o = inv * (self.origin - b.center);
+        let local_d = inv * self.direction;
+        let (distance, local_n) = Ray {
+            origin: local_o,
+            direction: local_d,
+        }
+        .relative_slabs(-b.half - local_o, b.half - local_o, limit)?;
+        let normal = if distance == 0. && local_n == -local_d {
+            -self.direction
+        } else {
+            (q * local_n).normalize()
+        };
+        Some((distance, normal))
     }
     /// Packet bounds already have endpoints. Avoid a lossy round trip through
     /// center/half extents on every visited lane.
@@ -94,6 +115,7 @@ impl Ray {
     pub fn hit(self, c: &Collider, limit: f32) -> Option<RayHit> {
         let (distance, normal) = match c.shape {
             Shape::Box(b) => self.slab(b, limit),
+            Shape::OrientedBox(b) => self.oriented_box(b, limit),
             Shape::Triangle(t) => self.triangle(t),
             Shape::Sphere(s) => self.capsule(s.into()),
             Shape::Capsule(body) => self.capsule(body),
@@ -109,10 +131,45 @@ impl Ray {
 impl crate::broadphase::Packet {
     #[inline]
     pub fn ray_mask(&self, ray: Ray, limit: f32) -> u32 {
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: compile-time NEON; each unaligned load reads one complete
+            // four-element row, and `vminnmq_f32`/`vmaxnmq_f32` are mandatory ARMv8
+            // instructions that suppress NaN when a finite bound is present.
+            unsafe {
+                let zero = vdupq_n_f32(0.);
+                let mut near = zero;
+                let mut far = vdupq_n_f32(limit);
+                let mut alive = vdupq_n_u32(u32::MAX);
+                for axis in 0..3 {
+                    let origin = vdupq_n_f32(ray.origin[axis]);
+                    let low = vsubq_f32(vld1q_f32(self.min[axis].as_ptr()), origin);
+                    let high = vsubq_f32(vld1q_f32(self.max[axis].as_ptr()), origin);
+                    let d = ray.direction[axis];
+                    if d == 0. {
+                        let reject = vorrq_u32(vcgtq_f32(low, zero), vcltq_f32(high, zero));
+                        alive = vbicq_u32(alive, reject);
+                    } else {
+                        let dir = vdupq_n_f32(d);
+                        let a = vdivq_f32(low, dir);
+                        let b = vdivq_f32(high, dir);
+                        let lo = vminnmq_f32(a, b);
+                        let hi = vmaxnmq_f32(a, b);
+                        near = vmaxnmq_f32(lo, near);
+                        far = vminnmq_f32(hi, far);
+                        alive = vandq_u32(alive, vcleq_f32(near, far));
+                    }
+                }
+                vaddvq_u32(vandq_u32(alive, vld1q_u32([1, 2, 4, 8].as_ptr())))
+            }
+        }
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         {
             use std::arch::x86_64::*;
             // SAFETY: SSE2 is enabled; each load reads one complete initialized row.
+            // Place finite accumulators as the second operand of min/max so NaN
+            // from any degenerate slab cannot poison `near` or `far`.
             unsafe {
                 let zero = _mm_setzero_ps();
                 let mut near = zero;
@@ -130,15 +187,21 @@ impl crate::broadphase::Packet {
                         let dir = _mm_set1_ps(d);
                         let a = _mm_div_ps(low, dir);
                         let b = _mm_div_ps(high, dir);
-                        near = _mm_max_ps(near, _mm_min_ps(a, b));
-                        far = _mm_min_ps(far, _mm_max_ps(a, b));
+                        near = _mm_max_ps(_mm_min_ps(a, b), near);
+                        far = _mm_min_ps(_mm_max_ps(a, b), far);
                         alive = _mm_and_ps(alive, _mm_cmple_ps(near, far));
                     }
                 }
                 _mm_movemask_ps(alive) as u32
             }
         }
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2")
+            )
+        )))]
         {
             let mut mask = 0;
             for lane in 0..4 {

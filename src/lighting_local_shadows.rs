@@ -1,0 +1,457 @@
+//! Optional local shadow slot prioritization, frustum construction, SIMD caster
+//! culling, and per-slot static shadow caching.
+
+use crate::{
+    lighting::extract::casters::{CasterList, ShadowLod},
+    lighting::{LightingSettings, LightingTelemetry},
+    scene::Scene,
+    simd,
+    view::InstanceTable,
+};
+use glam::{Mat4, Vec3, Vec4};
+use std::num::NonZeroU32;
+use vela_lighting::{
+    STAGE_CLUSTERED_LIGHTS,
+    cluster::{GpuLocalLight, MAX_LOCAL_SHADOWS},
+    gpu::ShadowViewUniform,
+    gpu_local_shadows::{GpuLocalShadowSlot, GpuLocalShadowsUniform},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum ShadowLightKind {
+    Spot {
+        pos: Vec3,
+        dir: Vec3,
+        outer_angle: f32,
+        radius: f32,
+    },
+    RectArea {
+        pos: Vec3,
+        dir: Vec3,
+        half_w: f32,
+        half_h: f32,
+        radius: f32,
+    },
+    Point {
+        pos: Vec3,
+        radius: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowLightCandidate {
+    pub light_index: usize,
+    pub key_id: u64,
+    pub flux: f32,
+    pub world_pos: Vec3,
+    pub kind: ShadowLightKind,
+}
+
+impl ShadowLightCandidate {
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        match self.kind {
+            ShadowLightKind::Spot { .. } | ShadowLightKind::RectArea { .. } => 1,
+            ShadowLightKind::Point { .. } => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalShadowKey {
+    pub light_id: u64,
+    pub face: u8,
+    pub apex_bits: [u32; 3],
+    pub dir_bits: [u32; 3],
+    pub frustum_bits: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalShadowSlotCache {
+    pub key: LocalShadowKey,
+    pub resolution: u32,
+    pub static_rev: u64,
+    pub movable_digest: u64,
+    pub static_count: u32,
+}
+
+pub struct LocalShadowExtractState {
+    pub uniform: GpuLocalShadowsUniform,
+    pub views: [ShadowViewUniform; MAX_LOCAL_SHADOWS],
+    pub lists: [CasterList; MAX_LOCAL_SHADOWS],
+    pub slot_cache: [Option<LocalShadowSlotCache>; MAX_LOCAL_SHADOWS],
+    pub dirty_mask: u16,
+    pub active_count: u32,
+    pub last_scene_id: Option<NonZeroU32>,
+    pub last_origin_generation: u64,
+    pub last_owners: Vec<(u64, u32, usize)>,
+    pub ranked: Vec<(f32, usize)>,
+    pub assigned: Vec<(usize, usize)>,
+    pub pending: Vec<usize>,
+    pub cull_bits: Vec<u64>,
+}
+
+impl Default for LocalShadowExtractState {
+    fn default() -> Self {
+        Self {
+            uniform: GpuLocalShadowsUniform::default(),
+            views: [ShadowViewUniform::default(); MAX_LOCAL_SHADOWS],
+            lists: std::array::from_fn(|_| CasterList::default()),
+            slot_cache: [None; MAX_LOCAL_SHADOWS],
+            dirty_mask: 0,
+            active_count: 0,
+            last_scene_id: None,
+            last_origin_generation: 0,
+            last_owners: Vec::with_capacity(MAX_LOCAL_SHADOWS),
+            ranked: Vec::with_capacity(32),
+            assigned: Vec::with_capacity(MAX_LOCAL_SHADOWS),
+            pending: Vec::with_capacity(32),
+            cull_bits: Vec::new(),
+        }
+    }
+}
+
+/// Right-handed view matrix looking from `eye` along unit `dir` (`-Z` forward).
+#[inline]
+pub fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+    let f = dir.normalize_or(Vec3::NEG_Z);
+    let s = f.cross(up).normalize_or(Vec3::X);
+    let u = s.cross(f);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+/// Right-handed Reverse-Z perspective matrix (`near -> 1.0`, `far -> 0.0`),
+/// matching `Camera::projection_matrix` in `src/view.rs`.
+#[inline]
+pub fn reverse_z_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let y = (fov_y_rad * 0.5).tan().max(1e-5).recip();
+    let inv_span = (far - near).max(1e-4).recip();
+    Mat4::from_cols(
+        Vec4::X * (y / aspect),
+        Vec4::Y * y,
+        Vec4::new(0.0, 0.0, near * inv_span, -1.0),
+        Vec4::new(0.0, 0.0, near * far * inv_span, 0.0),
+    )
+}
+
+#[inline]
+pub fn frustum_planes_from_vp(vp: Mat4) -> [Vec4; 6] {
+    let [x, y, z, w] = vp.transpose().to_cols_array_2d().map(Vec4::from);
+    // Reverse-Z NDC: x in [-w, w], y in [-w, w], z in [0, w].
+    [w + x, w - x, w + y, w - y, z, w - z].map(|p| {
+        let len = p.truncate().length();
+        if len > 1e-6 { p / len } else { p }
+    })
+}
+
+const POINT_FACES: [(Vec3, Vec3); 6] = [
+    (Vec3::X, Vec3::NEG_Y),
+    (Vec3::NEG_X, Vec3::NEG_Y),
+    (Vec3::Y, Vec3::Z),
+    (Vec3::NEG_Y, Vec3::NEG_Z),
+    (Vec3::Z, Vec3::NEG_Y),
+    (Vec3::NEG_Z, Vec3::NEG_Y),
+];
+
+#[inline]
+pub fn fnv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x100000001B3)
+}
+
+pub struct LocalShadowExtractInput<'a> {
+    pub scene: &'a Scene,
+    pub eye: Vec3,
+    pub table: &'a InstanceTable,
+    pub static_rev: u64,
+    pub settings: &'a LightingSettings,
+    pub candidates: &'a [ShadowLightCandidate],
+    pub local_lights: &'a mut [GpuLocalLight],
+    pub telemetry: &'a mut LightingTelemetry,
+}
+
+impl LocalShadowExtractState {
+    pub fn invalidate(&mut self) {
+        self.slot_cache = [None; MAX_LOCAL_SHADOWS];
+        self.last_owners.clear();
+    }
+
+    pub fn extract(&mut self, input: LocalShadowExtractInput<'_>) {
+        let LocalShadowExtractInput {
+            scene,
+            eye,
+            table,
+            static_rev,
+            settings,
+            candidates,
+            local_lights,
+            telemetry,
+        } = input;
+        let cfg = settings.local_shadows;
+        let budget = (cfg.budget as usize).min(MAX_LOCAL_SHADOWS);
+        let enabled = budget > 0
+            && settings.stage_enabled(STAGE_CLUSTERED_LIGHTS)
+            && settings.light_grid.enabled
+            && !candidates.is_empty();
+
+        if self.last_scene_id != Some(scene.id)
+            || self.last_origin_generation != scene.origin_generation
+        {
+            self.invalidate();
+            self.last_scene_id = Some(scene.id);
+            self.last_origin_generation = scene.origin_generation;
+        }
+
+        if !enabled {
+            self.uniform.counts = [0; 4];
+            self.dirty_mask = 0;
+            self.active_count = 0;
+            telemetry.local_shadow_slots = 0;
+            telemetry.local_shadow_renders = 0;
+            telemetry.local_shadow_cache_hits = 0;
+            if budget == 0 {
+                self.invalidate();
+            }
+            return;
+        }
+
+        let res = cfg.resolution.clamp(64, 2048);
+        let inv_res = (res as f32).recip();
+
+        let hysteresis = cfg.retention_hysteresis.max(1.0);
+        let min_near = cfg.min_near.max(1e-3);
+        let max_near = cfg.max_near.max(min_near);
+        let near_fraction = cfg.near_fraction.max(0.0);
+        let rect_fov = cfg.rect_fov_degrees.clamp(60.0, 165.0).to_radians();
+
+        // Score candidates with deterministic tie-breaking + configured retention hysteresis.
+        self.ranked.clear();
+        self.ranked.reserve(candidates.len());
+        for (i, c) in candidates.iter().enumerate() {
+            if c.slot_count() > budget {
+                continue;
+            }
+            let d2 = c.world_pos.distance_squared(eye).max(1.0);
+            let retained = self.last_owners.iter().any(|&(k, _, _)| k == c.key_id);
+            let score = (c.flux / d2) * if retained { hysteresis } else { 1.0 };
+            self.ranked.push((score, i));
+        }
+        self.ranked.sort_by(|&(sa, ia), &(sb, ib)| {
+            sb.total_cmp(&sa)
+                .then_with(|| candidates[ia].key_id.cmp(&candidates[ib].key_id))
+        });
+
+        // Slot allocation: preserve existing layer indices for retained high-priority
+        // lights so their static depth maps stay warm in place without re-rendering.
+        let mut slot_used = [false; MAX_LOCAL_SHADOWS];
+        self.assigned.clear();
+        self.pending.clear();
+        self.pending.reserve(self.ranked.len());
+        let mut remaining_budget = budget;
+
+        for &(_, ci) in &self.ranked {
+            let need = candidates[ci].slot_count();
+            if need > remaining_budget {
+                continue;
+            }
+            if let Some(&(_, prev_base, prev_count)) = self
+                .last_owners
+                .iter()
+                .find(|&&(k, _, _)| k == candidates[ci].key_id)
+            {
+                let base = prev_base as usize;
+                if prev_count == need
+                    && base + need <= budget
+                    && (base..base + need).all(|s| !slot_used[s])
+                {
+                    for s in &mut slot_used[base..base + need] {
+                        *s = true;
+                    }
+                    self.assigned.push((ci, base));
+                    remaining_budget -= need;
+                    continue;
+                }
+            }
+            self.pending.push(ci);
+        }
+
+        for &ci in &self.pending {
+            let need = candidates[ci].slot_count();
+            if need > remaining_budget {
+                continue;
+            }
+            if let Some(base) = (0..=budget - need).find(|&b| (b..b + need).all(|s| !slot_used[s]))
+            {
+                for s in &mut slot_used[base..base + need] {
+                    *s = true;
+                }
+                self.assigned.push((ci, base));
+                remaining_budget -= need;
+            }
+        }
+
+        self.last_owners.clear();
+        self.dirty_mask = 0;
+        let mut max_slot_end = 0usize;
+        let mut renders = 0u32;
+        let mut hits = 0u32;
+
+        let lod = ShadowLod {
+            receivers: None,
+            error: 0.0,
+            penumbra: 0.0,
+            max_penumbra_error: 0.0,
+            width: 0.0,
+            clustered: false,
+        };
+
+        for idx in 0..self.assigned.len() {
+            let (ci, base_slot) = self.assigned[idx];
+            let cand = candidates[ci];
+            let need = cand.slot_count();
+            self.last_owners.push((cand.key_id, base_slot as u32, need));
+            if let Some(gpu_light) = local_lights.get_mut(cand.light_index) {
+                gpu_light.set_shadow_slot(Some(base_slot as u32));
+            }
+            max_slot_end = max_slot_end.max(base_slot + need);
+
+            for (face, &(face_dir, face_up)) in POINT_FACES.iter().enumerate().take(need) {
+                let slot = base_slot + face;
+                let (apex, dir, up, fov, near, far) = match cand.kind {
+                    ShadowLightKind::Spot {
+                        pos,
+                        dir,
+                        outer_angle,
+                        radius,
+                    } => {
+                        let d = dir.normalize_or(Vec3::NEG_Y);
+                        let up = if d.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+                        let fov = (2.0 * outer_angle).clamp(0.05, 2.85);
+                        let near = (radius * near_fraction).clamp(min_near, max_near);
+                        let far = radius.max(near + 0.1);
+                        (pos, d, up, fov, near, far)
+                    }
+                    ShadowLightKind::RectArea {
+                        pos,
+                        dir,
+                        half_w,
+                        half_h,
+                        radius,
+                    } => {
+                        let d = dir.normalize_or(Vec3::NEG_Y);
+                        let up = if d.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+                        // Back-offset virtual perspective apex behind the rectangle so the emitting
+                        // face sits just in front of the near plane and behind-emitter geometry is clipped.
+                        let fov = rect_fov;
+                        let half_tan = (fov * 0.5).tan();
+                        let back = (half_w.max(half_h) / half_tan) + min_near;
+                        let apex = pos - d * back;
+                        let near = (back - min_near * 0.4).max(min_near);
+                        let far = (radius + back).max(near + 0.1);
+                        (apex, d, up, fov, near, far)
+                    }
+                    ShadowLightKind::Point { pos, radius } => {
+                        let (d, up) = (face_dir, face_up);
+                        let fov = std::f32::consts::FRAC_PI_2;
+                        let near = (radius * near_fraction).clamp(min_near, max_near);
+                        let far = radius.max(near + 0.1);
+                        (pos, d, up, fov, near, far)
+                    }
+                };
+
+                let view_m = look_to_rh(apex, dir, up);
+                let proj_m = reverse_z_perspective(fov, 1.0, near, far);
+                let vp = proj_m * view_m;
+                let normal_bias_per_m =
+                    cfg.normal_bias.max(0.0) * 2.0 * (fov * 0.5).tan() * inv_res;
+
+                self.uniform.slots[slot] = GpuLocalShadowSlot {
+                    view_proj: vp.to_cols_array_2d(),
+                    apex_inv_res: [apex.x, apex.y, apex.z, inv_res],
+                    params: [cfg.depth_bias.max(0.0), normal_bias_per_m, near, far],
+                };
+
+                // SIMD frustum cull casters against this local shadow frustum.
+                let planes = frustum_planes_from_vp(vp);
+                simd::cull_boxes(&planes, table.boxes(), &mut self.cull_bits);
+
+                let mut movable_digest = 0xCBF29CE484222325u64;
+                let mut static_count = 0u32;
+                let mut any_deformable = false;
+                simd::for_each_bit(&self.cull_bits, |row| {
+                    let kind = table.kind_of(row);
+                    if !kind.cast_shadows {
+                        return;
+                    }
+                    if kind.static_caster && !kind.deformable {
+                        static_count += 1;
+                    } else {
+                        if kind.deformable {
+                            any_deformable = true;
+                        }
+                        movable_digest = fnv_mix(movable_digest, row as u64);
+                        for v in &table.instances[row].rows {
+                            for &f in v {
+                                movable_digest = fnv_mix(movable_digest, u64::from(f.to_bits()));
+                            }
+                        }
+                    }
+                });
+
+                let key = LocalShadowKey {
+                    light_id: cand.key_id,
+                    face: face as u8,
+                    apex_bits: apex.to_array().map(f32::to_bits),
+                    dir_bits: dir.to_array().map(f32::to_bits),
+                    frustum_bits: [fov.to_bits(), near.to_bits(), far.to_bits()],
+                };
+                let next_cache = LocalShadowSlotCache {
+                    key,
+                    resolution: res,
+                    static_rev,
+                    movable_digest,
+                    static_count,
+                };
+                let cache_hit = !any_deformable && self.slot_cache[slot] == Some(next_cache);
+                if cache_hit {
+                    hits += 1;
+                } else {
+                    let list = &mut self.lists[slot];
+                    list.clear();
+                    simd::for_each_bit(&self.cull_bits, |row| {
+                        let kind = table.kind_of(row);
+                        if kind.cast_shadows {
+                            list.push_caster(kind, table, row, lod);
+                        }
+                    });
+                    list.finalize();
+                    self.views[slot] = ShadowViewUniform {
+                        clip: vp.to_cols_array_2d(),
+                        origin: [0; 4],
+                    };
+                    self.slot_cache[slot] = Some(next_cache);
+                    self.dirty_mask |= 1u16 << slot;
+                    renders += 1;
+                }
+            }
+        }
+
+        // Clear unused slot cache entries so evicted layers cleanly rebuild if reused later.
+        for (s, used) in slot_used.iter().enumerate().take(budget) {
+            if !used {
+                self.slot_cache[s] = None;
+            }
+        }
+
+        self.active_count = max_slot_end as u32;
+        self.uniform.counts = [self.active_count, res, 0, 0];
+        telemetry.local_shadow_slots = self.active_count;
+        telemetry.local_shadow_renders = renders;
+        telemetry.local_shadow_cache_hits = hits;
+    }
+}

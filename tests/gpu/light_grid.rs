@@ -125,3 +125,106 @@ fn grid_keeps_brightest_lights_even_past_shared_capacity() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+#[cfg(feature = "area-lights")]
+#[test]
+fn rect_area_strip_produces_elongated_highlight_and_zero_backface() -> anyhow::Result<()> {
+    use vela::gpu::wgpu as w;
+    use vela::lighting::{LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_HDR};
+    use vela::prelude::*;
+    let Some(lease) = crate::support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = crate::support::target(&device, format, [128, 128]);
+    let view = target.create_view(&Default::default());
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let camera = scene
+        .add("camera")
+        .at(0., 1.0, 2.0)
+        .look_at(Vec3::new(0., 0., 1.0))
+        .with(Camera::perspective(50., 0.1, 50.))
+        .id();
+    // Pure glossy metallic floor so we measure the strip's specular reflection directly.
+    let floor_mat = Material::metal(Vec3::splat(0.9), 0.16);
+    scene
+        .add("floor")
+        .at(0., 0., 0.5)
+        .with(Mesh::new(Geometry::box_geometry(8., 0.1, 8.)?, floor_mat));
+    // 1.2m x 0.05m horizontal linear strip at y=1.0 shining straight down (-Y).
+    scene
+        .add("strip")
+        .at(0., 1.0, 0.0)
+        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+        .with(RectAreaLight::new(Vec3::ONE, 25., 1.2, 0.05).with_distance(12.));
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 128, 64);
+    pipe.settings.stages = STAGE_HDR | STAGE_CLUSTERED_LIGHTS;
+    pipe.settings.exposure = 1.;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+
+    let bytes = crate::support::read_rect(&device, &queue, target.as_image_copy(), [128, 128])?;
+    let mut peak = 0u8;
+    let (mut peak_x, mut peak_y) = (64usize, 64usize);
+    for y in 0..128 {
+        for x in 0..128 {
+            let v = bytes[(y * 128 + x) * 4];
+            if v > peak {
+                peak = v;
+                peak_x = x;
+                peak_y = y;
+            }
+        }
+    }
+    assert!(
+        peak >= 40,
+        "expected bright specular highlight, peak={peak}"
+    );
+    let thresh = peak / 2;
+    let width_x = (0..128)
+        .filter(|&x| bytes[(peak_y * 128 + x) * 4] >= thresh)
+        .count();
+    let height_y = (0..128)
+        .filter(|&y| bytes[(y * 128 + peak_x) * 4] >= thresh)
+        .count();
+    assert!(
+        width_x > height_y * 2,
+        "1.2m x 0.05m strip highlight must be elongated horizontally: width_x={width_x}, height_y={height_y}, peak={peak} at ({peak_x},{peak_y})"
+    );
+
+    // One-sided check: camera looking up at a ceiling plane strictly behind the strip (y=2.0).
+    let mut back_scene = Scene::new();
+    back_scene.background = Vec3::ZERO;
+    let back_cam = back_scene
+        .add("cam")
+        .at(0., 1.2, 0.)
+        .look_at(Vec3::new(0., 3.0, 0.))
+        .with(Camera::perspective(60., 0.1, 50.))
+        .id();
+    back_scene
+        .add("ceiling")
+        .at(0., 2.2, 0.)
+        .with(Mesh::new(Geometry::box_geometry(6., 0.1, 6.)?, Vec3::ONE));
+    back_scene
+        .add("strip_down")
+        .at(0., 1.0, 0.)
+        .rotate(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+        .with(RectAreaLight::new(Vec3::ONE, 50., 1.2, 0.2).with_distance(12.));
+    pipe.render(&queue, &mut back_scene, back_cam, &view)?;
+    let back = crate::support::read_rect(&device, &queue, target.as_image_copy(), [128, 128])?;
+    let max_back = back
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0].max(p[1]).max(p[2]))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_back, 0,
+        "one-sided rect emitter must cast zero light behind its plane"
+    );
+    Ok(())
+}

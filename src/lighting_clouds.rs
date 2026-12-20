@@ -54,6 +54,14 @@ impl LightingPipeline {
 
     /// Composite previously encoded sphere clouds over `target` using the pipeline's depth buffer.
     pub fn draw_clouds(&self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        self.draw_clouds_into(encoder, Some(target));
+    }
+
+    pub fn draw_clouds_into(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+    ) {
         if !self.cloud_active {
             return;
         }
@@ -64,7 +72,14 @@ impl LightingPipeline {
         let target = if cloud.linear_output {
             &self.renderer.screen.hdr_view
         } else {
+            let Some(target) = target else {
+                return;
+            };
             target
+        };
+        #[cfg(not(feature = "hdr"))]
+        let Some(target) = target else {
+            return;
         };
         #[cfg(feature = "post")]
         let visibility = cloud

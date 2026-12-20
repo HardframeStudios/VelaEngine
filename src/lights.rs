@@ -82,6 +82,8 @@ pub struct PointLight {
     pub distance: f32,
     /// Radial decay exponent (`2.0` = physically based inverse-square, default).
     pub decay: f32,
+    /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
+    pub cast_shadow: bool,
 }
 impl Default for PointLight {
     fn default() -> Self {
@@ -95,10 +97,15 @@ impl PointLight {
             intensity,
             distance: distance.max(0.0),
             decay: 2.0,
+            cast_shadow: false,
         }
     }
     pub fn with_decay(mut self, decay: f32) -> Self {
         self.decay = decay.max(0.0);
+        self
+    }
+    pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
         self
     }
     /// Effective finite culling radius in meters (explicit `distance` or energy-derived when `0`).
@@ -136,6 +143,8 @@ pub struct SpotLight {
     pub decay: f32,
     /// Optional world-space target point; when `None`, shines along the node's local `-Z`.
     pub target: Option<Vec3>,
+    /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
+    pub cast_shadow: bool,
 }
 impl Default for SpotLight {
     fn default() -> Self {
@@ -152,6 +161,7 @@ impl SpotLight {
             penumbra: penumbra.clamp(0.0, 1.0),
             decay: 2.0,
             target: None,
+            cast_shadow: false,
         }
     }
     pub fn with_target(mut self, target: Vec3) -> Self {
@@ -160,6 +170,10 @@ impl SpotLight {
     }
     pub fn with_decay(mut self, decay: f32) -> Self {
         self.decay = decay.max(0.0);
+        self
+    }
+    pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
         self
     }
     /// Effective finite culling radius in meters (explicit `distance` or energy-derived when `0`).
@@ -176,6 +190,82 @@ impl SpotLight {
             } else {
                 500.0
             }
+        }
+    }
+}
+
+/// One-sided rectangular area emitter: emits from local `-Z` across
+/// `[-width/2, +width/2]` along local `X` and `[-height/2, +height/2]` along local `Y`.
+///
+/// `intensity` is total radiant flux (watts / lumens), matching Blender `AREA`
+/// power. Surface radiance is `L_e = intensity / (PI * width * height)`, so
+/// axial far-field irradiance converges to `intensity / (PI * d^2)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectAreaLight {
+    pub color: Vec3,
+    pub intensity: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Maximum influence range from the emitter (`0.0` = energy-derived cutoff).
+    pub distance: f32,
+    /// Radial falloff exponent (`2.0` = physically based inverse-square, default).
+    pub decay: f32,
+    /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
+    pub cast_shadow: bool,
+}
+impl Default for RectAreaLight {
+    fn default() -> Self {
+        Self::new(Vec3::ONE, 10.0, 1.0, 1.0)
+    }
+}
+impl RectAreaLight {
+    pub fn new(color: Vec3, intensity: f32, width: f32, height: f32) -> Self {
+        Self {
+            color,
+            intensity: intensity.max(0.0),
+            width: width.max(1e-3),
+            height: height.max(1e-3),
+            distance: 0.0,
+            decay: 2.0,
+            cast_shadow: false,
+        }
+    }
+    pub fn with_distance(mut self, distance: f32) -> Self {
+        self.distance = distance.max(0.0);
+        self
+    }
+    pub fn with_decay(mut self, decay: f32) -> Self {
+        self.decay = decay.max(0.0);
+        self
+    }
+    pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+    /// Surface radiance `L_e = color * intensity / (PI * width * height)`.
+    #[inline]
+    pub fn radiance(&self) -> Vec3 {
+        let area = (self.width.max(1e-3) * self.height.max(1e-3)).max(1e-6);
+        self.color * (self.intensity.max(0.0) / (std::f32::consts::PI * area))
+    }
+    /// Effective bounding sphere radius around the emitter center.
+    #[inline]
+    pub fn effective_radius(&self) -> f32 {
+        let half_diag = 0.5 * (self.width * self.width + self.height * self.height).sqrt();
+        if self.distance > 0.0 {
+            (self.distance + half_diag).max(half_diag + 0.05)
+        } else {
+            let axial = (self.intensity.max(0.0) / std::f32::consts::PI
+                * self.color.max_element().max(0.0))
+            .max(0.01);
+            let range = if self.decay == 2.0 {
+                (axial * 100.0).sqrt().clamp(1.0, 500.0)
+            } else if self.decay > 0.0 {
+                (axial * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
+            } else {
+                500.0
+            };
+            (range + half_diag).min(500.0 + half_diag)
         }
     }
 }

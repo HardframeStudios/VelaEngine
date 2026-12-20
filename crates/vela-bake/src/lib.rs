@@ -5,8 +5,6 @@ use vela::{asset::*, geometry::Geometry};
 
 #[cfg(feature = "animation")]
 pub mod animation;
-#[cfg(feature = "blend")]
-pub mod blend;
 #[cfg(feature = "hdr")]
 pub mod environment;
 #[cfg(feature = "gltf")]
@@ -34,7 +32,7 @@ pub struct Bake {
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, String)>,
-    #[cfg(feature = "blend")]
+    #[cfg(feature = "scene")]
     pub components: Vec<components::Component>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
 }
@@ -43,6 +41,7 @@ impl Bake {
     pub fn open(path: &Path, size: u32, samples: u32) -> Result<Self> {
         Self::open_profile(path, size, samples, Profile::Bc)
     }
+
     pub fn open_profile(path: &Path, size: u32, samples: u32, profile: Profile) -> Result<Self> {
         ensure!(
             match profile {
@@ -58,8 +57,6 @@ impl Bake {
             .unwrap_or_default()
             .to_ascii_lowercase();
         match extension.as_str() {
-            #[cfg(feature = "blend")]
-            "blend" => blend::import(path, profile),
             #[cfg(feature = "obj")]
             "obj" => Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b }),
             #[cfg(feature = "gltf")]
@@ -170,7 +167,7 @@ impl Bake {
             nodes: self.nodes.len().try_into()?,
             textures: self.textures.iter().flatten().count().try_into()?,
         };
-        #[cfg(feature = "blend")]
+        #[cfg(feature = "scene")]
         let header = if self.components.is_empty() {
             header
         } else {
@@ -195,7 +192,7 @@ impl Bake {
             out.extend_from_slice(bytemuck::bytes_of(&n));
             out.extend_from_slice(name.as_bytes());
         }
-        #[cfg(feature = "blend")]
+        #[cfg(feature = "scene")]
         if !self.components.is_empty() {
             out.extend_from_slice(&u32::try_from(self.components.len())?.to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.components));

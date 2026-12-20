@@ -30,8 +30,12 @@ pub mod contact;
 
 #[cfg(feature = "clustered-lights")]
 pub mod cluster;
+#[cfg(feature = "local-shadows")]
+pub use cluster::LocalShadowConfig;
 #[cfg(feature = "clustered-lights")]
-pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight};
+pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight, MAX_LOCAL_SHADOWS};
+#[cfg(all(feature = "gpu", feature = "local-shadows"))]
+pub mod gpu_local_shadows;
 
 #[cfg(all(feature = "gpu", feature = "mip-blur"))]
 pub mod gpu_mip_blur;
@@ -388,6 +392,12 @@ pub struct LightingTelemetry {
     pub static_shadow_instances: u32,
     pub movable_shadow_instances: u32,
     pub visible_local_lights: u32,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadow_slots: u32,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadow_renders: u32,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadow_cache_hits: u32,
     pub grid_cells: u32,
     pub visible_fog_volumes: u32,
     pub active_froxels: u32,
@@ -448,6 +458,8 @@ pub struct LightingSettings {
     pub contact: contact::ContactShadowConfig,
     #[cfg(feature = "clustered-lights")]
     pub light_grid: cluster::LightGridConfig,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadows: cluster::LocalShadowConfig,
 }
 
 impl Default for LightingSettings {
@@ -476,6 +488,8 @@ impl Default for LightingSettings {
             contact: contact::ContactShadowConfig::default(),
             #[cfg(feature = "clustered-lights")]
             light_grid: cluster::LightGridConfig::default(),
+            #[cfg(feature = "local-shadows")]
+            local_shadows: cluster::LocalShadowConfig::default(),
         }
     }
 }

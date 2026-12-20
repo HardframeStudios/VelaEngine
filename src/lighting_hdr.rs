@@ -1,0 +1,311 @@
+//! Offscreen linear-HDR camera entry points and prepared HDR target handles.
+use super::*;
+
+/// Prepared scene-linear `Rgba16Float` target owned by a [`LightingPipeline`].
+/// Cache downstream bind groups against `generation`, which increments whenever
+/// the underlying HDR texture or view is recreated.
+#[cfg(feature = "hdr")]
+#[derive(Clone, Copy)]
+pub struct HdrTarget<'a> {
+    pub view: &'a w::TextureView,
+    pub depth: &'a w::TextureView,
+    pub extent: [u32; 2],
+    pub generation: u64,
+}
+
+impl LightingPipeline {
+    /// Construct an offscreen linear-HDR lighting pipeline sharing an existing
+    /// [`SharedGpuScene`]. Eagerly allocates the full-size `Rgba16Float` HDR
+    /// target so [`Self::hdr_target`] is immediately sampleable without a
+    /// throwaway display attachment or first-frame placeholder.
+    #[cfg(feature = "hdr")]
+    pub fn hdr_with_gpu_scene(
+        device: &w::Device,
+        queue: &w::Queue,
+        width: u32,
+        height: u32,
+        shadow_size: u32,
+        scene_gpu: SharedGpuScene,
+    ) -> Self {
+        let mut pipe = Self::with_gpu_scene(
+            device,
+            queue,
+            gpu_targets::HDR_FORMAT,
+            width,
+            height,
+            shadow_size,
+            scene_gpu,
+        );
+        pipe.settings.hdr.enabled = true;
+        pipe.settings.hdr.linear_output = true;
+        pipe.settings.stages |= STAGE_HDR;
+        pipe.renderer.prepare_hdr(width, height);
+        pipe
+    }
+
+    /// Current linear-HDR output view, reverse-Z depth view, extent and generation.
+    #[cfg(feature = "hdr")]
+    pub fn hdr_target(&self) -> HdrTarget<'_> {
+        let size = self.renderer.screen.hdr_texture.size();
+        HdrTarget {
+            view: &self.renderer.screen.hdr_view,
+            depth: &self.renderer.screen.depth_view,
+            extent: [size.width, size.height],
+            generation: self.renderer.screen.hdr_generation,
+        }
+    }
+
+    /// Ensure the offscreen linear-HDR target is allocated at `extent` right now
+    /// and return its view and generation.
+    #[cfg(feature = "hdr")]
+    pub fn prepare_hdr_target(&mut self, extent: [u32; 2]) -> HdrTarget<'_> {
+        self.renderer.prepare_hdr(extent[0], extent[1]);
+        self.hdr_target()
+    }
+
+    /// Capture once for an explicit `[width, height]` without allocating a
+    /// display target view, then submit with [`Self::render_captured_hdr`] or
+    /// [`Self::render_captured`].
+    pub fn capture_extent(
+        &mut self,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+    ) -> Result<(), RenderError> {
+        self.list.gpu_clusters = self.supports_gpu_cull();
+        self.list.cluster_group = if !self.list.gpu_clusters && self.renderer.occlusion.is_some() {
+            crate::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
+        self.list.capture(scene, camera, extent[0], extent[1])?;
+        Ok(())
+    }
+
+    /// Render the scene directly into this pipeline's linear-HDR target at
+    /// `extent` without a display view, returning the prepared [`HdrTarget`].
+    #[cfg(feature = "hdr")]
+    pub fn render_hdr(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+    ) -> Result<HdrTarget<'_>, RenderError> {
+        self.render_hdr_with(queue, scene, camera, extent, |_| {})
+    }
+
+    /// [`Self::render_hdr`] with an overlay encoder hook before submission.
+    #[cfg(feature = "hdr")]
+    pub fn render_hdr_with(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<HdrTarget<'_>, RenderError> {
+        self.capture_extent(scene, camera, extent)?;
+        self.render_captured_hdr(queue, scene, camera, extent, overlay)
+    }
+
+    /// Submit `capture_extent`'s list directly into the offscreen linear-HDR
+    /// target at `extent`, returning the prepared [`HdrTarget`].
+    #[cfg(feature = "hdr")]
+    pub fn render_captured_hdr(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<HdrTarget<'_>, RenderError> {
+        self.render_captured_hdr_with_effects(
+            queue,
+            scene,
+            camera,
+            extent,
+            (|_, _| Ok(()), |_, _, _| {}),
+            overlay,
+        )
+    }
+
+    /// Offscreen linear-HDR counterpart to [`Self::render_captured_with_effects`].
+    /// Takes an explicit `[width, height]` instead of a display view, forces
+    /// linear HDR output (skipping display post-processing), submits, and
+    /// returns the prepared [`HdrTarget`] and generation token.
+    #[cfg(feature = "hdr")]
+    pub fn render_captured_hdr_with_effects(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+        (compute, effects): (
+            impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
+            impl FnOnce(&Self, &RenderList, &mut w::CommandEncoder),
+        ),
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<HdrTarget<'_>, RenderError> {
+        let extent = [extent[0].max(1), extent[1].max(1)];
+        self.render_captured_core(
+            queue,
+            scene,
+            camera,
+            (None, extent),
+            (compute, effects),
+            overlay,
+        )?;
+        Ok(self.hdr_target())
+    }
+
+    pub fn render_captured_core(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        (target, [width, height]): (Option<&w::TextureView>, [u32; 2]),
+        (compute, effects): (
+            impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
+            impl FnOnce(&Self, &RenderList, &mut w::CommandEncoder),
+        ),
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
+        #[cfg(not(feature = "post"))]
+        let _ = camera;
+        let (list, mut extractor) = (
+            std::mem::take(&mut self.list),
+            std::mem::take(&mut self.extractor),
+        );
+        let mut settings = self.settings;
+        #[cfg(feature = "hdr")]
+        if target.is_none() {
+            settings.hdr.enabled = true;
+            settings.hdr.linear_output = true;
+            settings.stages |= STAGE_HDR;
+        }
+        #[cfg(feature = "post")]
+        let (settings, post_active) = {
+            let mut settings = settings;
+            let active = target.is_some()
+                && self.post.is_some()
+                && settings.hdr.enabled
+                && settings.stage_enabled(STAGE_HDR)
+                && settings.debug_view == DebugView::Lit;
+            settings.hdr.linear_output |= active;
+            let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
+            if self.post_camera != id
+                && let Some(post) = &mut self.post
+            {
+                if self
+                    .post_camera
+                    .zip(id)
+                    .is_some_and(|((a, b, _), (c, d, _))| (a, b) == (c, d))
+                {
+                    // An origin shift invalidates reprojection, not exposure.
+                    post.previous = None;
+                } else {
+                    post.reset_history();
+                }
+            }
+            if !active {
+                self.motion.transforms.clear();
+            }
+            self.post_camera = id;
+            (settings, active)
+        };
+        #[cfg(feature = "post")]
+        let mut post_frame = None;
+        #[cfg(feature = "temporal-upscaling")]
+        let [width, height] = {
+            let render = self.scene_extent([width, height], post_active);
+            self.texture_gradient_scale = render[0] as f32 / width.max(1) as f32;
+            render
+        };
+        let light = Light::from_scene(scene);
+        #[cfg(feature = "transmission")]
+        let settings = self.prepare_optics(scene, settings, light);
+        self.sync_shadow_cache(&mut extractor);
+        #[cfg(feature = "post")]
+        let mut list = list;
+        let prepared = (|| -> Result<Light, RenderError> {
+            let default_r = SunLight::default().source_radius;
+            let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
+                self.sun_radius,
+                |(_, s)| {
+                    if (self.sun_radius - default_r).abs() > 1e-6
+                        && (s.source_radius - default_r).abs() <= 1e-6
+                    {
+                        self.sun_radius
+                    } else {
+                        s.source_radius
+                    }
+                },
+            );
+            let sun = sun_from_light(light, radius);
+            extractor.extract(scene, &list, sun, &settings, width, height);
+            #[cfg(feature = "post")]
+            if post_active && let Some(post) = &self.post {
+                let frame = crate::post::PostFrame {
+                    view: glam::Mat4::from(list.view),
+                    projection: list.projection,
+                    jitter_uv: post.jitter_uv([width, height]),
+                    sun_direction: sun.direction,
+                    sun_radiance: sun.radiance,
+                    sun_radius: sun.angular_radius(settings.fog.sun_angular_radius),
+                    exposure: settings.exposure * settings.hdr.exposure,
+                    delta_seconds: self.post_delta_seconds,
+                };
+                // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
+                list.projection = crate::post::jitter_projection(frame.projection, frame.jitter_uv);
+                list.clip = list.projection * frame.view;
+                post_frame = Some(frame);
+            }
+            self.prepare(queue, &list, &mut extractor, sun, settings, [width, height])?;
+            Ok(light)
+        })();
+        let mut cloud_res = Ok(());
+        if let Ok(light) = prepared {
+            let mut encoder = self
+                .renderer
+                .device
+                .create_command_encoder(&Default::default());
+            cloud_res = compute(self, &mut encoder).and_then(|()| {
+                self.encode_clouds(queue, &mut encoder, &list, light, [width, height])
+                    .map_err(RenderError::from)
+            });
+            if cloud_res.is_ok() {
+                #[cfg(feature = "dynamic-resolution")]
+                if let Some(timers) = &mut self.renderer.timers {
+                    timers.defer_finish = post_active
+                        && self
+                            .post
+                            .as_ref()
+                            .is_some_and(|p| p.resolution.view.is_some());
+                }
+                self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
+                self.draw_clouds_into(&mut encoder, target);
+                #[cfg(feature = "transmission")]
+                self.draw_optics(queue, &mut encoder, &list, light);
+                #[cfg(feature = "hdr-transparency")]
+                self.draw_transparent_into(&mut encoder, target);
+                #[cfg(feature = "transmission")]
+                self.finish_optics_into(&mut encoder, target);
+                effects(self, &list, &mut encoder);
+                #[cfg(feature = "post")]
+                if let (Some(frame), Some(target)) = (post_frame, target) {
+                    self.encode_post(queue, &mut encoder, scene, &list, target, frame);
+                }
+                overlay(&mut encoder);
+                queue.submit([encoder.finish()]);
+            }
+        }
+        #[cfg(feature = "post")]
+        if let Some(frame) = post_frame {
+            list.projection = frame.projection;
+            list.clip = frame.projection * frame.view;
+        }
+        (self.list, self.extractor) = (list, extractor);
+        prepared.map(|_| ()).and(cloud_res)
+    }
+}

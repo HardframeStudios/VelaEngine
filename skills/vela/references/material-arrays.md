@@ -22,9 +22,11 @@
 
 For straight alpha, weight RGB by alpha when filtering and unpremultiply the result. Verify mask coverage at a distance. `Blend` and `Mask` have different depth/shadow behavior; see [transparency gates](materials.md).
 
-## Replace pixels without rebuilding the table
+## Replace pixels or append extra layers without repacking
 
-`Texture::write` writes one whole level across all layers. To update just one layer of a Vela RGBA8 texture, address `texture` through `vela::gpu::wgpu`. Here `levels` contains **only that layer**. Validate every level before the first queue write.
+`Texture::write` writes one whole level across all layers; `Texture::write_layer(&queue, layer, &levels)?` and `Texture::write_layers_at(&queue, first_layer, count, &levels)?` validate every mip (including compressed block-rounded mip tails) before writing directly at `origin.z = first_layer`. To append per-layer mip slices to a baked array without copying existing payloads into staging vectors, use `Texture::upload_with_extra` / `Texture::upload_per_layer`, or `Asset::upload_materials_with_extra(&device, &queue, &[ExtraLayer::new(slot, w, h, format, &levels)])?` (inspect existing bucket layouts first via `asset.slot_layouts(slot)?`; returned map IDs already carry the bucket bit when placed in the secondary bucket).
+
+Manual low-level `wgpu` equivalent for reference:
 
 ```rust
 use vela::{gpu::wgpu as w, texture::{Texture, TextureError, TextureLayout}};

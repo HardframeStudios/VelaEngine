@@ -277,4 +277,11 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
         }
         Ok(objects)
     }
+
+    #[cfg(feature = "asset-scene")]
+    pub fn color_management(&self) -> Option<components::ColorManagement> {
+        self.components
+            .iter()
+            .find_map(components::Component::color_management)
+    }
 }

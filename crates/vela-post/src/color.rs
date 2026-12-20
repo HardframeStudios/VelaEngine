@@ -1,6 +1,6 @@
 //! Scene-linear Rec.709 grading. Compute chromatic adaptation only when the
 //! illuminant is selected, not for every fragment or every frame.
-use crate::ColorGrade;
+use crate::{AgxLook, ColorGrade};
 use glam::{Mat3, Vec3};
 
 impl ColorGrade {
@@ -42,5 +42,11 @@ impl ColorGrade {
             saturation * Mat3::from_diagonal(self.white_balance) * self.mixer * self.contrast;
         let offset = self.lift + Vec3::splat(0.18 * (1. - self.contrast));
         std::array::from_fn(|i| linear.row(i).extend(offset[i]).to_array())
+    }
+
+    /// Select the built-in AgX display transform and look.
+    pub fn with_agx(mut self, look: AgxLook) -> Self {
+        self.agx = Some(look);
+        self
     }
 }

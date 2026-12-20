@@ -8,6 +8,7 @@
 - **Idiomatic Rust, not C in Rust.** Prefer slices, iterators, pattern matching, `Option`/`Result` combinators, and native stdlib methods (`chunks`, `as_chunks`, `zip`, `retain`, `fill`, `copy_from_slice`, `div_ceil`, `saturating_*`) over C-style index loops, sentinel values, and raw pointers unless a benchmark proves the low-level form faster.
 - **No `unwrap()` or `expect()`**, including in tests, examples and build scripts. Propagate errors with `?` or handle them explicitly.
 - **No `#[allow(...)]` or `#[expect(...)]` lint suppressions**, including `#[allow(clippy::too_many_arguments)]`, `#[allow(dead_code)]`, and `#[allow(unsafe_code)]`. Fix the design instead (for example, group parameters into typed structs). Enforced by workspace `[workspace.lints.clippy]` and `clippy.toml`.
+- **No magic numbers in configurable APIs.** Expose tunable numeric parameters through public typed options or fields, and provide sensible `Default` values whenever the caller does not specify them.
 - **1,000 lines maximum per production file.** Split by responsibility before exceeding the limit.
 - **GLSL (`#version 450`) and TSL (Rust arena)** for authored GPU shaders, compiled through `vela-shader`'s common `ShaderContract` → WGSL → `wgpu` (build-time for engine shaders, build-time or runtime for custom materials).
 - **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential, fast automated checks in separate integration crates under `tests/` (no long-running tests).

@@ -156,7 +156,7 @@ pub mod prelude {
             VertexAttributes,
         },
         large_world::WorldPos,
-        lights::{DirectionalLight, HemisphereLight, PointLight, SpotLight},
+        lights::{DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
         shader::{CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl},

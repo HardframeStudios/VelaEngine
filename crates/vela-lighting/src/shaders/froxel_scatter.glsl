@@ -238,10 +238,17 @@ void main() {
                     continue;
                 }
                 vec3 ldir = to_l * inversesqrt(max(d2, 1e-6));
-                float att = distance_attenuation(max(d2, cell_bias_sq), r2, light.attenuation.x, light.color_falloff.w);
-                if (light.spot_dir_cos.w > -1.5) {
-                    float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
-                    att = att * cone * cone;
+                float att;
+                if (light.spot_dir_cos.w < -2.5) {
+                    float front = max(dot(ldir, -light.spot_dir_cos.xyz), 0.0);
+                    float area = 4.0 * light.attenuation.x * light.attenuation.z;
+                    att = distance_attenuation(max(d2, cell_bias_sq), r2, 2.0, light.color_falloff.w) * area * front;
+                } else {
+                    att = distance_attenuation(max(d2, cell_bias_sq), r2, light.attenuation.x, light.color_falloff.w);
+                    if (light.spot_dir_cos.w > -1.5) {
+                        float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
+                        att = att * cone * cone;
+                    }
                 }
                 float lphase = hg_phase(dot(ray_dir, ldir), clamp(fx.phase_a.y, -0.85, 0.85));
                 local_lit = local_lit + light.color_falloff.rgb * (att * lphase);

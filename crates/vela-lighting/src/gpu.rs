@@ -41,6 +41,8 @@ pub struct LitRenderer {
     pub shadow_sampler: w::Sampler,
     #[cfg(feature = "ibl")]
     pub environment: crate::gpu_ibl::Environment,
+    #[cfg(feature = "local-shadows")]
+    pub local_shadows: crate::gpu_local_shadows::LocalShadowGpu,
     #[cfg(feature = "materials")]
     pub mesh_bgl: w::BindGroupLayout,
     #[cfg(feature = "hdr-transparency")]
@@ -320,6 +322,8 @@ impl LitRenderer {
             let masked = shadow_depth_pipeline(device, &pl, &sm, true);
             (buf, stride, bgl, bg, pipe, masked)
         };
+        #[cfg(feature = "local-shadows")]
+        let local_shadows = crate::gpu_local_shadows::LocalShadowGpu::new(device, &shadow_bgl);
 
         #[cfg(feature = "hdr")]
         let (prepass_uniform, prepass_bgl, prepass_bg, prepass_pipeline) = {
@@ -608,6 +612,8 @@ impl LitRenderer {
                 contact_view: contact_v,
                 #[cfg(feature = "ibl")]
                 environment: &environment,
+                #[cfg(feature = "local-shadows")]
+                local_shadows: &local_shadows,
                 linear_sampler: &linear_sampler,
                 lights: lb,
                 headers: hb,
@@ -678,6 +684,8 @@ impl LitRenderer {
             mesh_bgl: instances_bgl,
             #[cfg(feature = "ibl")]
             environment,
+            #[cfg(feature = "local-shadows")]
+            local_shadows,
             #[cfg(feature = "hdr-transparency")]
             blend_pipeline: blend_pipeline.finish(),
             lit_bg,
@@ -797,6 +805,32 @@ impl LitRenderer {
     }
 
     /// Resize screen targets, shadow arrays, or light-grid buffers lazily as needed.
+    /// Ensure the offscreen linear HDR target is allocated at `(width, height)`
+    /// right away (never a 1x1 placeholder) and return its `hdr_generation`.
+    #[cfg(feature = "hdr")]
+    pub fn prepare_hdr(&mut self, width: u32, height: u32) -> u64 {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut dirty = false;
+        if self.screen.width != w || self.screen.height != h {
+            #[cfg(feature = "gtao")]
+            let ds = self.gtao_downsample;
+            #[cfg(not(feature = "gtao"))]
+            let ds = 2u32;
+            self.screen = ScreenTargets::new(&self.device, w, h, ds);
+            dirty = true;
+        }
+        #[cfg(feature = "mip-blur")]
+        {
+            self.vis_resolve.mips = None;
+        }
+        dirty |= self.screen.set_hdr_scratch(&self.device, true);
+        if dirty {
+            self.rebuild_bind_groups();
+        }
+        self.screen.hdr_generation
+    }
+
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
         let w = inputs.width.max(1);

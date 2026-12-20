@@ -101,14 +101,20 @@ impl Liquid {
     /// Each unordered pair occurs once. Resolve hash collisions by comparing
     /// full signed cell coordinates, including across the origin.
     pub fn neighbors(&mut self) {
+        if self.scratch.len() < self.parcels.len() {
+            self.scratch
+                .resize(self.parcels.len(), Constraint::default());
+        }
         self.pairs.clear();
         self.buckets.fill(None);
         self.dropped_pairs = 0;
         let mask = self.buckets.len() - 1;
         let h = self.spacing * 2.;
+        let h2 = h * h;
+        let inv_h = h.recip();
         for i in 0..self.parcels.len() {
             let p = self.scratch[i].predicted;
-            let cell = IVec3::from_array((p / h).floor().to_array().map(|v| v as i32));
+            let cell = IVec3::from_array((p * inv_h).floor().to_array().map(|v| v as i32));
             for z in -1..=1 {
                 for y in -1..=1 {
                     for x in -1..=1 {
@@ -117,7 +123,7 @@ impl Liquid {
                         while let Some(j) = cursor {
                             let other = &self.scratch[j];
                             cursor = other.next;
-                            if other.cell != key || p.distance_squared(other.predicted) >= h * h {
+                            if other.cell != key || p.distance_squared(other.predicted) >= h2 {
                                 continue;
                             }
                             if self.pairs.len() == self.pairs.capacity() {
@@ -141,23 +147,43 @@ impl Liquid {
     }
     /// Rebuild pairs from current positions after compaction or emission.
     pub fn refresh_neighbors(&mut self) {
+        if self.scratch.len() < self.parcels.len() {
+            self.scratch
+                .resize(self.parcels.len(), Constraint::default());
+        }
         for (p, s) in self.parcels.iter().zip(&mut self.scratch) {
             s.predicted = p.position;
         }
         self.neighbors();
     }
-    /// One fixed substep. Apply boundaries to `parcels` after each call.
+    /// One fixed substep with a position-only acceleration field.
+    /// Apply boundaries to `parcels` after each call.
     pub fn step(&mut self, dt: f32, acceleration: impl Fn(Vec3) -> Vec3) {
+        self.step_with_parcel(dt, |p| acceleration(p.position));
+    }
+    /// One fixed substep with a per-parcel acceleration callback evaluated at
+    /// prediction time. Exposes stable `tag`, `position` and `velocity` without
+    /// a separate pass or dependence on storage order.
+    pub fn step_with_parcel(&mut self, dt: f32, mut acceleration: impl FnMut(&Parcel) -> Vec3) {
         if dt <= 0. || !dt.is_finite() {
             return;
         }
+        let n = self.parcels.len();
+        if self.scratch.len() < n {
+            self.scratch.resize(n, Constraint::default());
+        }
         let h = self.spacing * 2.;
-        for (p, s) in self.parcels.iter_mut().zip(&mut self.scratch) {
-            p.velocity += acceleration(p.position) * dt;
+        let inv_h = h.recip();
+        let inv_dt = dt.recip();
+        let inv_spacing = self.spacing.recip();
+        for (p, s) in self.parcels.iter_mut().zip(&mut self.scratch[..n]) {
+            let accel = acceleration(p);
+            p.velocity += accel * dt;
             s.predicted = p.position + p.velocity * dt;
         }
         self.neighbors();
-        let rows = &mut self.scratch[..self.parcels.len()];
+        let rows = &mut self.scratch[..n];
+        let rows_ptr = rows.as_mut_ptr();
         // Poly6 density and spiky gradient, with rest volume / h³ = 1/8.
         const POLY: f32 = 315. / (64. * PI * 8.);
         const SPIKY: f32 = 45. / (PI * 8.);
@@ -168,34 +194,41 @@ impl Liquid {
                 row.norm = 0.;
             }
             for pair in &mut self.pairs {
-                let (a, b) = (pair.a, pair.b);
-                let delta = (rows[a].predicted - rows[b].predicted) / h;
+                // SAFETY: `self.neighbors()` just populated `self.pairs` with
+                // `pair.b < pair.a < n == rows.len()`, so both indices are in
+                // bounds and never alias.
+                let (ra, rb) = unsafe { (&mut *rows_ptr.add(pair.a), &mut *rows_ptr.add(pair.b)) };
+                let delta = (ra.predicted - rb.predicted) * inv_h;
                 let r2 = delta.length_squared();
                 let r = r2.sqrt();
-                let w = POLY * (1. - r2).max(0.).powi(3);
-                let g = delta * (-SPIKY * (1. - r).max(0.).powi(2) / r.max(1e-6));
+                let u = (1. - r2).max(0.);
+                let w = POLY * u * u * u;
+                let v = (1. - r).max(0.);
+                let g = delta * (-SPIKY * v * v / r.max(1e-6));
+                let g2 = g.length_squared();
                 pair.gradient = g;
                 pair.weight = w;
-                rows[a].density += w;
-                rows[b].density += w;
-                rows[a].sum += g;
-                rows[b].sum -= g;
-                rows[a].norm += g.length_squared();
-                rows[b].norm += g.length_squared();
+                ra.density += w;
+                rb.density += w;
+                ra.sum += g;
+                rb.sum -= g;
+                ra.norm += g2;
+                rb.norm += g2;
             }
             for s in &mut *rows {
                 s.lambda = -(s.density - 1.).max(0.) / (s.sum.length_squared() + s.norm + 0.1);
                 s.sum = Vec3::ZERO;
             }
             for pair in &self.pairs {
-                let (a, b) = (pair.a, pair.b);
-                let dp = pair.gradient * (rows[a].lambda + rows[b].lambda) * h;
-                rows[a].sum += dp;
-                rows[b].sum -= dp;
+                // SAFETY: `pair.b < pair.a < n == rows.len()`, disjoint slots.
+                let (ra, rb) = unsafe { (&mut *rows_ptr.add(pair.a), &mut *rows_ptr.add(pair.b)) };
+                let dp = pair.gradient * ((ra.lambda + rb.lambda) * h);
+                ra.sum += dp;
+                rb.sum -= dp;
             }
             for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
                 s.predicted += s.sum;
-                p.velocity += s.sum / dt;
+                p.velocity += s.sum * inv_dt;
             }
         }
         for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
@@ -205,21 +238,31 @@ impl Liquid {
         // density. Reverse the attractive force below 0.8 spacing. Accumulate
         // symmetric impulses from the same velocity field (Jacobi XSPH).
         let viscosity = (self.viscosity * dt * 180.).clamp(0., 0.5);
+        let cohesion_dt = dt * self.cohesion;
         for s in &mut *rows {
             s.sum = Vec3::ZERO;
         }
+        let parcels_ptr = self.parcels.as_ptr();
         for pair in &self.pairs {
-            let (a, b) = (pair.a, pair.b);
-            let distance = rows[a].predicted.distance(rows[b].predicted) / self.spacing;
+            // SAFETY: `pair.b < pair.a < n == rows.len() == self.parcels.len()`;
+            // `ra` and `rb` are disjoint, and `parcels_ptr` is read-only here.
+            let (ra, rb, va, vb) = unsafe {
+                (
+                    &mut *rows_ptr.add(pair.a),
+                    &mut *rows_ptr.add(pair.b),
+                    (*parcels_ptr.add(pair.a)).velocity,
+                    (*parcels_ptr.add(pair.b)).velocity,
+                )
+            };
+            let distance = ra.predicted.distance(rb.predicted) * inv_spacing;
             let tension = (5. * (distance - 0.8)).clamp(-1., 1.);
             // Bound the sum of viscosity weights even in a compressed jet.
             // Both endpoints use the same divisor to conserve momentum.
-            let density = rows[a].density.max(rows[b].density).max(1.);
-            let dv = (self.parcels[b].velocity - self.parcels[a].velocity)
-                * (pair.weight * viscosity / density)
-                + pair.gradient * (dt * self.cohesion * tension);
-            rows[a].sum += dv;
-            rows[b].sum -= dv;
+            let density = ra.density.max(rb.density).max(1.);
+            let dv = (vb - va) * (pair.weight * viscosity / density)
+                + pair.gradient * (cohesion_dt * tension);
+            ra.sum += dv;
+            rb.sum -= dv;
         }
         for (p, s) in self.parcels.iter_mut().zip(rows) {
             p.velocity += s.sum;

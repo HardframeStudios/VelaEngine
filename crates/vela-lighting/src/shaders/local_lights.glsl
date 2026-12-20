@@ -1,0 +1,92 @@
+#pragma once
+// Clustered Forward+ local light evaluation (point, spot, optional rect area,
+// and optional budgeted local shadow maps).
+
+#ifdef VELA_AREA_LIGHTS
+#include "area_lights.glsl"
+#endif
+
+#ifdef VELA_LOCAL_SHADOWS
+#include "local_shadows.glsl"
+#endif
+
+uint eval_clustered_local_lights(
+    vec2 pixel,
+    float view_depth,
+    BrdfEnergy energy,
+    vec3 f0,
+    float rough,
+    vec3 p,
+    vec3 n,
+    vec3 v,
+    inout vec3 direct_diff,
+    inout vec3 direct_spec
+) {
+    if ((frame.flags.x & STAGE_CLUSTERED_LIGHTS) == 0u || frame.grid_dims.x == 0u) {
+        return 0u;
+    }
+    uvec2 px = uvec2(pixel);
+    uvec2 tile_xy = min(px >> uvec2(frame.grid_dims.w), frame.grid_dims.xy - uvec2(1u));
+    float z_arg = max(view_depth * frame.z_params.x + frame.z_params.y, 1.0);
+    uint z_slice = min(uint(max(log2(z_arg) * frame.z_params.z, 0.0)), frame.grid_dims.z - 1u);
+    uint cell_idx = (z_slice * frame.grid_dims.y + tile_xy.y) * frame.grid_dims.x + tile_xy.x;
+    uvec2 header = cell_headers[cell_idx];
+    uint cell_light_count = header.x;
+    uint start = header.y;
+
+    for (uint k = 0u; k < cell_light_count; k = k + 1u) {
+        uint light_id = k;
+        if (start != 0xffffffffu) { light_id = cell_indices[start + k]; }
+        GpuLocalLight light = lights[light_id];
+        if (light.spot_dir_cos.w < -2.5) {
+#ifdef VELA_AREA_LIGHTS
+            BrdfSplit ab = eval_rect_area_light(light, energy, rough, p, n, v);
+            float vis = 1.0;
+#ifdef VELA_LOCAL_SHADOWS
+            uint slot_p1 = uint(light.attenuation.y + 0.5);
+            if (slot_p1 != 0u && (dot(ab.diffuse, vec3(1.0)) + dot(ab.specular, vec3(1.0))) > 1e-6) {
+                vis = local_shadow_visibility(slot_p1 - 1u, p, n);
+            }
+#endif
+            direct_diff = direct_diff + ab.diffuse * vis;
+            direct_spec = direct_spec + ab.specular * vis;
+#endif
+            continue;
+        }
+        vec3 to_light = light.world_pos_radius.xyz - p;
+        float dist_sq = dot(to_light, to_light);
+        float rad = light.world_pos_radius.w;
+        float inv_r2 = 1.0 / max(rad * rad, 1e-6);
+        float ratio_sq = dist_sq * inv_r2;
+        if (ratio_sq >= 1.0 || dist_sq <= 1e-8) {
+            continue;
+        }
+        vec3 l_dir = to_light * inversesqrt(dist_sq);
+        float atten = distance_attenuation(dist_sq, ratio_sq, light.attenuation.x, light.color_falloff.w);
+        bool is_spot = light.spot_dir_cos.w > -1.5;
+        if (is_spot) {
+            float cone = clamp((dot(l_dir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
+            atten = atten * cone * cone;
+        }
+        if (atten > 1e-5) {
+            float vis = 1.0;
+#ifdef VELA_LOCAL_SHADOWS
+            uint slot_p1 = uint(light.attenuation.y + 0.5);
+            if (slot_p1 != 0u) {
+                uint slot_idx = slot_p1 - 1u;
+                if (!is_spot) {
+                    slot_idx = slot_idx + local_point_shadow_face(p - light.world_pos_radius.xyz);
+                }
+                vis = local_shadow_visibility(slot_idx, p, n);
+            }
+#endif
+            if (vis > 1e-5) {
+                BrdfSplit lb = eval_pbr_split(energy, f0, rough, n, v, l_dir);
+                vec3 l_rad = light.color_falloff.rgb * (atten * vis);
+                direct_diff = direct_diff + lb.diffuse * l_rad;
+                direct_spec = direct_spec + lb.specular * l_rad;
+            }
+        }
+    }
+    return cell_light_count;
+}

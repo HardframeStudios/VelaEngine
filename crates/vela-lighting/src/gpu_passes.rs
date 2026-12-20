@@ -129,6 +129,30 @@ impl LitRenderer {
         shadow_inputs: &ShadowPassInputs<'_>,
         clear: Vec3,
     ) {
+        self.encode_opaque_into(encoder, Some(target), main_stream, shadow_inputs, clear);
+    }
+
+    /// Encode all active opaque lighting passes directly into `self.screen.hdr_view`
+    /// with no display render attachment. Requires HDR + `linear_output`.
+    #[cfg(feature = "hdr")]
+    pub fn encode_hdr_passes(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        main_stream: &MeshStreamRef<'_>,
+        shadow_inputs: &ShadowPassInputs<'_>,
+        clear: Vec3,
+    ) {
+        self.encode_opaque_into(encoder, None, main_stream, shadow_inputs, clear);
+    }
+
+    pub fn encode_opaque_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        main_stream: &MeshStreamRef<'_>,
+        shadow_inputs: &ShadowPassInputs<'_>,
+        clear: Vec3,
+    ) {
         #[cfg(feature = "frame-timing")]
         if let Some(timers) = self.timers.as_mut().filter(|t| t.resolve_next_frame) {
             timers.resolve_next_frame = false;
@@ -144,9 +168,9 @@ impl LitRenderer {
         self.used_legacy_occlusion = !use_gpu_cull;
 
         if use_gpu_cull {
-            self.encode_main_gpu_cull(encoder, target, main_stream, clear, hdr_on);
+            self.encode_main_gpu_cull_into(encoder, target, main_stream, clear, hdr_on);
         } else {
-            self.encode_main_legacy(encoder, target, main_stream, clear, hdr_on);
+            self.encode_main_legacy_into(encoder, target, main_stream, clear, hdr_on);
         }
     }
 
@@ -154,6 +178,17 @@ impl LitRenderer {
         &mut self,
         encoder: &mut w::CommandEncoder,
         target: &w::TextureView,
+        main_stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+        hdr_on: bool,
+    ) {
+        self.encode_main_legacy_into(encoder, Some(target), main_stream, clear, hdr_on);
+    }
+
+    pub fn encode_main_legacy_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
         main_stream: &MeshStreamRef<'_>,
         clear: Vec3,
         hdr_on: bool,
@@ -239,8 +274,8 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve(encoder, target, main_stream, clear);
-        } else {
+            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+        } else if let Some(target) = target {
             self.encode_forward_lit(
                 encoder,
                 target,
@@ -250,13 +285,15 @@ impl LitRenderer {
             );
         }
         #[cfg(not(feature = "hdr"))]
-        self.encode_forward_lit(
-            encoder,
-            target,
-            (main_stream, late_stream.as_ref()),
-            clear,
-            false,
-        );
+        if let Some(target) = target {
+            self.encode_forward_lit(
+                encoder,
+                target,
+                (main_stream, late_stream.as_ref()),
+                clear,
+                false,
+            );
+        }
         if let Some(occ) = &mut occlusion {
             occ.finish_stats(encoder);
         }

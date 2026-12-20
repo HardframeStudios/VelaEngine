@@ -35,14 +35,26 @@ impl SoftwareVolumetricScratch {
                 let [x, y, z, radius] = gpu.world_pos_radius;
                 let [r, g, b, falloff_exponent] = gpu.color_falloff;
                 let [dx, dy, dz, spot_cos_outer] = gpu.spot_dir_cos;
+                let (color, decay, cos_outer, inv_diff) = if spot_cos_outer < -2.5 {
+                    let area = 4.0 * gpu.attenuation[0].max(1e-3) * gpu.attenuation[2].max(1e-3);
+                    (Vec3::new(r, g, b) * area, 2.0, 0.0, 1.0)
+                } else {
+                    (
+                        Vec3::new(r, g, b),
+                        gpu.attenuation[0],
+                        spot_cos_outer,
+                        gpu.attenuation[3],
+                    )
+                };
                 let light = crate::lighting::LocalLight {
-                    color: Vec3::new(r, g, b),
+                    color,
                     radius,
                     falloff_exponent,
-                    decay: gpu.attenuation[0],
+                    decay,
                     spot_direction: None,
-                    spot_cos_outer,
-                    spot_inv_cos_diff: gpu.attenuation[3],
+                    spot_cos_outer: cos_outer,
+                    spot_inv_cos_diff: inv_diff,
+                    cast_shadow: false,
                 };
                 self.lights
                     .push((Vec3::new(x, y, z), Vec3::new(dx, dy, dz), light));

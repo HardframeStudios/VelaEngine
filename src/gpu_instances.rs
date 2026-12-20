@@ -633,7 +633,9 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
         required_limits: w::Limits {
             max_buffer_size: offered.max_buffer_size,
             #[cfg(all(feature = "texture-buckets", feature = "advanced-lighting"))]
-            max_sampled_textures_per_shader_stage: 17 + u32::from(cfg!(feature = "ibl")),
+            max_sampled_textures_per_shader_stage: 17
+                + u32::from(cfg!(feature = "ibl"))
+                + u32::from(cfg!(feature = "local-shadows")),
             max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size,
             ..w::Limits::default()
         },

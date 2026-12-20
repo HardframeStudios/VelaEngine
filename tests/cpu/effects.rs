@@ -221,6 +221,46 @@ fn tension_repels_close_pairs_and_binds_a_free_sheet() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "liquid")]
+#[test]
+fn step_with_parcel_steers_coincident_tags_independent_of_order() -> anyhow::Result<()> {
+    use vela::fluid::{Liquid, liquid::Parcel};
+    let mut results = Vec::with_capacity(2);
+    for order in [[1u64, 2u64], [2u64, 1u64]] {
+        let mut f = Liquid::new(2, 0.17).context("liquid")?;
+        for tag in order {
+            f.parcels.push(Parcel {
+                position: Vec3::new(0.5, 1.0, -0.25),
+                velocity: Vec3::new(0.0, 0.2, 0.0),
+                tag,
+            });
+        }
+        f.step_with_parcel(1. / 60., |p| {
+            let steer = if p.tag == 1 { Vec3::X } else { Vec3::NEG_X } * 12.;
+            steer - p.velocity * 0.5
+        });
+        let a = f
+            .parcels
+            .iter()
+            .find(|p| p.tag == 1)
+            .context("tag 1")?
+            .velocity;
+        let b = f
+            .parcels
+            .iter()
+            .find(|p| p.tag == 2)
+            .context("tag 2")?
+            .velocity;
+        assert!(a.x > 0. && b.x < 0., "opposite steering: a={a:?}, b={b:?}");
+        assert!((a.x + b.x).abs() < 1e-6, "symmetric X: a={a:?}, b={b:?}");
+        assert!((a.y - b.y).abs() < 1e-6, "equal Y: a={a:?}, b={b:?}");
+        results.push((a, b));
+    }
+    assert!(results[0].0.abs_diff_eq(results[1].0, 1e-6));
+    assert!(results[0].1.abs_diff_eq(results[1].1, 1e-6));
+    Ok(())
+}
+
 #[cfg(feature = "fracture")]
 #[test]
 fn fracture_pairs_cut_faces_and_preserves_volume() {

@@ -106,6 +106,12 @@ bool overlaps_cell(uint id, vec4 sphere, vec3 center, vec3 extent) {
         return false;
     }
     vec4 cone = lights[id].spot_dir_cos;
+    if (cone.w < -2.5) {
+        // One-sided rectangular emitter: reject cells strictly behind the emitter plane.
+        vec3 axis = world_dir_to_posz_view(cone.xyz);
+        float max_proj = dot(center - sphere.xyz, axis) + dot(abs(axis), extent);
+        return max_proj >= -1e-4;
+    }
     if (cone.w <= -1.5) {
         return true;
     }
@@ -119,7 +125,14 @@ float priority(uint id, vec3 center, vec3 extent) {
     vec4 sphere = view_sphere(id);
     float d2 = sq_dist_point_aabb(sphere.xyz, center, extent);
     vec4 c = lights[id].color_falloff;
-    return max(max(c.x, c.y), c.z) * distance_attenuation(d2, d2 / (sphere.w * sphere.w), lights[id].attenuation.x, c.w);
+    vec4 a = lights[id].attenuation;
+    float peak = max(max(c.x, c.y), c.z);
+    float decay = a.x;
+    if (lights[id].spot_dir_cos.w < -2.5) {
+        peak = peak * (4.0 * a.x * a.z);
+        decay = 2.0;
+    }
+    return peak * distance_attenuation(d2, d2 / (sphere.w * sphere.w), decay, c.w);
 }
 
 bool weaker(uint a, uint b, vec3 center, vec3 extent) {

@@ -1,6 +1,6 @@
 //! One processor per camera. All passes are recorded into the caller's encoder.
 use crate::{
-    JITTER, PostFrame, PostSettings,
+    AgxLook, JITTER, PostFrame, PostSettings,
     graph::{Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
@@ -84,6 +84,24 @@ impl PostProcessor {
             .transpose()?;
         self.targets = None;
         self.reset_history();
+        Ok(self)
+    }
+
+    /// Install a display-transform GLSL function body with `vec3 color` and
+    /// `vec2 uv` in scope, running once inside the final composite pass after
+    /// TAA, metering, bloom, and linear grading, and before grain and gamma.
+    /// `None` restores the built-in transform. Compilation failure leaves the
+    /// active pipeline and temporal/metering history untouched.
+    pub fn set_display_transform(
+        &mut self,
+        body: Option<&str>,
+    ) -> Result<&mut Self, vela_shader::ShaderError> {
+        self.pipelines.display_transform = body
+            .map(|body| self.pipelines.display_transform_pipeline(body))
+            .transpose()?;
+        if let Some(targets) = &mut self.targets {
+            targets.plans = Default::default();
+        }
         Ok(self)
     }
 
@@ -315,6 +333,7 @@ pub struct FrameUniform {
     pub motion_ids: [u32; 2],
     pub percentiles: [f32; 2],
     pub prior: [f32; 4],
+    pub agx: [f32; 4],
 }
 const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
 
@@ -468,6 +487,7 @@ impl FrameUniform {
                 p.w_axis.z,
                 p.z_axis.w,
             ],
+            agx: c.agx.map_or([0.; 4], AgxLook::params),
         }
     }
 }

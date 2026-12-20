@@ -145,6 +145,10 @@ pub fn forward_lit_contract() -> ShaderContract {
                 multisampled: false,
             },
         });
+    #[cfg(feature = "local-shadows")]
+    let contract = contract
+        .depth_texture_2d_array(0, 20, "local_shadow_array", StageMask::FRAGMENT)
+        .uniform(0, 21, "local_shadows", StageMask::FRAGMENT, Some(1552));
     surface_contract(contract, false)
 }
 

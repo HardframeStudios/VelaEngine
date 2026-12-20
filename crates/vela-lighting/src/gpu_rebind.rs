@@ -87,6 +87,8 @@ impl LitRenderer {
             contact_view: contact_v,
             #[cfg(feature = "ibl")]
             environment: &self.environment,
+            #[cfg(feature = "local-shadows")]
+            local_shadows: &self.local_shadows,
             linear_sampler: &self.linear_sampler,
             lights: lb,
             headers: hb,

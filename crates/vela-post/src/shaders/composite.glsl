@@ -78,6 +78,40 @@ vec3 flare(vec2 uv, float visibility) {
     return (f.solar.rgb*(halo+streak+rays) + ghosts*f.sun.w*0.19)*f.sun.z*visibility;
 }
 
+vec3 agx_tonemap(vec3 c) {
+    // Combined Linear sRGB -> Rec.2020 inset and Rec.2020 -> Linear sRGB outset
+    // (column-major).
+    const mat3 AGX_INSET = mat3(
+        0.544901401, 0.140439367, 0.088824555,
+        0.373778791, 0.754120175, 0.178867610,
+        0.081378343, 0.105420201, 0.732142128
+    );
+    const mat3 AGX_OUTSET = mat3(
+         1.964575123, -0.299320517, -0.164392180,
+        -0.855852459,  1.326428640, -0.238241088,
+        -0.108881654, -0.027085206,  1.402873289
+    );
+    const float X0 = 10.0 / 16.5;
+    const float Y0 = 0.458656445;
+    vec3 x = max(AGX_INSET * max(c, vec3(0.0)), vec3(1e-10));
+    x = clamp((log2(x) + 12.4739311883) / 16.5, vec3(0.0), vec3(1.0));
+    if (f.agx.y != 1.0) {
+        x = clamp((x - X0) * f.agx.y + X0, vec3(0.0), vec3(1.0));
+    }
+    vec3 d = x - X0;
+    vec3 a = mix(vec3(3.2479813), vec3(4.7173596), lessThan(d, vec3(0.0)));
+    vec3 p = mix(vec3(1.61), vec3(1.57), lessThan(d, vec3(0.0)));
+    vec3 ad = max(abs(a * d), vec3(1e-6));
+    vec3 y = clamp(Y0 + (2.42 * d) * pow(1.0 + pow(ad, p), -1.0 / p), vec3(0.0), vec3(1.0));
+    if (f.agx.w != 1.0) {
+        y = mix(vec3(0.0), pow(max(y, vec3(1e-7)), vec3(f.agx.w)), greaterThan(y, vec3(0.0)));
+    }
+    float l = dot(y, vec3(0.2627, 0.6780, 0.0593));
+    y = max(vec3(0.0), vec3(l) + (y - vec3(l)) * f.agx.z);
+    vec3 out_rgb = clamp(AGX_OUTSET * y, vec3(0.0), vec3(1.0));
+    return mix(vec3(0.0), pow(max(out_rgb, vec3(1e-7)), vec3(2.2)), greaterThan(out_rgb, vec3(0.0)));
+}
+
 vec3 filmic(vec3 c) {
     vec3 x = clamp(c,vec3(0.0),vec3(65504.0));
     vec3 sdr = min(vec3(1.0),x*(2.51*x+0.03)/(x*(2.43*x+0.59)+0.14));
@@ -183,7 +217,12 @@ void main() {
     vec4 rgb = vec4(color,1.0);
     color = max(vec3(dot(f.grade[0],rgb),dot(f.grade[1],rgb),dot(f.grade[2],rgb)),vec3(0.0));
     color *= 1.0-f.lens.w*smoothstep(0.13,1.0,r2);
-    if (f.film.z > 0.0) { color = filmic(color); }
+#ifdef VELA_DISPLAY_TRANSFORM
+    color = display_transform(color, uv);
+#else
+    if (f.agx.x > 0.0) { color = agx_tonemap(color); }
+    else if (f.film.z > 0.0) { color = filmic(color); }
+#endif
     if (f.film.x > 0.0) {
         vec3 randoms = hash_cell(gl_FragCoord.xy+f.clock.z*vec2(13.0,7.0));
         float noise = randoms.x-randoms.y;

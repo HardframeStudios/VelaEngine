@@ -58,7 +58,11 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     ),
     ("VELA_IBL", cfg!(feature = "ibl"), None),
     ("VELA_MATERIALS", cfg!(feature = "advanced-lighting"), None),
-    ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),
+    (
+        "VELA_BUCKETS",
+        cfg!(feature = "texture-buckets"),
+        Some("VELA_MATERIALS"),
+    ),
     (
         "VELA_DAG_UVS",
         cfg!(feature = "textured-geometry"),
@@ -69,6 +73,8 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
         cfg!(feature = "hdr-transparency"),
         Some("VELA_MATERIALS"),
     ),
+    ("VELA_AREA_LIGHTS", cfg!(feature = "area-lights"), None),
+    ("VELA_LOCAL_SHADOWS", cfg!(feature = "local-shadows"), None),
 ];
 
 /// Switches of `crates/vela-post/build.rs`.
@@ -76,6 +82,7 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
 pub const POST_SWITCHES: &[Switch] = &[
     ("VELA_UPSCALE", cfg!(feature = "temporal-upscaling"), None),
     ("VELA_DEFORMATION", cfg!(feature = "gpu-skinning"), None),
+    ("VELA_DISPLAY_TRANSFORM", false, None),
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
@@ -462,6 +469,11 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             "user_tonemap",
             vela::post::graph::custom_tonemap_shader(USER_TONEMAP)?,
         ),
+        #[cfg(feature = "post")]
+        (
+            "user_display_transform",
+            vela::post::graph::display_transform_shader(USER_DISPLAY_TRANSFORM)?,
+        ),
     ];
     results.extend(
         extra
@@ -536,6 +548,9 @@ vec3 graded(vec3 radiance, vec2 uv) {
 }
 #define custom_tonemap graded
 vec3 rest() { return vec3(0.0);";
+
+#[cfg(feature = "post")]
+pub const USER_DISPLAY_TRANSFORM: &str = "return color / (vec3(1.0) + max(color, vec3(0.0)));";
 
 /// The copies must also give the right numbers.
 #[test]

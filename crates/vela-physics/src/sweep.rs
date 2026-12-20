@@ -62,6 +62,10 @@ impl Capsule {
                 center: Vec3::ZERO,
                 ..b
             }),
+            Shape::OrientedBox(b) => Shape::OrientedBox(crate::OrientedBox {
+                center: Vec3::ZERO,
+                ..b
+            }),
             Shape::Sphere(s) => Shape::Sphere(crate::Sphere {
                 center: Vec3::ZERO,
                 ..s

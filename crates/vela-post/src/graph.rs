@@ -30,7 +30,9 @@ pub struct Pipelines {
     pub sampler: w::Sampler,
     pub uniform: w::Buffer,
     pub motion: crate::MotionBindings,
+    pub output_format: w::TextureFormat,
     pub custom: Option<w::RenderPipeline>,
+    pub display_transform: Option<w::RenderPipeline>,
     #[cfg(feature = "motion-vectors")]
     pub velocity: w::RenderPipeline,
     #[cfg(feature = "taa")]
@@ -90,7 +92,9 @@ impl Pipelines {
                 mag_filter: w::FilterMode::Linear,
                 ..Default::default()
             }),
+            output_format: output,
             custom: None,
+            display_transform: None,
             #[cfg(feature = "motion-vectors")]
             velocity: pass("velocity_fs", HDR),
             #[cfg(feature = "taa")]
@@ -116,6 +120,19 @@ impl Pipelines {
             &module,
             "custom_fs",
             HDR,
+        ))
+    }
+
+    /// Build the final display pass for [`display_transform_shader`].
+    pub fn display_transform_pipeline(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
+        let compiled = display_transform_shader(body)?;
+        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        Ok(fullscreen(
+            &self.device,
+            &self.render_layout,
+            &module,
+            "composite_fs",
+            self.output_format,
         ))
     }
 
@@ -178,6 +195,36 @@ void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-6550
         &[
             ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
             ("frame.glsl", include_str!("shaders/frame.glsl")),
+        ],
+        contract,
+    )
+}
+
+/// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
+/// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
+/// filmic/AgX transform inside the final composite pass. Needs no device.
+pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let mut contract = post_contract();
+    contract.entry_points.clear();
+    let contract = contract
+        .vertex_entry("fullscreen_vs")
+        .fragment_entry("composite_fs");
+    let glsl = format!(
+        r#"#version 450
+#define VELA_DISPLAY_TRANSFORM
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
+#include "composite.glsl"
+#endif"#
+    );
+    vela_shader::compile_glsl_str(
+        &glsl,
+        &[
+            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+            ("frame.glsl", include_str!("shaders/frame.glsl")),
+            ("composite.glsl", include_str!("shaders/composite.glsl")),
         ],
         contract,
     )
@@ -532,8 +579,9 @@ impl Targets {
             ));
         }
         let bloom = self.bloom.first().unwrap_or(source);
+        let composite = p.display_transform.as_ref().unwrap_or(&p.composite);
         steps.push(Step::Draw {
-            pipeline: p.composite.clone(),
+            pipeline: composite.clone(),
             group: p.bind(inputs, source, bloom, meter),
             view: None,
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]

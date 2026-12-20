@@ -252,11 +252,18 @@ void main() {
                     float d2 = dot(to_l, to_l);
                     float r2 = d2 * inv_r2;
                     if (r2 < 1.0) {
-                        float att = distance_attenuation(max(d2, 0.5), r2, light.attenuation.x, light.color_falloff.w);
-                        if (light.spot_dir_cos.w > -1.5) {
-                            vec3 ldir = to_l * inversesqrt(max(d2, 1e-6));
-                            float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
-                            att = att * cone * cone;
+                        vec3 ldir = to_l * inversesqrt(max(d2, 1e-6));
+                        float att;
+                        if (light.spot_dir_cos.w < -2.5) {
+                            float front = max(dot(ldir, -light.spot_dir_cos.xyz), 0.0);
+                            float area = 4.0 * light.attenuation.x * light.attenuation.z;
+                            att = distance_attenuation(max(d2, 0.5), r2, 2.0, light.color_falloff.w) * area * front;
+                        } else {
+                            att = distance_attenuation(max(d2, 0.5), r2, light.attenuation.x, light.color_falloff.w);
+                            if (light.spot_dir_cos.w > -1.5) {
+                                float cone = clamp((dot(ldir, -light.spot_dir_cos.xyz) - light.spot_dir_cos.w) * light.attenuation.w, 0.0, 1.0);
+                                att = att * cone * cone;
+                            }
                         }
                         float a = t0 + float(s) * dt_l;
                         float prior = shared_fog ? height_tau(obs_y, ray_dir.y, ray_start, a) : ext * (a - ray_start);

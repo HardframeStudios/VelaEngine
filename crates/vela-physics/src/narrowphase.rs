@@ -1,6 +1,6 @@
 //! Signed separation = -depth. The closest feature supplies a supporting plane
 //! for conservative advancement. No sampling along the path or expanded-box corners.
-use crate::{Capsule, Contact, Ray, Shape, Sphere};
+use crate::{Aabb, Capsule, Contact, OrientedBox, Ray, Shape, Sphere};
 use glam::Vec3;
 
 pub fn point_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
@@ -62,6 +62,161 @@ pub fn edge_delta(c: Capsule, a: Vec3, b: Vec3) -> Vec3 {
     let v = o - d * t.clamp(0., 1.);
     v - Vec3::Y * v.y.clamp(-c.half_segment, c.half_segment)
 }
+/// Exact closest-point parameter on segment `[a, a + v]` to origin-centered
+/// AABB `[-half, half]`. Uses the monotonic piecewise-linear derivative of the
+/// convex squared-distance function across at most six slab crossings.
+pub fn segment_box_delta(a_in: Vec3, v_in: Vec3, half: Vec3) -> Vec3 {
+    let mut a = a_in;
+    let mut v = v_in;
+    let mut flip = [false; 3];
+    for i in 0..3 {
+        if v[i] < 0. {
+            a[i] = -a[i];
+            v[i] = -v[i];
+            flip[i] = true;
+        }
+    }
+    let mut reg = [0i8; 3];
+    for i in 0..3 {
+        reg[i] = if a[i] < -half[i] {
+            -1
+        } else if a[i] > half[i] {
+            1
+        } else {
+            0
+        };
+    }
+    let mut t = 0.0_f32;
+    for _ in 0..7 {
+        let mut g = 0.0_f32;
+        let mut d2 = 0.0_f32;
+        for i in 0..3 {
+            if reg[i] != 0 {
+                let bound = f32::from(reg[i]) * half[i];
+                g += v[i] * ((a[i] + t * v[i]) - bound);
+                d2 += v[i] * v[i];
+            }
+        }
+        if g >= 0. {
+            break;
+        }
+        let mut t_next = 1.0_f32;
+        let mut crossings = [f32::INFINITY; 3];
+        for i in 0..3 {
+            if v[i] > 0. && reg[i] < 1 {
+                let bound = if reg[i] == -1 { -half[i] } else { half[i] };
+                let tc = (bound - a[i]) / v[i];
+                if tc > t && tc <= 1. {
+                    crossings[i] = tc;
+                    t_next = t_next.min(tc);
+                }
+            }
+        }
+        let g_next = g + d2 * (t_next - t);
+        if d2 > 0. && g_next >= 0. {
+            t = (t - g / d2).clamp(t, t_next);
+            break;
+        }
+        t = t_next;
+        if t >= 1. {
+            t = 1.;
+            break;
+        }
+        for i in 0..3 {
+            if crossings[i] <= t_next {
+                reg[i] = if reg[i] == -1 && half[i] == 0. {
+                    1
+                } else {
+                    reg[i] + 1
+                };
+            }
+        }
+    }
+    let mut p = a + v * t;
+    for i in 0..3 {
+        if flip[i] {
+            p[i] = -p[i];
+        }
+    }
+    p - p.clamp(-half, half)
+}
+
+/// Exact signed separation between a vertical world capsule and an oriented box.
+pub fn capsule_oriented_box(c: Capsule, b: OrientedBox) -> Option<Contact> {
+    if !b.valid() {
+        return None;
+    }
+    let q = b.rotation.normalize();
+    let inv = q.conjugate();
+    let local_c = inv * (c.center - b.center);
+    if c.half_segment == 0. {
+        let local_box = Aabb {
+            center: Vec3::ZERO,
+            half: b.half,
+        };
+        let v = local_c - local_c.clamp(-b.half, b.half);
+        let mut contact = if v == Vec3::ZERO {
+            Sphere {
+                center: local_c,
+                radius: c.radius,
+            }
+            .contact_box(local_box)?
+        } else {
+            let d = v.length();
+            Contact {
+                normal: v / d,
+                depth: c.radius - d,
+            }
+        };
+        contact.normal = (q * contact.normal).normalize();
+        return Some(contact);
+    }
+    let axis = inv * Vec3::Y;
+    let half_seg = axis * c.half_segment;
+    let a = local_c - half_seg;
+    let v = half_seg * 2.;
+    let delta = segment_box_delta(a, v, b.half);
+    let d2 = delta.length_squared();
+    if d2 > 1e-12 {
+        let dist = d2.sqrt();
+        return Some(Contact {
+            normal: (q * (delta / dist)).normalize(),
+            depth: c.radius - dist,
+        });
+    }
+    // Centerline intersects or touches the box: exact global MTV over the
+    // six supporting facet families of Box ⊕ (-Seg).
+    let mut best_depth = f32::INFINITY;
+    let mut best_normal = Vec3::Y;
+    for i in 0..3 {
+        let depth = b.half[i] + half_seg[i].abs() - local_c[i].abs();
+        if depth < best_depth {
+            best_depth = depth;
+            let mut n = Vec3::ZERO;
+            n[i] = local_c[i].signum();
+            best_normal = n;
+        }
+    }
+    for basis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let cross = axis.cross(basis);
+        let len2 = cross.length_squared();
+        if len2 <= 1e-10 {
+            continue;
+        }
+        let u = cross * len2.sqrt().recip();
+        let proj = local_c.dot(u);
+        let depth = b.half.dot(u.abs()) - proj.abs();
+        if depth < best_depth {
+            best_depth = depth;
+            best_normal = if proj >= 0. { u } else { -u };
+        }
+    }
+    Some(Contact {
+        normal: (q * best_normal).normalize(),
+        depth: best_depth + c.radius,
+    })
+}
+
 impl Capsule {
     pub fn separation(self, shape: Shape) -> Option<Contact> {
         let radial = |v: Vec3, r: f32, fallback: Vec3| {
@@ -76,6 +231,7 @@ impl Capsule {
             }
         };
         match shape {
+            Shape::OrientedBox(b) => capsule_oriented_box(self, b),
             Shape::Box(mut b) => {
                 b.half.y += self.half_segment;
                 let p = self.center - b.center;

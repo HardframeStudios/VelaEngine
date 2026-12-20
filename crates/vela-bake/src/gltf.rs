@@ -100,10 +100,9 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for ext in doc.extensions_required() {
-        ensure!(
-            ext == "KHR_materials_emissive_strength",
-            "unsupported required extension: {ext}"
-        );
+        let supported = ext == "KHR_materials_emissive_strength"
+            || (cfg!(feature = "scene") && ext == "KHR_lights_punctual");
+        ensure!(supported, "unsupported required extension: {ext}");
     }
     let mut buffers = Vec::with_capacity(doc.buffers().len());
     for b in doc.buffers() {
@@ -248,29 +247,38 @@ pub fn static_scene(
     let mut visited = reached;
     visited.fill(false);
     let mut stack = Vec::with_capacity(visited.len());
+    #[cfg(feature = "scene")]
+    let identity = vela::glam::Affine3A::IDENTITY;
+    #[cfg(not(feature = "scene"))]
+    let identity = ();
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
-        stack.extend(scene.nodes().map(|n| (n, 0)));
+        stack.extend(scene.nodes().map(|n| (n, 0, identity)));
     } else {
         for n in doc.nodes() {
             for c in n.children() {
                 visited[c.index()] = true;
             }
         }
-        stack.extend(doc.nodes().filter(|n| !visited[n.index()]).map(|n| (n, 0)));
+        stack.extend(
+            doc.nodes()
+                .filter(|n| !visited[n.index()])
+                .map(|n| (n, 0, identity)),
+        );
         visited.fill(false);
     }
     stack.reverse();
-    while let Some((n, parent)) = stack.pop() {
+    while let Some((n, parent, parent_world)) = stack.pop() {
         ensure!(
             !std::mem::replace(&mut visited[n.index()], true),
             "cycle or shared child node"
         );
         ensure!(n.skin().is_none(), "skinning requires a static pose export");
         let (translation, rotation, scale) = n.transform().decomposed();
+        let rot = node_rotation(rotation)?;
         let mut node = Node {
             parent,
             translation,
-            rotation: node_rotation(rotation)?.to_array(),
+            rotation: rot.to_array(),
             scale,
             ..Node::default()
         };
@@ -284,8 +292,21 @@ pub fn static_scene(
         if parts.len() > 1 {
             append_parts(&mut bake, parts, id);
         }
+        #[cfg(feature = "scene")]
+        let world = {
+            let local = vela::glam::Affine3A::from_scale_rotation_translation(
+                Vec3::from(scale),
+                rot,
+                Vec3::from(translation),
+            );
+            let world = parent_world * local;
+            append_node_components(&mut bake, &n, world)?;
+            world
+        };
+        #[cfg(not(feature = "scene"))]
+        let world = parent_world;
         let start = stack.len();
-        stack.extend(n.children().map(|c| (c, id)));
+        stack.extend(n.children().map(|c| (c, id, world)));
         stack[start..].reverse();
     }
     if doc.nodes().len() == 0 {
@@ -439,4 +460,92 @@ pub fn geometry(
 
 pub fn expand<T: Copy>(stream: Option<Arc<[T]>>, indices: &[u32]) -> Option<Arc<[T]>> {
     stream.map(|v| indices.iter().map(|&i| v[i as usize]).collect())
+}
+
+#[cfg(feature = "scene")]
+pub fn append_node_components(
+    bake: &mut Bake,
+    n: &gltf::Node<'_>,
+    world: vela::glam::Affine3A,
+) -> Result<()> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    use vela::asset::components::{CAMERA, Component, POINT, SPOT, SUN};
+
+    let has_camera = n.camera().is_some();
+    let has_light = n.light().is_some();
+    if !has_camera && !has_light {
+        return Ok(());
+    }
+    let (_, world_rot, world_pos) = world.to_scale_rotation_translation();
+    let base_node = Node {
+        translation: world_pos.to_array(),
+        rotation: world_rot.normalize().to_array(),
+        ..Node::default()
+    };
+    let name = n.name().unwrap_or_default();
+
+    if let Some(cam) = n.camera()
+        && let gltf::camera::Projection::Perspective(p) = cam.projection()
+    {
+        let yfov_deg = p.yfov().to_degrees();
+        let near = p.znear();
+        let far = p.zfar().unwrap_or((near * 1000.0).max(1000.0));
+        let aspect = p.aspect_ratio().unwrap_or(16.0 / 9.0);
+        let comp = Component {
+            node: u32::try_from(bake.nodes.len() + 1)?,
+            kind: CAMERA,
+            color: [0.0; 3],
+            value: yfov_deg,
+            params: [near, far],
+            aspect,
+        };
+        comp.validate(&base_node)
+            .with_context(|| format!("glTF camera {name}"))?;
+        bake.nodes
+            .push((base_node, cam.name().unwrap_or(name).into()));
+        bake.components.push(comp);
+    }
+
+    if let Some(light) = n.light() {
+        let color = light.color();
+        let intensity = light.intensity();
+        let (kind, value, params) = match light.kind() {
+            gltf::khr_lights_punctual::Kind::Directional => (
+                SUN,
+                intensity,
+                [
+                    vela::lights::DirectionalLight::new(Vec3::ONE, 1.0).source_radius,
+                    0.0,
+                ],
+            ),
+            gltf::khr_lights_punctual::Kind::Point => (POINT, intensity * 4.0 * PI, [0.0, 0.0]),
+            gltf::khr_lights_punctual::Kind::Spot {
+                inner_cone_angle,
+                outer_cone_angle,
+            } => {
+                let outer = outer_cone_angle.clamp(0.01, FRAC_PI_2);
+                let inner = inner_cone_angle.clamp(0.0, outer);
+                let penumbra = if outer > 0.0 {
+                    (1.0 - inner / outer).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (SPOT, intensity * 4.0 * PI, [outer, penumbra])
+            }
+        };
+        let comp = Component {
+            node: u32::try_from(bake.nodes.len() + 1)?,
+            kind,
+            color,
+            value,
+            params,
+            aspect: 0.0,
+        };
+        comp.validate(&base_node)
+            .with_context(|| format!("glTF light {name}"))?;
+        bake.nodes
+            .push((base_node, light.name().unwrap_or(name).into()));
+        bake.components.push(comp);
+    }
+    Ok(())
 }

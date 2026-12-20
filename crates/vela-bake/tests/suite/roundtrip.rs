@@ -393,12 +393,11 @@ fn normal_y_conversion() {
     }
 }
 
-#[cfg(feature = "blend")]
+#[cfg(feature = "scene")]
 #[test]
 fn scene_components_round_trip() -> Result<()> {
     use vela::asset::{Node, components::*};
     let mut bake = Bake::default();
-    let mut bytes = Vec::with_capacity(512);
     for (kind, value, params) in [
         (CAMERA, 55., [0.01, 100.]),
         (SUN, 3., [0.01, 0.]),
@@ -406,17 +405,30 @@ fn scene_components_round_trip() -> Result<()> {
         (SPOT, 6., [0.5, 0.1]),
         (AREA, 10., [2., 1.]),
         (WORLD, 0.1, [0., 0.]),
+        (VIEW_COLOR, -1.25, [1.05, 0.]),
     ] {
-        bytes.extend_from_slice(bytemuck::cast_slice(&[3u32, kind]));
-        bytes.extend_from_slice(bytemuck::cast_slice(&Node::default().translation));
-        bytes.extend_from_slice(bytemuck::cast_slice(&Node::default().rotation));
-        bytes.extend_from_slice(bytemuck::cast_slice(&[
-            1f32, 0.5, 0., value, params[0], params[1],
-        ]));
-        bytes.extend_from_slice(&f32::from(kind == CAMERA).to_le_bytes());
-        bytes.extend_from_slice(b"obj");
+        let color = if kind == VIEW_COLOR {
+            [
+                ViewTransform::Agx as u32 as f32,
+                ViewLook::MediumHighContrast as u32 as f32,
+                0.,
+            ]
+        } else {
+            [1f32, 0.5, 0.]
+        };
+        let node = Node::default();
+        let component = Component {
+            node: u32::try_from(bake.nodes.len() + 1)?,
+            kind,
+            color,
+            value,
+            params,
+            aspect: f32::from(kind == CAMERA),
+        };
+        component.validate(&node)?;
+        bake.nodes.push((node, "obj".to_owned()));
+        bake.components.push(component);
     }
-    vela_bake::blend::add_components(&mut bake, &bytes)?;
     let mut data = bake.encode()?;
     let asset = Asset::read(&data)?;
     assert_eq!(asset.components, bake.components);
@@ -424,8 +436,22 @@ fn scene_components_round_trip() -> Result<()> {
     let objects = asset.instantiate(&mut scene)?;
     assert_eq!(scene.iter::<Camera>().count(), 1);
     assert_eq!(scene.iter::<PointLight>().count(), 1);
-    assert_eq!(scene.iter::<SpotLight>().count(), 2);
+    assert_eq!(scene.iter::<SpotLight>().count(), 1);
+    assert_eq!(scene.iter::<RectAreaLight>().count(), 1);
+    let area = scene.get::<RectAreaLight>(objects[4]).context("area")?;
+    assert_eq!((area.width, area.height, area.intensity), (2., 1., 10.));
     assert_eq!(scene.iter::<HemisphereLight>().count(), 1);
+    let cm = asset.color_management().context("color management")?;
+    assert_eq!(
+        cm,
+        ColorManagement {
+            view_transform: ViewTransform::Agx,
+            look: ViewLook::MediumHighContrast,
+            exposure: -1.25,
+            gamma: 1.05,
+        }
+    );
+    assert_eq!(scene.get::<ColorManagement>(objects[6]), Some(&cm));
     assert_eq!(
         scene.get::<Component>(objects[4]),
         Some(&asset.components[4])
@@ -448,5 +474,68 @@ fn scene_components_round_trip() -> Result<()> {
     data[offset..offset + 4].fill(0);
     assert!(Asset::read(&data).is_err());
     assert!(Asset::read(&data[..offset]).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "scene")]
+#[test]
+fn gltf_scene_cameras_and_punctual_lights_round_trip() -> Result<()> {
+    let gltf_json = r#"{
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_lights_punctual"],
+        "extensions": {
+            "KHR_lights_punctual": {
+                "lights": [
+                    { "name": "Sun", "type": "directional", "color": [1.0, 0.9, 0.8], "intensity": 4.0 },
+                    { "name": "Bulb", "type": "point", "color": [0.2, 0.6, 1.0], "intensity": 12.0 },
+                    { "name": "Lamp", "type": "spot", "color": [1.0, 0.5, 0.25], "intensity": 20.0,
+                      "spot": { "innerConeAngle": 0.2, "outerConeAngle": 0.5 } }
+                ]
+            }
+        },
+        "cameras": [
+            { "name": "MainCam", "type": "perspective",
+              "perspective": { "aspectRatio": 1.5, "yfov": 1.0471976, "znear": 0.1, "zfar": 250.0 } }
+        ],
+        "nodes": [
+            { "name": "Rig", "translation": [2.0, 3.0, 4.0], "children": [1, 2, 3, 4] },
+            { "name": "CamNode", "translation": [0.0, 1.0, 0.0], "camera": 0 },
+            { "name": "SunNode", "extensions": { "KHR_lights_punctual": { "light": 0 } } },
+            { "name": "PointNode", "translation": [1.0, 0.0, -2.0], "extensions": { "KHR_lights_punctual": { "light": 1 } } },
+            { "name": "SpotNode", "translation": [-1.0, 2.0, 0.0], "extensions": { "KHR_lights_punctual": { "light": 2 } } }
+        ],
+        "scenes": [{ "nodes": [0] }],
+        "scene": 0
+    }"#;
+    let bake = vela_bake::gltf::import(gltf_json.as_bytes(), None)?;
+    assert_eq!(bake.components.len(), 4);
+    let data = bake.encode()?;
+    let asset = Asset::read(&data)?;
+    let mut scene = Scene::new();
+    asset.instantiate(&mut scene)?;
+    scene.update_world();
+
+    let (cam_id, cam) = scene.iter::<Camera>().next().context("camera")?;
+    let cam_pos = Vec3::from(scene.slot_world(cam_id).context("cam world")?.translation);
+    assert!((cam_pos - Vec3::new(2.0, 4.0, 4.0)).length() < 1e-4);
+    assert!(
+        matches!(cam.projection, vela::view::Projection::Perspective { fov } if (fov - 60.0).abs() < 1e-3)
+    );
+    assert!((cam.near - 0.1).abs() < 1e-5);
+    assert!((cam.far - 250.0).abs() < 1e-3);
+
+    let (_, sun) = scene.iter::<DirectionalLight>().next().context("sun")?;
+    assert!((sun.intensity - 4.0).abs() < 1e-4);
+    assert!((sun.color - Vec3::new(1.0, 0.9, 0.8)).length() < 1e-4);
+
+    let (pt_id, pt) = scene.iter::<PointLight>().next().context("point")?;
+    let pt_pos = Vec3::from(scene.slot_world(pt_id).context("pt world")?.translation);
+    assert!((pt_pos - Vec3::new(3.0, 3.0, 2.0)).length() < 1e-4);
+    assert!((pt.intensity - 12.0).abs() < 1e-3);
+
+    let (_, sp) = scene.iter::<SpotLight>().next().context("spot")?;
+    assert!((sp.intensity - 20.0).abs() < 1e-3);
+    assert!((sp.angle - 0.5).abs() < 1e-4);
+    assert!((sp.penumbra - 0.6).abs() < 1e-4);
     Ok(())
 }

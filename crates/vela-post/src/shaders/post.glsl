@@ -35,13 +35,6 @@ void main() {
 #endif
 
 #ifdef STAGE_FRAGMENT
-// Bilinear diagonal taps form overlapping tent lobes. Compute texel sizes
-// from the actual level so odd extents and 1px axes stay centered.
-vec3 tent(vec2 uv, float radius) {
-    vec2 d = radius/vec2(textureSize(source_tex,0));
-    vec2 e = vec2(d.x,-d.y);
-    return 0.25*(source(uv+d)+source(uv-d)+source(uv+e)+source(uv-e));
-}
 #ifdef ENTRY_prefilter_fs
 void main() {
     float gain = metered().x * f.meter.w;

@@ -22,6 +22,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     uvec2 motion_ids;          // inclusive visibility ID bounds, 0 disables sparse motion
     vec2 percentiles;          // low and high CDF fractions retained for exposure
     vec4 prior;                // previous jitter UV and projection zz, wz
+    vec4 agx;                  // mode (0 off, 1 contrast, 2 punchy), contrast, saturation, power
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;
 layout(set = 0, binding = 2) uniform texture2D source_tex;
@@ -34,6 +35,13 @@ layout(std430, set = 0, binding = 8) readonly buffer MotionBuffer { uvec4 motion
 
 vec3 source(vec2 uv) {
     return textureLod(sampler2D(source_tex, bilinear), uv, 0.0).rgb;
+}
+// Bilinear diagonal taps form overlapping tent lobes. Compute texel sizes
+// from the actual level so odd extents and 1px axes stay centered.
+vec3 tent(vec2 uv, float radius) {
+    vec2 d = radius/vec2(textureSize(source_tex,0));
+    vec2 e = vec2(d.x,-d.y);
+    return 0.25*(source(uv+d)+source(uv-d)+source(uv+e)+source(uv-e));
 }
 float depth_at(vec2 uv) {
     ivec2 size = textureSize(depth_tex,0);

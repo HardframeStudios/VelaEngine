@@ -949,3 +949,107 @@ fn temporal_lens_pixels_follow_the_front_surface() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn display_transform_runs_after_linear_bloom_and_agx_looks_match_reference() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let out = support::target(&device, format, [64, 64]);
+    let view = out.create_view(&Default::default());
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let camera = scene
+        .add("camera")
+        .with(Camera::orthographic(4., 0.1, 100.))
+        .id();
+    let strip = scene
+        .add("emissive_strip")
+        .at(0., 0., -2.)
+        .with(Mesh::new(
+            Geometry::plane_geometry(0.5, 4.)?,
+            Material::glow(Vec3::splat(10.)),
+        ))
+        .id();
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 1.;
+    let mut settings = PostSettings::linear();
+    settings.bloom.threshold = 1.;
+    settings.bloom.knee = 0.5;
+    settings.bloom.strength = 0.35;
+    settings.bloom.levels = 4;
+    pipe.enable_post(settings);
+
+    // Custom display transform runs inside composite after linear HDR bloom:
+    // bright emissive strip (radiance 10.0) must create a bloom halo on dark
+    // adjacent pixels, and only this display transform executes (no double map).
+    let post = pipe.post.as_mut().context("post")?;
+    post.set_display_transform(Some("return color / (vec3(1.0) + max(color, vec3(0.0)));"))?;
+    // Compile failure must leave the installed display transform untouched.
+    assert!(post.set_display_transform(Some("return ???;")).is_err());
+
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let center = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    let halo = read_texel::<4>(&device, &queue, &out, [42, 32])?;
+    // Center linear 10 / 11 = 0.909 -> sRGB ~244; halo > 20 from HDR bloom.
+    assert!(center[0] >= 235, "center={center:?}");
+    assert!(halo[0] >= 12, "expected HDR bloom halo, got {halo:?}");
+
+    // Compare against pre-tonemap Reinhard: clamping before bloom suppresses the halo.
+    let post = pipe.post.as_mut().context("post")?;
+    post.set_display_transform(None)?;
+    post.set_pre_tonemap(Some(
+        "return radiance / (vec3(1.0) + max(radiance, vec3(0.0)));",
+    ))?;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let pre_halo = read_texel::<4>(&device, &queue, &out, [42, 32])?;
+    assert!(
+        halo[0] > pre_halo[0] + 10,
+        "display transform halo {} must exceed pre-tonemap halo {}",
+        halo[0],
+        pre_halo[0]
+    );
+
+    // Built-in AgX looks on uniform field: verify 0.18 mid-gray matches ~0.461
+    // sRGB (118/255) on Base/MediumHigh and Punchy darkens mid-gray (~88/255).
+    scene.remove(strip)?;
+    let post = pipe.post.as_mut().context("post")?;
+    post.set_pre_tonemap(None)?;
+    post.settings.bloom.strength = 0.;
+    post.settings.color.agx = Some(vela::post::AgxLook::Base);
+    scene.background = Vec3::splat(0.18);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let agx_mid = read_texel::<4>(&device, &queue, &out, [32, 32])?[0];
+    assert!(agx_mid.abs_diff(118) <= 2, "AgX Base 0.18 sRGB={agx_mid}");
+
+    pipe.post.as_mut().context("post")?.settings.color.agx =
+        Some(vela::post::AgxLook::MediumHighContrast);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let agx_mh_mid = read_texel::<4>(&device, &queue, &out, [32, 32])?[0];
+    assert!(
+        agx_mh_mid.abs_diff(118) <= 2,
+        "AgX MedHigh 0.18 pivot sRGB={agx_mh_mid}"
+    );
+
+    scene.background = Vec3::splat(1.0);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let agx_mh_hi = read_texel::<4>(&device, &queue, &out, [32, 32])?[0];
+    assert!(
+        agx_mh_hi > agx_mid + 60,
+        "AgX MedHigh 1.0 sRGB={agx_mh_hi} should be bright"
+    );
+
+    scene.background = Vec3::splat(0.18);
+    pipe.post.as_mut().context("post")?.settings.color.agx = Some(vela::post::AgxLook::Punchy);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let agx_punchy_mid = read_texel::<4>(&device, &queue, &out, [32, 32])?[0];
+    assert!(
+        agx_punchy_mid.abs_diff(89) <= 3,
+        "AgX Punchy 0.18 sRGB={agx_punchy_mid}"
+    );
+    Ok(())
+}

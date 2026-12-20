@@ -71,6 +71,8 @@ fn compile(
             cfg!(feature = "transmission-shadows"),
             "VELA_COLORED_SHADOWS",
         ),
+        (cfg!(feature = "area-lights"), "VELA_AREA_LIGHTS"),
+        (cfg!(feature = "local-shadows"), "VELA_LOCAL_SHADOWS"),
     ];
     for (enabled, symbol) in defines {
         if enabled {

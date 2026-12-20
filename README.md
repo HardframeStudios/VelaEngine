@@ -29,10 +29,10 @@ vela-bake model.glb model.vela --environment sky.hdr
 vela-bake model.glb model.mobile.vela --profile astc
 vela-bake actor.glb actor.vanim
 vela-bake clip.wav clip.vaud --audio-rate 48000
-cargo run --release -p vela-bake --features blend-shaders,texture-buckets -- world_heat.blend world_heat.vela
+cargo run --release -p vela-bake --features scene,texture-buckets -- scene.glb scene.vela
 ```
 
-Inputs: `.glb/.gltf`, `.obj`, `.png`, `.hdr`, [`.blend` (Blender 5)](skills/vela/references/assets.md); outputs: `.vela`, `.vanim`, `.vaud`. Use `--force` when changing `cargo install` features.
+Inputs: `.glb/.gltf` (`--features scene` adds cameras & `KHR_lights_punctual`), `.obj`, `.png`, `.hdr`; outputs: `.vela`, `.vanim`, `.vaud`. Use `--force` when changing `cargo install` features.
 
 ## License
 

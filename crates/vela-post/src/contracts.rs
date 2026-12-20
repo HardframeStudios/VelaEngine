@@ -1,6 +1,6 @@
 use vela_shader::{ShaderContract, StageMask, StorageFormat, StorageTextureAccess};
 
-pub const FRAME_BYTES: u64 = 29 * 16;
+pub const FRAME_BYTES: u64 = 30 * 16;
 
 /// Shared read-only frame inputs. Only the meter writes a storage texture.
 pub fn post_contract() -> ShaderContract {

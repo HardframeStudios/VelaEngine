@@ -251,10 +251,20 @@ impl LightingPipeline {
         );
     }
     pub fn finish_optics(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
+        self.finish_optics_into(encoder, Some(target));
+    }
+
+    pub fn finish_optics_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+    ) {
         if !self.optics.active {
             return;
         }
-        if self.optics.tonemap {
+        if self.optics.tonemap
+            && let Some(target) = target
+        {
             self.renderer.encode_tonemap(encoder, target);
         }
         if let Some(timers) = &mut self.renderer.timers {

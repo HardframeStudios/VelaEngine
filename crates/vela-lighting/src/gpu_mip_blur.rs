@@ -101,6 +101,8 @@ impl ScreenTargets {
             mip_level_count: Some(1),
             ..Default::default()
         });
+        self.hdr_generation =
+            crate::gpu_targets::NEXT_HDR_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 }

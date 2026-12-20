@@ -110,6 +110,51 @@ pub struct Lens {
     pub ghosts: f32,
 }
 
+/// Built-in pure-ALU AgX display transform looks (Rec.2020 inset/outset and
+/// 16.5-stop log2 sigmoid, zero LUTs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AgxLook {
+    #[default]
+    Base,
+    Punchy,
+    VeryLowContrast,
+    LowContrast,
+    MediumLowContrast,
+    MediumHighContrast,
+    HighContrast,
+    VeryHighContrast,
+    /// Custom AgX look parameters (default equivalents: `1.0, 1.0, 1.0`).
+    Custom {
+        contrast: f32,
+        saturation: f32,
+        power: f32,
+    },
+}
+
+impl AgxLook {
+    /// `[enabled, contrast, saturation, power]` uniform parameters.
+    /// `contrast != 1.0` scales log-space dynamic range around middle grey;
+    /// `power != 1.0` applies post-sigmoid CDL power; `saturation` scales
+    /// Rec.2020 luma chroma before the outset matrix.
+    pub const fn params(self) -> [f32; 4] {
+        match self {
+            Self::Base => [1., 1., 1., 1.],
+            Self::VeryLowContrast => [1., 0.70, 1.15, 1.],
+            Self::LowContrast => [1., 0.80, 1.10, 1.],
+            Self::MediumLowContrast => [1., 0.90, 1.05, 1.],
+            Self::MediumHighContrast => [1., 1.20, 1., 1.],
+            Self::HighContrast => [1., 1.40, 0.95, 1.],
+            Self::VeryHighContrast => [1., 1.57, 0.90, 1.],
+            Self::Punchy => [1., 1., 1.40, 1.35],
+            Self::Custom {
+                contrast,
+                saturation,
+                power,
+            } => [1., contrast, saturation, power],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ColorGrade {
     /// Linear RGB channel mixer or chromatic adaptation from `with_daylight`.
@@ -127,6 +172,9 @@ pub struct ColorGrade {
     pub highlight_chroma: f32,
     /// Display headroom relative to SDR white. Values >1 need a float target.
     pub peak_white: f32,
+    /// Built-in AgX display transform look. When `Some`, replaces `filmic` inside
+    /// the final composite pass while keeping TAA, metering, and bloom linear HDR.
+    pub agx: Option<AgxLook>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +261,7 @@ impl Default for PostSettings {
                 filmic: true,
                 highlight_chroma: 0.,
                 peak_white: 1.,
+                agx: None,
             },
             glass: Glass {
                 condensation: 0.,
@@ -239,6 +288,7 @@ impl PostSettings {
         s.bloom.strength = 0.;
         s.lens = Lens::default();
         s.color.filmic = false;
+        s.color.agx = None;
         s
     }
     pub fn bodycam() -> Self {

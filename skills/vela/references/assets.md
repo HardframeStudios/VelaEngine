@@ -7,12 +7,12 @@ Formats (match `.vela` bake profile to app + GPU):
 - `.ktx2` → native GPU container (`ktx2`, `zstd` optional): `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; target-native blocks, top-left `rd`, identity `rgba`, no transcoding/color conversion (`crates/vela-texture/src/container.rs`).
 - `.png/.hdr/.gltf/.glb` are bake inputs, not runtime reads; glTF textures bake into profiles. `.obj` is both a bake input and runtime-decodable: `obj` feature exposes `vela::obj::decode_groups(&bytes)?` / `decode(&bytes)?` (`src/obj.rs`).
 
-Static Blender scenes (Blender 5, `blender` on PATH or `VELA_BLENDER`):
+Static glTF scenes with cameras and lights (`scene` feature on `vela-bake`, `asset-scene` on `vela-engine`):
 ```sh
-cargo run --release -p vela-bake --features blend-shaders,texture-buckets -- scene.blend /tmp/scene.vela
+cargo run --release -p vela-bake --features scene,texture-buckets -- scene.glb /tmp/scene.vela
 cargo run --release --example baked --features asset-scene,texture-buckets,showcase,profile-bc -- /tmp/scene.vela /tmp/preview.png
 ```
-`blend` uses an isolated background export with auto-execution disabled. Use trusted files. Evaluated geometry, active UVs, packed images and Principled metallic/roughness materials go through glTF. `blend-shaders` also uses Cycles to bake direct color ramps on UV-less mesh props into a shared 2048² albedo atlas. Other procedural inputs fall back to reachable maps or socket defaults, not Cycles shading; transmission, arbitrary node groups and world textures are not reproduced. V4 (`asset-scene`) adds a count and ordered `Component` records after node names. `instantiate` restores perspective cameras (active first), sun, points, spots, area lights (wide spot approximation retaining dimensions), and constant world as hemisphere. Enable `clustered-lights` to draw local lights. No Blender runtime dependency.
+`scene` imports perspective cameras and `KHR_lights_punctual` directional/point/spot lights straight from `.gltf`/`.glb` in pure Rust (zero external tools). V4 (`asset-scene`) stores ordered `Component` records after node names: perspective cameras, sun, points, spots, area lights (`AREA` → `RectAreaLight`), hemisphere world, and scene color management (`VIEW_COLOR` → `asset.color_management()`, apply via `cm.apply(&mut post.settings)`). Enable `clustered-lights` (and `area-lights` for native `RectAreaLight`) to draw local lights.
 
 Bake (`cargo install vela-bake`; `--features profile-astc --force` to switch):
 ```sh
@@ -20,7 +20,7 @@ cargo install vela-bake
 vela-bake model.glb model.vela --environment sky.hdr
 vela-bake model.glb model.mobile.vela --profile astc
 ```
-- Flags: `--environment HDR` (sky cube + SH; omit when none), `--base-color PNG` (replaces the Base slot array with a single layer, clears the secondary Base bucket, and assigns every material's base map layer to 0), `--size 128 --samples 128` (environment bake), `--profile bc|astc|etc2` (baker features `profile-bc|profile-astc|profile-etc2`), `--report FILE.json` (`devtools`), `-o FILE`. Sources `crates/vela-bake/src/main.rs`; Rust API `Bake::open_profile(path,size,samples,profile)` → `.base_map`/`.environment` → `.write(&mut bytes)?` (`crates/vela-bake/src/lib.rs`).
+- Flags: `--environment HDR` (sky cube + SH; omit when none), `--base-color PNG` (replaces the Base slot array with a single layer, clears the secondary Base bucket, and assigns every material's base map layer to 0), `--size 128 --samples 128` (environment bake), `--profile bc|astc|etc2` (baker features `profile-bc|profile-astc|profile-etc2`), `--report FILE.json` (`devtools`), `-o FILE`. Sources `crates/vela-bake/src/main.rs`; Rust API `Bake::open_profile` → `.base_map`/`.environment` → `.write(&mut bytes)?` (`crates/vela-bake/src/lib.rs`).
 - Match bake + app + adapter: default BC → app `profile-bc` (`texture-bc5/bc6h/bc7`); `--profile astc` → app `profile-astc`; `--profile etc2` → app `profile-etc2`. Mobile environments store HDR cubes as `Rgba16Float`; BC uses BC6H. Base/emissive sRGB; normals/ORM linear. Missing UV → (0,0). Keep external glTF files under the model directory.
 
 Load once:
@@ -31,7 +31,7 @@ let asset = vela::asset::Asset::read(&bytes)?;               // asset
 let ids = asset.instantiate(&mut scene)?;                    // shares Geometry Arcs
 scene.update_world();
 if !asset.materials.is_empty() {                             // pbr + advanced-lighting
-    pipe.set_materials(asset.upload_materials(&device, &queue)?)?;
+    pipe.set_materials(asset.upload_materials(&device, &queue)?)?; // or upload_materials_with_extra(&device, &queue, &extra)
 }
 asset.upload_environment(&mut pipe.renderer, &queue)?;        // ibl; false when absent
 ```

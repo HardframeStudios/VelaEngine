@@ -110,6 +110,7 @@ pub fn main() -> Result<()> {
     if scene.iter::<DirectionalLight>().next().is_none()
         && scene.iter::<PointLight>().next().is_none()
         && scene.iter::<SpotLight>().next().is_none()
+        && scene.iter::<RectAreaLight>().next().is_none()
     {
         scene
             .add("key")

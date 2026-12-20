@@ -75,6 +75,17 @@ impl LitRenderer {
         clear: Vec3,
         hdr_on: bool,
     ) {
+        self.encode_main_gpu_cull_into(encoder, Some(target), main_stream, clear, hdr_on);
+    }
+
+    pub fn encode_main_gpu_cull_into(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        main_stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+        hdr_on: bool,
+    ) {
         let has_flat = self.culler.main_clusters.active_clusters > 0;
         let has_dag = self.culler.main_clusters.active_dag_tiles > 0;
         let has_gpu_clusters = has_flat || has_dag;
@@ -214,12 +225,14 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve(encoder, target, main_stream, clear);
-        } else {
+            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+        } else if let Some(target) = target {
             self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
         }
         #[cfg(not(feature = "hdr"))]
-        self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
+        if let Some(target) = target {
+            self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
+        }
         self.culler.finish_stats(encoder);
     }
 

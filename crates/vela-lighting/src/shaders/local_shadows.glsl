@@ -5,13 +5,13 @@
 struct LocalShadowSlot {
     mat4 view_proj;
     vec4 apex_inv_res; // xyz = shadow apex world pos, w = inv_resolution
-    vec4 params;       // x = depth_bias, y = normal_bias_world_per_m, z = near, w = far
+    vec4 params;       // x = depth_bias, y = normal_bias_world_per_m, z = sample_layer, w = far
 };
 
 layout(set = 0, binding = 20) uniform texture2DArray local_shadow_array;
 layout(std140, set = 0, binding = 21) uniform LocalShadows {
     uvec4 counts; // x = active_slots, y = resolution, zw = 0
-    LocalShadowSlot slots[16];
+    LocalShadowSlot slots[32];
 } local_shadows;
 
 uint local_point_shadow_face(vec3 dir) {
@@ -26,7 +26,7 @@ uint local_point_shadow_face(vec3 dir) {
 }
 
 float local_shadow_visibility(uint slot_idx, vec3 world_pos, vec3 normal) {
-    if (slot_idx >= local_shadows.counts.x || slot_idx >= 16u) {
+    if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {
         return 1.0;
     }
     LocalShadowSlot slot = local_shadows.slots[slot_idx];
@@ -57,7 +57,7 @@ float local_shadow_visibility(uint slot_idx, vec3 world_pos, vec3 normal) {
     vec2 uv1 = clamp((base + vec2(u.y, v.x)) * inv_res, lo, hi);
     vec2 uv2 = clamp((base + vec2(u.x, v.y)) * inv_res, lo, hi);
     vec2 uv3 = clamp((base + vec2(u.y, v.y)) * inv_res, lo, hi);
-    float layer = float(slot_idx);
+    float layer = slot.params.z;
     float sum = uw.x * vw.x * texture(sampler2DArrayShadow(local_shadow_array, shadow_sampler), vec4(uv0, layer, ref_z))
               + uw.y * vw.x * texture(sampler2DArrayShadow(local_shadow_array, shadow_sampler), vec4(uv1, layer, ref_z))
               + uw.x * vw.y * texture(sampler2DArrayShadow(local_shadow_array, shadow_sampler), vec4(uv2, layer, ref_z))

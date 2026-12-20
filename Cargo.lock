@@ -2522,11 +2522,13 @@ dependencies = [
  "bytemuck",
  "gltf",
  "image",
+ "serde_json",
  "texture-compressor",
  "urlencoding",
  "vela-devtools",
  "vela-engine",
  "vela-ibl",
+ "vela-texture",
 ]
 
 [[package]]

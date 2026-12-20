@@ -149,11 +149,15 @@ pub fn pipeline(
 }
 
 pub fn image(device: &w::Device, size: w::Extent3d) -> w::TextureView {
+    image_mips(device, size, 1)
+}
+
+pub fn image_mips(device: &w::Device, size: w::Extent3d, mip_level_count: u32) -> w::TextureView {
     device
         .create_texture(&w::TextureDescriptor {
             label: Some("dielectric background"),
             size,
-            mip_level_count: 1,
+            mip_level_count: mip_level_count.max(1),
             sample_count: 1,
             dimension: w::TextureDimension::D2,
             format: w::TextureFormat::Rgba16Float,
@@ -183,6 +187,28 @@ pub fn draw_targets(
     group: &w::BindGroup,
     count: u32,
 ) {
+    draw_targets_timed(
+        encoder,
+        (color, depth, visibility),
+        pipeline,
+        group,
+        count,
+        None,
+    );
+}
+
+pub fn draw_targets_timed(
+    encoder: &mut w::CommandEncoder,
+    (color, depth, visibility): (
+        &w::TextureView,
+        Option<&w::TextureView>,
+        Option<&w::TextureView>,
+    ),
+    pipeline: &w::RenderPipeline,
+    group: &w::BindGroup,
+    count: u32,
+    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+) {
     let attachment = |view| w::RenderPassColorAttachment {
         view,
         depth_slice: None,
@@ -204,6 +230,7 @@ pub fn draw_targets(
             }),
             stencil_ops: None,
         }),
+        timestamp_writes,
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
@@ -252,6 +279,7 @@ impl Renderer {
             sampler: device.create_sampler(&w::SamplerDescriptor {
                 mag_filter: w::FilterMode::Linear,
                 min_filter: w::FilterMode::Linear,
+                mipmap_filter: w::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
             #[cfg(feature = "caustics")]
@@ -296,9 +324,29 @@ impl Renderer {
         input: Inputs<'_>,
         visibility: Option<&w::TextureView>,
     ) {
-        let size = input.color.texture().size();
-        if self.snapshot.texture().size() != size {
-            self.snapshot = image(device, size);
+        self.encode_targets_timed(device, queue, encoder, frame, (input, visibility, None));
+    }
+
+    /// Timed variant accepting optional GPU pass timestamp writes for lens rendering.
+    pub fn encode_targets_timed(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        frame: &Frame,
+        (input, visibility, timestamp_writes): (
+            Inputs<'_>,
+            Option<&w::TextureView>,
+            Option<w::RenderPassTimestampWrites<'_>>,
+        ),
+    ) {
+        let src_tex = input.color.texture();
+        let size = src_tex.size();
+        let mips = src_tex.mip_level_count().max(1);
+        if self.snapshot.texture().size() != size
+            || self.snapshot.texture().mip_level_count() != mips
+        {
+            self.snapshot = image_mips(device, size, mips);
             self.lenses.group = None;
         }
         if self.panorama.as_ref() != input.panorama {
@@ -368,11 +416,25 @@ impl Renderer {
             );
         }
         if !input.lenses.is_empty() {
-            encoder.copy_texture_to_texture(
-                input.color.texture().as_image_copy(),
-                self.snapshot.texture().as_image_copy(),
-                size,
-            );
+            let mut mw = size.width;
+            let mut mh = size.height;
+            for mip in 0..mips {
+                let mut src = src_tex.as_image_copy();
+                let mut dst = self.snapshot.texture().as_image_copy();
+                src.mip_level = mip;
+                dst.mip_level = mip;
+                encoder.copy_texture_to_texture(
+                    src,
+                    dst,
+                    w::Extent3d {
+                        width: mw,
+                        height: mh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                mw = (mw >> 1).max(1);
+                mh = (mh >> 1).max(1);
+            }
             #[cfg(feature = "motion")]
             let surface = if visibility.is_some() {
                 self.motion_surface.get_or_insert_with(|| {
@@ -395,14 +457,13 @@ impl Renderer {
                 visibility.is_none(),
                 "visibility requires the motion feature"
             );
-            draw_targets(
+            draw_targets_timed(
                 encoder,
-                input.color,
-                Some(input.depth),
-                visibility,
+                (input.color, Some(input.depth), visibility),
                 surface,
                 group,
                 input.lenses.len() as u32,
+                timestamp_writes,
             );
         }
     }

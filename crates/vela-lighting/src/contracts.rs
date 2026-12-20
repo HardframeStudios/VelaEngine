@@ -69,6 +69,10 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
         .with_binding(map(8, "base_maps"));
     #[cfg(feature = "buckets")]
     let contract = contract.with_binding(map(9, "base_extra"));
+    #[cfg(feature = "buckets-4")]
+    let contract = contract
+        .with_binding(map(13, "base_b2"))
+        .with_binding(map(17, "base_b3"));
     if shadow {
         contract
     } else {
@@ -77,6 +81,14 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
             .with_binding(map(10, "normal_extra"))
             .with_binding(map(11, "orm_extra"))
             .with_binding(map(12, "emissive_extra"));
+        #[cfg(feature = "buckets-4")]
+        let contract = contract
+            .with_binding(map(14, "normal_b2"))
+            .with_binding(map(15, "orm_b2"))
+            .with_binding(map(16, "emissive_b2"))
+            .with_binding(map(18, "normal_b3"))
+            .with_binding(map(19, "orm_b3"))
+            .with_binding(map(20, "emissive_b3"));
         contract
             .with_binding(map(4, "normal_maps"))
             .with_binding(map(5, "orm_maps"))
@@ -148,7 +160,19 @@ pub fn forward_lit_contract() -> ShaderContract {
     #[cfg(feature = "local-shadows")]
     let contract = contract
         .depth_texture_2d_array(0, 20, "local_shadow_array", StageMask::FRAGMENT)
-        .uniform(0, 21, "local_shadows", StageMask::FRAGMENT, Some(1552));
+        .uniform(0, 21, "local_shadows", StageMask::FRAGMENT, Some(3088));
+    #[cfg(feature = "spot-cookies")]
+    let contract = contract.with_binding(vela_shader::BindingSpec {
+        group: 0,
+        binding: 22,
+        name: "spot_cookie_array".into(),
+        visibility: StageMask::FRAGMENT,
+        kind: vela_shader::BindingKind::Texture {
+            dim: vela_shader::TextureDim::D2Array,
+            sample: vela_shader::SampleKind::Float { filterable: true },
+            multisampled: false,
+        },
+    });
     surface_contract(contract, false)
 }
 
@@ -183,7 +207,7 @@ pub fn occlusion_contract() -> ShaderContract {
 /// Contract for `src/shaders/cluster_cull.glsl` (Stage 2 GPU cluster frustum & Hi-Z culler).
 pub fn cluster_cull_contract() -> ShaderContract {
     ShaderContract::new("cluster_cull")
-        .uniform(0, 0, "params", StageMask::COMPUTE, Some(352))
+        .uniform(0, 0, "params", StageMask::COMPUTE, Some(368))
         .storage_ro(0, 1, "instances", StageMask::COMPUTE, Some(80))
         .storage_ro(0, 2, "cluster_meta", StageMask::COMPUTE, Some(48))
         .storage_ro(0, 3, "jobs", StageMask::COMPUTE, Some(16))
@@ -283,7 +307,7 @@ pub fn shadow_depth_contract() -> ShaderContract {
 /// Contract for `src/shaders/prepass.glsl` (Stage 3 Reverse-Z depth + `Rg32Uint` visibility prepass).
 pub fn prepass_contract() -> ShaderContract {
     let contract = ShaderContract::new("prepass")
-        .uniform(0, 0, "prepass", StageMask::VERTEX_FRAGMENT, Some(96))
+        .uniform(0, 0, "prepass", StageMask::VERTEX_FRAGMENT, Some(112))
         .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
         .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
         .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
@@ -358,7 +382,7 @@ pub fn light_grid_contract() -> ShaderContract {
 
 /// Contract for `src/shaders/god_rays.glsl` (Implementation 4: half-res CSM & local light shafts).
 pub fn god_rays_contract() -> ShaderContract {
-    ShaderContract::new("god_rays")
+    let contract = ShaderContract::new("god_rays")
         .uniform(0, 0, "gr", StageMask::COMPUTE, Some(768))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
         .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
@@ -375,13 +399,17 @@ pub fn god_rays_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256))
-        .compute_entry("god_rays_cs", [8, 8, 1])
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+    #[cfg(feature = "local-shadows")]
+    let contract = contract
+        .depth_texture_2d_array(0, 9, "local_shadow_array", StageMask::COMPUTE)
+        .uniform(0, 10, "local_shadows", StageMask::COMPUTE, Some(3088));
+    contract.compute_entry("god_rays_cs", [8, 8, 1])
 }
 
 /// Contract for `src/shaders/froxel_scatter.glsl` (Implementation 5 Pass 1: 3D froxel scattering).
 pub fn froxel_scatter_contract() -> ShaderContract {
-    ShaderContract::new("froxel_scatter")
+    let contract = ShaderContract::new("froxel_scatter")
         .uniform(0, 0, "fx", StageMask::COMPUTE, Some(976))
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::COMPUTE)
         .depth_texture_2d_array(0, 2, "static_shadow_array", StageMask::COMPUTE)
@@ -400,8 +428,12 @@ pub fn froxel_scatter_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256))
-        .compute_entry("froxel_scatter_cs", [4, 4, 4])
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+    #[cfg(feature = "local-shadows")]
+    let contract = contract
+        .depth_texture_2d_array(0, 5, "local_shadow_array", StageMask::COMPUTE)
+        .uniform(0, 6, "local_shadows", StageMask::COMPUTE, Some(3088));
+    contract.compute_entry("froxel_scatter_cs", [4, 4, 4])
 }
 
 /// Contract for `src/shaders/froxel_integrate.glsl` (Implementation 5 Pass 2: Hillaire slice march).

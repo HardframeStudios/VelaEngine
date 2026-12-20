@@ -21,6 +21,7 @@
 //! }
 //! ```
 
+use std::time::{Duration, Instant};
 use winit::{
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow},
@@ -31,13 +32,22 @@ use winit::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FramePacer {
     /// The window has no visible surface: the compositor reported it occluded, or the
-    /// swapchain had no image to give. Cleared by the next `RedrawRequested`.
+    /// swapchain had no image to give. Cleared when a real redraw succeeds.
     pub hidden: bool,
+    /// When occluded/starved, wake at most once per 16 ms (~60 Hz) via `WaitUntil`
+    /// instead of spinning `request_redraw()` in a tight CPU loop.
+    pub retry_at: Option<Instant>,
 }
 
 impl FramePacer {
+    /// Backoff interval when the swapchain reports `Timeout` or `Occluded`.
+    pub const STARVED_BACKOFF: Duration = Duration::from_millis(16);
+
     pub const fn new() -> Self {
-        Self { hidden: false }
+        Self {
+            hidden: false,
+            retry_at: None,
+        }
     }
 
     /// Frames are drawn from `about_to_wait` as fast as the device presents them.
@@ -51,8 +61,16 @@ impl FramePacer {
     /// Track visibility. Call with every window event, before drawing on `RedrawRequested`.
     pub fn window_event(&mut self, event: &WindowEvent) {
         match event {
-            WindowEvent::Occluded(hidden) => self.hidden = *hidden,
-            WindowEvent::RedrawRequested => self.hidden = false,
+            WindowEvent::Occluded(hidden) => {
+                self.hidden = *hidden;
+                if !*hidden {
+                    self.retry_at = None;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.hidden = false;
+                self.retry_at = None;
+            }
             _ => {}
         }
     }
@@ -60,13 +78,26 @@ impl FramePacer {
     /// Call from `ApplicationHandler::about_to_wait`. Sets the loop's control flow and
     /// returns `true` when the caller should draw a frame now.
     pub fn about_to_wait(&self, events: &ActiveEventLoop, vsync: bool) -> bool {
-        let free = self.free_running(vsync) && !events.exiting();
-        events.set_control_flow(if free {
-            ControlFlow::Poll
-        } else {
-            ControlFlow::Wait
-        });
-        free
+        if events.exiting() {
+            events.set_control_flow(ControlFlow::Wait);
+            return false;
+        }
+        if self.free_running(vsync) {
+            events.set_control_flow(ControlFlow::Poll);
+            return true;
+        }
+        if let Some(deadline) = self.retry_at {
+            if Instant::now() >= deadline {
+                events.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Self::STARVED_BACKOFF,
+                ));
+                return true;
+            }
+            events.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return false;
+        }
+        events.set_control_flow(ControlFlow::Wait);
+        false
     }
 
     /// Call after presenting a frame: asks the display for the next one when it paces the loop.
@@ -76,10 +107,10 @@ impl FramePacer {
         }
     }
 
-    /// Call when the surface returned `Timeout` or `Occluded`: wait for the display
-    /// instead of polling a surface that has nothing to draw into.
-    pub fn starved(&mut self, window: &Window) {
+    /// Call when the surface returned `Timeout` or `Occluded`: sleep for 16 ms via
+    /// `ControlFlow::WaitUntil` instead of calling `request_redraw()` in a tight spin.
+    pub fn starved(&mut self, _window: &Window) {
         self.hidden = true;
-        window.request_redraw();
+        self.retry_at = Some(Instant::now() + Self::STARVED_BACKOFF);
     }
 }

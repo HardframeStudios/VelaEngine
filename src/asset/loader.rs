@@ -28,7 +28,7 @@ impl Default for AssetLoader {
         Self {
             requests: Mutex::new(HashMap::with_capacity(32)),
             resources: Arc::new(ResourceCache::default()),
-            max_file_bytes: 512 << 20,
+            max_file_bytes: 4 << 30,
             #[cfg(feature = "range-streaming")]
             metadata_budget: None,
         }

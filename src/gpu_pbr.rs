@@ -242,6 +242,22 @@ impl PbrBindings {
                 map(11, table.buckets[2].as_ref()),
                 #[cfg(feature = "texture-buckets")]
                 map(12, table.buckets[3].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(13, table.buckets_extra[0].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(14, table.buckets_extra[1].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(15, table.buckets_extra[2].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(16, table.buckets_extra[3].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(17, table.buckets_extra[4].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(18, table.buckets_extra[5].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(19, table.buckets_extra[6].as_ref()),
+                #[cfg(feature = "texture-buckets-4")]
+                map(20, table.buckets_extra[7].as_ref()),
             ],
         })
     }

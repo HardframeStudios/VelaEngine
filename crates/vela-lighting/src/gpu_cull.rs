@@ -530,13 +530,16 @@ impl GpuClusterCuller {
             ),
             |p| (p.clip, p.view, p.proj_info, p.near_ortho),
         );
+        let eye_lod = [cam.eye.x, cam.eye.y, cam.eye.z, cam.lod_scale];
+        let cam_ortho = if cam.is_ortho { 1.0 } else { 0.0 };
         let early_params = ClusterCullParams {
             clip: cam.clip.to_cols_array_2d(),
             hiz_clip: prev_clip.to_cols_array_2d(),
             hiz_view: prev_view.to_cols_array_2d(),
             planes,
+            eye_lod,
             hiz_proj_info: prev_proj,
-            hiz_near_ortho: prev_no,
+            hiz_near_ortho: [prev_no[0], prev_no[1], cam.near, cam_ortho],
             hiz_size,
             state: [
                 jobs.total_clusters,
@@ -576,13 +579,14 @@ impl GpuClusterCuller {
                 hiz_clip: cam.clip.to_cols_array_2d(),
                 hiz_view: cam.view.to_cols_array_2d(),
                 planes,
+                eye_lod,
                 hiz_proj_info: [
                     cam.proj.x_axis.x,
                     cam.proj.y_axis.y,
                     cam.proj.z_axis.z,
                     cam.proj.w_axis.z,
                 ],
-                hiz_near_ortho: [cam.near, if cam.is_ortho { 1.0 } else { 0.0 }, 0.0, 0.0],
+                hiz_near_ortho: [cam.near, cam_ortho, cam.near, cam_ortho],
                 hiz_size,
                 state: [
                     jobs.total_clusters,

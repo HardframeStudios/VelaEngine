@@ -94,6 +94,7 @@ impl ColorManagement {
         match self.view_transform {
             ViewTransform::Agx => {
                 settings.color.filmic = false;
+                settings.color.pbr_neutral = false;
                 settings.color.agx = Some(match self.look {
                     ViewLook::Punchy => AgxLook::Punchy,
                     ViewLook::VeryLowContrast => AgxLook::VeryLowContrast,
@@ -105,12 +106,19 @@ impl ColorManagement {
                     ViewLook::None | ViewLook::BaseContrast | ViewLook::Other => AgxLook::Base,
                 });
             }
-            ViewTransform::Filmic | ViewTransform::KhronosPbrNeutral => {
+            ViewTransform::KhronosPbrNeutral => {
                 settings.color.agx = None;
+                settings.color.filmic = false;
+                settings.color.pbr_neutral = true;
+            }
+            ViewTransform::Filmic => {
+                settings.color.agx = None;
+                settings.color.pbr_neutral = false;
                 settings.color.filmic = true;
             }
             ViewTransform::Standard | ViewTransform::Raw | ViewTransform::Other => {
                 settings.color.agx = None;
+                settings.color.pbr_neutral = false;
                 settings.color.filmic = false;
             }
         }
@@ -207,14 +215,24 @@ impl Component {
                 )?;
             }
             POINT => {
-                scene.insert(id, PointLight::new(color, self.value / (4. * PI), 0.))?;
+                scene.insert(
+                    id,
+                    PointLight::new(color, self.value / (4. * PI), self.aspect),
+                )?;
             }
             SPOT => {
-                scene.insert(id, SpotLight::new(color, self.value / (4. * PI), 0., a, b))?;
+                scene.insert(
+                    id,
+                    SpotLight::new(color, self.value / (4. * PI), self.aspect, a, b),
+                )?;
             }
             AREA => {
                 scene.insert(id, *self)?;
-                scene.insert(id, RectAreaLight::new(color, self.value, a, b))?;
+                let mut rect = RectAreaLight::new(color, self.value, a, b);
+                if self.aspect > 0. {
+                    rect.distance = self.aspect;
+                }
+                scene.insert(id, rect)?;
             }
             WORLD => {
                 scene.insert(id, HemisphereLight::new(color, color, self.value))?;

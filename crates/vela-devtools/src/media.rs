@@ -7,21 +7,72 @@ use serde::Deserialize;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 
 pub const QUEUE: usize = 4;
-pub const MAX_PIXELS: usize = 9 * 1024 * 1024;
+/// Default single-frame pixel cap (36 MP — covers 4K/5K/6K Retina displays).
+/// Frames exceeding the active cap are automatically box-downscaled instead of failing.
+pub const MAX_PIXELS: usize = 36 * 1024 * 1024;
+/// Default tiled comic pixel cap (64 MP). Larger strips automatically box-downscale panels.
+pub const MAX_COMIC_PIXELS: usize = 64 * 1024 * 1024;
 pub type Readback = Box<dyn FnOnce() -> Result<Arc<Frame>> + Send>;
 
-#[derive(Default)]
 pub struct Media {
     pub live: AtomicBool,
     pub active: AtomicBool,
+    pub max_pixels: AtomicUsize,
+    pub comic_max_pixels: AtomicUsize,
     pub request: Mutex<Option<Request>>,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self {
+            live: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            max_pixels: AtomicUsize::new(MAX_PIXELS),
+            comic_max_pixels: AtomicUsize::new(MAX_COMIC_PIXELS),
+            request: Mutex::new(None),
+        }
+    }
+}
+
+/// Safe integer box-downscale by factor `scale >= 2` (respects `#![forbid(unsafe_code)]`).
+pub fn downscale_rgb_box(rgb: &[u8], width: u32, height: u32, scale: u32) -> (u32, u32, Vec<u8>) {
+    if scale <= 1 {
+        return (width, height, rgb.to_vec());
+    }
+    let s = scale as usize;
+    let sw = width as usize;
+    let sh = height as usize;
+    let dw = (sw / s).max(1);
+    let dh = (sh / s).max(1);
+    let area = (s * s) as u32;
+    let half = area / 2;
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        for x in 0..dw {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for ky in 0..s {
+                let row = ((y * s + ky).min(sh - 1)) * sw * 3;
+                for kx in 0..s {
+                    let o = row + ((x * s + kx).min(sw - 1)) * 3;
+                    r += u32::from(rgb[o]);
+                    g += u32::from(rgb[o + 1]);
+                    b += u32::from(rgb[o + 2]);
+                }
+            }
+            let d = (y * dw + x) * 3;
+            out[d] = ((r + half) / area) as u8;
+            out[d + 1] = ((g + half) / area) as u8;
+            out[d + 2] = ((b + half) / area) as u8;
+        }
+    }
+    (dw as u32, dh as u32, out)
 }
 pub struct Request {
     pub sender: Option<mpsc::SyncSender<Readback>>,
@@ -166,20 +217,29 @@ impl Hub {
             .image
             .as_ref()
             .context("host did not capture pixels")?;
-        let width = image
-            .width
+        let rows = frames.div_ceil(columns) as u32;
+        let limit = self.media.comic_max_pixels.load(Ordering::Relaxed).max(1) as u64;
+        let mut scale = 1u32;
+        loop {
+            let pw = (image.width / scale).max(1);
+            let ph = (image.height / scale).max(1);
+            let total = u64::from(pw)
+                .saturating_mul(columns as u64)
+                .saturating_mul(u64::from(ph))
+                .saturating_mul(u64::from(rows));
+            if total <= limit || scale >= 16 {
+                break;
+            }
+            scale += 1;
+        }
+        let panel_w = (image.width / scale).max(1);
+        let panel_h = (image.height / scale).max(1);
+        let width = panel_w
             .checked_mul(columns as u32)
             .context("comic width overflow")?;
-        let height = image
-            .height
-            .checked_mul(frames.div_ceil(columns) as u32)
-            .context("comic height overflow")?;
-        ensure!(
-            u64::from(width) * u64::from(height) <= 32 * 1024 * 1024,
-            "comic exceeds 32 megapixels; use fewer panels"
-        );
+        let height = panel_h.checked_mul(rows).context("comic height overflow")?;
         let stride = width as usize * 3;
-        let tile = image.width as usize * 3;
+        let tile = panel_w as usize * 3;
         let mut rgb = vec![0; stride * height as usize];
         for i in 0..frames {
             let frame = if i == 0 { first.clone() } else { panel(i)? };
@@ -191,10 +251,18 @@ impl Hub {
                 (src.width, src.height) == (image.width, image.height),
                 "frame size changed during capture"
             );
-            let start = i / columns * stride * image.height as usize + i % columns * tile;
+            let scaled;
+            let pixels: &[u8] = if scale > 1 {
+                let (_, _, buf) = downscale_rgb_box(&src.rgb, src.width, src.height, scale);
+                scaled = buf;
+                &scaled
+            } else {
+                &src.rgb
+            };
+            let start = i / columns * stride * panel_h as usize + i % columns * tile;
             for (dst, row) in rgb[start..]
                 .chunks_mut(stride)
-                .zip(src.rgb.chunks_exact(tile))
+                .zip(pixels.chunks_exact(tile))
             {
                 dst[..tile].copy_from_slice(row);
             }

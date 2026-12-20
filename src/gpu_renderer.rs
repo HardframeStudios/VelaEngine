@@ -212,6 +212,9 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let map = depth_texture(device, shadow_size, shadow_size);
+        #[cfg(feature = "lighting")]
+        let sampler = vela_lighting::reverse_z_shadow_sampler(device);
+        #[cfg(not(feature = "lighting"))]
         let sampler = device.create_sampler(&w::SamplerDescriptor {
             label: Some("vela shadows"),
             compare: Some(w::CompareFunction::GreaterEqual),

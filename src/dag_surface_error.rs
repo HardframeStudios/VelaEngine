@@ -1,7 +1,7 @@
 //! Group-local geometric error in object space. A plane residual is an RMS
 //! estimate, not the distance to the finite triangles left after simplification.
 
-use super::closest_point_on_triangle;
+use super::{BATCH, TriangleBatch, closest_distances2, closest_point_on_triangle};
 use glam::Vec3;
 
 #[derive(Clone, Copy)]
@@ -166,7 +166,28 @@ impl SurfaceGrid {
         let stride = dims[0] as usize;
         let mut scan = |u: i32, v: i32, best: &mut f32| {
             let cell = v as usize * stride + u as usize;
-            for &face in &self.faces[self.off[cell] as usize..self.off[cell + 1] as usize] {
+            let list = &self.faces[self.off[cell] as usize..self.off[cell + 1] as usize];
+            if list.len() >= 4 {
+                let mut batch = TriangleBatch::default();
+                for chunk in list.chunks(BATCH) {
+                    for (lane, &face) in chunk.iter().enumerate() {
+                        batch.set(lane, faces[face as usize]);
+                    }
+                    let near = closest_distances2(p, &batch);
+                    for (lane, &face) in chunk.iter().enumerate() {
+                        let d = near.d2[lane];
+                        if d < *best {
+                            *best = d;
+                            *witness = face;
+                            if d <= charged {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            for &face in list {
                 let [a, b, c] = faces[face as usize];
                 let (q, _) = closest_point_on_triangle(p, a, b, c);
                 let d = p.distance_squared(q);
@@ -319,14 +340,31 @@ impl SurfaceScratch {
         let node = self.nodes[idx];
         if node.right == 0 {
             let faces = &self.faces[node.start..node.start + node.count];
-            for (face, &[a, b, c]) in (node.start as u32..).zip(faces) {
-                let (q, _) = closest_point_on_triangle(p, a, b, c);
-                let d = p.distance_squared(q);
-                if d < best {
-                    best = d;
-                    *witness = face;
-                    if best <= charged {
-                        break;
+            if faces.len() >= 4 {
+                let mut batch = TriangleBatch::default();
+                for (lane, &tri) in faces.iter().enumerate() {
+                    batch.set(lane, tri);
+                }
+                let near = closest_distances2(p, &batch);
+                for (lane, &d) in near.d2.iter().enumerate().take(faces.len()) {
+                    if d < best {
+                        best = d;
+                        *witness = node.start as u32 + lane as u32;
+                        if best <= charged {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (face, &[a, b, c]) in (node.start as u32..).zip(faces) {
+                    let (q, _) = closest_point_on_triangle(p, a, b, c);
+                    let d = p.distance_squared(q);
+                    if d < best {
+                        best = d;
+                        *witness = face;
+                        if best <= charged {
+                            break;
+                        }
                     }
                 }
             }

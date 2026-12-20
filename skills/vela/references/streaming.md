@@ -12,7 +12,7 @@ Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-as
 ## Setup & Frame Loop
 
 ```rust
-// Default ResourceBudget: { geometry_bytes: 128<<20, texture_bytes: 256<<20, upload_bytes_per_frame: 8<<20 }
+// Default ResourceBudget: { geometry_bytes: 128<<20, texture_bytes: 256<<20, upload_bytes_per_frame: 8<<20 } (or ResourceBudget::high_vram() = 512 MiB textures); AssetLoader default max_file_bytes = 4 GiB
 let loader = AssetLoader { metadata_budget: Some(256 << 20), ..Default::default() }; // range-streaming
 let handle = loader.request("world.vela")?; // poll handle.get() (or handle.wait() for tools)
 // Once Some(Ok(asset)): asset.instantiate(&mut scene)?; scene.update_world();
@@ -27,7 +27,7 @@ let stats = manager.update(&mut gpu.pool)?; // writes queue, sets Budgeted pool 
 drop(gpu);
 if !ready { queue.submit([]); return Ok(()); }
 if manager.generation != last_gen {
-    if !asset.materials.is_empty() { pipe.set_materials(manager.materials(asset)?)?; }
+    if !asset.materials.is_empty() { pipe.set_materials(manager.materials(asset)?)?; } // or manager.materials_with_extra(asset, &extra)?
     if let Some(img) = &asset.images[Slot::Environment as usize]
         && let Some(tex) = manager.texture(img) && let Some(sh) = &asset.diffuse {
         vela::asset::upload::install_environment(&mut pipe.renderer, &queue, tex, sh);

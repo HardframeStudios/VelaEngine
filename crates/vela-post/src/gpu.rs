@@ -22,9 +22,9 @@ pub struct PostInputs<'a> {
 pub struct PostProcessor {
     #[cfg(feature = "dynamic-resolution")]
     pub resolution: crate::ResolutionController,
-    /// Optional one-shot timestamp pair for the final display pass.
-    #[cfg(feature = "dynamic-resolution")]
-    pub composite_query: Option<(w::QuerySet, u32)>,
+    /// Optional GPU timestamp pair spanning the entire post-processing chain
+    /// (first pass begin through final composite end).
+    pub post_query: Option<(w::QuerySet, u32)>,
     pub settings: PostSettings,
     pub pipelines: Pipelines,
     pub targets: Option<Targets>,
@@ -40,8 +40,7 @@ impl PostProcessor {
             settings,
             #[cfg(feature = "dynamic-resolution")]
             resolution: Default::default(),
-            #[cfg(feature = "dynamic-resolution")]
-            composite_query: None,
+            post_query: None,
             pipelines: Pipelines::new(device, format),
             targets: None,
             previous: None,
@@ -297,8 +296,7 @@ impl PostProcessor {
                 &self.pipelines,
                 encoder,
                 inputs.target,
-                #[cfg(feature = "dynamic-resolution")]
-                self.composite_query.take(),
+                self.post_query.take(),
             );
         }
         self.previous = Some(frame);
@@ -452,7 +450,11 @@ impl FrameUniform {
             film: [
                 l.grain,
                 c.gamma.clamp(0.1, 10.).recip(),
-                f32::from(c.filmic),
+                if c.pbr_neutral {
+                    2.
+                } else {
+                    f32::from(c.filmic)
+                },
                 c.peak_white.clamp(1., 100.),
             ],
             grade: c.rows(),

@@ -138,6 +138,7 @@ pub struct SceneLightingExtractor {
     pub last_removals: u64,
     pub last_origin_generation: u64,
     pub last_static_count: usize,
+    pub last_static_digest: u64,
     pub initialized: bool,
     pub movable_rows: Vec<u32>,
     /// Per-cascade bitsets of non-static casters drawn into that static page.
@@ -287,12 +288,10 @@ impl SceneLightingExtractor {
             && let Some(meshes) = meshes
             && meshes.ids.len() == self.row_caster_meta.len()
         {
-            let moved: Option<&[u32]> = if !graph_changed {
-                Some(&[])
-            } else if scene.graph.epoch == self.last_graph_epoch.wrapping_add(1) {
-                Some(&scene.graph.last_synced)
+            let moved: Option<[&[u32]; 4]> = if !graph_changed {
+                Some([&[]; 4])
             } else {
-                None
+                scene.graph.moved_since(self.last_graph_epoch)
             };
             let edited = if !mesh_changed {
                 Some((&[][..], &[][..]))
@@ -300,7 +299,7 @@ impl SceneLightingExtractor {
                 meshes.changed_since(self.last_mesh_epoch)
             };
 
-            if let (Some(moved_slots), Some((r0, r1))) = (moved, edited) {
+            if let (Some(moved_slices), Some((r0, r1))) = (moved, edited) {
                 let mut static_mutated = if let Some(t) = table
                     && t.incremental_move_sync
                     && t.is_current(scene)
@@ -310,15 +309,17 @@ impl SceneLightingExtractor {
                     t.moved_static_caster
                 } else {
                     let mut hit = false;
-                    for &slot in moved_slots {
-                        let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
-                        if row != VACANT
-                            && let Some(mesh) = meshes.values.get(row as usize)
-                            && mesh.static_caster
-                            && !mesh.deformable()
-                        {
-                            hit = true;
-                            break;
+                    'moved: for slots in moved_slices {
+                        for &slot in slots {
+                            let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
+                            if row != VACANT
+                                && let Some(mesh) = meshes.values.get(row as usize)
+                                && mesh.static_caster
+                                && !mesh.deformable()
+                            {
+                                hit = true;
+                                break 'moved;
+                            }
                         }
                     }
                     hit
@@ -366,30 +367,55 @@ impl SceneLightingExtractor {
         }
 
         // Full scan fallback: first frame, scene swap, removals, row count change, or overflowed logs.
+        // Digest all static casters so multi-camera `update_world()` calls or material edits
+        // never spuriously invalidate cached static CSM/local shadows.
         let mut static_count = 0usize;
-        let mut mutated = self.initialized
-            && (scene_changed || removals_changed || origin_changed || mesh_changed);
-        self.drop_settled_shadows();
+        let mut static_digest = 0xCBF2_9CE4_8422_2325u64;
+        let mut mix = |v: u64| {
+            static_digest ^= v;
+            static_digest = static_digest.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+        let had_settled = self.settled_pages.iter().any(|p| p.iter().any(|&w| w != 0));
         self.movable_rows.clear();
         self.row_caster_meta.clear();
         if let Some(meshes) = meshes {
             self.row_caster_meta.reserve(meshes.values.len());
             for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-                self.row_caster_meta.push(RowCasterMeta::from_mesh(mesh));
-                if mesh.static_caster && !mesh.deformable() {
+                let meta = RowCasterMeta::from_mesh(mesh);
+                self.row_caster_meta.push(meta);
+                if meta.static_caster {
                     static_count += 1;
-                    if !mutated
-                        && let Some(node) = scene.graph.nodes.get(id.index())
-                        && node.epoch > self.last_graph_epoch
-                    {
-                        mutated = true;
+                    mix((u64::from(id.generation) << 32) | u64::from(id.slot));
+                    mix(meta.geometry_key as u64);
+                    #[cfg(feature = "advanced-lighting")]
+                    mix(meta.material_id.map_or(u64::MAX, u64::from));
+                    mix(u64::from(meta.cast_shadows));
+                    let vis = scene.graph.inherited.get(id.index()).copied().unwrap_or(0);
+                    mix(u64::from(vis));
+                    if let Some(world) = scene.slot_world(id) {
+                        for col in [
+                            world.matrix3.x_axis.to_array(),
+                            world.matrix3.y_axis.to_array(),
+                            world.matrix3.z_axis.to_array(),
+                            world.translation.to_array(),
+                        ] {
+                            for f in col {
+                                mix(u64::from(f.to_bits()));
+                            }
+                        }
                     }
-                } else if mesh.cast_shadows {
+                } else if meta.cast_shadows {
                     self.movable_rows.push(row as u32);
                 }
             }
         }
-        if mutated || (self.initialized && static_count != self.last_static_count) {
+        let digest_changed = self.initialized
+            && (static_count != self.last_static_count || static_digest != self.last_static_digest);
+        let mutated = self.initialized && (scene_changed || origin_changed || digest_changed);
+        if mutated || (had_settled && (scene_changed || removals_changed || origin_changed)) {
+            self.drop_settled_shadows();
+        }
+        if mutated {
             self.static_revision = self.static_revision.wrapping_add(1);
         }
         if origin_changed {
@@ -402,6 +428,7 @@ impl SceneLightingExtractor {
         self.last_removals = scene.graph.removals;
         self.last_origin_generation = scene.origin_generation;
         self.last_static_count = static_count;
+        self.last_static_digest = static_digest;
         self.initialized = true;
         self.static_revision
     }
@@ -491,7 +518,12 @@ impl SceneLightingExtractor {
         static_rev: u64,
         table: &InstanceTable,
     ) {
-        if !settings.stage_enabled(STAGE_CSM) {
+        let sun_active = sun.radiance.max_element() > 1e-6;
+        let sun_debug = matches!(
+            settings.debug_view,
+            vela_lighting::DebugView::Cascades | vela_lighting::DebugView::CacheStatus
+        );
+        if !settings.stage_enabled(STAGE_CSM) || (!sun_active && !sun_debug) {
             self.drop_settled_shadows();
             self.cascades = None;
             self.movable_cascade_mask = 0;
@@ -589,6 +621,7 @@ impl SceneLightingExtractor {
             clustered: settings.clustered_shadows,
         });
         let min_far_texels = settings.csm.min_far_caster_texels;
+        let shadow_layers = settings.csm.shadow_layers;
 
         // A single recentered near cascade must not walk every static row
         // of the other (often much larger) layers.
@@ -663,7 +696,10 @@ impl SceneLightingExtractor {
                         {
                             return;
                         }
-                        movables.push_caster(table.kind_of(row), table, row, caster_lods[c]);
+                        let kind = table.kind_of(row);
+                        if (kind.layers & shadow_layers) != 0 {
+                            movables.push_caster(kind, table, row, caster_lods[c]);
+                        }
                     });
                 };
                 if capacity >= 2048
@@ -709,12 +745,10 @@ impl SceneLightingExtractor {
                         {
                             continue;
                         }
-                        self.movable_lists[c].push_caster(
-                            table.kind_of(row),
-                            table,
-                            row,
-                            caster_lods[c],
-                        );
+                        let kind = table.kind_of(row);
+                        if (kind.layers & shadow_layers) != 0 {
+                            self.movable_lists[c].push_caster(kind, table, row, caster_lods[c]);
+                        }
                     }
                 }
             }
@@ -792,7 +826,11 @@ impl SceneLightingExtractor {
                             .get(c)
                             .and_then(|page| page.get(row >> 6))
                             .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    if already || !kind.cast_shadows || (caching_active && baked != static_pass) {
+                    if already
+                        || !kind.cast_shadows
+                        || (kind.layers & shadow_layers) == 0
+                        || (caching_active && baked != static_pass)
+                    {
                         return;
                     }
                     if !caching_active {

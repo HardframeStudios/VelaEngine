@@ -685,32 +685,41 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 albedo = clamp(surface_color(i, n, rough, cam_dist, base * (1.0 - metal)), vec3(0.0), vec3(1.0));
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
 
-    vec2 csm = vec2(1.0, 0.0);
-    if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
-        csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
-    }
-    float sun_vis = csm.x;
-
     vec2 screen_uv = i.pixel * frame.viewport.zw;
-    if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
-        // Full-resolution contact visibility maps one-to-one to framebuffer
-        // pixels. Do not filter across neighboring silhouettes.
-        float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
-        sun_vis = min(sun_vis, contact);
-    }
-
-    sun_vis *= sun_transmission(i.p);
-    // Orthogonal Stage 3 direct split: sun + clustered local lights.
-    BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
-    if (i.base.w == FOLIAGE) {
-        sun_brdf.diffuse += transmitted_sun(albedo, n, v);
-    }
-    vec3 sunlight = frame.radiance.rgb * sun_vis;
+    bool has_sun = max(frame.radiance.r, max(frame.radiance.g, frame.radiance.b)) > 1e-6;
+    bool sun_debug = frame.flags.z == DEBUG_CASCADES
+        || frame.flags.z == DEBUG_CACHE_STATUS
+        || frame.flags.z == DEBUG_CONTACT_SHADOWS;
+    vec2 csm = vec2(1.0, 0.0);
+    float sun_vis = 1.0;
+    vec3 direct_diff = vec3(0.0);
+    vec3 direct_spec = vec3(0.0);
+    if (has_sun || sun_debug) {
+        if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
+            csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
+        }
+        sun_vis = csm.x;
+        if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
+            // Full-resolution contact visibility maps one-to-one to framebuffer
+            // pixels. Do not filter across neighboring silhouettes.
+            float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
+            sun_vis = min(sun_vis, contact);
+        }
+        if (has_sun) {
+            sun_vis *= sun_transmission(i.p);
+            // Orthogonal Stage 3 direct split: sun + clustered local lights.
+            BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
+            if (i.base.w == FOLIAGE) {
+                sun_brdf.diffuse += transmitted_sun(albedo, n, v);
+            }
+            vec3 sunlight = frame.radiance.rgb * sun_vis;
 #ifdef VELA_COLORED_SHADOWS
-    sunlight *= lens_shadow(i.p);
+            sunlight *= lens_shadow(i.p);
 #endif
-    vec3 direct_diff = sun_brdf.diffuse * sunlight;
-    vec3 direct_spec = sun_brdf.specular * sunlight;
+            direct_diff = sun_brdf.diffuse * sunlight;
+            direct_spec = sun_brdf.specular * sunlight;
+        }
+    }
 
     uint cell_light_count = eval_clustered_local_lights(
         i.pixel, view_depth, energy, f0, rough, i.p, n, v, direct_diff, direct_spec
@@ -856,7 +865,8 @@ void main() {
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);
-    Factors m = read_maps(surface.n, v_p);
+    vec3 map_v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
+    Factors m = read_maps(surface.n, v_p, map_v);
 #ifndef VELA_BLEND
     if (m.blend) { discard; }
 #else

@@ -632,10 +632,24 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
         },
         required_limits: w::Limits {
             max_buffer_size: offered.max_buffer_size,
-            #[cfg(all(feature = "texture-buckets", feature = "advanced-lighting"))]
-            max_sampled_textures_per_shader_stage: 17
-                + u32::from(cfg!(feature = "ibl"))
-                + u32::from(cfg!(feature = "local-shadows")),
+            max_texture_dimension_2d: offered.max_texture_dimension_2d.min(16384),
+            max_texture_array_layers: offered.max_texture_array_layers.min(2048),
+            max_sampled_textures_per_shader_stage: {
+                let want = if cfg!(all(
+                    feature = "texture-buckets",
+                    feature = "advanced-lighting"
+                )) {
+                    17 + u32::from(cfg!(feature = "ibl"))
+                        + u32::from(cfg!(feature = "local-shadows"))
+                        + u32::from(cfg!(feature = "spot-cookies"))
+                        + 8 * u32::from(cfg!(feature = "texture-buckets-4"))
+                } else {
+                    w::Limits::default().max_sampled_textures_per_shader_stage
+                };
+                offered
+                    .max_sampled_textures_per_shader_stage
+                    .min(want.max(32))
+            },
             max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size,
             ..w::Limits::default()
         },

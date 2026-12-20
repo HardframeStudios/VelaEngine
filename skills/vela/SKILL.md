@@ -3,7 +3,7 @@ name: vela
 description: "VelaEngine (vela-engine, lib vela) and vela-bake — Scene/App/winit/wgpu, LightingPipeline (PBR, CSM, RectAreaLight, local shadows, IBL, fog, optics, TAA/AgX post), GpuSkin/animation, SpatialWorld physics, Liquid/water/particles, audio, UI kit, GLSL 450 ShaderContract, DevTools MCP."
 ---
 
-`vela-engine` (0.1.5) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).
+`vela-engine` (0.1.6) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).
 Re-exports: `use vela::{glam, bytemuck, wgpu, winit, font8x8, devtools::json};` · check: `cargo tree -e features -i vela-engine`.
 Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RGB (`0xRRGGBB` sRGB→lin), tangent normals `+dP/dv` (`vela-bake` auto-flips glTF G).
 
@@ -11,7 +11,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RG
 
 - `App::step` updates state/transforms only (no window/GPU/render). `#[cfg(feature = "...")]` in your binary checks *your* crate.
 - Built-in GPU shaders read `Vertex { position, normal }` + `uvs` only (`with_colors`/`with_tangents` ignored); no per-mesh custom shader in `LightingPipeline` (use GLSL `#version 450` + `ShaderContract` in `render_captured_with_effects`).
-- `.vanim` drops UVs & uses glTF DFS node order → `.with_uvs()` **before** `GpuSkin::new`; max `65_536` bones; all 4 `Influence.joints < bones` even when weight `0`.
+- `.vanim` V3 preserves quantized `TEXCOORD_0` UVs (auto-attached by `Geometry::try_from(prim)?`) & auto-prunes `>4` influences; emits `asset.meshes` in glTF DFS node order; attach custom `.with_uvs()` **before** `GpuSkin::new`; max `65_536` bones; all 4 `Influence.joints < bones` even when weight `0`.
 - `prelude::Sphere` = `CloudSphere` (not `physics::Sphere`); `Capsule` is Y-only; `separation` returns `depth < 0` when separated; `SpatialWorld.dynamic` is O(N); `rebuild()` reorders `colliders`; `Dynamics` has no rotation/body-body; `Liquid` has no world bounds.
 - `world_matrix`/`is_visible` need `scene.update_world()`; input is `Actions<A>` (no `Input`); `SpotLight` angle = half-angle rad; `Camera::perspective` = vertical deg.
 - Keep `devtools` on; verify via MCP/offscreen captures & `DebugView`; pass exact `references/*.md` paths to read-only subagents.

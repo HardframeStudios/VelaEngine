@@ -80,14 +80,31 @@ vec3 behind(vec3 p,vec3 d,float rough){
     vec3 c=textureLod(sampler2D(scene_tex,linear_sampler),uv,0.0).rgb;
 #ifdef VELA_ROUGH_TRANSMISSION
     if(rough>0.0){
-        // Equal-area golden-angle samples on the projected transmission cone.
-        vec2 offset=vec2(rough*rough*0.037,0.0);
-        for(int i=1;i<=12;++i){
-            offset=mat2(-0.73737,0.67549,-0.67549,-0.73737)*offset;
-            vec2 tap=clamp(uv+offset*sqrt(float(i))*vec2(frame.config.x/frame.config.y,1.0),0.0,1.0);
-            c+=textureLod(sampler2D(scene_tex,linear_sampler),tap,0.0).rgb;
+        float radius=rough*rough*0.037;
+        if(frame.energy.w>0.5){
+            // Shared HDR blur-mip pyramid: 5-tap prefiltered cone instead of 13 full-res taps.
+            float cone_px=radius/max(frame.config.y,1e-6);
+            float lod=clamp(log2(max(cone_px,1.0)),0.0,frame.energy.w);
+            float sample_lod=max(lod-1.0,0.0);
+            vec2 aspect=vec2(frame.config.x/frame.config.y,1.0);
+            vec2 off=vec2(radius*0.65,0.0);
+            c=textureLod(sampler2D(scene_tex,linear_sampler),uv,lod).rgb;
+            for(int i=1;i<=4;++i){
+                off=mat2(-0.73737,0.67549,-0.67549,-0.73737)*off;
+                vec2 tap=clamp(uv+off*aspect,0.0,1.0);
+                c+=textureLod(sampler2D(scene_tex,linear_sampler),tap,sample_lod).rgb;
+            }
+            c*=0.2;
+        } else {
+            // Single-mip fallback: equal-area golden-angle samples on the transmission cone.
+            vec2 offset=vec2(radius,0.0);
+            for(int i=1;i<=12;++i){
+                offset=mat2(-0.73737,0.67549,-0.67549,-0.73737)*offset;
+                vec2 tap=clamp(uv+offset*sqrt(float(i))*vec2(frame.config.x/frame.config.y,1.0),0.0,1.0);
+                c+=textureLod(sampler2D(scene_tex,linear_sampler),tap,0.0).rgb;
+            }
+            c/=13.0;
         }
-        c/=13.0;
     }
 #endif
     if(blend==1.0){return c;}

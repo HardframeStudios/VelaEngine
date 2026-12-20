@@ -145,6 +145,8 @@ pub struct SpotLight {
     pub target: Option<Vec3>,
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
+    /// Optional 0-based layer in the spotlight cookie 2D texture array (`spot-cookies` feature).
+    pub cookie_map: Option<u32>,
 }
 impl Default for SpotLight {
     fn default() -> Self {
@@ -162,7 +164,12 @@ impl SpotLight {
             decay: 2.0,
             target: None,
             cast_shadow: false,
+            cookie_map: None,
         }
+    }
+    pub fn with_cookie_map(mut self, layer: u32) -> Self {
+        self.cookie_map = Some(layer);
+        self
     }
     pub fn with_target(mut self, target: Vec3) -> Self {
         self.target = Some(target);
@@ -248,10 +255,21 @@ impl RectAreaLight {
         let area = (self.width.max(1e-3) * self.height.max(1e-3)).max(1e-6);
         self.color * (self.intensity.max(0.0) / (std::f32::consts::PI * area))
     }
-    /// Effective bounding sphere radius around the emitter center.
+    /// Effective bounding sphere radius around the emitter center in unscaled local units.
+    ///
+    /// Note: under the `area-lights` feature, `decay` controls only the auto-derived range
+    /// cutoff when `distance == 0.0` (and the non-`area-lights` spotlight fallback); analytic
+    /// solid-angle integration always exhibits physical inverse-square far-field falloff.
     #[inline]
     pub fn effective_radius(&self) -> f32 {
-        let half_diag = 0.5 * (self.width * self.width + self.height * self.height).sqrt();
+        self.effective_radius_scaled(1.0, 1.0)
+    }
+    /// Effective bounding sphere radius around the emitter center under node world scale `(scale_x, scale_y)`.
+    #[inline]
+    pub fn effective_radius_scaled(&self, scale_x: f32, scale_y: f32) -> f32 {
+        let w = self.width.max(1e-3) * scale_x.max(1e-4);
+        let h = self.height.max(1e-3) * scale_y.max(1e-4);
+        let half_diag = 0.5 * (w * w + h * h).sqrt();
         if self.distance > 0.0 {
             (self.distance + half_diag).max(half_diag + 0.05)
         } else {

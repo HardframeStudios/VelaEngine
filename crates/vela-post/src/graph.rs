@@ -614,14 +614,25 @@ impl Plan {
         p: &Pipelines,
         encoder: &mut w::CommandEncoder,
         target: &w::TextureView,
-        #[cfg(feature = "dynamic-resolution")] query: Option<(w::QuerySet, u32)>,
+        query: Option<(w::QuerySet, u32)>,
     ) {
-        for step in &self.steps {
+        let last = self.steps.len().saturating_sub(1);
+        for (idx, step) in self.steps.iter().enumerate() {
+            let is_first = idx == 0;
+            let is_last = idx == last;
             match step {
                 Step::Meter { group, output } => {
+                    let ts = query
+                        .as_ref()
+                        .filter(|_| is_first || is_last)
+                        .map(|(set, base)| w::ComputePassTimestampWrites {
+                            query_set: set,
+                            beginning_of_pass_write_index: is_first.then_some(*base),
+                            end_of_pass_write_index: is_last.then_some(*base + 1),
+                        });
                     let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                         label: Some("auto exposure + sun visibility"),
-                        ..Default::default()
+                        timestamp_writes: ts,
                     });
                     pass.set_pipeline(&p.meter);
                     pass.set_bind_group(0, group, &[]);
@@ -639,7 +650,8 @@ impl Plan {
                     let load = if *add {
                         w::LoadOp::Load
                     } else {
-                        w::LoadOp::Clear(w::Color::TRANSPARENT)
+                        // SAFETY: Fullscreen triangle overwrites 100% of pixels in every non-additive pass.
+                        w::LoadOp::DontCare(unsafe { w::LoadOpDontCare::enabled() })
                     };
                     let attachment = |view| w::RenderPassColorAttachment {
                         view,
@@ -655,16 +667,17 @@ impl Plan {
                         #[cfg(all(feature = "taa", feature = "motion-vectors"))]
                         velocity.as_ref().map(attachment),
                     ];
+                    let ts = query
+                        .as_ref()
+                        .filter(|_| is_first || is_last)
+                        .map(|(set, base)| w::RenderPassTimestampWrites {
+                            query_set: set,
+                            beginning_of_pass_write_index: is_first.then_some(*base),
+                            end_of_pass_write_index: is_last.then_some(*base + 1),
+                        });
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("post fullscreen"),
-                        #[cfg(feature = "dynamic-resolution")]
-                        timestamp_writes: query.as_ref().filter(|_| view.is_none()).map(
-                            |(set, base)| w::RenderPassTimestampWrites {
-                                query_set: set,
-                                beginning_of_pass_write_index: Some(*base),
-                                end_of_pass_write_index: Some(*base + 1),
-                            },
-                        ),
+                        timestamp_writes: ts,
                         color_attachments: &attachments
                             [..1 + usize::from(attachments.get(1).is_some_and(Option::is_some))],
                         ..Default::default()

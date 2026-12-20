@@ -35,6 +35,9 @@ formats! {
     "r16", Features::TEXTURE_FORMAT_16BIT_NORM => { R16_UNORM: T::R16Unorm },
     "rgba16f", Features::empty() => { R16G16B16A16_SFLOAT: T::Rgba16Float },
     "rgb9e5", Features::empty() => { E5B9G9R9_UFLOAT_PACK32: T::Rgb9e5Ufloat },
+    "bc1", Features::TEXTURE_COMPRESSION_BC => {
+        BC1_RGBA_UNORM_BLOCK: T::Bc1RgbaUnorm, BC1_RGBA_SRGB_BLOCK: T::Bc1RgbaUnormSrgb,
+    },
     "bc4", Features::TEXTURE_COMPRESSION_BC => { BC4_UNORM_BLOCK: T::Bc4RUnorm },
     "bc5", Features::TEXTURE_COMPRESSION_BC => { BC5_UNORM_BLOCK: T::Bc5RgUnorm },
     "bc6h", Features::TEXTURE_COMPRESSION_BC => {

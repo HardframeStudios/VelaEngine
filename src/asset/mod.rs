@@ -23,6 +23,12 @@ pub mod read;
 pub mod residency;
 #[cfg(feature = "textures")]
 pub mod upload;
+#[cfg(feature = "pbr")]
+pub use upload::ExtraLayer;
+#[cfg(feature = "textures")]
+pub use upload::MaterialUploadOptions;
+#[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
+pub use upload::OwnedExtraLayer;
 #[cfg(feature = "visibility-streaming")]
 pub mod visibility;
 
@@ -30,6 +36,9 @@ pub const MAGIC: [u8; 4] = *b"VELA";
 pub const VERSION: u32 = 1;
 /// V3 packs the profile above the low eight slot bits; legacy files imply BC.
 pub const PROFILE_VERSION: u32 = 3;
+/// V5 allows optional per-mesh serialized Stage 3/4 [`crate::dag::ClusterDag`] payloads
+/// (bit 3 of [`MeshHeader::attributes`]) alongside V4 scene components.
+pub const DAG_VERSION: u32 = 5;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Profile {
@@ -39,11 +48,80 @@ pub enum Profile {
     Etc2,
 }
 
+/// Optional codec override packed in bits `16..23` of [`ImageHeader::slot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ImageCodec {
+    /// Default 16 B/block profile codec (BC7/BC5/BC6H/ASTC/ETC2/RGBA16F).
+    #[default]
+    Default = 0,
+    /// 8 B/block BC1 RGBA (4 bpp for opaque sRGB Base / Emissive layers).
+    Bc1 = 1,
+    /// 8 B/block BC4 R (4 bpp single-channel linear data).
+    Bc4 = 2,
+}
+
 /// V2 adds a second independent resolution array per material semantic.
 /// Slots 5..9 correspond to slots 0..4. Bit 29 selects that array in a map ID.
 pub const BUCKET_VERSION: u32 = 2;
 pub const BUCKET: u32 = 1 << 29;
-pub const IMAGE_SLOTS: usize = if cfg!(feature = "texture-buckets") {
+pub const BUCKET_LIMIT: u32 = 1 << 28;
+/// Bucket flag per tier (`0..4`): tier 0 = `0`, tier 1 = `BUCKET` (`1<<29`),
+/// tier 2 = `1<<28`, tier 3 = `3<<28` (backwards-compatible with 2-bucket files).
+pub const BUCKET_FLAGS: [u32; 4] = [0, 1 << 29, 1 << 28, 3 << 28];
+pub const BUCKET_MASK: u32 = if cfg!(feature = "texture-buckets-4") {
+    3 << 28
+} else {
+    BUCKET
+};
+
+#[inline]
+pub fn bucket_tier(id: u32) -> usize {
+    #[cfg(feature = "texture-buckets-4")]
+    {
+        match (id >> 28) & 3 {
+            0 => 0,
+            2 => 1,
+            1 => 2,
+            _ => 3,
+        }
+    }
+    #[cfg(all(feature = "texture-buckets", not(feature = "texture-buckets-4")))]
+    {
+        usize::from(id & BUCKET != 0)
+    }
+    #[cfg(not(feature = "texture-buckets"))]
+    {
+        let _ = id;
+        0
+    }
+}
+
+#[inline]
+pub fn slot_bindings(base_slot: usize) -> impl IntoIterator<Item = usize> + Copy {
+    #[cfg(feature = "texture-buckets-4")]
+    {
+        [base_slot, base_slot + 5, base_slot + 10, base_slot + 15]
+    }
+    #[cfg(all(feature = "texture-buckets", not(feature = "texture-buckets-4")))]
+    {
+        [base_slot, base_slot + 5]
+    }
+    #[cfg(not(feature = "texture-buckets"))]
+    {
+        [base_slot]
+    }
+}
+
+#[inline]
+pub fn encode_binding_layer(binding: usize, layer_index: u32) -> u32 {
+    let tier = (binding / 5).min(3);
+    layer_index | BUCKET_FLAGS[tier]
+}
+
+pub const IMAGE_SLOTS: usize = if cfg!(feature = "texture-buckets-4") {
+    19
+} else if cfg!(feature = "texture-buckets") {
     9
 } else {
     5
@@ -51,6 +129,8 @@ pub const IMAGE_SLOTS: usize = if cfg!(feature = "texture-buckets") {
 pub const UV: u32 = 1;
 pub const COLOR: u32 = 2;
 pub const TANGENT: u32 = 4;
+/// Serialized Stage 3/4 [`crate::dag::ClusterDag`] immediately follows the flat meshlet streams.
+pub const DAG: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetError {
@@ -91,6 +171,71 @@ pub struct MeshHeader {
     pub triangles: u32,
     pub center: [f32; 3],
     pub half: [f32; 3],
+}
+
+/// POD header for an offline-baked [`crate::dag::ClusterDag`] chunk (VELA V5).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DagHeader {
+    pub origin: [f32; 3],
+    pub exp: i32,
+    pub max_child_error: f32,
+    pub max_lod: u32,
+    pub leaf_clusters: u32,
+    pub leaf_triangles: u32,
+    pub clusters: u32,
+    pub groups: u32,
+    pub vert_words: u32,
+    pub local_tris: u32,
+}
+
+impl DagHeader {
+    pub fn payload_bytes(self) -> Option<u64> {
+        let c = u64::from(self.clusters).checked_mul(size_of::<DagClusterRecord>() as u64)?;
+        let g = u64::from(self.groups).checked_mul(size_of::<DagGroupRecord>() as u64)?;
+        let v = u64::from(self.vert_words).checked_mul(4)?;
+        let t = u64::from(self.local_tris).checked_mul(4)?;
+        c.checked_add(g)?.checked_add(v)?.checked_add(t)
+    }
+}
+
+/// POD wire record for [`crate::dag::DagCluster`] (68 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DagClusterRecord {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub half: [f32; 3],
+    pub sphere_center: [f32; 3],
+    pub sphere_radius: f32,
+    pub cone: u32,
+    pub storage_group: u32,
+    pub generating_group: u32,
+    pub lod_level: u16,
+    pub tri_count: u16,
+    pub vert_count: u16,
+    pub quantized: u16,
+    pub vert_word_offset: u32,
+    pub vert_word_count: u32,
+    pub tri_offset: u32,
+}
+
+/// POD wire record for [`crate::dag::DagGroup`] (112 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DagGroupRecord {
+    pub sphere_center: [f32; 3],
+    pub sphere_radius: f32,
+    pub error: f32,
+    pub lod_level: u16,
+    pub cluster_count: u16,
+    pub first_cluster: u32,
+    pub vert_word_offset: u32,
+    pub vert_word_count: u32,
+    pub tri_offset: u32,
+    pub tri_count: u32,
+    pub parents: [u32; 16],
+    pub parent_count: u32,
 }
 
 #[repr(C)]
@@ -162,7 +307,13 @@ impl Slot {
         Self::Environment,
     ];
     pub fn semantic(index: usize) -> Option<Self> {
-        (index < IMAGE_SLOTS).then(|| Self::ALL[index % 5])
+        if index < 5 {
+            Some(Self::ALL[index])
+        } else if index < IMAGE_SLOTS && index % 5 < 4 {
+            Some(Self::ALL[index % 5])
+        } else {
+            None
+        }
     }
 }
 #[repr(C)]
@@ -178,17 +329,30 @@ impl ImageHeader {
         (self.slot & 255) as usize
     }
     pub fn profile(self) -> Option<Profile> {
-        match self.slot >> 8 {
+        match (self.slot >> 8) & 0xFF {
             0 => Some(Profile::Bc),
             1 => Some(Profile::Astc),
             2 => Some(Profile::Etc2),
             _ => None,
         }
     }
-    /// Mobile profiles store HDR cubes as RGBA16F; all material codecs are 16 B per 4×4 block.
+    pub fn codec(self) -> Option<ImageCodec> {
+        if self.slot >> 24 != 0 {
+            return None;
+        }
+        match (self.slot >> 16) & 0xFF {
+            0 => Some(ImageCodec::Default),
+            1 => Some(ImageCodec::Bc1),
+            2 => Some(ImageCodec::Bc4),
+            _ => None,
+        }
+    }
+    /// Block side and byte size: 8 B/px RGBA16F mobile cubes, 8 B/block BC1/BC4, else 16 B/block.
     pub fn block(self) -> (u32, usize) {
         if self.binding() == Slot::Environment as usize && self.profile() != Some(Profile::Bc) {
             (1, 8)
+        } else if matches!(self.codec(), Some(ImageCodec::Bc1 | ImageCodec::Bc4)) {
+            (4, 8)
         } else {
             (4, 16)
         }
@@ -227,8 +391,23 @@ pub struct AssetData<N, I> {
     pub diffuse: Option<[[f32; 4]; 9]>,
 }
 impl<N: AsRef<str>, I> AssetData<N, I> {
+    /// Instantiate baked asset nodes into `scene` with `static_caster = true` so
+    /// baked environment geometry participates in CSM and local shadow caching.
     /// Each call shares immutable geometry, including baked culling streams.
     pub fn instantiate(&self, scene: &mut Scene) -> Result<Vec<Object>, SceneError> {
+        self.instantiate_with_static(scene, true)
+    }
+
+    /// Instantiate baked asset nodes with `static_caster = false` for movable props.
+    pub fn instantiate_dynamic(&self, scene: &mut Scene) -> Result<Vec<Object>, SceneError> {
+        self.instantiate_with_static(scene, false)
+    }
+
+    fn instantiate_with_static(
+        &self,
+        scene: &mut Scene,
+        static_caster: bool,
+    ) -> Result<Vec<Object>, SceneError> {
         scene.reserve(self.nodes.len());
         let mut objects = Vec::with_capacity(self.nodes.len());
         for (n, name) in &self.nodes {
@@ -256,6 +435,8 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                     },
                 )
                 .with_double_sided(s.double_sided != 0);
+                let mut mesh = mesh;
+                mesh.static_caster = static_caster;
                 #[cfg(feature = "textures")]
                 let mesh = Mesh {
                     base_map: s.maps[0].checked_sub(1),
@@ -284,4 +465,103 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
             .iter()
             .find_map(components::Component::color_management)
     }
+
+    /// Compute exact geometry pool capacities needed to upload every mesh in this
+    /// asset without frame-1 power-of-two buffer reallocations.
+    #[cfg(feature = "gpu")]
+    pub fn pool_reserve_hint(&self) -> crate::gpu::PoolReserve {
+        let mut hint = crate::gpu::PoolReserve::default();
+        for g in &self.geometries {
+            hint.vertices += g.vertices().len() as u64;
+            hint.indices += g.indices().len() as u64;
+            if let Some(c) = g.clusters() {
+                hint.clusters += c.len() as u64;
+                hint.cluster_verts += c.local_verts.len() as u64;
+                hint.cluster_tris += c.local_tris.len() as u64;
+                if let Some(dag) = &c.dag {
+                    hint.clusters += dag.clusters.len() as u64;
+                    hint.cluster_verts += dag.vert_words.len() as u64;
+                    hint.cluster_tris += dag.local_tris.len() as u64;
+                }
+            }
+        }
+        hint
+    }
+
+    /// Instantiate baked nodes while automatically attaching discrete LOD carrier
+    /// nodes named `<base>_LOD1`/`<base>_LOD2`... or `LOD1/<base>`/`LOD2/<base>`...
+    /// onto their base [`Mesh`] via [`Mesh::add_level`] instead of spawning duplicate
+    /// scene nodes. `lod_errors` gives the object-space geometric error per LOD rank
+    /// (`lod_errors[0]` for LOD1, `lod_errors[1]` for LOD2, etc.; falls back to
+    /// `0.02 * 2^(rank-1) * base_radius` if shorter).
+    pub fn instantiate_with_lods(
+        &self,
+        scene: &mut Scene,
+        lod_errors: &[f32],
+    ) -> Result<Vec<Object>, SceneError> {
+        let objects = self.instantiate(scene)?;
+        let mut by_name: std::collections::HashMap<&str, Object> =
+            std::collections::HashMap::with_capacity(self.nodes.len());
+        for ((n, name), &obj) in self.nodes.iter().zip(&objects) {
+            if n.geometry != 0 {
+                by_name.insert(name.as_ref(), obj);
+            }
+        }
+        let mut to_remove = Vec::new();
+        for ((n, name), &obj) in self.nodes.iter().zip(&objects) {
+            if n.geometry == 0 {
+                continue;
+            }
+            let Some((base_name, rank)) = parse_lod_carrier_name(name.as_ref()) else {
+                continue;
+            };
+            let Some(&base_obj) = by_name.get(base_name) else {
+                continue;
+            };
+            if base_obj == obj {
+                continue;
+            }
+            let geom = self.geometries[(n.geometry - 1) as usize].clone();
+            if let Some(base_mesh) = scene.get_mut::<Mesh>(base_obj) {
+                let err = lod_errors
+                    .get(rank.saturating_sub(1))
+                    .copied()
+                    .filter(|e| e.is_finite() && *e > 0.0)
+                    .unwrap_or_else(|| {
+                        let r = base_mesh.radius.max(0.1);
+                        0.02 * r * (1u32 << (rank.saturating_sub(1).min(12))) as f32
+                    });
+                if base_mesh.add_level(geom, err).is_ok() {
+                    to_remove.push(obj);
+                }
+            }
+        }
+        for obj in to_remove {
+            let _ = scene.remove(obj);
+        }
+        Ok(objects)
+    }
+}
+
+fn parse_lod_carrier_name(name: &str) -> Option<(&str, usize)> {
+    if let Some(rest) = name
+        .strip_prefix("LOD")
+        .or_else(|| name.strip_prefix("lod"))
+        && let Some((digits, base)) = rest.split_once('/')
+        && let Ok(rank) = digits.parse::<usize>()
+        && rank >= 1
+        && !base.is_empty()
+    {
+        return Some((base, rank));
+    }
+    for sep in ["_LOD", "_lod", ".LOD", ".lod"] {
+        if let Some((base, digits)) = name.rsplit_once(sep)
+            && !base.is_empty()
+            && let Ok(rank) = digits.parse::<usize>()
+            && rank >= 1
+        {
+            return Some((base, rank));
+        }
+    }
+    None
 }

@@ -90,9 +90,27 @@ impl Inspector {
         dt: Duration,
         capture: impl FnOnce(&App, &Probe) -> Result<Frame, E>,
     ) -> Result<bool, E> {
+        self.update_with_commands(
+            app,
+            dt,
+            |_, name, _| Err(Error::msg(format!("unhandled custom command: {name}"))),
+            capture,
+        )
+    }
+
+    /// Like [`Self::update`], also dispatching application-registered [`Command::Custom`]
+    /// requests on the host thread before stepping/capturing.
+    pub fn update_with_commands<E: std::fmt::Display>(
+        &mut self,
+        app: &mut App,
+        dt: Duration,
+        mut on_command: impl FnMut(&mut App, &str, Value) -> Reply,
+        capture: impl FnOnce(&App, &Probe) -> Result<Frame, E>,
+    ) -> Result<bool, E> {
         let mut advance = !self.paused;
         let mut edited = false;
         let mut reply = None;
+        let mut custom_response: Option<Value> = None;
         if let Some(request) = self.recorder.pending() {
             match request.command {
                 Command::Control(action) => {
@@ -108,6 +126,16 @@ impl Inspector {
                     advance = false;
                     edited = true;
                 }
+                Command::Custom { name, args } => match on_command(app, &name, args) {
+                    Ok(value) => {
+                        custom_response = Some(value);
+                        edited = true;
+                    }
+                    Err(err) => {
+                        let _ = request.reply.send(Err(err));
+                        return Ok(false);
+                    }
+                },
             }
             reply = Some(request.reply);
         }
@@ -181,9 +209,12 @@ impl Inspector {
         }
         self.previous = (!self.paused).then_some(start);
         if let Some(tx) = reply {
-            let _ = tx.send(Ok(json!({
-                "paused":self.paused, "capture":self.recorder.sequence, "frame":app.world.time.frame()
-            })));
+            let payload = custom_response.unwrap_or_else(|| {
+                json!({
+                    "paused":self.paused, "capture":self.recorder.sequence, "frame":app.world.time.frame()
+                })
+            });
+            let _ = tx.send(Ok(payload));
         }
         Ok(published)
     }

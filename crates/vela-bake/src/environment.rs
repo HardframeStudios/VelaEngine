@@ -14,12 +14,24 @@ pub fn compress(
 ) -> Result<TextureData> {
     compress_profile(vela::asset::Profile::Bc, pixels, extent, size, samples)
 }
+
 pub fn compress_profile(
     profile: vela::asset::Profile,
     pixels: &[[f32; 3]],
     extent: [u32; 2],
     size: u32,
     samples: u32,
+) -> Result<TextureData> {
+    compress_with_effort(profile, pixels, extent, size, samples, Effort::Fast)
+}
+
+pub fn compress_with_effort(
+    profile: vela::asset::Profile,
+    pixels: &[[f32; 3]],
+    extent: [u32; 2],
+    size: u32,
+    samples: u32,
+    effort: Effort,
 ) -> Result<TextureData> {
     ensure!(size >= 4, "BC6H cube sides must be at least four texels");
     let probe = Probe::bake(pixels, extent, size, samples)
@@ -35,9 +47,10 @@ pub fn compress_profile(
             header,
             diffuse: Some(probe.diffuse),
             bytes: bytemuck::cast_slice(&probe.texels).to_vec(),
+            upscale_waste_bytes: 0,
         });
     }
-    let settings = Settings::new(Format::Bc6hUf16, Effort::Fast);
+    let settings = Settings::new(Format::Bc6hUf16, effort);
     let mut bytes = vec![0; crate::chain_size(header)?];
     let mut src = probe.texels.as_slice();
     let mut dst = bytes.as_mut_slice();
@@ -57,5 +70,6 @@ pub fn compress_profile(
         header,
         diffuse: Some(probe.diffuse),
         bytes,
+        upscale_waste_bytes: 0,
     })
 }

@@ -1053,3 +1053,61 @@ fn display_transform_runs_after_linear_bloom_and_agx_looks_match_reference() -> 
     );
     Ok(())
 }
+
+#[cfg(all(feature = "post", feature = "hdr"))]
+#[test]
+fn pbr_neutral_tonemapper_and_bodycam_black_floor() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let out = support::target(&device, format, [64, 64]);
+    let view = out.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.exposure = 1.;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("cam")
+        .at(0., 0., 2.)
+        .with(Camera::perspective(55., 0.1, 20.))
+        .id();
+    scene.update_world();
+
+    // Khronos PBR Neutral: 0.5 linear subtracts 0.04 Fresnel toe -> 0.46 linear = 181 sRGB; high red desaturates.
+    let mut settings = PostSettings::linear();
+    settings.color = vela::post::ColorGrade::default().with_pbr_neutral();
+    settings.bloom.strength = 0.0;
+    pipe.enable_post(settings);
+
+    scene.background = Vec3::splat(0.5);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let mid = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert!(
+        mid[0].abs_diff(181) <= 2 && mid[0].abs_diff(mid[1]) <= 1,
+        "PBR Neutral 0.5 midtone (0.46 linear) should be 181 sRGB, got {mid:?}"
+    );
+
+    scene.background = Vec3::new(10.0, 0.2, 0.2);
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let hi = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert!(
+        hi[0] > 240 && hi[1] > 180,
+        "PBR Neutral bright red highlight should desaturate cleanly, got {hi:?}"
+    );
+
+    // Bodycam preset must preserve a positive black floor on zero radiance.
+    let mut bc = PostSettings::bodycam();
+    bc.temporal.feedback = 0.0;
+    bc.bloom.strength = 0.0;
+    pipe.enable_post(bc);
+    scene.background = Vec3::ZERO;
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let floor = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert!(
+        floor[0] > 0 && floor[2] >= floor[0],
+        "bodycam black floor should be > 0 (cool shadow lift), got {floor:?}"
+    );
+    Ok(())
+}

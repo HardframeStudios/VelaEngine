@@ -618,9 +618,9 @@ pub use renderer::*;
 #[path = "gpu_pool.rs"]
 pub mod pool;
 pub use pool::{
-    GeometryPool, GpuClusterMeta, GpuScene, InstanceBuffer, OPTIONAL_FEATURES, RangeFreeList,
-    SharedGpuScene, Slot, device_descriptor, instance_descriptor, instance_flags, lock_scene,
-    request_device,
+    GeometryPool, GpuClusterMeta, GpuScene, InstanceBuffer, OPTIONAL_FEATURES, PoolReserve,
+    RangeFreeList, SharedGpuScene, Slot, device_descriptor, instance_descriptor, instance_flags,
+    lock_scene, request_device,
 };
 
 #[path = "gpu_cloud.rs"]

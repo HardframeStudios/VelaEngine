@@ -117,8 +117,13 @@ impl LitRenderer {
                 | STAGE_CONTACT_SHADOWS
                 | crate::STAGE_VOLUMETRICS);
         }
+        let sun_active = inputs.sun.radiance.max_element() > 1e-6;
+        let sun_debug = matches!(
+            s.debug_view,
+            crate::DebugView::Cascades | crate::DebugView::CacheStatus
+        );
         #[cfg(feature = "csm")]
-        if inputs.cascades.is_none() {
+        if inputs.cascades.is_none() || (!sun_active && !sun_debug) {
             mask &= !STAGE_CSM;
         }
         #[cfg(feature = "shadow-cache")]
@@ -132,7 +137,7 @@ impl LitRenderer {
             mask &= !STAGE_BENT_NORMAL;
         }
         #[cfg(feature = "contact-shadows")]
-        if !s.contact.enabled {
+        if !s.contact.enabled || (!sun_active && s.debug_view != crate::DebugView::ContactShadows) {
             mask &= !STAGE_CONTACT_SHADOWS;
         }
         #[cfg(feature = "clustered-lights")]
@@ -165,13 +170,14 @@ impl LitRenderer {
         let sun_dir = inputs.sun.direction.try_normalize().unwrap_or(Vec3::Y);
         let w = inputs.width.max(1) as f32;
         let h = inputs.height.max(1) as f32;
-        // Preserve the projection-kind test (w > 0) while passing the
-        // display-grid texture footprint without enlarging the frame ABI.
-        let scale = inputs.texture_gradient_scale.clamp(0.125, 1.0);
+        // Preserve the projection-kind test (w > 0) while passing separate X/Y
+        // display-grid texture footprint scales without enlarging the frame ABI.
+        let scale_x = inputs.texture_gradient_scale[0].clamp(0.125, 1.0);
+        let scale_y = inputs.texture_gradient_scale[1].clamp(0.125, 1.0);
         let parallel_vec = if cam.orthographic {
-            (-cam.forward).extend(scale).to_array()
+            (-cam.forward).extend(scale_x).to_array()
         } else {
-            [0., 0., 0., -scale]
+            [0., 0., 0., -scale_x]
         };
 
         let lit = LitFrameUniform {
@@ -184,7 +190,7 @@ impl LitRenderer {
             mip_blur: s
                 .hdr
                 .mip_blur
-                .filter(|_| self.vis_resolve.mips.is_some())
+                .filter(|_| self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output)
                 .map_or([0., 0., 0., 1.], crate::MipBlur::parameters),
             #[cfg(feature = "transmission-shadows")]
             shadows: self.optical_shadows,
@@ -233,7 +239,7 @@ impl LitRenderer {
             ground: inputs.sun.ground.extend(1.25).to_array(),
             shadow_tuning: [0.0, 0.0, inv_fx, self.shadow_targets.size.max(1) as f32],
             viewport: [w, h, 1.0 / w, 1.0 / h],
-            z_params: [1.0, 1.0, 4.0, 0.0],
+            z_params: [1.0, 1.0, 4.0, scale_y],
             grid_dims: [0, 0, 1, 5],
             flags: [
                 mask,
@@ -309,7 +315,7 @@ impl LitRenderer {
         {
             let dims = s.light_grid.grid_dims(inputs.width, inputs.height);
             let zp = s.light_grid.z_params_for_camera(cam.near, cam.far);
-            lit.z_params = [zp.x, zp.y, zp.z, 0.0];
+            lit.z_params = [zp.x, zp.y, zp.z, scale_y];
             lit.grid_dims = [
                 dims[0],
                 dims[1],
@@ -367,6 +373,7 @@ impl LitRenderer {
                 clip: clip.to_cols_array_2d(),
                 eye: cam.eye.extend(s.debug_view.as_u32() as f32).to_array(),
                 parallel: parallel_vec,
+                grad_scale: [scale_x, scale_y, 0.0, 0.0],
             };
             queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));
             let edge_aa = u32::from(self.vis_resolve.edge_aa);

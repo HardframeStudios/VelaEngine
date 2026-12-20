@@ -55,6 +55,7 @@ impl SoftwareVolumetricScratch {
                     spot_cos_outer: cos_outer,
                     spot_inv_cos_diff: inv_diff,
                     cast_shadow: false,
+                    cookie_map: None,
                 };
                 self.lights
                     .push((Vec3::new(x, y, z), Vec3::new(dx, dy, dz), light));

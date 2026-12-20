@@ -31,6 +31,8 @@ pub struct PbrMaterial {
     pub occlusion_strength: f32,
     pub opacity: f32,
     pub alpha: AlphaMode,
+    /// Parallax occlusion mapping depth scale in UV height units (`0.0` = disabled; height stored in `orm.a`).
+    pub parallax_scale: f32,
 }
 
 impl Default for PbrMaterial {
@@ -44,7 +46,15 @@ impl Default for PbrMaterial {
             occlusion_strength: 1.,
             opacity: 1.,
             alpha: AlphaMode::Opaque,
+            parallax_scale: 0.,
         }
+    }
+}
+
+impl PbrMaterial {
+    pub fn with_parallax_scale(mut self, scale: f32) -> Self {
+        self.parallax_scale = scale.clamp(0., 0.25);
+        self
     }
 }
 
@@ -58,6 +68,9 @@ pub struct MaterialTable {
     pub emissive: Option<Texture>,
     #[cfg(feature = "buckets")]
     pub buckets: [Option<Texture>; 4],
+    /// Additional resolution buckets 2 (`0..4`) and 3 (`4..8`) under `buckets-4`.
+    #[cfg(feature = "buckets-4")]
+    pub buckets_extra: [Option<Texture>; 8],
     pub entries: Vec<PbrMaterial>,
 }
 
@@ -70,8 +83,23 @@ impl MaterialTable {
             emissive: None,
             #[cfg(feature = "buckets")]
             buckets: [const { None }; 4],
+            #[cfg(feature = "buckets-4")]
+            buckets_extra: [const { None }; 8],
             entries: entries.into(),
         }
+    }
+
+    /// Configure the shared material sampler (e.g. anisotropy clamp or wrap mode).
+    pub fn set_sampler(&mut self, device: &wgpu::Device, config: crate::SamplerConfig) {
+        self.base.set_sampler(device, config);
+    }
+
+    /// Set the hardware anisotropy clamp (1..=16) on the shared material sampler.
+    pub fn set_anisotropy(&mut self, device: &wgpu::Device, anisotropy: u16) {
+        self.set_sampler(
+            device,
+            crate::SamplerConfig::default().with_anisotropy(anisotropy),
+        );
     }
 
     pub fn validate(&self) -> Result<(), TextureError> {
@@ -82,6 +110,14 @@ impl MaterialTable {
             (&self.buckets[1], 2),
             #[cfg(feature = "buckets")]
             (&self.buckets[2], 3),
+            #[cfg(feature = "buckets-4")]
+            (&self.buckets_extra[1], 2),
+            #[cfg(feature = "buckets-4")]
+            (&self.buckets_extra[2], 3),
+            #[cfg(feature = "buckets-4")]
+            (&self.buckets_extra[5], 2),
+            #[cfg(feature = "buckets-4")]
+            (&self.buckets_extra[6], 3),
         ] {
             let Some(map) = map else { continue };
             let format = map.texture.format();
@@ -105,7 +141,19 @@ impl MaterialTable {
                 self.orm.as_ref(),
                 self.emissive.as_ref(),
             ];
-            #[cfg(feature = "buckets")]
+            #[cfg(feature = "buckets-4")]
+            let (map, index) = {
+                let bcode = (i >> 28) & 3;
+                let idx = i & !(3 << 28);
+                let tex = match bcode {
+                    0 => primary[slot],
+                    2 => self.buckets[slot].as_ref(),
+                    1 => self.buckets_extra[slot].as_ref(),
+                    _ => self.buckets_extra[4 + slot].as_ref(),
+                };
+                (tex, idx)
+            };
+            #[cfg(all(feature = "buckets", not(feature = "buckets-4")))]
             let (map, index) = if i & (1 << 29) != 0 {
                 (self.buckets[slot].as_ref(), i ^ (1 << 29))
             } else {
@@ -117,7 +165,7 @@ impl MaterialTable {
             if slot == 0 && index >> TILE_SHIFT != 0 {
                 let shift = index >> TILE_SHIFT;
                 let tile = index & 0x00ff_ffff;
-                let valid = shift < 24
+                let valid = shift < (if cfg!(feature = "buckets-4") { 16 } else { 24 })
                     && tile < 0x00ff_ffff
                     && map.is_some_and(|m| {
                         let size = m.texture.size();
@@ -144,7 +192,18 @@ impl MaterialTable {
             entry.normal_scale.to_bits(),
             entry.occlusion_strength.clamp(0., 1.).to_bits(),
             entry.opacity.clamp(0., 1.).to_bits(),
-            cutoff.to_bits(),
+            {
+                #[cfg(feature = "parallax")]
+                {
+                    let c = (cutoff.clamp(0., 1.) * 65535. + 0.5) as u32;
+                    let p = ((entry.parallax_scale.clamp(0., 0.25) * 4.0) * 65535. + 0.5) as u32;
+                    (p << 16) | c
+                }
+                #[cfg(not(feature = "parallax"))]
+                {
+                    cutoff.to_bits()
+                }
+            },
         ]
     }
 }
@@ -222,6 +281,80 @@ pub fn pack_orm(
         .zip(&metallic[start..])
     {
         *out = [a, r, m, 255];
+    }
+    Ok(())
+}
+
+/// Pack four linear planes (`AO`, `Roughness`, `Metallic`, `Height`) into upload-ready
+/// RGBA8 for native parallax occlusion mapping (`orm.a`) without temporary storage.
+pub fn pack_ormh(
+    dst: &mut [[u8; 4]],
+    ao: &[u8],
+    roughness: &[u8],
+    metallic: &[u8],
+    height: &[u8],
+) -> Result<(), TextureError> {
+    if [ao.len(), roughness.len(), metallic.len(), height.len()]
+        .into_iter()
+        .any(|n| n != dst.len())
+    {
+        return Err(TextureError::InvalidSize);
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    ))]
+    let start = {
+        const BLOCK: usize = 16;
+        let (blocks, _) = dst.as_chunks_mut::<BLOCK>();
+        for ((((out, a), r), m), h) in blocks
+            .iter_mut()
+            .zip(ao.as_chunks::<BLOCK>().0)
+            .zip(roughness.as_chunks::<BLOCK>().0)
+            .zip(metallic.as_chunks::<BLOCK>().0)
+            .zip(height.as_chunks::<BLOCK>().0)
+        {
+            // SAFETY: NEON is enabled. Loads read 16 bytes per plane and two
+            // unaligned stores write disjoint 32-byte halves of `out`.
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use core::arch::aarch64::*;
+                let a = vld1q_u8(a.as_ptr());
+                let r = vld1q_u8(r.as_ptr());
+                let m = vld1q_u8(m.as_ptr());
+                let h = vld1q_u8(h.as_ptr());
+                let am = vzipq_u8(a, m);
+                let rh = vzipq_u8(r, h);
+                let dst = out.as_mut_ptr().cast::<u8>();
+                vst1q_u8_x2(dst, vzipq_u8(am.0, rh.0));
+                vst1q_u8_x2(dst.add(32), vzipq_u8(am.1, rh.1));
+            }
+            // SAFETY: SSE2 is enabled. Each input chunk is 16 readable bytes;
+            // each 8-pixel output pair holds two disjoint unaligned 16-byte stores.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use core::arch::x86_64::*;
+                let a = _mm_loadu_si128(a.as_ptr().cast());
+                let r = _mm_loadu_si128(r.as_ptr().cast());
+                let m = _mm_loadu_si128(m.as_ptr().cast());
+                let h = _mm_loadu_si128(h.as_ptr().cast());
+                let ar = [_mm_unpacklo_epi8(a, r), _mm_unpackhi_epi8(a, r)];
+                let mh = [_mm_unpacklo_epi8(m, h), _mm_unpackhi_epi8(m, h)];
+                for ((pair, ar), mh) in out.as_chunks_mut::<8>().0.iter_mut().zip(ar).zip(mh) {
+                    _mm_storeu_si128(pair.as_mut_ptr().cast(), _mm_unpacklo_epi16(ar, mh));
+                    _mm_storeu_si128(pair.as_mut_ptr().add(4).cast(), _mm_unpackhi_epi16(ar, mh));
+                }
+            }
+        }
+        blocks.len() * BLOCK
+    };
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    let start = 0;
+    for i in start..dst.len() {
+        dst[i] = [ao[i], roughness[i], metallic[i], height[i]];
     }
     Ok(())
 }

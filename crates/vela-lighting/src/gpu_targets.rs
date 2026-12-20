@@ -85,6 +85,43 @@ impl ShadowTargets {
 }
 
 /// Screen-sized targets for depth and visibility prepass, HDR color, GTAO, and Contact Shadows.
+/// Read-only snapshot of active [`ScreenTargets`] views and both generation
+/// counters (`generation` for depth/vis/surface, `hdr_generation` for `hdr_view`
+/// and `hdr_pyramid_view`). Key custom effect bind groups on the matching counter.
+#[derive(Clone, Copy)]
+pub struct ScreenViews<'a> {
+    pub depth_view: &'a w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub vis_view: &'a w::TextureView,
+    #[cfg(feature = "materials")]
+    pub surface_view: &'a w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub hdr_view: &'a w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub hdr_pyramid_view: &'a w::TextureView,
+    #[cfg(feature = "hdr")]
+    pub hdr_mip_count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    #[cfg(feature = "hdr")]
+    pub hdr_generation: u64,
+}
+
+/// Hardware PCF comparison sampler matching Vela's reverse-Z depth convention
+/// (`near = 1.0`, `far = 0.0`, `Clear(0.0)`, `CompareFunction::GreaterEqual`).
+pub fn reverse_z_shadow_sampler(device: &w::Device) -> w::Sampler {
+    device.create_sampler(&w::SamplerDescriptor {
+        label: Some("vela-lighting shadow cmp"),
+        compare: Some(w::CompareFunction::GreaterEqual),
+        min_filter: w::FilterMode::Linear,
+        mag_filter: w::FilterMode::Linear,
+        #[cfg(feature = "ibl")]
+        mipmap_filter: w::MipmapFilterMode::Linear,
+        ..Default::default()
+    })
+}
+
 pub struct ScreenTargets {
     pub width: u32,
     pub height: u32,
@@ -103,6 +140,9 @@ pub struct ScreenTargets {
     pub hdr_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub hdr_view: w::TextureView,
+    /// Full mip-chain view of `hdr_texture` (`0..mip_level_count`) for shared HDR blur-mip sampling.
+    #[cfg(feature = "hdr")]
+    pub hdr_pyramid_view: w::TextureView,
     /// Monotonic generation token bumped whenever `hdr_texture`/`hdr_view` is allocated or resized.
     #[cfg(feature = "hdr")]
     pub hdr_generation: u64,
@@ -154,9 +194,35 @@ impl ScreenTargets {
             return false;
         }
         self.hdr_texture = Self::hdr_color(device, w, h);
-        self.hdr_view = self.hdr_texture.create_view(&Default::default());
+        self.hdr_view = self.hdr_texture.create_view(&w::TextureViewDescriptor {
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        self.hdr_pyramid_view = self.hdr_texture.create_view(&Default::default());
         self.hdr_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Borrow all active screen-target views alongside both `generation` and `hdr_generation`.
+    pub fn views(&self) -> ScreenViews<'_> {
+        ScreenViews {
+            depth_view: &self.depth_view,
+            #[cfg(feature = "hdr")]
+            vis_view: &self.vis_view,
+            #[cfg(feature = "materials")]
+            surface_view: &self.surface_view,
+            #[cfg(feature = "hdr")]
+            hdr_view: &self.hdr_view,
+            #[cfg(feature = "hdr")]
+            hdr_pyramid_view: &self.hdr_pyramid_view,
+            #[cfg(feature = "hdr")]
+            hdr_mip_count: self.hdr_texture.mip_level_count(),
+            width: self.width,
+            height: self.height,
+            generation: self.generation,
+            #[cfg(feature = "hdr")]
+            hdr_generation: self.hdr_generation,
+        }
     }
 
     pub fn new(device: &w::Device, width: u32, height: u32, gtao_downsample: u32) -> Self {
@@ -175,7 +241,7 @@ impl ScreenTargets {
         let depth_view = depth_texture.create_view(&Default::default());
 
         #[cfg(feature = "hdr")]
-        let (vis_texture, vis_view, hdr_texture, hdr_view) = {
+        let (vis_texture, vis_view, hdr_texture, hdr_view, hdr_pyramid_view) = {
             let vt = create_2d(
                 device,
                 "vela-lighting vis buffer",
@@ -187,8 +253,12 @@ impl ScreenTargets {
             let vv = vt.create_view(&Default::default());
             // The common visibility resolve writes directly to the target.
             let ht = Self::hdr_color(device, 1, 1);
-            let hv = ht.create_view(&Default::default());
-            (vt, vv, ht, hv)
+            let hv = ht.create_view(&w::TextureViewDescriptor {
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let hpv = ht.create_view(&Default::default());
+            (vt, vv, ht, hv, hpv)
         };
 
         #[cfg(feature = "gtao")]
@@ -257,6 +327,8 @@ impl ScreenTargets {
             #[cfg(feature = "hdr")]
             hdr_view,
             #[cfg(feature = "hdr")]
+            hdr_pyramid_view,
+            #[cfg(feature = "hdr")]
             hdr_generation: NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed),
             #[cfg(feature = "gtao")]
             gtao_width,
@@ -284,6 +356,8 @@ pub struct FallbackResources {
     pub gtao_view: w::TextureView,
     pub white_texture: w::Texture,
     pub white_view: w::TextureView,
+    #[cfg(feature = "spot-cookies")]
+    pub white_array_view: w::TextureView,
     pub dummy_lights: w::Buffer,
     pub dummy_headers: w::Buffer,
     pub dummy_indices: w::Buffer,
@@ -305,6 +379,13 @@ impl FallbackResources {
             [255, 255, 255, 255],
         );
         let white_view = white_texture.create_view(&Default::default());
+        #[cfg(feature = "spot-cookies")]
+        let white_array_view = white_texture.create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         let make_dummy = |label, size| {
             device.create_buffer(&w::BufferDescriptor {
                 label: Some(label),
@@ -318,6 +399,8 @@ impl FallbackResources {
             gtao_view,
             white_texture,
             white_view,
+            #[cfg(feature = "spot-cookies")]
+            white_array_view,
             dummy_lights: make_dummy("vela-lighting dummy lights", 64),
             dummy_headers: make_dummy("vela-lighting dummy headers", 16),
             dummy_indices: make_dummy("vela-lighting dummy indices", 16),

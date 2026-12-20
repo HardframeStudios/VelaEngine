@@ -1,35 +1,48 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::PathBuf, time::Instant};
-use vela::asset::Asset;
-use vela_bake::Bake;
+use vela::asset::{Asset, Profile, Slot};
+use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits};
 
-pub const USAGE: &str = "vela-bake INPUT [OUTPUT.vela | -o OUTPUT.vela] [--base-color PNG] [--environment HDR] [--profile bc|astc|etc2] [--size 128] [--samples 128] [--benchmark] [--report FILE.json]\nSources: .gltf/.glb, .obj, .png, .hdr (feature dependent; --features scene imports glTF cameras and KHR_lights_punctual). Output defaults to INPUT.vela.\nWith --features animation: vela-bake INPUT.glb OUTPUT.vanim (rig, geometry, morphs and clips).";
+const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud] \
+[--profile bc|astc|etc2] [--effort fast|default|slow] \
+[--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
+[--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--toksvig F] \
+[--scene-sidecar FILE.json] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
+[--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
-pub fn measure<T>(label: &str, mut load: impl FnMut() -> Result<T>) -> Result<[u64; 2]> {
-    let mut runs = [0u64; 31];
-    for ns in &mut runs {
-        let start = Instant::now();
-        let loaded = load()?;
-        *ns = start.elapsed().as_nanos() as u64;
-        std::hint::black_box(loaded);
+pub fn measure<T>(label: &str, mut run: impl FnMut() -> Result<T>) -> Result<[f64; 2]> {
+    for _ in 0..5 {
+        let _ = std::hint::black_box(run()?);
     }
-    runs.sort_unstable();
-    println!(
-        "{label} (in memory, 31 runs): p50 {} ns, p95 {} ns",
-        runs[15], runs[29]
-    );
-    Ok([runs[15], runs[29]])
+    let mut times = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let start = Instant::now();
+        let _ = std::hint::black_box(run()?);
+        times.push(start.elapsed().as_nanos() as f64);
+    }
+    times.sort_by(f64::total_cmp);
+    let [p50, p95] = [times[times.len() / 2], times[times.len() * 95 / 100]];
+    println!("{label}: p50 {:.2} us, p95 {:.2} us", p50 / 1e3, p95 / 1e3);
+    Ok([p50, p95])
+}
+
+fn parse_slot(s: &str) -> Result<Slot> {
+    match s {
+        "base" => Ok(Slot::Base),
+        "normal" => Ok(Slot::Normal),
+        "orm" => Ok(Slot::Orm),
+        "emissive" => Ok(Slot::Emissive),
+        _ => bail!("expected base, normal, orm or emissive"),
+    }
 }
 
 pub fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut input, mut output) = (None, None);
-    let (mut size, mut samples) = (128, 128);
+    let mut opts = BakeOptions::default();
     let mut benchmark = false;
     #[cfg(feature = "audio")]
     let mut audio_rate = None;
-    use vela::asset::Profile;
-    let mut profile = Profile::Bc;
     #[cfg(feature = "png")]
     let mut base = None;
     #[cfg(feature = "hdr")]
@@ -52,15 +65,48 @@ pub fn main() -> Result<()> {
             }
             "-o" | "--output" => output = Some(PathBuf::from(value()?)),
             "--profile" => {
-                profile = match value()?.as_str() {
+                opts.profile = match value()?.as_str() {
                     "astc" => Profile::Astc,
                     "etc2" => Profile::Etc2,
                     "bc" => Profile::Bc,
                     _ => bail!("expected bc, astc or etc2"),
                 }
             }
-            "--size" => size = value()?.parse()?,
-            "--samples" => samples = value()?.parse()?,
+            "--effort" => {
+                opts.effort = match value()?.as_str() {
+                    "fast" => BakeEffort::Fast,
+                    "default" => BakeEffort::Default,
+                    "slow" => BakeEffort::Slow,
+                    _ => bail!("expected fast, default or slow"),
+                }
+            }
+            "--light-units" => {
+                opts.light_units = match value()?.as_str() {
+                    "compat" | "radiometric" => LightUnits::Compat,
+                    "spec" | "photometric" => LightUnits::Photometric,
+                    _ => bail!("expected compat or photometric"),
+                }
+            }
+            "--max-texture-size" | "--max-size" => opts.max_texture_size = value()?.parse()?,
+            "--max-base" => opts.max_slot_size[0] = value()?.parse()?,
+            "--max-normal" => opts.max_slot_size[1] = value()?.parse()?,
+            "--max-orm" => opts.max_slot_size[2] = value()?.parse()?,
+            "--max-emissive" => opts.max_slot_size[3] = value()?.parse()?,
+            "--strip-tangents" => opts.strip_tangents = true,
+            "--fold-constants" => opts.fold_constant_maps = true,
+            "--toksvig" => opts.toksvig_strength = value()?.parse::<f32>()?.max(0.0),
+            "--scene-sidecar" => opts.scene_sidecar = Some(PathBuf::from(value()?)),
+            "--linear" => opts.linear = true,
+            "--dag" | "--virtualize" => opts.build_dag = true,
+            "--dag-quality" => {
+                opts.build_dag = true;
+                opts.dag_quality = true;
+            }
+            "--compress-bc1" => opts.compress_bc1 = true,
+            "--buckets" => opts.max_buckets = value()?.parse()?,
+            "--slot" => opts.slot = Some(parse_slot(&value()?)?),
+            "--size" => opts.env_size = value()?.parse()?,
+            "--samples" => opts.env_samples = value()?.parse()?,
             "--benchmark" => benchmark = true,
             #[cfg(feature = "audio")]
             "--audio-rate" => audio_rate = Some(value()?.parse::<u32>()?),
@@ -127,19 +173,48 @@ pub fn main() -> Result<()> {
     );
     let start = Instant::now();
     #[cfg(any(feature = "png", feature = "hdr"))]
-    let mut bake = Bake::open_profile(&input, size, samples, profile)
-        .with_context(|| input.display().to_string())?;
+    let mut bake =
+        Bake::open_with_options(&input, &opts).with_context(|| input.display().to_string())?;
     #[cfg(not(any(feature = "png", feature = "hdr")))]
-    let bake = Bake::open_profile(&input, size, samples, profile)
-        .with_context(|| input.display().to_string())?;
+    let bake =
+        Bake::open_with_options(&input, &opts).with_context(|| input.display().to_string())?;
     #[cfg(feature = "png")]
     if let Some(path) = base {
-        bake.base_map(&path)?;
+        bake.set_slot_map(Slot::Base, &path, &opts)?;
     }
     #[cfg(feature = "hdr")]
     if let Some(path) = environment {
-        bake.environment(&path, size, samples)?;
+        bake.environment_with_effort(&path, opts.env_size, opts.env_samples, opts.effort)?;
     }
+    let texture_bytes: usize = bake.textures.iter().flatten().map(|t| t.bytes.len()).sum();
+    #[cfg(feature = "devtools")]
+    let bucket_rows: Vec<vela_devtools::serde_json::Value> = bake
+        .textures
+        .iter()
+        .enumerate()
+        .filter_map(|(binding, tex)| {
+            let t = tex.as_ref()?;
+            let semantic = Slot::semantic(binding)?;
+            let bucket = binding / 5;
+            let name = match semantic {
+                Slot::Base => "base",
+                Slot::Normal => "normal",
+                Slot::Orm => "orm",
+                Slot::Emissive => "emissive",
+                Slot::Environment => "environment",
+            };
+            Some(vela_devtools::serde_json::json!({
+                "slot": name,
+                "bucket": bucket,
+                "width": t.header.width,
+                "height": t.header.height,
+                "layers": t.header.layers,
+                "mips": t.header.mip_count(),
+                "bytes": t.bytes.len(),
+                "upscale_waste_bytes": t.upscale_waste_bytes,
+            }))
+        })
+        .collect();
     let mut bytes = Vec::with_capacity(size_of::<vela::asset::Header>());
     let asset = bake.write(&mut bytes)?;
     let elapsed = start.elapsed().as_secs_f64() * 1000.;
@@ -159,11 +234,14 @@ pub fn main() -> Result<()> {
     let objects = asset.nodes.len();
     drop(asset);
     drop(bake);
+    let geometry_bytes = bytes.len().saturating_sub(texture_bytes);
     std::fs::write(&output, &bytes)?;
     println!(
-        "{}: {} bytes, {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
+        "{}: {} bytes (geom {}, tex {}), {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
         output.display(),
-        bytes.len()
+        bytes.len(),
+        geometry_bytes,
+        texture_bytes
     );
     let mut timings = Vec::with_capacity(4);
     if benchmark {
@@ -216,6 +294,7 @@ pub fn main() -> Result<()> {
                 objects,
                 triangles,
                 stream_bytes: bytes.len(),
+                geometry_bytes,
                 ..Sample::default()
             },
             ..Frame::default()
@@ -223,7 +302,10 @@ pub fn main() -> Result<()> {
         frame
             .metric("meshlets", meshlets)
             .metric("materials", materials)
-            .metric("texture_arrays", arrays);
+            .metric("texture_arrays", arrays)
+            .metric("geometry_bytes", geometry_bytes)
+            .metric("texture_bytes", texture_bytes)
+            .metric("texture_buckets", serde_json::Value::Array(bucket_rows));
         for (name, [p50, p95]) in timings {
             frame.metric(name, serde_json::json!({"p50":p50,"p95":p95}));
         }

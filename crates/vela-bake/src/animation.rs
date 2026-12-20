@@ -253,33 +253,84 @@ pub fn primitive(
     let reader = p.reader(|b| Some(&buffers[b.index()]));
     let mut influences = Vec::with_capacity(if skin.is_some() { vertices.len() } else { 0 });
     if let Some(s) = &skin {
-        ensure!(
-            p.get(&Semantic::Joints(1)).is_none() && p.get(&Semantic::Weights(1)).is_none(),
-            "only four influences supported"
-        );
-        let j = p.get(&Semantic::Joints(0)).context("missing JOINTS_0")?;
-        let w = p.get(&Semantic::Weights(0)).context("missing WEIGHTS_0")?;
-        ensure!(
-            j.count() == n
-                && w.count() == n
-                && j.dimensions() == Dim::Vec4
-                && w.dimensions() == Dim::Vec4
-                && matches!(j.data_type(), D::U8 | D::U16)
-                && (w.data_type() == D::F32
-                    || (w.normalized() && matches!(w.data_type(), D::U8 | D::U16))),
-            "invalid influences"
-        );
-        let joints = reader.read_joints(0).context("invalid joints")?.into_u16();
-        let weights = reader
-            .read_weights(0)
-            .context("invalid weights")?
-            .into_f32();
         let count = s.joints().len();
-        let mut original = Vec::with_capacity(n);
-        for (joints, weights) in joints.zip(weights) {
-            original.push(Influence { joints, weights }.normalized(count)?);
+        let mut set = 0u32;
+        type JointSet = (Vec<[u16; 4]>, Vec<[f32; 4]>);
+        let mut sets: Vec<JointSet> = Vec::new();
+        while p.get(&Semantic::Joints(set)).is_some() || p.get(&Semantic::Weights(set)).is_some() {
+            let j = p
+                .get(&Semantic::Joints(set))
+                .with_context(|| format!("missing JOINTS_{set}"))?;
+            let w = p
+                .get(&Semantic::Weights(set))
+                .with_context(|| format!("missing WEIGHTS_{set}"))?;
+            ensure!(
+                j.count() == n
+                    && w.count() == n
+                    && j.dimensions() == Dim::Vec4
+                    && w.dimensions() == Dim::Vec4
+                    && matches!(j.data_type(), D::U8 | D::U16)
+                    && (w.data_type() == D::F32
+                        || (w.normalized() && matches!(w.data_type(), D::U8 | D::U16))),
+                "invalid influences in set {set}"
+            );
+            let joints: Vec<_> = reader
+                .read_joints(set)
+                .context("invalid joints")?
+                .into_u16()
+                .collect();
+            let weights: Vec<_> = reader
+                .read_weights(set)
+                .context("invalid weights")?
+                .into_f32()
+                .collect();
+            ensure!(
+                joints.len() == n && weights.len() == n,
+                "missing influences"
+            );
+            sets.push((joints, weights));
+            set += 1;
         }
-        ensure!(original.len() == n, "missing influences");
+        ensure!(!sets.is_empty(), "missing JOINTS_0");
+        let mut original = Vec::with_capacity(n);
+        if sets.len() == 1 {
+            let (joints, weights) = &sets[0];
+            for (&j, &w) in joints.iter().zip(weights) {
+                original.push(
+                    Influence {
+                        joints: j,
+                        weights: w,
+                    }
+                    .normalized(count)?,
+                );
+            }
+        } else {
+            // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
+            let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
+            for v in 0..n {
+                merged.clear();
+                for (joints, weights) in &sets {
+                    for (&joint, &weight) in joints[v].iter().zip(&weights[v]) {
+                        if weight <= 0. || !weight.is_finite() {
+                            continue;
+                        }
+                        if let Some(slot) = merged.iter_mut().find(|(j, _)| *j == joint) {
+                            slot.1 += weight;
+                        } else {
+                            merged.push((joint, weight));
+                        }
+                    }
+                }
+                merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut joints = [0u16; 4];
+                let mut weights = [0.0f32; 4];
+                for (slot, &(j, w)) in merged.iter().take(4).enumerate() {
+                    joints[slot] = j;
+                    weights[slot] = w;
+                }
+                original.push(Influence { joints, weights }.normalized(count)?);
+            }
+        }
         influences.extend((0..vertices.len()).map(|i| original[source(i)]));
     }
     let target_count = p.morph_targets().len();
@@ -348,5 +399,6 @@ pub fn primitive(
         vertices,
         indices: g.indices().to_vec(),
         influences,
+        uvs: g.uvs().map(<[[f32; 2]]>::to_vec).unwrap_or_default(),
     })
 }

@@ -31,8 +31,10 @@ Geometry::new(verts, indices)?.with_uvs(uvs)?;
 let mut inst = InstancedMesh::new(g.clone(), Material::metal(Vec3::splat(0.8), 0.35), 64);
 inst.set_matrix_at(0, Affine3A::from_translation(Vec3::X));
 inst.set_color_at(0, Vec3::ONE); // renders in Canvas, gpu::Renderer, LightingPipeline, Raycaster
-let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?; // error > 0 in object units; Camera::lod_pixels default 1.0
-let dag = terrain.virtualized(128)?; // or .clustered(128)?; .virtualized_with(DagBuildConfig{..})
+let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0);
+let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)? (FEM+Hausdorff), or .clustered(128)?
+// Node-switching LODs with distinct materials/lights/cull-out: LodGroup::new(r).add_level(0., vec![hi]).add_level(25., vec![lo]).with_max_distance(100.); LodGroup::update_all(&mut scene, cam, h)?;
+// Pre-size GPU pool from baked asset: gpu.pool.reserve(&device, &queue, asset.pool_reserve_hint())?;
 ```
-- **Hi-Z:** `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));`.
-- **Packed (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Unorm16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.
+- **Hi-Z:** enabled by default on GPU-cull adapters (`pipe.renderer.occlusion = Some(...)`); shares the Hi-Z depth pyramid with volumetrics.
+- **Packed (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Float16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.

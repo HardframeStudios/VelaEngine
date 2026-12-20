@@ -218,4 +218,48 @@ impl BonePalette {
         }
         Ok(())
     }
+
+    /// Fast-path update for immutable skins already validated via [`Skin::bind`] or `.vanim` load,
+    /// avoiding per-bone 3x3 determinant checks every frame.
+    pub fn update_trusted(
+        &mut self,
+        skin: &Skin,
+        pose: Option<&Pose>,
+        mesh_world: Mat4,
+    ) -> Result<()> {
+        if self.previous.len() != self.current.len() || self.staging.len() != self.current.len() {
+            return Err(AnimationError::Skin);
+        }
+        let Some(pose) = pose else {
+            self.previous.copy_from_slice(&self.current);
+            return Ok(());
+        };
+        if skin.joints.len() != self.current.len() || skin.inverse_bind.len() != self.current.len()
+        {
+            return Err(AnimationError::Skin);
+        }
+        let inv = if mesh_world == Mat4::IDENTITY {
+            None
+        } else if Skin::invertible(mesh_world) {
+            Some(mesh_world.inverse())
+        } else {
+            return Err(AnimationError::Transform);
+        };
+        for ((dst, &j), &bind) in self
+            .staging
+            .iter_mut()
+            .zip(&skin.joints)
+            .zip(&skin.inverse_bind)
+        {
+            let &world = pose.world.get(j as usize).ok_or(AnimationError::Skin)?;
+            *dst = inv.map_or(world, |m| m * world) * bind;
+        }
+        std::mem::swap(&mut self.current, &mut self.previous);
+        std::mem::swap(&mut self.current, &mut self.staging);
+        if !self.initialized {
+            self.previous.copy_from_slice(&self.current);
+            self.initialized = true;
+        }
+        Ok(())
+    }
 }

@@ -60,7 +60,9 @@ fn compile(
         (cfg!(feature = "mip-blur"), "VELA_MIP_BLUR"),
         (cfg!(feature = "ibl"), "VELA_IBL"),
         (cfg!(feature = "materials"), "VELA_MATERIALS"),
+        (cfg!(feature = "parallax"), "VELA_PARALLAX"),
         (cfg!(feature = "buckets"), "VELA_BUCKETS"),
+        (cfg!(feature = "buckets-4"), "VELA_BUCKETS_4"),
         (cfg!(feature = "textured-geometry"), "VELA_DAG_UVS"),
         (cfg!(feature = "hdr-transparency"), "VELA_BLEND"),
         (
@@ -73,6 +75,7 @@ fn compile(
         ),
         (cfg!(feature = "area-lights"), "VELA_AREA_LIGHTS"),
         (cfg!(feature = "local-shadows"), "VELA_LOCAL_SHADOWS"),
+        (cfg!(feature = "spot-cookies"), "VELA_SPOT_COOKIES"),
     ];
     for (enabled, symbol) in defines {
         if enabled {

@@ -6,15 +6,18 @@ pub use wgpu_types::{Extent3d, TextureFormat};
 
 pub mod formats;
 
+#[cfg(feature = "encode-bc")]
+pub mod encode;
 #[cfg(feature = "pbr")]
 pub mod pbr;
+
 #[cfg(feature = "pbr")]
-pub use pbr::{AlphaMode, MaterialTable, PbrMaterial, pack_orm};
+pub use pbr::{AlphaMode, MaterialTable, PbrMaterial, pack_orm, pack_ormh};
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
-pub use gpu::Texture;
+pub use gpu::{SamplerConfig, Texture};
 #[cfg(feature = "ktx2")]
 pub mod container;
 #[cfg(feature = "ktx2")]

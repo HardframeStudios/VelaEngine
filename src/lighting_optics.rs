@@ -128,6 +128,10 @@ impl LightingPipeline {
             lit && (!state.lenses.is_empty() || state.panorama.is_some() || state.sky.is_some());
         state.tonemap = state.active && !settings.hdr.linear_output;
         settings.hdr.linear_output |= state.active;
+        #[cfg(all(feature = "mip-blur", feature = "rough-transmission"))]
+        if state.active && state.lenses.iter().any(|l| l.material.roughness > 0.0) {
+            settings.hdr.hdr_blur_mips = true;
+        }
         settings
     }
     pub fn draw_optics(
@@ -220,7 +224,10 @@ impl LightingPipeline {
                     0.
                 })
                 .to_array(),
-            energy: light.radiance.extend(0.).to_array(),
+            energy: light
+                .radiance
+                .extend(screen.hdr_texture.mip_level_count().saturating_sub(1) as f32)
+                .to_array(),
             sky: light.sky.extend(0.).to_array(),
             ground: light.ground.extend(0.).to_array(),
             config: [
@@ -233,21 +240,29 @@ impl LightingPipeline {
         let renderer = state
             .renderer
             .get_or_insert_with(|| gpu::Renderer::new(device, screen.hdr_texture.size()));
-        renderer.encode_targets(
+        let ts = self
+            .renderer
+            .timers
+            .as_mut()
+            .and_then(|t| t.render_writes(crate::lighting::gpu_timers::SLOT_OPTICS));
+        renderer.encode_targets_timed(
             device,
             queue,
             encoder,
             &frame,
-            gpu::Inputs {
-                color: &screen.hdr_view,
-                depth: &screen.depth_view,
-                panorama: state.panorama.as_ref(),
-                sky: state.sky.as_ref(),
-                lenses: &state.visible,
-                #[cfg(feature = "caustics")]
-                photons: &state.photons,
-            },
-            visibility,
+            (
+                gpu::Inputs {
+                    color: &screen.hdr_view,
+                    depth: &screen.depth_view,
+                    panorama: state.panorama.as_ref(),
+                    sky: state.sky.as_ref(),
+                    lenses: &state.visible,
+                    #[cfg(feature = "caustics")]
+                    photons: &state.photons,
+                },
+                visibility,
+                ts,
+            ),
         );
     }
     pub fn finish_optics(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {

@@ -10,6 +10,7 @@ layout(std140, set = 0, binding = 0) uniform PrepassUniform {
     mat4 clip;
     vec4 eye; // xyz position, w debug view
     vec4 parallel;
+    vec4 grad_scale; // xy display-grid texture footprint scale
 } prepass;
 
 struct Instance {
@@ -143,7 +144,7 @@ void main() {
     vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
     bool flip_n = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
 #ifdef VELA_MATERIALS
-    Factors m = read_maps(front, v_p);
+    Factors m = read_maps(front, v_p, v);
     // Preserve dark sRGB tints and HDR emissive textures in linear FP16.
     o_surface = uvec4(packUnorm4x8(vec4(m.orm, 1.0)), packHalf2x16(m.color.rg),
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));

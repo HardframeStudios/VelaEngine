@@ -175,6 +175,90 @@ pub struct ColorGrade {
     /// Built-in AgX display transform look. When `Some`, replaces `filmic` inside
     /// the final composite pass while keeping TAA, metering, and bloom linear HDR.
     pub agx: Option<AgxLook>,
+    /// Khronos PBR Neutral display transform (exact hue preservation, branchless ALU).
+    /// When `true` and `agx` is `None`, replaces ACES `filmic` in the composite pass.
+    pub pbr_neutral: bool,
+}
+
+impl Default for Temporal {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "motion-vectors")]
+            motion_vectors: false,
+            feedback: if cfg!(feature = "taa") { 0.9 } else { 0. },
+            clip_sigma: 1.35,
+            shutter_degrees: 0.,
+            max_radius_px: 24.,
+            max_taps: 13,
+        }
+    }
+}
+
+impl Default for Exposure {
+    fn default() -> Self {
+        Self {
+            middle_grey: 0.18,
+            percentiles: [0.05, 0.95],
+            min_gain: 0.125,
+            max_gain: 8.,
+            compensation_ev: 0.,
+            brighten: 1.6,
+            darken: 4.,
+        }
+    }
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self {
+            threshold: 0.95,
+            knee: 0.5,
+            strength: 0.12,
+            scatter: 0.8,
+            anamorphic: 0.,
+            levels: 6,
+        }
+    }
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            mixer: Mat3::IDENTITY,
+            white_balance: Vec3::ONE,
+            lift: Vec3::ZERO,
+            saturation: 1.,
+            contrast: 1.,
+            gamma: 1.,
+            filmic: true,
+            highlight_chroma: 0.,
+            peak_white: 1.,
+            agx: None,
+            pbr_neutral: false,
+        }
+    }
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self {
+            condensation: 0.,
+            droplets: 0.,
+            refraction_px: 9.,
+            speed: 1.,
+        }
+    }
+}
+
+impl Default for Underwater {
+    fn default() -> Self {
+        Self {
+            amount: 0.,
+            tint: Vec3::new(0.016, 0.165, 0.214),
+            refraction_px: 2.8,
+            caustics: 0.42,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,62 +303,18 @@ impl Default for PostSettings {
             render_scale: 1.,
             #[cfg(feature = "dynamic-resolution")]
             dynamic_resolution: None,
-            temporal: Temporal {
-                #[cfg(feature = "motion-vectors")]
-                motion_vectors: false,
-                feedback: if cfg!(feature = "taa") { 0.9 } else { 0. },
-                clip_sigma: 1.35,
-                shutter_degrees: 0.,
-                max_radius_px: 24.,
-                max_taps: 13,
-            },
-            exposure: Exposure {
-                middle_grey: 0.18,
-                percentiles: [0.05, 0.95],
-                min_gain: 0.125,
-                max_gain: 8.,
-                compensation_ev: 0.,
-                brighten: 1.6,
-                darken: 4.,
-            },
-            bloom: Bloom {
-                threshold: 0.95,
-                knee: 0.5,
-                strength: 0.12,
-                scatter: 0.8,
-                anamorphic: 0.,
-                levels: 6,
-            },
+            temporal: Temporal::default(),
+            exposure: Exposure::default(),
+            bloom: Bloom::default(),
             lens: Lens {
                 sharpening: 0.15,
                 sun_flare: 0.24,
                 ghosts: 0.35,
                 ..Default::default()
             },
-            color: ColorGrade {
-                mixer: Mat3::IDENTITY,
-                white_balance: Vec3::ONE,
-                lift: Vec3::ZERO,
-                saturation: 1.,
-                contrast: 1.,
-                gamma: 1.,
-                filmic: true,
-                highlight_chroma: 0.,
-                peak_white: 1.,
-                agx: None,
-            },
-            glass: Glass {
-                condensation: 0.,
-                droplets: 0.,
-                refraction_px: 9.,
-                speed: 1.,
-            },
-            underwater: Underwater {
-                amount: 0.,
-                tint: Vec3::new(0.016, 0.165, 0.214),
-                refraction_px: 2.8,
-                caustics: 0.42,
-            },
+            color: ColorGrade::default(),
+            glass: Glass::default(),
+            underwater: Underwater::default(),
         }
     }
 }
@@ -289,6 +329,7 @@ impl PostSettings {
         s.lens = Lens::default();
         s.color.filmic = false;
         s.color.agx = None;
+        s.color.pbr_neutral = false;
         s
     }
     pub fn bodycam() -> Self {
@@ -304,7 +345,8 @@ impl PostSettings {
             ghosts: 0.7,
         };
         s.color.white_balance = Vec3::new(1.045, 1., 0.953);
-        s.color.lift = Vec3::new(0.002, 0.004, 0.008);
+        // Compensate 0.18 * (1 - contrast) = -0.0108 so the black floor stays strictly positive.
+        s.color.lift = Vec3::new(0.012, 0.014, 0.018);
         s.color.saturation = 0.9;
         s.color.contrast = 1.06;
         s

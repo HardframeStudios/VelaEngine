@@ -150,7 +150,12 @@ void main() {
     vec2 dx = dFdx(v_uv);
     vec2 dy = dFdy(v_uv);
     SurfaceMaps mat = materials[v_map];
-    vec4 color = base_sample(mat.layers.x, dx, dy);
+#ifdef VELA_PARALLAX
+    vec2 pbr_uv = parallax_uv(mat, v_uv, front, v, px, py, dx, dy);
+#else
+    vec2 pbr_uv = v_uv;
+#endif
+    vec4 color = base_sample_uv(mat.layers.x, pbr_uv, dx, dy);
     float opacity = coverage_alpha(mat, color.a);
     base_color *= color.rgb;
 #else
@@ -168,15 +173,15 @@ void main() {
     vec3 ng = (dot(raw_ng, v) < 0.0) ? -raw_ng : raw_ng;
     bool flip = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
 #ifdef VELA_PBR
-    front = mapped_normal(mat, front, px, py, dx, dy);
+    front = mapped_normal_uv(mat, pbr_uv, front, px, py, dx, dy);
     if (mat.layers.z != 0u) {
-        vec3 orm = orm_sample(mat.layers.z, dx, dy);
+        vec3 orm = orm_sample_uv(mat.layers.z, pbr_uv, dx, dy);
         ao = mix(1.0, orm.r, mat.factors.y);
         rough = clamp(rough * orm.g, 0.08, 1.0);
         metal = clamp(metal * orm.b, 0.0, 1.0);
     }
     if (mat.layers.w != 0u) {
-        emission *= emissive_sample(mat.layers.w, dx, dy);
+        emission *= emissive_sample_uv(mat.layers.w, pbr_uv, dx, dy);
     }
 #endif
     vec3 n = flip ? -front : front;

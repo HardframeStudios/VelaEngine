@@ -37,6 +37,58 @@ layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform texture2DArray static_shadow_array;
 layout(set = 0, binding = 3) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 4) uniform texture2D half_depth_tex;
+#ifdef VELA_LOCAL_SHADOWS
+struct LocalShadowSlot {
+    mat4 view_proj;
+    vec4 apex_inv_res;
+    vec4 params; // x = depth_bias, y = normal_bias, z = sample_layer, w = far
+};
+layout(set = 0, binding = 9) uniform texture2DArray local_shadow_array;
+layout(std140, set = 0, binding = 10) uniform LocalShadows {
+    uvec4 counts;
+    LocalShadowSlot slots[32];
+} local_shadows;
+
+uint vol_local_point_face(vec3 dir) {
+    vec3 a = abs(dir);
+    if (a.x >= a.y && a.x >= a.z) {
+        return (dir.x >= 0.0) ? 0u : 1u;
+    }
+    if (a.y >= a.z) {
+        return (dir.y >= 0.0) ? 2u : 3u;
+    }
+    return (dir.z >= 0.0) ? 4u : 5u;
+}
+
+float vol_local_shadow(GpuLocalLight light, vec3 world_pos) {
+    uint slot_p1 = uint(light.attenuation.y + 0.5);
+    if (slot_p1 == 0u) {
+        return 1.0;
+    }
+    uint slot_idx = slot_p1 - 1u;
+    if (light.spot_dir_cos.w >= -2.5 && light.spot_dir_cos.w <= -1.5) {
+        slot_idx = slot_idx + vol_local_point_face(world_pos - light.world_pos_radius.xyz);
+    }
+    if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {
+        return 1.0;
+    }
+    LocalShadowSlot slot = local_shadows.slots[slot_idx];
+    vec4 clip = slot.view_proj * vec4(world_pos, 1.0);
+    if (clip.w <= 1e-5) {
+        return 0.0;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    float ref_z = clamp(ndc.z + slot.params.x, 0.0, 1.0);
+    float inv_res = slot.apex_inv_res.w;
+    uv = clamp(uv, vec2(inv_res * 0.5), vec2(1.0 - inv_res * 0.5));
+    return texture(sampler2DArrayShadow(local_shadow_array, shadow_sampler), vec4(uv, slot.params.z, ref_z));
+}
+#endif
+
 layout(std430, set = 0, binding = 5) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };
@@ -265,12 +317,20 @@ void main() {
                                 att = att * cone * cone;
                             }
                         }
-                        float a = t0 + float(s) * dt_l;
-                        float prior = shared_fog ? height_tau(obs_y, ray_dir.y, ray_start, a) : ext * (a - ray_start);
-                        float tau = shared_fog ? height_tau(obs_y, ray_dir.y, a, a + dt_l) : ext * dt_l;
-                        vec3 l = to_l * inversesqrt(max(d2, 1e-6));
-                        float ph = hg_phase(dot(ray_dir, l), clamp(gr.phase_a.y, -0.85, 0.85));
-                        sum_l += att * ph * exp(-prior) * (tau * phi1_neg(tau));
+                        if (att > 1e-5) {
+#ifdef VELA_LOCAL_SHADOWS
+                            att *= vol_local_shadow(light, pos);
+                            if (att <= 1e-5) {
+                                continue;
+                            }
+#endif
+                            float a = t0 + float(s) * dt_l;
+                            float prior = shared_fog ? height_tau(obs_y, ray_dir.y, ray_start, a) : ext * (a - ray_start);
+                            float tau = shared_fog ? height_tau(obs_y, ray_dir.y, a, a + dt_l) : ext * dt_l;
+                            vec3 l = to_l * inversesqrt(max(d2, 1e-6));
+                            float ph = hg_phase(dot(ray_dir, l), clamp(gr.phase_a.y, -0.85, 0.85));
+                            sum_l += att * ph * exp(-prior) * (tau * phi1_neg(tau));
+                        }
                     }
                 }
                 inscatter += light.color_falloff.rgb * (sum_l * gr.camera_depth.w);

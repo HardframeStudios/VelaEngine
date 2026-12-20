@@ -1,14 +1,25 @@
 use anyhow::{Context, Result};
 use bytemuck::Pod;
 use vela::{
-    asset::{COLOR, MeshHeader, TANGENT, UV},
-    dag::{DagBuildConfig, build_lod0_meshlets},
+    asset::{COLOR, DAG, DagClusterRecord, DagGroupRecord, DagHeader, MeshHeader, TANGENT, UV},
+    dag::{ClusterDag, DagBuildConfig, build_lod0_meshlets},
     geometry::Geometry,
 };
 
 /// Keep all vertex streams in the same first-use order. Unreferenced vertices
 /// disappear, but seams remain distinct and picking retains original face IDs.
 pub fn write(out: &mut Vec<u8>, g: &Geometry) -> Result<()> {
+    write_with_dag(out, g, false, false)
+}
+
+/// Write a meshlet-packed geometry, optionally embedding an offline-built
+/// Stage 3/4 [`ClusterDag`] (VELA V5).
+pub fn write_with_dag(
+    out: &mut Vec<u8>,
+    g: &Geometry,
+    build_dag: bool,
+    dag_quality: bool,
+) -> Result<()> {
     let (_, _, mut clusters) = build_lod0_meshlets(
         g.vertices(),
         g.indices(),
@@ -25,9 +36,23 @@ pub fn write(out: &mut Vec<u8>, g: &Geometry) -> Result<()> {
             next
         });
     }
+    let built_dag: Option<Geometry> = if g.dag().is_none() && build_dag {
+        let cfg = if dag_quality {
+            DagBuildConfig::default()
+        } else {
+            DagBuildConfig::fast(128)
+        };
+        Some(g.virtualized_with(cfg)?)
+    } else {
+        None
+    };
+    let dag: Option<&ClusterDag> = g
+        .dag()
+        .or_else(|| built_dag.as_ref().and_then(Geometry::dag));
     let attrs = (u32::from(g.uvs().is_some()) * UV)
         | (u32::from(g.colors().is_some()) * COLOR)
-        | (u32::from(g.tangents().is_some()) * TANGENT);
+        | (u32::from(g.tangents().is_some()) * TANGENT)
+        | (u32::from(dag.is_some()) * DAG);
     let h = MeshHeader {
         vertices: order.len().try_into()?,
         attributes: attrs,
@@ -62,6 +87,67 @@ pub fn write(out: &mut Vec<u8>, g: &Geometry) -> Result<()> {
     for s in streams {
         out.extend_from_slice(s);
     }
+    if let Some(dag) = dag {
+        write_dag(out, dag)?;
+    }
+    Ok(())
+}
+
+fn write_dag(out: &mut Vec<u8>, dag: &ClusterDag) -> Result<()> {
+    let dh = DagHeader {
+        origin: dag.lattice.origin,
+        exp: dag.lattice.exp,
+        max_child_error: dag.max_child_error,
+        max_lod: u32::from(dag.max_lod),
+        leaf_clusters: dag.leaf_clusters,
+        leaf_triangles: dag.leaf_triangles,
+        clusters: dag.clusters.len().try_into()?,
+        groups: dag.groups.len().try_into()?,
+        vert_words: dag.vert_words.len().try_into()?,
+        local_tris: dag.local_tris.len().try_into()?,
+    };
+    let payload = usize::try_from(dh.payload_bytes().context("dag payload overflow")?)?;
+    out.reserve(size_of::<DagHeader>() + payload);
+    out.extend_from_slice(bytemuck::bytes_of(&dh));
+    for c in &dag.clusters {
+        let rec = DagClusterRecord {
+            center: c.center,
+            radius: c.radius,
+            half: c.half,
+            sphere_center: c.sphere.center,
+            sphere_radius: c.sphere.radius,
+            cone: c.cone,
+            storage_group: c.storage_group,
+            generating_group: c.generating_group,
+            lod_level: c.lod_level,
+            tri_count: c.tri_count,
+            vert_count: c.vert_count,
+            quantized: u16::from(c.quantized),
+            vert_word_offset: c.vert_word_offset,
+            vert_word_count: c.vert_word_count,
+            tri_offset: c.tri_offset,
+        };
+        out.extend_from_slice(bytemuck::bytes_of(&rec));
+    }
+    for g in &dag.groups {
+        let rec = DagGroupRecord {
+            sphere_center: g.sphere.center,
+            sphere_radius: g.sphere.radius,
+            error: g.error,
+            lod_level: g.lod_level,
+            cluster_count: g.cluster_count,
+            first_cluster: g.first_cluster,
+            vert_word_offset: g.vert_word_offset,
+            vert_word_count: g.vert_word_count,
+            tri_offset: g.tri_offset,
+            tri_count: g.tri_count,
+            parents: g.parents,
+            parent_count: u32::from(g.parent_count),
+        };
+        out.extend_from_slice(bytemuck::bytes_of(&rec));
+    }
+    out.extend_from_slice(bytemuck::cast_slice(&dag.vert_words));
+    out.extend_from_slice(bytemuck::cast_slice(&dag.local_tris));
     Ok(())
 }
 

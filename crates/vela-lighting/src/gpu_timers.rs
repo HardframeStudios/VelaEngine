@@ -1,15 +1,17 @@
-//! Non-blocking multi-stage GPU timestamp profiler with per-pass span summing.
-//! Never polls the device or stalls submission, and isolates inter-pass copy or
-//! shared-GPU scheduler gaps by timing individual passes and summing per stage.
+//! Non-blocking multi-stage GPU timestamp profiler with a 3-slot ring buffer.
+//! Never polls the device or stalls submission, isolates inter-pass scheduler gaps,
+//! and keeps 100% per-frame telemetry cadence even when Metal defers composite
+//! query resolution to the next command submission.
 
 use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const STAGE_SLOTS: usize = 13 + cfg!(feature = "frame-timing") as usize;
+pub const TIMER_RING: usize = 3;
+pub const STAGE_SLOTS: usize = 17 + cfg!(feature = "frame-timing") as usize;
 #[cfg(feature = "frame-timing")]
-pub const SLOT_COMPOSITE: usize = 13;
-pub const MAX_TIMER_SPANS: usize = 32;
+pub const SLOT_COMPOSITE: usize = 17;
+pub const MAX_TIMER_SPANS: usize = 64;
 
 /// Union length and elapsed span of valid timestamp pairs in hardware ticks.
 pub fn scene_intervals(intervals: &mut [(u64, u64)]) -> Option<(u64, u64)> {
@@ -22,6 +24,7 @@ pub fn scene_intervals(intervals: &mut [(u64, u64)]) -> Option<(u64, u64)> {
     }
     Some((active, end.saturating_sub(first)))
 }
+
 pub const QUERY_COUNT: u32 = (MAX_TIMER_SPANS * 2) as u32;
 pub const BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * 8;
 pub const INVALID_SPAN: u8 = u8::MAX;
@@ -39,38 +42,32 @@ pub const SLOT_OCCLUSION_LATE: usize = 9;
 pub const SLOT_PREPASS_LATE: usize = 10;
 pub const SLOT_GOD_RAYS: usize = 11;
 pub const SLOT_FROXEL_FOG: usize = 12;
+pub const SLOT_LOCAL_SHADOWS: usize = 13;
+pub const SLOT_MIP_BLUR: usize = 14;
+pub const SLOT_OPTICS: usize = 15;
+pub const SLOT_POST: usize = 16;
 
-pub struct StageTimers {
-    #[cfg(feature = "frame-timing")]
-    pub defer_finish: bool,
-    #[cfg(feature = "frame-timing")]
-    pub resolve_next_frame: bool,
-    /// One-shot GPU interval, first valid scene pass through display composite.
-    #[cfg(feature = "frame-timing")]
-    pub frame_ms: Option<f32>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    Idle,
+    DeferredResolve,
+    Mapping,
+}
+
+pub struct TimerSlot {
     pub queries: w::QuerySet,
     pub resolve: w::Buffer,
     pub staging: w::Buffer,
     pub tx: SyncSender<bool>,
     pub rx: Receiver<bool>,
-    pub pending: bool,
-    pub inflight_mask: u16,
-    pub frame_mask: u16,
-    pub span_slots: [u8; MAX_TIMER_SPANS],
-    pub span_count: usize,
+    pub state: SlotState,
+    pub inflight_mask: u32,
     pub inflight_slots: [u8; MAX_TIMER_SPANS],
     pub inflight_count: usize,
-    pub open_spans: [u8; STAGE_SLOTS],
-    pub ms_per_tick: f64,
-    pub sample_seq: u64,
-    pub latest: PassTimings,
 }
 
-impl StageTimers {
-    pub fn new(device: &w::Device, queue: &w::Queue) -> Option<Self> {
-        if !device.features().contains(w::Features::TIMESTAMP_QUERY) {
-            return None;
-        }
+impl TimerSlot {
+    fn new(device: &w::Device) -> Self {
         let queries = device.create_query_set(&w::QuerySetDescriptor {
             label: Some("vela-lighting stage timestamps"),
             ty: w::QueryType::Timestamp,
@@ -85,13 +82,7 @@ impl StageTimers {
             })
         };
         let (tx, rx) = mpsc::sync_channel(1);
-        Some(Self {
-            #[cfg(feature = "frame-timing")]
-            defer_finish: false,
-            #[cfg(feature = "frame-timing")]
-            resolve_next_frame: false,
-            #[cfg(feature = "frame-timing")]
-            frame_ms: None,
+        Self {
             queries,
             resolve: make_buf(
                 "vela-lighting ts resolve",
@@ -103,13 +94,60 @@ impl StageTimers {
             ),
             tx,
             rx,
-            pending: false,
+            state: SlotState::Idle,
             inflight_mask: 0,
+            inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
+            inflight_count: 0,
+        }
+    }
+
+    fn resolve_and_map(&mut self, encoder: &mut w::CommandEncoder) {
+        let queries_used = (self.inflight_count * 2) as u32;
+        encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
+        self.state = SlotState::Mapping;
+        let tx = self.tx.clone();
+        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
+            let _ = tx.try_send(r.is_ok());
+        });
+    }
+}
+
+pub struct StageTimers {
+    pub defer_finish: bool,
+    /// One-shot GPU interval, first valid scene pass through display composite.
+    #[cfg(feature = "frame-timing")]
+    pub frame_ms: Option<f32>,
+    pub ring: [TimerSlot; TIMER_RING],
+    pub write_cursor: usize,
+    pub read_cursor: usize,
+    pub active_slot: Option<usize>,
+    pub frame_mask: u32,
+    pub span_slots: [u8; MAX_TIMER_SPANS],
+    pub span_count: usize,
+    pub open_spans: [u8; STAGE_SLOTS],
+    pub ms_per_tick: f64,
+    pub sample_seq: u64,
+    pub latest: PassTimings,
+}
+
+impl StageTimers {
+    pub fn new(device: &w::Device, queue: &w::Queue) -> Option<Self> {
+        if !device.features().contains(w::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let ring = std::array::from_fn(|_| TimerSlot::new(device));
+        Some(Self {
+            defer_finish: false,
+            #[cfg(feature = "frame-timing")]
+            frame_ms: None,
+            ring,
+            write_cursor: 0,
+            read_cursor: 0,
+            active_slot: Some(0),
             frame_mask: 0,
             span_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
             span_count: 0,
-            inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
-            inflight_count: 0,
             open_spans: [INVALID_SPAN; STAGE_SLOTS],
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
             sample_seq: 0,
@@ -117,14 +155,39 @@ impl StageTimers {
         })
     }
 
+    fn ensure_active_slot(&mut self) -> Option<usize> {
+        if let Some(idx) = self.active_slot {
+            if self.ring[idx].state == SlotState::Idle {
+                return Some(idx);
+            }
+            self.active_slot = None;
+        }
+        for offset in 0..TIMER_RING {
+            let idx = (self.write_cursor + offset) % TIMER_RING;
+            if self.ring[idx].state == SlotState::Idle {
+                self.active_slot = Some(idx);
+                self.write_cursor = idx;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Active query set for the frame currently being recorded, if a ring slot is free.
+    #[inline]
+    pub fn active_queries(&mut self) -> Option<&w::QuerySet> {
+        let idx = self.ensure_active_slot()?;
+        Some(&self.ring[idx].queries)
+    }
+
     /// Allocate one query pair for `slot` if capacity remains in the current frame.
     #[inline]
     pub fn alloc_span(&mut self, slot: usize) -> Option<u32> {
-        if self.pending || slot >= STAGE_SLOTS || self.span_count >= MAX_TIMER_SPANS {
+        if slot >= STAGE_SLOTS || self.span_count >= MAX_TIMER_SPANS {
             return None;
         }
-        #[cfg(feature = "frame-timing")]
-        if self.defer_finish && slot != SLOT_COMPOSITE && self.span_count == MAX_TIMER_SPANS - 1 {
+        self.ensure_active_slot()?;
+        if self.defer_finish && slot != SLOT_POST && self.span_count == MAX_TIMER_SPANS - 1 {
             return None;
         }
         let idx = self.span_count;
@@ -133,12 +196,27 @@ impl StageTimers {
         Some((idx * 2) as u32)
     }
 
-    /// Consume any completed async GPU readback before beginning a new frame's passes.
+    /// Consume any completed async GPU readbacks in FIFO ring order before recording passes.
     pub fn poll(&mut self) -> PassTimings {
-        if let Ok(mapped) = self.rx.try_recv() {
-            self.pending = false;
+        for _ in 0..TIMER_RING {
+            let idx = self.read_cursor;
+            if self.ring[idx].state != SlotState::Mapping {
+                if self.ring[idx].state == SlotState::Idle {
+                    let any_mapping = self.ring.iter().any(|s| s.state == SlotState::Mapping);
+                    if any_mapping {
+                        self.read_cursor = (self.read_cursor + 1) % TIMER_RING;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let Ok(mapped) = self.ring[idx].rx.try_recv() else {
+                break;
+            };
+            let slot_ref = &mut self.ring[idx];
+            slot_ref.state = SlotState::Idle;
             if mapped {
-                if let Ok(bytes) = self.staging.get_mapped_range(..) {
+                if let Ok(bytes) = slot_ref.staging.get_mapped_range(..) {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
                     #[cfg(feature = "frame-timing")]
                     let mut first = u64::MAX;
@@ -146,12 +224,12 @@ impl StageTimers {
                     let mut count = 0;
                     let mut sums = [0.0f64; STAGE_SLOTS];
                     let mut valid = [false; STAGE_SLOTS];
-                    for (span_idx, &slot_u8) in self.inflight_slots[..self.inflight_count]
+                    for (span_idx, &slot_u8) in slot_ref.inflight_slots[..slot_ref.inflight_count]
                         .iter()
                         .enumerate()
                     {
                         let slot = slot_u8 as usize;
-                        if slot >= STAGE_SLOTS || (self.inflight_mask & (1u16 << slot)) == 0 {
+                        if slot >= STAGE_SLOTS || (slot_ref.inflight_mask & (1u32 << slot)) == 0 {
                             continue;
                         }
                         let start = ticks[span_idx * 2];
@@ -163,11 +241,13 @@ impl StageTimers {
                             sums[slot] += delta as f64 * self.ms_per_tick;
                             valid[slot] = true;
                             #[cfg(feature = "frame-timing")]
-                            if slot == SLOT_COMPOSITE {
+                            if slot == SLOT_COMPOSITE || slot == SLOT_POST {
                                 self.frame_ms = end
                                     .checked_sub(first)
                                     .map(|dt| (dt as f64 * self.ms_per_tick) as f32);
-                                continue;
+                                if slot == SLOT_COMPOSITE {
+                                    continue;
+                                }
                             }
                             #[cfg(feature = "frame-timing")]
                             {
@@ -198,22 +278,30 @@ impl StageTimers {
                         froxel_fog_ms: slot_ms(SLOT_FROXEL_FOG),
                         lighting_ms: slot_ms(SLOT_LIGHTING),
                         tonemap_ms: slot_ms(SLOT_TONEMAP),
+                        local_shadows_ms: slot_ms(SLOT_LOCAL_SHADOWS),
+                        mip_blur_ms: slot_ms(SLOT_MIP_BLUR),
+                        optics_ms: slot_ms(SLOT_OPTICS),
+                        post_ms: slot_ms(SLOT_POST),
                     };
                 }
-                self.staging.unmap();
+                slot_ref.staging.unmap();
             }
+            self.read_cursor = (self.read_cursor + 1) % TIMER_RING;
         }
         self.frame_mask = 0;
         self.span_count = 0;
         self.open_spans = [INVALID_SPAN; STAGE_SLOTS];
+        self.active_slot = None;
+        let _ = self.ensure_active_slot();
         self.latest
     }
 
     pub fn render_writes(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
         let base = self.alloc_span(slot)?;
-        self.frame_mask |= 1u16 << slot;
+        let active = self.active_slot?;
+        self.frame_mask |= 1u32 << slot;
         Some(w::RenderPassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
             end_of_pass_write_index: Some(base + 1),
         })
@@ -221,9 +309,10 @@ impl StageTimers {
 
     pub fn compute_writes(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
         let base = self.alloc_span(slot)?;
-        self.frame_mask |= 1u16 << slot;
+        let active = self.active_slot?;
+        self.frame_mask |= 1u32 << slot;
         Some(w::ComputePassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
             end_of_pass_write_index: Some(base + 1),
         })
@@ -232,9 +321,10 @@ impl StageTimers {
     /// Mark start timestamp for multi-pass groups.
     pub fn render_begin_only(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
         let base = self.alloc_span(slot)?;
+        let active = self.active_slot?;
         self.open_spans[slot] = (base / 2) as u8;
         Some(w::RenderPassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
             end_of_pass_write_index: None,
         })
@@ -242,18 +332,19 @@ impl StageTimers {
 
     /// Mark end timestamp for multi-pass groups opened by [`Self::render_begin_only`].
     pub fn render_end_only(&mut self, slot: usize) -> Option<w::RenderPassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
+        if slot >= STAGE_SLOTS {
             return None;
         }
+        let active = self.active_slot?;
         let span = self.open_spans[slot];
         if span == INVALID_SPAN {
             return None;
         }
         self.open_spans[slot] = INVALID_SPAN;
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = u32::from(span) * 2;
         Some(w::RenderPassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(base + 1),
         })
@@ -262,9 +353,10 @@ impl StageTimers {
     /// Mark start timestamp for multi-pass compute groups.
     pub fn compute_begin_only(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
         let base = self.alloc_span(slot)?;
+        let active = self.active_slot?;
         self.open_spans[slot] = (base / 2) as u8;
         Some(w::ComputePassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
             end_of_pass_write_index: None,
         })
@@ -272,54 +364,73 @@ impl StageTimers {
 
     /// Mark end timestamp for multi-pass compute groups opened by [`Self::compute_begin_only`].
     pub fn compute_end_only(&mut self, slot: usize) -> Option<w::ComputePassTimestampWrites<'_>> {
-        if self.pending || slot >= STAGE_SLOTS {
+        if slot >= STAGE_SLOTS {
             return None;
         }
+        let active = self.active_slot?;
         let span = self.open_spans[slot];
         if span == INVALID_SPAN {
             return None;
         }
         self.open_spans[slot] = INVALID_SPAN;
-        self.frame_mask |= 1u16 << slot;
+        self.frame_mask |= 1u32 << slot;
         let base = u32::from(span) * 2;
         Some(w::ComputePassTimestampWrites {
-            query_set: &self.queries,
+            query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(base + 1),
         })
     }
 
-    /// Resolve all recorded timestamp pairs and schedule non-blocking readback on submission.
+    /// Resolve any slots whose Metal post/composite timestamp resolution was deferred to this submission.
+    pub fn resolve_deferred(&mut self, encoder: &mut w::CommandEncoder) {
+        for slot in &mut self.ring {
+            if slot.state == SlotState::DeferredResolve {
+                slot.resolve_and_map(encoder);
+            }
+        }
+    }
+
+    /// Resolve all recorded timestamp pairs for the active ring slot and schedule readback.
     pub fn finish(&mut self, encoder: &mut w::CommandEncoder) {
-        #[cfg(feature = "frame-timing")]
         if self.defer_finish {
             return;
         }
-        if self.pending || self.frame_mask == 0 || self.span_count == 0 {
+        if self.frame_mask == 0 || self.span_count == 0 {
             return;
         }
-        self.inflight_mask = self.frame_mask;
-        self.inflight_slots = self.span_slots;
-        self.inflight_count = self.span_count;
-        self.pending = true;
-        #[cfg(feature = "frame-timing")]
-        if self.frame_mask & (1 << SLOT_COMPOSITE) != 0 {
-            // The last fragment timestamp may still be stale when Metal
-            // resolves counters in the same submission. Keep queries reserved
-            // and copy them in the next submission without waiting on the CPU.
-            self.resolve_next_frame = true;
+        let Some(active) = self.active_slot.take() else {
+            return;
+        };
+        let slot = &mut self.ring[active];
+        if slot.state != SlotState::Idle {
             return;
         }
-        self.resolve_inflight(encoder);
-    }
-
-    pub fn resolve_inflight(&mut self, encoder: &mut w::CommandEncoder) {
-        let queries_used = (self.inflight_count * 2) as u32;
-        encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        slot.inflight_mask = self.frame_mask;
+        slot.inflight_slots = self.span_slots;
+        slot.inflight_count = self.span_count;
+        self.write_cursor = (active + 1) % TIMER_RING;
+        self.frame_mask = 0;
+        self.span_count = 0;
+        self.open_spans = [INVALID_SPAN; STAGE_SLOTS];
+        let composite_bit = {
+            #[cfg(feature = "frame-timing")]
+            {
+                (1u32 << SLOT_POST) | (1u32 << SLOT_COMPOSITE)
+            }
+            #[cfg(not(feature = "frame-timing"))]
+            {
+                1u32 << SLOT_POST
+            }
+        };
+        if slot.inflight_mask & composite_bit != 0 {
+            // The final fragment timestamp may still be stale when Metal
+            // resolves counters in the same submission. Keep this ring slot
+            // reserved and copy it in the next submission while another ring
+            // slot records the next frame at full cadence.
+            slot.state = SlotState::DeferredResolve;
+            return;
+        }
+        slot.resolve_and_map(encoder);
     }
 }

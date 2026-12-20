@@ -43,6 +43,16 @@ pub fn compile(
             .source
             .insert_str("#version 450".len(), "\n#define VELA_BUCKETS 1");
     }
+    if cfg!(feature = "texture-buckets-4") && name == "scene_pbr" {
+        source
+            .source
+            .insert_str("#version 450".len(), "\n#define VELA_BUCKETS_4 1");
+    }
+    if cfg!(feature = "parallax") && name == "scene_pbr" {
+        source
+            .source
+            .insert_str("#version 450".len(), "\n#define VELA_PARALLAX 1");
+    }
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();

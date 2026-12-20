@@ -197,7 +197,9 @@ impl GpuSkin {
             }
             dst[0] = w;
         }
-        self.pending = true;
+        if !self.history || self.pose_moved(1e-6) {
+            self.pending = true;
+        }
         Ok(bounds)
     }
 }

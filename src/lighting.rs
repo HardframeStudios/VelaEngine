@@ -59,7 +59,7 @@ pub struct LightingPipeline {
     /// Useful for dense instancing where fixed scratch budgets can truncate draws.
     pub reserve_dag_leaves: bool,
     #[cfg(feature = "temporal-upscaling")]
-    pub texture_gradient_scale: f32,
+    pub texture_gradient_scale: [f32; 2],
     pub color: Stream,
     #[cfg(feature = "csm")]
     pub static_streams: [Stream; csm::MAX_CASCADES],
@@ -70,7 +70,11 @@ pub struct LightingPipeline {
     #[cfg(feature = "local-shadows")]
     pub local_shadow_streams: [Stream; vela_lighting::MAX_LOCAL_SHADOWS],
     #[cfg(feature = "local-shadows")]
+    pub local_movable_streams: [Stream; vela_lighting::MAX_LOCAL_SHADOWS],
+    #[cfg(feature = "local-shadows")]
     pub local_shadow_draws: [Vec<gpu::IndexedDraw>; vela_lighting::MAX_LOCAL_SHADOWS],
+    #[cfg(feature = "local-shadows")]
+    pub local_movable_draws: [Vec<gpu::IndexedDraw>; vela_lighting::MAX_LOCAL_SHADOWS],
     #[cfg(feature = "csm")]
     pub movable_layer_valid: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -166,7 +170,7 @@ impl LightingPipeline {
             scene_gpu,
             reserve_dag_leaves: true,
             #[cfg(feature = "temporal-upscaling")]
-            texture_gradient_scale: 1.,
+            texture_gradient_scale: [1., 1.],
             color: Stream::default(),
             #[cfg(feature = "csm")]
             static_streams: std::array::from_fn(|_| Stream::default()),
@@ -177,7 +181,11 @@ impl LightingPipeline {
             #[cfg(feature = "local-shadows")]
             local_shadow_streams: std::array::from_fn(|_| Stream::default()),
             #[cfg(feature = "local-shadows")]
+            local_movable_streams: std::array::from_fn(|_| Stream::default()),
+            #[cfg(feature = "local-shadows")]
             local_shadow_draws: std::array::from_fn(|_| Vec::new()),
+            #[cfg(feature = "local-shadows")]
+            local_movable_draws: std::array::from_fn(|_| Vec::new()),
             #[cfg(feature = "csm")]
             movable_layer_valid: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
@@ -243,6 +251,12 @@ impl LightingPipeline {
     /// True when the GPU device supports GPU-driven cluster culling and whole-instance occlusion.
     pub fn supports_gpu_cull(&self) -> bool {
         self.renderer.supports_gpu_cull
+    }
+
+    /// Bind a custom `D2Array` texture view of spotlight cookie/gobo projection maps.
+    #[cfg(feature = "spot-cookies")]
+    pub fn set_spot_cookies(&mut self, view: Option<w::TextureView>) {
+        self.renderer.set_spot_cookies(view);
     }
 
     /// Synchronize shadow cache target generation before `SceneLightingExtractor::extract`.
@@ -392,23 +406,45 @@ impl LightingPipeline {
         #[cfg(feature = "local-shadows")]
         {
             self.renderer.prepare_local_shadows(
-                settings.local_shadows.budget,
+                extracted.local_shadows.allocated_budget,
                 settings.local_shadows.resolution,
             );
             self.renderer
                 .local_shadows
                 .upload_uniform(queue, &extracted.local_shadows.uniform);
-            let mut mask = extracted.local_shadows.dirty_mask;
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
+            let mut view_mask = extracted.local_shadows.dirty_mask;
+            while view_mask != 0 {
+                let slot = view_mask.trailing_zeros() as usize;
+                view_mask &= view_mask - 1;
                 self.renderer.local_shadows.upload_view(
                     queue,
                     slot,
                     &extracted.local_shadows.views[slot],
                 );
-                let list = &extracted.local_shadows.lists[slot];
+            }
+            let mut smask = extracted.local_shadows.static_dirty_mask;
+            while smask != 0 {
+                let slot = smask.trailing_zeros() as usize;
+                smask &= smask - 1;
+                let list = &extracted.local_shadows.static_lists[slot];
                 self.local_shadow_streams[slot].upload(
+                    &device,
+                    queue,
+                    crate::gpu::StreamInput {
+                        rows: list.draw_rows(),
+                        batches: &list.batches,
+                        clusters: &[],
+                        boxes: &[],
+                    },
+                    &mut gpu.pool,
+                )?;
+            }
+            let mut mmask = extracted.local_shadows.movable_dirty_mask;
+            while mmask != 0 {
+                let slot = mmask.trailing_zeros() as usize;
+                mmask &= mmask - 1;
+                let list = &extracted.local_shadows.movable_lists[slot];
+                self.local_movable_streams[slot].upload(
                     &device,
                     queue,
                     crate::gpu::StreamInput {
@@ -511,7 +547,7 @@ impl LightingPipeline {
             #[cfg(feature = "temporal-upscaling")]
             texture_gradient_scale: self.texture_gradient_scale,
             #[cfg(not(feature = "temporal-upscaling"))]
-            texture_gradient_scale: 1.,
+            texture_gradient_scale: [1., 1.],
             clear_color: extracted.volumetrics.clear_color,
             width: extent[0],
             height: extent[1],
@@ -814,34 +850,70 @@ impl LightingPipeline {
 
             #[cfg(feature = "local-shadows")]
             if extracted.local_shadows.dirty_mask != 0 {
-                let mut local_draws = std::mem::take(&mut self.local_shadow_draws);
-                let mut passes = Vec::with_capacity(vela_lighting::MAX_LOCAL_SHADOWS);
-                let mut mask = extracted.local_shadows.dirty_mask;
-                while mask != 0 {
-                    let slot = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
+                let mut static_draws = std::mem::take(&mut self.local_shadow_draws);
+                let mut movable_draws = std::mem::take(&mut self.local_movable_draws);
+                let mut passes = Vec::with_capacity(vela_lighting::MAX_LOCAL_SHADOWS * 2);
+                let budget = extracted.local_shadows.allocated_budget;
+                let mut smask = extracted.local_shadows.static_dirty_mask;
+                while smask != 0 {
+                    let slot = smask.trailing_zeros() as usize;
+                    smask &= smask - 1;
                     resolve_shadow_draws(
                         &self.local_shadow_streams[slot],
-                        &extracted.local_shadows.lists[slot],
+                        &extracted.local_shadows.static_lists[slot],
                         pool,
-                        &mut local_draws[slot],
+                        &mut static_draws[slot],
                     );
                 }
-                let mut mask = extracted.local_shadows.dirty_mask;
-                while mask != 0 {
-                    let slot = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
+                let mut mmask = extracted.local_shadows.movable_dirty_mask;
+                while mmask != 0 {
+                    let slot = mmask.trailing_zeros() as usize;
+                    mmask &= mmask - 1;
+                    resolve_shadow_draws(
+                        &self.local_movable_streams[slot],
+                        &extracted.local_shadows.movable_lists[slot],
+                        pool,
+                        &mut movable_draws[slot],
+                    );
+                }
+                // Static passes run first so subsequent movable overlays can copy fresh static depth.
+                let mut smask = extracted.local_shadows.static_dirty_mask;
+                while smask != 0 {
+                    let slot = smask.trailing_zeros() as usize;
+                    smask &= smask - 1;
                     passes.push(vela_lighting::gpu_local_shadows::LocalShadowPassInput {
                         slot,
+                        target_layer: slot as u32,
+                        copy_from_layer: None,
+                        clear: true,
                         stream: stream_ref(
                             buffers,
                             &self.local_shadow_streams[slot],
-                            &local_draws[slot],
+                            &static_draws[slot],
+                        ),
+                    });
+                }
+                let mut mmask = extracted.local_shadows.movable_dirty_mask;
+                while mmask != 0 {
+                    let slot = mmask.trailing_zeros() as usize;
+                    mmask &= mmask - 1;
+                    let copy_static =
+                        (extracted.local_shadows.copy_static_mask & (1u32 << slot)) != 0;
+                    passes.push(vela_lighting::gpu_local_shadows::LocalShadowPassInput {
+                        slot,
+                        target_layer: slot as u32 + budget,
+                        copy_from_layer: copy_static.then_some(slot as u32),
+                        clear: !copy_static,
+                        stream: stream_ref(
+                            buffers,
+                            &self.local_movable_streams[slot],
+                            &movable_draws[slot],
                         ),
                     });
                 }
                 self.renderer.encode_local_shadows(encoder, &passes);
-                self.local_shadow_draws = local_draws;
+                self.local_shadow_draws = static_draws;
+                self.local_movable_draws = movable_draws;
             }
             self.renderer
                 .encode_opaque_into(encoder, target, &main_ref, &shadow_inputs, clear);

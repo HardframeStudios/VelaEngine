@@ -47,6 +47,15 @@ impl ColorGrade {
     /// Select the built-in AgX display transform and look.
     pub fn with_agx(mut self, look: AgxLook) -> Self {
         self.agx = Some(look);
+        self.pbr_neutral = false;
+        self
+    }
+
+    /// Select the built-in Khronos PBR Neutral display transform.
+    pub fn with_pbr_neutral(mut self) -> Self {
+        self.agx = None;
+        self.filmic = false;
+        self.pbr_neutral = true;
         self
     }
 }

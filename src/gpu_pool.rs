@@ -212,6 +212,17 @@ pub struct GeometryPool {
     pub scratch_verts: Vec<u32>,
 }
 
+/// Capacity hint passed to [`GeometryPool::reserve`] before loading large scenes
+/// to eliminate frame-1 power-of-two reallocations and temporary 2x VRAM spikes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolReserve {
+    pub vertices: u64,
+    pub indices: u64,
+    pub clusters: u64,
+    pub cluster_verts: u64,
+    pub cluster_tris: u64,
+}
+
 impl GeometryPool {
     pub const VERTEX_BYTES: u64 = size_of::<Vertex>() as u64;
     pub const CLUSTER_BYTES: u64 = size_of::<GpuClusterMeta>() as u64;
@@ -755,6 +766,29 @@ impl GeometryPool {
         slot.cluster_tri_offset = ct_off;
         slot.cluster_tri_count = ct_cnt;
         Ok(())
+    }
+
+    /// Preallocate pool capacities so subsequent uploads avoid incremental repacks.
+    pub fn reserve(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        hint: PoolReserve,
+    ) -> Result<(), BufferTooLarge> {
+        let need_v = hint.vertices.saturating_sub(self.vertex_len);
+        let need_i = hint.indices.saturating_sub(self.index_len);
+        let need_c = hint.clusters.saturating_sub(self.cluster_len);
+        let need_cv = hint.cluster_verts.saturating_sub(self.cluster_vert_len);
+        let need_ct = hint.cluster_tris.saturating_sub(self.cluster_tri_len);
+        if self.vertex_capacity >= hint.vertices
+            && self.index_capacity >= hint.indices
+            && self.cluster_capacity >= hint.clusters
+            && self.cluster_vert_capacity >= hint.cluster_verts
+            && self.cluster_tri_capacity >= hint.cluster_tris
+        {
+            return Ok(());
+        }
+        self.repack(device, queue, [need_v, need_i, need_c, need_cv, need_ct])
     }
 
     /// Compact all live geometries from offset 0, growing any buffer whose capacity is exceeded.

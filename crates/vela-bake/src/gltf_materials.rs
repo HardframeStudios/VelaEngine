@@ -1,83 +1,138 @@
-use super::{Bake, Surface, resource};
-use crate::maps;
+//! glTF 2.0 material textures: streaming per-slot decode, content-hash dedup,
+//! optional constant-map folding, resolution capping, and Toksvig roughness mips.
+use super::resource;
+use crate::{Bake, BakeOptions, maps};
 use anyhow::{Result, ensure};
 use gltf::{Document, material::AlphaMode};
 use image::{
     Rgba, RgbaImage,
     imageops::{FilterType, resize},
 };
-use std::{borrow::Cow, path::Path};
-use vela::asset::Slot;
+use std::{borrow::Cow, collections::HashMap, path::Path};
+use vela::asset::{Profile, Slot, Surface};
 
-/// Unique source-image pairs per array. ORM can use separate occlusion and
-/// metallic-roughness images, or either alone with identity missing channels.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sources(pub Option<usize>, pub Option<usize>);
 
-pub fn layer(keys: &mut Vec<Sources>, sources: Sources) -> u32 {
-    if sources == Sources(None, None) {
-        return 0;
-    }
-    if let Some(i) = keys.iter().position(|&k| k == sources) {
-        return i as u32 + 1;
-    }
-    keys.push(sources);
-    keys.len() as u32
-}
-
 pub fn import(doc: &Document, buffers: &[Cow<'_, [u8]>], root: Option<&Path>) -> Result<Bake> {
-    import_profile(doc, buffers, root, vela::asset::Profile::Bc)
+    import_profile(doc, buffers, root, Profile::Bc)
 }
 pub fn import_profile(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
     root: Option<&Path>,
-    profile: vela::asset::Profile,
+    profile: Profile,
 ) -> Result<Bake> {
-    import_selected(
-        doc,
-        buffers,
-        root,
-        profile,
-        &vec![true; doc.materials().len()],
-    )
+    let used = vec![true; doc.materials().len()];
+    import_selected(doc, buffers, root, profile, &used)
 }
 
 pub fn import_selected(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
     root: Option<&Path>,
-    profile: vela::asset::Profile,
-    selected: &[bool],
+    profile: Profile,
+    used_material: &[bool],
 ) -> Result<Bake> {
-    ensure!(
-        selected.len() == doc.materials().len(),
-        "invalid material selection"
-    );
-    if doc.extensions_used().any(|e| e == "KHR_texture_transform") {
-        eprintln!("glTF: KHR_texture_transform is not applied; bake transforms into TEXCOORD_0");
+    let opts = BakeOptions {
+        profile,
+        ..BakeOptions::default()
+    };
+    import_selected_with_options(doc, buffers, root, &opts, used_material)
+}
+
+/// FNV-1a 64-bit content hash over `(width, height, raw RGBA bytes)`.
+#[inline]
+fn image_content_hash(img: &RgbaImage) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in img
+        .width()
+        .to_le_bytes()
+        .into_iter()
+        .chain(img.height().to_le_bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    if doc.samplers().any(|s| {
-        s.wrap_s() != gltf::texture::WrappingMode::Repeat
-            || s.wrap_t() != gltf::texture::WrappingMode::Repeat
-            || s.mag_filter().is_some()
-            || s.min_filter().is_some()
-    }) {
-        eprintln!("glTF: custom sampler settings are replaced by Vela's repeat sampler");
+    let raw = img.as_raw();
+    let (chunks, tail) = raw.as_chunks::<8>();
+    for chunk in chunks {
+        h ^= u64::from_le_bytes(*chunk);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    for &b in tail {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Detect whether every pixel in `img` equals pixel 0 within +/-1 LSB.
+#[inline]
+fn constant_pixel(img: &RgbaImage) -> Option<[u8; 4]> {
+    let raw = img.as_raw();
+    if raw.len() < 4 {
+        return None;
+    }
+    let first = [raw[0], raw[1], raw[2], raw[3]];
+    for px in raw.as_chunks::<4>().0 {
+        if px[0].abs_diff(first[0]) > 1
+            || px[1].abs_diff(first[1]) > 1
+            || px[2].abs_diff(first[2]) > 1
+            || px[3].abs_diff(first[3]) > 1
+        {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+fn decode_image(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    index: usize,
+) -> Result<RgbaImage> {
+    let image = doc
+        .images()
+        .nth(index)
+        .ok_or_else(|| anyhow::anyhow!("missing image {index}"))?;
+    let data = match image.source() {
+        gltf::image::Source::Uri { uri, .. } => Cow::Owned(resource(uri, root)?),
+        gltf::image::Source::View { view, .. } => {
+            Cow::Borrowed(&buffers[view.buffer().index()][view.offset()..][..view.length()])
+        }
+    };
+    Ok(image::load_from_memory(&data)?.into_rgba8())
+}
+
+pub fn import_selected_with_options(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    opts: &BakeOptions,
+    used_material: &[bool],
+) -> Result<Bake> {
+    let profile = opts.profile;
     let mut bake = Bake {
         profile,
-        materials: Vec::with_capacity(doc.materials().len() + 1),
-        geometries: Vec::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum()),
-        nodes: Vec::with_capacity(doc.nodes().len()),
         ..Bake::default()
     };
-    let mut keys: [Vec<Sources>; 4] =
-        std::array::from_fn(|_| Vec::with_capacity(doc.materials().len()));
-    for (m, &use_material) in doc.materials().zip(selected) {
-        if !use_material {
-            continue;
+    let mut keys: [Vec<Sources>; 4] = Default::default();
+    let layer = |list: &mut Vec<Sources>, key: Sources| {
+        if key == Sources(None, None) {
+            return 0;
         }
+        list.iter().position(|&x| x == key).unwrap_or_else(|| {
+            list.push(key);
+            list.len() - 1
+        }) as u32
+            + 1
+    };
+    for m in doc
+        .materials()
+        .filter(|m| m.index().is_none_or(|i| used_material[i]))
+    {
         let pbr = m.pbr_metallic_roughness();
         let base = pbr.base_color_texture();
         let normal = m.normal_texture();
@@ -119,54 +174,221 @@ pub fn import_selected(
             maps,
         });
     }
-    let mut used = vec![false; doc.images().len()];
-    for &Sources(a, b) in keys.iter().flatten() {
-        for id in a.into_iter().chain(b) {
-            used[id] = true;
-        }
-    }
-    let mut images = Vec::with_capacity(doc.images().len());
-    for (image, needed) in doc.images().zip(used) {
-        if !needed {
-            images.push(RgbaImage::default());
-            continue;
-        }
-        let data = match image.source() {
-            gltf::image::Source::Uri { uri, .. } => Cow::Owned(resource(uri, root)?),
-            gltf::image::Source::View { view, .. } => {
-                Cow::Borrowed(&buffers[view.buffer().index()][view.offset()..][..view.length()])
-            }
-        };
-        images.push(image::load_from_memory(&data)?.into_rgba8());
-    }
-    for (slot, sources) in Slot::ALL.into_iter().zip(keys) {
+
+    // Track per-material original normal layer index (1-based) so Slot::Orm can pair
+    // each ORM layer with its material's unnormalized NormalVariancePyramid for Toksvig folding.
+    let orig_normal_maps: Vec<u32> = bake.materials.iter().map(|m| m.maps[1]).collect();
+    let mut normal_variances: Vec<Option<maps::NormalVariancePyramid>> = Vec::new();
+    let mut normal_layer_map: Vec<u32> = Vec::new();
+
+    // Process Normal BEFORE Orm so Toksvig normal variance pyramids feed directly into Orm mips,
+    // and stream/drop decoded images per-slot to keep peak RSS minimal on 4K scenes.
+    let slot_order = [Slot::Base, Slot::Normal, Slot::Orm, Slot::Emissive];
+    let effort = opts.effort.to_compressor();
+    for slot in slot_order {
+        let s_idx = slot as usize;
+        let sources = &keys[s_idx];
         if sources.is_empty() {
             continue;
         }
-        let mut layers = Vec::with_capacity(sources.len());
-        for Sources(first, second) in sources {
-            layers.push(match (slot, first, second) {
-                (Slot::Orm, ao, mr) => {
-                    Cow::Owned(orm(ao.map(|i| &images[i]), mr.map(|i| &images[i])))
+        let max_dim = opts.effective_max_size(slot);
+        let mut decoded_cache: HashMap<usize, RgbaImage> = HashMap::new();
+        let mut fetch = |img_idx: usize| -> Result<RgbaImage> {
+            if let Some(cached) = decoded_cache.get(&img_idx) {
+                return Ok(cached.clone());
+            }
+            let mut img = decode_image(doc, buffers, root, img_idx)?;
+            if let Some(scaled) = maps::clamp_extent(&img, max_dim) {
+                img = scaled;
+            }
+            decoded_cache.insert(img_idx, img.clone());
+            Ok(img)
+        };
+
+        let mut raw_layers: Vec<RgbaImage> = Vec::with_capacity(sources.len());
+        for &Sources(first, second) in sources {
+            let mut img = match (slot, first, second) {
+                (Slot::Orm, ao_i, mr_i) => {
+                    let ao_img = match ao_i {
+                        Some(i) => Some(fetch(i)?),
+                        None => None,
+                    };
+                    let mr_img = match mr_i {
+                        Some(i) => Some(fetch(i)?),
+                        None => None,
+                    };
+                    orm(ao_img.as_ref(), mr_img.as_ref())
                 }
-                // Vela reconstructs +dP/dv; glTF's tangent +Y is -dP/dv
-                // with its upper-left texture origin. Convert before filtering.
+                // Vela reconstructs +dP/dv; glTF's tangent +Y is -dP/dv with upper-left origin.
                 (Slot::Normal, Some(i), _) => {
-                    let mut normal = images[i].clone();
+                    let mut normal = fetch(i)?;
                     flip_green(normal.as_mut());
-                    Cow::Owned(normal)
+                    normal
                 }
-                (_, Some(i), _) => Cow::Borrowed(&images[i]),
+                (_, Some(i), _) => fetch(i)?,
                 _ => anyhow::bail!("missing image"),
-            });
+            };
+            if let Some(scaled) = maps::clamp_extent(&img, max_dim) {
+                img = scaled;
+            }
+            raw_layers.push(img);
         }
+        // Release raw source cache immediately before dedup/compression.
+        drop(decoded_cache);
+
+        // Content-hash deduplication + optional constant-map folding.
+        let mut unique_layers: Vec<RgbaImage> = Vec::with_capacity(raw_layers.len());
+        let mut hash_to_idx: HashMap<u64, Vec<usize>> = HashMap::new();
+        // 1-based remap from old layer index -> new 1-based index (0 = folded away).
+        let mut dedup_remap = vec![0u32; raw_layers.len() + 1];
+        let mut folded_const: Vec<Option<[u8; 4]>> = vec![None; raw_layers.len() + 1];
+
+        for (old_i, img) in raw_layers.into_iter().enumerate() {
+            if opts.fold_constant_maps
+                && let Some(c) = constant_pixel(&img)
+            {
+                let foldable = match slot {
+                    // Fold flat normals (~128,128,255) away completely.
+                    Slot::Normal => {
+                        c[0].abs_diff(128) <= 2 && c[1].abs_diff(128) <= 2 && c[2] >= 250
+                    }
+                    // Fold constant base/ORM/emissive maps into Surface scalar factors.
+                    Slot::Base | Slot::Orm | Slot::Emissive => true,
+                    Slot::Environment => false,
+                };
+                if foldable {
+                    folded_const[old_i + 1] = Some(c);
+                    dedup_remap[old_i + 1] = 0;
+                    continue;
+                }
+            }
+            let h = image_content_hash(&img);
+            let existing = hash_to_idx.get(&h).and_then(|cand| {
+                cand.iter().copied().find(|&j| {
+                    unique_layers[j].dimensions() == img.dimensions()
+                        && unique_layers[j].as_raw() == img.as_raw()
+                })
+            });
+            if let Some(j) = existing {
+                dedup_remap[old_i + 1] = (j + 1) as u32;
+            } else {
+                let new_j = unique_layers.len();
+                unique_layers.push(img);
+                hash_to_idx.entry(h).or_default().push(new_j);
+                dedup_remap[old_i + 1] = (new_j + 1) as u32;
+            }
+        }
+
+        // Apply dedup & constant folding to materials.
+        for mat in &mut bake.materials {
+            let old = mat.maps[s_idx] as usize;
+            if old == 0 {
+                continue;
+            }
+            if let Some(c) = folded_const[old] {
+                match slot {
+                    Slot::Base => {
+                        let [r, g, b, a] = c.map(|v| f32::from(v) / 255.0);
+                        mat.base[0] *= maps::linear(r);
+                        mat.base[1] *= maps::linear(g);
+                        mat.base[2] *= maps::linear(b);
+                        mat.base[3] *= a;
+                    }
+                    Slot::Orm => {
+                        let [ao, rough, metal, _] = c.map(|v| f32::from(v) / 255.0);
+                        mat.occlusion_strength *= 1.0 - (1.0 - ao);
+                        mat.roughness *= rough;
+                        mat.metallic *= metal;
+                    }
+                    Slot::Emissive => {
+                        let [r, g, b, _] = c.map(|v| f32::from(v) / 255.0);
+                        mat.emissive[0] *= maps::linear(r);
+                        mat.emissive[1] *= maps::linear(g);
+                        mat.emissive[2] *= maps::linear(b);
+                    }
+                    Slot::Normal | Slot::Environment => {}
+                }
+                mat.maps[s_idx] = 0;
+            } else {
+                mat.maps[s_idx] = dedup_remap[old];
+            }
+        }
+        if slot == Slot::Normal {
+            normal_layer_map = dedup_remap;
+        }
+        if unique_layers.is_empty() {
+            continue;
+        }
+
+        // Pair each unique ORM layer with its unique NormalVariancePyramid when uniquely linked.
+        let orm_toksvig: Option<Vec<Option<maps::NormalVariancePyramid>>> =
+            if slot == Slot::Orm && opts.toksvig_strength > 0.0 && !normal_variances.is_empty() {
+                let mut paired: Vec<Option<usize>> = vec![None; unique_layers.len()];
+                let mut conflict = vec![false; unique_layers.len()];
+                for (mat_i, mat) in bake.materials.iter().enumerate() {
+                    let orm_id = mat.maps[2] as usize;
+                    let orig_n = orig_normal_maps[mat_i] as usize;
+                    if orm_id == 0 || orig_n == 0 {
+                        continue;
+                    }
+                    let n_dedup = normal_layer_map.get(orig_n).copied().unwrap_or(0) as usize;
+                    if n_dedup == 0 {
+                        continue;
+                    }
+                    let o_idx = orm_id - 1;
+                    let n_idx = n_dedup - 1;
+                    if let Some(prev) = paired[o_idx] {
+                        if prev != n_idx {
+                            conflict[o_idx] = true;
+                            paired[o_idx] = None;
+                        }
+                    } else if !conflict[o_idx] {
+                        paired[o_idx] = Some(n_idx);
+                    }
+                }
+                Some(
+                    paired
+                        .into_iter()
+                        .map(|ni| ni.and_then(|i| normal_variances.get(i).and_then(Clone::clone)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        let capture_var =
+            slot == Slot::Normal && opts.toksvig_strength > 0.0 && !keys[2].is_empty();
         #[cfg(feature = "texture-buckets")]
-        maps::bucket(&mut bake, slot, &layers)?;
+        maps::bucket_with_options(
+            &mut bake,
+            slot,
+            &unique_layers,
+            (effort, opts.compress_bc1, usize::from(opts.max_buckets)),
+            maps::ToksvigArgs {
+                input: orm_toksvig.as_deref(),
+                strength: opts.toksvig_strength,
+                output: capture_var.then_some(&mut normal_variances),
+            },
+        )?;
         #[cfg(not(feature = "texture-buckets"))]
         {
-            let cutoffs = maps::alpha_masks(slot, &bake.materials, layers.len());
-            bake.textures[slot as usize] =
-                Some(maps::compress_layers(slot, &layers, profile, &cutoffs)?);
+            let cutoffs = maps::alpha_masks(slot, &bake.materials, unique_layers.len());
+            let toksvig_refs: Option<Vec<Option<&maps::NormalVariancePyramid>>> = orm_toksvig
+                .as_ref()
+                .map(|v| v.iter().map(Option::as_ref).collect());
+            bake.textures[s_idx] = Some(maps::compress_layers_with_options(
+                slot,
+                &unique_layers,
+                &maps::CompressOptions {
+                    profile,
+                    effort,
+                    masks: &cutoffs,
+                    toksvig_in: toksvig_refs.as_deref(),
+                    toksvig_strength: opts.toksvig_strength,
+                    compress_bc1: opts.compress_bc1,
+                },
+                capture_var.then_some(&mut normal_variances),
+            )?);
         }
     }
     Ok(bake)
@@ -187,7 +409,8 @@ pub fn orm(ao: Option<&RgbaImage>, mr: Option<&RgbaImage>) -> RgbaImage {
         Rgba([occlusion, channels[1], channels[2], 255])
     })
 }
-/// Flip normal-map Y in place, preserving red, blue and alpha exactly.
+
+/// Flip normal-map Y in place, preserving red, blue and alpha exactly (NEON + SSE2 + scalar).
 pub fn flip_green(bytes: &mut [u8]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let bytes = {
@@ -199,6 +422,20 @@ pub fn flip_green(bytes: &mut [u8]) {
             // SAFETY: NEON is enabled; each exclusive block spans exactly one
             // unaligned 16-byte load and store. No access touches the tail.
             unsafe { vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), mask)) };
+        }
+        tail
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let bytes = {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = bytes.as_chunks_mut::<16>();
+        // SAFETY: SSE2 is enabled; each exclusive block is 16 valid bytes.
+        unsafe {
+            let mask = _mm_set1_epi32(i32::from_ne_bytes([0, 255, 0, 0]));
+            for block in blocks {
+                let v = _mm_loadu_si128(block.as_ptr().cast());
+                _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_xor_si128(v, mask));
+            }
         }
         tail
     };

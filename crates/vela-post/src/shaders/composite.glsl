@@ -112,6 +112,20 @@ vec3 agx_tonemap(vec3 c) {
     return mix(vec3(0.0), pow(max(out_rgb, vec3(1e-7)), vec3(2.2)), greaterThan(out_rgb, vec3(0.0)));
 }
 
+// Branchless Khronos PBR Neutral tone mapper (2 divisions, exact hue preservation).
+vec3 pbr_neutral(vec3 c) {
+    vec3 color = max(c, vec3(0.0));
+    float x = min(color.r, min(color.g, color.b));
+    float t = min(x, 0.08);
+    color -= vec3(t * (1.0 - 6.25 * t));
+    float p = max(max(color.r, max(color.g, color.b)), 0.76);
+    float new_peak = 1.0 - 0.0576 / (p - 0.52);
+    float d = 0.15 * (p - new_peak);
+    float a = new_peak / (p * (1.0 + d));
+    float b = (p * a) * d;
+    return clamp(color * a + vec3(b), vec3(0.0), vec3(1.0));
+}
+
 vec3 filmic(vec3 c) {
     vec3 x = clamp(c,vec3(0.0),vec3(65504.0));
     vec3 sdr = min(vec3(1.0),x*(2.51*x+0.03)/(x*(2.43*x+0.59)+0.14));
@@ -221,6 +235,7 @@ void main() {
     color = display_transform(color, uv);
 #else
     if (f.agx.x > 0.0) { color = agx_tonemap(color); }
+    else if (f.film.z > 1.5) { color = pbr_neutral(color); }
     else if (f.film.z > 0.0) { color = filmic(color); }
 #endif
     if (f.film.x > 0.0) {

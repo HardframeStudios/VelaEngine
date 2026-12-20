@@ -41,6 +41,16 @@ pub struct History {
     pub published: Option<Instant>,
 }
 
+/// Schema describing an application-registered custom command exposed over MCP & HTTP.
+#[derive(Clone, Debug)]
+pub struct CustomCommandSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object for the command's arguments (`{"type":"object","properties":{...}}`).
+    pub input_schema: Value,
+    pub read_only: bool,
+}
+
 #[derive(Clone)]
 pub struct Hub {
     #[cfg(feature = "capture")]
@@ -48,6 +58,7 @@ pub struct Hub {
     pub history: Arc<RwLock<History>>,
     pub commands: mpsc::SyncSender<Request>,
     pub watch: Arc<Audience>,
+    pub custom_commands: Arc<RwLock<Vec<CustomCommandSpec>>>,
 }
 
 /// When a remote client last asked for anything. A host nobody watches can
@@ -98,6 +109,7 @@ pub struct Recorder {
     pub hub: Hub,
     pub commands: mpsc::Receiver<Request>,
     pub sequence: u64,
+    last_publish: Option<Instant>,
 }
 impl Recorder {
     pub fn new(capacity: usize) -> Self {
@@ -115,15 +127,24 @@ impl Recorder {
                 })),
                 commands: tx,
                 watch: Arc::default(),
+                custom_commands: Arc::new(RwLock::new(Vec::new())),
             },
             commands: rx,
             sequence: 0,
+            last_publish: None,
         }
     }
     /// Replacing a paused pose still gets a distinct, immutable capture ID.
     pub fn publish(&mut self, mut frame: Frame, paused: bool) -> u64 {
         self.sequence += 1;
         frame.sample.capture = self.sequence;
+        let now = Instant::now();
+        if frame.sample.wall_ms == 0.0
+            && let Some(prev) = self.last_publish
+        {
+            frame.sample.wall_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+        }
+        self.last_publish = Some(now);
         let frame = Arc::new(frame);
         #[cfg(feature = "capture")]
         if frame.image.is_some() && !self.hub.media.live.load(Ordering::Relaxed) {
@@ -161,6 +182,28 @@ impl Recorder {
     }
 }
 impl Hub {
+    /// Register an application-defined command so MCP (`tools/list`, `tools/call`)
+    /// and HTTP (`POST /api/command` or `POST /api/<name>`) can invoke it on the host.
+    pub fn register_command(&self, spec: CustomCommandSpec) {
+        let mut list = self
+            .custom_commands
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = list.iter_mut().find(|c| c.name == spec.name) {
+            *existing = spec;
+        } else {
+            list.push(spec);
+        }
+    }
+
+    pub fn has_custom_command(&self, name: &str) -> bool {
+        self.custom_commands
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| c.name == name)
+    }
+
     /// Give a running host up to `patience` to publish a capture younger than
     /// `max_age`. Called for a remote request after [`Audience::touch`]; a paused
     /// host, or one that has not published at all, is not waited for.

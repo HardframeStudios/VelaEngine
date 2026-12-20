@@ -539,3 +539,159 @@ fn gltf_scene_cameras_and_punctual_lights_round_trip() -> Result<()> {
     assert!((sp.penumbra - 0.6).abs() < 1e-4);
     Ok(())
 }
+
+#[test]
+fn vela_v5_dag_and_instantiate_with_lods_roundtrip() -> Result<()> {
+    let fine = Geometry::sphere_geometry(1.0, 16, 8)?;
+    let coarse = Geometry::sphere_geometry(1.0, 8, 4)?;
+    let bake = Bake {
+        build_dag: true,
+        materials: vec![vela::asset::Surface::default()],
+        geometries: vec![fine, coarse],
+        nodes: vec![
+            (
+                vela::asset::Node {
+                    geometry: 1,
+                    material: 1,
+                    ..Default::default()
+                },
+                "Hero".into(),
+            ),
+            (
+                vela::asset::Node {
+                    geometry: 2,
+                    material: 1,
+                    ..Default::default()
+                },
+                "Hero_LOD1".into(),
+            ),
+        ],
+        ..Bake::default()
+    };
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    let dag = asset.geometries[0]
+        .dag()
+        .context("expected serialized ClusterDag")?;
+    assert!(!dag.clusters.is_empty());
+    assert!(!dag.groups.is_empty());
+    assert!(!dag.tiles.is_empty());
+
+    let mut scene = vela::scene::Scene::new();
+    let objs = asset.instantiate_with_lods(&mut scene, &[0.05])?;
+    let hero_mesh = scene
+        .get::<vela::geometry::Mesh>(objs[0])
+        .context("hero mesh")?;
+    assert_eq!(hero_mesh.lods().count(), 1);
+    assert!(
+        !scene.contains(objs[1]),
+        "LOD carrier node should be folded & removed"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "profile-bc", feature = "png"))]
+#[test]
+fn bc1_codec_halves_opaque_albedo_payload() -> Result<()> {
+    use image::{Rgba, RgbaImage};
+    use vela::asset::{ImageCodec, Profile, Slot};
+    let img = RgbaImage::from_pixel(16, 16, Rgba([200, 120, 60, 255]));
+    let bc7 = vela_bake::maps::compress_layers_with_options(
+        Slot::Base,
+        &[&img],
+        &vela_bake::maps::CompressOptions {
+            profile: Profile::Bc,
+            effort: vela_bake::BakeEffort::Fast.to_compressor(),
+            masks: &[],
+            toksvig_in: None,
+            toksvig_strength: 0.0,
+            compress_bc1: false,
+        },
+        None,
+    )?;
+    let bc1 = vela_bake::maps::compress_layers_with_options(
+        Slot::Base,
+        &[&img],
+        &vela_bake::maps::CompressOptions {
+            profile: Profile::Bc,
+            effort: vela_bake::BakeEffort::Fast.to_compressor(),
+            masks: &[],
+            toksvig_in: None,
+            toksvig_strength: 0.0,
+            compress_bc1: true,
+        },
+        None,
+    )?;
+    assert_eq!(bc1.header.codec(), Some(ImageCodec::Bc1));
+    assert_eq!(bc1.bytes.len() * 2, bc7.bytes.len());
+    let mut bake = Bake {
+        materials: vec![vela::asset::Surface {
+            maps: [1, 0, 0, 0],
+            ..Default::default()
+        }],
+        ..Bake::default()
+    };
+    bake.textures[0] = Some(bc1);
+    let encoded = bake.encode()?;
+    let asset = Asset::read(&encoded)?;
+    assert_eq!(
+        asset.images[0]
+            .as_ref()
+            .context("bc1 image")?
+            .header
+            .codec(),
+        Some(ImageCodec::Bc1)
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "texture-buckets-4", feature = "png"))]
+#[test]
+fn four_resolution_buckets_eliminate_upscale_waste() -> Result<()> {
+    use image::RgbaImage;
+    use vela::asset::{BUCKET_FLAGS, Slot, Surface};
+    let maps = [
+        RgbaImage::new(4, 4),
+        RgbaImage::new(8, 8),
+        RgbaImage::new(16, 16),
+        RgbaImage::new(32, 32),
+    ];
+    let mut bake = Bake {
+        materials: [1, 2, 3, 4]
+            .map(|id| Surface {
+                maps: [id, 0, 0, 0],
+                ..Surface::default()
+            })
+            .into(),
+        ..Bake::default()
+    };
+    vela_bake::maps::bucket_with_options(
+        &mut bake,
+        Slot::Base,
+        &maps,
+        (vela_bake::BakeEffort::Fast.to_compressor(), false, 4),
+        vela_bake::maps::ToksvigArgs {
+            input: None,
+            strength: 0.0,
+            output: None,
+        },
+    )?;
+    for tier in 0..4 {
+        let tex = bake.textures[tier * 5].as_ref().context("tier texture")?;
+        assert_eq!(tex.upscale_waste_bytes, 0);
+        assert_eq!(tex.header.width, 4 << tier);
+    }
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+    let ids: Vec<u32> = asset.materials.iter().map(|s| s.maps[0]).collect();
+    assert_eq!(
+        ids,
+        vec![
+            1 | BUCKET_FLAGS[0],
+            1 | BUCKET_FLAGS[1],
+            1 | BUCKET_FLAGS[2],
+            1 | BUCKET_FLAGS[3],
+        ]
+    );
+    Ok(())
+}

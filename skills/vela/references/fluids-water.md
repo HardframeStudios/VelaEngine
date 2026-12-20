@@ -45,5 +45,5 @@ for pair in &hash.pairs { /* pair.a, pair.b within radius */ }
 ## Surface Mesh, GPU Splat & Water
 
 - **`LiquidSurface` (`liquid-surface`):** `LiquidSurface::new(samples, cells, quads)` (`threshold: 0.55`, `dx = 0.78 * spacing`, `R = 2.4`), `rebuild(&liq) -> bool`, outputs `vertices`/`triangles`.
-- **`LiquidPass` (`gpu-liquid`):** `LiquidPass::new(&device, format, [w,h], cap) -> Option<Self>` (`absorption: (0.83,0.29,0.11)`, `ior: 1.333`, `shutter: 0.`), `resize`, `upload`/`upload_layers`, `accumulate(&mut enc, &depth)`, `draw(&mut pass)`.
+- **`LiquidPass` (`gpu-liquid`):** `LiquidPass::new(&device, format, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, cap) -> Option<Self>` (`absorption: (0.83,0.29,0.11)`, `ior: 1.333`, `shutter: 0.`), `resize`, `upload`/`upload_layers`, `accumulate(&mut enc, &depth)`, `draw(&mut pass)`.
 - **Water (`water`, `gpu-water`, `ripples`, `droplet`):** `Water` (≤8 Gerstner waves) + `WaterPatch::new(&device, format, [w,h], spacing) -> Option<Self>` (`cells: Vec<[f32; 4]>` = `[y, vy, dye, foam]`, `sides: bool`), `upload(&queue, &list, &water, t, dynamic)`, `draw(&mut pass)`. `Fluid::new(nx, ny, dx)` = 2D MAC grid.

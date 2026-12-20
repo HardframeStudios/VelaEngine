@@ -1,11 +1,11 @@
 # Lighting: Sun, Fill, Local Lights, Area Lights, Local Shadows & HDR Cameras
 
-Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`.
+Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`.
 
 ## Invariants & Formulas
 
 - Only `LightingPipeline` shades clustered point/spot/area lights (`Canvas`/`gpu::Renderer` use 1 sun + summed hemispheres). `STAGE_ALL` leaves **fog & SSR OFF**; toggle bits with `settings.set_stage(bit, true)`.
-- **No native spotlight cookies/gobos/IES** (add custom HDR pass via [embedding.md](embedding.md)). `MAX_LOCAL_SHADOWS = 16` (`local_shadows.budget` defaults to **`0`**!); `lights_buffer` grows dynamically from `1024`; `max_lights_per_cell` defaults `128` (`1..=256`).
+- **Spotlight cookies (`spot-cookies`):** `SpotLight::with_cookie_map(layer)` / `LocalLight::with_cookie_map(layer)` + `pipe.set_spot_cookies(Some(texture.view.clone()))` projects 2D-array masks into spotlight cones. `MAX_LOCAL_SHADOWS = 32` (`local_shadows.budget` defaults to **`8`**, with dual static/movable shadow caching, `shadow_layers` filtering, and volumetric occlusion); `lights_buffer` grows dynamically from `1024`; `max_lights_per_cell` defaults `128` (`1..=256`). Zero-intensity lights & zero-sun CSM/contact shadows are auto-bypassed.
 - **Light math:**
   - Sun dir toward sun = `normalize(pos - target)`; radiance = `color * intensity` (not distance-attenuated).
   - Hemisphere diffuse blends `ground -> sky` by `(1 + n.y) / 2` (replaced by installed IBL `Probe`).
@@ -22,7 +22,7 @@ Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadow
 // SpotLight    { color: ONE, intensity: 1., distance: 0., angle: FRAC_PI_3, penumbra: 0.2, decay: 2., target: None, cast_shadow: false }
 // RectAreaLight{ color: ONE, intensity: 10., width: 1., height: 1., distance: 0., decay: 2., cast_shadow: false } // V4 asset-scene AREA
 // LocalLight::point(c, r) / spot(c, r, inner, outer) + .with_direction/.with_decay/.with_falloff_exponent/.with_shadows
-// LocalShadowConfig { budget: 0, resolution: 512, depth_bias: 0.0005, normal_bias: 1.5, retention_hysteresis: 1.15, rect_fov_degrees: 130., near_fraction: 0.005, min_near: 0.05, max_near: 0.25 }
+// LocalShadowConfig { budget: 8, resolution: 512, depth_bias: 0.0005, normal_bias: 1.5, retention_hysteresis: 1.15, rect_fov_degrees: 130., near_fraction: 0.005, min_near: 0.05, max_near: 0.25, shadow_layers: u32::MAX, lod_texels: 1.5 }
 // LightGridConfig   { enabled: true, pixel_size_shift: 5, z_slices: 32, log_z_scale: 4., max_distance: 800., max_lights_per_cell: 128, max_culled_entries: 1_048_576 }
 use vela::{lighting::LightingPipeline, prelude::*};
 
@@ -32,10 +32,11 @@ pipe.settings.csm.shadow_size = 1024;
 scene.add("sun").at(4., 7., 3.).with(DirectionalLight::new(Vec3::new(1.,0.94,0.84), 3.2).with_target(Vec3::ZERO).with_shadows(true));
 scene.add("spot").at(-3., 4., 2.).with(SpotLight::new(Vec3::ONE, 30., 12., 0.5, 0.3).with_target(Vec3::ZERO).with_shadows(true));
 pipe.render(&queue, &mut scene, camera, &target)?;
-let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, active_local_shadows, local_shadow_cache_hits
+let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits
 ```
 
-- **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, DirectOnly, IndirectOnly, LightClusters, Cascades, Gtao, BentNormals, ContactShadows, Clusters}`. Return to `Lit` before tuning [post.md](post.md).
+- **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, DirectOnly, IndirectOnly, LightClusters, Cascades, Gtao, BentNormals, ContactShadows, GeometryClusters}`. Return to `Lit` before tuning [post.md](post.md).
+- **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)
 

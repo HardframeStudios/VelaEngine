@@ -79,6 +79,8 @@ pub mod gpu_pyramid;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_targets;
+#[cfg(feature = "gpu")]
+pub use gpu_targets::{ScreenViews, reverse_z_shadow_sampler};
 
 #[cfg(feature = "gpu")]
 pub mod gpu_timers;
@@ -300,6 +302,10 @@ pub struct PassTimings {
     pub froxel_fog_ms: Option<f64>,
     pub lighting_ms: Option<f64>,
     pub tonemap_ms: Option<f64>,
+    pub local_shadows_ms: Option<f64>,
+    pub mip_blur_ms: Option<f64>,
+    pub optics_ms: Option<f64>,
+    pub post_ms: Option<f64>,
 }
 
 impl PassTimings {
@@ -358,6 +364,10 @@ impl PassTimings {
             self.froxel_fog_ms,
             self.lighting_ms,
             self.tonemap_ms,
+            self.local_shadows_ms,
+            self.mip_blur_ms,
+            self.optics_ms,
+            self.post_ms,
         ];
         let mut any = false;
         let mut sum = 0.0;

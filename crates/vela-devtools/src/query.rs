@@ -94,6 +94,7 @@ pub enum Action {
 pub enum Command {
     Control(Action),
     Edit(Edit),
+    Custom { name: String, args: Value },
 }
 
 #[derive(Deserialize)]
@@ -109,11 +110,14 @@ pub enum Query {
     },
     Frame {
         include_nodes: Option<bool>,
+        include_batches: Option<bool>,
         capture: Option<u64>,
     },
     Scene {
         capture: Option<u64>,
         search: Option<String>,
+        parent: Option<String>,
+        recursive: Option<bool>,
         offset: Option<usize>,
         limit: Option<usize>,
     },
@@ -134,6 +138,11 @@ pub enum Query {
         action: Action,
     },
     Edit(Edit),
+    Command {
+        name: String,
+        #[serde(default)]
+        args: Value,
+    },
 }
 impl Query {
     pub fn parse(tool: &str, args: Value) -> anyhow::Result<Self> {
@@ -163,21 +172,60 @@ pub fn search_matches(value: &str, search: &str) -> bool {
     })
 }
 
-pub fn scene_page(
-    frame: &Frame,
-    search: Option<String>,
-    offset: Option<usize>,
-    limit: Option<usize>,
-) -> anyhow::Result<ScenePage<'_>> {
-    let search = search.unwrap_or_default().to_lowercase();
-    let limit = limit.unwrap_or(100);
+pub struct SceneQuery {
+    pub search: Option<String>,
+    pub parent: Option<String>,
+    pub recursive: bool,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub fn scene_page(frame: &Frame, q: SceneQuery) -> anyhow::Result<ScenePage<'_>> {
+    let search = q.search.unwrap_or_default().to_lowercase();
+    let limit = q.limit.unwrap_or(100);
     if !(1..=500).contains(&limit) {
         bail!("limit must be in 1..=500");
     }
-    let offset = offset.unwrap_or(0);
+    let offset = q.offset.unwrap_or(0);
+    let descendants: Option<std::collections::HashSet<&str>> = if let Some(ref pid) = q.parent
+        && q.recursive
+    {
+        let parent_of: HashMap<&str, Option<&str>> = frame
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.parent.as_deref()))
+            .collect();
+        let mut set = std::collections::HashSet::new();
+        for n in &frame.nodes {
+            let mut cur = n.parent.as_deref();
+            let mut depth = 0usize;
+            while let Some(p) = cur
+                && depth <= frame.nodes.len()
+            {
+                if p == pid.as_str() {
+                    set.insert(n.id.as_str());
+                    break;
+                }
+                cur = parent_of.get(p).copied().flatten();
+                depth += 1;
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
     let mut nodes = Vec::with_capacity(limit.min(frame.nodes.len()));
     let mut total = 0;
     for n in &frame.nodes {
+        if let Some(ref pid) = q.parent {
+            if let Some(ref set) = descendants {
+                if !set.contains(n.id.as_str()) {
+                    continue;
+                }
+            } else if n.parent.as_deref() != Some(pid.as_str()) {
+                continue;
+            }
+        }
         if !search.is_empty()
             && !search_matches(&n.name, &search)
             && !n.id.contains(&search)
@@ -241,20 +289,36 @@ impl Hub {
     /// Stream full snapshots straight into JSON, avoiding a second object tree
     /// and promotion of every f32 to an unnecessarily long f64 on the wire.
     pub fn query_json(&self, tool: &str, args: Value) -> anyhow::Result<String> {
+        if self.has_custom_command(tool) {
+            return Ok(serde_json::to_string(&self.send(Command::Custom {
+                name: tool.to_owned(),
+                args,
+            })?)?);
+        }
         match Query::parse(tool, args)? {
             Query::Frame {
                 capture,
                 include_nodes: None | Some(true),
+                include_batches: None | Some(true),
             } => Ok(serde_json::to_string(&*self.frame(capture)?)?),
             Query::Scene {
                 capture,
                 search,
+                parent,
+                recursive,
                 offset,
                 limit,
             } => {
                 let f = self.frame(capture)?;
                 Ok(serde_json::to_string(&scene_page(
-                    &f, search, offset, limit,
+                    &f,
+                    SceneQuery {
+                        search,
+                        parent,
+                        recursive: recursive.unwrap_or(false),
+                        offset,
+                        limit,
+                    },
                 )?)?)
             }
             Query::Timeline { limit } => Ok(serde_json::to_string(&timeline_data(self, limit)?)?),
@@ -267,25 +331,50 @@ impl Hub {
             Query::Frame {
                 capture,
                 include_nodes,
+                include_batches,
             } => {
                 let f = self.frame(capture)?;
-                if include_nodes == Some(false) {
-                    return Ok(json!({
-                        "sample":f.sample, "camera":f.camera, "eye":f.eye, "clip":f.clip, "size":f.size,
-                        "batches":f.batches, "systems":f.systems, "metrics":f.metrics, "resources":f.resources, "warnings":f.warnings
-                    }));
+                let want_nodes = include_nodes.unwrap_or(true);
+                let want_batches = include_batches.unwrap_or(true);
+                if !want_nodes || !want_batches {
+                    let mut map = serde_json::Map::new();
+                    map.insert("sample".into(), serde_json::to_value(&f.sample)?);
+                    map.insert("camera".into(), serde_json::to_value(&f.camera)?);
+                    map.insert("eye".into(), serde_json::to_value(&f.eye)?);
+                    map.insert("clip".into(), serde_json::to_value(&f.clip)?);
+                    map.insert("size".into(), serde_json::to_value(&f.size)?);
+                    if want_nodes {
+                        map.insert("nodes".into(), serde_json::to_value(&f.nodes)?);
+                    }
+                    if want_batches {
+                        map.insert("batches".into(), serde_json::to_value(&f.batches)?);
+                    }
+                    map.insert("systems".into(), serde_json::to_value(&f.systems)?);
+                    map.insert("metrics".into(), serde_json::to_value(&f.metrics)?);
+                    map.insert("resources".into(), serde_json::to_value(&f.resources)?);
+                    map.insert("warnings".into(), serde_json::to_value(&f.warnings)?);
+                    return Ok(Value::Object(map));
                 }
                 serde_json::to_value(&*f).map_err(Into::into)
             }
             Query::Scene {
                 capture,
                 search,
+                parent,
+                recursive,
                 offset,
                 limit,
             } => {
                 let f = self.frame(capture)?;
                 Ok(serde_json::to_value(scene_page(
-                    &f, search, offset, limit,
+                    &f,
+                    SceneQuery {
+                        search,
+                        parent,
+                        recursive: recursive.unwrap_or(false),
+                        offset,
+                        limit,
+                    },
                 )?)?)
             }
             Query::Inspect { capture, id } => {
@@ -309,6 +398,7 @@ impl Hub {
             }
             Query::Control { action } => self.send(Command::Control(action)),
             Query::Edit(edit) => self.send(Command::Edit(edit)),
+            Query::Command { name, args } => self.send(Command::Custom { name, args }),
         }
     }
 }

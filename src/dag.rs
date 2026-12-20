@@ -50,8 +50,25 @@ pub struct DagBuildConfig {
     /// would otherwise be locked to seams than available for simplification.
     pub group_size: u32,
     pub fem_normals: bool,
+    /// Measure bidirectional Hausdorff surface deviation after each group
+    /// collapse (`true` = exact error bound, `false` = fast QEM-only bound).
+    pub surface_error: bool,
     /// Use dyadic positions and oct normals instead of full 24-byte vertices.
     pub quantize_vertices: bool,
+}
+
+impl DagBuildConfig {
+    /// Fast DAG build preset skipping Hammer-Stroud FEM normal refitting and
+    /// bidirectional Hausdorff surface sampling (5-10x faster on multi-million
+    /// triangle levels while keeping watertight dyadic quantization).
+    pub fn fast(max_triangles: u32) -> Self {
+        Self {
+            max_triangles,
+            fem_normals: false,
+            surface_error: false,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for DagBuildConfig {
@@ -61,6 +78,7 @@ impl Default for DagBuildConfig {
             max_vertices: MAX_CLUSTER_VERTICES as u32,
             group_size: DAG_GROUP_SIZE as u32,
             fem_normals: true,
+            surface_error: true,
             quantize_vertices: true,
         }
     }

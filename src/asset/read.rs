@@ -51,7 +51,7 @@ impl<'a> Reader<'a> {
         if n == 0
             || h.triangles == 0
             || h.triangles > u32::MAX / 3
-            || h.attributes & !(UV | COLOR | TANGENT) != 0
+            || h.attributes & !(UV | COLOR | TANGENT | DAG) != 0
             || !valid_box(h.center, h.half)
             || h.clusters > h.triangles
             || h.local_vertices >= crate::dag::FULL_VERT_FLAG
@@ -130,6 +130,9 @@ impl<'a> Reader<'a> {
         c.local_verts = verts;
         c.local_tris = tris;
         c.source_triangles = Some(source);
+        if h.attributes & DAG != 0 {
+            c.dag = Some(Arc::new(self.dag()?));
+        }
         Ok(Geometry(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
             pose_bounds: None,
@@ -142,6 +145,133 @@ impl<'a> Reader<'a> {
                 half_size: h.half.into(),
             },
         })))
+    }
+
+    pub fn dag(&mut self) -> Result<crate::dag::ClusterDag, AssetError> {
+        use crate::dag::{ClusterDag, DagCluster, DagGroup, DyadicLattice, INVALID_GROUP};
+        let dh: DagHeader = self.pod()?;
+        if !Vec3::from(dh.origin).is_finite()
+            || !dh.max_child_error.is_finite()
+            || dh.max_lod > u32::from(u16::MAX)
+            || dh.clusters == 0
+            || dh.groups == 0
+        {
+            return Err(BadMesh);
+        }
+        let quantum = 2.0_f32.powi(dh.exp);
+        let inv_quantum = 2.0_f32.powi(-dh.exp);
+        if !(quantum.is_finite() && quantum > 0.0 && inv_quantum.is_finite()) {
+            return Err(BadMesh);
+        }
+        let c_recs = self.array::<DagClusterRecord>(dh.clusters)?;
+        let g_recs = self.array::<DagGroupRecord>(dh.groups)?;
+        let vert_words = self.array::<u32>(dh.vert_words)?;
+        let local_tris = self.array::<u32>(dh.local_tris)?;
+        let mut clusters = Vec::with_capacity(c_recs.len());
+        for r in c_recs {
+            let vw_end = r
+                .vert_word_offset
+                .checked_add(r.vert_word_count)
+                .ok_or(Size)?;
+            let tri_end = r
+                .tri_offset
+                .checked_add(u32::from(r.tri_count))
+                .ok_or(Size)?;
+            if !valid_box(r.center, r.half)
+                || !Vec3::from(r.sphere_center).is_finite()
+                || !(r.radius.is_finite() && r.radius >= 0.0)
+                || !(r.sphere_radius.is_finite() && r.sphere_radius >= 0.0)
+                || r.storage_group >= dh.groups
+                || (r.generating_group != INVALID_GROUP && r.generating_group >= dh.groups)
+                || r.quantized > 1
+                || vw_end > dh.vert_words
+                || tri_end > dh.local_tris
+            {
+                return Err(BadMesh);
+            }
+            clusters.push(DagCluster {
+                center: r.center,
+                radius: r.radius,
+                half: r.half,
+                sphere: BoundingSphere {
+                    center: r.sphere_center,
+                    radius: r.sphere_radius,
+                },
+                cone: r.cone,
+                storage_group: r.storage_group,
+                generating_group: r.generating_group,
+                lod_level: r.lod_level,
+                tri_count: r.tri_count,
+                vert_count: r.vert_count,
+                quantized: r.quantized != 0,
+                vert_word_offset: r.vert_word_offset,
+                vert_word_count: r.vert_word_count,
+                tri_offset: r.tri_offset,
+            });
+        }
+        let mut groups = Vec::with_capacity(g_recs.len());
+        for r in g_recs {
+            let c_end = r
+                .first_cluster
+                .checked_add(u32::from(r.cluster_count))
+                .ok_or(Size)?;
+            let vw_end = r
+                .vert_word_offset
+                .checked_add(r.vert_word_count)
+                .ok_or(Size)?;
+            let tri_end = r.tri_offset.checked_add(r.tri_count).ok_or(Size)?;
+            if !Vec3::from(r.sphere_center).is_finite()
+                || !(r.sphere_radius.is_finite() && r.sphere_radius >= 0.0)
+                || r.error.is_nan()
+                || r.error < 0.0
+                || c_end > dh.clusters
+                || vw_end > dh.vert_words
+                || tri_end > dh.local_tris
+                || r.parent_count > 16
+                || r.parents[..r.parent_count as usize]
+                    .iter()
+                    .any(|&p| p >= dh.groups)
+            {
+                return Err(BadMesh);
+            }
+            groups.push(DagGroup {
+                sphere: BoundingSphere {
+                    center: r.sphere_center,
+                    radius: r.sphere_radius,
+                },
+                error: r.error,
+                lod_level: r.lod_level,
+                cluster_count: r.cluster_count,
+                first_cluster: r.first_cluster,
+                vert_word_offset: r.vert_word_offset,
+                vert_word_count: r.vert_word_count,
+                tri_offset: r.tri_offset,
+                tri_count: r.tri_count,
+                parents: r.parents,
+                parent_count: r.parent_count as u8,
+            });
+        }
+        let tiles = crate::dag::build_dag_tiles(&groups, &clusters);
+        let mut dag = ClusterDag {
+            lattice: DyadicLattice {
+                origin: dh.origin,
+                exp: dh.exp,
+                quantum,
+                inv_quantum,
+            },
+            clusters,
+            groups,
+            tiles,
+            vert_words,
+            local_tris,
+            max_child_error: dh.max_child_error,
+            max_lod: dh.max_lod as u16,
+            leaf_clusters: dh.leaf_clusters,
+            leaf_triangles: dh.leaf_triangles,
+            ..ClusterDag::default()
+        };
+        dag.build_cut_table();
+        Ok(dag)
     }
 }
 
@@ -208,7 +338,7 @@ impl<'a> Asset<'a> {
         }
         let slots = match h.version {
             VERSION => 5,
-            PROFILE_VERSION => IMAGE_SLOTS,
+            PROFILE_VERSION | DAG_VERSION => IMAGE_SLOTS,
             #[cfg(feature = "asset-scene")]
             components::SCENE_VERSION => IMAGE_SLOTS,
             BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
@@ -245,8 +375,15 @@ impl<'a> Asset<'a> {
                 std::str::from_utf8(r.take(n.name_len as usize)?).map_err(|_| AssetError::Node)?;
             nodes.push((n, name));
         }
+        #[cfg(not(feature = "asset-scene"))]
+        if h.version == DAG_VERSION {
+            let count: u32 = r.pod()?;
+            if count != 0 {
+                return Err(AssetError::UnsupportedVersion(h.version));
+            }
+        }
         #[cfg(feature = "asset-scene")]
-        let components = if h.version == components::SCENE_VERSION {
+        let components = if h.version == components::SCENE_VERSION || h.version == DAG_VERSION {
             let count: u32 = r.pod()?;
             if count > h.nodes {
                 return Err(AssetError::Node);
@@ -269,18 +406,29 @@ impl<'a> Asset<'a> {
         for _ in 0..h.textures {
             let header: ImageHeader = r.pod()?;
             let index = header.binding();
-            if header.profile().is_none() || (h.version < PROFILE_VERSION && header.slot >= 256) {
+            let Some(profile) = header.profile() else {
+                return Err(AssetError::Texture);
+            };
+            let Some(codec) = header.codec() else {
+                return Err(AssetError::Texture);
+            };
+            if (h.version < PROFILE_VERSION && header.slot >= 256)
+                || (codec != ImageCodec::Default && profile != Profile::Bc)
+            {
                 return Err(AssetError::Texture);
             }
             let slot = Slot::semantic(index).ok_or(AssetError::Texture)?;
             if index >= slots
                 || images[index].is_some()
-                || header.layers >= BUCKET
+                || header.layers >= BUCKET_LIMIT
                 || header.layers == 0
                 || [header.width, header.height]
                     .iter()
                     .any(|n| *n == 0 || !n.is_multiple_of(4))
             {
+                return Err(AssetError::Texture);
+            }
+            if slot == Slot::Environment && codec != ImageCodec::Default {
                 return Err(AssetError::Texture);
             }
             if slot == Slot::Environment {
@@ -309,8 +457,8 @@ impl<'a> Asset<'a> {
                 if id == 0 {
                     return false;
                 }
-                let index = slot + if id & BUCKET != 0 { 5 } else { 0 };
-                let layer = id & !BUCKET;
+                let index = slot + 5 * bucket_tier(id);
+                let layer = id & !BUCKET_MASK;
                 layer == 0
                     || images
                         .get(index)

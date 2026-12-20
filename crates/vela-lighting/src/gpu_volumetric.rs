@@ -393,6 +393,7 @@ impl VolumetricGpuState {
         device: &w::Device,
         inputs: &FrameInputs<'_>,
         active_mask: u32,
+        shared_pyramid: bool,
     ) -> bool {
         let mut dirty = false;
         let vol_mask = active_mask & STAGE_VOLUMETRICS;
@@ -419,17 +420,13 @@ impl VolumetricGpuState {
             dirty = true;
         }
 
-        let need_pyramid = (vol_mask & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG)) != 0;
+        let need_pyramid = !shared_pyramid && (vol_mask & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG)) != 0;
         if need_pyramid {
             let extent = [inputs.width.max(1), inputs.height.max(1)];
             if self.vol_pyramid.source != extent || self.vol_pyramid.texture.is_none() {
                 self.history_valid = false;
                 self.vol_pyramid.resize(device, extent);
-                self.vol_pyramid_full_view = self
-                    .vol_pyramid
-                    .texture
-                    .as_ref()
-                    .map(|t| t.create_view(&w::TextureViewDescriptor::default()));
+                self.vol_pyramid_full_view = self.vol_pyramid.full_view.clone();
                 dirty = true;
             }
         }
@@ -492,7 +489,11 @@ impl LitRenderer {
         #[cfg(not(feature = "shadow-cache"))]
         let static_arr = &self.shadow_targets.active_array_view;
 
-        let half_depth = self.volumetric.half_depth_view();
+        let occ_half = self
+            .occlusion
+            .as_ref()
+            .and_then(|o| o.pyramid.levels.first());
+        let half_depth = occ_half.unwrap_or_else(|| self.volumetric.half_depth_view());
         if let Some(gr_out) = self.volumetric.god_rays_view.as_ref() {
             self.volumetric.god_rays_bg =
                 Some(self.device.create_bind_group(&w::BindGroupDescriptor {
@@ -537,6 +538,18 @@ impl LitRenderer {
                             binding: 8,
                             resource: w::BindingResource::TextureView(gr_out),
                         },
+                        #[cfg(feature = "local-shadows")]
+                        w::BindGroupEntry {
+                            binding: 9,
+                            resource: w::BindingResource::TextureView(
+                                &self.local_shadows.array_view,
+                            ),
+                        },
+                        #[cfg(feature = "local-shadows")]
+                        w::BindGroupEntry {
+                            binding: 10,
+                            resource: self.local_shadows.uniform.as_entire_binding(),
+                        },
                         w::BindGroupEntry {
                             binding: 13,
                             resource: self.volumetric.fog_ubo.as_entire_binding(),
@@ -546,9 +559,10 @@ impl LitRenderer {
         }
 
         let hiz_full = self
-            .volumetric
-            .vol_pyramid_full_view
+            .occlusion
             .as_ref()
+            .and_then(|o| o.pyramid.full_view.as_ref())
+            .or(self.volumetric.vol_pyramid_full_view.as_ref())
             .unwrap_or(&self.volumetric.dummy_r32_view);
         if let (Some(current), Some(sv), Some(iv)) = (
             self.volumetric.scatter_current.as_ref(),
@@ -581,6 +595,18 @@ impl LitRenderer {
                         w::BindGroupEntry {
                             binding: 4,
                             resource: w::BindingResource::TextureView(hiz_full),
+                        },
+                        #[cfg(feature = "local-shadows")]
+                        w::BindGroupEntry {
+                            binding: 5,
+                            resource: w::BindingResource::TextureView(
+                                &self.local_shadows.array_view,
+                            ),
+                        },
+                        #[cfg(feature = "local-shadows")]
+                        w::BindGroupEntry {
+                            binding: 6,
+                            resource: self.local_shadows.uniform.as_entire_binding(),
                         },
                         w::BindGroupEntry {
                             binding: 7,
@@ -912,7 +938,11 @@ impl LitRenderer {
                 timestamp_writes: ts,
             });
             let volumetric = &mut self.volumetric;
-            volumetric.vol_pyramid.build_levels_in(
+            let pyr = self
+                .occlusion
+                .as_mut()
+                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
+            pyr.build_levels_in(
                 &self.device,
                 &mut pass,
                 source,
@@ -946,13 +976,11 @@ impl LitRenderer {
                 timestamp_writes: ts,
             });
             let volumetric = &mut self.volumetric;
-            volumetric.vol_pyramid.build_levels_in(
-                &self.device,
-                &mut pass,
-                source,
-                clip,
-                pyramid_levels,
-            );
+            let pyr = self
+                .occlusion
+                .as_mut()
+                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
+            pyr.build_levels_in(&self.device, &mut pass, source, clip, pyramid_levels);
             if let Some(bg) = volumetric.god_rays_bg.as_ref() {
                 pass.set_pipeline(&volumetric.god_rays_pipeline);
                 pass.set_bind_group(0, bg, &[]);

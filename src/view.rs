@@ -356,6 +356,8 @@ pub struct RenderList {
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
     pub cloud_visible: Vec<(usize, usize)>,
     pub stats: ViewStats,
+    /// CPU extraction time in milliseconds for the most recent `extract_filtered` call.
+    pub extract_ms: f64,
 }
 impl RenderList {
     pub fn new() -> Self {
@@ -419,6 +421,7 @@ impl RenderList {
             cloud_instances: self.cloud_instances.clone(),
             cloud_objects: self.cloud_objects.clone(),
             stats: self.stats,
+            extract_ms: self.extract_ms,
             ..Self::default()
         }
     }
@@ -540,6 +543,7 @@ impl RenderList {
         height: u32,
         casters_only: bool,
     ) -> Result<(), ViewError> {
+        let extract_start = std::time::Instant::now();
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
         }
@@ -615,6 +619,12 @@ impl RenderList {
             if !fading && mesh_fade.is_some() && self.fade_width() > 0. {
                 self.lod_tags.reserve(found);
             }
+            let proj_px = height as f32 * projection.y_axis.y.abs();
+            let screen_px_per_unit = if proj_px.is_finite() && proj_px > 0.0 {
+                0.5 * proj_px
+            } else {
+                0.0
+            };
             let budget = 2. * cam.lod_pixels / (height as f32 * projection.y_axis.y);
             let view3 = view_affine.matrix3;
             let (x, y, z) = (view3.x_axis, view3.y_axis, view3.z_axis);
@@ -634,6 +644,7 @@ impl RenderList {
                 cam_near: cam.near,
                 budget,
                 inv_budget: if budget > 0. { 1. / budget } else { 0. },
+                screen_px_per_unit,
                 perspective,
                 casters_only,
             };
@@ -717,7 +728,9 @@ impl RenderList {
             self.rows.clear();
             self.instances.clear();
         }
-        self.extract_clouds(scene, camera, cam.layers, &planes)
+        let res = self.extract_clouds(scene, camera, cam.layers, &planes);
+        self.extract_ms = extract_start.elapsed().as_secs_f64() * 1000.0;
+        res
     }
 }
 
@@ -742,6 +755,7 @@ pub struct MeshExtractCtx {
     pub cam_near: f32,
     pub budget: f32,
     pub inv_budget: f32,
+    pub screen_px_per_unit: f32,
     pub perspective: bool,
     pub casters_only: bool,
 }

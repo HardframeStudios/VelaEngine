@@ -360,3 +360,98 @@ fn video_rejects_invalid_limits_before_arming() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn mcp_scene_parent_batches_and_custom_commands() -> Result<()> {
+    let mut rec = Recorder::new(4);
+    let hub = rec.hub.clone();
+    hub.register_command(CustomCommandSpec {
+        name: "teleport".into(),
+        description: "Move player".into(),
+        input_schema: json!({"type": "object", "properties": {"x": {"type": "number"}}}),
+        read_only: false,
+    });
+    let tools = mcp::tools_for(&hub);
+    assert!(
+        tools
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["name"] == "teleport"))
+    );
+
+    let mut frame = Frame::default();
+    let mk = |id: &str, name: &str, parent: Option<&str>| {
+        std::sync::Arc::new(Node {
+            id: id.into(),
+            name: name.into(),
+            parent: parent.map(str::to_string),
+            components: Vec::new(),
+            data: Default::default(),
+            visible: true,
+            inherited: true,
+            position: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            world: [
+                1.0, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
+            camera: None,
+            mesh: None,
+        })
+    };
+    frame.nodes.push(mk("root", "Root", None));
+    frame.nodes.push(mk("child", "Child", Some("root")));
+    frame.nodes.push(mk("grand", "Grand", Some("child")));
+    frame.batches.push(Draw {
+        start: 0,
+        count: 1,
+        vertices: 24,
+        triangles: 12,
+        bytes: 576,
+    });
+    rec.publish(frame, false);
+
+    let direct = hub.query("scene", json!({"parent": "root", "recursive": false}))?;
+    assert_eq!(direct["total"], 1);
+    assert_eq!(direct["nodes"][0]["id"], "child");
+
+    let deep = hub.query("scene", json!({"parent": "root", "recursive": true}))?;
+    assert_eq!(deep["total"], 2);
+
+    let f_no_batches = hub.query(
+        "frame",
+        json!({"include_nodes": false, "include_batches": false}),
+    )?;
+    assert!(f_no_batches.get("batches").is_none());
+
+    let f_batches = hub.query(
+        "frame",
+        json!({"include_nodes": false, "include_batches": true}),
+    )?;
+    assert_eq!(f_batches["batches"].as_array().map(Vec::len), Some(1));
+
+    let hub2 = hub.clone();
+    let handle = std::thread::spawn(move || {
+        hub2.query("command", json!({"name": "teleport", "args": {"x": 42}}))
+    });
+    loop {
+        if let Some(req) = rec.pending() {
+            match req.command {
+                Command::Custom { name, args } => {
+                    assert_eq!(name, "teleport");
+                    let _ = req.reply.send(Ok(json!({"moved": args["x"]})));
+                    break;
+                }
+                _ => {
+                    let _ = req.reply.send(Err(anyhow::anyhow!("unexpected command")));
+                    break;
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+    let resp = handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("join failed"))??;
+    assert_eq!(resp["moved"], 42);
+    Ok(())
+}

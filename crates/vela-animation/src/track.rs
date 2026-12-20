@@ -232,7 +232,14 @@ impl AnimationTrack {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
 /// Interpolate four unit quaternion pairs at fractions in [0,1]. Transpose once so each SIMD
 /// lane follows the same shortest-arc calculation as glam's Quat::slerp.
 #[inline]

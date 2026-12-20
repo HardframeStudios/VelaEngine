@@ -21,6 +21,8 @@ pub struct LocalLight {
     pub spot_inv_cos_diff: f32,
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
+    /// Optional 0-based layer in the spotlight cookie 2D texture array (`spot-cookies` feature).
+    pub cookie_map: Option<u32>,
 }
 
 impl Default for LocalLight {
@@ -41,6 +43,7 @@ impl LocalLight {
             spot_cos_outer: -2.0,
             spot_inv_cos_diff: 1.0,
             cast_shadow: false,
+            cookie_map: None,
         }
     }
 
@@ -59,11 +62,17 @@ impl LocalLight {
             spot_cos_outer: cos_outer,
             spot_inv_cos_diff: 1.0 / (cos_inner - cos_outer).max(1e-4),
             cast_shadow: false,
+            cookie_map: None,
         }
     }
 
     pub fn with_direction(mut self, direction: Vec3) -> Self {
         self.spot_direction = direction.try_normalize();
+        self
+    }
+
+    pub fn with_cookie_map(mut self, layer: u32) -> Self {
+        self.cookie_map = Some(layer);
         self
     }
 
@@ -113,7 +122,12 @@ impl LocalLight {
                 self.falloff_exponent,
             ],
             spot_dir_cos: [dir.x, dir.y, dir.z, self.spot_cos_outer],
-            attenuation: [self.decay.max(0.0), 0.0, 0.0, self.spot_inv_cos_diff],
+            attenuation: [
+                self.decay.max(0.0),
+                0.0,
+                self.cookie_map.map_or(0.0, |c| (c + 1) as f32),
+                self.spot_inv_cos_diff,
+            ],
         }
     }
 }
@@ -211,14 +225,14 @@ impl GpuLocalLight {
     }
 }
 
-/// Maximum simultaneous local shadow map layers (`Depth32Float` 2D array).
-pub const MAX_LOCAL_SHADOWS: usize = 16;
+/// Maximum simultaneous local shadow slots (`Depth32Float` 2D array with static/movable layers).
+pub const MAX_LOCAL_SHADOWS: usize = 32;
 
 /// Optional budgeted local shadow maps for spot, rectangular area, and point lights.
 #[cfg(feature = "local-shadows")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalShadowConfig {
-    /// Active shadow layer budget (`0` disables local shadow allocation and passes; max `16`).
+    /// Active shadow slot budget (`0` disables local shadow allocation and passes; max `32`).
     pub budget: u32,
     /// Square depth map resolution per slot (`64..=2048`).
     pub resolution: u32,
@@ -236,13 +250,18 @@ pub struct LocalShadowConfig {
     pub min_near: f32,
     /// Maximum local shadow frustum near plane in meters.
     pub max_near: f32,
+    /// Render-layer bitmask of meshes allowed to cast local shadows (default `u32::MAX`).
+    /// Exclude first-person viewmodel layers here so animated viewmodels do not invalidate world caches.
+    pub shadow_layers: u32,
+    /// LOD selection error multiplier in shadow texels (`0.0` forces LOD 0; default `1.5`).
+    pub lod_texels: f32,
 }
 
 #[cfg(feature = "local-shadows")]
 impl Default for LocalShadowConfig {
     fn default() -> Self {
         Self {
-            budget: 0,
+            budget: 8,
             resolution: 512,
             depth_bias: 0.0005,
             normal_bias: 1.5,
@@ -251,6 +270,8 @@ impl Default for LocalShadowConfig {
             near_fraction: 0.005,
             min_near: 0.05,
             max_near: 0.25,
+            shadow_layers: u32::MAX,
+            lod_texels: 1.5,
         }
     }
 }

@@ -144,6 +144,164 @@ pub fn closest_distances2_avx2(p: Vec3, t: &TriangleBatch) -> Closest {
     closest_distances2_lanes(p, t)
 }
 
+/// [`closest_distances2`] on four triangles per NEON pass (two passes per 8-lane batch),
+/// using exact non-FMA operations so every lane matches the scalar reference bit-for-bit.
+///
+/// # Safety
+/// Target must support `aarch64` NEON.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub unsafe fn closest_distances2_neon(p: Vec3, t: &TriangleBatch) -> Closest {
+    use core::arch::aarch64::*;
+    let mut out = Closest::default();
+    // SAFETY: compile-time `neon` target feature guarantees all intrinsics are valid,
+    // and every slice offset `base..base + 4` is strictly inside `[f32; 8]`.
+    unsafe {
+        let px = vdupq_n_f32(p.x);
+        let py = vdupq_n_f32(p.y);
+        let pz = vdupq_n_f32(p.z);
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let eps = vdupq_n_f32(1e-20);
+
+        for half in 0..2 {
+            let base = half * 4;
+            let ax = vld1q_f32(t.a[0].as_ptr().add(base));
+            let ay = vld1q_f32(t.a[1].as_ptr().add(base));
+            let az = vld1q_f32(t.a[2].as_ptr().add(base));
+            let bx = vld1q_f32(t.b[0].as_ptr().add(base));
+            let by = vld1q_f32(t.b[1].as_ptr().add(base));
+            let bz = vld1q_f32(t.b[2].as_ptr().add(base));
+            let cx = vld1q_f32(t.c[0].as_ptr().add(base));
+            let cy = vld1q_f32(t.c[1].as_ptr().add(base));
+            let cz = vld1q_f32(t.c[2].as_ptr().add(base));
+
+            let abx = vsubq_f32(bx, ax);
+            let aby = vsubq_f32(by, ay);
+            let abz = vsubq_f32(bz, az);
+            let acx = vsubq_f32(cx, ax);
+            let acy = vsubq_f32(cy, ay);
+            let acz = vsubq_f32(cz, az);
+            let apx = vsubq_f32(px, ax);
+            let apy = vsubq_f32(py, ay);
+            let apz = vsubq_f32(pz, az);
+
+            let dot = |ux, uy, uz, vx, vy, vz| {
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(ux, vx), vmulq_f32(uy, vy)),
+                    vmulq_f32(uz, vz),
+                )
+            };
+            let d1 = dot(abx, aby, abz, apx, apy, apz);
+            let d2 = dot(acx, acy, acz, apx, apy, apz);
+
+            let bpx = vsubq_f32(px, bx);
+            let bpy = vsubq_f32(py, by);
+            let bpz = vsubq_f32(pz, bz);
+            let d3 = dot(abx, aby, abz, bpx, bpy, bpz);
+            let d4 = dot(acx, acy, acz, bpx, bpy, bpz);
+            let vc = vsubq_f32(vmulq_f32(d1, d4), vmulq_f32(d3, d2));
+
+            let cpx = vsubq_f32(px, cx);
+            let cpy = vsubq_f32(py, cy);
+            let cpz = vsubq_f32(pz, cz);
+            let d5 = dot(abx, aby, abz, cpx, cpy, cpz);
+            let d6 = dot(acx, acy, acz, cpx, cpy, cpz);
+            let vb = vsubq_f32(vmulq_f32(d5, d2), vmulq_f32(d1, d6));
+            let va = vsubq_f32(vmulq_f32(d3, d6), vmulq_f32(d5, d4));
+
+            // Inside face.
+            let denom = vdivq_f32(one, vmaxq_f32(vaddq_f32(vaddq_f32(va, vb), vc), eps));
+            let vf = vmulq_f32(vb, denom);
+            let wf = vmulq_f32(vc, denom);
+            let mut qx = vaddq_f32(vaddq_f32(ax, vmulq_f32(abx, vf)), vmulq_f32(acx, wf));
+            let mut qy = vaddq_f32(vaddq_f32(ay, vmulq_f32(aby, vf)), vmulq_f32(acy, wf));
+            let mut qz = vaddq_f32(vaddq_f32(az, vmulq_f32(abz, vf)), vmulq_f32(acz, wf));
+            let mut l0 = vsubq_f32(vsubq_f32(one, vf), wf);
+            let mut l1 = vf;
+            let mut l2 = wf;
+
+            // Edge BC.
+            let d4_m_d3 = vsubq_f32(d4, d3);
+            let d5_m_d6 = vsubq_f32(d5, d6);
+            let on_bc = vandq_u32(
+                vcleq_f32(va, zero),
+                vandq_u32(vcgeq_f32(d4_m_d3, zero), vcgeq_f32(d5_m_d6, zero)),
+            );
+            let w_bc = vdivq_f32(d4_m_d3, vmaxq_f32(vaddq_f32(d4_m_d3, d5_m_d6), eps));
+            qx = vbslq_f32(on_bc, vaddq_f32(bx, vmulq_f32(vsubq_f32(cx, bx), w_bc)), qx);
+            qy = vbslq_f32(on_bc, vaddq_f32(by, vmulq_f32(vsubq_f32(cy, by), w_bc)), qy);
+            qz = vbslq_f32(on_bc, vaddq_f32(bz, vmulq_f32(vsubq_f32(cz, bz), w_bc)), qz);
+            l0 = vbslq_f32(on_bc, zero, l0);
+            l1 = vbslq_f32(on_bc, vsubq_f32(one, w_bc), l1);
+            l2 = vbslq_f32(on_bc, w_bc, l2);
+
+            // Edge AC.
+            let on_ac = vandq_u32(
+                vcleq_f32(vb, zero),
+                vandq_u32(vcgeq_f32(d2, zero), vcleq_f32(d6, zero)),
+            );
+            let w_ac = vdivq_f32(d2, vmaxq_f32(vsubq_f32(d2, d6), eps));
+            qx = vbslq_f32(on_ac, vaddq_f32(ax, vmulq_f32(acx, w_ac)), qx);
+            qy = vbslq_f32(on_ac, vaddq_f32(ay, vmulq_f32(acy, w_ac)), qy);
+            qz = vbslq_f32(on_ac, vaddq_f32(az, vmulq_f32(acz, w_ac)), qz);
+            l0 = vbslq_f32(on_ac, vsubq_f32(one, w_ac), l0);
+            l1 = vbslq_f32(on_ac, zero, l1);
+            l2 = vbslq_f32(on_ac, w_ac, l2);
+
+            // Vertex C.
+            let at_c = vandq_u32(vcgeq_f32(d6, zero), vcleq_f32(d5, d6));
+            qx = vbslq_f32(at_c, cx, qx);
+            qy = vbslq_f32(at_c, cy, qy);
+            qz = vbslq_f32(at_c, cz, qz);
+            l0 = vbslq_f32(at_c, zero, l0);
+            l1 = vbslq_f32(at_c, zero, l1);
+            l2 = vbslq_f32(at_c, one, l2);
+
+            // Edge AB.
+            let on_ab = vandq_u32(
+                vcleq_f32(vc, zero),
+                vandq_u32(vcgeq_f32(d1, zero), vcleq_f32(d3, zero)),
+            );
+            let v_ab = vdivq_f32(d1, vmaxq_f32(vsubq_f32(d1, d3), eps));
+            qx = vbslq_f32(on_ab, vaddq_f32(ax, vmulq_f32(abx, v_ab)), qx);
+            qy = vbslq_f32(on_ab, vaddq_f32(ay, vmulq_f32(aby, v_ab)), qy);
+            qz = vbslq_f32(on_ab, vaddq_f32(az, vmulq_f32(abz, v_ab)), qz);
+            l0 = vbslq_f32(on_ab, vsubq_f32(one, v_ab), l0);
+            l1 = vbslq_f32(on_ab, v_ab, l1);
+            l2 = vbslq_f32(on_ab, zero, l2);
+
+            // Vertex B.
+            let at_b = vandq_u32(vcgeq_f32(d3, zero), vcleq_f32(d4, d3));
+            qx = vbslq_f32(at_b, bx, qx);
+            qy = vbslq_f32(at_b, by, qy);
+            qz = vbslq_f32(at_b, bz, qz);
+            l0 = vbslq_f32(at_b, zero, l0);
+            l1 = vbslq_f32(at_b, one, l1);
+            l2 = vbslq_f32(at_b, zero, l2);
+
+            // Vertex A.
+            let at_a = vandq_u32(vcleq_f32(d1, zero), vcleq_f32(d2, zero));
+            qx = vbslq_f32(at_a, ax, qx);
+            qy = vbslq_f32(at_a, ay, qy);
+            qz = vbslq_f32(at_a, az, qz);
+            l0 = vbslq_f32(at_a, one, l0);
+            l1 = vbslq_f32(at_a, zero, l1);
+            l2 = vbslq_f32(at_a, zero, l2);
+
+            let dx = vsubq_f32(qx, px);
+            let dy = vsubq_f32(qy, py);
+            let dz = vsubq_f32(qz, pz);
+            let d2 = dot(dx, dy, dz, dx, dy, dz);
+            vst1q_f32(out.d2.as_mut_ptr().add(base), d2);
+            vst1q_f32(out.lam[0].as_mut_ptr().add(base), l0);
+            vst1q_f32(out.lam[1].as_mut_ptr().add(base), l1);
+            vst1q_f32(out.lam[2].as_mut_ptr().add(base), l2);
+        }
+    }
+    out
+}
+
 /// For each triangle of `t`, the squared distance from `p` and the
 /// barycentric coordinates of its point closest to `p`: lane by lane the bits
 /// that [`super::closest_point_on_triangle`] and `distance_squared` return.
@@ -154,6 +312,12 @@ pub fn closest_distances2(p: Vec3, t: &TriangleBatch) -> Closest {
         // SAFETY: AVX2 was just detected on this CPU.
         return unsafe { closest_distances2_avx2(p, t) };
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is enabled at compile time on aarch64.
+        unsafe { closest_distances2_neon(p, t) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     closest_distances2_lanes(p, t)
 }
 

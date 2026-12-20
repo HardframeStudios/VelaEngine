@@ -127,8 +127,8 @@ pub struct FrameInputs<'a> {
     pub clear_color: Vec3,
     pub width: u32,
     pub height: u32,
-    /// Ratio between jittered raster and display widths (one at native size).
-    pub texture_gradient_scale: f32,
+    /// Ratio between jittered raster and display `[width, height]` (`[1.0, 1.0]` at native size).
+    pub texture_gradient_scale: [f32; 2],
     pub cache_hit_mask: u8,
     pub movable_cascade_mask: u8,
     pub fog_volumes: &'a [GpuFogVolume],
@@ -193,6 +193,7 @@ pub struct PrepassUniform {
     pub clip: [[f32; 4]; 4],
     pub eye: [f32; 4],
     pub parallel: [f32; 4],
+    pub grad_scale: [f32; 4],
 }
 
 #[repr(C)]
@@ -250,6 +251,8 @@ pub struct LitBindInputs<'a> {
     pub environment: &'a crate::gpu_ibl::Environment,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: &'a crate::gpu_local_shadows::LocalShadowGpu,
+    #[cfg(feature = "spot-cookies")]
+    pub spot_cookies: &'a w::TextureView,
     pub device: &'a w::Device,
     pub layout: &'a w::BindGroupLayout,
     pub uniform: &'a w::Buffer,
@@ -294,6 +297,11 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
             w::BindGroupEntry {
                 binding: 21,
                 resource: i.local_shadows.uniform.as_entire_binding(),
+            },
+            #[cfg(feature = "spot-cookies")]
+            w::BindGroupEntry {
+                binding: 22,
+                resource: w::BindingResource::TextureView(i.spot_cookies),
             },
             w::BindGroupEntry {
                 binding: 0,
@@ -532,6 +540,17 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
             depth_array(20),
             #[cfg(feature = "local-shadows")]
             uniform_entry(21, frag),
+            #[cfg(feature = "spot-cookies")]
+            w::BindGroupLayoutEntry {
+                binding: 22,
+                visibility: frag,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: true },
+                    view_dimension: w::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }

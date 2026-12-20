@@ -48,8 +48,16 @@ impl SceneLightingExtractor {
         self.light_cz.clear();
         self.light_r.clear();
         self.light_sources.clear();
+        const MIN_LIGHT_ENERGY: f32 = 1e-6;
         if let Some(lights) = local_col {
             for (row, (&id, light)) in lights.ids.iter().zip(&lights.values).enumerate() {
+                let e = light.color.max_element();
+                if !e.is_finite()
+                    || e <= MIN_LIGHT_ENERGY
+                    || (!light.radius.is_finite() || light.radius <= 0.0)
+                {
+                    continue;
+                }
                 let Some(&world) = scene.slot_visible_world(id) else {
                     continue;
                 };
@@ -63,6 +71,10 @@ impl SceneLightingExtractor {
         }
         if let Some(points) = point_col {
             for (row, (&id, pt)) in points.ids.iter().zip(&points.values).enumerate() {
+                let e = pt.intensity * pt.color.max_element();
+                if !e.is_finite() || e <= MIN_LIGHT_ENERGY {
+                    continue;
+                }
                 let Some(&world) = scene.slot_visible_world(id) else {
                     continue;
                 };
@@ -76,6 +88,10 @@ impl SceneLightingExtractor {
         }
         if let Some(spots) = spot_col {
             for (row, (&id, sp)) in spots.ids.iter().zip(&spots.values).enumerate() {
+                let e = sp.intensity * sp.color.max_element();
+                if !e.is_finite() || e <= MIN_LIGHT_ENERGY {
+                    continue;
+                }
                 let Some(&world) = scene.slot_visible_world(id) else {
                     continue;
                 };
@@ -89,14 +105,21 @@ impl SceneLightingExtractor {
         }
         if let Some(rects) = rect_col {
             for (row, (&id, rect)) in rects.ids.iter().zip(&rects.values).enumerate() {
+                let e = rect.intensity * rect.color.max_element();
+                if !e.is_finite() || e <= MIN_LIGHT_ENERGY {
+                    continue;
+                }
                 let Some(&world) = scene.slot_visible_world(id) else {
                     continue;
                 };
+                let scale_x = Vec3::from(world.matrix3.x_axis).length().max(1e-4);
+                let scale_y = Vec3::from(world.matrix3.y_axis).length().max(1e-4);
                 let pos = world.translation;
                 self.light_cx.push(pos.x);
                 self.light_cy.push(pos.y);
                 self.light_cz.push(pos.z);
-                self.light_r.push(rect.effective_radius());
+                self.light_r
+                    .push(rect.effective_radius_scaled(scale_x, scale_y));
                 self.light_sources.push((3, row as u32));
             }
         }
@@ -197,13 +220,14 @@ impl SceneLightingExtractor {
                         let outer = sp.angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01);
                         let inner = (outer * (1.0 - sp.penumbra.clamp(0.0, 1.0))).max(0.0);
                         let radius = sp.effective_radius();
-                        let ll = cluster::LocalLight::spot(
+                        let mut ll = cluster::LocalLight::spot(
                             sp.color * sp.intensity.max(0.0),
                             radius,
                             inner,
                             outer,
                         )
                         .with_decay(sp.decay);
+                        ll.cookie_map = sp.cookie_map;
                         let dir = match sp.target {
                             Some(target) => target - pos,
                             None => -Vec3::from(world.matrix3.z_axis),
@@ -240,15 +264,13 @@ impl SceneLightingExtractor {
                             (-Vec3::from(world.matrix3.z_axis)).normalize_or(Vec3::NEG_Y);
                         #[cfg(feature = "area-lights")]
                         let right_axis = Vec3::from(world.matrix3.x_axis);
-                        #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let scale_x = Vec3::from(world.matrix3.x_axis).length().max(1e-4);
-                        #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let scale_y = Vec3::from(world.matrix3.y_axis).length().max(1e-4);
                         #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let half_w = 0.5 * rect.width.max(1e-3) * scale_x;
                         #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let half_h = 0.5 * rect.height.max(1e-3) * scale_y;
-                        let radius = rect.effective_radius();
+                        let radius = rect.effective_radius_scaled(scale_x, scale_y);
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         #[cfg(feature = "area-lights")]

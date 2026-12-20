@@ -1,6 +1,8 @@
 //! Static glTF 2.0 scene import. No filesystem access unless a base directory
 //! is supplied; relative resources must stay inside that directory.
-use crate::Bake;
+#[cfg(feature = "scene")]
+use crate::LightUnits;
+use crate::{Bake, BakeOptions};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gltf::{
@@ -50,8 +52,16 @@ pub fn import_profile(
     root: Option<&Path>,
     profile: vela::asset::Profile,
 ) -> Result<Bake> {
+    let opts = BakeOptions {
+        profile,
+        ..BakeOptions::default()
+    };
+    import_with_options(bytes, root, &opts)
+}
+
+pub fn import_with_options(bytes: &[u8], root: Option<&Path>, opts: &BakeOptions) -> Result<Bake> {
     let (doc, buffers) = document(bytes, root)?;
-    static_scene(&doc, &buffers, root, profile)
+    static_scene_with_options(&doc, &buffers, root, opts)
 }
 
 pub type Buffers<'a> = Vec<Cow<'a, [u8]>>;
@@ -154,6 +164,19 @@ pub fn static_scene(
     root: Option<&Path>,
     profile: vela::asset::Profile,
 ) -> Result<Bake> {
+    let opts = BakeOptions {
+        profile,
+        ..BakeOptions::default()
+    };
+    static_scene_with_options(doc, buffers, root, &opts)
+}
+
+pub fn static_scene_with_options(
+    doc: &Document,
+    buffers: &[Cow<'_, [u8]>],
+    root: Option<&Path>,
+    opts: &BakeOptions,
+) -> Result<Bake> {
     // Determine the selected scene's mesh/material closure before decoding
     // images or expanding geometry. A mesh-only document has no scene roots.
     let mut used_mesh = vec![doc.nodes().len() == 0; doc.meshes().len()];
@@ -184,7 +207,8 @@ pub fn static_scene(
             }
         }
     }
-    let mut bake = materials::import_selected(doc, buffers, root, profile, &used_material)?;
+    let mut bake =
+        materials::import_selected_with_options(doc, buffers, root, opts, &used_material)?;
     let mut remap = vec![0u32; used_material.len()];
     for (new, (old, _)) in used_material
         .iter()
@@ -233,7 +257,7 @@ pub fn static_scene(
                     bake.materials.len() as u32
                 }),
             };
-            let g = primitive(&p, buffers)
+            let g = primitive_with_options(&p, buffers, opts)
                 .with_context(|| format!("mesh {} primitive {}", mesh.index(), p.index()))?;
             ensure!(
                 g.uvs().is_some() || bake.materials[material as usize - 1].maps == [0; 4],
@@ -300,7 +324,7 @@ pub fn static_scene(
                 Vec3::from(translation),
             );
             let world = parent_world * local;
-            append_node_components(&mut bake, &n, world)?;
+            append_node_components(&mut bake, &n, id, world, opts)?;
             world
         };
         #[cfg(not(feature = "scene"))]
@@ -312,6 +336,24 @@ pub fn static_scene(
     if doc.nodes().len() == 0 {
         for parts in &meshes {
             append_parts(&mut bake, parts, 0);
+        }
+    }
+    #[cfg(feature = "scene")]
+    {
+        if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next())
+            && let Some(raw) = scene.extras().as_ref()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.get())
+            && let Some(vela_scene) = val.get("VELA_scene")
+        {
+            import_vela_scene_json(&mut bake, vela_scene)?;
+        }
+        if let Some(sidecar) = &opts.scene_sidecar {
+            let text = std::fs::read_to_string(sidecar)
+                .with_context(|| format!("reading sidecar {}", sidecar.display()))?;
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("parsing sidecar {}", sidecar.display()))?;
+            let root_val = val.get("VELA_scene").unwrap_or(&val);
+            import_vela_scene_json(&mut bake, root_val)?;
         }
     }
     ensure!(!bake.nodes.is_empty(), "empty glTF scene");
@@ -353,11 +395,19 @@ pub fn check_span(
 }
 
 pub fn primitive(p: &Primitive<'_>, buffers: &[Cow<'_, [u8]>]) -> Result<Geometry> {
+    primitive_with_options(p, buffers, &BakeOptions::default())
+}
+
+pub fn primitive_with_options(
+    p: &Primitive<'_>,
+    buffers: &[Cow<'_, [u8]>],
+    opts: &BakeOptions,
+) -> Result<Geometry> {
     ensure!(
         p.morph_targets().next().is_none(),
         "morph targets require a static export"
     );
-    geometry(p, buffers, None)
+    geometry_with_options(p, buffers, None, opts)
 }
 
 /// When missing normals split indexed vertices, remap deformation streams too.
@@ -365,6 +415,28 @@ pub fn geometry(
     p: &Primitive<'_>,
     buffers: &[Cow<'_, [u8]>],
     corner_map: Option<&mut Vec<u32>>,
+) -> Result<Geometry> {
+    geometry_with_options(p, buffers, corner_map, &BakeOptions::default())
+}
+
+fn material_uv_transform(m: &gltf::Material<'_>) -> Option<([f32; 2], f32, [f32; 2])> {
+    let pbr = m.pbr_metallic_roughness();
+    let xf = pbr
+        .base_color_texture()
+        .and_then(|t| t.texture_transform())
+        .or_else(|| {
+            pbr.metallic_roughness_texture()
+                .and_then(|t| t.texture_transform())
+        })
+        .or_else(|| m.emissive_texture().and_then(|t| t.texture_transform()))?;
+    Some((xf.offset(), xf.rotation(), xf.scale()))
+}
+
+pub fn geometry_with_options(
+    p: &Primitive<'_>,
+    buffers: &[Cow<'_, [u8]>],
+    corner_map: Option<&mut Vec<u32>>,
+    opts: &BakeOptions,
 ) -> Result<Geometry> {
     let n = p
         .get(&Semantic::Positions)
@@ -425,10 +497,29 @@ pub fn geometry(
         }
         _ => bail!("only triangle primitives are supported"),
     }
+    let uv_xform = material_uv_transform(&p.material());
+    let uvs: Option<Arc<[[f32; 2]]>> = reader.read_tex_coords(0).map(|v| {
+        if let Some(([ox, oy], rot, [sx, sy])) = uv_xform {
+            let (s, c) = rot.sin_cos();
+            v.into_f32()
+                .map(|[u, w]| {
+                    let su = u * sx;
+                    let sw = w * sy;
+                    [su * c + sw * s + ox, -su * s + sw * c + oy]
+                })
+                .collect()
+        } else {
+            v.into_f32().collect()
+        }
+    });
     let mut attrs = VertexAttributes {
-        uvs: reader.read_tex_coords(0).map(|v| v.into_f32().collect()),
+        uvs,
         colors: reader.read_colors(0).map(|v| v.into_rgba_f32().collect()),
-        tangents: reader.read_tangents().map(Iterator::collect),
+        tangents: if opts.strip_tangents {
+            None
+        } else {
+            reader.read_tangents().map(Iterator::collect)
+        },
     };
     let vertices = if let Some(normals) = reader.read_normals() {
         positions
@@ -466,7 +557,9 @@ pub fn expand<T: Copy>(stream: Option<Arc<[T]>>, indices: &[u32]) -> Option<Arc<
 pub fn append_node_components(
     bake: &mut Bake,
     n: &gltf::Node<'_>,
+    node_id: u32,
     world: vela::glam::Affine3A,
+    opts: &BakeOptions,
 ) -> Result<()> {
     use std::f32::consts::{FRAC_PI_2, PI};
     use vela::asset::components::{CAMERA, Component, POINT, SPOT, SUN};
@@ -483,6 +576,27 @@ pub fn append_node_components(
         ..Node::default()
     };
     let name = n.name().unwrap_or_default();
+    let mut reusable_root = {
+        let existing = &bake.nodes[node_id as usize - 1].0;
+        existing.parent == 0 && existing.geometry == 0 && existing.scale == [1.0, 1.0, 1.0]
+    };
+
+    let mut alloc_node = |bake: &mut Bake, label: &str| -> Result<(u32, Node)> {
+        if reusable_root {
+            reusable_root = false;
+            let entry = &mut bake.nodes[node_id as usize - 1];
+            entry.0.translation = base_node.translation;
+            entry.0.rotation = base_node.rotation;
+            if entry.1.is_empty() && !label.is_empty() {
+                entry.1 = label.into();
+            }
+            Ok((node_id, entry.0))
+        } else {
+            let new_id = u32::try_from(bake.nodes.len() + 1)?;
+            bake.nodes.push((base_node, label.into()));
+            Ok((new_id, base_node))
+        }
+    };
 
     if let Some(cam) = n.camera()
         && let gltf::camera::Projection::Perspective(p) = cam.projection()
@@ -491,25 +605,29 @@ pub fn append_node_components(
         let near = p.znear();
         let far = p.zfar().unwrap_or((near * 1000.0).max(1000.0));
         let aspect = p.aspect_ratio().unwrap_or(16.0 / 9.0);
+        let (target_node, node_val) = alloc_node(bake, cam.name().unwrap_or(name))?;
         let comp = Component {
-            node: u32::try_from(bake.nodes.len() + 1)?,
+            node: target_node,
             kind: CAMERA,
             color: [0.0; 3],
             value: yfov_deg,
             params: [near, far],
             aspect,
         };
-        comp.validate(&base_node)
+        comp.validate(&node_val)
             .with_context(|| format!("glTF camera {name}"))?;
-        bake.nodes
-            .push((base_node, cam.name().unwrap_or(name).into()));
         bake.components.push(comp);
     }
 
     if let Some(light) = n.light() {
         let color = light.color();
-        let intensity = light.intensity();
-        let (kind, value, params) = match light.kind() {
+        let unit_scale = match opts.light_units {
+            LightUnits::Compat => 1.0,
+            LightUnits::Photometric => 1.0 / 683.0,
+        };
+        let intensity = light.intensity() * unit_scale;
+        let range = light.range().unwrap_or(0.0).max(0.0);
+        let (kind, value, params, aspect) = match light.kind() {
             gltf::khr_lights_punctual::Kind::Directional => (
                 SUN,
                 intensity,
@@ -517,8 +635,11 @@ pub fn append_node_components(
                     vela::lights::DirectionalLight::new(Vec3::ONE, 1.0).source_radius,
                     0.0,
                 ],
+                0.0,
             ),
-            gltf::khr_lights_punctual::Kind::Point => (POINT, intensity * 4.0 * PI, [0.0, 0.0]),
+            gltf::khr_lights_punctual::Kind::Point => {
+                (POINT, intensity * 4.0 * PI, [0.0, 0.0], range)
+            }
             gltf::khr_lights_punctual::Kind::Spot {
                 inner_cone_angle,
                 outer_cone_angle,
@@ -530,21 +651,161 @@ pub fn append_node_components(
                 } else {
                     0.0
                 };
-                (SPOT, intensity * 4.0 * PI, [outer, penumbra])
+                (SPOT, intensity * 4.0 * PI, [outer, penumbra], range)
             }
         };
+        let (target_node, node_val) = alloc_node(bake, light.name().unwrap_or(name))?;
         let comp = Component {
-            node: u32::try_from(bake.nodes.len() + 1)?,
+            node: target_node,
             kind,
             color,
             value,
             params,
+            aspect,
+        };
+        comp.validate(&node_val)
+            .with_context(|| format!("glTF light {name}"))?;
+        bake.components.push(comp);
+    }
+    Ok(())
+}
+
+/// Import `AREA`, `WORLD`, and `VIEW_COLOR` components from `VELA_scene` glTF extras
+/// or a `--scene-sidecar` JSON document.
+#[cfg(feature = "scene")]
+pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<()> {
+    use vela::asset::components::{AREA, Component, VIEW_COLOR, ViewLook, ViewTransform, WORLD};
+
+    let vec3 = |obj: &serde_json::Value, key: &str, default: [f32; 3]| -> [f32; 3] {
+        obj.get(key)
+            .and_then(|a| a.as_array())
+            .filter(|a| a.len() == 3)
+            .and_then(|a| {
+                Some([
+                    a[0].as_f64()? as f32,
+                    a[1].as_f64()? as f32,
+                    a[2].as_f64()? as f32,
+                ])
+            })
+            .unwrap_or(default)
+    };
+    let quat = |obj: &serde_json::Value, key: &str| -> [f32; 4] {
+        obj.get(key)
+            .and_then(|a| a.as_array())
+            .filter(|a| a.len() == 4)
+            .and_then(|a| {
+                let q = vela::glam::Quat::from_xyzw(
+                    a[0].as_f64()? as f32,
+                    a[1].as_f64()? as f32,
+                    a[2].as_f64()? as f32,
+                    a[3].as_f64()? as f32,
+                );
+                (q.length_squared() > 1e-12).then(|| q.normalize().to_array())
+            })
+            .unwrap_or([0.0, 0.0, 0.0, 1.0])
+    };
+
+    if let Some(areas) = v.get("area_lights").and_then(|a| a.as_array()) {
+        for area in areas {
+            let name = area
+                .get("name")
+                .and_then(|s| s.as_str())
+                .unwrap_or("AreaLight");
+            let node = Node {
+                translation: vec3(area, "position", [0.0; 3]),
+                rotation: quat(area, "rotation"),
+                ..Node::default()
+            };
+            let color = vec3(area, "color", [1.0; 3]);
+            let intensity = area
+                .get("intensity")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0) as f32;
+            let width = area.get("width").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            let height = area.get("height").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            let range = area.get("range").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let id = u32::try_from(bake.nodes.len() + 1)?;
+            let comp = Component {
+                node: id,
+                kind: AREA,
+                color,
+                value: intensity.max(0.0),
+                params: [width.max(1e-3), height.max(1e-3)],
+                aspect: range.max(0.0),
+            };
+            comp.validate(&node)?;
+            bake.nodes.push((node, name.into()));
+            bake.components.push(comp);
+        }
+    }
+
+    if let Some(world) = v.get("world") {
+        let color = vec3(world, "color", [0.05; 3]);
+        let strength = world
+            .get("strength")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(1.0) as f32;
+        let node = Node::default();
+        let id = u32::try_from(bake.nodes.len() + 1)?;
+        let comp = Component {
+            node: id,
+            kind: WORLD,
+            color,
+            value: strength.max(0.0),
+            params: [0.0, 0.0],
             aspect: 0.0,
         };
-        comp.validate(&base_node)
-            .with_context(|| format!("glTF light {name}"))?;
-        bake.nodes
-            .push((base_node, light.name().unwrap_or(name).into()));
+        comp.validate(&node)?;
+        bake.nodes.push((node, "World".into()));
+        bake.components.push(comp);
+    }
+
+    if let Some(cm) = v.get("view_color").or_else(|| v.get("color_management")) {
+        let vt = match cm
+            .get("view_transform")
+            .and_then(|s| s.as_str())
+            .unwrap_or("agx")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "agx" => ViewTransform::Agx,
+            "filmic" => ViewTransform::Filmic,
+            "khronos_pbr_neutral" | "pbr_neutral" | "neutral" => ViewTransform::KhronosPbrNeutral,
+            "raw" => ViewTransform::Raw,
+            "standard" => ViewTransform::Standard,
+            _ => ViewTransform::Other,
+        };
+        let look = match cm
+            .get("look")
+            .and_then(|s| s.as_str())
+            .unwrap_or("none")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "punchy" => ViewLook::Punchy,
+            "very_low_contrast" => ViewLook::VeryLowContrast,
+            "low_contrast" => ViewLook::LowContrast,
+            "medium_low_contrast" => ViewLook::MediumLowContrast,
+            "base_contrast" | "base" => ViewLook::BaseContrast,
+            "medium_high_contrast" => ViewLook::MediumHighContrast,
+            "high_contrast" => ViewLook::HighContrast,
+            "very_high_contrast" => ViewLook::VeryHighContrast,
+            _ => ViewLook::None,
+        };
+        let exposure = cm.get("exposure").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        let gamma = cm.get("gamma").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+        let node = Node::default();
+        let id = u32::try_from(bake.nodes.len() + 1)?;
+        let comp = Component {
+            node: id,
+            kind: VIEW_COLOR,
+            color: [vt as u32 as f32, look as u32 as f32, 0.0],
+            value: exposure,
+            params: [gamma.max(0.1), 0.0],
+            aspect: 0.0,
+        };
+        comp.validate(&node)?;
+        bake.nodes.push((node, "ColorManagement".into()));
         bake.components.push(comp);
     }
     Ok(())

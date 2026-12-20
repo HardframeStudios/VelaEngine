@@ -285,6 +285,10 @@ pub fn create_god_rays_bgl(device: &w::Device) -> w::BindGroupLayout {
             storage_ro_entry(6, cs),
             storage_ro_entry(7, cs),
             storage_tex2d_entry(8, cs, w::TextureFormat::Rgba16Float),
+            #[cfg(feature = "local-shadows")]
+            depth_array_entry(9, cs),
+            #[cfg(feature = "local-shadows")]
+            uniform_entry(10, cs),
             uniform_entry(13, cs),
         ],
     })
@@ -301,6 +305,10 @@ pub fn create_froxel_scatter_bgl(device: &w::Device) -> w::BindGroupLayout {
             depth_array_entry(2, cs),
             cmp_sampler_entry(3, cs),
             tex2d_entry(4, cs, false),
+            #[cfg(feature = "local-shadows")]
+            depth_array_entry(5, cs),
+            #[cfg(feature = "local-shadows")]
+            uniform_entry(6, cs),
             storage_ro_entry(7, cs),
             storage_ro_entry(8, cs),
             storage_ro_entry(9, cs),

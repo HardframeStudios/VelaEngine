@@ -225,10 +225,11 @@ impl LitRenderer {
         clear: Vec3,
     ) {
         #[cfg(feature = "mip-blur")]
-        let blur = self.vis_resolve.mips.is_some() && target.is_some();
+        let blur = self.vis_resolve.mips.is_some();
         #[cfg(not(feature = "mip-blur"))]
         let blur = false;
-        let filter = (self.vis_resolve.edge_aa || blur) && target.is_some();
+        let distance_blur = blur && !self.vis_resolve.linear_output;
+        let filter = (self.vis_resolve.edge_aa || distance_blur) && target.is_some();
         let (output, pipeline) = match target {
             Some(target) if !filter && !self.vis_resolve.linear_output => {
                 (target, &self.vis_resolve.pipeline)
@@ -256,7 +257,7 @@ impl LitRenderer {
             r: tc.x as f64,
             g: tc.y as f64,
             b: tc.z as f64,
-            a: if blur { 0.0 } else { 1.0 },
+            a: if distance_blur { 0.0 } else { 1.0 },
         };
         let ts = self
             .timers
@@ -300,7 +301,7 @@ impl LitRenderer {
             let ts = self
                 .timers
                 .as_mut()
-                .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_TONEMAP));
+                .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_MIP_BLUR));
             mips.encode(encoder, &self.screen, ts);
         }
         if filter && let Some(target) = target {

@@ -153,10 +153,8 @@ impl LitRenderer {
         shadow_inputs: &ShadowPassInputs<'_>,
         clear: Vec3,
     ) {
-        #[cfg(feature = "frame-timing")]
-        if let Some(timers) = self.timers.as_mut().filter(|t| t.resolve_next_frame) {
-            timers.resolve_next_frame = false;
-            timers.resolve_inflight(encoder);
+        if let Some(timers) = self.timers.as_mut() {
+            timers.resolve_deferred(encoder);
         }
         #[cfg(feature = "csm")]
         self.encode_shadows(encoder, shadow_inputs);
@@ -782,7 +780,9 @@ impl LitRenderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: w::Operations {
-                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    // SAFETY: Fullscreen triangle with no blend and `ColorWrites::ALL`
+                    // overwrites every pixel of `target`.
+                    load: w::LoadOp::DontCare(unsafe { w::LoadOpDontCare::enabled() }),
                     store: w::StoreOp::Store,
                 },
             })],

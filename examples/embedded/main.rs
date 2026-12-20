@@ -314,6 +314,11 @@ impl Demo {
                         .reply
                         .send(Err(Error::msg("metrics-only host has no editable scene")));
                 }
+                Command::Custom { name, .. } => {
+                    let _ = req
+                        .reply
+                        .send(Err(Error::msg(format!("unknown custom command: {name}"))));
+                }
             }
         }
         let paused = self.inspector.paused;

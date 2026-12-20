@@ -445,6 +445,9 @@ impl Survey {
                 Command::Edit(patch) => devtools::edit(scene, &patch)
                     .map(|_| json!({"edited":true}))
                     .map_err(devtools::Error::msg),
+                Command::Custom { name, .. } => Err(devtools::Error::msg(format!(
+                    "unknown custom command: {name}"
+                ))),
             };
             let _ = request.reply.send(result);
         }

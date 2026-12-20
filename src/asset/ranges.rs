@@ -66,13 +66,25 @@ impl Source {
                     + u64::from(g.local_vertices) * 4
                     + u64::from(g.triangles) * 8,
             )?;
+            if g.attributes & DAG != 0 {
+                let dh: DagHeader = index.record()?;
+                let bytes = dh.payload_bytes().ok_or(io::ErrorKind::InvalidData)?;
+                index.append(bytes)?;
+            }
         }
         for _ in 0..h.nodes {
             let n: Node = index.record()?;
             index.append(u64::from(n.name_len))?;
         }
+        #[cfg(not(feature = "asset-scene"))]
+        if h.version == DAG_VERSION {
+            let count: u32 = index.record()?;
+            if count != 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
         #[cfg(feature = "asset-scene")]
-        if h.version == components::SCENE_VERSION {
+        if h.version == components::SCENE_VERSION || h.version == DAG_VERSION {
             let count: u32 = index.record()?;
             index.append(u64::from(count) * size_of::<components::Component>() as u64)?;
         }

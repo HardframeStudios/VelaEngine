@@ -596,7 +596,9 @@ fn occlusion_culling_changes_no_pixel_and_skips_hidden_ranges() -> Result<()> {
         let texture = support::target(&device, format, [width, height]);
         let view = texture.create_view(&Default::default());
         let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 256);
-        if pass == 1 {
+        if pass == 0 {
+            pipeline.renderer.occlusion = None;
+        } else {
             pipeline.renderer.occlusion = Some(Occlusion::new(&device));
         }
         for (position, yaw) in poses {
@@ -689,6 +691,7 @@ fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
     {
         let (device, queue, _pipelines) = lease.open()?;
         let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        plain.renderer.occlusion = None;
         let mut culled = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
         culled.renderer.occlusion = Some(Occlusion::new(&device));
 
@@ -779,6 +782,7 @@ fn occlusion_edge_paths_and_skipped_range_readback() -> Result<()> {
             ..Default::default()
         })?;
         let mut plain = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
+        plain.renderer.occlusion = None;
         let mut with_occ = LightingPipeline::new(&device, &queue, format, 192, 96, 256);
         with_occ.renderer.occlusion = Some(Occlusion::new(&device));
         let (tex_a, view_a) = offscreen_target(&device, format, 192, 96);
@@ -985,6 +989,7 @@ fn whole_instance_occlusion_preserves_pixels_and_skips_hidden_meshes() -> Result
         .id();
 
     let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    plain.renderer.occlusion = None;
     let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
     culled.renderer.occlusion = Some(Occlusion::new(&device));
     let (tex_a, view_a) = offscreen_target(&device, format, width, height);
@@ -1299,6 +1304,7 @@ fn virtualized_dag_renders_close_up_and_distant_lods_without_cracks() -> Result<
         .id();
 
     let mut plain = LightingPipeline::new(&device, &queue, format, width, height, 256);
+    plain.renderer.occlusion = None;
     let mut culled = LightingPipeline::new(&device, &queue, format, width, height, 256);
     culled.renderer.occlusion = Some(Occlusion::new(&device));
     let (tex_a, view_a) = offscreen_target(&device, format, width, height);

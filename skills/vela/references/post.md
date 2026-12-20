@@ -23,7 +23,7 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 //   underwater: { amount: 0., tint: (0.016,0.165,0.214), refraction_px: 2.8, caustics: 0.42 }
 // linear():  feedback=0, middle_grey=0, bloom.strength=0, lens=zeros, filmic=false, agx=None
 // bodycam(): shutter=180, lens={0.155, 1.35, 0.28, 0.42, 0.032, 0.52, 0.7}, wb=(1.045,1,0.953), lift=(0.002,0.004,0.008), sat=0.9, contrast=1.06
-// Helpers: ColorGrade::with_daylight(kelvin /*4000..25000*/, tint /*±0.05*/); ColorGrade::with_agx(AgxLook::{Base,Punchy,VeryLowContrast..VeryHighContrast,Custom{contrast,saturation,power}})
+// Helpers: ColorGrade::with_daylight(kelvin /*4000..25000*/, tint /*±0.05*/); ColorGrade::default() / ColorGrade::with_pbr_neutral() / ColorGrade::with_agx(AgxLook::{Base,Punchy,VeryLowContrast..VeryHighContrast,Custom{contrast,saturation,power}})
 // V4 asset: if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); }
 ```
 

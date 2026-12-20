@@ -29,6 +29,9 @@ impl TryFrom<&crate::animation::archive::Primitive> for Geometry {
                 .collect(),
             mesh.indices.clone(),
         )?;
+        if !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.vertices.len() {
+            geometry = geometry.with_uvs(mesh.uvs.clone())?;
+        }
         if let Some([min, max]) = mesh.envelope {
             let data = Arc::get_mut(&mut geometry.0).ok_or(GeometryError::InvalidVertex)?;
             data.bounds = data.bounds.union(Bounds::from_min_max(min, max));
@@ -683,6 +686,12 @@ pub struct Mesh {
     pub use_clusters: bool,
     /// Whether this mesh uses two-sided shading (disables backface normal-cone culling).
     pub double_sided: bool,
+    /// Maximum view distance from bounding-sphere surface before culling (`0.0` = infinite).
+    pub max_distance: f32,
+    /// Minimum projected bounding-sphere diameter in screen pixels (`0.0` = disabled).
+    pub min_screen_pixels: f32,
+    /// Per-mesh LOD error budget multiplier (`1.0` = default, `< 1.0` = finer, `> 1.0` = coarser).
+    pub lod_bias: f32,
 }
 impl Mesh {
     pub fn deformable(&self) -> bool {
@@ -713,6 +722,9 @@ impl Mesh {
             static_caster: false,
             use_clusters: true,
             double_sided: true,
+            max_distance: 0.0,
+            min_screen_pixels: 0.0,
+            lod_bias: 1.0,
         }
     }
     /// Multiply base RGB by the selected layer. UVs are passed through without
@@ -743,6 +755,38 @@ impl Mesh {
     pub fn with_virtual_geometry(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.virtualized(max_triangles)?;
         Ok(self)
+    }
+    /// Replace the geometry by a fast QEM-only Stage 3 virtual-geometry DAG form.
+    pub fn with_virtual_geometry_fast(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
+        self.geometry = self.geometry.virtualized_fast(max_triangles)?;
+        Ok(self)
+    }
+    /// Cull this mesh once its bounding sphere lies farther than `max_distance` (`0.0` = infinite).
+    pub fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.max_distance = if max_distance.is_finite() && max_distance > 0.0 {
+            max_distance
+        } else {
+            0.0
+        };
+        self
+    }
+    /// Cull this mesh once its projected bounding-sphere diameter drops below `pixels` (`0.0` = off).
+    pub fn with_min_screen_pixels(mut self, pixels: f32) -> Self {
+        self.min_screen_pixels = if pixels.is_finite() && pixels > 0.0 {
+            pixels
+        } else {
+            0.0
+        };
+        self
+    }
+    /// Scale the camera LOD error budget for this mesh (`< 1.0` keeps finer LODs farther, `> 1.0` switches sooner).
+    pub fn with_lod_bias(mut self, lod_bias: f32) -> Self {
+        self.lod_bias = if lod_bias.is_finite() && lod_bias > 0.0 {
+            lod_bias.max(1e-3)
+        } else {
+            1.0
+        };
+        self
     }
     /// Toggle cluster culling for a clustered geometry without swapping geometry buffers.
     pub fn with_clusters_enabled(mut self, enabled: bool) -> Self {

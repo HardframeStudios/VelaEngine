@@ -2,6 +2,70 @@
 use crate::{MipLayout, TextureError, TextureLayout};
 use wgpu as w;
 
+/// Configurable material/array sampler descriptor. Defaults to trilinear filtering
+/// with `8x` hardware anisotropic filtering and repeat addressing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplerConfig {
+    pub address_mode_u: w::AddressMode,
+    pub address_mode_v: w::AddressMode,
+    pub mag_filter: w::FilterMode,
+    pub min_filter: w::FilterMode,
+    pub mipmap_filter: w::MipmapFilterMode,
+    pub lod_min_clamp: f32,
+    pub lod_max_clamp: f32,
+    pub anisotropy_clamp: u16,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            address_mode_u: w::AddressMode::Repeat,
+            address_mode_v: w::AddressMode::Repeat,
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            mipmap_filter: w::MipmapFilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            anisotropy_clamp: 8,
+        }
+    }
+}
+
+impl SamplerConfig {
+    pub fn with_anisotropy(mut self, clamp: u16) -> Self {
+        self.anisotropy_clamp = clamp.clamp(1, 16);
+        self
+    }
+
+    pub fn with_address_mode(mut self, mode: w::AddressMode) -> Self {
+        self.address_mode_u = mode;
+        self.address_mode_v = mode;
+        self
+    }
+
+    pub fn create(&self, device: &w::Device) -> w::Sampler {
+        let aniso = if self.mag_filter == w::FilterMode::Linear
+            && self.min_filter == w::FilterMode::Linear
+            && self.mipmap_filter == w::MipmapFilterMode::Linear
+        {
+            self.anisotropy_clamp.clamp(1, 16)
+        } else {
+            1
+        };
+        device.create_sampler(&w::SamplerDescriptor {
+            address_mode_u: self.address_mode_u,
+            address_mode_v: self.address_mode_v,
+            mag_filter: self.mag_filter,
+            min_filter: self.min_filter,
+            mipmap_filter: self.mipmap_filter,
+            lod_min_clamp: self.lod_min_clamp,
+            lod_max_clamp: self.lod_max_clamp,
+            anisotropy_clamp: aniso,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub texture: w::Texture,
@@ -32,6 +96,14 @@ impl Texture {
     }
 
     pub fn allocate(device: &w::Device, layout: TextureLayout) -> Result<Self, TextureError> {
+        Self::allocate_with_sampler(device, layout, SamplerConfig::default())
+    }
+
+    pub fn allocate_with_sampler(
+        device: &w::Device,
+        layout: TextureLayout,
+        sampler_config: SamplerConfig,
+    ) -> Result<Self, TextureError> {
         layout.level(0)?;
         let TextureLayout {
             size,
@@ -67,19 +139,17 @@ impl Texture {
             dimension: Some(w::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let sampler = device.create_sampler(&w::SamplerDescriptor {
-            address_mode_u: w::AddressMode::Repeat,
-            address_mode_v: w::AddressMode::Repeat,
-            mag_filter: w::FilterMode::Linear,
-            min_filter: w::FilterMode::Linear,
-            mipmap_filter: w::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = sampler_config.create(device);
         Ok(Self {
             texture,
             view,
             sampler,
         })
+    }
+
+    /// Replace this texture's sampler using `config` (e.g. anisotropy or wrap mode).
+    pub fn set_sampler(&mut self, device: &w::Device, config: SamplerConfig) {
+        self.sampler = config.create(device);
     }
 
     /// Upload precomputed base levels plus per-layer extra mip chains into one

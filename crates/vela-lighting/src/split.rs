@@ -38,9 +38,15 @@ pub struct HdrConfig {
     pub exposure: f32,
     /// Filter high-contrast subpixel silhouettes after ACES. Lit view only.
     pub edge_aa: bool,
-    /// Built-in lit resolve only. External linear HDR consumers own their filtering.
+    /// Distance-controlled blur in built-in resolve, or triggers shared HDR mip-blur
+    /// pyramid generation in `linear_output` mode (`ScreenViews::hdr_pyramid_view`).
     #[cfg(feature = "mip-blur")]
     pub mip_blur: Option<MipBlur>,
+    /// Generate a reusable multi-level HDR blur-mip pyramid (`1/2, 1/4[, 1/8, 1/16]`)
+    /// directly on `screen.hdr_texture` in `linear_output` mode for rough transmission,
+    /// SSR, defocus/bokeh effects, and post-processing.
+    #[cfg(feature = "mip-blur")]
+    pub hdr_blur_mips: bool,
     /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
     /// for an external post-processing chain. Overrides `edge_aa`.
     pub linear_output: bool,
@@ -54,6 +60,8 @@ impl Default for HdrConfig {
             edge_aa: false,
             #[cfg(feature = "mip-blur")]
             mip_blur: None,
+            #[cfg(feature = "mip-blur")]
+            hdr_blur_mips: false,
             linear_output: false,
         }
     }

@@ -351,10 +351,27 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         TextureFormat::Bc7RgbaUnormSrgb,
         &bad_levels,
     );
+    #[cfg(not(feature = "texture-buckets-4"))]
     assert!(matches!(
         asset.upload_materials_with_extra(&device, &queue, &[bad]),
         Err(TextureError::InvalidSize)
     ));
+    #[cfg(feature = "texture-buckets-4")]
+    {
+        let (tbl4, ids4) = asset.upload_materials_with_extra(&device, &queue, &[bad])?;
+        assert_eq!(ids4, vec![vela::asset::BUCKET_FLAGS[2]]);
+        assert!(tbl4.buckets_extra[0].is_some());
+        let b32 = [blue; 64].concat();
+        let b64 = [blue; 256].concat();
+        let l32: [&[u8]; 6] = [&b32, &bad_16, &bad_8, &blue, &blue, &blue];
+        let l64: [&[u8]; 7] = [&b64, &b32, &bad_16, &bad_8, &blue, &blue, &blue];
+        let e32 = ExtraLayer::new(Slot::Base, 32, 32, TextureFormat::Bc7RgbaUnormSrgb, &l32);
+        let e64 = ExtraLayer::new(Slot::Base, 64, 64, TextureFormat::Bc7RgbaUnormSrgb, &l64);
+        assert!(matches!(
+            asset.upload_materials_with_extra(&device, &queue, &[bad, e32, e64]),
+            Err(TextureError::InvalidSize)
+        ));
+    }
 
     let extra_4x4: [&[u8]; 3] = [&blue, &blue, &blue];
     let extra_8x8: [&[u8]; 4] = [&yellow_8x8, &yellow, &yellow, &yellow];
@@ -511,6 +528,123 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
     assert!(
         p_cyan[1] > 0.2 && p_cyan[2] > 0.2 && p_cyan[0] < 0.02,
         "1x1 mip should sample cyan, got {p_cyan:?}"
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "advanced-lighting",
+    feature = "pbr",
+    feature = "texture-encode-bc",
+    feature = "parallax",
+    feature = "spot-cookies",
+    feature = "texture-bc7",
+    feature = "texture-rgba8",
+))]
+#[test]
+fn owned_extra_parallax_spot_cookies_and_screen_views() -> Result<()> {
+    use crate::support::{self, read_texel};
+    use vela::{
+        asset::{Asset, OwnedExtraLayer, Slot},
+        lighting::{LightingPipeline, gpu::reverse_z_shadow_sampler},
+        texture::{PbrMaterial, SamplerConfig, Texture, TextureFormat, TextureLayout},
+        wgpu as w,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let _shadow_sampler = reverse_z_shadow_sampler(&device);
+    let owned_base = OwnedExtraLayer::from_rgba8(
+        Slot::Base,
+        8,
+        8,
+        TextureFormat::Bc7RgbaUnormSrgb,
+        &[220, 220, 220, 255].repeat(64),
+    )?;
+    let owned_orm = OwnedExtraLayer::from_rgba8(
+        Slot::Orm,
+        8,
+        8,
+        TextureFormat::Bc7RgbaUnorm,
+        &[255, 180, 0, 128].repeat(64),
+    )?;
+    let b_refs = owned_base.level_slices();
+    let o_refs = owned_orm.level_slices();
+    let extra = [owned_base.as_extra(&b_refs), owned_orm.as_extra(&o_refs)];
+    let empty_asset = Asset {
+        materials: Vec::new(),
+        geometries: Vec::new(),
+        nodes: Vec::new(),
+        #[cfg(feature = "asset-scene")]
+        components: Vec::new(),
+        images: [const { None }; vela::asset::IMAGE_SLOTS],
+        diffuse: None,
+    };
+    let (mut table, ids) = empty_asset.upload_materials_with_extra(&device, &queue, &extra)?;
+    table.set_sampler(&device, SamplerConfig::default().with_anisotropy(8));
+    table.entries.push(
+        PbrMaterial {
+            base_map: Some(ids[0]),
+            orm_map: Some(ids[1]),
+            ..Default::default()
+        }
+        .with_parallax_scale(0.04),
+    );
+
+    // Build a 1-layer 8x8 spotlight cookie texture (black left half, white right half).
+    let mut cookie_px = vec![0u8; 8 * 8 * 4];
+    for y in 0..8 {
+        for x in 4..8 {
+            let i = (y * 8 + x) * 4;
+            cookie_px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let cookie_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: w::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8Unorm,
+            mip_count: 1,
+        },
+        &[cookie_px.as_slice()],
+    )?;
+
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let out = support::target(&device, format, [64, 64]);
+    let view = out.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.set_materials(table)?;
+    pipe.set_spot_cookies(Some(cookie_tex.view.clone()));
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 3.)
+        .with(Camera::perspective(55., 0.1, 20.))
+        .id();
+    scene
+        .add("quad")
+        .with(Mesh::new(Geometry::plane_geometry(4., 4.)?, 0xffffff).with_material_id(0));
+    scene.add("spot").at(0., 0., 3.).with(
+        SpotLight::new(Vec3::ONE, 20., 12., 0.6, 0.1)
+            .with_target(Vec3::ZERO)
+            .with_cookie_map(0),
+    );
+    scene.update_world();
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let sv = pipe.screen_views();
+    assert_eq!([sv.width, sv.height], [64, 64]);
+    let left = read_texel::<4>(&device, &queue, &out, [16, 32])?;
+    let right = read_texel::<4>(&device, &queue, &out, [48, 32])?;
+    assert!(
+        right[0] > left[0] + 30,
+        "right half of spotlight cookie should be lit while left half is masked: left={left:?} right={right:?}"
     );
     Ok(())
 }

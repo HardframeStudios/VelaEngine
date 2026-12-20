@@ -10,6 +10,38 @@
 #include "local_shadows.glsl"
 #endif
 
+#ifdef VELA_SPOT_COOKIES
+layout(set = 0, binding = 22) uniform texture2DArray spot_cookie_array;
+
+vec2 spot_cookie_uv(GpuLocalLight light, vec3 pos) {
+#ifdef VELA_LOCAL_SHADOWS
+    uint slot_p1 = uint(light.attenuation.y + 0.5);
+    if (slot_p1 != 0u && (slot_p1 - 1u) < local_shadows.counts.x && (slot_p1 - 1u) < 32u) {
+        vec4 clip = local_shadows.slots[slot_p1 - 1u].view_proj * vec4(pos, 1.0);
+        if (clip.w > 1e-5) {
+            vec2 ndc = clip.xy / clip.w;
+            return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        }
+        return vec2(-1.0);
+    }
+#endif
+    vec3 sd = light.spot_dir_cos.xyz;
+    float sgn = (sd.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (sgn + sd.z);
+    float b = sd.x * sd.y * a;
+    vec3 right = vec3(1.0 + sgn * sd.x * sd.x * a, sgn * b, -sgn * sd.x);
+    vec3 up = vec3(b, sgn + sd.y * sd.y * a, -sd.y);
+    vec3 d = pos - light.world_pos_radius.xyz;
+    float z = dot(d, sd);
+    if (z <= 1e-4) {
+        return vec2(-1.0);
+    }
+    float oc = clamp(light.spot_dir_cos.w, 1e-3, 0.9999);
+    float inv_tan = oc * inversesqrt(max(1.0 - oc * oc, 1e-6));
+    return vec2(dot(d, right), -dot(d, up)) * (inv_tan / z) * 0.5 + vec2(0.5);
+}
+#endif
+
 uint eval_clustered_local_lights(
     vec2 pixel,
     float view_depth,
@@ -33,6 +65,11 @@ uint eval_clustered_local_lights(
     uvec2 header = cell_headers[cell_idx];
     uint cell_light_count = header.x;
     uint start = header.y;
+#ifdef VELA_SPOT_COOKIES
+    // Evaluate position derivatives once in uniform control flow for non-uniform cookie sampling.
+    vec3 cookie_dpdx = dFdx(p);
+    vec3 cookie_dpdy = dFdy(p);
+#endif
 
     for (uint k = 0u; k < cell_light_count; k = k + 1u) {
         uint light_id = k;
@@ -40,14 +77,38 @@ uint eval_clustered_local_lights(
         GpuLocalLight light = lights[light_id];
         if (light.spot_dir_cos.w < -2.5) {
 #ifdef VELA_AREA_LIGHTS
-            BrdfSplit ab = eval_rect_area_light(light, energy, rough, p, n, v);
+            vec3 from_rect = p - light.world_pos_radius.xyz;
+            float rect_rad = light.world_pos_radius.w;
+            if (dot(from_rect, light.spot_dir_cos.xyz) <= 1e-4
+                || dot(from_rect, from_rect) >= rect_rad * rect_rad) {
+                continue;
+            }
+            // Exact receiver horizon support-function cull before shadows & LTC/Stokes.
+            uint oct_packed = uint(light.attenuation.w + 0.5);
+            vec2 oct = vec2(float(oct_packed >> 12u), float(oct_packed & 4095u)) * (2.0 / 4095.0) - vec2(1.0);
+            float oct_z = 1.0 - abs(oct.x) - abs(oct.y);
+            float oct_t = max(-oct_z, 0.0);
+            vec3 lx = normalize(vec3(
+                oct.x + ((oct.x >= 0.0) ? -oct_t : oct_t),
+                oct.y + ((oct.y >= 0.0) ? -oct_t : oct_t),
+                oct_z
+            ));
+            vec3 ly = cross(light.spot_dir_cos.xyz, lx);
+            float rh = abs(dot(n, lx)) * light.attenuation.x + abs(dot(n, ly)) * light.attenuation.z;
+            if (-dot(n, from_rect) + rh <= 0.0) {
+                continue;
+            }
             float vis = 1.0;
 #ifdef VELA_LOCAL_SHADOWS
             uint slot_p1 = uint(light.attenuation.y + 0.5);
-            if (slot_p1 != 0u && (dot(ab.diffuse, vec3(1.0)) + dot(ab.specular, vec3(1.0))) > 1e-6) {
+            if (slot_p1 != 0u) {
                 vis = local_shadow_visibility(slot_p1 - 1u, p, n);
+                if (vis <= 1e-5) {
+                    continue;
+                }
             }
 #endif
+            BrdfSplit ab = eval_rect_area_light(light, energy, rough, p, n, v);
             direct_diff = direct_diff + ab.diffuse * vis;
             direct_spec = direct_spec + ab.specular * vis;
 #endif
@@ -69,6 +130,27 @@ uint eval_clustered_local_lights(
             atten = atten * cone * cone;
         }
         if (atten > 1e-5) {
+            vec3 cookie = vec3(1.0);
+#ifdef VELA_SPOT_COOKIES
+            uint cookie_p1 = uint(light.attenuation.z + 0.5);
+            if (is_spot && cookie_p1 != 0u) {
+                vec2 cuv = spot_cookie_uv(light, p);
+                if (cuv.x < 0.0 || cuv.x > 1.0 || cuv.y < 0.0 || cuv.y > 1.0) {
+                    continue;
+                }
+                vec2 cdx = clamp(spot_cookie_uv(light, p + cookie_dpdx) - cuv, vec2(-0.25), vec2(0.25));
+                vec2 cdy = clamp(spot_cookie_uv(light, p + cookie_dpdy) - cuv, vec2(-0.25), vec2(0.25));
+                cookie = textureGrad(
+                    sampler2DArray(spot_cookie_array, linear_sampler),
+                    vec3(cuv, float(cookie_p1 - 1u)),
+                    cdx,
+                    cdy
+                ).rgb;
+                if (max(cookie.r, max(cookie.g, cookie.b)) <= 1e-5) {
+                    continue;
+                }
+            }
+#endif
             float vis = 1.0;
 #ifdef VELA_LOCAL_SHADOWS
             uint slot_p1 = uint(light.attenuation.y + 0.5);
@@ -82,7 +164,7 @@ uint eval_clustered_local_lights(
 #endif
             if (vis > 1e-5) {
                 BrdfSplit lb = eval_pbr_split(energy, f0, rough, n, v, l_dir);
-                vec3 l_rad = light.color_falloff.rgb * (atten * vis);
+                vec3 l_rad = light.color_falloff.rgb * (atten * vis) * cookie;
                 direct_diff = direct_diff + lb.diffuse * l_rad;
                 direct_spec = direct_spec + lb.specular * l_rad;
             }

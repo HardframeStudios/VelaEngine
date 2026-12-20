@@ -18,8 +18,8 @@ use vela::{audio::{decode::Decoder, output::Output}, prelude::*};
 
 let out = Output::system()?;
 let rate = out.config.sample_rate();
-let clip = Decoder::open("shot.wav")?.clip()?.resampled(rate); // or Clip::from_archive(&vaud_bytes)?
-let (mut renderer, control) = AudioRenderer::channel(rate, vec![clip], 32, 16, 128);
+let clip = Decoder::open("shot.wav")?.clip()?.resampled(rate)?; // or Clip::from_archive(&vaud_bytes)?
+let (control, mut renderer) = AudioRenderer::channel(rate, vec![clip], 32, 16, 128);
 let _stream = out.play(move |blk| renderer.render(blk), |e| eprintln!("audio: {e}"))?;
 
 let mut audio = AudioScene::new(control);

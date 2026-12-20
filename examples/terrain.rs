@@ -245,6 +245,12 @@ impl Devtools {
                     return false;
                 }
             },
+            Command::Custom { name, .. } => {
+                let _ = request
+                    .reply
+                    .send(Err(Error::msg(format!("unknown custom command: {name}"))));
+                return false;
+            }
         }
         self.force_publish = true;
         self.pending_reply = Some(request.reply);

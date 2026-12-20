@@ -151,6 +151,16 @@ fn far_mips_soften_emissive_edges_without_near_color_leaks() -> Result<()> {
         cam,
         &tex.create_view(&Default::default()),
     )?;
+    assert_eq!(pipe.renderer.screen.hdr_texture.mip_level_count(), 5);
+    assert_eq!(pipe.screen_views().hdr_mip_count, 5);
+    pipe.settings.hdr.mip_blur = None;
+    pipe.settings.hdr.hdr_blur_mips = false;
+    pipe.render(
+        &queue,
+        &mut scene,
+        cam,
+        &tex.create_view(&Default::default()),
+    )?;
     assert_eq!(pipe.renderer.screen.hdr_texture.mip_level_count(), 1);
     Ok(())
 }

@@ -374,6 +374,9 @@ impl Host {
                         Ok(json!({"capture":seq,"paused":self.inspector.paused}))
                     }
                     Command::Edit(_) => Err(anyhow::anyhow!("no scene nodes")),
+                    Command::Custom { name, .. } => {
+                        Err(anyhow::anyhow!("unknown custom command: {name}"))
+                    }
                 });
             }
         }

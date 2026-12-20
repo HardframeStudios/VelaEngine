@@ -878,7 +878,7 @@ pub fn simplify_one_group(
 
     // Charge actual surface deviation in both directions, including pruned
     // components and border slides. This is sampled, not a continuous bound.
-    if alive_count < ws.tris.len() {
+    if ctx.cfg.surface_error && alive_count < ws.tris.len() {
         // Collapses keep a group that projects along one axis without
         // folding that way, so both surfaces are sheets when the fine one is.
         let sheet = ws.projection_axis;

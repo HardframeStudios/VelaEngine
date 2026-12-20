@@ -63,6 +63,11 @@ pub struct GpuSkin {
     pub bounds: SkinBounds,
     pub history: bool,
     pub pending: bool,
+    /// Whether vertex deformation emits screen-space velocity for post shutter blur (default `true`).
+    /// Disable on subtly breathing viewmodels to avoid full-screen idle shutter blur passes.
+    pub deformation_motion: bool,
+    /// Minimum per-component bone/morph delta required before emitting deformation velocity.
+    pub deformation_motion_threshold: f32,
     pub geometry: Geometry,
     pub source: w::Buffer,
     pub frame: w::Buffer,
@@ -161,6 +166,8 @@ impl GpuSkin {
             bounds: SkinBounds::new(&input)?,
             history: false,
             pending: false,
+            deformation_motion: true,
+            deformation_motion_threshold: 1e-4,
             geometry,
             source,
             frame,
@@ -287,6 +294,7 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        let had_history = self.history;
         self.history = true;
         self.pending = false;
         #[cfg(feature = "post")]
@@ -298,11 +306,37 @@ impl GpuSkin {
                     revision: AtomicU64::new(0),
                 })
             });
-            stream.revision.store(
-                NEXT_DISPATCH.fetch_add(1, Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+            if had_history
+                && self.deformation_motion
+                && self.pose_moved(self.deformation_motion_threshold)
+            {
+                stream.revision.store(
+                    NEXT_DISPATCH.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
         }
         Ok(())
+    }
+
+    /// True if any staged bone matrix row or morph weight changed by more than `eps`.
+    pub fn pose_moved(&self, eps: f32) -> bool {
+        let eps = eps.max(0.0);
+        let (bones, morphs) = self.staging[1..].split_at(self.bones * 6);
+        for bone in bones.as_chunks::<6>().0 {
+            for r in 0..3 {
+                for c in 0..4 {
+                    if (bone[r][c] - bone[r + 3][c]).abs() > eps {
+                        return true;
+                    }
+                }
+            }
+        }
+        for w in morphs {
+            if (w[0] - w[1]).abs() > eps {
+                return true;
+            }
+        }
+        false
     }
 }

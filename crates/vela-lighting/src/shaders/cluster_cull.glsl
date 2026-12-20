@@ -10,9 +10,11 @@ layout(std140, set = 0, binding = 0) uniform ClusterCullParams {
     mat4 hiz_clip;
     mat4 hiz_view;
     vec4 planes[6];
+    // (eye_or_dir.xyz, lod_scale) of the current camera.
+    vec4 eye_lod;
     // (p00, p11, p22, p32) of the Hi-Z camera projection matrix.
     vec4 hiz_proj_info;
-    // (z_near, is_ortho, 0, 0) of the Hi-Z camera.
+    // (hiz_near, hiz_is_ortho, cam_near, cam_is_ortho).
     vec4 hiz_near_ortho;
     // (width, height, mip_levels, 0) of the Hi-Z source depth.
     vec4 hiz_size;
@@ -195,6 +197,54 @@ bool hidden_sphere_hiz(vec3 world_center, float r_world) {
     return nearest < farthest;
 }
 
+// Exact local-space conservative single-sided normal-cone backface test (0 divisions, 0 sqrt).
+bool is_backface_cone(
+    Instance inst,
+    vec3 world_center,
+    float local_radius,
+    uint cone_packed
+) {
+    uint raw_cut = (cone_packed >> 24u) & 0xFFu;
+    if (raw_cut == 127u) {
+        return false;
+    }
+    vec4 u = unpackSnorm4x8(cone_packed);
+    float cutoff = u.w;
+    if (cutoff >= 0.99) {
+        return false;
+    }
+    float al2 = dot(u.xyz, u.xyz);
+    if (al2 <= 1e-8) {
+        return false;
+    }
+    vec3 axis_l = u.xyz * inversesqrt(al2);
+    vec3 cx = cross(inst.b.xyz, inst.c.xyz);
+    vec3 cy = cross(inst.c.xyz, inst.a.xyz);
+    vec3 cz = cross(inst.a.xyz, inst.b.xyz);
+    float det = dot(cx, inst.a.xyz);
+    if (det <= 1e-12) {
+        return false;
+    }
+    if (params.hiz_near_ortho.w > 0.5) {
+        vec3 adj_d = cx * params.eye_lod.x + cy * params.eye_lod.y + cz * params.eye_lod.z;
+        float d2 = dot(adj_d, adj_d);
+        if (d2 <= 1e-16) {
+            return false;
+        }
+        float proj = dot(adj_d, axis_l);
+        return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
+    }
+    vec3 v_w = world_center - params.eye_lod.xyz;
+    vec3 adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
+    float r_scaled = local_radius * det;
+    float proj = dot(adj_v, axis_l) - r_scaled;
+    if (proj <= 0.0) {
+        return false;
+    }
+    float v2 = dot(adj_v, adj_v);
+    return (proj * proj) >= (cutoff * cutoff) * v2;
+}
+
 vec4 world_sphere_of_cluster(Instance inst, GpuClusterMeta cmeta) {
     vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
     vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
@@ -259,6 +309,13 @@ void main() {
     vec3 half_ext = vec3(hxy.x, hxy.y, hz);
     if (!cluster_in_frustum_local(inst, cmeta.center_radius.xyz, half_ext)) {
         return;
+    }
+    if (!double_sided) {
+        vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
+        vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
+        if (is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
+            return;
+        }
     }
 
     uint flags = params.state.z;

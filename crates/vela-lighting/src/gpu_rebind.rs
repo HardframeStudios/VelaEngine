@@ -1,6 +1,14 @@
 use super::*;
 
 impl LitRenderer {
+    /// Bind a custom 2D texture array of spotlight cookie/gobo projection maps
+    /// (indexed by 0-based `SpotLight::cookie_map`). Pass `None` to restore the white fallback.
+    #[cfg(feature = "spot-cookies")]
+    pub fn set_spot_cookies(&mut self, view: Option<w::TextureView>) {
+        self.spot_cookies = view;
+        self.rebuild_bind_groups();
+    }
+
     pub fn rebuild_bind_groups(&mut self) {
         #[cfg(feature = "gtao")]
         {
@@ -89,6 +97,11 @@ impl LitRenderer {
             environment: &self.environment,
             #[cfg(feature = "local-shadows")]
             local_shadows: &self.local_shadows,
+            #[cfg(feature = "spot-cookies")]
+            spot_cookies: self
+                .spot_cookies
+                .as_ref()
+                .unwrap_or(&self.fallback.white_array_view),
             linear_sampler: &self.linear_sampler,
             lights: lb,
             headers: hb,

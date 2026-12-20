@@ -6,6 +6,7 @@ pub use crate::gpu_cull::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
 pub use crate::gpu_pyramid::*;
+pub use crate::gpu_targets::reverse_z_shadow_sampler;
 pub use crate::gpu_volumetric::*;
 pub use crate::volumetric_layouts::*;
 
@@ -43,6 +44,8 @@ pub struct LitRenderer {
     pub environment: crate::gpu_ibl::Environment,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: crate::gpu_local_shadows::LocalShadowGpu,
+    #[cfg(feature = "spot-cookies")]
+    pub spot_cookies: Option<w::TextureView>,
     #[cfg(feature = "materials")]
     pub mesh_bgl: w::BindGroupLayout,
     #[cfg(feature = "hdr-transparency")]
@@ -178,15 +181,7 @@ impl LitRenderer {
         let shadow_targets = ShadowTargets::new(device, shadow_size);
         let screen = ScreenTargets::new(device, width, height, 2);
         let fallback = FallbackResources::new(device, queue);
-        let shadow_sampler = device.create_sampler(&w::SamplerDescriptor {
-            label: Some("vela-lighting shadow cmp"),
-            compare: Some(w::CompareFunction::GreaterEqual),
-            min_filter: w::FilterMode::Linear,
-            mag_filter: w::FilterMode::Linear,
-            #[cfg(feature = "ibl")]
-            mipmap_filter: w::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let shadow_sampler = crate::gpu_targets::reverse_z_shadow_sampler(device);
         #[cfg(feature = "ibl")]
         let environment = crate::gpu_ibl::Environment::new(device, 1);
         let linear_sampler = device.create_sampler(&w::SamplerDescriptor {
@@ -614,6 +609,8 @@ impl LitRenderer {
                 environment: &environment,
                 #[cfg(feature = "local-shadows")]
                 local_shadows: &local_shadows,
+                #[cfg(feature = "spot-cookies")]
+                spot_cookies: &fallback.white_array_view,
                 linear_sampler: &linear_sampler,
                 lights: lb,
                 headers: hb,
@@ -663,7 +660,7 @@ impl LitRenderer {
             lit_uniform,
             #[cfg(feature = "transmission-shadows")]
             optical_shadows: OpticalShadows::default(),
-            occlusion: None,
+            occlusion: supports_gpu_cull.then(|| Occlusion::new(device)),
             culler,
             supports_gpu_cull,
             frame_cam: CullCamera {
@@ -686,6 +683,8 @@ impl LitRenderer {
             environment,
             #[cfg(feature = "local-shadows")]
             local_shadows,
+            #[cfg(feature = "spot-cookies")]
+            spot_cookies: None,
             #[cfg(feature = "hdr-transparency")]
             blend_pipeline: blend_pipeline.finish(),
             lit_bg,
@@ -865,17 +864,10 @@ impl LitRenderer {
                 && (settings.hdr.linear_output
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
             #[cfg(feature = "mip-blur")]
-            let filtered = hdr_on
-                && !settings.hdr.linear_output
-                && settings.debug_view == crate::DebugView::Lit
-                && w.min(h) >= 4
-                && settings
-                    .hdr
-                    .mip_blur
-                    .is_some_and(|blur| blur.parameters()[1] > 0.);
+            let mip_levels = crate::gpu_mip_blur::required_mip_levels(hdr_on, settings, w, h);
             #[cfg(not(feature = "mip-blur"))]
-            let filtered = false;
-            if !filtered {
+            let mip_levels = 0u32;
+            if mip_levels == 0 {
                 dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
                 #[cfg(feature = "mip-blur")]
                 {
@@ -883,10 +875,13 @@ impl LitRenderer {
                 }
             }
             #[cfg(feature = "mip-blur")]
-            if filtered && self.screen.set_mip_scratch(&self.device) {
+            if mip_levels > 0
+                && (self.screen.set_mip_scratch_levels(&self.device, mip_levels)
+                    || self.vis_resolve.mips.is_none())
+            {
                 use crate::gpu_mip_blur::MipPass;
                 if let Some(mips) = &mut self.vis_resolve.mips {
-                    mips.group = MipPass::bind(&self.device, &mips.pipeline, &self.screen);
+                    mips.rebind(&self.device, &self.screen);
                 } else {
                     self.vis_resolve.mips = Some(MipPass::new(&self.device, &self.screen));
                 }
@@ -967,9 +962,19 @@ impl LitRenderer {
         }
 
         let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
+        let shared_pyr = self.occlusion.is_some();
+        if let Some(occ) = &mut self.occlusion
+            && (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0
+        {
+            let ext = [w, h];
+            if occ.pyramid.source != ext || occ.pyramid.texture.is_none() {
+                occ.pyramid.resize(&self.device, ext);
+                dirty = true;
+            }
+        }
         if self
             .volumetric
-            .ensure_resources(&self.device, inputs, vol_mask)
+            .ensure_resources(&self.device, inputs, vol_mask, shared_pyr)
         {
             dirty = true;
         }

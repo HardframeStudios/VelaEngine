@@ -94,6 +94,12 @@ impl VolumetricsDevtools {
                     false
                 }
             },
+            Command::Custom { name, .. } => {
+                let _ = req
+                    .reply
+                    .send(Err(Error::msg(format!("unknown custom command: {name}"))));
+                false
+            }
         }
     }
 

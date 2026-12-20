@@ -31,6 +31,22 @@ impl Default for ResourceBudget {
     }
 }
 
+impl ResourceBudget {
+    /// Desktop 4K budget (512 MiB textures, 256 MiB geometry, 16 MiB/frame upload).
+    pub fn high_vram() -> Self {
+        Self {
+            geometry_bytes: 256 << 20,
+            texture_bytes: 512 << 20,
+            upload_bytes_per_frame: 16 << 20,
+        }
+    }
+
+    pub fn with_texture_cap(mut self, texture_bytes: u64) -> Self {
+        self.texture_bytes = texture_bytes;
+        self
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ResourceStats {
     pub created: usize,
@@ -520,6 +536,72 @@ impl ResidencyManager {
                 Ok(fallback)
             },
         )
+    }
+
+    /// Build a [`crate::texture::MaterialTable`] from currently resident streamed arrays
+    /// while appending runtime [`super::upload::ExtraLayer`] entries (e.g. procedural decals
+    /// or viewmodel maps). Returns `(table, extra_map_ids)` matching `Asset::upload_materials_with_extra`.
+    #[cfg(feature = "pbr")]
+    pub fn materials_with_extra(
+        &mut self,
+        asset: &CachedAsset,
+        extra: &[super::upload::ExtraLayer<'_>],
+    ) -> Result<(crate::texture::MaterialTable, Vec<u32>), TextureError> {
+        if extra.is_empty() {
+            return Ok((self.materials(asset)?, Vec::new()));
+        }
+        let mut existing: [Option<TextureLayout>; super::IMAGE_SLOTS] = [None; super::IMAGE_SLOTS];
+        let mut base_counts = [0u32; super::IMAGE_SLOTS];
+        for (i, img) in asset.images.iter().enumerate() {
+            if let Some(img) = img {
+                existing[i] = Some(img.header.layout(0)?);
+                base_counts[i] = img.header.layers;
+            }
+        }
+        let plan = super::upload::plan_extra_layers(&self.device, &existing, &base_counts, extra)?;
+        let mut maps: [Option<Texture>; super::IMAGE_SLOTS] = [const { None }; super::IMAGE_SLOTS];
+        for i in 0..super::IMAGE_SLOTS {
+            if plan.per_binding[i].is_empty() {
+                maps[i] = asset.images[i]
+                    .as_ref()
+                    .and_then(|s| self.texture(s))
+                    .cloned();
+            } else if let Some(img) = &asset.images[i] {
+                let res = self
+                    .entries
+                    .get(&Arc::as_ptr(img).addr())
+                    .and_then(|e| e.active.as_ref())
+                    .map(|r| (&r.texture, r.tail.first));
+                let full = existing[i].ok_or(TextureError::InvalidSize)?;
+                maps[i] = Some(super::upload::combine_resident_with_extra(
+                    &self.device,
+                    &self.queue,
+                    res,
+                    img.header.layers,
+                    full,
+                    &plan.per_binding[i],
+                )?);
+            } else if let Some(layout) = plan.planned[i] {
+                maps[i] = Some(Texture::upload_per_layer(
+                    &self.device,
+                    &self.queue,
+                    layout,
+                    &plan.per_binding[i],
+                )?);
+            }
+        }
+        let table = asset.material_table(
+            |i| Ok(maps[i].take()),
+            || {
+                if let Some(fallback) = &self.fallback {
+                    return Ok(fallback.clone());
+                }
+                let fallback = super::upload::scalar_binding(&self.device)?;
+                self.fallback = Some(fallback.clone());
+                Ok(fallback)
+            },
+        )?;
+        Ok((table, plan.ids))
     }
 
     /// Reserve a minimum tail for visible arrays before spending on detail.

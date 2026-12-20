@@ -1,6 +1,6 @@
 # Dynamic Material Arrays, Extra Layers & Buckets
 
-Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (`BUCKET = 1 << 29`).
+Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
 
 ## Mixed-Format Extra Layers (No Runtime BC7 Needed!)
 
@@ -16,7 +16,7 @@ let extra = [
     ExtraLayer::new(Slot::Base, 256, 256, TextureFormat::Rgba8UnormSrgb, &base_mips),
     ExtraLayer::new(Slot::Orm,  256, 256, TextureFormat::Rgba8Unorm,     &orm_mips),
 ];
-let (mut table, ids) = asset.upload_materials_with_extra(&device, &queue, &extra)?;
+let (mut table, ids) = asset.upload_materials_with_extra(&device, &queue, &extra)?; // or OwnedExtraLayer::from_rgba8(slot, w, h, fmt, rgba)? + table.set_sampler(&device, SamplerConfig::default()) (defaults 8x aniso)
 let mat_id = table.entries.len() as u32;
 table.entries.push(PbrMaterial { base_map: Some(ids[0]), orm_map: Some(ids[1]), ..Default::default() });
 pipe.set_materials(table)?; // assign mesh.material_id = Some(mat_id)

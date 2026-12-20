@@ -328,6 +328,16 @@ impl Geometry {
         })
     }
 
+    /// Build a watertight Stage 3 [`crate::dag::ClusterDag`] using the fast
+    /// QEM-only preset (`DagBuildConfig::fast`), skipping FEM normal refitting
+    /// and bidirectional Hausdorff sampling for rapid asset loading or baking.
+    pub fn virtualized_fast(&self, max_triangles: u32) -> Result<Self, GeometryError> {
+        if max_triangles == 0 {
+            return Err(GeometryError::InvalidDimension);
+        }
+        self.virtualized_with(crate::dag::DagBuildConfig::fast(max_triangles))
+    }
+
     /// Build a Stage 3 virtual geometry [`crate::dag::ClusterDag`] with explicit [`crate::dag::DagBuildConfig`].
     pub fn virtualized_with(&self, cfg: crate::dag::DagBuildConfig) -> Result<Self, GeometryError> {
         if self.deformable() {

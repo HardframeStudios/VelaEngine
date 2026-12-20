@@ -61,6 +61,22 @@ pub fn scene_pbr_contract() -> ShaderContract {
         (11, "orm_extra"),
         #[cfg(feature = "texture-buckets")]
         (12, "emissive_extra"),
+        #[cfg(feature = "texture-buckets-4")]
+        (13, "base_b2"),
+        #[cfg(feature = "texture-buckets-4")]
+        (14, "normal_b2"),
+        #[cfg(feature = "texture-buckets-4")]
+        (15, "orm_b2"),
+        #[cfg(feature = "texture-buckets-4")]
+        (16, "emissive_b2"),
+        #[cfg(feature = "texture-buckets-4")]
+        (17, "base_b3"),
+        #[cfg(feature = "texture-buckets-4")]
+        (18, "normal_b3"),
+        #[cfg(feature = "texture-buckets-4")]
+        (19, "orm_b3"),
+        #[cfg(feature = "texture-buckets-4")]
+        (20, "emissive_b3"),
     ] {
         contract.bindings.push(BindingSpec {
             group: 1,

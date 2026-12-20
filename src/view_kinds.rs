@@ -36,6 +36,9 @@ pub struct KindKey {
     pub cast_shadows: bool,
     pub static_caster: bool,
     pub use_clusters: bool,
+    pub max_distance: u32,
+    pub min_screen_pixels: u32,
+    pub lod_bias: u32,
 }
 impl KindKey {
     #[inline]
@@ -55,6 +58,21 @@ impl KindKey {
             cast_shadows: mesh.cast_shadows,
             static_caster: mesh.static_caster,
             use_clusters: mesh.use_clusters,
+            max_distance: if mesh.max_distance > 0.0 {
+                mesh.max_distance.to_bits()
+            } else {
+                0
+            },
+            min_screen_pixels: if mesh.min_screen_pixels > 0.0 {
+                mesh.min_screen_pixels.to_bits()
+            } else {
+                0
+            },
+            lod_bias: if mesh.lod_bias.is_finite() && mesh.lod_bias > 0.0 {
+                mesh.lod_bias.max(1e-3).to_bits()
+            } else {
+                1.0f32.to_bits()
+            },
         }
     }
 }
@@ -76,6 +94,9 @@ impl Hash for KindKey {
             self.geometry as u64
                 ^ (self.levels as u64).rotate_left(21)
                 ^ (u64::from(self.radius) << 32 | u64::from(self.layers)).rotate_left(7)
+                ^ (u64::from(self.max_distance) << 32 | u64::from(self.min_screen_pixels))
+                    .rotate_left(13)
+                ^ u64::from(self.lod_bias).rotate_left(29)
                 ^ flags,
         );
     }
@@ -113,6 +134,9 @@ pub struct MeshKind {
     pub cast_shadows: bool,
     pub static_caster: bool,
     pub use_clusters: bool,
+    pub max_distance: f32,
+    pub min_screen_pixels: f32,
+    pub lod_bias: f32,
 }
 
 pub type KindMap = HashMap<KindKey, u32, BuildHasherDefault<KeyHasher>>;
@@ -158,6 +182,9 @@ impl MeshKind {
             static_caster: false,
             deformable: false,
             use_clusters: false,
+            max_distance: 0.0,
+            min_screen_pixels: 0.0,
+            lod_bias: 1.0,
         }
     }
 }
@@ -209,6 +236,9 @@ impl MeshKinds {
             static_caster: mesh.static_caster && !mesh.deformable(),
             deformable: mesh.deformable(),
             use_clusters: mesh.use_clusters,
+            max_distance: f32::from_bits(key.max_distance),
+            min_screen_pixels: f32::from_bits(key.min_screen_pixels),
+            lod_bias: f32::from_bits(key.lod_bias),
         })
     }
     /// Store a kind that is not in the map yet and give it fresh batch slots.
@@ -292,6 +322,29 @@ impl InstanceTable {
         if kind.layers & ctx.cam_layers == 0 || (ctx.casters_only && !kind.cast_shadows) {
             return None;
         }
+        if kind.max_distance > 0.0 || kind.min_screen_pixels > 0.0 {
+            let center = Vec3::new(self.cx[row], self.cy[row], self.cz[row]);
+            let scale = if ctx.rigid {
+                self.lod_scale[row]
+            } else {
+                stretch(ctx.view3 * self.instances[row].world().matrix3)
+            };
+            let world_radius = scale * kind.radius;
+            let view_dist = ctx.view_affine.transform_point3(center).length();
+            if kind.max_distance > 0.0 && (view_dist - world_radius) > kind.max_distance {
+                return None;
+            }
+            if kind.min_screen_pixels > 0.0 && ctx.screen_px_per_unit > 0.0 {
+                let diameter_px = if ctx.perspective {
+                    (2.0 * world_radius * ctx.screen_px_per_unit) / view_dist.max(ctx.cam_near)
+                } else {
+                    2.0 * world_radius * ctx.screen_px_per_unit
+                };
+                if diameter_px < kind.min_screen_pixels {
+                    return None;
+                }
+            }
+        }
         #[cfg(feature = "mesh-fade")]
         let fade = if let Some(fade) = ctx
             .mesh_fade
@@ -355,6 +408,8 @@ impl InstanceTable {
             stretch(ctx.view3 * self.instances[row].world().matrix3)
         };
         let lods = &kind.levels[1..];
+        let budget = ctx.budget * kind.lod_bias;
+        let inv_budget = ctx.inv_budget / kind.lod_bias;
         if width > 0. {
             let scale = scale.max(1e-12);
             let distance = if ctx.perspective {
@@ -363,17 +418,17 @@ impl InstanceTable {
             } else {
                 1.
             };
-            return blend_cut(lods, ctx.budget * distance / scale, width);
+            return blend_cut(lods, budget * distance / scale, width);
         }
         let rank = if ctx.perspective {
             let center = Vec3::from(ctx.view_affine.transform_point3a(center.into()));
             let sphere = simd::BoundingSphere::new(center, scale * kind.radius);
-            let err_scale = scale * ctx.inv_budget;
+            let err_scale = scale * inv_budget;
             lods.iter().rposition(|l| {
                 !simd::lod_splits_perspective(sphere, Vec3::ZERO, l.error * err_scale, ctx.cam_near)
             })
         } else {
-            let max_error = ctx.budget / scale;
+            let max_error = budget / scale;
             lods.iter().rposition(|l| l.error <= max_error)
         };
         LodCut::single(rank.map_or(0, |i| i as u32 + 1))

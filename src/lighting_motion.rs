@@ -367,12 +367,13 @@ impl super::LightingPipeline {
         let Some(post) = &mut self.post else {
             return;
         };
-        #[cfg(feature = "dynamic-resolution")]
         if let Some(timers) = self.renderer.timers.as_mut().filter(|t| t.defer_finish) {
-            let slot = super::gpu_timers::SLOT_COMPOSITE;
-            if let Some(base) = timers.alloc_span(slot) {
+            let slot = super::gpu_timers::SLOT_POST;
+            if let Some(base) = timers.alloc_span(slot)
+                && let Some(queries) = timers.active_queries().cloned()
+            {
                 timers.frame_mask |= 1 << slot;
-                post.composite_query = Some((timers.queries.clone(), base));
+                post.post_query = Some((queries, base));
             }
         }
         let temporal = post.settings.temporal;
@@ -420,7 +421,6 @@ impl super::LightingPipeline {
             deformation,
         );
 
-        #[cfg(feature = "dynamic-resolution")]
         if let Some(timers) = self.renderer.timers.as_mut().filter(|t| t.defer_finish) {
             timers.defer_finish = false;
             timers.finish(encoder);

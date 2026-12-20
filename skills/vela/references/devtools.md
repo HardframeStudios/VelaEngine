@@ -44,7 +44,7 @@ curl -fsS -H 'Content-Type: application/json' -d '{"action":"step"}' "$base/api/
 
 | Tool (`POST /api/<name>` / MCP) | Args | Output |
 | --- | --- | --- |
-| `screenshot` | `{}` or `{"capture":7}` | Next live frame (or retained ID) PNG; HTTP = raw `image/png` (≤9 Mi px) |
-| `comic` | `{"frames":6,"columns":3,"skip":4}` | Row-major PNG collage (1–32 panels, ≤32 Mi px) |
+| `screenshot` | `{}` or `{"capture":7}` | Next live frame (or retained ID) PNG; HTTP = raw `image/png` (auto-downscales above cap, default 36 Mi px) |
+| `comic` | `{"frames":6,"columns":3,"skip":4}` | Row-major PNG collage (1–32 panels, auto-downscales above cap, default 64 Mi px) |
 | `video` (`devtools-video`) | `{"frames":90,"fps":30,"skip":1}` | Silent H.264 MP4 via `ffmpeg` (1–600 frames, ≤32 MiB) |
-| `timeline`/`frame`/`scene`/`inspect`/`diff`/`pick` | e.g. `scene {"search":"lamp","limit":4}` | Live inspection (`diff` takes **capture IDs**; `pick` = NDC `[−1,1]²`, +Y up) |
+| `timeline`/`frame`/`scene`/`inspect`/`diff`/`pick`/`command` | `scene {"parent":"root","recursive":true}`, `frame {"include_batches":true}`, `command {"name":...,"args":...}` | Live inspection + app custom commands via `hub.register_command(spec)` & `inspector.update_with_commands(...)` |

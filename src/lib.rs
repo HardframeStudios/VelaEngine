@@ -161,7 +161,7 @@ pub mod prelude {
         scene::{Object, Scene, SceneError, Transform},
         shader::{CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl},
         simd::BoundingSphere,
-        three::{Clock, Group, InstancedMesh, Lod, Raycaster},
+        three::{Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster},
         view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},
     };
     pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};

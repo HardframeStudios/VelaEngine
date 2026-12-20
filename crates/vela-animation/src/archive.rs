@@ -6,7 +6,8 @@ use glam::Vec4;
 use std::io::{self, Write};
 
 pub const LEGACY_MAGIC: &[u8; 8] = b"VANIM\0\x01\0";
-pub const MAGIC: &[u8; 8] = b"VANIM\0\x02\0";
+pub const MAGIC_V2: &[u8; 8] = b"VANIM\0\x02\0";
+pub const MAGIC: &[u8; 8] = b"VANIM\0\x03\0";
 #[derive(Debug)]
 pub struct Primitive {
     /// Conservative min/max for baked clips and blends. Absent in v1 assets.
@@ -18,6 +19,8 @@ pub struct Primitive {
     pub indices: Vec<u32>,
     pub influences: Vec<Influence>,
     pub morphs: MorphTargets,
+    /// Optional primary texture coordinates (`TEXCOORD_0`), encoded quantized in V3 `.vanim`.
+    pub uvs: Vec<[f32; 2]>,
 }
 impl Primitive {
     pub fn weights<'a>(&self, pose: &'a Pose) -> &'a [f32] {
@@ -73,7 +76,11 @@ impl<W: Write> Encoder<W> {
 impl AnimationAsset {
     pub fn write(&self, output: impl Write) -> io::Result<()> {
         let mut w = Encoder(output);
-        w.0.write_all(MAGIC)?;
+        let has_uvs = self
+            .meshes
+            .iter()
+            .any(|m| !m.uvs.is_empty() && m.uvs.len() == m.vertices.len());
+        w.0.write_all(if has_uvs { MAGIC } else { MAGIC_V2 })?;
         w.count(self.skeleton.joints.len())?;
         for j in &self.skeleton.joints {
             w.name(&j.name)?;
@@ -137,13 +144,65 @@ impl AnimationAsset {
             for d in &mesh.morphs.deltas {
                 w.point(d)?;
             }
+            if !has_uvs {
+                continue;
+            }
+            if mesh.uvs.len() == mesh.vertices.len() && !mesh.uvs.is_empty() {
+                w.count(1)?;
+                let mut min = [f32::INFINITY; 2];
+                let mut max = [f32::NEG_INFINITY; 2];
+                for &[u, v] in &mesh.uvs {
+                    min[0] = min[0].min(u);
+                    min[1] = min[1].min(v);
+                    max[0] = max[0].max(u);
+                    max[1] = max[1].max(v);
+                }
+                let step = [
+                    if max[0] > min[0] {
+                        (max[0] - min[0]) / 65535.
+                    } else {
+                        0.
+                    },
+                    if max[1] > min[1] {
+                        (max[1] - min[1]) / 65535.
+                    } else {
+                        0.
+                    },
+                ];
+                w.floats(&min)?;
+                w.floats(&step)?;
+                for &[u, v] in &mesh.uvs {
+                    let qu = if step[0] > 0. {
+                        ((u - min[0]) / step[0] + 0.5).clamp(0., 65535.) as u16
+                    } else {
+                        0
+                    };
+                    let qv = if step[1] > 0. {
+                        ((v - min[1]) / step[1] + 0.5).clamp(0., 65535.) as u16
+                    } else {
+                        0
+                    };
+                    w.0.write_all(&qu.to_le_bytes())?;
+                    w.0.write_all(&qv.to_le_bytes())?;
+                }
+            } else {
+                w.count(0)?;
+            }
         }
         Ok(())
     }
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let legacy = bytes.starts_with(LEGACY_MAGIC);
-        let magic = if legacy { LEGACY_MAGIC } else { MAGIC };
-        let mut r = Decoder(bytes.strip_prefix(magic).ok_or(Archive)?);
+        let (version, rest) = if let Some(rest) = bytes.strip_prefix(MAGIC) {
+            (3u8, rest)
+        } else if let Some(rest) = bytes.strip_prefix(MAGIC_V2) {
+            (2u8, rest)
+        } else if let Some(rest) = bytes.strip_prefix(LEGACY_MAGIC) {
+            (1u8, rest)
+        } else {
+            return Err(Archive);
+        };
+        let legacy = version == 1;
+        let mut r = Decoder(rest);
         let joints = r.list(48, |r| {
             Ok(Joint {
                 name: r.name()?,
@@ -220,6 +279,34 @@ impl AnimationAsset {
             {
                 return Err(Archive);
             }
+            let uvs = if version >= 3 {
+                match r.u32()? {
+                    0 => Vec::new(),
+                    1 => {
+                        let min = r.floats::<2>()?;
+                        let step = r.floats::<2>()?;
+                        if step[0] < 0.
+                            || step[1] < 0.
+                            || !(min[0] + step[0] * 65535.).is_finite()
+                            || !(min[1] + step[1] * 65535.).is_finite()
+                        {
+                            return Err(Archive);
+                        }
+                        r.repeat(n, 4, |r| {
+                            let b = r.bytes::<4>()?;
+                            let qu = u16::from_le_bytes([b[0], b[1]]);
+                            let qv = u16::from_le_bytes([b[2], b[3]]);
+                            Ok([
+                                min[0] + step[0] * f32::from(qu),
+                                min[1] + step[1] * f32::from(qv),
+                            ])
+                        })?
+                    }
+                    _ => return Err(Archive),
+                }
+            } else {
+                Vec::new()
+            };
             Ok(Primitive {
                 envelope,
                 node,
@@ -232,6 +319,7 @@ impl AnimationAsset {
                     vertices: n,
                     deltas,
                 },
+                uvs,
             })
         })?;
         if !r.0.is_empty() {

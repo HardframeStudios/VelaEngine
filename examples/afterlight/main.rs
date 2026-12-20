@@ -380,6 +380,12 @@ impl Chamber {
                     }
                     self.inspector.set_paused(true);
                 }
+                Command::Custom { name, .. } => {
+                    let _ = req
+                        .reply
+                        .send(Err(anyhow::anyhow!("unknown custom command: {name}")));
+                    return Ok(());
+                }
             }
         }
         self.timing.record(delta);

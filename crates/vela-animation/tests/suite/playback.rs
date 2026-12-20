@@ -197,3 +197,165 @@ fn touching_inside_and_corner_miss() {
         Some(0.)
     );
 }
+
+#[cfg(all(feature = "blending", feature = "skinning"))]
+#[test]
+fn layered_mixer_subtree_mask_and_trusted_palette() -> Result<()> {
+    use glam::Mat4;
+    use std::sync::Arc;
+    let skel = Arc::new(Skeleton::new(vec![
+        Joint {
+            name: "root".into(),
+            parent: None,
+            rest: Local::default(),
+        },
+        Joint {
+            name: "leg".into(),
+            parent: Some(0),
+            rest: Local::default(),
+        },
+        Joint {
+            name: "spine".into(),
+            parent: Some(0),
+            rest: Local::default(),
+        },
+        Joint {
+            name: "arm".into(),
+            parent: Some(2),
+            rest: Local::default(),
+        },
+    ])?);
+    assert_eq!(skel.find_joint("spine"), Some(2));
+    assert_eq!(skel.subtree_mask(2), vec![false, false, true, true]);
+    let upper = skel.subtree_weights(2);
+
+    let base_clip = Arc::new(AnimationClip::new(
+        "base",
+        vec![AnimationTrack::compress(
+            Channel::Translation,
+            1,
+            Interpolation::Linear,
+            &[0.0, 1.0],
+            &[Vec4::ZERO, Vec4::new(2.0, 0.0, 0.0, 0.0)],
+        )?],
+    ));
+    let upper_clip = Arc::new(AnimationClip::new(
+        "aim",
+        vec![AnimationTrack::compress(
+            Channel::Translation,
+            3,
+            Interpolation::Linear,
+            &[0.0, 1.0],
+            &[Vec4::new(0.0, 5.0, 0.0, 0.0), Vec4::new(0.0, 5.0, 0.0, 0.0)],
+        )?],
+    ));
+    let recoil_clip = Arc::new(AnimationClip::new(
+        "recoil",
+        vec![AnimationTrack::compress(
+            Channel::Translation,
+            3,
+            Interpolation::Linear,
+            &[0.0, 1.0],
+            &[
+                Vec4::new(0.0, 0.0, -0.5, 0.0),
+                Vec4::new(0.0, 0.0, -0.5, 0.0),
+            ],
+        )?],
+    ));
+
+    let mut mixer = AnimationMixer::new(skel.clone(), base_clip)?;
+    mixer.add_layer(AnimationLayer {
+        clip: upper_clip,
+        time: 0.0,
+        speed: 1.0,
+        looping: true,
+        weight: 1.0,
+        blend: LayerBlend::Override,
+        mask: upper.clone(),
+        reference: None,
+    });
+    mixer.add_layer(AnimationLayer {
+        clip: recoil_clip,
+        time: 0.0,
+        speed: 1.0,
+        looping: true,
+        weight: 1.0,
+        blend: LayerBlend::Additive,
+        mask: upper,
+        reference: None,
+    });
+    mixer.update(0.5, AnimationLod::default())?;
+    assert!((mixer.pose.local[1].translation.x - 1.0).abs() < 1e-3);
+    assert!((mixer.pose.local[3].translation.y - 5.0).abs() < 1e-3);
+    assert!((mixer.pose.local[3].translation.z + 0.5).abs() < 1e-3);
+
+    let lod = AnimationLod::for_screen_height_with(60.0, 0, AnimationLodThresholds::default());
+    assert_eq!(lod.stride, 2);
+
+    let rest = Pose::new(skel);
+    let skin = Skin::bind(&rest, vec![0, 1, 2, 3], Mat4::IDENTITY)?;
+    let mut palette = BonePalette::new(4);
+    palette.update_trusted(&skin, Some(&mixer.pose), Mat4::IDENTITY)?;
+    assert!(palette.initialized);
+    Ok(())
+}
+
+#[cfg(feature = "archive")]
+#[test]
+fn vanim_v3_roundtrips_uvs_and_v2_when_untextured()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use vela_animation::archive::{AnimationAsset, Primitive};
+    let skel = Arc::new(Skeleton::new(vec![Joint {
+        name: "root".into(),
+        parent: None,
+        rest: Local::default(),
+    }])?);
+    let clip = Arc::new(AnimationClip::new("idle", vec![]));
+    let prim_uv = Primitive {
+        envelope: None,
+        node: 0,
+        skin: None,
+        weight_offset: 0,
+        vertices: vec![
+            SurfacePoint {
+                position: Vec3::ZERO,
+                normal: Vec3::Y,
+            },
+            SurfacePoint {
+                position: Vec3::X,
+                normal: Vec3::Y,
+            },
+            SurfacePoint {
+                position: Vec3::Y,
+                normal: Vec3::Y,
+            },
+        ],
+        uvs: vec![[0.0, 0.0], [0.75, 0.25], [0.125, 1.0]],
+        indices: vec![0, 1, 2],
+        influences: vec![],
+        morphs: Default::default(),
+    };
+    let asset = AnimationAsset {
+        skeleton: skel,
+        clips: vec![clip],
+        skins: vec![],
+        meshes: vec![prim_uv],
+    };
+    let mut bytes = Vec::new();
+    asset.write(&mut bytes)?;
+    assert_eq!(&bytes[..8], b"VANIM\0\x03\0");
+    let decoded = AnimationAsset::read(&bytes)?;
+    assert_eq!(decoded.meshes[0].uvs.len(), 3);
+    assert!((decoded.meshes[0].uvs[1][0] - 0.75).abs() < 1e-4);
+    assert!((decoded.meshes[0].uvs[1][1] - 0.25).abs() < 1e-4);
+
+    let mut plain = asset;
+    plain.meshes[0].uvs.clear();
+    let mut v2 = Vec::new();
+    plain.write(&mut v2)?;
+    assert_eq!(&v2[..8], b"VANIM\0\x02\0");
+    let decoded_v2 = AnimationAsset::read(&v2)?;
+    assert!(decoded_v2.meshes[0].uvs.is_empty());
+    Ok(())
+}

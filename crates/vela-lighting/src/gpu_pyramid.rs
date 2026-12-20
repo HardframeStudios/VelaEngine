@@ -19,6 +19,8 @@ pub struct DepthPyramid {
     pub pipeline: w::ComputePipeline,
     pub layout: w::BindGroupLayout,
     pub texture: Option<w::Texture>,
+    /// Full mip-chain view across all levels for shared HZB sampling (e.g. volumetrics).
+    pub full_view: Option<w::TextureView>,
     /// One view per level.
     pub levels: Vec<w::TextureView>,
     /// Bind groups reducing level `i` into level `i + 1`.
@@ -89,6 +91,7 @@ impl DepthPyramid {
             pipeline,
             layout,
             texture: None,
+            full_view: None,
             levels: Vec::with_capacity(16),
             groups: Vec::with_capacity(16),
             cached_first: None,
@@ -160,6 +163,7 @@ impl DepthPyramid {
             .windows(2)
             .map(|pair| self.group(device, &pair[0], &pair[1]))
             .collect();
+        self.full_view = Some(texture.create_view(&w::TextureViewDescriptor::default()));
         self.texture = Some(texture);
         self.cached_first = None;
         self.texture_generation = self.texture_generation.wrapping_add(1);

@@ -69,19 +69,34 @@ pub struct LocalShadowKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalShadowSlotCache {
     pub key: LocalShadowKey,
+    pub budget: u32,
     pub resolution: u32,
     pub static_rev: u64,
-    pub movable_digest: u64,
     pub static_count: u32,
+    pub movable_digest: u64,
+    pub movable_count: u32,
+    pub shadow_layers: u32,
+    pub lod_texels_bits: u32,
 }
 
 pub struct LocalShadowExtractState {
     pub uniform: GpuLocalShadowsUniform,
     pub views: [ShadowViewUniform; MAX_LOCAL_SHADOWS],
-    pub lists: [CasterList; MAX_LOCAL_SHADOWS],
+    /// Static caster lists rendered into layers `0..budget` only when static geometry/light changes.
+    pub static_lists: [CasterList; MAX_LOCAL_SHADOWS],
+    /// Movable caster lists rendered into layers `budget..2*budget` over a copied static layer.
+    pub movable_lists: [CasterList; MAX_LOCAL_SHADOWS],
     pub slot_cache: [Option<LocalShadowSlotCache>; MAX_LOCAL_SHADOWS],
-    pub dirty_mask: u16,
+    /// Bitmask of slots needing static layer (`0..budget`) rasterization this frame.
+    pub static_dirty_mask: u32,
+    /// Bitmask of slots needing movable layer (`budget..2*budget`) rasterization this frame.
+    pub movable_dirty_mask: u32,
+    /// Bitmask of slots needing a GPU depth copy from static layer `slot` to `slot + budget`.
+    pub copy_static_mask: u32,
+    /// Union of `static_dirty_mask | movable_dirty_mask`.
+    pub dirty_mask: u32,
     pub active_count: u32,
+    pub allocated_budget: u32,
     pub last_scene_id: Option<NonZeroU32>,
     pub last_origin_generation: u64,
     pub last_owners: Vec<(u64, u32, usize)>,
@@ -96,16 +111,21 @@ impl Default for LocalShadowExtractState {
         Self {
             uniform: GpuLocalShadowsUniform::default(),
             views: [ShadowViewUniform::default(); MAX_LOCAL_SHADOWS],
-            lists: std::array::from_fn(|_| CasterList::default()),
+            static_lists: std::array::from_fn(|_| CasterList::default()),
+            movable_lists: std::array::from_fn(|_| CasterList::default()),
             slot_cache: [None; MAX_LOCAL_SHADOWS],
+            static_dirty_mask: 0,
+            movable_dirty_mask: 0,
+            copy_static_mask: 0,
             dirty_mask: 0,
             active_count: 0,
+            allocated_budget: 0,
             last_scene_id: None,
             last_origin_generation: 0,
             last_owners: Vec::with_capacity(MAX_LOCAL_SHADOWS),
-            ranked: Vec::with_capacity(32),
+            ranked: Vec::with_capacity(64),
             assigned: Vec::with_capacity(MAX_LOCAL_SHADOWS),
-            pending: Vec::with_capacity(32),
+            pending: Vec::with_capacity(64),
             cull_bits: Vec::new(),
         }
     }
@@ -209,8 +229,12 @@ impl LocalShadowExtractState {
 
         if !enabled {
             self.uniform.counts = [0; 4];
+            self.static_dirty_mask = 0;
+            self.movable_dirty_mask = 0;
+            self.copy_static_mask = 0;
             self.dirty_mask = 0;
             self.active_count = 0;
+            self.allocated_budget = 0;
             telemetry.local_shadow_slots = 0;
             telemetry.local_shadow_renders = 0;
             telemetry.local_shadow_cache_hits = 0;
@@ -296,19 +320,16 @@ impl LocalShadowExtractState {
         }
 
         self.last_owners.clear();
+        self.static_dirty_mask = 0;
+        self.movable_dirty_mask = 0;
+        self.copy_static_mask = 0;
         self.dirty_mask = 0;
         let mut max_slot_end = 0usize;
         let mut renders = 0u32;
         let mut hits = 0u32;
-
-        let lod = ShadowLod {
-            receivers: None,
-            error: 0.0,
-            penumbra: 0.0,
-            max_penumbra_error: 0.0,
-            width: 0.0,
-            clustered: false,
-        };
+        let shadow_layers = cfg.shadow_layers;
+        let lod_texels = cfg.lod_texels.max(0.0);
+        let budget_u32 = budget as u32;
 
         for idx in 0..self.assigned.len() {
             let (ci, base_slot) = self.assigned[idx];
@@ -370,27 +391,23 @@ impl LocalShadowExtractState {
                 let normal_bias_per_m =
                     cfg.normal_bias.max(0.0) * 2.0 * (fov * 0.5).tan() * inv_res;
 
-                self.uniform.slots[slot] = GpuLocalShadowSlot {
-                    view_proj: vp.to_cols_array_2d(),
-                    apex_inv_res: [apex.x, apex.y, apex.z, inv_res],
-                    params: [cfg.depth_bias.max(0.0), normal_bias_per_m, near, far],
-                };
-
                 // SIMD frustum cull casters against this local shadow frustum.
                 let planes = frustum_planes_from_vp(vp);
                 simd::cull_boxes(&planes, table.boxes(), &mut self.cull_bits);
 
                 let mut movable_digest = 0xCBF29CE484222325u64;
                 let mut static_count = 0u32;
+                let mut movable_count = 0u32;
                 let mut any_deformable = false;
                 simd::for_each_bit(&self.cull_bits, |row| {
                     let kind = table.kind_of(row);
-                    if !kind.cast_shadows {
+                    if !kind.cast_shadows || (kind.layers & shadow_layers) == 0 {
                         return;
                     }
                     if kind.static_caster && !kind.deformable {
                         static_count += 1;
                     } else {
+                        movable_count += 1;
                         if kind.deformable {
                             any_deformable = true;
                         }
@@ -403,6 +420,24 @@ impl LocalShadowExtractState {
                     }
                 });
 
+                // Dual-layer selection: static-only slots read layer `slot` directly;
+                // slots with movables sample the merged layer `slot + budget`.
+                let sample_layer = if movable_count == 0 {
+                    slot as u32
+                } else {
+                    slot as u32 + budget_u32
+                };
+                self.uniform.slots[slot] = GpuLocalShadowSlot {
+                    view_proj: vp.to_cols_array_2d(),
+                    apex_inv_res: [apex.x, apex.y, apex.z, inv_res],
+                    params: [
+                        cfg.depth_bias.max(0.0),
+                        normal_bias_per_m,
+                        sample_layer as f32,
+                        far,
+                    ],
+                };
+
                 let key = LocalShadowKey {
                     light_id: cand.key_id,
                     face: face as u8,
@@ -412,30 +447,94 @@ impl LocalShadowExtractState {
                 };
                 let next_cache = LocalShadowSlotCache {
                     key,
+                    budget: budget_u32,
                     resolution: res,
                     static_rev,
-                    movable_digest,
                     static_count,
+                    movable_digest,
+                    movable_count,
+                    shadow_layers,
+                    lod_texels_bits: lod_texels.to_bits(),
                 };
-                let cache_hit = !any_deformable && self.slot_cache[slot] == Some(next_cache);
-                if cache_hit {
+                let static_hit = self.slot_cache[slot].is_some_and(|prev| {
+                    prev.key == key
+                        && prev.budget == budget_u32
+                        && prev.resolution == res
+                        && prev.static_rev == static_rev
+                        && prev.static_count == static_count
+                        && prev.shadow_layers == shadow_layers
+                        && prev.lod_texels_bits == lod_texels.to_bits()
+                });
+                let full_hit = static_hit
+                    && !any_deformable
+                    && self.slot_cache[slot].is_some_and(|prev| {
+                        prev.movable_count == movable_count && prev.movable_digest == movable_digest
+                    });
+
+                let persp_err_per_m = 2.0 * (fov * 0.5).tan() * inv_res * lod_texels;
+                let push_persp = |list: &mut CasterList, row: usize| {
+                    let kind = table.kind_of(row);
+                    let error = if persp_err_per_m > 0.0 && kind.levels.len() > 1 {
+                        let b = table.bounds(row);
+                        let dist = (b.center.distance(apex) - b.half_size.length()).max(near);
+                        persp_err_per_m * dist
+                    } else {
+                        0.0
+                    };
+                    let lod = ShadowLod {
+                        receivers: None,
+                        error,
+                        penumbra: 0.0,
+                        max_penumbra_error: 0.0,
+                        width: 0.0,
+                        clustered: false,
+                    };
+                    list.push_caster(kind, table, row, lod);
+                };
+
+                if full_hit {
                     hits += 1;
                 } else {
-                    let list = &mut self.lists[slot];
-                    list.clear();
-                    simd::for_each_bit(&self.cull_bits, |row| {
-                        let kind = table.kind_of(row);
-                        if kind.cast_shadows {
-                            list.push_caster(kind, table, row, lod);
+                    if !static_hit {
+                        let slist = &mut self.static_lists[slot];
+                        slist.clear();
+                        simd::for_each_bit(&self.cull_bits, |row| {
+                            let kind = table.kind_of(row);
+                            if kind.cast_shadows
+                                && (kind.layers & shadow_layers) != 0
+                                && kind.static_caster
+                                && !kind.deformable
+                            {
+                                push_persp(slist, row);
+                            }
+                        });
+                        slist.finalize();
+                        self.static_dirty_mask |= 1u32 << slot;
+                    }
+                    if movable_count > 0 {
+                        let mlist = &mut self.movable_lists[slot];
+                        mlist.clear();
+                        simd::for_each_bit(&self.cull_bits, |row| {
+                            let kind = table.kind_of(row);
+                            if kind.cast_shadows
+                                && (kind.layers & shadow_layers) != 0
+                                && !(kind.static_caster && !kind.deformable)
+                            {
+                                push_persp(mlist, row);
+                            }
+                        });
+                        mlist.finalize();
+                        self.movable_dirty_mask |= 1u32 << slot;
+                        if static_count > 0 {
+                            self.copy_static_mask |= 1u32 << slot;
                         }
-                    });
-                    list.finalize();
+                    }
                     self.views[slot] = ShadowViewUniform {
                         clip: vp.to_cols_array_2d(),
                         origin: [0; 4],
                     };
                     self.slot_cache[slot] = Some(next_cache);
-                    self.dirty_mask |= 1u16 << slot;
+                    self.dirty_mask |= 1u32 << slot;
                     renders += 1;
                 }
             }
@@ -449,6 +548,7 @@ impl LocalShadowExtractState {
         }
 
         self.active_count = max_slot_end as u32;
+        self.allocated_budget = if max_slot_end > 0 { budget_u32 } else { 0 };
         self.uniform.counts = [self.active_count, res, 0, 0];
         telemetry.local_shadow_slots = self.active_count;
         telemetry.local_shadow_renders = renders;

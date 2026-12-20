@@ -66,6 +66,255 @@ impl Lod {
     }
 }
 
+/// One discrete detail band in a [`LodGroup`].
+#[derive(Clone, Debug, Default)]
+pub struct LodGroupEntry {
+    /// Minimum camera distance (world units) at which this band may activate.
+    pub min_distance: f32,
+    /// Optional minimum projected sphere diameter in pixels required for this band (`0.0` = ignore).
+    pub min_screen_pixels: f32,
+    /// Scene nodes (meshes with distinct materials, lights, or subtrees) enabled for this band.
+    pub objects: Vec<Object>,
+}
+
+/// Distance and screen-size driven node-switching LOD group supporting distinct
+/// materials, child subtrees, light toggling, hysteresis, and terminal cull-out.
+#[derive(Clone, Debug, Default)]
+pub struct LodGroup {
+    /// Bounding sphere radius around the group node in world units (used for screen-pixel tests).
+    pub radius: f32,
+    /// Maximum view distance beyond which all levels are hidden (`0.0` = infinite).
+    pub max_distance: f32,
+    /// Minimum projected diameter in pixels below which all levels are hidden (`0.0` = disabled).
+    pub min_screen_pixels: f32,
+    /// Fractional hysteresis band (`0.0..0.5`, default `0.05`) preventing border flicker.
+    pub hysteresis: f32,
+    /// Ordered detail bands (finest first).
+    pub levels: Vec<LodGroupEntry>,
+    /// Currently active band index (`None` when culled or not yet evaluated).
+    pub active: Option<usize>,
+}
+
+impl LodGroup {
+    pub fn new(radius: f32) -> Self {
+        Self {
+            radius: radius.max(0.0),
+            max_distance: 0.0,
+            min_screen_pixels: 0.0,
+            hysteresis: 0.05,
+            levels: Vec::new(),
+            active: None,
+        }
+    }
+
+    pub fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.max_distance = if max_distance.is_finite() && max_distance > 0.0 {
+            max_distance
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn with_min_screen_pixels(mut self, pixels: f32) -> Self {
+        self.min_screen_pixels = if pixels.is_finite() && pixels > 0.0 {
+            pixels
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn with_hysteresis(mut self, hysteresis: f32) -> Self {
+        self.hysteresis = if hysteresis.is_finite() {
+            hysteresis.clamp(0.0, 0.5)
+        } else {
+            0.05
+        };
+        self
+    }
+
+    /// Register a distance-switched level (levels are kept sorted by ascending `min_distance`).
+    pub fn add_level(mut self, min_distance: f32, objects: impl Into<Vec<Object>>) -> Self {
+        let d = if min_distance.is_finite() && min_distance > 0.0 {
+            min_distance
+        } else {
+            0.0
+        };
+        let idx = self.levels.partition_point(|e| e.min_distance < d);
+        self.levels.insert(
+            idx,
+            LodGroupEntry {
+                min_distance: d,
+                min_screen_pixels: 0.0,
+                objects: objects.into(),
+            },
+        );
+        self
+    }
+
+    /// Register a screen-pixel threshold level (kept sorted by descending `min_screen_pixels`).
+    pub fn add_screen_level(
+        mut self,
+        min_screen_pixels: f32,
+        objects: impl Into<Vec<Object>>,
+    ) -> Self {
+        let px = if min_screen_pixels.is_finite() && min_screen_pixels > 0.0 {
+            min_screen_pixels
+        } else {
+            0.0
+        };
+        let idx = self.levels.partition_point(|e| e.min_screen_pixels > px);
+        self.levels.insert(
+            idx,
+            LodGroupEntry {
+                min_distance: 0.0,
+                min_screen_pixels: px,
+                objects: objects.into(),
+            },
+        );
+        self
+    }
+
+    /// Select the active level index (`None` if culled by `max_distance` or `min_screen_pixels`).
+    pub fn select(
+        &self,
+        distance: f32,
+        screen_px_per_unit: f32,
+        perspective: bool,
+    ) -> Option<usize> {
+        if self.levels.is_empty() {
+            return None;
+        }
+        let hyst = self.hysteresis;
+        let cull_scale = if self.active.is_some() {
+            1.0 + hyst
+        } else {
+            1.0 - hyst
+        };
+        if self.max_distance > 0.0 && (distance - self.radius) > self.max_distance * cull_scale {
+            return None;
+        }
+        let diameter_px = if screen_px_per_unit > 0.0 {
+            if perspective {
+                (2.0 * self.radius * screen_px_per_unit) / distance.max(1e-4)
+            } else {
+                2.0 * self.radius * screen_px_per_unit
+            }
+        } else {
+            f32::INFINITY
+        };
+        if self.min_screen_pixels > 0.0 && screen_px_per_unit > 0.0 {
+            let px_thresh = if self.active.is_some() {
+                self.min_screen_pixels * (1.0 - hyst)
+            } else {
+                self.min_screen_pixels * (1.0 + hyst)
+            };
+            if diameter_px < px_thresh {
+                return None;
+            }
+        }
+        let screen_mode = self.levels.iter().any(|e| e.min_screen_pixels > 0.0);
+        if screen_mode && screen_px_per_unit > 0.0 {
+            for (i, entry) in self.levels.iter().enumerate() {
+                let thresh = if self.active == Some(i) {
+                    entry.min_screen_pixels * (1.0 - hyst)
+                } else {
+                    entry.min_screen_pixels
+                };
+                if diameter_px >= thresh {
+                    return Some(i);
+                }
+            }
+            return None;
+        }
+        let mut chosen = 0usize;
+        for (i, entry) in self.levels.iter().enumerate() {
+            let thresh = match self.active {
+                Some(cur) if cur >= i => entry.min_distance * (1.0 - hyst),
+                Some(_) => entry.min_distance * (1.0 + hyst),
+                None => entry.min_distance,
+            };
+            if distance >= thresh {
+                chosen = i;
+            }
+        }
+        Some(chosen)
+    }
+
+    /// Evaluate every [`LodGroup`] in `scene` against `camera` and update child visibility.
+    /// Returns the number of groups whose active level changed.
+    pub fn update_all(
+        scene: &mut Scene,
+        camera: Object,
+        viewport_height: u32,
+    ) -> Result<usize, ViewError> {
+        if scene.is_dirty() {
+            return Err(ViewError::DirtyScene);
+        }
+        let Some(&cam) = scene.get::<Camera>(camera) else {
+            return Err(ViewError::MissingCamera);
+        };
+        let Some(cam_world) = scene.world_matrix(camera) else {
+            return Err(ViewError::MissingCamera);
+        };
+        let cam_pos = Vec3::from(cam_world.translation);
+        let proj = cam.projection_matrix(1.0)?;
+        let perspective = !matches!(cam.projection, crate::view::Projection::Orthographic { .. });
+        let proj_px = viewport_height as f32 * proj.y_axis.y.abs();
+        let screen_px_per_unit = if proj_px.is_finite() && proj_px > 0.0 {
+            0.5 * proj_px
+        } else {
+            0.0
+        };
+        let group_ids: Vec<Object> = scene.iter::<LodGroup>().map(|(id, _)| id).collect();
+        struct GroupUpdate {
+            id: Object,
+            next: Option<usize>,
+            toggles: Vec<(Object, bool)>,
+        }
+        let mut updates: Vec<GroupUpdate> = Vec::new();
+        for gid in group_ids {
+            let Some(world) = scene.world_matrix(gid) else {
+                continue;
+            };
+            let Some(group) = scene.get::<LodGroup>(gid) else {
+                continue;
+            };
+            let dist = Vec3::from(world.translation).distance(cam_pos);
+            let next = group.select(dist, screen_px_per_unit, perspective);
+            if next == group.active {
+                continue;
+            }
+            let mut toggles = Vec::new();
+            for (i, entry) in group.levels.iter().enumerate() {
+                let show = next == Some(i);
+                for &obj in &entry.objects {
+                    toggles.push((obj, show));
+                }
+            }
+            updates.push(GroupUpdate {
+                id: gid,
+                next,
+                toggles,
+            });
+        }
+        let changed = updates.len();
+        for u in updates {
+            if let Some(group) = scene.get_mut::<LodGroup>(u.id) {
+                group.active = u.next;
+            }
+            for (obj, show) in u.toggles {
+                let _ = scene.set_visible(obj, show);
+            }
+        }
+        if changed > 0 {
+            scene.update_world();
+        }
+        Ok(changed)
+    }
+}
+
 /// Batched per-instance transforms and optional per-instance colors sharing one [`Mesh`],
 /// matching three.js `InstancedMesh(geometry, material, count)`.
 ///

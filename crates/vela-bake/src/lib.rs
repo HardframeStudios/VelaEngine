@@ -1,6 +1,6 @@
 //! Offline compiler. Only `vela`'s `asset` feature is needed to read the result.
 use anyhow::{Context, Result, bail, ensure};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use vela::{asset::*, geometry::Geometry};
 
 #[cfg(feature = "animation")]
@@ -15,10 +15,115 @@ pub mod mesh;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
 
+/// Compression effort level for BC/mobile encoders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BakeEffort {
+    #[default]
+    Fast,
+    Default,
+    Slow,
+}
+
+impl BakeEffort {
+    #[cfg(any(feature = "png", feature = "hdr"))]
+    pub fn to_compressor(self) -> texture_compressor::Effort {
+        match self {
+            Self::Fast => texture_compressor::Effort::Fast,
+            Self::Default => texture_compressor::Effort::Balanced,
+            Self::Slow => texture_compressor::Effort::Quality,
+        }
+    }
+}
+
+/// How `KHR_lights_punctual` intensities are interpreted during glTF import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LightUnits {
+    /// Legacy 1:1 radiometric passthrough (default for backwards compatibility).
+    #[default]
+    Compat,
+    /// Convert glTF photometric candela/lux (`lm/W = 683`) into radiometric watts.
+    Photometric,
+}
+
+/// Complete offline baking configuration.
+#[derive(Clone, Debug)]
+pub struct BakeOptions {
+    pub profile: Profile,
+    pub env_size: u32,
+    pub env_samples: u32,
+    pub effort: BakeEffort,
+    /// Global maximum texture dimension (`0` = unlimited).
+    pub max_texture_size: u32,
+    /// Optional per-slot maximum dimensions `[Base, Normal, Orm, Emissive]` (`0` = use global).
+    pub max_slot_size: [u32; 4],
+    pub light_units: LightUnits,
+    /// Drop vertex `TANGENT` streams during glTF import (Vela derives cotangent frames on GPU).
+    pub strip_tangents: bool,
+    /// Fold constant/flat material textures into `Surface` scalar factors to save VRAM.
+    pub fold_constant_maps: bool,
+    /// Strength of vMF Toksvig normal-length variance folding into ORM roughness mips (`0.0` disables).
+    pub toksvig_strength: f32,
+    /// Optional JSON sidecar file supplying `AREA`, `WORLD`, and `VIEW_COLOR` scene components.
+    pub scene_sidecar: Option<PathBuf>,
+    /// Standalone image slot override (`None` defaults to `Slot::Base`, or `Slot::Orm` when `linear = true`).
+    pub slot: Option<Slot>,
+    /// Treat standalone PNG input as linear data (`Slot::Orm` unless `--slot` overrides).
+    pub linear: bool,
+    /// Build and serialize Stage 3/4 [`vela::dag::ClusterDag`] into `.vela` V5.
+    pub build_dag: bool,
+    /// Use full-quality FEM + Hausdorff DAG builder (default `false` uses fast QEM-only).
+    pub dag_quality: bool,
+    /// Encode opaque Base/Emissive arrays as 4 bpp BC1 instead of 8 bpp BC7.
+    pub compress_bc1: bool,
+    /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
+    pub max_buckets: u8,
+}
+
+impl Default for BakeOptions {
+    fn default() -> Self {
+        Self {
+            profile: Profile::Bc,
+            env_size: 128,
+            env_samples: 128,
+            effort: BakeEffort::Fast,
+            max_texture_size: 0,
+            max_slot_size: [0; 4],
+            light_units: LightUnits::Compat,
+            strip_tangents: false,
+            fold_constant_maps: false,
+            toksvig_strength: 1.0,
+            scene_sidecar: None,
+            slot: None,
+            linear: false,
+            build_dag: false,
+            dag_quality: false,
+            compress_bc1: false,
+            max_buckets: if cfg!(feature = "texture-buckets-4") {
+                4
+            } else {
+                2
+            },
+        }
+    }
+}
+
+impl BakeOptions {
+    pub fn effective_max_size(&self, slot: Slot) -> u32 {
+        let idx = slot as usize;
+        let per = if idx < 4 { self.max_slot_size[idx] } else { 0 };
+        match (self.max_texture_size, per) {
+            (0, p) => p,
+            (g, 0) => g,
+            (g, p) => g.min(p),
+        }
+    }
+}
+
 pub struct TextureData {
     pub header: ImageHeader,
     pub diffuse: Option<[[f32; 4]; 9]>,
     pub bytes: Vec<u8>,
+    pub upscale_waste_bytes: usize,
 }
 
 pub fn chain_size(h: ImageHeader) -> Result<usize> {
@@ -26,9 +131,14 @@ pub fn chain_size(h: ImageHeader) -> Result<usize> {
         .try_fold(0usize, |n, mip| n.checked_add(h.level_bytes(mip)?))
         .context("texture too large")
 }
+
 #[derive(Default)]
 pub struct Bake {
     pub profile: Profile,
+    /// When `true`, [`Bake::write`] serializes Stage 3/4 [`vela::dag::ClusterDag`]s in V5.
+    pub build_dag: bool,
+    /// Use full FEM + Hausdorff DAG quality when `build_dag` is `true`.
+    pub dag_quality: bool,
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, String)>,
@@ -43,9 +153,24 @@ impl Bake {
     }
 
     pub fn open_profile(path: &Path, size: u32, samples: u32, profile: Profile) -> Result<Self> {
+        let opts = BakeOptions {
+            profile,
+            env_size: size,
+            env_samples: samples,
+            ..BakeOptions::default()
+        };
+        Self::open_with_options(path, &opts)
+    }
+
+    pub fn open_with_options(path: &Path, opts: &BakeOptions) -> Result<Self> {
+        let profile = opts.profile;
         ensure!(
             match profile {
-                Profile::Bc => true,
+                Profile::Bc => cfg!(any(
+                    feature = "profile-bc",
+                    feature = "png",
+                    feature = "hdr"
+                )),
                 Profile::Astc => cfg!(feature = "profile-astc"),
                 Profile::Etc2 => cfg!(feature = "profile-etc2"),
             },
@@ -56,19 +181,31 @@ impl Bake {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let finish = |mut bake: Self| -> Result<Self> {
+            bake.build_dag = opts.build_dag;
+            bake.dag_quality = opts.dag_quality;
+            Ok(bake)
+        };
         match extension.as_str() {
             #[cfg(feature = "obj")]
-            "obj" => Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b }),
+            "obj" => finish(Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b })?),
             #[cfg(feature = "gltf")]
-            "gltf" | "glb" => gltf::import_profile(&std::fs::read(path)?, path.parent(), profile),
+            "gltf" | "glb" => finish(gltf::import_with_options(
+                &std::fs::read(path)?,
+                path.parent(),
+                opts,
+            )?),
             #[cfg(feature = "png")]
-            "png" => {
+            "png" | "jpg" | "jpeg" => {
                 let mut result = Self {
                     profile,
                     ..Self::default()
                 };
-                result.base_map(path)?;
-                Ok(result)
+                let slot = opts
+                    .slot
+                    .unwrap_or(if opts.linear { Slot::Orm } else { Slot::Base });
+                result.set_slot_map(slot, path, opts)?;
+                finish(result)
             }
             #[cfg(feature = "hdr")]
             "hdr" => {
@@ -76,11 +213,16 @@ impl Bake {
                     profile,
                     ..Self::default()
                 };
-                result.environment(path, size, samples)?;
-                Ok(result)
+                result.environment_with_effort(
+                    path,
+                    opts.env_size,
+                    opts.env_samples,
+                    opts.effort,
+                )?;
+                finish(result)
             }
             _ => {
-                let _ = (size, samples);
+                let _ = finish;
                 bail!("unsupported or disabled source format: {extension}")
             }
         }
@@ -111,31 +253,74 @@ impl Bake {
 
     #[cfg(feature = "png")]
     pub fn base_map(&mut self, path: &Path) -> Result<()> {
-        let image = image::open(path)?.into_rgba8();
-        self.textures[Slot::Base as usize] =
-            Some(maps::compress_profile(Slot::Base, &[image], self.profile)?);
-        if let Some(extra) = self.textures.get_mut(5) {
-            *extra = None;
+        let opts = BakeOptions {
+            profile: self.profile,
+            ..BakeOptions::default()
+        };
+        self.set_slot_map(Slot::Base, path, &opts)
+    }
+
+    #[cfg(feature = "png")]
+    pub fn set_slot_map(&mut self, slot: Slot, path: &Path, opts: &BakeOptions) -> Result<()> {
+        ensure!(
+            slot != Slot::Environment,
+            "use environment() for HDR cubemaps"
+        );
+        let mut image = image::open(path)?.into_rgba8();
+        let max_dim = opts.effective_max_size(slot);
+        if let Some(scaled) = maps::clamp_extent(&image, max_dim) {
+            image = scaled;
+        }
+        let idx = slot as usize;
+        self.textures[idx] = Some(maps::compress_layers_with_options(
+            slot,
+            &[image],
+            &maps::CompressOptions {
+                profile: self.profile,
+                effort: opts.effort.to_compressor(),
+                masks: &[],
+                toksvig_in: None,
+                toksvig_strength: 0.0,
+                compress_bc1: opts.compress_bc1,
+            },
+            None,
+        )?);
+        for tier in 1..4 {
+            if let Some(extra) = self.textures.get_mut(idx + tier * 5) {
+                *extra = None;
+            }
         }
         if self.materials.is_empty() {
             self.materials = vec![Surface::default()];
         }
         for s in &mut self.materials {
-            s.maps[0] = 1;
+            s.maps[idx] = 1;
         }
         Ok(())
     }
 
     #[cfg(feature = "hdr")]
     pub fn environment(&mut self, path: &Path, size: u32, samples: u32) -> Result<()> {
+        self.environment_with_effort(path, size, samples, BakeEffort::Fast)
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn environment_with_effort(
+        &mut self,
+        path: &Path,
+        size: u32,
+        samples: u32,
+        effort: BakeEffort,
+    ) -> Result<()> {
         let rgb = image::open(path)?.into_rgb32f();
         let pixels = rgb.as_raw().as_chunks::<3>().0;
-        self.textures[Slot::Environment as usize] = Some(environment::compress_profile(
+        self.textures[Slot::Environment as usize] = Some(environment::compress_with_effort(
             self.profile,
             pixels,
             [rgb.width(), rgb.height()],
             size,
             samples,
+            effort.to_compressor(),
         )?);
         Ok(())
     }
@@ -153,35 +338,35 @@ impl Bake {
             cfg!(target_endian = "little"),
             "VELA v1 requires little-endian storage"
         );
+        let has_dag = self.build_dag || self.geometries.iter().any(|g| g.dag().is_some());
+        let mut version = if self.textures.iter().flatten().any(|t| t.header.slot >= 256) {
+            PROFILE_VERSION
+        } else if self.textures[5..].iter().any(Option::is_some) {
+            BUCKET_VERSION
+        } else {
+            VERSION
+        };
+        #[cfg(feature = "scene")]
+        if !self.components.is_empty() {
+            version = components::SCENE_VERSION;
+        }
+        if has_dag {
+            version = DAG_VERSION;
+        }
         let header = Header {
             magic: MAGIC,
-            version: if self.textures.iter().flatten().any(|t| t.header.slot >= 256) {
-                PROFILE_VERSION
-            } else if self.textures[5..].iter().any(Option::is_some) {
-                BUCKET_VERSION
-            } else {
-                VERSION
-            },
+            version,
             materials: self.materials.len().try_into()?,
             geometries: self.geometries.len().try_into()?,
             nodes: self.nodes.len().try_into()?,
             textures: self.textures.iter().flatten().count().try_into()?,
-        };
-        #[cfg(feature = "scene")]
-        let header = if self.components.is_empty() {
-            header
-        } else {
-            Header {
-                version: components::SCENE_VERSION,
-                ..header
-            }
         };
         out.clear();
         out.reserve(size_of::<Header>() + size_of_val(self.materials.as_slice()));
         out.extend_from_slice(bytemuck::bytes_of(&header));
         out.extend_from_slice(bytemuck::cast_slice(&self.materials));
         for g in &self.geometries {
-            mesh::write(out, g)?;
+            mesh::write_with_dag(out, g, self.build_dag, self.dag_quality)?;
         }
         for (node, name) in &self.nodes {
             let n = Node {
@@ -193,9 +378,13 @@ impl Bake {
             out.extend_from_slice(name.as_bytes());
         }
         #[cfg(feature = "scene")]
-        if !self.components.is_empty() {
+        if !self.components.is_empty() || has_dag {
             out.extend_from_slice(&u32::try_from(self.components.len())?.to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.components));
+        }
+        #[cfg(not(feature = "scene"))]
+        if has_dag {
+            out.extend_from_slice(&0u32.to_le_bytes());
         }
         for texture in self.textures.iter().flatten() {
             out.reserve(

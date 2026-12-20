@@ -9,14 +9,14 @@ Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2
   - Normals: `vela-bake` auto-flips glTF green (`flip_green`) from `-dP/dv` → Vela **`+dP/dv`** before mip filtering.
   - Lights (`scene` feature): glTF `KHR_lights_punctual` point/spot candela × **`4π`** → V4 `Component.value`; `Component::attach` divides by `4π` back to `PointLight`/`SpotLight`.
   - `WORLD` component spawns `HemisphereLight` (visible hemispheres sum — check `asset.components` before adding fill).
-- **glTF limits:** `KHR_texture_transform` is **not** applied (bake UVs into `TEXCOORD_0`); `COLOR_0` is stored in `.vela` but **ignored by standard GPU shaders**; `.vanim` ignores external image URIs ([animation.md](animation.md)).
+- **glTF import & V4/V5 baking (`vela-bake --features scene,texture-buckets-4`):** applies `KHR_texture_transform` (offset/rotation/scale) to UVs, imports `CAMERA` + `KHR_lights_punctual` (`SUN`/`POINT`/`SPOT` with `light.range()`), imports `AREA`/`WORLD`/`VIEW_COLOR` via `VELA_scene` glTF extras or `--scene-sidecar FILE.json`, deduplicates images by content hash, folds normal variance into ORM mips (`--toksvig`), and supports `--dag` (offline Stage 3/4 `ClusterDag` in `.vela` V5), `--compress-bc1` (4 bpp BC1), `--max-texture-size`/`--max-{base,normal,orm,emissive}`, `--effort`, `--light-units compat|photometric`, `--fold-constants`, `--strip-tangents`, `--linear`, `--slot`. `COLOR_0` is stored in `.vela` but ignored by built-in GPU shaders.
 - **Inspect without Python binary parsers:** use `vela-bake ... --report out.json` (`devtools`) + `jq`, or `Asset::read(&bytes)?` in Rust. Match bake profile to app (`bc`→`profile-bc`, `astc`→`profile-astc`, `etc2`→`profile-etc2`).
 
 ## Bake & Load
 
 ```sh
-cargo install vela-bake --features scene,texture-buckets,animation,audio
-vela-bake scene.glb scene.vela --environment sky.hdr --report scene.json # + --profile astc|etc2 --base-color PNG --size 128 --samples 128
+cargo install vela-bake --features scene,texture-buckets-4,animation,audio
+vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json
 vela-bake actor.glb actor.vanim
 vela-bake clip.wav clip.vaud --audio-rate 48000
 ```
@@ -29,10 +29,10 @@ use vela::{asset::Asset, prelude::*};
 
 let bytes = std::fs::read("scene.vela")?;
 let asset = Asset::read(&bytes)?;
-let ids = asset.instantiate(&mut scene)?; // shares Geometry Arcs + V4 components
+let ids = asset.instantiate(&mut scene)?; // static_caster=true (use instantiate_dynamic for movable props, instantiate_with_lods for _LOD1/LOD1/ chains)
 scene.update_world();
 if !asset.materials.is_empty() {
-    pipe.set_materials(asset.upload_materials(&device, &queue)?)?; // or upload_materials_with_extra
+    pipe.set_materials(asset.upload_materials_with_options(&device, &queue, MaterialUploadOptions::default())?)?; // first_mip + SamplerConfig; or upload_materials_with_extra
 }
 asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
 if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post

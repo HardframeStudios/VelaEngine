@@ -38,6 +38,8 @@ pub struct CascadeConfig {
     /// disk blurs anything finer. Needs `receiver_culling`. Zero keeps the
     /// texel-derived detail of the layer for every caster.
     pub penumbra_lod: f32,
+    /// Render-layer bitmask of meshes allowed to cast sun shadows (default `u32::MAX`).
+    pub shadow_layers: u32,
 }
 
 impl Default for CascadeConfig {
@@ -56,6 +58,7 @@ impl Default for CascadeConfig {
             min_far_caster_texels: 0.5,
             receiver_culling: true,
             penumbra_lod: 0.25,
+            shadow_layers: u32::MAX,
         }
     }
 }

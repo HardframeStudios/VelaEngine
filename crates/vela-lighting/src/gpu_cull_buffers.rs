@@ -36,7 +36,6 @@ pub struct DagCullParams {
     pub tile_reject_info: [u32; 4],
 }
 
-/// Uniform payload matching `ClusterCullParams` in `cluster_cull.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ClusterCullParams {
@@ -44,6 +43,7 @@ pub struct ClusterCullParams {
     pub hiz_clip: [[f32; 4]; 4],
     pub hiz_view: [[f32; 4]; 4],
     pub planes: [[f32; 4]; 6],
+    pub eye_lod: [f32; 4],
     pub hiz_proj_info: [f32; 4],
     pub hiz_near_ortho: [f32; 4],
     pub hiz_size: [f32; 4],

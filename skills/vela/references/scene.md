@@ -22,14 +22,14 @@ let mut scene = Scene::new();
 let cam = scene.add("cam").at(0., 2., 6.).look_at(Vec3::ZERO)
     .with(Camera::perspective(55., 0.1, 200.)).id();
 let rig = scene.add("rig").at(0., 1., 0.).id();
-let node = scene.add("box").child_of(rig).with(Mesh::new(Geometry::box_geometry(1.,1.,1.)?, 0xcccccc)).id();
+let node = scene.child(rig, "box")?.with(Mesh::new(Geometry::box_geometry(1.,1.,1.)?, 0xcccccc)).id();
 scene.transform_mut(node)?.position.y += 0.5; // marks subtree dirty
 scene.update_world();
 let mut list = RenderList::default();
 list.extract(&scene, cam, 640, 360)?;
-let hit = list.pick(&scene, 320., 180., 640, 360); // Mesh + InstancedMesh tris
+let hit = list.pick(Vec2::ZERO); // NDC [-1,1]^2 (+Y up); picks Mesh + InstancedMesh tris
 ```
 
-- **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `despawn(id)` is recursive; `slot_visible_world(id)` is unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`).
+- **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `remove(id)` is recursive; `slot_visible_world(id)` is unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`).
 - **`Prefab` (`prefab`):** `Prefab::from_scene(&scene, root)?.with_component::<T>().instantiate(&mut scene)?`.
 - **`WorldPos` (`large_world`):** `DVec3` world coords + `scene.rebase_origin(focus)` eliminates `f32` jitter; `scene.world_position(id) -> Option<DVec3>`. Live replacement → [procedural.md](procedural.md).

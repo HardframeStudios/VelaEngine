@@ -4,7 +4,7 @@ Features: `animation`, `animation-blending`, `animation-state`, `root-motion`, `
 
 ## Invariants & Formulas
 
-- **`.vanim` drops UVs/materials & emits `asset.meshes` in glTF pre-order DFS node order** (not `meshes[]`). Match UVs via `asset.skeleton.joints[prim.node as usize].name`; call `Geometry::try_from(prim)?.with_uvs(uvs)?` **before** `GpuSkin::new` (`with_uvs`/`clustered`/`virtualized` fail `GeometryError::Deformable` after). Baking `.vanim` ignores external image URIs. Never hand-parse `.vanim` in Python — inspect via `AnimationAsset::read(&bytes)?`.
+- **`.vanim` V3 preserves quantized `TEXCOORD_0` UVs** (auto-attached by `Geometry::try_from(prim)?`) and automatically prunes & renormalizes `>4` vertex joint influences to top-4 during baking. `asset.meshes` uses glTF pre-order DFS node order; attach custom `.with_uvs()` **before** `GpuSkin::new`. Set `gpu_skin.deformation_motion = false` (or tune `deformation_motion_threshold`) to prevent idle viewmodel breathing from triggering full-screen shutter blur. Never hand-parse `.vanim` in Python — inspect via `AnimationAsset::read(&bytes)?`.
 - **Skinning math:** `M_j = inv(mesh_world) * pose.world[skin.joints[j]] * skin.inverse_bind[j]`; `p' = Σ_{k=0..3} w_k * M_{j_k} * p`. For multi-part rigs under a moving parent, set child `Transform::IDENTITY` and pass `mesh_world = Mat4::IDENTITY` (avoids double-transform).
 - **`GpuSkin` limits:** `bones <= 65_536` (`u16`); **all 4 `Influence.joints[k] < bones` even when `weights[k] == 0.`**; mount `gpu_skin.geometry.clone()`; `prepare` before `capture_view`; call `dispatch` in **every** view's compute hook (idempotent when `!pending`); set `gpu_skin.history = false` & `palette.initialized = false` on cuts.
 
@@ -15,7 +15,8 @@ Features: `animation`, `animation-blending`, `animation-state`, `root-motion`, `
 // Primitive { envelope: Option<[Vec3;2]>, node: u32, skin: Option<u32>, weight_offset: u32, vertices, indices, influences, morphs }
 // Rigid (skin: None): Skin { joints: vec![prim.node], inverse_bind: vec![Mat4::IDENTITY] }, Influence { joints:[0;4], weights:[1.,0.,0.,0.] }
 // AnimationMixer { pose, clip, time: f64, speed: f32, looping: bool, fade_duration, fade_elapsed, frame, visible, root }
-// AnimationLod::default() = full-rate (visible:true, stride:1); for_screen_height(px, phase): >=160→1, >=48→2, >0→4, 0→hidden
+// AnimationLod::default() = full-rate; for_screen_height_with(px, phase, AnimationLodThresholds::default())
+// Masked / additive layers: Skeleton::subtree_mask(joint), AnimationLayer { blend: LayerBlend::{Override, Additive}, .. }, mixer.add_layer(layer); BonePalette::update_trusted(...) skips per-bone det checks
 // Bone socket world matrix after mixer.update / pose.compose: `mixer.pose.world[joint_idx]`
 use vela::animation::{AnimationLod, AnimationMixer, BonePalette, archive::AnimationAsset};
 use vela::gpu::skinning::{GpuSkin, SkinSource, SkinningPipeline};

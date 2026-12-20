@@ -90,10 +90,20 @@ impl Inspector {
                 && size.depth_or_array_layers == 1,
             "capture needs a single-sampled COPY_SRC surface"
         );
-        ensure!(
-            u64::from(width) * u64::from(height) <= media::MAX_PIXELS as u64,
-            "capture exceeds 9 megapixels"
-        );
+        let max_px = self
+            .recorder
+            .hub
+            .media
+            .max_pixels
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1) as u64;
+        let mut downscale = 1u32;
+        while u64::from((width / downscale).max(1)) * u64::from((height / downscale).max(1))
+            > max_px
+            && downscale < 16
+        {
+            downscale += 1;
+        }
         let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
         let bytes = u64::from(stride) * u64::from(height);
         ensure!(
@@ -154,8 +164,13 @@ impl Inspector {
                 buffers.push(buffer);
             }
             drop(buffers);
+            let (out_w, out_h, out_rgb) = if downscale > 1 {
+                downscale_rgb_simd(&rgb, width, height, downscale)
+            } else {
+                (width, height, rgb)
+            };
             let mut frame = Frame::default();
-            frame.pixels(Image::new(width, height, rgb)?);
+            frame.pixels(Image::new(out_w, out_h, out_rgb)?);
             Ok(Arc::new(frame))
         }))
     }
@@ -219,4 +234,65 @@ pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
     {
         *pixel = if bgra { [b, g, r] } else { [r, g, b] };
     }
+}
+
+/// Fast integer box-downscale for oversized 4K/5K/6K Retina captures (NEON 2x fast path + scalar fallback).
+pub fn downscale_rgb_simd(rgb: &[u8], width: u32, height: u32, scale: u32) -> (u32, u32, Vec<u8>) {
+    if scale <= 1 {
+        return (width, height, rgb.to_vec());
+    }
+    let sw = width as usize;
+    let sh = height as usize;
+    if scale == 2 && sw >= 2 && sh >= 2 {
+        let dw = sw / 2;
+        let dh = sh / 2;
+        let mut out = vec![0u8; dw * dh * 3];
+        let row_bytes = sw * 3;
+        for y in 0..dh {
+            let r0 = &rgb[(y * 2) * row_bytes..(y * 2 + 1) * row_bytes];
+            let r1 = &rgb[(y * 2 + 1) * row_bytes..(y * 2 + 2) * row_bytes];
+            let dst = &mut out[y * dw * 3..(y + 1) * dw * 3];
+            let mut x = 0usize;
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                use core::arch::aarch64::*;
+                while x + 8 <= dw {
+                    // SAFETY: NEON enabled; (x+8)*6 <= dw*6 <= sw*3 = row_bytes and (x+8)*3 <= dw*3 = dst.len().
+                    unsafe {
+                        let a0 = vld3_u8(r0.as_ptr().add(x * 6));
+                        let a1 = vld3_u8(r0.as_ptr().add(x * 6 + 24));
+                        let b0 = vld3_u8(r1.as_ptr().add(x * 6));
+                        let b1 = vld3_u8(r1.as_ptr().add(x * 6 + 24));
+                        let avg = |u0: uint8x8_t, u1: uint8x8_t, v0: uint8x8_t, v1: uint8x8_t| {
+                            let s0 = vpaddlq_u16(vaddl_u8(u0, v0));
+                            let s1 = vpaddlq_u16(vaddl_u8(u1, v1));
+                            let p0 = vrshrn_n_u32::<2>(s0);
+                            let p1 = vrshrn_n_u32::<2>(s1);
+                            vmovn_u16(vcombine_u16(p0, p1))
+                        };
+                        let r = avg(a0.0, a1.0, b0.0, b1.0);
+                        let g = avg(a0.1, a1.1, b0.1, b1.1);
+                        let b = avg(a0.2, a1.2, b0.2, b1.2);
+                        vst3_u8(dst.as_mut_ptr().add(x * 3), uint8x8x3_t(r, g, b));
+                    }
+                    x += 8;
+                }
+            }
+            while x < dw {
+                let s0 = x * 6;
+                let s1 = s0 + 3;
+                let d = x * 3;
+                for c in 0..3 {
+                    let sum = u32::from(r0[s0 + c])
+                        + u32::from(r0[s1 + c])
+                        + u32::from(r1[s0 + c])
+                        + u32::from(r1[s1 + c]);
+                    dst[d + c] = ((sum + 2) >> 2) as u8;
+                }
+                x += 1;
+            }
+        }
+        return (dw as u32, dh as u32, out);
+    }
+    media::downscale_rgb_box(rgb, width, height, scale)
 }

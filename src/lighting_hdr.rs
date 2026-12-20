@@ -43,6 +43,12 @@ impl LightingPipeline {
         pipe
     }
 
+    /// Read-only snapshot of active screen target views and both generation
+    /// counters (`generation` and `hdr_generation`).
+    pub fn screen_views(&self) -> vela_lighting::ScreenViews<'_> {
+        self.renderer.screen.views()
+    }
+
     /// Current linear-HDR output view, reverse-Z depth view, extent and generation.
     #[cfg(feature = "hdr")]
     pub fn hdr_target(&self) -> HdrTarget<'_> {
@@ -219,7 +225,10 @@ impl LightingPipeline {
         #[cfg(feature = "temporal-upscaling")]
         let [width, height] = {
             let render = self.scene_extent([width, height], post_active);
-            self.texture_gradient_scale = render[0] as f32 / width.max(1) as f32;
+            self.texture_gradient_scale = [
+                render[0] as f32 / width.max(1) as f32,
+                render[1] as f32 / height.max(1) as f32,
+            ];
             render
         };
         let light = Light::from_scene(scene);
@@ -275,13 +284,9 @@ impl LightingPipeline {
                     .map_err(RenderError::from)
             });
             if cloud_res.is_ok() {
-                #[cfg(feature = "dynamic-resolution")]
+                #[cfg(feature = "post")]
                 if let Some(timers) = &mut self.renderer.timers {
-                    timers.defer_finish = post_active
-                        && self
-                            .post
-                            .as_ref()
-                            .is_some_and(|p| p.resolution.view.is_some());
+                    timers.defer_finish = post_active;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 self.draw_clouds_into(&mut encoder, target);

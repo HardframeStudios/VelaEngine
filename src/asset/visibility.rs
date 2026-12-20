@@ -1,7 +1,7 @@
 //! Consume the final visible rows (including the engine's selected geometry LOD).
 //! No second traversal, culling pass or per-object request allocation.
 use super::{
-    BUCKET, IMAGE_SLOTS, Slot,
+    IMAGE_SLOTS, Slot, bucket_tier,
     cache::{CachedAsset, SharedImage},
     residency::ResidencyManager,
 };
@@ -120,7 +120,7 @@ impl ResidencyManager {
                 .and_then(|id| asset.materials.get(id as usize))
             {
                 for (slot, &map) in surface.maps.iter().enumerate().filter(|(_, m)| **m != 0) {
-                    if let Some(side) = demand.get_mut(slot + 5 * usize::from(map & BUCKET != 0)) {
+                    if let Some(side) = demand.get_mut(slot + 5 * bucket_tier(map)) {
                         *side = (*side).max(pixels);
                     }
                 }

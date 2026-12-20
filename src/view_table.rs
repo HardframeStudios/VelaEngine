@@ -597,7 +597,11 @@ impl InstanceTable {
             if row >= len {
                 continue;
             }
-            if meshes.values.get(row).is_some_and(|m| m.static_caster) {
+            if meshes
+                .values
+                .get(row)
+                .is_some_and(|m| m.static_caster && !m.deformable())
+            {
                 self.moved_static_caster = true;
             }
             let w = row >> 6;

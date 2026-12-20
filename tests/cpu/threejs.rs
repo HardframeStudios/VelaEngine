@@ -528,3 +528,79 @@ fn group_lod_instanced_mesh_raycaster_clock_and_pooled_capture() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mesh_distance_screen_culling_and_lod_group() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 0.0)
+        .with(Camera::perspective(60.0, 0.1, 500.0))
+        .id();
+    let box_geo = Geometry::box_geometry(1.0, 1.0, 1.0)?;
+    let near_obj = scene
+        .add("near")
+        .at(0.0, 0.0, -5.0)
+        .with(Mesh::new(box_geo.clone(), 0xffffff).with_max_distance(10.0))
+        .id();
+    let far_obj = scene
+        .add("far")
+        .at(0.0, 0.0, -40.0)
+        .with(Mesh::new(box_geo.clone(), 0xffffff).with_max_distance(10.0))
+        .id();
+    let tiny_obj = scene
+        .add("tiny")
+        .at(0.0, 0.0, -200.0)
+        .with(Mesh::new(box_geo.clone(), 0xffffff).with_min_screen_pixels(20.0))
+        .id();
+    scene.update_world();
+    let mut list = RenderList::default();
+    list.extract(&scene, cam, 640, 360)?;
+    let objs = list.objects();
+    assert!(objs.contains(&near_obj));
+    assert!(
+        !objs.contains(&far_obj),
+        "far mesh beyond max_distance should cull"
+    );
+    assert!(
+        !objs.contains(&tiny_obj),
+        "tiny mesh below min_screen_pixels should cull"
+    );
+
+    // LodGroup distance switching + cull-out
+    let hi = scene
+        .add("lod_hi")
+        .at(0.0, 0.0, -8.0)
+        .with(Mesh::new(box_geo.clone(), 0xff0000))
+        .id();
+    let lo = scene
+        .add("lod_lo")
+        .at(0.0, 0.0, -8.0)
+        .with(Mesh::new(box_geo, 0x00ff00))
+        .id();
+    let grp = scene
+        .add("group")
+        .at(0.0, 0.0, -8.0)
+        .with(
+            LodGroup::new(1.0)
+                .with_hysteresis(0.0)
+                .with_max_distance(50.0)
+                .add_level(0.0, vec![hi])
+                .add_level(15.0, vec![lo]),
+        )
+        .id();
+    scene.update_world();
+    LodGroup::update_all(&mut scene, cam, 360)?;
+    assert!(scene.is_visible(hi) && !scene.is_visible(lo));
+
+    scene.transform_mut(grp)?.position.z = -25.0;
+    scene.update_world();
+    LodGroup::update_all(&mut scene, cam, 360)?;
+    assert!(!scene.is_visible(hi) && scene.is_visible(lo));
+
+    scene.transform_mut(grp)?.position.z = -80.0;
+    scene.update_world();
+    LodGroup::update_all(&mut scene, cam, 360)?;
+    assert!(!scene.is_visible(hi) && !scene.is_visible(lo));
+    Ok(())
+}

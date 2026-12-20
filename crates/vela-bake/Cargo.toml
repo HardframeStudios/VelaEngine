@@ -18,13 +18,14 @@ test = false
 [features]
 profile-astc = ["png"]
 profile-etc2 = ["png"]
-profile-bc = ["png", "hdr"]
-default = ["devtools", "obj", "gltf", "hdr", "png"]
+profile-bc = ["png", "hdr", "dep:vela-texture"]
+default = ["devtools", "obj", "gltf", "hdr", "png", "profile-bc"]
 devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]
+texture-buckets-4 = ["texture-buckets", "vela/texture-buckets-4"]
 async-asset = ["vela/async-asset"]
 obj = ["vela/obj"]
-scene = ["gltf", "vela/asset-scene", "gltf/KHR_lights_punctual"]
+scene = ["gltf", "vela/asset-scene", "gltf/KHR_lights_punctual", "dep:serde_json"]
 gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
 animation = ["gltf", "vela/animation-asset"]
 audio = ["vela/audio-asset", "vela/audio-wav"]
@@ -38,10 +39,12 @@ hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
 vela = { package = "vela-engine", path = "../..", version = "0.1.6", default-features = false, features = ["asset"] }
 vela-devtools = { path = "../vela-devtools", version = "0.1.2", optional = true, features = ["devtools"] }
 vela-ibl = { path = "../vela-ibl", version = "0.1.0", optional = true }
+vela-texture = { path = "../vela-texture", version = "0.1.1", optional = true, default-features = false, features = ["encode-bc"] }
 anyhow = "1"
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }
-gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+gltf = { version = "1.4", optional = true, default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_texture_transform"] }
+serde_json = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
 urlencoding = { version = "2", optional = true }
 texture-compressor = { version = "0.2.4", optional = true }

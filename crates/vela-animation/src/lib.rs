@@ -106,6 +106,37 @@ impl Skeleton {
             weights: Vec::default(),
         })
     }
+
+    /// Find the first joint matching `name`.
+    pub fn find_joint(&self, name: &str) -> Option<usize> {
+        self.joints.iter().position(|j| j.name == name)
+    }
+
+    /// Build a per-joint boolean mask selecting `root_joint` and all of its descendants
+    /// in a single O(J) forward pass (exploiting parent-first joint ordering).
+    pub fn subtree_mask(&self, root_joint: usize) -> Vec<bool> {
+        let mut mask = vec![false; self.joints.len()];
+        if root_joint >= self.joints.len() {
+            return mask;
+        }
+        mask[root_joint] = true;
+        for i in (root_joint + 1)..self.joints.len() {
+            if let Some(p) = self.joints[i].parent
+                && mask[p as usize]
+            {
+                mask[i] = true;
+            }
+        }
+        mask
+    }
+
+    /// Build a float layer mask (`1.0` inside `root_joint`'s subtree, `0.0` outside).
+    pub fn subtree_weights(&self, root_joint: usize) -> Vec<f32> {
+        self.subtree_mask(root_joint)
+            .into_iter()
+            .map(|on| if on { 1. } else { 0. })
+            .collect()
+    }
 }
 #[derive(Debug)]
 pub struct Pose {
@@ -150,8 +181,19 @@ pub struct AnimationClip {
     pub tracks: Vec<AnimationTrack>,
 }
 impl AnimationClip {
-    pub fn new(name: impl Into<String>, tracks: Vec<AnimationTrack>) -> Self {
+    pub fn new(name: impl Into<String>, mut tracks: Vec<AnimationTrack>) -> Self {
         let duration = tracks.iter().map(|t| t.duration).fold(0., f32::max);
+        // Group linear rotation tracks contiguously so 4-wide SIMD slerp4 batches
+        // hit 100% even when glTF channels arrive interleaved as (T, R, S, ...).
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "wasm32", target_feature = "simd128"),
+            )
+        ))]
+        tracks.sort_by_key(|t| (!batchable(t), t.channel as u8, t.index));
         Self {
             name: name.into(),
             duration,
@@ -172,7 +214,14 @@ impl AnimationClip {
         let mut cursor = 0;
         let mut tracks = self.tracks.as_slice();
         while let Some((track, next)) = tracks.split_first() {
-            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    all(target_arch = "aarch64", target_feature = "neon"),
+                    all(target_arch = "x86_64", target_feature = "sse2"),
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                )
+            ))]
             if let Some((batch, rest)) = tracks.split_first_chunk::<4>()
                 && batch.iter().all(batchable)
             {
@@ -212,7 +261,14 @@ impl AnimationClip {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
 #[inline]
 pub fn batchable(track: &AnimationTrack) -> bool {
     track.channel == Channel::Rotation
@@ -222,7 +278,14 @@ pub fn batchable(track: &AnimationTrack) -> bool {
 }
 
 /// Sample four consecutive linear rotation tracks in clip order.
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
 #[inline]
 pub fn sample_rotation_batch(
     tracks: &[AnimationTrack; 4],

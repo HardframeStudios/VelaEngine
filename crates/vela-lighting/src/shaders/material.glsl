@@ -17,31 +17,37 @@ struct Factors {
 };
 
 // Raster derivatives, never differences between adjacent visibility IDs.
-Factors read_maps(inout vec3 normal, vec3 world) {
+Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
 #ifdef ENTRY_prepass_fs
-    float footprint = abs(prepass.parallel.w);
+    vec2 footprint = prepass.grad_scale.xy;
 #else
-    float footprint = abs(frame.parallel.w);
+    float fx = abs(frame.parallel.w);
+    vec2 footprint = vec2(fx, frame.z_params.w > 0.0 ? frame.z_params.w : fx);
 #endif
-    vec2 dx = dFdx(v_uv) * footprint;
-    vec2 dy = dFdy(v_uv) * footprint;
+    vec2 dx = dFdx(v_uv) * footprint.x;
+    vec2 dy = dFdy(v_uv) * footprint.y;
     vec3 px = dFdx(world);
     vec3 py = dFdy(world);
     SurfaceMaps mat = materials[v_map];
 #ifdef ENTRY_prepass_fs
     if ((mat.layers.x >> 30u) == 2u) { discard; }
 #endif
-    vec4 color = base_sample(mat.layers.x, dx, dy);
+#ifdef VELA_PARALLAX
+    vec2 uv = parallax_uv(mat, v_uv, normal, view_dir, px, py, dx, dy);
+#else
+    vec2 uv = v_uv;
+#endif
+    vec4 color = base_sample_uv(mat.layers.x, uv, dx, dy);
     color.a = coverage_alpha(mat, color.a);
-    normal = mapped_normal(mat, normal, px, py, dx, dy);
+    normal = mapped_normal_uv(mat, uv, normal, px, py, dx, dy);
     vec3 orm = vec3(1.0);
     vec3 emission = vec3(1.0);
     if (mat.layers.z != 0u) {
-        orm = orm_sample(mat.layers.z, dx, dy);
+        orm = orm_sample_uv(mat.layers.z, uv, dx, dy);
         orm.r = mix(1.0, orm.r, mat.factors.y);
     }
     if (mat.layers.w != 0u) {
-        emission = emissive_sample(mat.layers.w, dx, dy);
+        emission = emissive_sample_uv(mat.layers.w, uv, dx, dy);
     }
     return Factors(color, orm, emission, (mat.layers.x >> 30u) == 2u);
 }

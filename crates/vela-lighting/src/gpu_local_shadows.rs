@@ -22,11 +22,11 @@ pub struct GpuLocalShadowSlot {
     pub params: [f32; 4],
 }
 
-/// Uniform buffer bound at group 0 binding 21 (`forward_lit`, 1,552 bytes, zero storage buffers).
+/// Uniform buffer bound at group 0 binding 21 (`forward_lit`, 3,088 bytes, zero storage buffers).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuLocalShadowsUniform {
-    /// `x` = active slot count (`<= 16`), `y` = resolution, `zw` = 0.
+    /// `x` = active slot count (`<= 32`), `y` = resolution, `zw` = 0.
     pub counts: [u32; 4],
     pub slots: [GpuLocalShadowSlot; MAX_LOCAL_SHADOWS],
 }
@@ -40,12 +40,19 @@ impl Default for GpuLocalShadowsUniform {
     }
 }
 
-const _: () = assert!(size_of::<GpuLocalShadowsUniform>() == 1552);
+const _: () = assert!(size_of::<GpuLocalShadowsUniform>() == 3088);
 
 /// One local shadow map layer scheduled for depth re-rendering this frame.
 #[derive(Clone, Copy)]
 pub struct LocalShadowPassInput<'a> {
+    /// Slot index (`0..budget`) selecting the dynamic view matrix uniform.
     pub slot: usize,
+    /// Target array layer (`slot` for static cache, `slot + budget` for merged dynamic overlay).
+    pub target_layer: u32,
+    /// Optional source static layer to GPU-copy into `target_layer` before rendering movables.
+    pub copy_from_layer: Option<u32>,
+    /// Whether to clear `target_layer` to `0.0` (ignored when `copy_from_layer.is_some()`).
+    pub clear: bool,
     pub stream: MeshStreamRef<'a>,
 }
 
@@ -115,7 +122,9 @@ impl LocalShadowGpu {
         if self.budget == budget && self.resolution == res {
             return false;
         }
-        let layers = budget.max(1);
+        // Dual-layer split: layers `0..budget` cache static geometry; `budget..2*budget`
+        // store merged static+movable overlays without re-rasterizing static walls.
+        let layers = if budget == 0 { 1 } else { budget * 2 };
         let (texture, array_view, layer_views) = create_depth_array(device, res, layers);
         self.texture = texture;
         self.array_view = array_view;
@@ -157,7 +166,10 @@ pub fn create_depth_array(
         sample_count: 1,
         dimension: w::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+        usage: w::TextureUsages::RENDER_ATTACHMENT
+            | w::TextureUsages::TEXTURE_BINDING
+            | w::TextureUsages::COPY_SRC
+            | w::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let array_view = texture.create_view(&w::TextureViewDescriptor {
@@ -197,26 +209,69 @@ impl LitRenderer {
         if self.local_shadows.budget == 0 || passes.is_empty() {
             return;
         }
-        let res = self.local_shadows.resolution as f32;
+        let res_u32 = self.local_shadows.resolution;
+        let res = res_u32 as f32;
         for item in passes {
             if item.slot >= self.local_shadows.budget as usize {
                 continue;
             }
-            let Some(layer_view) = self.local_shadows.layer_views.get(item.slot) else {
+            let Some(layer_view) = self
+                .local_shadows
+                .layer_views
+                .get(item.target_layer as usize)
+            else {
                 continue;
             };
+            if let Some(src_layer) = item.copy_from_layer {
+                encoder.copy_texture_to_texture(
+                    w::TexelCopyTextureInfo {
+                        texture: &self.local_shadows.texture,
+                        mip_level: 0,
+                        origin: w::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: src_layer,
+                        },
+                        aspect: w::TextureAspect::DepthOnly,
+                    },
+                    w::TexelCopyTextureInfo {
+                        texture: &self.local_shadows.texture,
+                        mip_level: 0,
+                        origin: w::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: item.target_layer,
+                        },
+                        aspect: w::TextureAspect::DepthOnly,
+                    },
+                    w::Extent3d {
+                        width: res_u32,
+                        height: res_u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let load = if item.copy_from_layer.is_some() || !item.clear {
+                w::LoadOp::Load
+            } else {
+                w::LoadOp::Clear(0.0)
+            };
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.render_writes(crate::gpu_timers::SLOT_LOCAL_SHADOWS));
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela-lighting local shadow depth"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                     view: layer_view,
                     depth_ops: Some(w::Operations {
-                        load: w::LoadOp::Clear(0.0),
+                        load,
                         store: w::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

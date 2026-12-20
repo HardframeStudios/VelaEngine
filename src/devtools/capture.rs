@@ -382,11 +382,20 @@ impl Probe {
                 visible: view.objects().len(),
                 culled: stats.culled,
                 simplified: stats.simplified,
-                triangles: stats.triangles,
+                triangles: if stats.triangles > 0 {
+                    stats.triangles
+                } else {
+                    batches.iter().map(|b| b.triangles as u64).sum()
+                },
                 draws: batches.len(),
-                stream_bytes: std::mem::size_of_val(view.instances()),
+                stream_bytes: if !view.instances().is_empty() {
+                    std::mem::size_of_val(view.instances())
+                } else {
+                    view.rows().len() * std::mem::size_of::<crate::view::Instance>()
+                },
                 geometry_bytes: batches.iter().map(|b| b.bytes).sum(),
                 warnings: warnings.len(),
+                extract_ms: view.extract_ms,
                 capture_ms: ms(start.elapsed()),
                 ..Default::default()
             },

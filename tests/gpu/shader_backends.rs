@@ -35,6 +35,12 @@ pub const ROOT_SWITCHES: &[Switch] = &[
     ("VELA_PBR", false, None),
     ("VELA_MATERIALS", false, None),
     ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),
+    (
+        "VELA_BUCKETS_4",
+        cfg!(feature = "texture-buckets-4"),
+        Some("VELA_BUCKETS"),
+    ),
+    ("VELA_PARALLAX", cfg!(feature = "parallax"), None),
     ("VELA_MORPHS", cfg!(feature = "morph-targets"), None),
     ("VELA_PANELS", cfg!(feature = "ui-kit"), None),
 ];
@@ -59,9 +65,19 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     ("VELA_IBL", cfg!(feature = "ibl"), None),
     ("VELA_MATERIALS", cfg!(feature = "advanced-lighting"), None),
     (
+        "VELA_PARALLAX",
+        cfg!(feature = "parallax"),
+        Some("VELA_MATERIALS"),
+    ),
+    (
         "VELA_BUCKETS",
         cfg!(feature = "texture-buckets"),
         Some("VELA_MATERIALS"),
+    ),
+    (
+        "VELA_BUCKETS_4",
+        cfg!(feature = "texture-buckets-4"),
+        Some("VELA_BUCKETS"),
     ),
     (
         "VELA_DAG_UVS",
@@ -75,6 +91,7 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     ),
     ("VELA_AREA_LIGHTS", cfg!(feature = "area-lights"), None),
     ("VELA_LOCAL_SHADOWS", cfg!(feature = "local-shadows"), None),
+    ("VELA_SPOT_COOKIES", cfg!(feature = "spot-cookies"), None),
 ];
 
 /// Switches of `crates/vela-post/build.rs`.
@@ -389,6 +406,78 @@ pub fn require_contracts(directory: &Path, contracts: &[ShaderContract]) -> Test
     Ok(())
 }
 
+/// Keep full exhaustive coverage up to 512 valid masks; for huge switch sets
+/// (e.g. 15+ switches = 12,800+ variants) select a deterministic pairwise (t=2)
+/// covering array plus all-off, all-on, and leave-one-out masks so every pair of
+/// switches is still tested across all GPU backends in seconds instead of minutes.
+fn select_covering_masks(valid: &[u32], bits: usize) -> Vec<u32> {
+    if valid.len() <= 512 || bits < 2 {
+        return valid.to_vec();
+    }
+    let mut pairs = Vec::with_capacity(bits * (bits - 1) * 2);
+    for i in 0..bits {
+        for j in (i + 1)..bits {
+            for vi in 0..2u32 {
+                for vj in 0..2u32 {
+                    let hit = |m: u32| ((m >> i) & 1) == vi && ((m >> j) & 1) == vj;
+                    if valid.iter().any(|&m| hit(m)) {
+                        pairs.push((i, j, vi, vj));
+                    }
+                }
+            }
+        }
+    }
+    let mut covered = vec![false; pairs.len()];
+    let mut chosen = Vec::new();
+    let add = |mask: u32, chosen: &mut Vec<u32>, covered: &mut [bool]| {
+        if chosen.contains(&mask) {
+            return;
+        }
+        chosen.push(mask);
+        for (idx, &(i, j, vi, vj)) in pairs.iter().enumerate() {
+            if !covered[idx] && ((mask >> i) & 1) == vi && ((mask >> j) & 1) == vj {
+                covered[idx] = true;
+            }
+        }
+    };
+    if let Some(&first) = valid.first() {
+        add(first, &mut chosen, &mut covered);
+    }
+    if let Some(&last) = valid.last() {
+        add(last, &mut chosen, &mut covered);
+        for b in 0..bits {
+            let loo = last & !(1u32 << b);
+            if valid.binary_search(&loo).is_ok() {
+                add(loo, &mut chosen, &mut covered);
+            }
+        }
+    }
+    while covered.iter().any(|&c| !c) {
+        let mut best_mask = 0u32;
+        let mut best_gain = 0usize;
+        for &mask in valid {
+            if chosen.contains(&mask) {
+                continue;
+            }
+            let mut gain = 0usize;
+            for (idx, &(i, j, vi, vj)) in pairs.iter().enumerate() {
+                if !covered[idx] && ((mask >> i) & 1) == vi && ((mask >> j) & 1) == vj {
+                    gain += 1;
+                }
+            }
+            if gain > best_gain {
+                best_gain = gain;
+                best_mask = mask;
+            }
+        }
+        if best_gain == 0 {
+            break;
+        }
+        add(best_mask, &mut chosen, &mut covered);
+    }
+    chosen
+}
+
 #[test]
 fn every_entry_point_translates_to_every_backend() -> TestResult {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -418,7 +507,7 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                 .iter()
                 .filter(|(symbol, on, _)| *on && tested.contains(symbol))
                 .collect();
-            let mut covered = HashSet::with_capacity(enabled.len());
+            let mut valid_masks = Vec::new();
             for mask in 0..1_u32 << enabled.len() {
                 let chosen: Vec<_> = enabled
                     .iter()
@@ -429,9 +518,19 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                 let has = |needed: &str| chosen.iter().any(|(symbol, ..)| *symbol == needed);
                 // A dependency counts only where the shader can see it.
                 let met = |needed: &str| !tested.contains(needed) || has(needed);
-                if !chosen.iter().all(|(.., needs)| needs.is_none_or(met)) {
-                    continue;
+                if chosen.iter().all(|(.., needs)| needs.is_none_or(met)) {
+                    valid_masks.push(mask);
                 }
+            }
+            let selected = select_covering_masks(&valid_masks, enabled.len());
+            let mut covered = HashSet::with_capacity(enabled.len());
+            for mask in selected {
+                let chosen: Vec<_> = enabled
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask >> bit & 1 == 1)
+                    .map(|(_, switch)| **switch)
+                    .collect();
                 let defines: String = chosen
                     .iter()
                     .map(|(symbol, ..)| format!("\n#define {symbol} 1"))

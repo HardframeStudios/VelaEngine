@@ -28,7 +28,7 @@ pub const INVALID_PARAMS: i64 = -32602;
 /// Exact names of the tools exposed by this server.
 #[rustfmt::skip]
 pub const TOOL_NAMES: &[&str] = &[
-    "timeline", "frame", "scene", "inspect", "pick", "diff", "control", "edit", "screenshot",
+    "timeline", "frame", "scene", "inspect", "pick", "diff", "control", "edit", "command", "screenshot",
     #[cfg(feature = "capture")] "comic",
     #[cfg(feature = "video")] "video",
 ];
@@ -180,7 +180,7 @@ pub fn handle_message(hub: &crate::Hub, message: Value) -> Option<Value> {
     let outcome = match method {
         "initialize" => initialize(object.get("params")),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
+        "tools/list" => Ok(json!({"tools": tools_for(hub)})),
         "tools/call" => call_tool(hub, object.get("params")),
         other => Err(RpcError::method_not_found(other)),
     };
@@ -223,7 +223,7 @@ pub fn call_tool(hub: &crate::Hub, params: Option<&Value>) -> Result<Value, RpcE
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params("tools/call requires a name"))?;
-    if !TOOL_NAMES.contains(&name) {
+    if !TOOL_NAMES.contains(&name) && !hub.has_custom_command(name) {
         return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
     }
     let arguments = match params.get("arguments") {
@@ -306,7 +306,7 @@ pub fn tool(
         input["required"] = json!(required);
     }
     json!({"name": name, "description": description, "inputSchema": input,
-        "annotations":{"readOnlyHint": !matches!(name,"control"|"edit"), "openWorldHint":false}
+        "annotations":{"readOnlyHint": !matches!(name,"control"|"edit"|"command"), "openWorldHint":false}
     })
 }
 
@@ -332,10 +332,16 @@ pub fn nonnegative_vector_schema(length: usize, description: &str) -> Value {
 pub fn tools() -> Value {
     let tools = vec![
         tool("timeline", "Frame samples oldest first: timing, counts, culling, triangles, draws and any native selection.", vec![("limit", json!({"type":"integer","minimum":1,"description":"Return only the most recent N samples."}))], &[]),
-        tool("frame", "Snapshot: sample, camera, batches, systems, metrics, resources, warnings and optionally nodes. Set include_nodes=false for profiling large scenes.", vec![("capture", capture_schema()), ("include_nodes",json!({"type":"boolean","default":true}))], &[]),
-        tool("scene", "Compact page of scene objects, optionally filtered by name, id or component. Returns stable ids for inspect and edit.", vec![
+        tool("frame", "Snapshot: sample, camera, systems, metrics, resources, warnings and optionally nodes/batches. Set include_nodes=false and include_batches=false for lightweight profiling.", vec![
+            ("capture", capture_schema()),
+            ("include_nodes", json!({"type":"boolean","default":true})),
+            ("include_batches", json!({"type":"boolean","default":true})),
+        ], &[]),
+        tool("scene", "Compact page of scene objects, optionally filtered by name, id, component or parent subtree. Returns stable ids for inspect and edit.", vec![
             ("capture", capture_schema()),
             ("search", json!({"type": "string", "description": "Filter on name, id or component."})),
+            ("parent", json!({"type": "string", "description": "Filter to children of this stable parent id."})),
+            ("recursive", json!({"type": "boolean", "default": false, "description": "When parent is set, include all descendants recursively."})),
             ("offset", json!({"type": "integer", "minimum": 0, "default": 0, "description": "Matching objects to skip."})),
             ("limit", json!({"type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "Maximum objects to return."})),
         ], &[]),
@@ -367,6 +373,10 @@ pub fn tools() -> Value {
             ("metalness", json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Metalness value."})),
             ("layers", json!({"type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "u32 mesh layer mask."})),
         ], &["id"]),
+        tool("command", "Invoke an application-defined custom command on the live host thread.", vec![
+            ("name", json!({"type": "string", "minLength": 1, "description": "Registered command name."})),
+            ("args", json!({"type": "object", "description": "Command-specific JSON arguments."})),
+        ], &["name"]),
         tool("screenshot", "Live frame (or latest attached pixels) as PNG. Explicit capture IDs require retained pixels. Returns MCP image content with image/png base64 data.", vec![("capture", capture_schema())], &[]),
     ];
     #[cfg(feature = "capture")]
@@ -387,4 +397,25 @@ pub fn tools() -> Value {
         tools
     };
     Value::Array(tools)
+}
+
+/// Like [`tools`], appending any custom commands registered on `hub`.
+pub fn tools_for(hub: &crate::Hub) -> Value {
+    let mut list = match tools() {
+        Value::Array(v) => v,
+        _ => Vec::new(),
+    };
+    let custom = hub
+        .custom_commands
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    for spec in custom.iter() {
+        list.push(json!({
+            "name": spec.name,
+            "description": spec.description,
+            "inputSchema": spec.input_schema,
+            "annotations": {"readOnlyHint": spec.read_only, "openWorldHint": false},
+        }));
+    }
+    Value::Array(list)
 }

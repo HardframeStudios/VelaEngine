@@ -116,7 +116,7 @@ impl CasterList {
         let cut = if lods.is_empty() {
             lod::LodCut::single(0)
         } else {
-            let budget = error / table.lod_scale[row].max(1e-6);
+            let budget = (error * kind.lod_bias) / table.lod_scale[row].max(1e-6);
             if lod.width == 0. {
                 let rank = lods.iter().rposition(|l| l.error <= budget);
                 lod::LodCut::single(rank.map_or(0, |i| i as u32 + 1))

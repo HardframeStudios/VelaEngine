@@ -584,6 +584,22 @@ impl RenderList {
         height: u32,
         casters_only: bool,
     ) -> Result<(), ViewError> {
+        if scene.is_dirty() {
+            return Err(ViewError::DirtyScene);
+        }
+        let world = scene.world_matrix(camera).ok_or(ViewError::MissingCamera)?;
+        self.extract_filtered_with_world(scene, camera, world, [width, height], casters_only)
+    }
+
+    pub fn extract_filtered_with_world(
+        &mut self,
+        scene: &Scene,
+        camera: Object,
+        world: Affine3A,
+        extent: [u32; 2],
+        casters_only: bool,
+    ) -> Result<(), ViewError> {
+        let [width, height] = extent;
         let extract_start = std::time::Instant::now();
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
@@ -594,7 +610,6 @@ impl RenderList {
         let cam = scene
             .get::<Camera>(camera)
             .ok_or(ViewError::MissingCamera)?;
-        let world = scene.world_matrix(camera).ok_or(ViewError::MissingCamera)?;
         let projection = cam.projection_matrix(width as f32 / height as f32)?;
         if !world.is_finite() || world.matrix3.determinant() == 0. {
             return Err(ViewError::InvalidCamera);

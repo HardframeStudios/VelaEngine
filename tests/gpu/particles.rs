@@ -76,3 +76,111 @@ fn rollover_keeps_phase_generation_and_ballistic_state() -> Result<()> {
     assert_eq!(step(&particles, 0., false)?, initial);
     Ok(())
 }
+
+#[cfg(all(feature = "particle-sprites", feature = "particles"))]
+#[test]
+fn alpha_lit_sprites_and_gpu_particles_preserve_target_alpha() -> Result<()> {
+    use vela::{
+        gpu::effects::{SpriteMode, Sprites},
+        particles::{ParticleBlendMode, Pool, Source, Style},
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let _gpu_alpha = Pipeline::new_with_mode(&device, format, None, ParticleBlendMode::AlphaLit);
+    let mut sprites = Sprites::new_alpha_lit(&device, format, 16).context("sprites")?;
+    assert_eq!(sprites.mode, SpriteMode::AlphaLit);
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 2.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(55., 0.1, 20.))
+        .id();
+    scene.update_world();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, cam, 32, 32)?;
+
+    let mut pool = Pool::new(4, 1);
+    pool.burst(
+        Source {
+            origin: Vec3::ZERO,
+            velocity: Vec3::new(0., -1., 0.),
+            ..Default::default()
+        },
+        1,
+    );
+    let style = Style {
+        start: Vec4::new(0.25, 0.02, 0.02, 0.95),
+        end: Vec4::new(0.25, 0.02, 0.02, 0.95),
+        radius: [0.4, 0.4],
+        shutter: 0.0,
+    };
+    sprites.instances.clear();
+    assert_eq!(sprites.append(&pool.live, style), 1);
+    sprites.upload(&queue, &list);
+
+    let color_tex = support::target(&device, format, [32, 32]);
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_tex = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Depth32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 0.9,
+                        g: 0.9,
+                        b: 0.9,
+                        a: 1.0,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(0.0),
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        sprites.draw(&mut pass);
+    }
+    queue.submit([enc.finish()]);
+    let px = support::read_pixels(&device, &queue, &color_tex)?;
+    let center = &px[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4];
+    // Dark crimson droplet must OCCLUDE bright 0.9 background (not brighten additively) and preserve alpha=255!
+    assert!(
+        center[1] < 160 && center[2] < 160,
+        "expected dark droplet occlusion, got {center:?}"
+    );
+    assert_eq!(
+        center[3], 255,
+        "ColorWrites::COLOR must preserve target alpha=1.0 for mip-blur"
+    );
+    Ok(())
+}

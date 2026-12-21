@@ -189,8 +189,9 @@ pub fn forward_lit_contract() -> ShaderContract {
 #[cfg(feature = "crawlers")]
 pub fn crawlers_hdr_contract() -> ShaderContract {
     lit_group0_contract("crawlers_hdr")
-        .uniform(1, 0, "crawler", StageMask::VERTEX_FRAGMENT, Some(64))
+        .uniform(1, 0, "crawler", StageMask::VERTEX_FRAGMENT, Some(176))
         .storage_ro(1, 1, "spine", StageMask::VERTEX, Some(48))
+        .storage_ro(1, 2, "chunks", StageMask::VERTEX, Some(32))
         .vertex_entry("skin_hdr_vs")
         .fragment_entry("skin_hdr_fs")
 }
@@ -198,13 +199,37 @@ pub fn crawlers_hdr_contract() -> ShaderContract {
 #[cfg(feature = "hdr-water")]
 pub fn water_hdr_contract() -> ShaderContract {
     lit_group0_contract("water_hdr")
-        .uniform(1, 0, "water", StageMask::VERTEX_FRAGMENT, Some(112))
+        .uniform(1, 0, "water", StageMask::VERTEX_FRAGMENT, Some(352))
         .texture_2d(1, 1, "hdr_snapshot", StageMask::FRAGMENT, true)
         .texture_2d(1, 2, "scene_depth", StageMask::FRAGMENT, false)
         .texture_2d(1, 3, "ripples_tex", StageMask::FRAGMENT, false)
         .sampler(1, 4, "water_sampler", StageMask::FRAGMENT)
         .vertex_entry("water_hdr_vs")
         .fragment_entry("water_hdr_fs")
+}
+
+#[cfg(feature = "decals")]
+pub fn decals_hdr_contract() -> ShaderContract {
+    lit_group0_contract("decals_hdr")
+        .uniform(1, 0, "decals_u", StageMask::FRAGMENT, Some(64))
+        .storage_ro(1, 1, "decals", StageMask::VERTEX_FRAGMENT, Some(176))
+        .texture_2d(1, 2, "scene_depth", StageMask::FRAGMENT, false)
+        .utexture_2d(1, 3, "vis_tex", StageMask::FRAGMENT)
+        .texture_2d(1, 4, "albedo_tex", StageMask::FRAGMENT, true)
+        .sampler(1, 5, "decal_sampler", StageMask::FRAGMENT)
+        .vertex_entry("decals_hdr_vs")
+        .fragment_entry("decals_hdr_fs")
+}
+
+#[cfg(feature = "hdr-liquid")]
+pub fn liquid_hdr_contract() -> ShaderContract {
+    lit_group0_contract("liquid_hdr")
+        .uniform(1, 0, "liq", StageMask::FRAGMENT, Some(176))
+        .texture_2d(1, 1, "scene_hdr", StageMask::FRAGMENT, false)
+        .texture_2d(1, 2, "front_depth", StageMask::FRAGMENT, false)
+        .texture_2d(1, 3, "optical_col", StageMask::FRAGMENT, false)
+        .vertex_entry("liquid_hdr_vs")
+        .fragment_entry("liquid_hdr_fs")
 }
 
 /// Contract for `src/shaders/depth_pyramid.glsl` (Reverse-Z Hi-Z min-depth reduction).
@@ -514,6 +539,7 @@ pub fn mip_blur_contract() -> ShaderContract {
             StorageTextureAccess::WriteOnly,
         )
         .compute_entry("mip_blur_cs", [8, 8, 1])
+        .compute_entry("mip_blur_linear_cs", [8, 8, 1])
 }
 
 /// Return the lighting shader contracts for this feature set.
@@ -535,6 +561,10 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         crawlers_hdr_contract(),
         #[cfg(feature = "hdr-water")]
         water_hdr_contract(),
+        #[cfg(feature = "decals")]
+        decals_hdr_contract(),
+        #[cfg(feature = "hdr-liquid")]
+        liquid_hdr_contract(),
         gtao_contract(),
         contact_shadows_contract(),
         light_grid_contract(),

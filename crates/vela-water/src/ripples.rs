@@ -92,6 +92,86 @@ impl Ripples {
         }
         true
     }
+    /// Shift the sliding ripple window by `(dx, dy)` cells in-place with zero heap allocations,
+    /// updating `self.origin += Vec2::new(dx as f32, dy as f32) * self.spacing` and zeroing newly
+    /// uncovered cells (`new[x, y] = old[x + dx, y + dy]`). Preserves solid obstacle masks and halos.
+    pub fn shift_cells(&mut self, dx: isize, dy: isize) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.origin += Vec2::new(dx as f32 * self.spacing, dy as f32 * self.spacing);
+        let w = self.width;
+        let h = self.height;
+        let stride = w + 2;
+        if dx.unsigned_abs() >= w || dy.unsigned_abs() >= h {
+            self.elevation.fill(0.);
+            self.velocity.fill(0.);
+            self.next.fill(0.);
+            return;
+        }
+        let shift_buf = |buf: &mut [f32]| {
+            let copy_w = w - dx.unsigned_abs();
+            let src_x0 = if dx > 0 { 1 + dx as usize } else { 1 };
+            let dst_x0 = if dx > 0 { 1 } else { 1 + (-dx) as usize };
+            let row_step = |buf: &mut [f32], y: usize| {
+                let dst_row = (y + 1) * stride;
+                let src_y = y as isize + dy;
+                if src_y < 0 || src_y >= h as isize {
+                    buf[dst_row + 1..dst_row + 1 + w].fill(0.);
+                } else {
+                    let src_row = (src_y as usize + 1) * stride;
+                    buf.copy_within(
+                        src_row + src_x0..src_row + src_x0 + copy_w,
+                        dst_row + dst_x0,
+                    );
+                    if dst_x0 > 1 {
+                        buf[dst_row + 1..dst_row + dst_x0].fill(0.);
+                    }
+                    let tail = dst_x0 + copy_w;
+                    if tail < 1 + w {
+                        buf[dst_row + tail..dst_row + 1 + w].fill(0.);
+                    }
+                }
+            };
+            if dy > 0 || (dy == 0 && dx > 0) {
+                for y in 0..h {
+                    row_step(buf, y);
+                }
+            } else {
+                for y in (0..h).rev() {
+                    row_step(buf, y);
+                }
+            }
+        };
+        shift_buf(&mut self.elevation);
+        shift_buf(&mut self.velocity);
+        if self.degree.is_empty() {
+            // Re-mirror outer 1-cell Neumann halo rows and columns.
+            for y in 1..=h {
+                let row = y * stride;
+                self.elevation[row] = self.elevation[row + 1];
+                self.elevation[row + w + 1] = self.elevation[row + w];
+            }
+            self.elevation.copy_within(stride..stride * 2, 0);
+            self.elevation
+                .copy_within(h * stride..(h + 1) * stride, (h + 1) * stride);
+        } else {
+            for y in 0..h {
+                let row = (y + 1) * stride;
+                self.elevation[row] = 0.;
+                self.elevation[row + w + 1] = 0.;
+                for x in 0..w {
+                    if self.degree[y * stride + x] < 0. {
+                        self.elevation[row + 1 + x] = 0.;
+                        self.velocity[row + 1 + x] = 0.;
+                    }
+                }
+            }
+            self.elevation[..stride].fill(0.);
+            self.elevation[(h + 1) * stride..(h + 2) * stride].fill(0.);
+        }
+    }
+
     /// Configure an interior solid obstacle mask (`width * height` bytes, `0` = fluid,
     /// non-zero = solid wall/pillar). Ripples reflect off solid cells with exact Neumann
     /// zero-flux boundaries via a branchless 1-stream SIMD stencil.

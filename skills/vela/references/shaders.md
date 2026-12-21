@@ -1,6 +1,6 @@
 # GLSL `#version 450`, `ShaderContract` & Naga Rules
 
-Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`, `preprocess_file`, `define_enabled`, `compile_preprocessed`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`.
+Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`, `preprocess_{file,str}[_with_includes]`, `define_enabled`, `compile_preprocessed`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`.
 
 ## Invariants & Naga GLSL 450 Dialect
 
@@ -50,7 +50,7 @@ let module = compiled.create_shader_module(&device, Some("tint")); // entry_poin
 //   - In `build.rs`: `use vela_shader as shader; #[path = "src/shader_contracts.rs"] mod shader_contracts;`
 //     println!("cargo:rerun-if-changed=src/shader_contracts.rs");
 //     let compiled = vela_shader::compile_glsl_file("shaders/fx.glsl", shader_contracts::fx())?;
-//     // (or with defines: preprocess_file("shaders/fx.glsl", &[define_enabled("MY_OPT")]) -> compile_preprocessed(...))
+//     // (with defines/includes: let mut pp = vela_shader::preprocess_file_with_includes("shaders/fx.glsl", &[Path::new(vela_lighting::shader_include_dir())])?; pp.define_enabled(&vela_lighting::lit_group0_defines()); vela_shader::compile_preprocessed(pp, contract)?)
 //     compiled.emit_rerun_if_changed(); compiled.write_to_out_dir("fx")?;
 //   - At runtime (`src/main.rs` or `lib.rs`): `use vela::shader; mod shader_contracts;`
 //     let module = shader::create_checked_shader_module(&device, Some("fx"), include_str!(concat!(env!("OUT_DIR"), "/fx.wgsl")));

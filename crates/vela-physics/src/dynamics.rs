@@ -119,6 +119,8 @@ impl Body {
 }
 /// Solver options for [`Dynamics::step`].
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct DynamicsConfig {
     /// Sweep every constraint projection against the world (default `true` for strict wall blocking).
     /// Setting `false` runs fast unswept PBD distance iterations followed by one sweep per moving body.
@@ -142,7 +144,8 @@ pub struct Dynamics {
     pub constraints: Vec<Distance>,
     pub filter: Filter,
     pub config: DynamicsConfig,
-    /// Reusable previous-center scratch for the unswept fast path (zero per-step allocations).
+    /// Pre-step sphere centers populated on the unswept fast path (`config.swept_constraints == false`,
+    /// zero per-step allocations). Left untouched when `config.swept_constraints == true`.
     pub prev_centers: Vec<Vec3>,
     /// Shared island broadphase collider cache reused across unswept steps.
     pub scratch_colliders: Vec<Collider>,

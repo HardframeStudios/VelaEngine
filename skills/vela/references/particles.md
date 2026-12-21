@@ -5,14 +5,14 @@ Features: `particles` (CPU `Pool`), `particle-sprites` (`gpu::effects::{Sprites,
 ## Invariants & Structs
 
 - **`Style` lives in `vela::particles::Style` (NOT `gpu::effects`).** `Sprites::new` and `Particles::new` return `Option<Self>`.
-- **Direct custom-sim rendering:** `sprites.instances: Vec<[[f32; 4]; 3]>` is public — each element is `[[x, y, z, radius], [vx, vy, vz, shutter], [r, g, b, alpha]]` (linear HDR, additive `One + One`, reverse-Z `GreaterEqual`, depth write OFF). Clear `sprites.instances` once per frame before `append`/push.
+- **Additive vs Lit Alpha Sprites:** `Sprites::new` renders additive HDR glow (`SpriteMode::AdditiveGlow`); **`Sprites::new_alpha_lit` / `Sprites::new_with_mode`** renders alpha-blended wet/dark droplets (`SrcAlpha/OneMinusSrcAlpha`, `ColorWrites::COLOR` preserving `hdr_view` alpha, directional+ambient `SpriteLight`, teardrop specular highlight). `sprites.instances: Vec<[[f32; 4]; 3]>` is public (`[[x, y, z, radius], [vx, vy, vz, shutter], [r, g, b, alpha]]`).
 - **`Stream::with_targets`** supports exactly 2 bindings (`0 = uniform`, `1 = storage`), reverse-Z `GreaterEqual`.
 
 ```rust
-// CPU: Particle { position, age, velocity, lifetime, id } (phase = clamp(age/lifetime, 0, 1))
-//      Source { origin: ZERO, shape: Point|Box{half_extent}|Sphere{radius}|Ring{inner,outer}, velocity: Y, spread: ZERO, radial_speed: 0., lifetime: [1.,1.] }
-//      Style  { start: ONE, end: ZERO, radius: [0.04, 0.01], shutter: 0. } // shutter > 0 stretches velocity streaks
-//      Pool::new(cap, seed) -> burst(src, n), integrate(dt, acc, drag), step(dt, acc, drag), reset()
+// CPU: Particle (48B 16B-aligned SIMD) { position, age, velocity, lifetime, id, size, length }
+//      Source { origin, shape, velocity, spread, cone_angle /* speed-preserving cone */, radial_speed, lifetime, size, length }
+//      Style  { start: ONE, end: ZERO, radius: [0.04, 0.01], shutter: 0. } // scaled by Particle::{size, length}
+//      Pool::new(cap, seed) -> burst(src, n), burst_ring(src, n) /* oldest-overwrite ring */, integrate(dt, acc, drag), step(dt, acc, drag), reset()
 use vela::{gpu::{effects::Sprites, wgpu as w}, particles::{Pool, Shape, Source, Style}, prelude::*};
 
 let mut pool = Pool::new(2048, 42);
@@ -41,5 +41,5 @@ sprites.draw(&mut pass);
 
 ## `Aetherloom` (`aetherloom`) & GPU `Particles` (`gpu-particles`)
 
-- **`Aetherloom`:** `Fields` trait (`velocity`, `ceiling`, `surface -> Option<Contact>`; impl'd for `()`), `Module::{Vortex{center,axis,strength,core}, Follow{response}, Custom(fn)}`, `Collision::{Ignore, Kill, Bounce(e)}`, `Trigger::{Impact, Death}`, `Route { from, to, trigger, count, inherit_velocity }`. `let mut a = Aetherloom::new(emitters, events); let id = a.add(Emitter::new(cap, seed, src).with(mod)); a.connect(route); a.step(dt, &fields);`.
-- **GPU `Particles`:** `let p = Pipeline::new(&device, format, Some(vela::gpu::DEPTH_FORMAT));` · `Emitter { origin, half_extent, velocity, spread, gravity, lifetime, color, radius, emitting }` (no `Default`) · `Particles::new(&device, &p, count /* 1..=1<<24 */, emitter) -> Option<Self>` → `reset(&mut enc)`, `simulate(&p, &queue, &mut compute_pass, clip, aspect, dt)`, `draw(&p, &mut pass)`.
+- **`Aetherloom`:** `Fields` trait (`velocity`, `ceiling`, `surface -> Option<Contact>`, **`sweep(from, to) -> Option<SweepContact>`** for 3D raycast walls/ceilings/stairs with `Event::normal`), `Module::{Vortex, Follow, Custom}`, `Collision::{Ignore, Kill, Bounce(e)}`, `Trigger::{Impact, Death}`, `Route`, `Emitter::{ring_overwrite, burst_ring}` (zero steady-state allocs).
+- **GPU `Particles`:** `Pipeline::new` (additive) or **`Pipeline::new_with_mode(&device, format, depth, ParticleBlendMode::{Additive, AlphaLit})`** (`ColorWrites::COLOR` for `AlphaLit`). · `Emitter { origin, half_extent, velocity, spread, gravity, lifetime, color, radius, emitting }` (no `Default`) · `Particles::new(&device, &p, count /* 1..=1<<24 */, emitter) -> Option<Self>` → `reset(&mut enc)`, `simulate(&p, &queue, &mut compute_pass, clip, aspect, dt)`, `draw(&p, &mut pass)`.

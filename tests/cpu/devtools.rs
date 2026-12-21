@@ -575,3 +575,127 @@ fn simd_bgra_swizzle_frustum_planes_and_bodyless_screenshot() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_bridge_defers_custom_reply_until_publish_world_and_block_on_wakes() -> Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use vela::devtools::{CustomCommandSpec, LiveBridge, LiveWorldTarget, Span, json};
+    use vela::runtime::FrameStats;
+
+    // 1. LiveBridge::poll_command_with_custom must defer custom reply until fresh frame publishes,
+    //    and publish_world must attach watched World resources, FrameStats, and Spans.
+    let mut bridge = LiveBridge::start(4, None, true, Duration::from_millis(50));
+    bridge
+        .inspector
+        .probe
+        .watch_resource::<u32>(|v| json!({ "counter": *v }));
+
+    let mut world = World::default();
+    world.resources.insert(42u32);
+    let cam = world
+        .scene
+        .add("cam")
+        .at(0.0, 1.0, 4.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(60.0, 0.1, 100.0))
+        .id();
+    world.scene.update_world();
+    let mut view = RenderList::new();
+    view.extract(&world.scene, cam, 160, 90)?;
+
+    let hub = bridge.inspector.hub();
+    hub.register_command(CustomCommandSpec {
+        name: "ping".into(),
+        description: "test ping".into(),
+        input_schema: json!({"type": "object"}),
+        read_only: false,
+    });
+    let (done_tx, done_rx) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let res = hub.query("command", json!({"name": "ping", "args": {"x": 7}}));
+        let _ = done_tx.send(res);
+    });
+
+    // Wait until the command is queued on the hub.
+    let mut paused = false;
+    let mut handled = false;
+    for _ in 0..200 {
+        let _ = bridge.poll_command_with_custom(&mut world.scene, &mut paused, |name, args| {
+            handled = name == "ping";
+            Ok(json!({ "ok": true, "echo": args["x"] }))
+        });
+        if handled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(handled, "custom command was not received");
+    assert!(
+        done_rx.try_recv().is_err(),
+        "custom command reply must be deferred until after fresh frame publish!"
+    );
+
+    // Publish world with stats + system spans -> releases deferred custom reply!
+    bridge.publish_world(
+        LiveWorldTarget {
+            world: &world,
+            camera: cam,
+            view: &view,
+            paused,
+            stats: Some(FrameStats {
+                fixed_steps: 2,
+                transforms: 3,
+                ..Default::default()
+            }),
+            systems: vec![Span {
+                stage: "Update",
+                system: 1,
+                priority: 0,
+                source: "ai".into(),
+                ms: 0.42,
+            }],
+        },
+        |_| {},
+    );
+    let reply = done_rx.recv_timeout(Duration::from_secs(2))??;
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["echo"], 7);
+    let _ = caller.join();
+    assert_eq!(bridge.inspector.recorder.sequence, 1);
+
+    // 2. Verify zero-dep vela::gpu::block_on drives woken multi-poll futures cleanly.
+    #[cfg(feature = "gpu")]
+    {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Poll};
+
+        struct Delayed(Arc<AtomicBool>);
+        impl Future for Delayed {
+            type Output = u32;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+                if self.0.load(Ordering::Acquire) {
+                    Poll::Ready(99)
+                } else {
+                    let flag = self.0.clone();
+                    let waker = cx.waker().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        flag.store(true, Ordering::Release);
+                        waker.wake();
+                    });
+                    Poll::Pending
+                }
+            }
+        }
+        let val = vela::gpu::block_on(Delayed(Arc::new(AtomicBool::new(false))));
+        assert_eq!(val, 99);
+    }
+    Ok(())
+}

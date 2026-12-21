@@ -19,8 +19,10 @@ crawlers = ["spatial"]
 character = ["spatial"]
 dynamics = ["spatial"]
 voxel-cache = ["spatial"]
+serde = ["dep:serde"]
 
 [dependencies]
+serde = { version = "1", optional = true, features = ["derive"] }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 
 [lints]

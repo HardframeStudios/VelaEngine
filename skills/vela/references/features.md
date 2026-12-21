@@ -16,12 +16,13 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Textured lit + IBL + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
 | Baked V4 glTF scene (BC) | `devtools,asset-scene,texture-buckets,lighting,advanced-lighting,profile-bc,ibl,post` |
 | DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
+| Lean height fog / decals / HDR liquid / QOA audio | `height-fog` (`STAGE_HEIGHT_FOG`, no `VELA_AERIAL`/froxels) · `decals` (`HdrDecalsPass`) · `hdr-liquid` (`HdrLiquidResolve`) · `audio-qoa` · `physics-serde` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
 | 3D liquid + sprites | `pelagia` (`devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
-| CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,preview`); `preview` includes `devtools` |
+| CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,devtools,preview`); `preview` = `desktop + anyhow` (no `devtools` or `pollster`) |
 | Indoor HDR water / static voxel collider cache | `hdr-water` (`water,hdr,gpu`) / `voxel-cache` (`spatial`) |
 
-Gotchas: `devtools`→`diagnostics,desktop,hud` (`desktop`→`gpu`; `glsl` and `software`/`softbuffer` are opt-in, NOT pulled by `devtools` or `gpu`); `clouds` gates QAVR sphere clouds and `virtual-geometry` gates meshlet/DAG clustering (`default` enables both); `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`; `lighting` **does not** pull `gpu,post,ibl,pbr`; `pbr` pulls `textures` (**not** `texture-rgba8`); `set_materials` needs `advanced-lighting`. `lighting` = `csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`. `showcase` = `texture-rgba8,textured-geometry,ibl,hdr-transparency`. `gameplay` = `character,input,events,prefab,navigation,ui`.
+Gotchas: `devtools`→`diagnostics,desktop,hud` (`desktop`→`gpu`; `glsl` and `software`/`softbuffer` are opt-in, NOT pulled by `devtools` or `gpu`); `clouds` gates QAVR sphere clouds and `virtual-geometry` gates meshlet/DAG clustering (`default` enables both); `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`; `lighting` **does not** pull `gpu,post,ibl,pbr`; `pbr` pulls `textures` (**not** `texture-rgba8`); `set_materials` needs `advanced-lighting`. `lighting` = `csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog` (`volumetric-fog` & `aerial-perspective` imply `height-fog`; prefer standalone `height-fog` for `STAGE_HEIGHT_FOG` without `VELA_AERIAL` or 3 froxel shaders). `parallax` compiles `VELA_PARALLAX` into lit fragment shaders even if `upload_materials` leaves `default_parallax_scale = 0.0` (only enable if setting parallax scale). `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for whole-instance Hi-Z culling as well as DAGs. `showcase` = `texture-rgba8,textured-geometry,ibl,hdr-transparency`. `gameplay` = `character,input,events,prefab,navigation,ui`.
 
 ## `vela::prelude::*` vs Explicit Imports
 
@@ -35,9 +36,9 @@ Gotchas: `devtools`→`diagnostics,desktop,hud` (`desktop`→`gpu`; `glsl` and `
 - `geometry, clusters, dag, cloud` (`packed-vertices`) → [geometry](geometry.md) · [procedural](procedural.md)
 - `obj, asset, texture, streaming` (`asset-scene`, `profile-{bc,astc,etc2}`, `texture-buckets`, `texture-buckets-4`, `texture-encode-bc`, `parallax`, `ktx2`, `resource-streaming`, `gpu-driven`, `mip-reuse`) → [assets](assets.md) · [materials](materials.md) · [material-arrays](material-arrays.md) · [streaming](streaming.md)
 - `gpu, software` → [render](render.md) · [embedding](embedding.md) · `shader, vela_shader` (`shader`, `glsl`, `gpu`) → [shaders](shaders.md)
-- `lights, lighting, optics, post` (`csm|hdr`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `mip-blur`, `hdr-transparency`, `gpu-crawlers`, `hdr-water`, `ibl`, `transmission`, `post`, `taa`, `dynamic-resolution`) → [lighting](lighting.md) · [atmosphere](atmosphere.md) · [environment](environment.md) · [optics](optics.md) · [post](post.md)
+- `lights, lighting, optics, post` (`csm|hdr`, `height-fog`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `mip-blur`, `hdr-transparency`, `decals`, `gpu-crawlers`, `hdr-water`, `hdr-liquid`, `ibl`, `transmission`, `post`, `taa`, `dynamic-resolution`) → [lighting](lighting.md) · [atmosphere](atmosphere.md) · [environment](environment.md) · [optics](optics.md) · [post](post.md)
 - `animation` (`animation-asset`, `gpu-skinning`) → [animation](animation.md) · `fluid, water` (`ripples`, `hdr-water`) → [fluids-water](fluids-water.md) · `particles, aetherloom` → [particles](particles.md)
-- `physics, collision` (`spatial`, `character`, `dynamics`, `voxel-cache`, `crawlers`, `fracture`) → [physics](physics.md) · `winit, pacing` (`desktop`) → [desktop](desktop.md)
+- `physics, collision` (`spatial`, `character`, `dynamics`, `voxel-cache`, `crawlers`, `fracture`, `physics-serde`) → [physics](physics.md) · `winit, pacing` (`desktop`) → [desktop](desktop.md)
 - `input, events, navigation, audio, hud, ui, devtools` → [input](input.md) · [gameplay](gameplay.md) · [audio](audio.md) · [hud](hud.md) · [ui](ui.md) · [editors](editors.md) · [devtools](devtools.md) · [capture](capture.md)
 
 ## Source Layout (If Reading Crate Source)

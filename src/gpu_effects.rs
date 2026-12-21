@@ -59,6 +59,25 @@ impl Stream {
         targets: &[Option<w::ColorTargetState>],
         write_depth: bool,
     ) -> Option<Self> {
+        Self::with_module_entry(
+            device,
+            module,
+            "fragment",
+            uniform_size,
+            bytes,
+            targets,
+            write_depth,
+        )
+    }
+    pub fn with_module_entry(
+        device: &w::Device,
+        module: &w::ShaderModule,
+        fragment_entry: &str,
+        uniform_size: u64,
+        bytes: u64,
+        targets: &[Option<w::ColorTargetState>],
+        write_depth: bool,
+    ) -> Option<Self> {
         if bytes == 0
             || bytes
                 > device
@@ -79,7 +98,7 @@ impl Stream {
             },
             fragment: Some(w::FragmentState {
                 module,
-                entry_point: Some("fragment"),
+                entry_point: Some(fragment_entry),
                 targets,
                 compilation_options: Default::default(),
             }),
@@ -132,40 +151,124 @@ impl Stream {
     }
 }
 
+/// Blending and shading mode for [`Sprites`].
+#[cfg(feature = "particle-sprites")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpriteMode {
+    /// Additive soft Gaussian glow (`One + One`), ideal for sparks, embers, and fire.
+    #[default]
+    AdditiveGlow,
+    /// Alpha-blended lit teardrop droplets (`SrcAlpha / OneMinusSrcAlpha`, `ColorWrites::COLOR`
+    /// to preserve `hdr_view` alpha for `mip-blur`), ideal for blood, ichor, oil, mud, and debris.
+    AlphaLit,
+}
+
+/// Directional wet-highlight lighting parameters used when [`SpriteMode::AlphaLit`] is active.
+#[cfg(feature = "particle-sprites")]
+#[derive(Clone, Copy, Debug)]
+pub struct SpriteLight {
+    /// View-space light direction (normalized on upload).
+    pub direction: glam::Vec3,
+    /// Direct light radiance color.
+    pub color: glam::Vec3,
+    /// Ambient fill radiance.
+    pub ambient: glam::Vec3,
+    /// Wet Blinn-Phong specular strength.
+    pub specular_strength: f32,
+    /// Wet Blinn-Phong specular exponent.
+    pub specular_power: f32,
+}
+
+#[cfg(feature = "particle-sprites")]
+impl Default for SpriteLight {
+    fn default() -> Self {
+        Self {
+            direction: glam::Vec3::new(0.35, 0.78, 0.52),
+            color: glam::Vec3::splat(1.0),
+            ambient: glam::Vec3::splat(0.22),
+            specular_strength: 0.75,
+            specular_power: 48.0,
+        }
+    }
+}
+
 #[cfg(feature = "particle-sprites")]
 pub struct Sprites {
     pub stream: Stream,
+    pub mode: SpriteMode,
+    pub light: SpriteLight,
     pub instances: Vec<[[f32; 4]; 3]>,
 }
 #[cfg(feature = "particle-sprites")]
 impl Sprites {
     pub fn new(device: &w::Device, format: w::TextureFormat, capacity: u32) -> Option<Self> {
-        let blend = w::BlendState {
-            color: w::BlendComponent {
-                src_factor: w::BlendFactor::One,
-                dst_factor: w::BlendFactor::One,
-                operation: w::BlendOperation::Add,
-            },
-            alpha: w::BlendComponent {
-                src_factor: w::BlendFactor::Zero,
-                dst_factor: w::BlendFactor::One,
-                operation: w::BlendOperation::Add,
-            },
+        Self::new_with_mode(device, format, capacity, SpriteMode::AdditiveGlow)
+    }
+
+    pub fn new_alpha_lit(
+        device: &w::Device,
+        format: w::TextureFormat,
+        capacity: u32,
+    ) -> Option<Self> {
+        Self::new_with_mode(device, format, capacity, SpriteMode::AlphaLit)
+    }
+
+    pub fn new_with_mode(
+        device: &w::Device,
+        format: w::TextureFormat,
+        capacity: u32,
+        mode: SpriteMode,
+    ) -> Option<Self> {
+        let (blend, entry, write_mask) = match mode {
+            SpriteMode::AdditiveGlow => (
+                w::BlendState {
+                    color: w::BlendComponent {
+                        src_factor: w::BlendFactor::One,
+                        dst_factor: w::BlendFactor::One,
+                        operation: w::BlendOperation::Add,
+                    },
+                    alpha: w::BlendComponent {
+                        src_factor: w::BlendFactor::Zero,
+                        dst_factor: w::BlendFactor::One,
+                        operation: w::BlendOperation::Add,
+                    },
+                },
+                "fragment",
+                w::ColorWrites::ALL,
+            ),
+            SpriteMode::AlphaLit => (
+                w::BlendState::ALPHA_BLENDING,
+                "fragment_alpha_lit",
+                w::ColorWrites::COLOR,
+            ),
         };
-        let stream = Stream::new(
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("sprites"),
+            source: w::ShaderSource::Wgsl(SPRITES_SHADER.into()),
+        });
+        let stream = Stream::with_module_entry(
             device,
-            format,
-            SPRITES_SHADER,
-            80,
+            &module,
+            entry,
+            128,
             u64::from(capacity) * 48,
-            Some(blend),
+            &[Some(w::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask,
+            })],
+            false,
         )?;
         Some(Self {
             stream,
+            mode,
+            light: SpriteLight::default(),
             instances: Vec::with_capacity(capacity as usize),
         })
     }
+
     /// Clear `instances` once per frame; append as many styled pools as fit.
+    /// Scales radius by `Particle::size` and velocity streak shutter by `Particle::length`.
     pub fn append(
         &mut self,
         rows: &[crate::particles::Particle],
@@ -177,17 +280,38 @@ impl Sprites {
         self.instances.extend(rows[..n].iter().map(|p| {
             let (color, radius) = style.sample(p.phase());
             [
-                p.position.extend(radius).to_array(),
-                p.velocity.extend(style.shutter).to_array(),
+                p.position.extend(radius * p.size).to_array(),
+                p.velocity.extend(style.shutter * p.length).to_array(),
                 color.to_array(),
             ]
         }));
         n
     }
+
     pub fn upload(&self, queue: &w::Queue, view: &RenderList) {
         let [a, b, c, d] = view.view_projection().to_cols_array_2d();
         let p = view.projection_matrix();
-        let frame = [a, b, c, d, [p.x_axis.x, p.y_axis.y, 0., 0.]];
+        let ldir = self.light.direction.normalize_or(glam::Vec3::Y);
+        let frame = [
+            a,
+            b,
+            c,
+            d,
+            [p.x_axis.x, p.y_axis.y, 0., 0.],
+            [ldir.x, ldir.y, ldir.z, self.light.specular_strength],
+            [
+                self.light.color.x,
+                self.light.color.y,
+                self.light.color.z,
+                self.light.specular_power,
+            ],
+            [
+                self.light.ambient.x,
+                self.light.ambient.y,
+                self.light.ambient.z,
+                0.,
+            ],
+        ];
         queue.write_buffer(&self.stream.uniform, 0, bytemuck::cast_slice(&frame));
         queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&self.instances));
     }

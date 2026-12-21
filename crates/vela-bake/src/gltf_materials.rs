@@ -178,6 +178,10 @@ pub fn import_selected_with_options(
             cutoff: m.alpha_cutoff().unwrap_or(0.5),
             maps,
         });
+        bake.material_names.push(m.name().map_or_else(
+            || format!("material_{}", bake.materials.len()),
+            str::to_owned,
+        ));
     }
 
     // Track per-material original normal layer index (1-based) so Slot::Orm can pair

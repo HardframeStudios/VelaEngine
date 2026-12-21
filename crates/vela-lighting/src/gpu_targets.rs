@@ -99,6 +99,10 @@ pub struct ScreenViews<'a> {
     pub hdr_view: &'a w::TextureView,
     #[cfg(feature = "hdr")]
     pub hdr_pyramid_view: &'a w::TextureView,
+    /// Disjoint blur-mip view covering levels `1..hdr_mip_count` (`None` when `hdr_mip_count <= 1`).
+    /// Safe to sample inside a render pass targeting `hdr_view` (mip 0) with zero wgpu subresource hazard.
+    #[cfg(feature = "hdr")]
+    pub hdr_blur_view: Option<&'a w::TextureView>,
     #[cfg(feature = "hdr")]
     pub hdr_mip_count: u32,
     pub width: u32,
@@ -106,6 +110,16 @@ pub struct ScreenViews<'a> {
     pub generation: u64,
     #[cfg(feature = "hdr")]
     pub hdr_generation: u64,
+}
+
+impl ScreenViews<'_> {
+    /// Maximum valid `textureLod` level for [`Self::hdr_blur_view`] (mips `1..hdr_mip_count`,
+    /// where LOD `0.0` is half-res mip 1). Returns `0.0` when fewer than 2 mips exist.
+    #[cfg(feature = "hdr")]
+    #[inline]
+    pub fn max_blur_lod(&self) -> f32 {
+        self.hdr_mip_count.saturating_sub(2) as f32
+    }
 }
 
 /// Hardware PCF comparison sampler matching Vela's reverse-Z depth convention
@@ -143,6 +157,9 @@ pub struct ScreenTargets {
     /// Full mip-chain view of `hdr_texture` (`0..mip_level_count`) for shared HDR blur-mip sampling.
     #[cfg(feature = "hdr")]
     pub hdr_pyramid_view: w::TextureView,
+    /// Disjoint view of `hdr_texture` levels `1..mip_level_count` (`None` when `mip_level_count <= 1`).
+    #[cfg(feature = "hdr")]
+    pub hdr_blur_view: Option<w::TextureView>,
     /// Monotonic generation token bumped whenever `hdr_texture`/`hdr_view` is allocated or resized.
     #[cfg(feature = "hdr")]
     pub hdr_generation: u64,
@@ -203,6 +220,7 @@ impl ScreenTargets {
             ..Default::default()
         });
         self.hdr_pyramid_view = self.hdr_texture.create_view(&Default::default());
+        self.hdr_blur_view = None;
         self.hdr_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -255,6 +273,8 @@ impl ScreenTargets {
             hdr_view: &self.hdr_view,
             #[cfg(feature = "hdr")]
             hdr_pyramid_view: &self.hdr_pyramid_view,
+            #[cfg(feature = "hdr")]
+            hdr_blur_view: self.hdr_blur_view.as_ref(),
             #[cfg(feature = "hdr")]
             hdr_mip_count: self.hdr_texture.mip_level_count(),
             width: self.width,
@@ -368,6 +388,8 @@ impl ScreenTargets {
             hdr_view,
             #[cfg(feature = "hdr")]
             hdr_pyramid_view,
+            #[cfg(feature = "hdr")]
+            hdr_blur_view: None,
             #[cfg(feature = "hdr")]
             hdr_generation: NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed),
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]

@@ -5,7 +5,7 @@ Feature: `desktop` (`vela::winit`, `vela::pacing::FramePacer`; native desktop on
 
 ## Invariants
 
-- **macOS occlusion spin & MCP deadlock:** When occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio. `inspector.occluded_target()` is `Some` **only during active media capture** (60 Hz cap), so `frame`/`scene`/`control` still time out unless you set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
+- **macOS occlusion spin & MCP deadlock:** When occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio. `inspector.occluded_target()` returns `Some` while `hub.media.active || hub.watch.watched()` (60 Hz cap), plus a one-shot frame-0 seed (`sequence == 0`) so occluded launches publish frame 0 without spinning; still set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
 - **Create `Surface` BEFORE `request_adapter`**, pass `config.format` (may be BGRA8 sRGB) to all output pipelines, and OR `COPY_SRC` into `config.usage` for live DevTools capture. Skip acquire at `0×0`; never `configure` with a live frame.
 - **No double-counted mouse look:** while grabbed & feeding `DeviceEvent::MouseMotion`, do NOT forward `WindowEvent::CursorMoved` to `actions.window_event` ([input.md](input.md)).
 
@@ -17,8 +17,8 @@ let mut desc = w::InstanceDescriptor::new_with_display_handle(Box::new(events.ow
 desc.flags = gpu::instance_flags();
 let instance = w::Instance::new(desc);
 let surface = instance.create_surface(window.clone())?;
-let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))?;
-let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))?;
+let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
 let size = window.inner_size();
 let caps = surface.get_capabilities(&adapter);
 let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).ok_or("surface")?;
@@ -37,7 +37,7 @@ window.request_redraw();
    - `Lost | Outdated` → reconfigure + redraw · `Timeout | Occluded` → `pacer.hidden = true` · `Validation` → record error + `events.exit()`.
 5. **FPS grab:** `let g = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok(); window.set_cursor_visible(!g);` — read `DeviceEvent::MouseMotion { delta }` while focused; release + `actions.cancel()` on Esc/`Focused(false)`.
 
-## Reusable Preview Host (`vela::preview`, feature `preview`)
+## Reusable Preview Host (`vela::preview`, feature `preview` = `desktop + anyhow`, no `devtools`/`pollster` required for `WindowHost`/`run_window`; `Preview`/`preview::run` require `devtools`)
 
 `preview::run::<CrawlerView>(title, size, habitat, opts)` owns both loops instead of copying `window.rs` and the headless benchmark loop into each example.
 For a crawler scene use `habitat.run(title, [1600, 900], std::env::args().skip(1))` to parse these options plus `--worms 1..=2000` and `--burst <frame>`.

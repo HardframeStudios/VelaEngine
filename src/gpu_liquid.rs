@@ -34,6 +34,8 @@ pub struct LiquidPass {
     pub column: w::TextureView,
     pub moments: Vec<Moments>,
     pub instances: Vec<[[f32; 4]; 4]>,
+    pub last_spacing: f32,
+    pub layers_gen: u64,
 }
 impl LiquidPass {
     pub fn new(
@@ -114,6 +116,8 @@ impl LiquidPass {
             group,
             moments: Vec::with_capacity(capacity as usize),
             instances: Vec::with_capacity(capacity as usize),
+            last_spacing: 0.1,
+            layers_gen: 1,
         })
     }
     pub fn targets(
@@ -173,6 +177,7 @@ impl LiquidPass {
                 &self.splat.uniform,
                 &self.composite,
             );
+            self.layers_gen = self.layers_gen.wrapping_add(1);
         }
     }
     /// Call `liquid.refresh_neighbors()` after editing or compacting parcels.
@@ -211,6 +216,7 @@ impl LiquidPass {
         if spacing == 0. {
             spacing = first.spacing;
         }
+        self.last_spacing = spacing;
         let camera = view.view_matrix();
         let p = view.projection_matrix();
         let light = camera.transform_vector3(self.sun.normalize_or_zero());

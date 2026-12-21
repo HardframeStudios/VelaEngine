@@ -2030,3 +2030,40 @@ fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> R
     );
     Ok(())
 }
+
+#[cfg(all(
+    feature = "devtools",
+    feature = "devtools-capture",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn inspector_occluded_target_seeds_frame_zero_once_without_spinning() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, _queue, _pipelines) = lease.open()?;
+    let mut inspector = vela::devtools::Inspector::new(4);
+    let config = w::SurfaceConfiguration {
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        format: w::TextureFormat::Rgba8UnormSrgb,
+        width: 32,
+        height: 32,
+        present_mode: w::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: w::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    // First call at sequence == 0 returns a one-shot target even before any client watches.
+    assert!(
+        inspector.occluded_target(&device, &config).is_some(),
+        "sequence == 0 should yield one-shot occluded target to seed frame 0"
+    );
+    assert!(inspector.occluded_seeded);
+    // Subsequent call with no watcher/media active returns None (never spins at 60 Hz).
+    assert!(
+        inspector.occluded_target(&device, &config).is_none(),
+        "second occluded_target call without active watcher/media must return None"
+    );
+    Ok(())
+}

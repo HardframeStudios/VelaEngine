@@ -13,6 +13,33 @@ use crate::{
 use glam::{Affine3A, Mat4, Vec3};
 
 impl RenderList {
+    /// Extract a view from a clean [`Scene`] using an explicit camera world transform `world`
+    /// without modifying `camera`'s scene node or bumping `scene.graph.epoch` (ideal for
+    /// bone-mounted PiP rifle scopes and secondary viewpoints).
+    pub fn extract_at(
+        &mut self,
+        scene: &Scene,
+        camera: Object,
+        world: Affine3A,
+        width: u32,
+        height: u32,
+    ) -> Result<(), ViewError> {
+        self.extract_filtered_with_world(scene, camera, world, [width, height], false)
+    }
+
+    /// Extract a view using an explicit camera world transform `world`, optionally filtering to
+    /// shadow casters only (`casters_only == true`).
+    pub fn extract_filtered_at(
+        &mut self,
+        scene: &Scene,
+        camera: Object,
+        world: Affine3A,
+        extent: [u32; 2],
+        casters_only: bool,
+    ) -> Result<(), ViewError> {
+        self.extract_filtered_with_world(scene, camera, world, extent, casters_only)
+    }
+
     /// Place visible whole instances when [`InstancedMesh`] rows are present.
     pub fn place_whole_with_instanced(&mut self, meshes: Option<&Column<Mesh>>, fallback: Object) {
         let base = self.table.base_mesh_rows;

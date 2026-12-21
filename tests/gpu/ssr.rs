@@ -445,3 +445,326 @@ fn low_roughness_mirror_and_blend_puddle_reflect_emissive_via_ssr() -> Result<()
     );
     Ok(())
 }
+
+#[cfg(all(
+    feature = "lighting",
+    feature = "mip-blur",
+    feature = "hdr-water",
+    feature = "gpu-crawlers",
+    feature = "decals",
+    feature = "water",
+    feature = "crawlers",
+    feature = "post"
+))]
+#[test]
+fn hdr_blur_views_water_chunks_decals_and_group0_includes() -> Result<()> {
+    use vela::lighting::{
+        CrawlerChunkMeta, CrawlerHdrConfig, CrawlerHdrPass, DecalInstance, HdrBlurMips,
+        HdrDecalsConfig, HdrDecalsPass, HdrExtraSpot, HdrWaterConfig, HdrWaterPass, HdrWaterWave,
+        LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_HDR, STAGE_HEIGHT_FOG,
+    };
+    use vela::physics::crawlers::{SpinePackParams, WormFrame, pack_chain_spines};
+    use vela::water::Ripples;
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    // 1. Validate custom Group 0 GLSL shader compilation via shader_include_dir() + lit_group0_defines().
+    let custom_glsl = r#"#version 450
+#include "lit_group0.glsl"
+#ifdef STAGE_VERTEX
+void main() {
+    vec2 p = vec2(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.5, 1.0);
+}
+#endif
+#ifdef STAGE_FRAGMENT
+layout(location = 0) out vec4 o_color;
+void main() {
+    vec3 c = lit_apply_fog(frame.radiance.rgb * 0.1, vec3(0.0), 4.0);
+    o_color = vec4(c, 1.0);
+}
+#endif
+"#;
+    let inc_dir = std::path::Path::new(vela::lighting::shader_include_dir());
+    let defines = vela::lighting::lit_group0_defines();
+    let mut pp = vela_shader::preprocess_str_with_includes(custom_glsl, &[inc_dir])?;
+    pp.define_enabled(&defines);
+    let contract = vela::lighting::contracts::lit_group0_contract("custom_group0_test")
+        .vertex_entry("custom_vs")
+        .fragment_entry("custom_fs");
+    let compiled = vela_shader::compile_preprocessed(pp, contract)?;
+    assert!(compiled.wgsl.contains("@vertex") && compiled.wgsl.contains("@fragment"));
+
+    // 2. Setup indoor HDR pipeline with STAGE_HEIGHT_FOG and AfterEffects mip blur.
+    let mut pipe = LightingPipeline::new(
+        &device,
+        &queue,
+        w::TextureFormat::Rgba8UnormSrgb,
+        64,
+        64,
+        64,
+    );
+    pipe.settings.stages = STAGE_HDR | STAGE_CLUSTERED_LIGHTS | STAGE_HEIGHT_FOG;
+    pipe.settings.hdr.enabled = true;
+    pipe.settings.hdr.linear_output = true;
+    pipe.settings.hdr.blur_mips = Some(HdrBlurMips::AfterEffects);
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("lamp")
+        .at(0.0, 2.2, 0.0)
+        .with(PointLight::new(Vec3::ONE, 12.0, 12.0));
+    scene.add("floor").at(0.0, 0.0, 0.0).with(Mesh::new(
+        Geometry::box_geometry(10.0, 0.2, 10.0)?,
+        Material::from(Vec3::splat(0.55)),
+    ));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 2.2, 2.2)
+        .look_at(Vec3::new(0.0, 0.1, 0.0))
+        .with(Camera::perspective(55.0, 0.1, 40.0))
+        .id();
+
+    // 3. Verify HdrDecalsPass projects onto floor with Group 0 lighting, preserves HDR alpha,
+    //    and reuses 2-slot camera cache cleanly on Metal.
+    let mut decals_pass = HdrDecalsPass::new(&device, &pipe.renderer.lit_bgl, 16);
+    let red_decal = DecalInstance::from_surface(
+        Vec3::new(0.0, 0.1, 0.0),
+        Vec3::Y,
+        Vec3::X,
+        Vec3::new(2.0, 2.0, 0.6),
+        [0.95, 0.05, 0.05, 0.92],
+    )
+    .with_material(0.18, 1.4, 0.2, 0.15);
+    decals_pass.prepare(&device, &queue, &[red_decal], HdrDecalsConfig::default());
+
+    // Baseline without decal.
+    pipe.capture_extent(&mut scene, cam, [64, 64])?;
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [64, 64],
+        (|_, _| Ok(()), |_p, _l, _e| {}),
+        |_| {},
+    )?;
+    let base_px: [u8; 8] =
+        support::read_texel(&device, &queue, &pipe.renderer.screen.hdr_texture, [32, 32])?;
+    let base_r = u16::from_le_bytes([base_px[0], base_px[1]]);
+    let base_g = u16::from_le_bytes([base_px[2], base_px[3]]);
+
+    // With red OBB decal + verifying disjoint hdr_blur_view & single-dispatch skip!
+    let mut blur_view_present = false;
+    let mut max_lod = 0.0f32;
+    pipe.capture_extent(&mut scene, cam, [64, 64])?;
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [64, 64],
+        (
+            |_, _| Ok(()),
+            |p, _l, enc| {
+                p.draw_decals_hdr(&mut decals_pass, enc, 1);
+                p.encode_hdr_blur_mips(enc);
+                let v = p.screen_views();
+                blur_view_present = v.hdr_blur_view.is_some();
+                max_lod = v.max_blur_lod();
+            },
+        ),
+        |_| {},
+    )?;
+    assert!(
+        blur_view_present,
+        "hdr_blur_view (mips 1..N) should be present when hdr_mip_count > 1"
+    );
+    assert!(
+        max_lod >= 1.0,
+        "max_blur_lod() should be >= 1.0, got {max_lod}"
+    );
+    assert!(
+        pipe.renderer.vis_resolve.mips_encoded.get(),
+        "mips_encoded should record explicit effects-stage dispatch"
+    );
+
+    let decal_px: [u8; 8] =
+        support::read_texel(&device, &queue, &pipe.renderer.screen.hdr_texture, [32, 32])?;
+    let dec_r = u16::from_le_bytes([decal_px[0], decal_px[1]]);
+    let dec_g = u16::from_le_bytes([decal_px[2], decal_px[3]]);
+    let dec_a = u16::from_le_bytes([decal_px[6], decal_px[7]]);
+    assert!(
+        dec_r > dec_g && dec_g < base_g,
+        "red OBB decal should redden center floor texel: base=({base_r:#x},{base_g:#x}) decal=({dec_r:#x},{dec_g:#x})"
+    );
+    assert_eq!(
+        dec_a, 0x3c00,
+        "ColorWrites::COLOR must preserve hdr_view alpha == 1.0 (0x3c00), got {dec_a:#x}"
+    );
+
+    // 4. Dual-camera extent swap (64x64 <-> 48x48) populates both slots cleanly.
+    pipe.capture_extent(&mut scene, cam, [48, 48])?;
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [48, 48],
+        (
+            |_, _| Ok(()),
+            |p, _l, enc| p.draw_decals_hdr(&mut decals_pass, enc, 1),
+        ),
+        |_| {},
+    )?;
+    assert!(
+        decals_pass.slots[0].is_some() && decals_pass.slots[1].is_some(),
+        "HdrDecalsPass 2-slot cache should hold both camera extents"
+    );
+
+    // 5. HdrWaterPass with sliding Ripples::shift_cells + 4 Gerstner waves + HdrExtraSpot + 2-slot cache.
+    let mut ripples =
+        Ripples::new(32, 32, 0.25, 0.4).ok_or_else(|| anyhow::anyhow!("Ripples::new failed"))?;
+    ripples.origin = vela::glam::Vec2::new(-4.0, -4.0);
+    ripples.splash(vela::glam::Vec2::ZERO, 0.35, 1.0);
+    ripples.step(1.0 / 60.0);
+    ripples.shift_cells(2, -1);
+    assert!((ripples.origin.x - (-3.5)).abs() < 1e-4 && (ripples.origin.y - (-4.25)).abs() < 1e-4);
+
+    let mut heights = vec![0.0f32; ripples.width * ripples.height];
+    assert!(ripples.pack_interior(&mut heights));
+
+    let mut water_pass = HdrWaterPass::new(&device, &pipe.renderer.lit_bgl);
+    water_pass.upload_ripples(
+        &device,
+        &queue,
+        ripples.width as u32,
+        ripples.height as u32,
+        &heights,
+    );
+    let extra_spot = HdrExtraSpot {
+        position: [0.0, 2.2, 2.2],
+        range: 12.0,
+        direction: [0.0, -0.7, -0.7],
+        cos_outer: 0.75,
+        color: [14.0, 12.6, 11.2],
+        cos_inner: 0.92,
+    };
+    let mut water_cfg = HdrWaterConfig {
+        origin: [-3.0, -3.0],
+        size: [6.0, 6.0],
+        water_y: 0.3,
+        ripple_origin: [ripples.origin.x, ripples.origin.y],
+        ripple_spacing: ripples.spacing,
+        ripple_scale: 0.2,
+        wave_count: 1,
+        extra_spot,
+        ..Default::default()
+    };
+    water_cfg.waves[0] = HdrWaterWave {
+        direction: [0.97, 0.24],
+        k: std::f32::consts::TAU / 1.4,
+        amplitude: 0.015,
+        omega: 3.5,
+        phase: 0.0,
+    };
+    for extent in [[64, 64], [48, 48]] {
+        pipe.capture_extent(&mut scene, cam, extent)?;
+        pipe.render_captured_hdr_with_effects(
+            &queue,
+            &mut scene,
+            cam,
+            extent,
+            (
+                |_, _| Ok(()),
+                |p, list, enc| p.draw_water_hdr(&mut water_pass, &queue, enc, list, water_cfg),
+            ),
+            |_| {},
+        )?;
+    }
+    assert!(
+        water_pass.slots[0].is_some() && water_pass.slots[1].is_some(),
+        "HdrWaterPass 2-slot cache should hold both camera extents"
+    );
+
+    // 6. CrawlerHdrPass::with_bead_count + prepare_chunks (torn front/rear halves + wound + extra_spot).
+    const BEADS: u32 = 12;
+    let mut crawler_pass =
+        CrawlerHdrPass::with_bead_count(&device, &pipe.renderer.lit_bgl, 8, BEADS);
+    let pts_a: Vec<vela::glam::Vec3A> = (0..6)
+        .map(|i| vela::glam::Vec3A::new(-0.9 + i as f32 * 0.14, 0.35, 0.0))
+        .collect();
+    let pts_b: Vec<vela::glam::Vec3A> = (0..6)
+        .map(|i| vela::glam::Vec3A::new(0.2 + i as f32 * 0.14, 0.35, 0.0))
+        .collect();
+    let mut spines = vec![[[0.0f32; 4]; 3]; 12];
+    let (mut hf_a, mut hf_b): (Option<WormFrame>, Option<WormFrame>) = (None, None);
+    pack_chain_spines(
+        &pts_a,
+        &pts_a,
+        SpinePackParams {
+            alpha: 1.0,
+            tint: 0.4,
+            frequency: 5.0,
+            fallback_axis: vela::glam::Vec3A::Z,
+        },
+        &mut hf_a,
+        &mut spines[0..6],
+    );
+    pack_chain_spines(
+        &pts_b,
+        &pts_b,
+        SpinePackParams {
+            alpha: 1.0,
+            tint: 0.4,
+            frequency: 5.0,
+            fallback_axis: vela::glam::Vec3A::Z,
+        },
+        &mut hf_b,
+        &mut spines[6..12],
+    );
+    let metas = [
+        CrawlerChunkMeta {
+            bead_offset: 0,
+            bead_count: 6,
+            cap_flags: 2,
+            u_start: 0.0,
+            wound_u: 5.0,
+            wound_severity: 0.9,
+            wetness: 0.85,
+            total_beads: 12.0,
+        },
+        CrawlerChunkMeta {
+            bead_offset: 6,
+            bead_count: 6,
+            cap_flags: 1,
+            u_start: 6.0,
+            wound_u: 6.5,
+            wound_severity: 0.9,
+            wetness: 0.85,
+            total_beads: 12.0,
+        },
+    ];
+    let crawler_cfg = CrawlerHdrConfig {
+        link: 0.14,
+        radius: 0.2,
+        extra_spot,
+        ..Default::default()
+    };
+    crawler_pass.prepare_chunks(&device, &queue, &spines, &metas, crawler_cfg);
+
+    pipe.capture_extent(&mut scene, cam, [64, 64])?;
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [64, 64],
+        (
+            |_, _| Ok(()),
+            |p, _l, enc| p.draw_crawlers_hdr(&crawler_pass, enc, 2),
+        ),
+        |_| {},
+    )?;
+    Ok(())
+}

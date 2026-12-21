@@ -1,6 +1,6 @@
 # Offscreen GPU Capture & `Inspector::readback`
 
-Features: `devtools-capture` (`Inspector::readback` — pooled staging + BGRA unpack, ≤9 Mi px); `gpu` for manual staging.
+Features: `devtools-capture` (`Inspector::readback` — pooled staging + BGRA unpack, ≤36 Mi px); `gpu` for manual staging.
 
 ## Invariants
 

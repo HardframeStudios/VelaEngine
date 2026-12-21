@@ -51,7 +51,9 @@ pub use contract::{
 pub use error::ShaderError;
 #[cfg(feature = "glsl")]
 pub use glsl::{
-    compile_glsl_file, compile_glsl_str, preprocess_file, preprocess_str, shared_include_dir,
+    compile_glsl_file, compile_glsl_str, compile_preprocessed, preprocess_file,
+    preprocess_file_with_includes, preprocess_str, preprocess_str_with_includes,
+    shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
 #[cfg(feature = "wgpu")]

@@ -789,3 +789,72 @@ fn local_shadow_reallocation_priority_and_transform_log_rollover() -> Result<()>
     assert_eq!(ex.local_shadows.last_owners[0].0 as u32, bright.slot);
     Ok(())
 }
+
+#[test]
+fn extract_at_keeps_scene_epoch_and_camera_only_move_keeps_table_refreshed_zero() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(60.0, 0.1, 100.0))
+        .id();
+    let box_a = scene
+        .add("box_a")
+        .at(0.0, 0.0, 0.0)
+        .with(Mesh::new(
+            Geometry::box_geometry(1.0, 1.0, 1.0)?,
+            Material::from(Vec3::ONE),
+        ))
+        .id();
+    scene.update_world();
+
+    let mut view = RenderList::new();
+    view.extract(&scene, cam, 320, 180)?;
+    assert_eq!(view.visible.len(), 1);
+
+    let epoch_before = scene.graph.epoch;
+    let caster_ver_before = view.table.caster_version;
+
+    // Look away using an explicit camera world transform without touching the scene node.
+    let away = glam::Affine3A::from_rotation_translation(
+        Quat::from_rotation_y(std::f32::consts::PI),
+        Vec3::new(0.0, 0.0, 5.0),
+    );
+    view.extract_at(&scene, cam, away, 320, 180)?;
+    assert_eq!(
+        scene.graph.epoch, epoch_before,
+        "extract_at must not bump scene.graph.epoch"
+    );
+    assert_eq!(view.table.caster_version, caster_ver_before);
+    assert_eq!(
+        view.visible.len(),
+        0,
+        "looking away via extract_at should cull box_a"
+    );
+
+    // Look right at box_a via extract_at from an offset pose.
+    let looking = glam::Affine3A::from_translation(Vec3::new(0.5, 0.0, 5.0));
+    view.extract_at(&scene, cam, looking, 320, 180)?;
+    assert_eq!(scene.graph.epoch, epoch_before);
+    assert_eq!(view.visible.len(), 1);
+    assert!((view.eye - Vec3::new(0.5, 0.0, 5.0)).length() < 1e-4);
+
+    // Move mesh -> table.refreshed == 1 and table.dirty == [0].
+    scene.transform_mut(box_a)?.position.x = 0.25;
+    scene.update_world();
+    view.extract(&scene, cam, 320, 180)?;
+    assert_eq!(view.table.refreshed, 1);
+    assert!(!view.table.dirty.is_empty());
+
+    // Subsequent camera-only move -> table.refreshed == 0 so settled shadows are NOT evicted!
+    scene.transform_mut(cam)?.position.x += 0.5;
+    scene.update_world();
+    view.extract(&scene, cam, 320, 180)?;
+    assert_eq!(
+        view.table.refreshed, 0,
+        "camera-only move must report refreshed == 0"
+    );
+    assert!(view.table.incremental_move_sync);
+    Ok(())
+}

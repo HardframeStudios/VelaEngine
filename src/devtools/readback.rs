@@ -21,16 +21,21 @@ impl Inspector {
         device: &w::Device,
         config: &w::SurfaceConfiguration,
     ) -> Option<w::TextureView> {
-        if !self
-            .recorder
-            .hub
-            .media
-            .active
-            .load(std::sync::atomic::Ordering::Acquire)
+        let seed_frame_zero = self.recorder.sequence == 0 && !self.occluded_seeded;
+        if !seed_frame_zero
+            && !self
+                .recorder
+                .hub
+                .media
+                .active
+                .load(std::sync::atomic::Ordering::Acquire)
             && !self.recorder.hub.watch.watched()
         {
             self.fallback = None;
             return None;
+        }
+        if seed_frame_zero {
+            self.occluded_seeded = true;
         }
         let now = Instant::now();
         if let Some((last, view)) = &mut self.fallback {

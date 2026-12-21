@@ -119,4 +119,80 @@ float lit_csm_shadow(vec3 p, vec3 n, float view_depth) {
     return volume_shadow(ci, volume_uvz(frame.cascade_vp[ci], biased),
                          volume_uvz(frame.movable_vp[ci], biased), layers);
 }
+
+// Apply active STAGE_HEIGHT_FOG (matching forward_lit.glsl) or fallback Gaussian distance fog.
+vec3 lit_apply_fog(vec3 hdr, vec3 p, float cam_dist) {
+    if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u) {
+        vec3 ray_dir = (p - frame.eye.xyz) / max(cam_dist, 1.0e-5);
+        float start = fog_u.distance_params.x;
+        float cutoff = fog_u.distance_params.y;
+        uint curve = uint(fog_u.layer0_albedo.w + 0.5);
+        float obs_y = min(frame.eye.y, fog_u.clear_and_observer.w);
+        if (cam_dist > start && (cutoff <= 0.0 || curve == 2u || cam_dist <= cutoff)) {
+            float tau = height_tau(obs_y, ray_dir.y, start, cam_dist);
+            float trans = exp(-tau);
+            if (curve == 1u) {
+                trans = exp(-tau * tau);
+            } else if (curve == 2u) {
+                trans = 1.0 - clamp((cam_dist - start) / max(cutoff - start, 1.0), 0.0, 1.0);
+            }
+            trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
+            float fog_f = 1.0 - trans;
+            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
+            vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
+            return hdr * trans + base * fog_f;
+        }
+        return hdr;
+    }
+    if (frame.environment.x > 0.0) {
+        float fog_t = 1.0 - exp(-frame.environment.x * frame.environment.x * cam_dist * cam_dist);
+        vec3 fog_col = mix(frame.ground.rgb, frame.sky.rgb, 0.35);
+        return mix(hdr, fog_col, clamp(fog_t, 0.0, 1.0));
+    }
+    return hdr;
+}
+
+// Optional extra spotlight evaluation for custom deferred flashlight projectors.
+// pos_inv_range = (pos.xyz, 1.0 / max(range, 1e-4)) [w <= 0 disables]
+// dir_cos_outer = (unit_dir.xyz, cos_outer)
+// col_cos_inner = (radiance.rgb, cos_inner)
+void lit_eval_extra_spot(
+    vec4 pos_inv_range,
+    vec4 dir_cos_outer,
+    vec4 col_cos_inner,
+    vec3 p,
+    vec3 n,
+    vec3 v,
+    float nv,
+    float rough,
+    vec3 f0,
+    BrdfEnergy energy,
+    inout vec3 direct_diff,
+    inout vec3 direct_spec
+) {
+    if (pos_inv_range.w <= 0.0) {
+        return;
+    }
+    vec3 to_l = pos_inv_range.xyz - p;
+    float d2 = dot(to_l, to_l);
+    float d = sqrt(max(d2, 1.0e-8));
+    vec3 l = to_l / d;
+    float u = d * pos_inv_range.w;
+    if (u >= 1.0) {
+        return;
+    }
+    float win = max(1.0 - u * u * u * u, 0.0);
+    float att = (win * win) / (d2 + 0.01);
+    float cd = dot(-l, dir_cos_outer.xyz);
+    float cone = smoothstep(dir_cos_outer.w, max(col_cos_inner.w, dir_cos_outer.w + 1.0e-4), cd);
+    float nl = max(dot(n, l), 0.0);
+    if (nl <= 0.0 || cone <= 0.0) {
+        return;
+    }
+    vec3 rad = col_cos_inner.rgb * (att * cone);
+    BrdfSplit sb = eval_pbr_split(energy, f0, rough, n, v, l);
+    direct_diff += sb.diffuse * rad;
+    direct_spec += sb.specular * rad;
+}
 #endif

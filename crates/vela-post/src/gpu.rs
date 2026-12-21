@@ -72,6 +72,55 @@ impl PostProcessor {
         crate::scaled_extent(display, scale)
     }
 
+    /// Install a precompiled WGSL pre-tonemap hook (entries `fullscreen_vs` + `custom_fs`),
+    /// for example compiled at build time via `vela-shader` from
+    /// [`crate::graph::pre_tonemap_glsl_source`] against [`crate::contracts::pre_tonemap_contract`].
+    /// Works without the runtime `glsl` feature. `None` removes the hook.
+    pub fn set_pre_tonemap_wgsl(
+        &mut self,
+        wgsl: Option<&str>,
+    ) -> Result<&mut Self, vela_shader::ShaderError> {
+        self.pipelines.custom = wgsl
+            .map(|src| self.pipelines.custom_tonemap_wgsl(src))
+            .transpose()?;
+        self.targets = None;
+        self.reset_history();
+        Ok(self)
+    }
+
+    /// Install an already-created [`w::ShaderModule`] (`fullscreen_vs` + `custom_fs`) as the
+    /// pre-tonemap pass without requiring runtime `glsl`. `None` removes the hook.
+    pub fn set_pre_tonemap_module(&mut self, module: Option<&w::ShaderModule>) -> &mut Self {
+        self.pipelines.custom = module.map(|m| self.pipelines.custom_tonemap_module(m));
+        self.targets = None;
+        self.reset_history();
+        self
+    }
+
+    /// Install a precompiled WGSL display-transform hook (entries `fullscreen_vs` + `composite_fs`),
+    /// for example compiled at build time via `vela-shader` from
+    /// [`crate::graph::display_transform_glsl_source`] against
+    /// [`crate::contracts::display_transform_contract`]. Works without the runtime `glsl` feature.
+    /// `None` restores the built-in display transform.
+    pub fn set_display_transform_wgsl(
+        &mut self,
+        wgsl: Option<&str>,
+    ) -> Result<&mut Self, vela_shader::ShaderError> {
+        self.pipelines.display_transform = wgsl
+            .map(|src| self.pipelines.display_transform_wgsl(src))
+            .transpose()?;
+        Ok(self)
+    }
+
+    /// Install an already-created [`w::ShaderModule`] (`fullscreen_vs` + `composite_fs`) as the
+    /// display-transform composite pass without requiring runtime `glsl`. `None` restores the
+    /// built-in display transform.
+    pub fn set_display_transform_module(&mut self, module: Option<&w::ShaderModule>) -> &mut Self {
+        self.pipelines.display_transform =
+            module.map(|m| self.pipelines.display_transform_module(m));
+        self
+    }
+
     /// Install a pre-chain GLSL function body (e.g. `return radiance / (1.0 + radiance);`).
     /// `None` removes it. Compilation failure leaves the active graph untouched.
     #[cfg(feature = "glsl")]

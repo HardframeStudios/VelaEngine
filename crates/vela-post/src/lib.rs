@@ -330,6 +330,10 @@ impl Default for PostSettings {
 
 impl PostSettings {
     /// A neutral passthrough, useful for custom tone mapping or enabling effects one by one.
+    ///
+    /// Note: inherits [`Glass::default()`] (droplets/condensation disabled at `0.0`, with outdoor
+    /// `fog_tint` and `ambient_glint` defaults if later enabled). Zero `glass.fog_tint` and
+    /// `glass.ambient_glint` if activating condensation/droplets in pitch-black interiors.
     pub fn linear() -> Self {
         let mut s = Self::default();
         s.temporal.feedback = 0.;
@@ -341,6 +345,10 @@ impl PostSettings {
         s.color.pbr_neutral = false;
         s
     }
+    /// Bodycam/action-cam optical preset with subtle cool shadow lift (`color.lift = (0.012,
+    /// 0.014, 0.018)`), producing an intentional positive dark floor for daytime/outdoor scenes.
+    /// For pitch-black indoor corridors where unlit darkness must stay exact `[0, 0, 0]`, use
+    /// [`Self::bodycam_dark_interior`].
     pub fn bodycam() -> Self {
         let mut s = Self::default();
         s.temporal.shutter_degrees = 180.;
@@ -358,6 +366,17 @@ impl PostSettings {
         s.color.lift = Vec3::new(0.012, 0.014, 0.018);
         s.color.saturation = 0.9;
         s.color.contrast = 1.06;
+        s
+    }
+    /// Bodycam preset tuned for pitch-black indoor corridors and underground rooms: keeps the
+    /// lens, shutter, saturation, and contrast response of [`Self::bodycam`] while zeroing
+    /// `color.lift`, `glass.fog_tint`, and `glass.ambient_glint` so zero radiance stays exact
+    /// `[0, 0, 0]`.
+    pub fn bodycam_dark_interior() -> Self {
+        let mut s = Self::bodycam();
+        s.color.lift = Vec3::ZERO;
+        s.glass.fog_tint = Vec3::ZERO;
+        s.glass.ambient_glint = 0.;
         s
     }
     pub fn rain() -> Self {

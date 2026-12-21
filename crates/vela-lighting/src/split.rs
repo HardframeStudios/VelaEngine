@@ -32,6 +32,23 @@ impl MipBlur {
     }
 }
 
+/// Scheduling policy for HDR blur-mip pyramid generation (`mip-blur` feature).
+#[cfg(feature = "mip-blur")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HdrBlurMips {
+    /// Disable blur-mip pyramid allocation.
+    Off,
+    /// Automatically build blur mips immediately after the opaque visibility resolve.
+    #[default]
+    AfterOpaque,
+    /// Defer blur-mip generation until after custom `effects` passes (skipped if
+    /// `encode_hdr_blur_mips` was already called manually inside `effects`).
+    AfterEffects,
+    /// Allocate the 5-level HDR pyramid, but build mips only when the caller explicitly
+    /// invokes `encode_hdr_blur_mips`.
+    Manual,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HdrConfig {
     pub enabled: bool,
@@ -52,6 +69,10 @@ pub struct HdrConfig {
     /// so custom linear-HDR effects appear in `ScreenViews::hdr_pyramid_view`.
     #[cfg(feature = "mip-blur")]
     pub hdr_blur_mips_after_effects: bool,
+    /// Explicit blur-mip scheduling override (`None` respects `hdr_blur_mips` /
+    /// `hdr_blur_mips_after_effects` for backward compatibility).
+    #[cfg(feature = "mip-blur")]
+    pub blur_mips: Option<HdrBlurMips>,
     /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
     /// for an external post-processing chain. Overrides `edge_aa`.
     pub linear_output: bool,
@@ -69,6 +90,8 @@ impl Default for HdrConfig {
             hdr_blur_mips: false,
             #[cfg(feature = "mip-blur")]
             hdr_blur_mips_after_effects: false,
+            #[cfg(feature = "mip-blur")]
+            blur_mips: None,
             linear_output: false,
         }
     }

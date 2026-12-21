@@ -26,6 +26,8 @@ pub mod hrtf;
 pub mod occlusion;
 #[cfg(feature = "output")]
 pub mod output;
+#[cfg(feature = "archive-qoa")]
+pub mod qoa;
 pub mod resample;
 #[cfg(feature = "reverb")]
 pub mod reverb;

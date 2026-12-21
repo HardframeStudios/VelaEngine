@@ -26,6 +26,6 @@
 | `Capsule::separation` hits in air | Returns `Some` with `depth < 0` when separated; filter `depth >= 0.` ([physics](physics.md)). |
 | Slow swarm collision / `Liquid` drops pairs | Use `SpatialHash3D` / `PlanePatchCache` (`voxel-cache`) or batch `space.query(union_aabb, ...)` ([physics](physics.md)); `pairs.try_reserve(dropped_pairs)` ([fluids-water](fluids-water.md)). |
 | Mouse look 2× speed | Don't feed `MouseMotion` while forwarding `CursorMoved` to `actions.window_event` ([input](input.md)). |
-| macOS occlusion 100% CPU / MCP timeout | Don't loop `starved()`; use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` runs while `media.active \|\| watch.watched()`) ([desktop](desktop.md), [devtools](devtools.md)). |
+| macOS occlusion 100% CPU / MCP timeout | Don't loop `starved()`; use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` seeds frame 0 once and runs while `media.active \|\| watch.watched()`) ([desktop](desktop.md), [devtools](devtools.md)). |
 | MCP `ECONNREFUSED` / escape-wrapped PNG | Poll `/api/frame` on startup; `POST /api/screenshot` returns raw `image/png` bytes ([devtools](devtools.md)). |
 | HUD gone / UI clicks off / offscreen ≠ live | HUD loads target after post; match `config.format` (BGRA) & logical/physical coords ([hud](hud.md), [editors](editors.md), [coordinates](coordinates.md)). |

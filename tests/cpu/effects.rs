@@ -370,3 +370,139 @@ fn ripples_simd_obstacle_mask_flat_pack_and_bounds() {
     // Out-of-bounds splash returns false
     assert!(!rip.splash(glam::Vec2::new(-1.0, 0.5), 0.2, 1.0));
 }
+
+#[cfg(all(feature = "aetherloom", feature = "particles"))]
+#[test]
+fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
+    use std::time::Instant;
+    use vela::particles::{
+        Pool, Source,
+        aetherloom::{Aetherloom, Collision, Emitter, Fields, SweepContact, Trigger},
+    };
+
+    // 1. Pool::burst_ring overwrites oldest particles in-place without growing capacity.
+    let mut pool = Pool::new(8, 17);
+    assert_eq!(pool.burst_ring(Source::default(), 6), 6);
+    assert_eq!(pool.live.len(), 6);
+    assert_eq!(pool.live[0].id, 0);
+    assert_eq!(pool.burst_ring(Source::default(), 5), 5);
+    assert_eq!(pool.live.len(), 8);
+    assert_eq!(pool.live.capacity(), 8);
+    assert_eq!(pool.live[0].id, 3, "oldest 3 particles should be evicted");
+    assert_eq!(pool.live[7].id, 10);
+
+    // 2. Speed-preserving Duff ONB cone spread + per-particle size & length ranges.
+    let mut cone_pool = Pool::new(256, 42);
+    let src = Source {
+        velocity: Vec3::new(0., 0., 10.),
+        cone_angle: 0.35,
+        size: [0.5, 2.0],
+        length: [0.8, 1.6],
+        ..Default::default()
+    };
+    cone_pool.burst(src, 256);
+    let cos_min = 0.35f32.cos() - 1e-4;
+    for p in &cone_pool.live {
+        assert!(
+            (p.velocity.length() - 10.0).abs() < 1e-4,
+            "cone spread must preserve speed"
+        );
+        assert!(
+            p.velocity.normalize().z >= cos_min,
+            "particle outside cone half-angle"
+        );
+        assert!((0.5..=2.0).contains(&p.size));
+        assert!((0.8..=1.6).contains(&p.length));
+    }
+
+    // 3. Aetherloom 3D swept-segment wall collision (vertical wall at x = 1.0, normal = -X).
+    struct VerticalWall;
+    impl Fields for VerticalWall {
+        fn sweep(&self, from: Vec3, to: Vec3) -> Option<SweepContact> {
+            if from.x <= 1.0 && to.x >= 1.0 && (to.x - from.x).abs() > 1e-6 {
+                let t = (1.0 - from.x) / (to.x - from.x);
+                Some(SweepContact {
+                    position: from.lerp(to, t),
+                    normal: Vec3::NEG_X,
+                    velocity: Vec3::ZERO,
+                })
+            } else {
+                None
+            }
+        }
+    }
+    let mut loom = Aetherloom::new(1, 16);
+    let mut em = Emitter::new(
+        8,
+        9,
+        Source {
+            origin: Vec3::new(0.5, 1.5, 0.0),
+            velocity: Vec3::new(20.0, 0.0, 0.0),
+            lifetime: [2.0, 2.0],
+            ..Default::default()
+        },
+    );
+    em.collision = Collision::Kill;
+    em.ring_overwrite = true;
+    loom.add(em);
+    let src0 = loom.emitters[0].source;
+    loom.emitters[0].burst(src0, 1, &VerticalWall);
+    loom.step(0.05, &VerticalWall);
+    let hit = loom
+        .events
+        .iter()
+        .find(|e| e.trigger == Trigger::Impact)
+        .copied();
+    assert!(hit.is_some(), "expected 3D wall Trigger::Impact event");
+    if let Some(ev) = hit {
+        assert_eq!(ev.normal, Vec3::NEG_X);
+        assert!((ev.particle.position.x - 1.0).abs() < 1e-4);
+    }
+
+    // 4. Direct 16B-aligned NEON/SSE2 SIMD vs scalar parity & benchmark on Pool::integrate.
+    let mut p_simd = Pool::new(4096, 101);
+    p_simd.burst(
+        Source {
+            velocity: Vec3::new(3.0, 5.0, -2.0),
+            spread: Vec3::splat(2.0),
+            lifetime: [10.0, 10.0],
+            ..Default::default()
+        },
+        4096,
+    );
+    let mut p_scal = Pool::new(4096, 101);
+    p_scal.burst(
+        Source {
+            velocity: Vec3::new(3.0, 5.0, -2.0),
+            spread: Vec3::splat(2.0),
+            lifetime: [10.0, 10.0],
+            ..Default::default()
+        },
+        4096,
+    );
+    p_simd.integrate(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
+    p_scal.integrate_scalar(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
+    for (a, b) in p_simd.live.iter().zip(&p_scal.live) {
+        assert!((a.position - b.position).length() < 1e-5);
+        assert!((a.velocity - b.velocity).length() < 1e-5);
+        assert!((a.age - b.age).abs() < 1e-6);
+        assert_eq!(a.lifetime, b.lifetime);
+    }
+    let iters = 500usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        p_scal.integrate_scalar(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
+        std::hint::black_box(&p_scal.live);
+    }
+    let dt_scal = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        p_simd.integrate(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
+        std::hint::black_box(&p_simd.live);
+    }
+    let dt_simd = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!(
+        "Pool::integrate (4096 particles): scalar={dt_scal:.2} us | SIMD={dt_simd:.2} us ({:.2}x)",
+        dt_scal / dt_simd.max(1e-9),
+    );
+}

@@ -1,11 +1,11 @@
 # Audio: `Playback`, `AudioControl`, `Decoder`, `Output` & `AudioScene`
 
-Features: `audio` (`Clip`,`Mixer`,`Voice`), `audio-voices` (`Playback`,`AudioControl`,`AudioRenderer`,`AudioCommand`,`VoiceBudget`), `audio-output` (`Output`), `audio-spatial`, `audio-scene`, `audio-occlusion`, `audio-hrtf`, `audio-reverb`, `audio-room`, `audio-asset` (`.vaud`), `audio-stream`, `audio-{wav,flac,opus,vorbis}`.
+Features: `audio` (`Clip`,`Mixer`,`Voice`), `audio-voices` (`Playback`,`AudioControl`,`AudioRenderer`,`AudioCommand`,`VoiceBudget`), `audio-output` (`Output`), `audio-spatial`, `audio-scene`, `audio-occlusion`, `audio-hrtf`, `audio-reverb`, `audio-room`, `audio-asset` (`.vaud` v1/v2 `F32`/`I16` SIMD decode), `audio-qoa` (zero-dep 3.2-bit QOA codec in `.vaud` v2), `audio-stream`, `audio-{wav,flac,opus,vorbis}`.
 
 ## Invariants
 
 - **`AudioControl` has ONLY 4 methods (`play`, `send`, `contains`, `collect`):** live stop/gain/pitch/bus edits go through **`control.send(AudioCommand::...)`**!
-- **File vs in-memory decode:** `Decoder::open(path)` decodes WAV/FLAC/Opus/Vorbis from disk. `Decoder::new` expects `Box<dyn symphonia::core::io::MediaSource>` (`symphonia` is NOT re-exported) → for embedded/in-memory bytes, bake `.vaud` and load **`Clip::from_archive(&bytes)?`** (`audio-asset`).
+- **File vs in-memory decode:** `Decoder::open(path)` decodes WAV/FLAC/Opus/Vorbis from disk. `Decoder::new` expects `Box<dyn symphonia::core::io::MediaSource>` (`symphonia` is NOT re-exported) → for embedded/in-memory bytes (and to drop all 5 `symphonia` crates!), bake **VAUD v2** (`i16` = 4× smaller, `qoa` = ~20× smaller vs v1 f32 stereo) with `vela-bake --features audio` (`--audio-codec v1|f32|i16|qoa --audio-channels auto|mono|stereo`, supports directory batch mode) and load transparently with **`Clip::from_archive(&bytes)?`** (`audio-asset`, plus `audio-qoa` for QOA; NEON/SSE2 SIMD expansion; write with `Clip::write_v2(&mut out, VaudOptions { encoding, channels })`).
 - **Keep `cpal::Stream` alive on owner thread** (dropping stops playback); `Output::play` callback is `FnMut(&mut [Frame]) + Send + 'static` (no locks/alloc/I/O).
 - **Slots & queues:** `AudioError::{InvalidClip, InvalidPlayback, NoSlots, QueueFull, Disconnected}` (`play` rejects non-finite gain or non-finite/`<= 0` pitch before reserving a slot; `gain == 0` is valid for silent/faded-in voices). Renderer must keep running to reclaim finished slots (`collect()`). On `QueueFull`, retry next frame. `renderer.voice(handle)` is `None` until `render` processes `Play`.
 

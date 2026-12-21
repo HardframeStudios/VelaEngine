@@ -1,15 +1,35 @@
-//! `LightingPipeline`-integrated indoor/outdoor linear HDR water pass (`feature = "hdr-water"`).
+//! Reusable linear-HDR indoor/outdoor water pass integrated with [`crate::LitRenderer`].
 //!
-//! Snapshots `ScreenTargets::hdr_texture`, reads reverse-Z `ScreenTargets::depth_view`,
-//! evaluates configurable Beer-Lambert depth absorption/scatter, depth-safe screen-space
-//! refraction, screen-space reflections, optional `R32Float` ripple heightfields, and
-//! full clustered Point/Spot/`RectAreaLight` + local shadow lighting via Group 0 (`lit_bg`).
+//! Snapshots `ScreenTargets::hdr_texture` (using a 2-slot dual-camera ring so bodycam + PiP
+//! cameras never reallocate or rebuild bind groups per frame), reads reverse-Z `depth_view`,
+//! evaluates sliding bilinear `Ripples` patches with edge fade, up to 4 finite-depth Gerstner
+//! waves with far-field TAA distance fade, Beer-Lambert absorption/scatter, shoreline meniscus,
+//! depth-safe refraction, configurable SSR, off-screen ceiling-bounce fallback, optional extra
+//! spotlight, `STAGE_HEIGHT_FOG`, and full Group 0 clustered/area/local lights.
 
-use crate::gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets};
+use crate::{
+    HdrExtraSpot,
+    gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets},
+};
 use bytemuck::{Pod, Zeroable};
 use wgpu as w;
 
 pub const WATER_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/water_hdr.wgsl"));
+
+/// One finite-depth / Gerstner surface wave matching `vela_water::Wave`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HdrWaterWave {
+    /// Horizontal wave propagation unit direction `[dx, dz]`.
+    pub direction: [f32; 2],
+    /// Wavenumber `2*pi / wavelength`.
+    pub k: f32,
+    /// Vertical wave amplitude in meters.
+    pub amplitude: f32,
+    /// Angular frequency `omega` in rad/s.
+    pub omega: f32,
+    /// Initial phase offset in radians.
+    pub phase: f32,
+}
 
 /// Tunable parameters for [`HdrWaterPass`]. Defaults suit a dimly lit indoor flooded basement
 /// without glowing sky/cyan rim artifacts when scene lighting is off.
@@ -21,12 +41,20 @@ pub struct HdrWaterConfig {
     pub size: [f32; 2],
     /// World-space surface elevation (`Y`).
     pub water_y: f32,
-    /// Animation time in seconds for subtle capillary micro-waves.
+    /// Animation time in seconds for waves and capillary micro-ripples.
     pub time: f32,
-    /// Capillary micro-wave amplitude (0 disables analytic waves).
+    /// Capillary micro-wave amplitude when `wave_count == 0` (`0` disables fallback waves).
     pub wave_amp: f32,
-    /// Capillary micro-wave spatial frequency.
+    /// Capillary micro-wave spatial frequency when `wave_count == 0`.
     pub wave_freq: f32,
+    /// Optional finite-depth / Gerstner wave stack (`0..=4` active via `wave_count`).
+    pub waves: [HdrWaterWave; 4],
+    /// Number of active entries in [`Self::waves`] (`0` uses fallback capillary waves).
+    pub wave_count: u32,
+    /// Camera distance where analytic wave normals begin fading out against far-field TAA shimmer.
+    pub wave_fade_start: f32,
+    /// Camera distance where analytic wave normals reach zero (`<= wave_fade_start` disables fade).
+    pub wave_fade_end: f32,
     /// Beer-Lambert extinction coefficients `(sigma_r, sigma_g, sigma_b)` per meter.
     pub absorption: [f32; 3],
     /// Water surface roughness (`0.0..1.0`).
@@ -43,6 +71,24 @@ pub struct HdrWaterConfig {
     pub ssr_thickness: f32,
     /// Maximum DDA steps for SSR (`1..=64`).
     pub ssr_steps: u32,
+    /// Viewport edge fade width for SSR hits (`0.06` default).
+    pub ssr_edge_fade: f32,
+    /// Normalized ray-distance fraction where SSR begins fading (`0.65` default).
+    pub ssr_dist_fade_start: f32,
+    /// Maximum surface roughness before SSR fades completely to zero (`0.85` default).
+    pub ssr_max_roughness: f32,
+    /// Off-screen / ceiling-bounce ambient reflection radiance fallback (default `[0; 3]`).
+    pub ambient_reflect_rgb: [f32; 3],
+    /// Shoreline depth fade distance in meters (`0` disables shoreline softening/meniscus).
+    pub shore_fade_m: f32,
+    /// Shoreline meniscus darkening factor when `shore_fade_m > 0` (`0.0..=1.0`).
+    pub shore_meniscus_darken: f32,
+    /// World-space `[origin_x, origin_z]` of a sliding `Ripples` patch (`ripple_spacing > 0`).
+    pub ripple_origin: [f32; 2],
+    /// Cell spacing in meters of the sliding `Ripples` patch (`<= 0.0` maps ripples across the full quad).
+    pub ripple_spacing: f32,
+    /// Edge fade width in cells around the sliding `Ripples` patch border.
+    pub ripple_edge_fade_cells: f32,
     /// Multiplier applied to uploaded `R32Float` ripple heights.
     pub ripple_scale: f32,
     /// Normal slope strength for `R32Float` ripples.
@@ -51,6 +97,8 @@ pub struct HdrWaterConfig {
     pub ior: f32,
     /// Specular reflectance multiplier.
     pub specular_boost: f32,
+    /// Optional extra spotlight for custom deferred flashlight projectors.
+    pub extra_spot: HdrExtraSpot,
     /// Camera depth parameters `[near, far, is_ortho_flag]` for SSR & depth linearization.
     pub near_far_ortho: [f32; 3],
 }
@@ -64,6 +112,10 @@ impl Default for HdrWaterConfig {
             time: 0.,
             wave_amp: 0.008,
             wave_freq: 2.6,
+            waves: [HdrWaterWave::default(); 4],
+            wave_count: 0,
+            wave_fade_start: 25.,
+            wave_fade_end: 90.,
             absorption: [0.42, 0.28, 0.22],
             roughness: 0.04,
             scatter: [0.05, 0.07, 0.06],
@@ -72,10 +124,20 @@ impl Default for HdrWaterConfig {
             ssr_distance: 24.,
             ssr_thickness: 0.25,
             ssr_steps: 24,
+            ssr_edge_fade: 0.06,
+            ssr_dist_fade_start: 0.65,
+            ssr_max_roughness: 0.85,
+            ambient_reflect_rgb: [0., 0., 0.],
+            shore_fade_m: 0.,
+            shore_meniscus_darken: 0.15,
+            ripple_origin: [0., 0.],
+            ripple_spacing: 0.,
+            ripple_edge_fade_cells: 4.,
             ripple_scale: 1.,
             ripple_normal_strength: 1.6,
             ior: 1.333,
             specular_boost: 1.,
+            extra_spot: HdrExtraSpot::default(),
             near_far_ortho: [0.05, 100., 0.],
         }
     }
@@ -91,9 +153,28 @@ pub struct WaterHdrUniform {
     pub reflection: [f32; 4],
     pub ripple_params: [f32; 4],
     pub depth_params: [f32; 4],
+    pub ripple_rect: [f32; 4],
+    pub optical_knobs: [f32; 4],
+    pub ambient_ssr: [f32; 4],
+    pub wave_meta: [f32; 4],
+    pub waves_a: [[f32; 4]; 4],
+    pub waves_b: [[f32; 4]; 4],
+    pub extra_spot_pos: [f32; 4],
+    pub extra_spot_dir: [f32; 4],
+    pub extra_spot_col: [f32; 4],
 }
 
-const _: () = assert!(size_of::<WaterHdrUniform>() == 112);
+const _: () = assert!(size_of::<WaterHdrUniform>() == 352);
+
+/// Cached per-camera snapshot texture & bind group slot (2-slot ring prevents dual-camera thrashing).
+pub struct WaterCameraSlot {
+    pub width: u32,
+    pub height: u32,
+    pub key: (u64, u64, u64),
+    pub hdr_copy: w::Texture,
+    pub hdr_copy_view: w::TextureView,
+    pub bg: w::BindGroup,
+}
 
 /// Reusable linear-HDR indoor/outdoor water pass for `LightingPipeline` `effects` hooks.
 pub struct HdrWaterPass {
@@ -101,14 +182,12 @@ pub struct HdrWaterPass {
     pub pipeline: w::RenderPipeline,
     pub uniform: w::Buffer,
     pub sampler: w::Sampler,
-    pub hdr_copy: w::Texture,
-    pub hdr_copy_view: w::TextureView,
     pub ripples_tex: w::Texture,
     pub ripples_view: w::TextureView,
     pub has_ripples: bool,
     pub ripples_gen: u64,
-    pub cached_bg: Option<w::BindGroup>,
-    pub cached_key: (u64, u64, u64),
+    pub slots: [Option<WaterCameraSlot>; 2],
+    pub next_slot: usize,
 }
 
 impl HdrWaterPass {
@@ -164,16 +243,19 @@ impl HdrWaterPass {
                 },
             ],
         });
-        let module = vela_shader::create_checked_shader_module(
-            device,
-            Some("vela-lighting water_hdr"),
-            WATER_HDR_SHADER,
-        );
         let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting water_hdr layout"),
             bind_group_layouts: &[Some(lit_bgl), Some(&bgl)],
             immediate_size: 0,
         });
+        // SAFETY: build-time validated GLSL 450 against `water_hdr_contract`.
+        let module = unsafe {
+            crate::gpu_layouts::create_trusted_shader_module(
+                device,
+                Some("vela-lighting water_hdr"),
+                WATER_HDR_SHADER,
+            )
+        };
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("vela-lighting water_hdr pipeline"),
             layout: Some(&layout),
@@ -181,7 +263,7 @@ impl HdrWaterPass {
                 module: &module,
                 entry_point: Some("water_hdr_vs"),
                 buffers: &[],
-                compilation_options: Default::default(),
+                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             },
             fragment: Some(w::FragmentState {
                 module: &module,
@@ -191,24 +273,24 @@ impl HdrWaterPass {
                     blend: None,
                     write_mask: w::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             }),
             primitive: w::PrimitiveState {
+                topology: w::PrimitiveTopology::TriangleList,
                 cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(w::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::Greater),
+                depth_compare: Some(w::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: w::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: vela_shader::pipeline_cache!(device),
         });
-
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting water_hdr uniform"),
             size: size_of::<WaterHdrUniform>() as u64,
@@ -219,37 +301,33 @@ impl HdrWaterPass {
             label: Some("vela-lighting water_hdr sampler"),
             mag_filter: w::FilterMode::Linear,
             min_filter: w::FilterMode::Linear,
+            mipmap_filter: w::MipmapFilterMode::Nearest,
             address_mode_u: w::AddressMode::ClampToEdge,
             address_mode_v: w::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let hdr_copy = Self::create_hdr_copy(device, 1, 1);
-        let hdr_copy_view = hdr_copy.create_view(&Default::default());
         let ripples_tex = Self::create_ripples_tex(device, 1, 1);
         let ripples_view = ripples_tex.create_view(&Default::default());
-
         Self {
             bgl,
             pipeline,
             uniform,
             sampler,
-            hdr_copy,
-            hdr_copy_view,
             ripples_tex,
             ripples_view,
             has_ripples: false,
             ripples_gen: 1,
-            cached_bg: None,
-            cached_key: (0, 0, 0),
+            slots: [None, None],
+            next_slot: 0,
         }
     }
 
-    pub fn create_hdr_copy(device: &w::Device, width: u32, height: u32) -> w::Texture {
+    pub fn create_hdr_copy(device: &w::Device, w: u32, h: u32) -> w::Texture {
         device.create_texture(&w::TextureDescriptor {
             label: Some("vela-lighting water_hdr snapshot"),
             size: w::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width: w.max(1),
+                height: h.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -261,12 +339,12 @@ impl HdrWaterPass {
         })
     }
 
-    pub fn create_ripples_tex(device: &w::Device, width: u32, height: u32) -> w::Texture {
+    pub fn create_ripples_tex(device: &w::Device, w: u32, h: u32) -> w::Texture {
         device.create_texture(&w::TextureDescriptor {
             label: Some("vela-lighting water_hdr ripples"),
             size: w::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width: w.max(1),
+                height: h.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -278,8 +356,16 @@ impl HdrWaterPass {
         })
     }
 
-    /// Upload a packed flat `width * height` `f32` ripple elevation slice (e.g. from
-    /// `vela::water::Ripples::pack_interior`) into the `R32Float` ripples texture.
+    /// Share an external `R32Float` ripple heightfield texture view (e.g. uploaded once on a primary
+    /// `HdrWaterPass` and shared into a secondary camera pass without duplicate uploads).
+    pub fn set_shared_ripples(&mut self, view: w::TextureView, generation: u64) {
+        self.ripples_view = view;
+        self.has_ripples = true;
+        self.ripples_gen = generation;
+    }
+
+    /// Upload a contiguous row-major `width * height` `f32` ripple elevation field
+    /// (for example produced by `vela_water::Ripples::pack_interior`).
     pub fn upload_ripples(
         &mut self,
         device: &w::Device,
@@ -287,20 +373,24 @@ impl HdrWaterPass {
         width: u32,
         height: u32,
         heights: &[f32],
-    ) -> bool {
-        let expected = (width as usize).saturating_mul(height as usize);
-        if width == 0 || height == 0 || heights.len() < expected {
-            return false;
+    ) {
+        let total = width as usize * height as usize;
+        if width == 0 || height == 0 || heights.len() < total {
+            return;
         }
         if self.ripples_tex.width() != width || self.ripples_tex.height() != height {
             self.ripples_tex = Self::create_ripples_tex(device, width, height);
             self.ripples_view = self.ripples_tex.create_view(&Default::default());
             self.ripples_gen = self.ripples_gen.wrapping_add(1);
-            self.cached_bg = None;
         }
         queue.write_texture(
-            self.ripples_tex.as_image_copy(),
-            bytemuck::cast_slice(&heights[..expected]),
+            w::TexelCopyTextureInfo {
+                texture: &self.ripples_tex,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&heights[..total]),
             w::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
@@ -313,10 +403,49 @@ impl HdrWaterPass {
             },
         );
         self.has_ripples = true;
-        true
     }
 
-    /// Snapshot `screen.hdr_texture` and draw the linear-HDR indoor/outdoor water plane.
+    pub fn clear_ripples(&mut self) {
+        self.has_ripples = false;
+    }
+
+    pub fn build_bind_group(
+        &self,
+        device: &w::Device,
+        hdr_copy_view: &w::TextureView,
+        depth_view: &w::TextureView,
+    ) -> w::BindGroup {
+        device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("vela-lighting water_hdr bg"),
+            layout: &self.bgl,
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::TextureView(hdr_copy_view),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: w::BindingResource::TextureView(depth_view),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: w::BindingResource::TextureView(&self.ripples_view),
+                },
+                w::BindGroupEntry {
+                    binding: 4,
+                    resource: w::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Snapshot `screen.hdr_texture` into a cached per-camera slot and draw the water surface.
+    /// Uses a 2-slot cache so rendering both a main camera and a PiP scope camera in the same
+    /// frame performs zero texture reallocations and zero bind-group rebuilds.
     pub fn encode(
         &mut self,
         device: &w::Device,
@@ -326,26 +455,62 @@ impl HdrWaterPass {
         screen: &ScreenTargets,
         config: HdrWaterConfig,
     ) {
-        let camera_depth = config.near_far_ortho;
-        let w_hdr = screen.hdr_texture.width();
-        let h_hdr = screen.hdr_texture.height();
-        if w_hdr != screen.width || h_hdr != screen.height {
+        let w = screen.hdr_texture.width().max(1);
+        let h = screen.hdr_texture.height().max(1);
+        let key = (screen.generation, screen.hdr_generation, self.ripples_gen);
+
+        let slot_idx = if let Some(idx) = self.slots.iter().position(|s| {
+            s.as_ref()
+                .is_some_and(|slot| slot.key == key && slot.width == w && slot.height == h)
+        }) {
+            idx
+        } else if let Some(idx) = self.slots.iter().position(|s| {
+            s.as_ref()
+                .is_some_and(|slot| slot.width == w && slot.height == h)
+        }) {
+            if let Some(mut slot) = self.slots[idx].take() {
+                slot.bg = self.build_bind_group(device, &slot.hdr_copy_view, &screen.depth_view);
+                slot.key = key;
+                self.slots[idx] = Some(slot);
+            }
+            idx
+        } else {
+            let idx = self
+                .slots
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    let cur = self.next_slot;
+                    self.next_slot = (self.next_slot + 1) & 1;
+                    cur
+                });
+            let hdr_copy = Self::create_hdr_copy(device, w, h);
+            let hdr_copy_view = hdr_copy.create_view(&Default::default());
+            let bg = self.build_bind_group(device, &hdr_copy_view, &screen.depth_view);
+            self.slots[idx] = Some(WaterCameraSlot {
+                width: w,
+                height: h,
+                key,
+                hdr_copy,
+                hdr_copy_view,
+                bg,
+            });
+            idx
+        };
+
+        let Some(slot) = self.slots[slot_idx].as_ref() else {
             return;
+        };
+
+        let mut waves_a = [[0.0f32; 4]; 4];
+        let mut waves_b = [[0.0f32; 4]; 4];
+        let wcount = config.wave_count.min(4) as usize;
+        for i in 0..wcount {
+            let wave = config.waves[i];
+            waves_a[i] = [wave.direction[0], wave.direction[1], wave.k, wave.amplitude];
+            waves_b[i] = [wave.omega, wave.phase, 0.0, 0.0];
         }
-        if self.hdr_copy.width() != w_hdr || self.hdr_copy.height() != h_hdr {
-            self.hdr_copy = Self::create_hdr_copy(device, w_hdr, h_hdr);
-            self.hdr_copy_view = self.hdr_copy.create_view(&Default::default());
-            self.cached_bg = None;
-        }
-        encoder.copy_texture_to_texture(
-            screen.hdr_texture.as_image_copy(),
-            self.hdr_copy.as_image_copy(),
-            w::Extent3d {
-                width: w_hdr,
-                height: h_hdr,
-                depth_or_array_layers: 1,
-            },
-        );
+        let [spot_pos, spot_dir, spot_col] = config.extra_spot.pack();
         let u = WaterHdrUniform {
             origin_size: [
                 config.origin[0],
@@ -380,53 +545,69 @@ impl HdrWaterPass {
             ripple_params: [
                 config.ripple_scale,
                 config.ripple_normal_strength,
-                if self.has_ripples { 1.0 } else { 0.0 },
+                if self.has_ripples { 1. } else { 0. },
                 config.ior,
             ],
             depth_params: [
-                camera_depth[0].max(1e-4),
-                camera_depth[1].max(camera_depth[0] + 1e-3),
-                camera_depth[2],
+                config.near_far_ortho[0],
+                config.near_far_ortho[1],
+                config.near_far_ortho[2],
                 config.specular_boost,
             ],
+            ripple_rect: [
+                config.ripple_origin[0],
+                config.ripple_origin[1],
+                config.ripple_spacing,
+                config.ripple_edge_fade_cells,
+            ],
+            optical_knobs: [
+                config.shore_fade_m,
+                config.shore_meniscus_darken,
+                config.ssr_edge_fade,
+                config.ssr_dist_fade_start,
+            ],
+            ambient_ssr: [
+                config.ambient_reflect_rgb[0],
+                config.ambient_reflect_rgb[1],
+                config.ambient_reflect_rgb[2],
+                config.ssr_max_roughness,
+            ],
+            wave_meta: [
+                wcount as f32,
+                config.wave_fade_start,
+                config.wave_fade_end,
+                0.0,
+            ],
+            waves_a,
+            waves_b,
+            extra_spot_pos: spot_pos,
+            extra_spot_dir: spot_dir,
+            extra_spot_col: spot_col,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
 
-        let key = (screen.generation, screen.hdr_generation, self.ripples_gen);
-        if self.cached_bg.is_none() || self.cached_key != key {
-            self.cached_bg = Some(device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("vela-lighting water_hdr bg"),
-                layout: &self.bgl,
-                entries: &[
-                    w::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform.as_entire_binding(),
-                    },
-                    w::BindGroupEntry {
-                        binding: 1,
-                        resource: w::BindingResource::TextureView(&self.hdr_copy_view),
-                    },
-                    w::BindGroupEntry {
-                        binding: 2,
-                        resource: w::BindingResource::TextureView(&screen.depth_view),
-                    },
-                    w::BindGroupEntry {
-                        binding: 3,
-                        resource: w::BindingResource::TextureView(&self.ripples_view),
-                    },
-                    w::BindGroupEntry {
-                        binding: 4,
-                        resource: w::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            }));
-            self.cached_key = key;
-        }
-        let Some(bg) = &self.cached_bg else {
-            return;
-        };
+        encoder.copy_texture_to_texture(
+            w::TexelCopyTextureInfo {
+                texture: &screen.hdr_texture,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            w::TexelCopyTextureInfo {
+                texture: &slot.hdr_copy,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            w::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("vela-lighting water hdr"),
+            label: Some("vela-lighting water_hdr"),
             color_attachments: &[Some(w::RenderPassColorAttachment {
                 view: &screen.hdr_view,
                 depth_slice: None,
@@ -445,7 +626,7 @@ impl HdrWaterPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, lit_bg, &[]);
-        pass.set_bind_group(1, bg, &[]);
+        pass.set_bind_group(1, &slot.bg, &[]);
         pass.draw(0..6, 0..1);
     }
 }

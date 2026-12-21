@@ -10,7 +10,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/HardframeStudios/VelaEngine"
@@ -54,6 +53,7 @@ audio-opus = ["audio-stream", "vela-audio/opus"]
 audio-flac = ["audio-stream", "vela-audio/flac"]
 audio-wav = ["audio-stream", "vela-audio/wav"]
 audio-asset = ["audio", "vela-audio/archive"]
+audio-qoa = ["audio-asset", "vela-audio/archive-qoa"]
 example-sound = ["audio-voices", "audio-output"]
 audio-demo = ["devtools", "softbuffer", "ui", "input", "audio-room", "audio-output", "audio-hrtf", "audio-stream", "audio-scene", "audio-reverb"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
@@ -65,6 +65,7 @@ particle-sprites = ["particles", "gpu"]
 fluid = ["dep:vela-fluid", "vela-fluid/simd"]
 liquid = ["fluid", "vela-fluid/liquid"]
 gpu-liquid = ["liquid", "gpu"]
+hdr-liquid = ["gpu-liquid", "hdr", "vela-lighting/hdr-liquid"]
 liquid-surface = ["liquid", "vela-fluid/surface"]
 water = ["dep:vela-water", "vela-water/simd"]
 ripples = ["water", "vela-water/ripples"]
@@ -84,11 +85,12 @@ collision = ["dep:vela-physics", "vela-animation?/collision"]
 spatial = ["collision", "vela-physics/spatial", "vela-physics/simd"]
 crawlers = ["spatial", "vela-physics/crawlers"]
 gpu-crawlers = ["crawlers", "hdr", "gpu", "vela-lighting/crawlers"]
-preview = ["devtools", "dep:anyhow", "dep:pollster"]
-crawler-view = ["crawlers", "preview"]
+preview = ["desktop", "dep:anyhow"]
+crawler-view = ["crawlers", "devtools", "preview"]
 character = ["spatial", "vela-physics/character"]
 dynamics = ["spatial", "vela-physics/dynamics"]
 voxel-cache = ["spatial", "vela-physics/voxel-cache"]
+physics-serde = ["collision", "vela-physics/serde"]
 input = []
 gamepad = ["input", "dep:gilrs"]
 events = []
@@ -185,8 +187,10 @@ clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 area-lights = ["clustered-lights", "vela-lighting/area-lights"]
 local-shadows = ["gpu", "clustered-lights", "csm", "vela-lighting/local-shadows"]
 spot-cookies = ["clustered-lights", "vela-lighting/spot-cookies"]
-volumetric-fog = ["hdr", "vela-lighting/volumetric-fog"]
-aerial-perspective = ["hdr", "vela-lighting/aerial-perspective"]
+height-fog = ["hdr", "vela-lighting/height-fog"]
+volumetric-fog = ["height-fog", "vela-lighting/volumetric-fog"]
+aerial-perspective = ["height-fog", "vela-lighting/aerial-perspective"]
+decals = ["hdr", "gpu", "vela-lighting/decals"]
 mip-blur = ["hdr", "vela-lighting/mip-blur"]
 sunset-clouds = ["hdr", "vela-lighting/sunset-clouds"]
 mesh-fade = []
@@ -232,7 +236,6 @@ naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "w
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 anyhow = { version = "1", optional = true }
-pollster = { version = "0.4", optional = true }
 winit = { version = "0.30.13", optional = true }
 gilrs = { version = "0.11.2", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }

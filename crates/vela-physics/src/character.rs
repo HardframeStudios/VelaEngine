@@ -31,6 +31,8 @@ impl ClimbOutcome {
 
 /// Tunable edge-case parameters for [`Character::try_climb`].
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct ClimbConfig {
     /// Contacts with `|normal.y| < grazing_normal_y` and penetration within skin
     /// tolerance are ignored on vertical climb sweeps (`+up` / `-up`) and ground-snap.
@@ -76,6 +78,16 @@ pub struct Character {
     pub climb: ClimbConfig,
     /// Outcome of the most recent stair/curb climb attempt, for debugging.
     pub last_climb: Option<ClimbOutcome>,
+    /// Downward impact speed (`>= 0`, world units/s) on the tick the character touched down
+    /// (`0.0` when already grounded or still airborne). Cleared at the start of every [`Self::step`].
+    pub last_landing_speed: f32,
+}
+
+/// Displacement and touchdown impact speed returned by [`Character::step_with_outcome`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepOutcome {
+    pub motion: Vec3,
+    pub landed_speed: f32,
 }
 impl Character {
     pub fn new(body: Capsule) -> Self {
@@ -92,6 +104,7 @@ impl Character {
             skin: 0.001,
             climb: ClimbConfig::default(),
             last_climb: None,
+            last_landing_speed: 0.,
         }
     }
     pub fn feet(&self) -> Vec3 {
@@ -140,8 +153,19 @@ impl Character {
             if hit.contact.normal.y.abs() < grazing && hit.contact.depth <= skin_limit {
                 return;
             }
+            let sign = delta.y.signum();
             if best.is_none_or(|(old_id, old): (u32, crate::SweepHit)| {
-                (hit.fraction, -hit.contact.depth, id) < (old.fraction, -old.contact.depth, old_id)
+                (
+                    hit.fraction,
+                    hit.contact.normal.y * sign,
+                    -hit.contact.depth,
+                    id,
+                ) < (
+                    old.fraction,
+                    old.contact.normal.y * sign,
+                    -old.contact.depth,
+                    old_id,
+                )
             }) {
                 best = Some((id, hit));
             }
@@ -236,6 +260,9 @@ impl Character {
                     break;
                 }
                 Some((_, hit)) => {
+                    if hit.contact.depth > self.skin * 2. + tol {
+                        break;
+                    }
                     let step = remaining * hit.fraction;
                     body.center += step;
                     moved += step;
@@ -243,8 +270,9 @@ impl Character {
                     let Some(wn_dir) = wn.try_normalize() else {
                         break;
                     };
-                    if self.skin > 0. {
-                        let clear_vec = wn_dir * self.skin;
+                    let clear_dist = hit.contact.depth.max(0.) + self.skin.max(0.);
+                    if clear_dist > 0. {
+                        let clear_vec = wn_dir * clear_dist;
                         let clear_frac = world
                             .sweep_capsule(body, clear_vec, self.filter)
                             .map_or(1., |(_, h)| h.fraction);
@@ -362,7 +390,32 @@ impl Character {
             collider_id: land_id,
         }
     }
+    /// Trigger an immediate upward launch even while ungrounded (e.g. coyote-time jumps).
+    /// Clears `self.ground` and sets `self.vertical_speed = self.jump_speed`.
+    #[inline]
+    pub fn jump_ungrounded(&mut self) {
+        self.vertical_speed = self.jump_speed;
+        self.ground = None;
+    }
+
+    /// As [`Self::step`], returning both net displacement and touchdown impact speed.
+    #[inline]
+    pub fn step_with_outcome(
+        &mut self,
+        world: &SpatialWorld,
+        motion: Vec3,
+        jump: bool,
+        dt: f32,
+    ) -> StepOutcome {
+        let motion = self.step(world, motion, jump, dt);
+        StepOutcome {
+            motion,
+            landed_speed: self.last_landing_speed,
+        }
+    }
+
     pub fn step(&mut self, world: &SpatialWorld, motion: Vec3, jump: bool, dt: f32) -> Vec3 {
+        self.last_landing_speed = 0.;
         if !dt.is_finite()
             || dt <= 0.
             || !motion.is_finite()
@@ -429,6 +482,9 @@ impl Character {
                     }
                 } else {
                     // A landing can precede a wall hit in the same sweep loop.
+                    if previous.is_none() && self.vertical_speed < 0. {
+                        self.last_landing_speed = self.last_landing_speed.max(-self.vertical_speed);
+                    }
                     slope = Some(n);
                     self.vertical_speed = 0.;
                     self.clear_contact(world, n * self.skin);
@@ -535,14 +591,21 @@ impl Character {
                 } else if shift > self.body.sweep_tolerance() || hit.contact.depth > 0. {
                     self.clear_contact(world, Vec3::Y * shift);
                 }
+                if previous.is_none() && self.vertical_speed < 0. {
+                    self.last_landing_speed = self.last_landing_speed.max(-self.vertical_speed);
+                }
                 self.ground = Some(n);
                 self.vertical_speed = 0.;
             }
+        }
+        if self.ground.is_none() {
+            self.last_landing_speed = 0.;
         }
         if !(self.body.center - start).is_finite() {
             self.body.center = start;
             self.vertical_speed = 0.;
             self.ground = previous;
+            self.last_landing_speed = 0.;
         }
         self.body.center - start
     }

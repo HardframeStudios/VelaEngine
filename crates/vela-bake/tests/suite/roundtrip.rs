@@ -731,3 +731,162 @@ fn four_resolution_buckets_eliminate_upscale_waste() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(all(feature = "profile-bc", feature = "texture-buckets", feature = "scene"))]
+#[test]
+fn bc1_splits_opaque_and_alpha_buckets_and_validates_sidecar() -> Result<()> {
+    use image::{Rgba, RgbaImage};
+    use vela::asset::{
+        Asset, ImageCodec, Node, Profile, Slot, Surface,
+        components::{AREA, ActiveCamera, CAMERA, Component, ViewLook, ViewTransform},
+    };
+    use vela_bake::{
+        Bake,
+        gltf_scene::import_vela_scene_json,
+        maps::{ToksvigArgs, bucket_with_options, is_layer_opaque_scalar, is_layer_opaque_simd},
+    };
+
+    // 1. SIMD vs scalar opacity scan parity across unaligned widths and single-alpha pixels.
+    let mut img_ok = RgbaImage::from_pixel(37, 19, Rgba([120, 80, 40, 255]));
+    assert!(is_layer_opaque_simd(&img_ok));
+    assert_eq!(
+        is_layer_opaque_simd(&img_ok),
+        is_layer_opaque_scalar(&img_ok)
+    );
+    img_ok.put_pixel(36, 18, Rgba([120, 80, 40, 253]));
+    assert!(!is_layer_opaque_simd(&img_ok));
+    assert_eq!(
+        is_layer_opaque_simd(&img_ok),
+        is_layer_opaque_scalar(&img_ok)
+    );
+
+    // 2. Opaque + single alpha layer in same resolution tier splits into BC1 + BC7 buckets!
+    let mut bake = Bake {
+        profile: Profile::Bc,
+        ..Bake::default()
+    };
+    let mut layers = Vec::with_capacity(9);
+    for i in 0..8u8 {
+        layers.push(RgbaImage::from_pixel(64, 64, Rgba([i * 25, 100, 150, 255])));
+        bake.materials.push(Surface {
+            maps: [u32::from(i) + 1, 0, 0, 0],
+            ..Surface::default()
+        });
+        bake.material_names.push(format!("opaque_mat_{i}"));
+    }
+    let mut stencil = RgbaImage::from_pixel(64, 64, Rgba([200, 200, 200, 255]));
+    stencil.put_pixel(4, 4, Rgba([200, 200, 200, 128]));
+    layers.push(stencil);
+    bake.materials.push(Surface {
+        maps: [9, 0, 0, 0],
+        alpha: 2,
+        ..Surface::default()
+    });
+    bake.material_names.push("door_hermetic_stencil".into());
+
+    bucket_with_options(
+        &mut bake,
+        Slot::Base,
+        &layers,
+        (texture_compressor::Effort::Fast, true, 2),
+        ToksvigArgs {
+            input: None,
+            strength: 0.0,
+            output: None,
+        },
+    )?;
+
+    let t0 = bake.textures[0]
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing T0"))?;
+    let t1 = bake.textures[5]
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing T1"))?;
+    let codecs = [t0.header.codec(), t1.header.codec()];
+    assert!(
+        codecs.contains(&Some(ImageCodec::Bc1)) && codecs.contains(&Some(ImageCodec::Default)),
+        "expected BC1 opaque bucket + BC7 alpha bucket, got {codecs:?}"
+    );
+    let bc1_bucket = if t0.header.codec() == Some(ImageCodec::Bc1) {
+        t0
+    } else {
+        t1
+    };
+    let bc7_bucket = if t0.header.codec() == Some(ImageCodec::Bc1) {
+        t1
+    } else {
+        t0
+    };
+    assert_eq!(bc1_bucket.header.layers, 8);
+    assert_eq!(bc7_bucket.header.layers, 1);
+    assert!(
+        bc7_bucket
+            .bc1_blocked_by
+            .iter()
+            .any(|s| s == "door_hermetic_stencil")
+    );
+
+    // 3. Strict import_vela_scene_json validation + PascalCase enums + active_camera + cast_shadow.
+    let mut scene_bake = Bake::default();
+    scene_bake.nodes.push((Node::default(), "CamSpawn".into()));
+    scene_bake.components.push(Component {
+        node: 1,
+        kind: CAMERA,
+        color: [0.0; 3],
+        value: 60.0,
+        params: [0.1, 100.0],
+        aspect: 16.0 / 9.0,
+    });
+    let bad_world = serde_json::json!({ "world": { "intensity": 0.5 } });
+    assert!(import_vela_scene_json(&mut scene_bake, &bad_world).is_err());
+    let bad_look = serde_json::json!({ "color_management": { "look": "BogusLook" } });
+    assert!(import_vela_scene_json(&mut scene_bake, &bad_look).is_err());
+
+    let good = serde_json::json!({
+        "active_camera": "CamSpawn",
+        "world": { "color": [0.1, 0.12, 0.15], "strength": 0.4 },
+        "color_management": {
+            "view_transform": "KhronosPbrNeutral",
+            "look": "MediumHighContrast",
+            "exposure": -0.5,
+            "gamma": 1.0
+        },
+        "area_lights": [{
+            "name": "FluorescentTube",
+            "position": [0.0, 2.5, 0.0],
+            "color": [1.0, 0.95, 0.9],
+            "intensity": 12.0,
+            "width": 1.2,
+            "height": 0.15,
+            "range": 10.0,
+            "cast_shadow": true
+        }]
+    });
+    import_vela_scene_json(&mut scene_bake, &good)?;
+    let mut raw = Vec::new();
+    let _ = scene_bake.write(&mut raw)?;
+    let parsed = Asset::read(&raw)?;
+    assert_eq!(parsed.active_camera_index(), Some(0));
+    let area = parsed
+        .components
+        .iter()
+        .find(|c| c.kind_code() == AREA)
+        .ok_or_else(|| anyhow::anyhow!("missing area light"))?;
+    assert!(area.cast_shadow());
+    let cm = parsed
+        .components
+        .iter()
+        .find_map(Component::color_management)
+        .ok_or_else(|| anyhow::anyhow!("missing color_management"))?;
+    assert_eq!(cm.view_transform, ViewTransform::KhronosPbrNeutral);
+    assert_eq!(cm.look, ViewLook::MediumHighContrast);
+    let mut scene = vela::prelude::Scene::new();
+    let objs = parsed.instantiate(&mut scene)?;
+    assert!(scene.get::<ActiveCamera>(objs[0]).is_some());
+    let rect_obj = objs[area.node as usize - 1];
+    let rect = scene
+        .get::<vela::lights::RectAreaLight>(rect_obj)
+        .ok_or_else(|| anyhow::anyhow!("missing attached RectAreaLight"))?;
+    assert!(rect.cast_shadow);
+    Ok(())
+}

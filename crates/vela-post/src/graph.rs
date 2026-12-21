@@ -1,7 +1,6 @@
 //! Reusable GPU resources and two alternating binding plans. No texture copies,
 //! bind-group creation, pipeline compilation or host reads on a steady-state frame.
 use crate::{PostSettings, contracts::*, gpu::PostInputs};
-#[cfg(feature = "glsl")]
 use vela_shader::{CompiledShader, ShaderError};
 use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
 use wgpu as w;
@@ -110,18 +109,48 @@ impl Pipelines {
         }
     }
 
+    /// Build the pre-tonemap pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `custom_fs`).
+    pub fn custom_tonemap_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
+        fullscreen(&self.device, &self.render_layout, module, "custom_fs", HDR)
+    }
+
+    /// Build the pre-tonemap pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
+    /// requiring zero runtime `glsl` feature).
+    pub fn custom_tonemap_wgsl(&self, wgsl: &str) -> Result<w::RenderPipeline, ShaderError> {
+        let compiled =
+            CompiledShader::from_wgsl(crate::contracts::pre_tonemap_contract(), wgsl.to_owned())?;
+        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+        Ok(self.custom_tonemap_module(&module))
+    }
+
+    /// Build the final display pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `composite_fs`).
+    pub fn display_transform_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
+        fullscreen(
+            &self.device,
+            &self.render_layout,
+            module,
+            "composite_fs",
+            self.output_format,
+        )
+    }
+
+    /// Build the final display pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
+    /// requiring zero runtime `glsl` feature).
+    pub fn display_transform_wgsl(&self, wgsl: &str) -> Result<w::RenderPipeline, ShaderError> {
+        let compiled = CompiledShader::from_wgsl(
+            crate::contracts::display_transform_contract(),
+            wgsl.to_owned(),
+        )?;
+        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        Ok(self.display_transform_module(&module))
+    }
+
     /// Build the pass for [`custom_tonemap_shader`].
     #[cfg(feature = "glsl")]
     pub fn custom_tonemap(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
         let compiled = custom_tonemap_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
-        Ok(fullscreen(
-            &self.device,
-            &self.render_layout,
-            &module,
-            "custom_fs",
-            HDR,
-        ))
+        Ok(self.custom_tonemap_module(&module))
     }
 
     /// Build the final display pass for [`display_transform_shader`].
@@ -129,13 +158,7 @@ impl Pipelines {
     pub fn display_transform_pipeline(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
         let compiled = display_transform_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post display transform"));
-        Ok(fullscreen(
-            &self.device,
-            &self.render_layout,
-            &module,
-            "composite_fs",
-            self.output_format,
-        ))
+        Ok(self.display_transform_module(&module))
     }
 
     pub fn bind(
@@ -176,15 +199,17 @@ impl Pipelines {
     }
 }
 
-/// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no device.
-#[cfg(feature = "glsl")]
-pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
-    let mut contract = post_contract();
-    contract.entry_points.clear();
-    let contract = contract
-        .vertex_entry("fullscreen_vs")
-        .fragment_entry("custom_fs");
-    let glsl = format!(
+/// On-disk shader include directory containing `fullscreen.glsl`, `frame.glsl`, and `composite.glsl`
+/// so build scripts can compile pre-tonemap and display-transform hooks via `vela-shader` without
+/// enabling runtime `glsl`.
+pub const fn post_shader_include_dir() -> &'static str {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")
+}
+
+/// Wrap a GLSL function body (`vec3 radiance, vec2 uv` in scope) into a complete `#version 450`
+/// pre-tonemap shader source for build-time compilation against [`crate::contracts::pre_tonemap_contract`].
+pub fn pre_tonemap_glsl_source(body: &str) -> String {
+    format!(
         r#"#version 450
 #include "fullscreen.glsl"
 #ifdef STAGE_FRAGMENT
@@ -192,28 +217,13 @@ pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> 
 vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
 void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
 #endif"#
-    );
-    vela_shader::compile_glsl_str(
-        &glsl,
-        &[
-            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
-            ("frame.glsl", include_str!("shaders/frame.glsl")),
-        ],
-        contract,
     )
 }
 
-/// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
-/// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
-/// filmic/AgX transform inside the final composite pass. Needs no device.
-#[cfg(feature = "glsl")]
-pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
-    let mut contract = post_contract();
-    contract.entry_points.clear();
-    let contract = contract
-        .vertex_entry("fullscreen_vs")
-        .fragment_entry("composite_fs");
-    let glsl = format!(
+/// Wrap a GLSL display-transform body (`vec3 color, vec2 uv` in scope) into a complete `#version 450`
+/// composite shader source for build-time compilation against [`crate::contracts::display_transform_contract`].
+pub fn display_transform_glsl_source(body: &str) -> String {
+    format!(
         r#"#version 450
 #define VELA_DISPLAY_TRANSFORM
 #include "fullscreen.glsl"
@@ -222,7 +232,29 @@ pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderErro
 vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
 #include "composite.glsl"
 #endif"#
-    );
+    )
+}
+
+/// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no device.
+#[cfg(feature = "glsl")]
+pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let glsl = pre_tonemap_glsl_source(body);
+    vela_shader::compile_glsl_str(
+        &glsl,
+        &[
+            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+            ("frame.glsl", include_str!("shaders/frame.glsl")),
+        ],
+        crate::contracts::pre_tonemap_contract(),
+    )
+}
+
+/// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
+/// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
+/// filmic/AgX transform inside the final composite pass. Needs no device.
+#[cfg(feature = "glsl")]
+pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let glsl = display_transform_glsl_source(body);
     vela_shader::compile_glsl_str(
         &glsl,
         &[
@@ -230,7 +262,7 @@ vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
             ("frame.glsl", include_str!("shaders/frame.glsl")),
             ("composite.glsl", include_str!("shaders/composite.glsl")),
         ],
-        contract,
+        crate::contracts::display_transform_contract(),
     )
 }
 

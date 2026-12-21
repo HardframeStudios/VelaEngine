@@ -3,8 +3,9 @@
 //! Because `WindowSession` stores `Box<dyn WindowHost>`, the entire `winit` + `wgpu::Surface` +
 //! `FramePacer` + DevTools capture state machine compiles once instead of monomorphizing per example.
 
+#[cfg(feature = "devtools")]
+use crate::devtools::Inspector;
 use crate::{
-    devtools::Inspector,
     gpu::{self, wgpu as w},
     pacing::FramePacer,
     winit::{
@@ -56,6 +57,7 @@ pub struct FrameTick<'a> {
 pub trait WindowHost {
     fn device(&self) -> &w::Device;
     fn queue(&self) -> &w::Queue;
+    #[cfg(feature = "devtools")]
     fn inspector(&mut self) -> Option<&mut Inspector> {
         None
     }
@@ -111,7 +113,7 @@ impl WindowSession {
         descriptor.flags = gpu::instance_flags();
         let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             power_preference: cfg.power,
             compatible_surface: Some(&surface),
             ..Default::default()
@@ -362,7 +364,7 @@ pub fn run_window_with<H: WindowHost + 'static>(
 /// Request a headless GPU adapter with standard Vela flags.
 pub fn headless_adapter(power: w::PowerPreference) -> Result<w::Adapter> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+    let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: power,
         compatible_surface: None,
         ..Default::default()

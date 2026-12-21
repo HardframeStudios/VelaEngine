@@ -9,6 +9,9 @@
 use glam::Vec3A;
 
 /// Packed GPU spine bead: `[center.xyz + tint, tangent.xyz + avg_link, right.xyz + freq_scale]`.
+/// ABI multiplier applied to worm `frequency` when packing `Spine[2][3]` (shared with `crawlers_hdr.glsl` / `crawlers.glsl`).
+pub const FREQ_PACK_SCALE: f32 = 0.1;
+
 pub type Spine = [[f32; 4]; 3];
 
 /// Orthonormal parallel-transport frame tracking a chain's twist along its spine.
@@ -95,7 +98,7 @@ pub fn pack_chain_spines(
         };
         WormFrame { tangent, right }
     });
-    let freq_scale = frequency * 0.1;
+    let freq_scale = frequency * FREQ_PACK_SCALE;
 
     let mut curr_p = head0;
     let mut next_p = head1;
@@ -290,8 +293,79 @@ pub fn solve_chain_links(points: &mut [Vec3A], rest: &[f32], passes: usize) {
     }
 }
 
+/// Fine-grained steering, peristaltic gait, wall-climb, and downhill suppression parameters.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ChainGaitConfig {
+    pub scout_power: i32,
+    pub axis_bias: f32,
+    pub scout_axis_base: f32,
+    pub scout_axis_wave: f32,
+    pub goal_softening: f32,
+    pub scout_speed_penalty: f32,
+    pub probe_freq_scale: f32,
+    pub probe_power: i32,
+    pub tail_steer_base: f32,
+    pub tail_steer_front: f32,
+    pub tread_base: f32,
+    pub tread_front: f32,
+    pub climb_base: f32,
+    pub climb_crest: f32,
+    pub grip_wave_base: f32,
+    pub grip_wave_amp: f32,
+    pub grip_front_base: f32,
+    pub grip_front_scale: f32,
+    pub grip_press_boost: f32,
+    pub grip_max: f32,
+    pub arch_beads: usize,
+    pub arch_amp: f32,
+    pub lateral_wave_amp: f32,
+    pub vertical_wave_amp: f32,
+    /// `goal.y - head.y` threshold where upward wall-climb & adhesion start fading out (negative = downhill).
+    /// Set equal to `downhill_climb_zero_dy` (`0.0`) to disable downhill climb suppression.
+    pub downhill_climb_start_dy: f32,
+    /// `goal.y - head.y` threshold where upward wall-climb & adhesion reach zero (must be `< downhill_climb_start_dy` to activate).
+    pub downhill_climb_zero_dy: f32,
+}
+
+impl Default for ChainGaitConfig {
+    fn default() -> Self {
+        Self {
+            scout_power: 5,
+            axis_bias: 0.28,
+            scout_axis_base: 1.05,
+            scout_axis_wave: 0.34,
+            goal_softening: 0.24,
+            scout_speed_penalty: 0.32,
+            probe_freq_scale: 0.48,
+            probe_power: 3,
+            tail_steer_base: 0.15,
+            tail_steer_front: 0.85,
+            tread_base: 0.72,
+            tread_front: 0.68,
+            climb_base: 0.58,
+            climb_crest: 0.74,
+            grip_wave_base: 0.5,
+            grip_wave_amp: 0.36,
+            grip_front_base: 0.42,
+            grip_front_scale: 0.58,
+            grip_press_boost: 0.25,
+            grip_max: 0.95,
+            arch_beads: 4,
+            arch_amp: 0.23,
+            lateral_wave_amp: 0.20,
+            vertical_wave_amp: 0.055,
+            downhill_climb_start_dy: -0.25,
+            downhill_climb_zero_dy: -0.85,
+        }
+    }
+}
+
 /// Gait & muscle parameters for [`step_chain_locomotion`] on arbitrary worlds / `dt` / lengths.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct ChainLocomotionConfig {
     pub link: f32,
     pub gravity: f32,
@@ -304,6 +378,7 @@ pub struct ChainLocomotionConfig {
     pub wave_spacing: f32,
     pub bend: f32,
     pub link_passes: usize,
+    pub gait: ChainGaitConfig,
 }
 
 impl Default for ChainLocomotionConfig {
@@ -326,6 +401,7 @@ impl From<super::Settings> for ChainLocomotionConfig {
             wave_spacing: s.wave_spacing,
             bend: s.bend,
             link_passes: 5,
+            gait: ChainGaitConfig::default(),
         }
     }
 }
@@ -380,37 +456,45 @@ pub fn step_chain_locomotion(
     let turn = 1. - (-cfg.turn_rate * dt).exp();
     let phase = time * state.frequency + state.phase;
     let (mut s, mut c) = phase.sin_cos();
-    let scout = state.tint.powi(5);
-    let delta = (goal - points[0]).with_y(0.) + state.axis * (0.28 + scout * (1.05 + 0.34 * c));
-    let desired = delta / (0.24 + delta.length_squared()).sqrt();
+    let g = &cfg.gait;
+    let scout = state.tint.powi(g.scout_power);
+    let delta = (goal - points[0]).with_y(0.)
+        + state.axis * (g.axis_bias + scout * (g.scout_axis_base + g.scout_axis_wave * c));
+    let desired = delta / (g.goal_softening + delta.length_squared()).sqrt();
     state.heading = state.heading.lerp(desired, turn);
-    let drive = state.heading * (cfg.speed * ready * (1. - 0.32 * scout));
-    let probe = (0.5 + 0.5 * (phase * 0.48 + state.phase).sin()).powi(3);
+    let drive = state.heading * (cfg.speed * ready * (1. - g.scout_speed_penalty * scout));
+    let probe = (0.5 + 0.5 * (phase * g.probe_freq_scale + state.phase).sin()).powi(g.probe_power);
+    let climb_up = if g.downhill_climb_zero_dy < g.downhill_climb_start_dy {
+        let dy = goal.y - points[0].y;
+        ((dy - g.downhill_climb_zero_dy) / (g.downhill_climb_start_dy - g.downhill_climb_zero_dy))
+            .clamp(0., 1.)
+    } else {
+        1.0
+    };
 
     let inv_last = 1. / (n - 1) as f32;
     let crest_denom = (cfg.crest_links * cfg.link).max(1e-5);
     let mut ahead = points[0];
-    // Store first two wave samples plus running previous for arbitrary N with zero allocation.
-    let mut prev_s_for_bend = [0.; 64];
     for i in 0..n {
-        if i < prev_s_for_bend.len() {
-            prev_s_for_bend[i] = s;
-        }
         if let Some(rest) = rest_out.get_mut(i) {
             *rest = cfg.link * (1. - cfg.contraction * (0.5 + 0.5 * c));
         }
         let mut speed = velocities[i] - Vec3A::Y * (cfg.gravity * dt);
         if let Some((normal, rise)) = supports.get(i).copied().flatten() {
             let front = 1. - i as f32 * inv_last;
-            let press = (-drive.dot(normal)).max(0.);
+            let press = (-drive.dot(normal)).max(0.) * climb_up;
             let spine = (ahead - points[i]).normalize_or_zero();
             let axial = spine * drive.dot(spine).max(0.);
-            let crawl = axial.lerp(drive, 0.15 + 0.85 * front);
+            let crawl = axial.lerp(drive, g.tail_steer_base + g.tail_steer_front * front);
             let crest = (rise / crest_denom).clamp(0., 1.);
-            let tread = crawl * (0.72 + 0.68 * front) + Vec3A::Y * (press * (0.58 + 0.74 * crest));
+            let tread = crawl * (g.tread_base + g.tread_front * front)
+                + Vec3A::Y * (press * (g.climb_base + g.climb_crest * crest));
             let slip = tread - speed;
             let tangent = slip - normal * slip.dot(normal);
-            let grip = ((0.5 + 0.36 * c) * (0.42 + 0.58 * front) + press * 0.25).min(0.95);
+            let grip = ((g.grip_wave_base + g.grip_wave_amp * c)
+                * (g.grip_front_base + g.grip_front_scale * front)
+                + press * g.grip_press_boost)
+                .min(g.grip_max);
             speed += (tangent * grip).clamp_length_max(cfg.traction * dt);
             if press > 0. && cfg.adhesion > 0. {
                 speed -= normal * (speed.dot(normal) + press * cfg.adhesion);
@@ -421,7 +505,7 @@ pub fn step_chain_locomotion(
         (s, c) = (cos_step * s - sin_step * c, sin_step * s + cos_step * c);
     }
 
-    // Zero-sum internal curvature redistribution (weights -1/2, +1, -1/2).
+    // Zero-sum internal curvature redistribution (weights -1/2, +1, -1/2) for arbitrary chain length N.
     let (mut cur_s, mut cur_c) = phase.sin_cos();
     let mut lag_s = cur_s;
     for i in 1..n - 1 {
@@ -429,24 +513,22 @@ pub fn step_chain_locomotion(
             cos_step * cur_s - sin_step * cur_c,
             sin_step * cur_s + cos_step * cur_c,
         );
-        let wi = if i < prev_s_for_bend.len() {
-            prev_s_for_bend[i]
-        } else {
-            next_s
-        };
-        let w_prev = if i < prev_s_for_bend.len() {
-            prev_s_for_bend[i - 1]
-        } else {
-            lag_s
-        };
+        let wi = next_s;
+        let w_prev = lag_s;
         lag_s = next_s;
         cur_s = next_s;
         cur_c = next_c;
 
         let tangent = (points[i - 1] - points[i + 1]).normalize_or(state.heading);
         let side = tangent.cross(Vec3A::Y).normalize_or(state.axis);
-        let arch = if i < 4 { 0.23 * probe } else { 0. };
-        let target = (side * (wi * 0.20) + Vec3A::Y * (arch + w_prev * 0.055)) * cfg.link;
+        let arch = if i < g.arch_beads {
+            g.arch_amp * probe
+        } else {
+            0.
+        };
+        let target = (side * (wi * g.lateral_wave_amp)
+            + Vec3A::Y * (arch + w_prev * g.vertical_wave_amp))
+            * cfg.link;
         let bend = (points[i - 1] + points[i + 1]) * 0.5 - points[i];
         let error = bend - target;
         let correction = (error - tangent * error.dot(tangent)) * cfg.bend;
@@ -456,4 +538,168 @@ pub fn step_chain_locomotion(
     }
 
     solve_chain_links(points, rest_out, cfg.link_passes);
+}
+
+/// Tunable radial scatter impulse parameters for [`scatter_chain`] / [`scatter_chains`].
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ScatterConfig {
+    pub axis_scale: f32,
+    pub lift_base: f32,
+    pub lift_tint: f32,
+    pub freq_base: f32,
+    pub freq_scale: f32,
+    pub freq_ref: f32,
+    pub distance_falloff: f32,
+}
+
+impl Default for ScatterConfig {
+    fn default() -> Self {
+        Self {
+            axis_scale: 0.36,
+            lift_base: 0.24,
+            lift_tint: 0.55,
+            freq_base: 0.56,
+            freq_scale: 0.13,
+            freq_ref: 6.0,
+            distance_falloff: 0.28,
+        }
+    }
+}
+
+/// Apply a radial scatter impulse to a single variable-length chain in place.
+#[inline]
+pub fn scatter_chain(
+    points: &[Vec3A],
+    velocities: &mut [Vec3A],
+    state: &ChainState,
+    origin: Vec3A,
+    speed: f32,
+    cfg: &ScatterConfig,
+) {
+    if points.is_empty() || !origin.is_finite() || !speed.is_finite() {
+        return;
+    }
+    let mid = points[points.len() / 2];
+    let delta = mid - origin;
+    let impulse = (delta.with_y(0.).normalize_or(state.axis)
+        + state.axis * cfg.axis_scale
+        + Vec3A::Y * (cfg.lift_base + state.tint * cfg.lift_tint))
+        * (speed * (cfg.freq_base + cfg.freq_scale * (state.frequency - cfg.freq_ref))
+            / (1. + cfg.distance_falloff * delta.length_squared()));
+    for v in velocities.iter_mut().take(points.len()) {
+        *v += impulse;
+    }
+}
+
+/// Apply a radial scatter impulse across a flat batch of equal-length chains (`SpatialWorld` swarms
+/// without `Colony`/`Field`).
+pub fn scatter_chains(
+    points: &[Vec3A],
+    velocities: &mut [Vec3A],
+    states: &[ChainState],
+    beads_per_chain: usize,
+    origin: Vec3A,
+    speed: f32,
+    cfg: &ScatterConfig,
+) {
+    if beads_per_chain == 0 || !origin.is_finite() || !speed.is_finite() {
+        return;
+    }
+    for ((pts, vels), state) in points
+        .chunks_exact(beads_per_chain)
+        .zip(velocities.chunks_exact_mut(beads_per_chain))
+        .zip(states)
+    {
+        scatter_chain(pts, vels, state, origin, speed, cfg);
+    }
+}
+
+/// Multi-layer stacked-chain contact parameters (normal separation + tangential friction + upper riding thrust).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct StackedContactConfig {
+    /// Bead collision diameter (`2 * radius`).
+    pub diameter: f32,
+    /// Query search radius (`>= diameter`).
+    pub query_radius: f32,
+    /// Normal separation stiffness (`0.5` = exact symmetric half-overlap separation).
+    pub stiffness: f32,
+    /// Tangential velocity-difference damping factor (`0.0..=1.0`).
+    pub friction: f32,
+    /// Riding thrust speed (`speed * ready * dt`) applied to the upper bead along its chain heading.
+    pub thrust_step: f32,
+    /// Minimum vertical normal component (`|n.y|`) to consider one bead riding on top of another.
+    pub ride_normal_y: f32,
+}
+
+impl Default for StackedContactConfig {
+    fn default() -> Self {
+        Self {
+            diameter: 0.094,
+            query_radius: 0.094,
+            stiffness: 0.5,
+            friction: 0.28,
+            thrust_step: 0.015,
+            ride_normal_y: 0.25,
+        }
+    }
+}
+
+/// Project inter-body contacts across stacked variable-length crawler chains using a prebuilt
+/// [`crate::SpatialHash3D`], combining normal separation, tangential friction, and upper-worm
+/// riding thrust so multi-layer piles crawl over each other instead of sliding apart.
+///
+/// `chain_of[i]` identifies the chain owning bead `i` (bonded neighbors `|i - j| == 1` in the
+/// same chain are skipped). `headings[chain_idx]` provides each chain's horizontal drive heading.
+pub fn project_chain_contacts(
+    hash: &crate::SpatialHash3D,
+    points: &mut [Vec3A],
+    previous: &[Vec3A],
+    chain_of: &[u32],
+    headings: &[Vec3A],
+    cfg: &StackedContactConfig,
+) -> usize {
+    let diameter = cfg.diameter;
+    if diameter <= 0. || !diameter.is_finite() {
+        return 0;
+    }
+    let n = points.len().min(previous.len()).min(chain_of.len());
+    let stiff = cfg.stiffness.clamp(0.0, 0.5);
+    let fric = cfg.friction.clamp(0.0, 1.0);
+    let thrust = cfg.thrust_step.max(0.0);
+    let ride_y = cfg.ride_normal_y.clamp(0.0, 1.0);
+    hash.project_built(
+        &mut points[..n],
+        diameter,
+        cfg.query_radius.max(diameter),
+        |i, j, delta, d2| {
+            let ci = chain_of[i];
+            let cj = chain_of[j];
+            if ci == cj && i.abs_diff(j) <= 1 {
+                return Vec3A::ZERO;
+            }
+            let dist = d2.sqrt();
+            let normal = if dist > 1e-6 { delta / dist } else { Vec3A::Y };
+            let mut push = normal * ((diameter - dist) * stiff);
+            // Tangential friction from implicit step velocities (p - prev).
+            if fric > 0. {
+                let rel_v = delta - (previous[i] - previous[j]);
+                let tang = rel_v - normal * rel_v.dot(normal);
+                push -= tang * (fric * 0.5);
+            }
+            // Upper-worm riding thrust: whichever bead sits above pushes forward along its heading.
+            if thrust > 0. && normal.y.abs() >= ride_y {
+                let upper_chain = if normal.y >= 0. { ci } else { cj } as usize;
+                if let Some(&h) = headings.get(upper_chain) {
+                    let sign = if normal.y >= 0. { 1.0 } else { -1.0 };
+                    let drive = h - normal * h.dot(normal);
+                    push += drive * (thrust * 0.5 * sign);
+                }
+            }
+            push
+        },
+    )
 }

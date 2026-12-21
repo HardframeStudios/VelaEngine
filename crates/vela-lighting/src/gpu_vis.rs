@@ -130,6 +130,16 @@ pub struct VisResolveState {
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
     pub defer_mips: bool,
+    /// When `true`, mip generation is strictly manual (`HdrBlurMips::Manual`).
+    #[cfg(feature = "mip-blur")]
+    pub manual_mips: bool,
+    /// Tracks whether `encode_hdr_blur_mips*` already ran this frame so trailing post-effects
+    /// mip generation skips duplicate compute dispatches.
+    #[cfg(feature = "mip-blur")]
+    pub mips_encoded: std::cell::Cell<bool>,
+    /// Use raw linear-HDR reduction (`mip_blur_linear_cs`, bypassing alpha premultiplication).
+    #[cfg(feature = "mip-blur")]
+    pub linear_mips: bool,
     pub edge_aa: bool,
     pub linear_output: bool,
     pub dummy_instances: w::Buffer,
@@ -193,6 +203,12 @@ impl VisResolveState {
             mips: None,
             #[cfg(feature = "mip-blur")]
             defer_mips: false,
+            #[cfg(feature = "mip-blur")]
+            manual_mips: false,
+            #[cfg(feature = "mip-blur")]
+            mips_encoded: std::cell::Cell::new(false),
+            #[cfg(feature = "mip-blur")]
+            linear_mips: false,
             edge_aa: false,
             linear_output: false,
             dummy_instances,
@@ -301,21 +317,27 @@ impl LitRenderer {
         pass.draw(0..3, 0..1);
         drop(pass);
         #[cfg(feature = "mip-blur")]
-        if !self.vis_resolve.defer_mips
-            && let Some(mips) = &self.vis_resolve.mips
         {
-            let ts = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_MIP_BLUR));
-            mips.encode(encoder, &self.screen, ts);
+            self.vis_resolve.mips_encoded.set(false);
+            if !self.vis_resolve.defer_mips
+                && !self.vis_resolve.manual_mips
+                && let Some(mips) = &self.vis_resolve.mips
+            {
+                let ts = self
+                    .timers
+                    .as_mut()
+                    .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_MIP_BLUR));
+                mips.encode_mode(encoder, &self.screen, ts, self.vis_resolve.linear_mips);
+                self.vis_resolve.mips_encoded.set(true);
+            }
         }
         if filter && let Some(target) = target {
             self.encode_tonemap(encoder, target);
         }
     }
 
-    /// Generate/refresh the HDR blur-mip pyramid (`ScreenViews::hdr_pyramid_view`) with GPU timing.
+    /// Generate/refresh the HDR blur-mip pyramid (`ScreenViews::hdr_pyramid_view` & `hdr_blur_view`)
+    /// with GPU timing. Marks the frame's mips encoded so trailing deferred dispatch is skipped.
     #[cfg(all(feature = "hdr", feature = "mip-blur"))]
     pub fn encode_hdr_blur_mips(&mut self, encoder: &mut w::CommandEncoder) {
         if let Some(mips) = &self.vis_resolve.mips {
@@ -323,16 +345,19 @@ impl LitRenderer {
                 .timers
                 .as_mut()
                 .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_MIP_BLUR));
-            mips.encode(encoder, &self.screen, ts);
+            mips.encode_mode(encoder, &self.screen, ts, self.vis_resolve.linear_mips);
+            self.vis_resolve.mips_encoded.set(true);
         }
     }
 
     /// Generate/refresh the HDR blur-mip pyramid from an immutable renderer reference
-    /// (e.g. mid-`effects` between custom linear-HDR passes).
+    /// (e.g. mid-`effects` between custom linear-HDR passes). Marks the frame's mips encoded
+    /// so trailing post-effects generation skips duplicate compute dispatches.
     #[cfg(all(feature = "hdr", feature = "mip-blur"))]
     pub fn encode_hdr_blur_mips_untimed(&self, encoder: &mut w::CommandEncoder) {
         if let Some(mips) = &self.vis_resolve.mips {
-            mips.encode(encoder, &self.screen, None);
+            mips.encode_mode(encoder, &self.screen, None, self.vis_resolve.linear_mips);
+            self.vis_resolve.mips_encoded.set(true);
         }
     }
 }

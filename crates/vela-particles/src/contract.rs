@@ -22,4 +22,5 @@ pub fn particles() -> ShaderContract {
         .compute_entry("simulate", [64, 1, 1])
         .vertex_entry("billboard")
         .fragment_entry("spark")
+        .fragment_entry("alpha_lit")
 }

@@ -1,5 +1,5 @@
 #version 450
-#ifndef ENTRY_spark
+#ifndef STAGE_FRAGMENT
 layout(std140,set=0,binding=0) uniform Frame {
     mat4 clip;
     vec4 origin_dt;
@@ -71,5 +71,24 @@ layout(location=0) out vec4 color;
 void main(){
     float r2 = dot(uv,uv);
     color = vec4(tint*(exp(-32.0*r2)+0.09*exp(-4.0*r2)),0.0);
+}
+#endif
+
+#ifdef ENTRY_alpha_lit
+layout(location=0) in vec2 uv;
+layout(location=1) in vec3 tint;
+layout(location=0) out vec4 color;
+void main(){
+    float r2 = dot(uv, uv);
+    if (r2 >= 1.0) discard;
+    float z = sqrt(max(1.0 - r2, 0.0));
+    vec3 n = normalize(vec3(uv.x, -uv.y, z));
+    vec3 l = normalize(vec3(0.35, 0.78, 0.52));
+    vec3 h = normalize(l + vec3(0.0, 0.0, 1.0));
+    float diff = max(dot(n, l), 0.0);
+    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.65;
+    float edge = 1.0 - smoothstep(0.68, 1.0, r2);
+    vec3 lit = tint * (0.28 + 0.72 * diff) + vec3(spec);
+    color = vec4(lit, edge);
 }
 #endif

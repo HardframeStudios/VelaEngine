@@ -16,8 +16,8 @@ Features: `software` (`Canvas`), `gpu` (`gpu::Renderer`), `gpu`+(`csm|hdr`) (`li
 ```rust
 use vela::gpu::{self, wgpu as w};
 let instance = w::Instance::new(gpu::instance_descriptor());
-let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
+let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
+let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
 let format = w::TextureFormat::Rgba8UnormSrgb;
 let output = device.create_texture(&w::TextureDescriptor {
     label: Some("offscreen"), size: w::Extent3d { width: 640, height: 360, depth_or_array_layers: 1 },
@@ -34,5 +34,5 @@ let target = output.create_view(&Default::default());
 - **Post-tonemap overlay (HUD):** `pipe.render_with(&queue, &mut scene, cam, &target, |enc: &mut w::CommandEncoder| { /* Load target */ })?;`
 - **Compute + HDR effects:** `pipe.capture_view(&mut scene, cam, &target)?;` then `pipe.render_captured_with(&queue, &mut scene, cam, &target, compute, overlay)?` or `render_captured_with_effects(..., (compute, effects), overlay)?` (`compute: |pipe, enc| -> Result<(), RenderError>` before geometry; `effects: |pipe, list, enc|` after transparents, before post — see [embedding.md](embedding.md)).
 - **Low-level forward:** `renderer.prepare(&queue, &list, light, shadow)?` → `draw_shadows(&mut enc)` → `draw(&mut pass)` / `draw_opaque`+`draw_blended`.
-- **Frustum helper:** `vela::view::frustum_planes(clip)` (also in `prelude`) & `normalized_frustum_planes(clip)` or `list.frustum_planes()` extract 6 reverse-Z Gribb-Hartmann inward-facing planes (`[left, right, bottom, top, near, far]`).
-- **Measure:** `list.stats()`, `pipe.uploaded_bytes`, `pipe.extractor.telemetry`, `renderer.buffer_stats()`, `pipe.extractor.telemetry.timings` (`PassTimings`, 3-slot non-blocking ring: `total_ms()`, `active_ms`, `elapsed_ms`, `frame_ms`, `local_shadows_ms`, `mip_blur_ms`, `optics_ms`, `post_ms`, `extent`, `reallocated`). Readback → [capture.md](capture.md); window → [desktop.md](desktop.md).
+- **Frustum helper:** `vela::view::frustum_planes(clip)` (also in `prelude`) & `normalized_frustum_planes(clip)` or `list.frustum_planes()` extract 6 reverse-Z Gribb-Hartmann inward-facing planes in exact order **`[left, right, bottom, top, far, near]`** (`z >= 0` is far, `w - z >= 0` is near). Use `list.extract_at(&scene, cam, world_affine, w, h)` / `pipe.capture_extent_at(&scene, cam, world_mat4, [w, h])` for secondary/PiP viewpoints without bumping `scene.graph.epoch`.
+- **Measure:** `list.stats()`, `pipe.uploaded_bytes`, `pipe.extractor.telemetry`, `renderer.buffer_stats()`, `pipe.extractor.telemetry.timings` (`PassTimings`, 4-slot non-blocking ring with TBDR overlap clamping on `post_ms`/`composite_ms`: `total_ms()`, `active_ms`, `elapsed_ms`, `frame_ms`, `local_shadows_ms`, `mip_blur_ms`, `optics_ms`, `post_ms`, `extent`, `reallocated`). Readback → [capture.md](capture.md); window → [desktop.md](desktop.md).

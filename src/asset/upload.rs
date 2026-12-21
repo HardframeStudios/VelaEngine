@@ -57,6 +57,10 @@ pub struct MaterialUploadOptions {
     /// Clamped per-array to the finest valid block-aligned mip.
     pub first_mip: u32,
     pub sampler: SamplerConfig,
+    /// Optional default POM parallax depth scale applied to uploaded materials
+    /// (defaults to `0.0`; requires `vela/parallax` and height packed in `orm.a`
+    /// via `vela-bake --preserve-orm-height`).
+    pub default_parallax_scale: f32,
 }
 
 /// One runtime texture layer to append when uploading a baked asset's material
@@ -353,6 +357,13 @@ impl Asset<'_> {
             },
             || scalar_binding(device),
         )?;
+        if options.default_parallax_scale > 0. {
+            for m in &mut table.entries {
+                if m.orm_map.is_some() {
+                    m.parallax_scale = options.default_parallax_scale;
+                }
+            }
+        }
         table.set_sampler(device, options.sampler);
         Ok(table)
     }

@@ -1578,3 +1578,292 @@ fn voxel_plane_patch_cache_merges_dense_tris_and_prevents_floor_tunneling() {
     );
     assert_eq!(cache.world_epoch, world.epoch);
 }
+
+#[cfg(all(feature = "voxel-cache", feature = "crawlers", feature = "character"))]
+#[test]
+fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
+    use glam::{Quat, Vec3A};
+    use std::time::Instant;
+    use vela_physics::{
+        Aabb, Capsule, Character, Collider, Filter, OrientedBox, PlanePatchCache, PlanePatchConfig,
+        Shape, SpatialHash3D, SpatialWorld,
+        crawlers::chain::{
+            ChainLocomotionConfig, ChainState, ChainStepInput, ScatterConfig, StackedContactConfig,
+            project_chain_contacts, scatter_chains, step_chain_locomotion,
+        },
+        voxel_cache::{resolve_blocks_scalar, resolve_blocks_with_limit},
+    };
+
+    // 1. Coplanar triangles separated by a 0.12 m doorway gap MUST NOT merge across the gap.
+    let wall_a = Shape::Triangle([
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.25, 0.0),
+        Vec3::new(0.0, 0.0, 0.08),
+    ]);
+    let wall_b = Shape::Triangle([
+        Vec3::new(0.0, 0.0, 0.20),
+        Vec3::new(0.0, 0.25, 0.20),
+        Vec3::new(0.0, 0.0, 0.28),
+    ]);
+    let floor = Shape::Box(Aabb {
+        center: Vec3::new(0.2, -0.05, 0.14),
+        half: Vec3::new(1.0, 0.05, 1.0),
+    });
+    let tall_wall = Shape::Box(Aabb {
+        center: Vec3::new(0.55, 1.0, 0.14),
+        half: Vec3::new(0.05, 1.0, 1.0), // unclamped top_y = 2.0 across multiple voxels!
+    });
+    let obb = Shape::OrientedBox(OrientedBox {
+        center: Vec3::new(-0.6, 0.2, 0.0),
+        half: Vec3::new(0.15, 0.2, 0.15),
+        rotation: Quat::from_rotation_y(0.5),
+    });
+    let pillar = Shape::Capsule(Capsule {
+        center: Vec3::new(0.2, 0.5, -0.6),
+        half_segment: 0.4,
+        radius: 0.12,
+    });
+    let mut world = SpatialWorld::new(vec![
+        Collider::new(1, wall_a),
+        Collider::new(2, wall_b),
+        Collider::new(3, floor),
+        Collider::new(4, tall_wall),
+        Collider::new(5, obb),
+        Collider::new(6, pillar),
+    ]);
+    world.rebuild();
+    let mut cache = PlanePatchCache::new(PlanePatchConfig {
+        cell_size: 0.4,
+        ..Default::default()
+    });
+
+    // Sphere passing straight through the 0.12 m doorway gap at z=0.14, x=0.0 must NOT hit merged wall!
+    let res_gap = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(-0.08, 0.12, 0.14),
+        Vec3::new(0.0, 0.12, 0.14),
+        0.04,
+    );
+    assert_eq!(
+        res_gap.hits, 0,
+        "doorway gap was bridged by coplanar merge!"
+    );
+
+    // 2. support_for_sphere prefers tall wall over floor and reports unclamped top_y (2.0) rise!
+    let sup = cache.support_for_sphere(
+        &world,
+        Filter::default(),
+        Vec3A::new(0.47, 0.05, 0.14),
+        0.08,
+        0.45,
+    );
+    let (n, rise) = sup.unwrap_or((Vec3A::ZERO, -1.0));
+    assert!(n.x < -0.9, "expected wall normal (-X), got {n:?}");
+    assert!(
+        (rise - 1.95).abs() < 0.05,
+        "expected unclamped wall rise ~1.95, got {rise}"
+    );
+
+    // 3. Static OBB & Capsule + Live dynamic hinged door (without bumping world.epoch!).
+    let res_obb = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(-0.2, 0.2, 0.0),
+        Vec3::new(-0.48, 0.2, 0.0),
+        0.1,
+    );
+    assert!(
+        res_obb.hits > 0,
+        "static OBB must be resolved by PlanePatchCache"
+    );
+
+    let res_cap = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(0.2, 0.5, -0.3),
+        Vec3::new(0.2, 0.5, -0.45),
+        0.08,
+    );
+    assert!(
+        res_cap.hits > 0,
+        "static Capsule must be resolved by PlanePatchCache"
+    );
+
+    world.dynamic.push(Collider::new(
+        99,
+        Shape::OrientedBox(OrientedBox {
+            center: Vec3::new(0.0, 0.15, 0.14),
+            half: Vec3::new(0.03, 0.2, 0.1),
+            rotation: Quat::IDENTITY,
+        }),
+    ));
+    let res_door = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(-0.08, 0.12, 0.14),
+        Vec3::new(0.0, 0.12, 0.14),
+        0.04,
+    );
+    assert!(
+        res_door.hits > 0,
+        "live world.dynamic door must block doorway immediately"
+    );
+
+    // 4. Downhill climb suppression + N=80 > 64 chain locomotion + scatter_chains + stacked contacts.
+    let n_beads = 80usize;
+    let pts: Vec<Vec3A> = (0..n_beads)
+        .map(|i| Vec3A::new(0.0, 2.0, -(i as f32) * 0.1))
+        .collect();
+    let mut vels = vec![Vec3A::ZERO; n_beads];
+    let sups = vec![Some((Vec3A::NEG_Z, 1.5)); n_beads]; // pressing into a stair riser wall!
+    let mut rest = vec![0.1; n_beads - 1];
+    let state = ChainState {
+        phase: 0.0,
+        frequency: 6.0,
+        axis: Vec3A::X,
+        tint: 0.2,
+        heading: Vec3A::Z,
+    };
+    let cfg = ChainLocomotionConfig::default();
+    let mut pts_up = pts.clone();
+    let mut st_up = state;
+    step_chain_locomotion(
+        &mut pts_up,
+        &vels,
+        &sups,
+        &mut rest,
+        &mut st_up,
+        ChainStepInput {
+            goal: Vec3A::new(0.0, 3.0, 5.0), // uphill goal -> climbs!
+            time: 0.5,
+            dt: 1.0 / 60.0,
+            ready: 1.0,
+        },
+        &cfg,
+    );
+    let mut pts_down = pts.clone();
+    let mut st_down = state;
+    step_chain_locomotion(
+        &mut pts_down,
+        &vels,
+        &sups,
+        &mut rest,
+        &mut st_down,
+        ChainStepInput {
+            goal: Vec3A::new(0.0, 0.0, 5.0), // downhill goal (dy = -2.0) -> suppresses climb!
+            time: 0.5,
+            dt: 1.0 / 60.0,
+            ready: 1.0,
+        },
+        &cfg,
+    );
+    assert!(
+        pts_up[0].y > pts_down[0].y + 1e-4,
+        "downhill climb suppression should keep head lower than uphill ({} vs {})",
+        pts_down[0].y,
+        pts_up[0].y
+    );
+    assert!(pts_down.iter().all(|p| p.is_finite()));
+
+    scatter_chains(
+        &pts,
+        &mut vels,
+        &[state],
+        n_beads,
+        Vec3A::ZERO,
+        4.0,
+        &ScatterConfig::default(),
+    );
+    assert!(
+        vels[0].length() > 0.1,
+        "scatter_chains should impart velocity"
+    );
+
+    let mut stack_pts = vec![Vec3A::new(0.0, 0.0, 0.0), Vec3A::new(0.0, 0.05, 0.0)];
+    let stack_prev = stack_pts.clone();
+    let mut hash = SpatialHash3D::new();
+    hash.build_a(&stack_pts, 0.2);
+    let contacts = project_chain_contacts(
+        &hash,
+        &mut stack_pts,
+        &stack_prev,
+        &[0, 1],
+        &[Vec3A::X, Vec3A::Z],
+        &StackedContactConfig::default(),
+    );
+    assert!(contacts > 0);
+    assert!(
+        stack_pts[1].z > 0.0,
+        "upper worm should receive riding thrust along its +Z heading"
+    );
+
+    // 5. Character coyote jump + landing speed event.
+    let floor_world = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, -0.5, 0.0),
+            half: Vec3::new(10.0, 0.5, 10.0),
+        }),
+    )]);
+    let mut ch = Character::new(Capsule {
+        center: Vec3::new(0.0, 3.0, 0.0),
+        half_segment: 0.5,
+        radius: 0.35,
+    });
+    let mut landed = 0.0f32;
+    for _ in 0..120 {
+        let out = ch.step_with_outcome(&floor_world, Vec3::ZERO, false, 1.0 / 60.0);
+        if out.landed_speed > 0.0 {
+            landed = out.landed_speed;
+            break;
+        }
+    }
+    assert!(
+        landed > 4.0,
+        "expected touchdown impact speed > 4 m/s, got {landed}"
+    );
+    // Step off / airborne coyote jump:
+    ch.body.center.y += 1.0;
+    ch.ground = None;
+    ch.vertical_speed = -1.0;
+    ch.jump_ungrounded();
+    assert_eq!(ch.vertical_speed, ch.jump_speed);
+    let moved = ch.step(&floor_world, Vec3::ZERO, false, 1.0 / 60.0);
+    assert!(
+        moved.y > 0.0,
+        "jump_ungrounded should launch upward on next step"
+    );
+
+    // 6. SIMD vs scalar parity + benchmark on resolve_blocks_with_limit.
+    let blocks = &cache.blocks;
+    if !blocks.is_empty() {
+        let old_p = Vec3::new(0.2, 0.08, 0.14);
+        let cur_p = Vec3::new(0.2, 0.02, 0.14);
+        let r_simd = resolve_blocks_with_limit(blocks, old_p, cur_p, 0.05, -0.025, 0.25);
+        let r_scal = resolve_blocks_scalar(blocks, old_p, cur_p, 0.05, -0.025, 0.25);
+        assert_eq!(r_simd.hits, r_scal.hits);
+        assert!((r_simd.position - r_scal.position).length() < 1e-5);
+
+        let iters = 50_000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(resolve_blocks_scalar(
+                blocks, old_p, cur_p, 0.05, -0.025, 0.25,
+            ));
+        }
+        let dt_scal = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(resolve_blocks_with_limit(
+                blocks, old_p, cur_p, 0.05, -0.025, 0.25,
+            ));
+        }
+        let dt_simd = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "PlanePatchCache resolve_blocks ({} blocks): scalar={dt_scal:.4} us | SIMD={dt_simd:.4} us ({:.2}x)",
+            blocks.len(),
+            dt_scal / dt_simd.max(1e-9),
+        );
+    }
+}

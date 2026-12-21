@@ -15,6 +15,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compile("crawlers_hdr", &all)?;
         #[cfg(feature = "hdr-water")]
         compile("water_hdr", &all)?;
+        #[cfg(feature = "decals")]
+        compile("decals_hdr", &all)?;
+        #[cfg(feature = "hdr-liquid")]
+        compile("liquid_hdr", &all)?;
         compile("depth_pyramid", &all)?;
         compile("occlusion", &all)?;
         compile("cluster_cull", &all)?;

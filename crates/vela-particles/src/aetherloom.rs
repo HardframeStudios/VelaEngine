@@ -2,6 +2,14 @@
 use crate::{Particle, Pool, Source, Style};
 use glam::{Vec2, Vec3};
 
+/// 3D swept-segment contact returned by [`Fields::sweep`].
+#[derive(Clone, Copy, Debug)]
+pub struct SweepContact {
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub velocity: Vec3,
+}
+
 /// Applications can supply moving colliders and vector fields without taking
 /// dependencies on a particular solver or scene representation.
 pub trait Fields {
@@ -15,14 +23,27 @@ pub trait Fields {
     fn surface(&self, _xz: Vec2) -> Option<Contact> {
         None
     }
+    /// 3D swept-segment collision hook for vertical walls, ceilings, multi-storey floors,
+    /// and dynamic doors (e.g. delegating to `SpatialWorld::raycast`).
+    /// Defaults to checking the 2D heightfield [`Self::surface`] at `to.xz`.
+    fn sweep(&self, _from: Vec3, to: Vec3) -> Option<SweepContact> {
+        let contact = self.surface(Vec2::new(to.x, to.z))?;
+        (to.y <= contact.height).then_some(SweepContact {
+            position: Vec3::new(to.x, contact.height, to.z),
+            normal: contact.normal,
+            velocity: contact.velocity,
+        })
+    }
 }
 impl Fields for () {}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
     pub height: f32,
     pub normal: Vec3,
     pub velocity: Vec3,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub enum Module {
     Vortex {
@@ -37,6 +58,7 @@ pub enum Module {
     /// Called once per batch, not once per row. Set age to lifetime to kill.
     Custom(fn(&mut [Particle], f32, &dyn Fields)),
 }
+
 impl Module {
     pub fn apply(self, rows: &mut [Particle], dt: f32, fields: &dyn Fields) {
         match self {
@@ -63,24 +85,30 @@ impl Module {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug)]
 pub enum Collision {
     Ignore,
     Kill,
     Bounce(f32),
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trigger {
     Impact,
     Death,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
     pub emitter: usize,
     pub trigger: Trigger,
-    /// Pre-response velocity, corrected contact position.
+    /// Pre-response velocity, corrected 3D contact position.
     pub particle: Particle,
+    /// Impact surface normal (`Vec3::ZERO` for [`Trigger::Death`]).
+    pub normal: Vec3,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Route {
     pub from: usize,
@@ -89,7 +117,8 @@ pub struct Route {
     pub count: usize,
     pub inherit_velocity: f32,
 }
-/// Initialize only the newly allocated rows, before update modules run.
+
+/// Runs once on each newly spawned slice, before the first integration step.
 pub type Initializer = fn(&mut [Particle], &dyn Fields);
 
 #[derive(Debug)]
@@ -102,9 +131,12 @@ pub struct Emitter {
     pub acceleration: Vec3,
     pub drag: f32,
     pub collision: Collision,
+    /// When `true`, continuous emissions & routed bursts overwrite the oldest live particles at capacity.
+    pub ring_overwrite: bool,
     pub spawn: Vec<Initializer>,
     pub update: Vec<Module>,
 }
+
 impl Emitter {
     pub fn new(capacity: usize, seed: u32, source: Source) -> Self {
         Self {
@@ -116,19 +148,26 @@ impl Emitter {
             acceleration: Vec3::ZERO,
             drag: 0.,
             collision: Collision::Ignore,
+            ring_overwrite: false,
             spawn: Vec::with_capacity(2),
             update: Vec::with_capacity(4),
         }
     }
+
     pub fn with(mut self, module: Module) -> Self {
         self.update.push(module);
         self
     }
+
     pub fn on_spawn(mut self, module: Initializer) -> Self {
         self.spawn.push(module);
         self
     }
+
     pub fn burst(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
+        if self.ring_overwrite {
+            return self.burst_ring(source, count, fields);
+        }
         let first = self.pool.live.len();
         let n = self.pool.burst(source, count);
         if n != 0 {
@@ -138,14 +177,29 @@ impl Emitter {
         }
         n
     }
+
+    pub fn burst_ring(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
+        let n = self.pool.burst_ring(source, count);
+        if n != 0 {
+            let first = self.pool.live.len() - n;
+            for init in &self.spawn {
+                init(&mut self.pool.live[first..], fields);
+            }
+        }
+        n
+    }
 }
+
 #[derive(Debug)]
 pub struct Aetherloom {
     pub emitters: Vec<Emitter>,
     pub routes: Vec<Route>,
     pub events: Vec<Event>,
     pub lost_events: u64,
+    /// Reusable pre-integration position scratch for 3D swept-segment collisions (zero steady-state allocs).
+    pub prev_positions: Vec<Vec3>,
 }
+
 impl Aetherloom {
     pub fn new(emitters: usize, events: usize) -> Self {
         Self {
@@ -153,13 +207,21 @@ impl Aetherloom {
             routes: Vec::with_capacity(emitters),
             events: Vec::with_capacity(events),
             lost_events: 0,
+            prev_positions: Vec::new(),
         }
     }
+
     pub fn add(&mut self, emitter: Emitter) -> usize {
         let id = self.emitters.len();
+        let cap = emitter.pool.live.capacity();
+        if !matches!(emitter.collision, Collision::Ignore) && cap > self.prev_positions.capacity() {
+            self.prev_positions
+                .reserve(cap - self.prev_positions.capacity());
+        }
         self.emitters.push(emitter);
         id
     }
+
     pub fn connect(&mut self, route: Route) -> bool {
         if route.from.max(route.to) >= self.emitters.len() {
             return false;
@@ -167,6 +229,7 @@ impl Aetherloom {
         self.routes.push(route);
         true
     }
+
     pub fn reset(&mut self) {
         self.events.clear();
         self.lost_events = 0;
@@ -175,6 +238,7 @@ impl Aetherloom {
             e.fraction = 0.;
         }
     }
+
     /// Route after every stack finishes. Even self-loops cannot recurse or
     /// update a newborn twice. Read `events` until the next step.
     pub fn step(&mut self, dt: f32, fields: &dyn Fields) {
@@ -192,28 +256,44 @@ impl Aetherloom {
             for stage in &e.update {
                 stage.apply(&mut e.pool.live, dt, fields);
             }
+            let collide = !matches!(e.collision, Collision::Ignore);
+            if collide {
+                self.prev_positions.clear();
+                self.prev_positions.reserve(e.pool.live.len());
+                self.prev_positions
+                    .extend(e.pool.live.iter().map(|p| p.position));
+            }
             e.pool.integrate(dt, e.acceleration, e.drag);
-            let mut send = |trigger, particle| {
+            let mut send = |trigger, particle, normal| {
                 if self.events.len() < self.events.capacity() {
                     self.events.push(Event {
                         emitter,
                         trigger,
                         particle,
+                        normal,
                     });
                 } else {
                     self.lost_events += 1;
                 }
             };
+            let prev_slice = self.prev_positions.as_slice();
+            let mut idx = 0usize;
             e.pool.live.retain_mut(|p| {
-                if !matches!(e.collision, Collision::Ignore)
-                    && p.position.y <= ceiling
-                    && let Some(contact) = fields.surface(Vec2::new(p.position.x, p.position.z))
-                    && p.position.y <= contact.height
+                let from = if collide {
+                    let v = prev_slice.get(idx).copied().unwrap_or(p.position);
+                    idx += 1;
+                    v
+                } else {
+                    p.position
+                };
+                if collide
+                    && p.position.y.min(from.y) <= ceiling
+                    && let Some(contact) = fields.sweep(from, p.position)
                 {
-                    p.position.y = contact.height;
+                    p.position = contact.position;
                     let speed = (p.velocity - contact.velocity).dot(contact.normal);
                     if speed < 0. {
-                        send(Trigger::Impact, *p);
+                        send(Trigger::Impact, *p, contact.normal);
                         match e.collision {
                             Collision::Kill => p.age = p.lifetime,
                             Collision::Bounce(b) => {
@@ -224,7 +304,7 @@ impl Aetherloom {
                     }
                 }
                 if p.age >= p.lifetime {
-                    send(Trigger::Death, *p);
+                    send(Trigger::Death, *p, Vec3::ZERO);
                     false
                 } else {
                     true

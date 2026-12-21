@@ -244,9 +244,18 @@ impl LitRenderer {
             }
             #[cfg(feature = "mip-blur")]
             {
-                self.vis_resolve.defer_mips = settings.hdr.hdr_blur_mips_after_effects
-                    && settings.hdr.linear_output
-                    && settings.hdr.mip_blur.is_none();
+                self.vis_resolve.linear_mips =
+                    settings.hdr.linear_output && settings.hdr.mip_blur.is_none();
+                self.vis_resolve.manual_mips = settings.hdr.linear_output
+                    && settings.hdr.mip_blur.is_none()
+                    && settings.hdr.blur_mips == Some(crate::HdrBlurMips::Manual);
+                self.vis_resolve.defer_mips = settings.hdr.linear_output
+                    && settings.hdr.mip_blur.is_none()
+                    && match settings.hdr.blur_mips {
+                        Some(crate::HdrBlurMips::AfterEffects) => true,
+                        Some(_) => false,
+                        None => settings.hdr.hdr_blur_mips_after_effects,
+                    };
                 if mip_levels > 0
                     && (self.screen.set_mip_scratch_levels(&self.device, mip_levels)
                         || self.vis_resolve.mips.is_none())

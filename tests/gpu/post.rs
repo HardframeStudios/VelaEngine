@@ -1166,3 +1166,218 @@ fn pbr_neutral_tonemapper_and_bodycam_black_floor() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(all(feature = "lighting", feature = "mip-blur", feature = "post"))]
+#[test]
+fn metal_post_timings_exclude_scene_overlap() -> Result<()> {
+    use vela::lighting::{
+        HdrBlurMips, LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_GTAO, STAGE_HDR,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    if !device.features().contains(w::Features::TIMESTAMP_QUERY) {
+        return Ok(());
+    }
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let out = support::target(&device, format, [640, 360]);
+    let view = out.create_view(&Default::default());
+    let mut scene = Scene::new();
+    let mesh_geo = Geometry::sphere_geometry(0.6, 18, 12)?;
+    for x in -3..=3 {
+        for z in -3..=3 {
+            scene
+                .add("s")
+                .at(x as f32 * 1.3, 0.0, z as f32 * 1.3)
+                .with(Mesh::new(
+                    mesh_geo.clone(),
+                    Material::metal(Vec3::new(0.5, 0.4, 0.3), 0.4),
+                ));
+        }
+    }
+    for i in 0..8 {
+        scene
+            .add("l")
+            .at(
+                (i % 4) as f32 * 2.5 - 3.75,
+                2.0,
+                (i / 4) as f32 * 2.5 - 1.25,
+            )
+            .with(PointLight::new(Vec3::new(1.0, 0.8, 0.6), 4.0, 8.0));
+    }
+    let camera = scene
+        .add("cam")
+        .at(0., 3.5, 8.5)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(55., 0.1, 80.))
+        .id();
+    scene.update_world();
+
+    for (name, post_cfg, blur_mips) in [
+        (
+            "bodycam_after_effects",
+            PostSettings::bodycam(),
+            HdrBlurMips::AfterEffects,
+        ),
+        (
+            "bodycam_after_opaque",
+            PostSettings::bodycam(),
+            HdrBlurMips::AfterOpaque,
+        ),
+    ] {
+        let mut pipe = LightingPipeline::new(&device, &queue, format, 640, 360, 256);
+        pipe.settings.stages = STAGE_HDR | STAGE_GTAO | STAGE_CLUSTERED_LIGHTS;
+        pipe.settings.hdr.enabled = true;
+        pipe.settings.hdr.linear_output = true;
+        pipe.settings.hdr.blur_mips = Some(blur_mips);
+        pipe.enable_post(post_cfg);
+        let mut last_tm = vela::lighting::PassTimings::default();
+        for f in 0..10 {
+            pipe.capture_extent(&mut scene, camera, [640, 360])?;
+            pipe.render_captured_with_effects(
+                &queue,
+                &mut scene,
+                camera,
+                &view,
+                (|_, _| Ok(()), |_p, _l, _e| {}),
+                |_| {},
+            )?;
+            let _ = device.poll(w::PollType::Poll);
+            let tm = pipe.renderer.poll_timings();
+            if tm.frame_ms.is_some() {
+                last_tm = tm;
+            }
+            if f == 9 {
+                device.poll(w::PollType::wait_indefinitely())?;
+                let tm = pipe.renderer.poll_timings();
+                if tm.frame_ms.is_some() {
+                    last_tm = tm;
+                }
+            }
+        }
+        let elapsed = last_tm
+            .elapsed_ms
+            .ok_or_else(|| anyhow::anyhow!("missing elapsed_ms"))?;
+        let frame = last_tm
+            .frame_ms
+            .ok_or_else(|| anyhow::anyhow!("missing frame_ms"))?;
+        let post = last_tm
+            .post_ms
+            .ok_or_else(|| anyhow::anyhow!("missing post_ms"))?;
+        assert!(
+            post >= 0.0 && elapsed + post <= frame + 0.05,
+            "{name}: post_ms ({post:.4}) overlapped scene elapsed_ms ({elapsed:.4}) vs frame_ms ({frame:.4})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "lighting", feature = "post"))]
+#[test]
+fn precompiled_wgsl_post_hooks_bodycam_dark_interior_and_capture_extent_at() -> Result<()> {
+    use vela::lighting::{LightingPipeline, STAGE_HDR};
+    use vela::post::contracts::{display_transform_contract, pre_tonemap_contract};
+    use vela::post::graph::{
+        display_transform_glsl_source, post_shader_include_dir, pre_tonemap_glsl_source,
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let out = support::target(&device, format, [64, 64]);
+    let view = out.create_view(&Default::default());
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene.add("red_wall").at(0.0, 0.0, -3.0).with(Mesh::new(
+        Geometry::box_geometry(6.0, 6.0, 0.2)?,
+        Material::glow(Vec3::new(1.0, 0.0, 0.0)),
+    ));
+    let camera = scene
+        .add("cam")
+        .at(0.0, 0.0, 2.0)
+        .look_at(Vec3::new(0.0, 0.0, -3.0))
+        .with(Camera::perspective(55.0, 0.1, 40.0))
+        .id();
+    scene.update_world();
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 32);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.hdr.enabled = true;
+    pipe.settings.hdr.linear_output = true;
+
+    // 1. PostSettings::bodycam_dark_interior() must produce exact [0, 0, 0] on zero radiance!
+    let mut dark_bc = PostSettings::bodycam_dark_interior();
+    dark_bc.temporal.feedback = 0.0;
+    dark_bc.bloom.strength = 0.0;
+    dark_bc.lens.grain = 0.0;
+    pipe.enable_post(dark_bc);
+
+    // Look away from the red wall via capture_extent_at without bumping scene.graph.epoch!
+    let epoch_before = scene.graph.epoch;
+    let look_away = Mat4::from_rotation_translation(
+        Quat::from_rotation_y(std::f32::consts::PI),
+        Vec3::new(0.0, 0.0, 2.0),
+    );
+    pipe.capture_extent_at(&scene, camera, look_away, [64, 64])?;
+    assert_eq!(
+        scene.graph.epoch, epoch_before,
+        "capture_extent_at must not mutate scene or bump graph epoch"
+    );
+    pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
+    let dark_px = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert_eq!(
+        [dark_px[0], dark_px[1], dark_px[2]],
+        [0, 0, 0],
+        "bodycam_dark_interior must preserve exact [0, 0, 0] black floor on zero radiance, got {dark_px:?}"
+    );
+
+    // 2. Compile pre-tonemap & display-transform WGSL via vela-shader (build.rs workflow)
+    //    and install via set_pre_tonemap_wgsl / set_display_transform_wgsl!
+    let inc = std::path::Path::new(post_shader_include_dir());
+    let pre_src = pre_tonemap_glsl_source("return vec3(radiance.b, radiance.r, radiance.g);");
+    let pre_pp = vela_shader::preprocess_str_with_includes(&pre_src, &[inc])?;
+    let pre_wgsl = vela_shader::compile_preprocessed(pre_pp, pre_tonemap_contract())?.wgsl;
+
+    let disp_src = display_transform_glsl_source("return clamp(color.bgr, vec3(0.0), vec3(1.0));");
+    let disp_pp = vela_shader::preprocess_str_with_includes(&disp_src, &[inc])?;
+    let disp_wgsl = vela_shader::compile_preprocessed(disp_pp, display_transform_contract())?.wgsl;
+
+    let mut lin = PostSettings::linear();
+    lin.lens.grain = 0.0;
+    pipe.enable_post(lin);
+    let post = pipe
+        .post
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing post processor"))?;
+    post.set_pre_tonemap_wgsl(Some(&pre_wgsl))?;
+
+    // Look at red wall -> pre-tonemap rotates (R, G, B) -> (B, R, G) = bright green!
+    let look_at_wall = Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0));
+    pipe.capture_extent_at(&scene, camera, look_at_wall, [64, 64])?;
+    pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
+    let green_px = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert!(
+        green_px[1] > 180 && green_px[0] < 30 && green_px[2] < 30,
+        "set_pre_tonemap_wgsl should swizzle red -> green, got {green_px:?}"
+    );
+
+    // Clear pre-tonemap and install display-transform WGSL (swizzles RGB -> BGR = bright blue!).
+    let post = pipe
+        .post
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing post processor"))?;
+    post.set_pre_tonemap_wgsl(None)?;
+    post.set_display_transform_wgsl(Some(&disp_wgsl))?;
+    pipe.capture_extent_at(&scene, camera, look_at_wall, [64, 64])?;
+    pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
+    let blue_px = read_texel::<4>(&device, &queue, &out, [32, 32])?;
+    assert!(
+        blue_px[2] > 180 && blue_px[0] < 30 && blue_px[1] < 30,
+        "set_display_transform_wgsl should swizzle red -> blue, got {blue_px:?}"
+    );
+    Ok(())
+}

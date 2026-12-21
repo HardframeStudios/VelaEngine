@@ -18,6 +18,22 @@ pub const CAMERA: u32 = 5;
 pub const WORLD: u32 = 6;
 pub const VIEW_COLOR: u32 = 7;
 
+/// Low 16 bits of [`Component::kind`] hold the component kind (`1..=7`);
+/// upper 16 bits carry additive backward-compatible flags.
+pub const KIND_MASK: u32 = 0xFFFF;
+/// Opt-in shadow casting flag for `POINT`, `SPOT`, and `AREA` lights.
+pub const FLAG_CAST_SHADOW: u32 = 1 << 16;
+/// Active/spawn camera marker flag for `CAMERA` components.
+pub const FLAG_ACTIVE: u32 = 1 << 17;
+/// Explicit shadow-disable flag for `SUN` (which casts shadows by default when unset).
+pub const FLAG_NO_SHADOW: u32 = 1 << 18;
+pub const KNOWN_FLAGS: u32 = FLAG_CAST_SHADOW | FLAG_ACTIVE | FLAG_NO_SHADOW;
+
+/// Marker component inserted on the active/spawn camera object when a V4 `CAMERA`
+/// component carries [`FLAG_ACTIVE`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveCamera;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ViewTransform {
@@ -139,8 +155,73 @@ pub struct Component {
     pub aspect: f32,
 }
 impl Component {
+    /// Component kind code stripped of upper-16-bit flags.
+    #[inline]
+    pub const fn kind_code(&self) -> u32 {
+        self.kind & KIND_MASK
+    }
+
+    /// Upper-16-bit flag mask stored inside [`Self::kind`].
+    #[inline]
+    pub const fn flags(&self) -> u32 {
+        self.kind & !KIND_MASK
+    }
+
+    /// Whether this light component casts shadows (`SUN` defaults to true unless
+    /// [`FLAG_NO_SHADOW`] is set; `POINT`/`SPOT`/`AREA` require [`FLAG_CAST_SHADOW`]).
+    #[inline]
+    pub const fn cast_shadow(&self) -> bool {
+        match self.kind_code() {
+            SUN => (self.kind & FLAG_NO_SHADOW) == 0,
+            POINT | SPOT | AREA => (self.kind & FLAG_CAST_SHADOW) != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this `CAMERA` component is marked as the active/spawn camera.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.kind_code() == CAMERA && (self.kind & FLAG_ACTIVE) != 0
+    }
+
+    /// Return a copy with shadow-casting flag set or cleared.
+    #[inline]
+    pub const fn with_cast_shadow(mut self, enabled: bool) -> Self {
+        match self.kind_code() {
+            SUN => {
+                if enabled {
+                    self.kind &= !FLAG_NO_SHADOW;
+                } else {
+                    self.kind |= FLAG_NO_SHADOW;
+                }
+            }
+            POINT | SPOT | AREA => {
+                if enabled {
+                    self.kind |= FLAG_CAST_SHADOW;
+                } else {
+                    self.kind &= !FLAG_CAST_SHADOW;
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Return a copy with [`FLAG_ACTIVE`] set or cleared (for `CAMERA` components).
+    #[inline]
+    pub const fn with_active(mut self, active: bool) -> Self {
+        if self.kind_code() == CAMERA {
+            if active {
+                self.kind |= FLAG_ACTIVE;
+            } else {
+                self.kind &= !FLAG_ACTIVE;
+            }
+        }
+        self
+    }
+
     pub fn color_management(&self) -> Option<ColorManagement> {
-        if self.kind != VIEW_COLOR {
+        if self.kind_code() != VIEW_COLOR || self.flags() != 0 {
             return None;
         }
         let [vt, lk, pad] = self.color;
@@ -173,11 +254,14 @@ impl Component {
         if node.parent != 0 || node.geometry != 0 {
             return Err(AssetError::Node);
         }
-        if self.kind == VIEW_COLOR {
+        if (self.flags() & !KNOWN_FLAGS) != 0 {
+            return Err(AssetError::Node);
+        }
+        if self.kind_code() == VIEW_COLOR {
             return self.color_management().map(|_| ()).ok_or(AssetError::Node);
         }
         let [a, b] = self.params;
-        let valid = match self.kind {
+        let valid = match self.kind_code() {
             CAMERA => self.aspect > 0. && self.value > 0. && self.value < 180. && a > 0. && b > a,
             SUN => a >= 0.,
             POINT | WORLD => true,
@@ -199,9 +283,12 @@ impl Component {
     pub fn attach(&self, scene: &mut Scene, id: Object, node: &Node) -> Result<(), SceneError> {
         let color = Vec3::from(self.color);
         let [a, b] = self.params;
-        match self.kind {
+        match self.kind_code() {
             CAMERA => {
                 scene.insert(id, Camera::perspective(self.value, a, b))?;
+                if self.is_active() {
+                    scene.insert(id, ActiveCamera)?;
+                }
             }
             SUN => {
                 let target =
@@ -211,24 +298,27 @@ impl Component {
                     DirectionalLight::new(color, self.value)
                         .with_target(target)
                         .with_source_radius(a)
-                        .with_shadows(true),
+                        .with_shadows(self.cast_shadow()),
                 )?;
             }
             POINT => {
                 scene.insert(
                     id,
-                    PointLight::new(color, self.value / (4. * PI), self.aspect),
+                    PointLight::new(color, self.value / (4. * PI), self.aspect)
+                        .with_shadows(self.cast_shadow()),
                 )?;
             }
             SPOT => {
                 scene.insert(
                     id,
-                    SpotLight::new(color, self.value / (4. * PI), self.aspect, a, b),
+                    SpotLight::new(color, self.value / (4. * PI), self.aspect, a, b)
+                        .with_shadows(self.cast_shadow()),
                 )?;
             }
             AREA => {
                 scene.insert(id, *self)?;
-                let mut rect = RectAreaLight::new(color, self.value, a, b);
+                let mut rect =
+                    RectAreaLight::new(color, self.value, a, b).with_shadows(self.cast_shadow());
                 if self.aspect > 0. {
                     rect.distance = self.aspect;
                 }

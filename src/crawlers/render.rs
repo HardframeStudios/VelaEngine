@@ -90,7 +90,7 @@ impl Renderer {
             (1..=Colony::MAX_COUNT).contains(&count),
             "invalid crawler capacity"
         );
-        let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        let (device, queue) = gpu::block_on(gpu::request_device(adapter))?;
         let contract = crate::shader_contracts::crawlers_contract();
         let module = create_checked_shader_module(&device, Some("Crawlers"), SHADER);
         let scene_layout = contract.create_bind_group_layout(&device, 0, Some("crawlers scene"));

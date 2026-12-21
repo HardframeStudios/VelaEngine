@@ -38,3 +38,23 @@ pub fn post_contract() -> ShaderContract {
     let contract = contract.fragment_entry("taa_velocity_fs");
     contract
 }
+
+/// Contract for a pre-tonemap hook shader (`fullscreen_vs` + `custom_fs`) compatible with
+/// [`crate::gpu::PostProcessor::set_pre_tonemap_wgsl`].
+pub fn pre_tonemap_contract() -> ShaderContract {
+    let mut contract = post_contract();
+    contract.entry_points.clear();
+    contract
+        .vertex_entry("fullscreen_vs")
+        .fragment_entry("custom_fs")
+}
+
+/// Contract for a display-transform hook shader (`fullscreen_vs` + `composite_fs`) compatible
+/// with [`crate::gpu::PostProcessor::set_display_transform_wgsl`].
+pub fn display_transform_contract() -> ShaderContract {
+    let mut contract = post_contract();
+    contract.entry_points.clear();
+    contract
+        .vertex_entry("fullscreen_vs")
+        .fragment_entry("composite_fs")
+}

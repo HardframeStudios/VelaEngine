@@ -228,10 +228,11 @@ pub fn water_contract() -> ShaderContract {
 #[cfg(feature = "particle-sprites")]
 pub fn sprites_contract() -> ShaderContract {
     ShaderContract::new("sprites")
-        .uniform(0, 0, "frame", StageMask::VERTEX, Some(80))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(128))
         .storage_ro(0, 1, "sprites", StageMask::VERTEX, Some(48))
         .vertex_entry("vertex")
         .fragment_entry("fragment")
+        .fragment_entry("fragment_alpha_lit")
 }
 
 #[cfg(feature = "gpu-liquid")]

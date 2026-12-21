@@ -101,7 +101,7 @@ impl PreprocessedGlsl {
 /// Source provider for `#include "..."` directives.
 pub enum IncludeSource<'a> {
     /// Resolve `#include` paths relative to the including file on disk.
-    FileSystem,
+    FileSystem(&'a [&'a Path]),
     /// Resolve `#include` names from an in-memory slice of `(name, source)` pairs.
     Memory(&'a [(&'a str, &'a str)]),
 }
@@ -237,27 +237,34 @@ impl<'a> Preprocessor<'a> {
         base_dir: Option<&Path>,
     ) -> Result<(), ShaderError> {
         match self.source {
-            IncludeSource::FileSystem => {
+            IncludeSource::FileSystem(extra_dirs) => {
                 let dir = base_dir.unwrap_or_else(|| Path::new("."));
                 let requested = dir.join(target);
                 let path = match requested.canonicalize() {
                     Ok(path) => path,
                     Err(err) => {
-                        // A missing bare name falls back to the shared headers shipped inside
-                        // this crate, so engine crates resolve `lighting.glsl` and friends from
-                        // one packaged copy on crates.io.
-                        let mut components = Path::new(target).components();
-                        let bare_name = matches!(
-                            (components.next(), components.next()),
-                            (Some(std::path::Component::Normal(_)), None)
-                        );
-                        let bundled = bare_name
-                            .then(|| shared_include_dir().join(target).canonicalize().ok())
-                            .flatten();
-                        bundled.ok_or(ShaderError::Io {
-                            path: requested.display().to_string(),
-                            message: err.to_string(),
-                        })?
+                        let extra = extra_dirs
+                            .iter()
+                            .find_map(|d| d.join(target).canonicalize().ok());
+                        if let Some(found) = extra {
+                            found
+                        } else {
+                            // A missing bare name falls back to the shared headers shipped inside
+                            // this crate, so engine crates resolve `lighting.glsl` and friends from
+                            // one packaged copy on crates.io.
+                            let mut components = Path::new(target).components();
+                            let bare_name = matches!(
+                                (components.next(), components.next()),
+                                (Some(std::path::Component::Normal(_)), None)
+                            );
+                            let bundled = bare_name
+                                .then(|| shared_include_dir().join(target).canonicalize().ok())
+                                .flatten();
+                            bundled.ok_or(ShaderError::Io {
+                                path: requested.display().to_string(),
+                                message: err.to_string(),
+                            })?
+                        }
                     }
                 };
                 let canonical_key = path.to_string_lossy().into_owned();
@@ -301,6 +308,15 @@ pub fn shared_include_dir() -> PathBuf {
 
 /// Preprocess a GLSL file on disk, expanding `#include "..."` directives recursively.
 pub fn preprocess_file(path: impl AsRef<Path>) -> Result<PreprocessedGlsl, ShaderError> {
+    preprocess_file_with_includes(path, &[])
+}
+
+/// Preprocess a GLSL file on disk, searching `extra_dirs` (e.g. `vela_lighting::shader_include_dir()`)
+/// for `#include "..."` directives not found adjacent to the including file.
+pub fn preprocess_file_with_includes(
+    path: impl AsRef<Path>,
+    extra_dirs: &[&Path],
+) -> Result<PreprocessedGlsl, ShaderError> {
     let path = path.as_ref();
     let path = path.canonicalize().map_err(|err| ShaderError::Io {
         path: path.display().to_string(),
@@ -311,9 +327,29 @@ pub fn preprocess_file(path: impl AsRef<Path>) -> Result<PreprocessedGlsl, Shade
         path: key.clone(),
         message: err.to_string(),
     })?;
-    let mut pp = Preprocessor::new(IncludeSource::FileSystem, raw.len() + 2048);
+    let mut pp = Preprocessor::new(IncludeSource::FileSystem(extra_dirs), raw.len() + 2048);
     pp.included_files.push(path.clone());
     pp.process_str(&key, path.parent(), &raw)?;
+    if !pp.version_emitted {
+        let mut with_ver = String::with_capacity(pp.output.len() + 16);
+        with_ver.push_str("#version 450\n");
+        with_ver.push_str(&pp.output);
+        pp.output = with_ver;
+    }
+    Ok(PreprocessedGlsl {
+        source: pp.output,
+        included_files: pp.included_files,
+    })
+}
+
+/// Preprocess an in-memory GLSL string resolving `#include "..."` from `extra_dirs` on disk
+/// (plus `shared_include_dir()`).
+pub fn preprocess_str_with_includes(
+    source: &str,
+    extra_dirs: &[&Path],
+) -> Result<PreprocessedGlsl, ShaderError> {
+    let mut pp = Preprocessor::new(IncludeSource::FileSystem(extra_dirs), source.len() + 2048);
+    pp.process_str("<memory>", None, source)?;
     if !pp.version_emitted {
         let mut with_ver = String::with_capacity(pp.output.len() + 16);
         with_ver.push_str("#version 450\n");

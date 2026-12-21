@@ -33,6 +33,36 @@ pub use std::rc::Rc as GpuRef;
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::sync::Arc as GpuRef;
 
+/// Synchronously drive a future to completion on the current thread using `std::task::Wake`
+/// and `std::thread::park`, avoiding external async-executor dependencies such as `pollster`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 pub const VERTEX_ATTRIBUTES: [w::VertexAttribute; 2] =

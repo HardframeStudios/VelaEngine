@@ -279,6 +279,10 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             ),
             #[cfg(feature = "hdr-water")]
             ("water_hdr", vela::lighting::gpu_water::WATER_HDR_SHADER),
+            #[cfg(feature = "decals")]
+            ("decals_hdr", vela::lighting::gpu_decals::DECALS_HDR_SHADER),
+            #[cfg(feature = "hdr-liquid")]
+            ("liquid_hdr", vela::lighting::gpu_liquid::LIQUID_HDR_SHADER),
             ("forward_lit", lg::FORWARD_LIT_SHADER),
             ("depth_pyramid", lg::DEPTH_PYRAMID_SHADER),
             ("occlusion", lg::OCCLUSION_SHADER),

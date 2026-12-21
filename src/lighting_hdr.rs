@@ -97,6 +97,61 @@ impl LightingPipeline {
         );
     }
 
+    /// Draw an opt-in [`vela_lighting::HdrDecalsPass`] (projected OBB decals) inside an `effects`
+    /// closure into `hdr_view` against `depth_view` and `vis_view` with full Group 0 lighting.
+    #[cfg(feature = "decals")]
+    pub fn draw_decals_hdr(
+        &self,
+        pass: &mut vela_lighting::HdrDecalsPass,
+        encoder: &mut w::CommandEncoder,
+        decal_count: u32,
+    ) {
+        pass.encode(
+            &self.renderer.device,
+            encoder,
+            &self.renderer.lit_bg,
+            &self.renderer.screen,
+            decal_count,
+        );
+    }
+
+    /// Accumulate a [`crate::gpu::liquid::LiquidPass`] against the reverse-Z scene depth buffer
+    /// and resolve it into `hdr_view` with full Group 0 indoor lighting via [`vela_lighting::HdrLiquidResolve`].
+    #[cfg(feature = "hdr-liquid")]
+    pub fn draw_liquid_hdr(
+        &self,
+        pass: &mut crate::gpu::liquid::LiquidPass,
+        resolve: &mut vela_lighting::HdrLiquidResolve,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        list: &RenderList,
+        config: vela_lighting::HdrLiquidConfig,
+    ) {
+        if pass.instances.is_empty() {
+            return;
+        }
+        let size = self.renderer.screen.hdr_texture.size();
+        pass.resize(&self.renderer.device, size);
+        pass.accumulate(encoder, &self.renderer.screen.depth_view);
+        let p = list.projection_matrix();
+        resolve.encode(
+            &self.renderer.device,
+            queue,
+            encoder,
+            &self.renderer.lit_bg,
+            &self.renderer.screen,
+            vela_lighting::HdrLiquidInputs {
+                front: &pass.front,
+                column: &pass.column,
+                layers_gen: pass.layers_gen,
+                inv_view: list.view_matrix().inverse().into(),
+                proj_xy: [p.x_axis.x, p.y_axis.y],
+                spacing: pass.last_spacing,
+                config,
+            },
+        );
+    }
+
     /// Current linear-HDR output view, reverse-Z depth view, extent and generation.
     #[cfg(feature = "hdr")]
     pub fn hdr_target(&self) -> HdrTarget<'_> {
@@ -133,6 +188,33 @@ impl LightingPipeline {
             0
         };
         self.list.capture(scene, camera, extent[0], extent[1])?;
+        Ok(())
+    }
+
+    /// Capture a view for an explicit `[width, height]` using an explicit camera `world`
+    /// transform without mutating `scene` or bumping `scene.graph.epoch`. Ideal for zero-latency
+    /// bone-mounted PiP rifle scopes and secondary cameras without invalidating CSM / local
+    /// shadow caches. Requires `scene` to already be clean (e.g. after `scene.update_world()`).
+    pub fn capture_extent_at(
+        &mut self,
+        scene: &crate::scene::Scene,
+        camera: crate::scene::Object,
+        world: glam::Mat4,
+        extent: [u32; 2],
+    ) -> Result<(), RenderError> {
+        self.list.gpu_clusters = self.supports_gpu_cull();
+        self.list.cluster_group = if !self.list.gpu_clusters && self.renderer.occlusion.is_some() {
+            crate::clusters::OCCLUSION_GROUP
+        } else {
+            0
+        };
+        self.list.extract_at(
+            scene,
+            camera,
+            glam::Affine3A::from_mat4(world),
+            extent[0],
+            extent[1],
+        )?;
         Ok(())
     }
 
@@ -360,7 +442,9 @@ impl LightingPipeline {
                 effects(self, &list, &mut encoder);
                 #[cfg(all(feature = "hdr", feature = "mip-blur"))]
                 if defer_mip_blur {
-                    self.renderer.encode_hdr_blur_mips(&mut encoder);
+                    if !self.renderer.vis_resolve.mips_encoded.get() {
+                        self.renderer.encode_hdr_blur_mips(&mut encoder);
+                    }
                     if !defer_post && let Some(timers) = &mut self.renderer.timers {
                         timers.defer_finish = false;
                         timers.finish(&mut encoder);

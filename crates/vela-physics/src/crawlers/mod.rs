@@ -14,6 +14,8 @@ pub const HZ: f32 = 60.;
 /// World units are metres, seconds and radians. Rebuild the colony to change
 /// its count, room, seed or bead dimensions. Gait parameters can change live.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Settings {
     pub count: usize,
     pub seed: u32,
@@ -204,6 +206,7 @@ impl Colony {
             return;
         }
         self.blast = Some((origin, self.time));
+        let cfg = chain::ScatterConfig::default();
         for ((points, velocity), worm) in self
             .points
             .as_chunks::<POINTS>()
@@ -212,15 +215,14 @@ impl Colony {
             .zip(self.velocities.as_chunks_mut::<POINTS>().0)
             .zip(&self.worms)
         {
-            let delta = points[POINTS / 2] - origin;
-            let impulse = (delta.with_y(0.).normalize_or(worm.axis)
-                + worm.axis * 0.36
-                + Vec3A::Y * (0.24 + worm.tint * 0.55))
-                * (speed * (0.56 + 0.13 * (worm.frequency - 6.))
-                    / (1. + 0.28 * delta.length_squared()));
-            for v in velocity {
-                *v += impulse;
-            }
+            let state = chain::ChainState {
+                phase: worm.phase,
+                frequency: worm.frequency,
+                axis: worm.axis,
+                tint: worm.tint,
+                heading: worm.heading,
+            };
+            chain::scatter_chain(points, velocity, &state, origin, speed, &cfg);
         }
     }
     /// Translate every world-space position inside the colony by `delta` for sliding-origin arenas.

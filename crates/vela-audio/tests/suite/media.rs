@@ -392,3 +392,183 @@ fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()>
     assert_eq!(actual, expected);
     Ok(())
 }
+
+#[cfg(all(feature = "archive", feature = "archive-qoa"))]
+#[test]
+fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
+    use std::time::Instant;
+    use vela_audio::{
+        Clip,
+        archive::{
+            VaudChannels, VaudEncoding, VaudOptions, decode_i16_le_bytes_to_frames,
+            decode_i16_to_frames, decode_i16_to_frames_scalar,
+        },
+        qoa::{decode_qoa_payload, decode_qoa_payload_scalar},
+    };
+
+    // 1. Exact SIMD vs scalar parity across unaligned lengths and tails (mono + stereo).
+    for len in [1usize, 3, 7, 8, 9, 15, 16, 17, 31, 63, 129, 5130] {
+        let mut mono_i16 = Vec::with_capacity(len);
+        let mut stereo_i16 = Vec::with_capacity(len * 2);
+        for i in 0..len {
+            let v = ((i as i32 * 3571) % 65535 - 32768) as i16;
+            mono_i16.push(v);
+            stereo_i16.push(v);
+            stereo_i16.push(v.saturating_neg());
+        }
+        let mut simd_m = vec![[0.; 2]; len];
+        let mut scal_m = vec![[0.; 2]; len];
+        decode_i16_to_frames(&mono_i16, 1, &mut simd_m);
+        decode_i16_to_frames_scalar(&mono_i16, 1, &mut scal_m);
+        assert_eq!(simd_m, scal_m, "mono i16 SIMD mismatch len={len}");
+
+        let mut simd_s = vec![[0.; 2]; len];
+        let mut scal_s = vec![[0.; 2]; len];
+        decode_i16_to_frames(&stereo_i16, 2, &mut simd_s);
+        decode_i16_to_frames_scalar(&stereo_i16, 2, &mut scal_s);
+        assert_eq!(simd_s, scal_s, "stereo i16 SIMD mismatch len={len}");
+
+        let mut raw_m = Vec::with_capacity(len * 2);
+        for &v in &mono_i16 {
+            raw_m.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut bytes_m = vec![[0.; 2]; len];
+        decode_i16_le_bytes_to_frames(&raw_m, 1, &mut bytes_m);
+        assert_eq!(bytes_m, scal_m, "mono le-bytes SIMD mismatch len={len}");
+    }
+
+    // 2. Roundtrip VAUD v2 F32, I16, and QOA (mono auto + stereo) + truncation rejection.
+    let n = 48_000usize;
+    let mut mono_samples = Vec::with_capacity(n);
+    let mut st = 0x1234_5678u32;
+    for i in 0..n {
+        let t = i as f32 / 24_000.0;
+        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = ((st >> 8) as f32 / 16_777_216.0 - 0.5) * 0.04;
+        let tone = (t * 220.0 * core::f32::consts::TAU).sin() * 0.45
+            + (t * 587.33 * core::f32::consts::TAU).sin() * 0.25;
+        mono_samples.push((tone + noise).clamp(-0.98, 0.98));
+    }
+    let clip = Clip::mono(24_000, &mono_samples);
+
+    let mut v1 = Vec::new();
+    clip.write(&mut v1)?;
+    let mut v2_i16 = Vec::new();
+    clip.write_v2(&mut v2_i16, VaudOptions::default())?;
+    let mut v2_qoa = Vec::new();
+    clip.write_v2(
+        &mut v2_qoa,
+        VaudOptions {
+            encoding: VaudEncoding::Qoa,
+            channels: VaudChannels::Auto,
+        },
+    )?;
+
+    assert_eq!(v2_i16.len(), 16 + n * 2);
+    assert!(
+        v2_qoa.len() * 4 < v2_i16.len(),
+        "QOA should beat 4:1 vs i16"
+    );
+
+    let dec_i16 = Clip::from_archive(&v2_i16)?;
+    let dec_qoa = Clip::from_archive(&v2_qoa)?;
+    assert_eq!(dec_i16.rate, 24_000);
+    assert_eq!(dec_qoa.rate, 24_000);
+    assert_eq!(dec_i16.frames.len(), n);
+    assert_eq!(dec_qoa.frames.len(), n);
+
+    let mut qoa_simd = vec![[0.; 2]; n];
+    let mut qoa_scal = vec![[0.; 2]; n];
+    decode_qoa_payload(&v2_qoa[16..], n, 1, &mut qoa_simd)?;
+    decode_qoa_payload_scalar(&v2_qoa[16..], n, 1, &mut qoa_scal)?;
+    assert_eq!(
+        qoa_simd, qoa_scal,
+        "QOA NEON/SIMD must match scalar bit-for-bit"
+    );
+
+    let mut sig_p = 0.0f64;
+    let mut err_p = 0.0f64;
+    for (a, b) in clip.frames.iter().zip(dec_qoa.frames.iter()) {
+        let s = f64::from(a[0]);
+        let e = s - f64::from(b[0]);
+        sig_p += s * s;
+        err_p += e * e;
+    }
+    let snr_db = 10.0 * (sig_p / err_p.max(1e-18)).log10();
+    assert!(snr_db > 38.0, "QOA SNR too low: {snr_db:.2} dB");
+
+    let stereo_frames: Vec<[f32; 2]> = (0..4096)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            [
+                (t * 440.0 * core::f32::consts::TAU).sin() * 0.6,
+                (t * 660.0 * core::f32::consts::TAU).cos() * 0.5,
+            ]
+        })
+        .collect();
+    let stereo_clip = Clip::new(48_000, stereo_frames);
+    let mut st_qoa = Vec::new();
+    stereo_clip.write_v2(
+        &mut st_qoa,
+        VaudOptions {
+            encoding: VaudEncoding::Qoa,
+            channels: VaudChannels::Auto,
+        },
+    )?;
+    assert_eq!(st_qoa[5], 2, "stereo auto-detection");
+    let dec_st = Clip::from_archive(&st_qoa)?;
+    assert_eq!(dec_st.frames.len(), 4096);
+
+    assert!(Clip::from_archive(&v2_i16[..v2_i16.len() - 1]).is_err());
+    assert!(Clip::from_archive(&v2_qoa[..v2_qoa.len() - 1]).is_err());
+
+    let bench_iters = 100usize;
+    let mut out = vec![[0.; 2]; n];
+    let i16_slice: Vec<i16> = (0..n).map(|i| (i * 193) as i16).collect();
+
+    let t0 = Instant::now();
+    for _ in 0..bench_iters {
+        decode_i16_to_frames_scalar(&i16_slice, 1, &mut out);
+        std::hint::black_box(&out);
+    }
+    let dt_i16_scalar = t0.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
+
+    let t1 = Instant::now();
+    for _ in 0..bench_iters {
+        decode_i16_le_bytes_to_frames(&v2_i16[16..], 1, &mut out);
+        std::hint::black_box(&out);
+    }
+    let dt_i16_simd = t1.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
+
+    let t2 = Instant::now();
+    for _ in 0..bench_iters {
+        decode_qoa_payload_scalar(&v2_qoa[16..], n, 1, &mut out)?;
+        std::hint::black_box(&out);
+    }
+    let dt_qoa_scalar = t2.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
+
+    let t3 = Instant::now();
+    for _ in 0..bench_iters {
+        decode_qoa_payload(&v2_qoa[16..], n, 1, &mut out)?;
+        std::hint::black_box(&out);
+    }
+    let dt_qoa_simd = t3.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
+
+    println!(
+        "VAUD v2 POC (48k mono frames = 2.0s @ 24kHz):\n         - Size: v1_f32={} B | v2_i16={} B ({:.2}x smaller) | v2_qoa={} B ({:.2}x smaller vs v1, {:.2}x vs i16, SNR={:.1} dB)\n         - i16->f32 decode: scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)\n         - QOA decode     : scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)",
+        v1.len(),
+        v2_i16.len(),
+        v1.len() as f64 / v2_i16.len() as f64,
+        v2_qoa.len(),
+        v1.len() as f64 / v2_qoa.len() as f64,
+        v2_i16.len() as f64 / v2_qoa.len() as f64,
+        snr_db,
+        dt_i16_scalar,
+        dt_i16_simd,
+        dt_i16_scalar / dt_i16_simd.max(1e-9),
+        dt_qoa_scalar,
+        dt_qoa_simd,
+        dt_qoa_scalar / dt_qoa_simd.max(1e-9),
+    );
+    Ok(())
+}

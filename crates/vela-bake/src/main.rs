@@ -36,6 +36,88 @@ fn parse_slot(s: &str) -> Result<Slot> {
     }
 }
 
+#[cfg(feature = "audio")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodecArg {
+    V1,
+    F32,
+    I16,
+    Qoa,
+}
+
+#[cfg(feature = "audio")]
+pub fn is_audio_input(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "wav" | "ogg" | "opus" | "flac"
+        )
+    })
+}
+
+#[cfg(feature = "audio")]
+pub fn bake_audio_file(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    audio_rate: Option<u32>,
+    codec: AudioCodecArg,
+    channels: vela::audio::archive::VaudChannels,
+) -> Result<(u64, u64, usize, u32)> {
+    use vela::audio::archive::{VaudEncoding, VaudOptions};
+    let in_bytes = std::fs::metadata(input)?.len();
+    let clip = vela::audio::decode::Decoder::open(input)?.clip()?;
+    let clip = match audio_rate {
+        Some(rate) => clip.resampled(rate)?,
+        None => clip,
+    };
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(output)?);
+    match codec {
+        AudioCodecArg::V1 => clip.write(&mut writer)?,
+        AudioCodecArg::F32 => clip.write_v2(
+            &mut writer,
+            VaudOptions {
+                encoding: VaudEncoding::F32,
+                channels,
+            },
+        )?,
+        AudioCodecArg::I16 => clip.write_v2(
+            &mut writer,
+            VaudOptions {
+                encoding: VaudEncoding::I16,
+                channels,
+            },
+        )?,
+        AudioCodecArg::Qoa => clip.write_v2(
+            &mut writer,
+            VaudOptions {
+                encoding: VaudEncoding::Qoa,
+                channels,
+            },
+        )?,
+    }
+    std::io::Write::flush(&mut writer)?;
+    let out_bytes = std::fs::metadata(output)?.len();
+    Ok((in_bytes, out_bytes, clip.frames.len(), clip.rate))
+}
+
+#[cfg(feature = "audio")]
+pub fn collect_audio_inputs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_audio_inputs(&path, out)?;
+        } else if is_audio_input(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 pub fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut input, mut output) = (None, None);
@@ -43,6 +125,12 @@ pub fn main() -> Result<()> {
     let mut benchmark = false;
     #[cfg(feature = "audio")]
     let mut audio_rate = None;
+    #[cfg(feature = "audio")]
+    let mut audio_codec = AudioCodecArg::I16;
+    #[cfg(feature = "audio")]
+    let mut audio_channels = vela::audio::archive::VaudChannels::Auto;
+    #[cfg(feature = "audio")]
+    let mut audio_flag_used = false;
     #[cfg(feature = "png")]
     let mut base = None;
     #[cfg(feature = "hdr")]
@@ -59,7 +147,7 @@ pub fn main() -> Result<()> {
                 println!("{USAGE}");
                 #[cfg(feature = "audio")]
                 println!(
-                    "vela-bake INPUT.wav OUTPUT.vaud [--audio-rate HZ] (also accepts enabled music codecs)"
+                    "vela-bake INPUT(.wav|DIR) OUTPUT(.vaud|DIR) [--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo]"
                 );
                 return Ok(());
             }
@@ -110,7 +198,31 @@ pub fn main() -> Result<()> {
             "--samples" => opts.env_samples = value()?.parse()?,
             "--benchmark" => benchmark = true,
             #[cfg(feature = "audio")]
-            "--audio-rate" => audio_rate = Some(value()?.parse::<u32>()?),
+            "--audio-rate" => {
+                audio_rate = Some(value()?.parse::<u32>()?);
+                audio_flag_used = true;
+            }
+            #[cfg(feature = "audio")]
+            "--audio-codec" => {
+                audio_codec = match value()?.as_str() {
+                    "v1" => AudioCodecArg::V1,
+                    "f32" => AudioCodecArg::F32,
+                    "i16" | "pcm16" => AudioCodecArg::I16,
+                    "qoa" => AudioCodecArg::Qoa,
+                    _ => bail!("expected v1, f32, i16 or qoa"),
+                };
+                audio_flag_used = true;
+            }
+            #[cfg(feature = "audio")]
+            "--audio-channels" => {
+                audio_channels = match value()?.as_str() {
+                    "auto" => vela::audio::archive::VaudChannels::Auto,
+                    "mono" | "1" => vela::audio::archive::VaudChannels::Mono,
+                    "stereo" | "2" => vela::audio::archive::VaudChannels::Stereo,
+                    _ => bail!("expected auto, mono or stereo"),
+                };
+                audio_flag_used = true;
+            }
             #[cfg(feature = "png")]
             "--base-color" => base = Some(PathBuf::from(value()?)),
             #[cfg(feature = "hdr")]
@@ -126,28 +238,70 @@ pub fn main() -> Result<()> {
     let input = input.context(USAGE)?;
     let output = output.unwrap_or_else(|| input.with_extension("vela"));
     #[cfg(feature = "audio")]
-    if output
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("vaud"))
-    {
-        let clip = vela::audio::decode::Decoder::open(&input)?.clip()?;
-        let clip = match audio_rate {
-            Some(rate) => clip.resampled(rate)?,
-            None => clip,
+    if input.is_dir() {
+        let mut files = Vec::new();
+        collect_audio_inputs(&input, &mut files)?;
+        files.sort();
+        ensure!(
+            !files.is_empty(),
+            "no audio files found in {}",
+            input.display()
+        );
+        let out_dir = if output == input.with_extension("vela") {
+            input.clone()
+        } else {
+            output
         };
-        let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
-        clip.write(&mut writer)?;
-        std::io::Write::flush(&mut writer)?;
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        for src in &files {
+            let rel = src.strip_prefix(&input).unwrap_or(src.as_path());
+            let dst = out_dir.join(rel).with_extension("vaud");
+            let (in_b, out_b, frames, rate) =
+                bake_audio_file(src, &dst, audio_rate, audio_codec, audio_channels)?;
+            total_in += in_b;
+            total_out += out_b;
+            println!(
+                "{}: {} frames at {} Hz ({} B -> {} B)",
+                dst.display(),
+                frames,
+                rate,
+                in_b,
+                out_b
+            );
+        }
         println!(
-            "{}: {} stereo frames at {} Hz",
-            output.display(),
-            clip.frames.len(),
-            clip.rate
+            "baked {} audio files ({:?}): {:.2} MiB -> {:.2} MiB",
+            files.len(),
+            audio_codec,
+            total_in as f64 / (1024.0 * 1024.0),
+            total_out as f64 / (1024.0 * 1024.0),
         );
         return Ok(());
     }
     #[cfg(feature = "audio")]
-    ensure!(audio_rate.is_none(), "--audio-rate requires .vaud output");
+    if output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vaud"))
+    {
+        let (in_b, out_b, frames, rate) =
+            bake_audio_file(&input, &output, audio_rate, audio_codec, audio_channels)?;
+        println!(
+            "{}: {} frames at {} Hz ({:?}, {} B -> {} B)",
+            output.display(),
+            frames,
+            rate,
+            audio_codec,
+            in_b,
+            out_b
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "audio")]
+    ensure!(
+        !audio_flag_used,
+        "--audio-rate/--audio-codec/--audio-channels require .vaud or directory output"
+    );
     #[cfg(feature = "animation")]
     if output
         .extension()
@@ -204,15 +358,23 @@ pub fn main() -> Result<()> {
                 Slot::Emissive => "emissive",
                 Slot::Environment => "environment",
             };
+            let codec_name = match (semantic, t.header.codec()) {
+                (Slot::Environment, _) => "bc6h",
+                (Slot::Normal, _) => "bc5",
+                (_, Some(vela::asset::ImageCodec::Bc1)) => "bc1",
+                _ => "bc7",
+            };
             Some(vela_devtools::serde_json::json!({
                 "slot": name,
                 "bucket": bucket,
+                "codec": codec_name,
                 "width": t.header.width,
                 "height": t.header.height,
                 "layers": t.header.layers,
                 "mips": t.header.mip_count(),
                 "bytes": t.bytes.len(),
                 "upscale_waste_bytes": t.upscale_waste_bytes,
+                "bc1_blocked_by": t.bc1_blocked_by,
             }))
         })
         .collect();

@@ -25,6 +25,8 @@ pub struct Inspector {
     pub fallback: Option<(Instant, wgpu::TextureView)>,
     #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
     pub staging: readback::Pool,
+    #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+    pub occluded_seeded: bool,
     pub recorder: Recorder,
     pub probe: Probe,
     pub paused: bool,
@@ -42,6 +44,8 @@ impl Inspector {
             fallback: None,
             #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
             staging: Default::default(),
+            #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+            occluded_seeded: false,
             recorder: Recorder::new(capacity),
             probe: Probe::default(),
             paused: false,
@@ -397,12 +401,26 @@ pub struct LiveTarget<'a> {
 
 /// Non-blocking DevTools HTTP/MCP bridge for standalone render loops that own a
 /// [`Scene`] and [`RenderList`] directly instead of driving [`App`].
+/// Inputs for [`LiveBridge::publish_world`] (`App`-owning hosts with [`World`], [`FrameStats`],
+/// and optional per-system timing [`Span`]s).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LiveWorldTarget<'a> {
+    pub world: &'a World,
+    pub camera: Object,
+    pub view: &'a RenderList,
+    pub paused: bool,
+    pub stats: Option<FrameStats>,
+    pub systems: Vec<Span>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LiveBridge {
     pub inspector: Inspector,
     pub server: Option<web::Server>,
     pub last_publish: std::time::Instant,
     pub pending_reply: Option<std::sync::mpsc::SyncSender<Reply>>,
+    /// Deferred custom-command JSON payload sent only after the fresh frame is published.
+    pub pending_payload: Option<Value>,
     pub force_publish: bool,
     pub interval: std::time::Duration,
     pub publish_while_paused: bool,
@@ -438,6 +456,7 @@ impl LiveBridge {
             server,
             last_publish: std::time::Instant::now() - std::time::Duration::from_secs(1),
             pending_reply: None,
+            pending_payload: None,
             force_publish: false,
             interval,
             publish_while_paused: false,
@@ -500,7 +519,8 @@ impl LiveBridge {
             Command::Custom { name, args } => match on_custom(&name, &args) {
                 Ok(value) => {
                     self.force_publish = true;
-                    let _ = req.reply.send(Ok(value));
+                    self.pending_reply = Some(req.reply);
+                    self.pending_payload = Some(value);
                     (false, None)
                 }
                 Err(msg) => {
@@ -512,9 +532,11 @@ impl LiveBridge {
     }
 
     /// Capture the live [`Scene`] & [`RenderList`] when due (on first frame, pending command,
-    /// or throttled while a client is watching), call `fill` to attach app metrics, and reply.
+    /// or throttled while a client is watching), call `fill` to attach app metrics, and send any
+    /// deferred command reply (including `Command::Custom` payloads) after publishing.
     pub fn publish(&mut self, target: &LiveTarget<'_>, fill: impl FnOnce(&mut Frame)) {
         let reply = self.pending_reply.take();
+        let payload = self.pending_payload.take();
         if self.server.is_none() && reply.is_none() {
             self.force_publish = false;
             return;
@@ -547,11 +569,104 @@ impl LiveBridge {
             }
         }
         if let Some(tx) = reply {
-            let _ = tx.send(Ok(json!({
-                "paused": target.paused,
-                "capture": self.inspector.recorder.sequence,
-                "frame": target.time.frame()
-            })));
+            let body = payload.unwrap_or_else(|| {
+                json!({
+                    "paused": target.paused,
+                    "capture": self.inspector.recorder.sequence,
+                    "frame": target.time.frame()
+                })
+            });
+            let _ = tx.send(Ok(body));
         }
+    }
+
+    /// Capture a full [`World`] (including watched resources, optional [`FrameStats`],
+    /// and system timing spans) when due, call `fill` to attach app metrics, and release any
+    /// deferred command reply after the fresh frame is published.
+    pub fn publish_world(&mut self, target: LiveWorldTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+        let reply = self.pending_reply.take();
+        let payload = self.pending_payload.take();
+        if self.server.is_none() && reply.is_none() {
+            self.force_publish = false;
+            return;
+        }
+        let due = self.force_publish
+            || reply.is_some()
+            || self.inspector.recorder.sequence == 0
+            || (self.inspector.recorder.hub.watch.watched()
+                && (self.publish_while_paused || !target.paused)
+                && self.last_publish.elapsed() >= self.interval);
+        self.force_publish = false;
+        if due {
+            self.last_publish = std::time::Instant::now();
+            match self
+                .inspector
+                .probe
+                .capture(target.world, target.camera, target.view)
+            {
+                Ok(mut frame) => {
+                    if !target.systems.is_empty() {
+                        frame.systems = target.systems;
+                    }
+                    if let Some(stats) = target.stats {
+                        let s = &mut frame.sample;
+                        s.fixed_steps = stats.fixed_steps;
+                        s.clamped_ms = ms(stats.clamped);
+                        s.skipped_ticks = stats.skipped_ticks;
+                        s.transforms = stats.transforms;
+                        if !stats.clamped.is_zero() {
+                            frame
+                                .warnings
+                                .push(format!("Clamped {:.2} ms of host delta", s.clamped_ms));
+                        }
+                        if stats.skipped_ticks > 0 {
+                            frame
+                                .warnings
+                                .push(format!("Skipped {} fixed ticks", stats.skipped_ticks));
+                        }
+                        s.warnings = frame.warnings.len();
+                    }
+                    fill(&mut frame);
+                    self.inspector.recorder.publish(frame, target.paused);
+                }
+                Err(e) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(Error::msg(e.to_string())));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = reply {
+            let body = payload.unwrap_or_else(|| {
+                json!({
+                    "paused": target.paused,
+                    "capture": self.inspector.recorder.sequence,
+                    "frame": target.world.time.frame()
+                })
+            });
+            let _ = tx.send(Ok(body));
+        }
+    }
+
+    /// Forward surface capture for screenshots / video recording to [`Inspector::capture_surface`].
+    #[cfg(feature = "devtools-capture")]
+    pub fn capture_surface(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) {
+        self.inspector.capture_surface(device, queue, texture);
+    }
+
+    /// Forward occluded offscreen target acquisition to [`Inspector::occluded_target`].
+    #[cfg(feature = "devtools-capture")]
+    pub fn occluded_target(
+        &mut self,
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> Option<wgpu::TextureView> {
+        self.inspector.occluded_target(device, config)
     }
 }

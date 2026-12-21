@@ -4,9 +4,11 @@
 pub mod window;
 pub use window::*;
 
+use crate::gpu::wgpu as w;
+#[cfg(feature = "devtools")]
 use crate::{
     devtools::{Inspector, Value, json},
-    gpu::{self, wgpu as w},
+    gpu,
     pacing::FramePacer,
     winit::{
         application::ApplicationHandler,
@@ -16,7 +18,10 @@ use crate::{
         window::{Window, WindowId},
     },
 };
-use anyhow::{Context, bail, ensure};
+#[cfg(feature = "devtools")]
+use anyhow::bail;
+use anyhow::{Context, ensure};
+#[cfg(feature = "devtools")]
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -73,6 +78,7 @@ pub fn value(args: &mut dyn Iterator<Item = String>, flag: &str) -> anyhow::Resu
         .with_context(|| format!("missing value for {flag}"))
 }
 
+#[cfg(feature = "devtools")]
 pub trait Preview: Sized {
     type Setup;
     fn new(
@@ -97,12 +103,14 @@ pub trait Preview: Sized {
     fn metrics(&self) -> anyhow::Result<Value>;
 }
 
+#[cfg(feature = "devtools")]
 pub struct Report {
     pub info: w::AdapterInfo,
     pub resolution: [u32; 2],
     pub payload: Value,
 }
 
+#[cfg(feature = "devtools")]
 pub fn save_ppm(
     readback: &w::Buffer,
     rgb: &mut Vec<u8>,
@@ -116,6 +124,7 @@ pub fn save_ppm(
     Ok(())
 }
 
+#[cfg(feature = "devtools")]
 pub fn run<P: Preview>(
     title: &str,
     size: [u32; 2],
@@ -166,6 +175,7 @@ pub fn offscreen(
         .create_view(&Default::default())
 }
 
+#[cfg(feature = "devtools")]
 pub fn headless<P: Preview>(
     title: &str,
     size: [u32; 2],
@@ -173,7 +183,7 @@ pub fn headless<P: Preview>(
     opts: Options,
 ) -> anyhow::Result<Option<Report>> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let frames = opts.frames.unwrap_or(if opts.benchmark { 180 } else { 60 });
     ensure!((1..=1000000).contains(&frames), "invalid frame count");
@@ -259,6 +269,7 @@ pub fn headless<P: Preview>(
     }))
 }
 
+#[cfg(feature = "devtools")]
 pub struct Session<P: Preview> {
     pub window: Arc<Window>,
     pub surface: w::Surface<'static>,
@@ -274,6 +285,7 @@ pub struct Session<P: Preview> {
     pub pacer: FramePacer,
 }
 
+#[cfg(feature = "devtools")]
 impl<P: Preview> Session<P> {
     pub fn new(
         events: &ActiveEventLoop,
@@ -294,7 +306,7 @@ impl<P: Preview> Session<P> {
         descriptor.flags = gpu::instance_flags();
         let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+        let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
@@ -437,6 +449,7 @@ impl<P: Preview> Session<P> {
     }
 }
 
+#[cfg(feature = "devtools")]
 pub struct Host<P: Preview> {
     pub title: String,
     pub size: [u32; 2],
@@ -446,6 +459,7 @@ pub struct Host<P: Preview> {
     pub error: Option<anyhow::Error>,
 }
 
+#[cfg(feature = "devtools")]
 impl<P: Preview> ApplicationHandler for Host<P> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if let (Some(setup), Some(options)) = (self.setup.take(), self.options.take()) {

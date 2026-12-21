@@ -38,7 +38,8 @@ macro_rules! lighting_shadow_settle_methods {
                 self.dirty_caster_bits.resize(words, 0);
             }
             self.dirty_caster_bits.fill(0);
-            if table.incremental_move_sync {
+            let has_fresh_moves = table.incremental_move_sync && table.refreshed > 0;
+            if has_fresh_moves {
                 for &row in &table.dirty {
                     let row = row as usize;
                     if row < rows {
@@ -47,7 +48,7 @@ macro_rules! lighting_shadow_settle_methods {
                 }
             }
             let mut changed = false;
-            if table.incremental_move_sync {
+            if has_fresh_moves {
                 for (cascade, page) in self.settled_pages.iter_mut().enumerate() {
                     for &row in &table.dirty {
                         let row = row as usize;

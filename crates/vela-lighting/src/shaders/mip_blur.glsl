@@ -1,6 +1,8 @@
 #version 450
 // One invocation owns a quarter-resolution pixel and all its half-resolution
-// children. Keep coverage premultiplied across both reductions and sampling.
+// children. `mip_blur_cs` keeps coverage premultiplied across both reductions
+// for distance blur; `mip_blur_linear_cs` averages raw linear HDR RGB without
+// alpha weighting so custom linear-HDR passes writing alpha < 1 never darken mips.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform texture2D src;
 layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D level1;
@@ -8,7 +10,11 @@ layout(rgba16f, set = 0, binding = 2) uniform writeonly image2D level2;
 
 vec4 weighted(ivec2 p) {
     vec4 c = texelFetch(src, p, 0);
+#ifdef ENTRY_mip_blur_linear_cs
+    return vec4(c.rgb, 1.0);
+#else
     return vec4(c.rgb, 1.0) * min(c.a, 1.0);
+#endif
 }
 
 // Include the last odd row/column instead of leaving a sharp border.

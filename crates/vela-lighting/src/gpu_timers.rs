@@ -7,7 +7,7 @@ use crate::PassTimings;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
-pub const TIMER_RING: usize = 3;
+pub const TIMER_RING: usize = 4;
 pub const STAGE_SLOTS: usize = 17 + cfg!(feature = "frame-timing") as usize;
 #[cfg(feature = "frame-timing")]
 pub const SLOT_COMPOSITE: usize = 17;
@@ -50,6 +50,7 @@ pub const SLOT_POST: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
     Idle,
+    DeferredWait,
     DeferredResolve,
     Mapping,
 }
@@ -234,18 +235,31 @@ impl StageTimers {
                 if let Ok(bytes) = slot_ref.staging.get_mapped_range(..) {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
                     let mut first = u64::MAX;
+                    let mut last_scene_end = 0u64;
                     let mut last_frame_end = 0u64;
                     let mut frame_ms_opt = None;
                     let mut intervals = [(0, 0); MAX_TIMER_SPANS];
                     let mut count = 0;
                     let mut sums = [0.0f64; STAGE_SLOTS];
                     let mut valid = [false; STAGE_SLOTS];
-                    for (span_idx, &slot_u8) in slot_ref.inflight_slots[..slot_ref.inflight_count]
-                        .iter()
-                        .enumerate()
-                    {
+                    let inflight = &slot_ref.inflight_slots[..slot_ref.inflight_count];
+                    let is_tail_slot = |slot: usize| -> bool {
+                        #[cfg(feature = "frame-timing")]
+                        {
+                            slot == SLOT_POST || slot == SLOT_COMPOSITE
+                        }
+                        #[cfg(not(feature = "frame-timing"))]
+                        {
+                            slot == SLOT_POST
+                        }
+                    };
+                    // Pass 1: record all scene passes and establish `first` and `last_scene_end`.
+                    for (span_idx, &slot_u8) in inflight.iter().enumerate() {
                         let slot = slot_u8 as usize;
-                        if slot >= STAGE_SLOTS || (slot_ref.inflight_mask & (1u32 << slot)) == 0 {
+                        if slot >= STAGE_SLOTS
+                            || is_tail_slot(slot)
+                            || (slot_ref.inflight_mask & (1u32 << slot)) == 0
+                        {
                             continue;
                         }
                         let start = ticks[span_idx * 2];
@@ -257,12 +271,41 @@ impl StageTimers {
                             sums[slot] += delta as f64 * self.ms_per_tick;
                             valid[slot] = true;
                             first = first.min(start);
+                            last_scene_end = last_scene_end.max(end);
                             last_frame_end = last_frame_end.max(end);
-                            #[cfg(feature = "frame-timing")]
-                            let is_composite = slot == SLOT_COMPOSITE;
-                            #[cfg(not(feature = "frame-timing"))]
-                            let is_composite = false;
-                            if is_composite || slot == SLOT_POST {
+                            intervals[count] = (start, end);
+                            count += 1;
+                        }
+                    }
+                    // Pass 2: record post/composite spans. On TBDR GPUs (Apple Silicon Metal),
+                    // fullscreen post passes have no vertex-stage texture inputs so `startOfVertex`
+                    // can run concurrently with the preceding lighting/mip-blur fragment pass while
+                    // post fragments wait on `hdr_view`. Clamping effective start to `last_scene_end`
+                    // isolates actual post-processing GPU time without affecting non-overlapping GPUs.
+                    for (span_idx, &slot_u8) in inflight.iter().enumerate() {
+                        let slot = slot_u8 as usize;
+                        if slot >= STAGE_SLOTS
+                            || !is_tail_slot(slot)
+                            || (slot_ref.inflight_mask & (1u32 << slot)) == 0
+                        {
+                            continue;
+                        }
+                        let start = ticks[span_idx * 2];
+                        let end = ticks[span_idx * 2 + 1];
+                        if start == 0 || end == 0 || end == u64::MAX {
+                            continue;
+                        }
+                        if end >= start {
+                            let eff_start = if last_scene_end > 0 {
+                                start.max(last_scene_end)
+                            } else {
+                                start
+                            };
+                            if let Some(delta) = end.checked_sub(eff_start) {
+                                sums[slot] += delta as f64 * self.ms_per_tick;
+                                valid[slot] = true;
+                                first = first.min(start);
+                                last_frame_end = last_frame_end.max(end);
                                 frame_ms_opt = end
                                     .checked_sub(first)
                                     .map(|dt| dt as f64 * self.ms_per_tick);
@@ -270,10 +313,7 @@ impl StageTimers {
                                 {
                                     self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
                                 }
-                                continue;
                             }
-                            intervals[count] = (start, end);
-                            count += 1;
                         }
                     }
                     let slot_ms =
@@ -414,8 +454,10 @@ impl StageTimers {
     /// Resolve any slots whose Metal post/composite timestamp resolution was deferred to this submission.
     pub fn resolve_deferred(&mut self, encoder: &mut w::CommandEncoder) {
         for slot in &mut self.ring {
-            if slot.state == SlotState::DeferredResolve {
-                slot.resolve_and_map(encoder);
+            match slot.state {
+                SlotState::DeferredResolve => slot.resolve_and_map(encoder),
+                SlotState::DeferredWait => slot.state = SlotState::DeferredResolve,
+                SlotState::Idle | SlotState::Mapping => {}
             }
         }
     }
@@ -460,7 +502,7 @@ impl StageTimers {
             // resolves counters in the same submission. Keep this ring slot
             // reserved and copy it in the next submission while another ring
             // slot records the next frame at full cadence.
-            slot.state = SlotState::DeferredResolve;
+            slot.state = SlotState::DeferredWait;
             return;
         }
         slot.resolve_and_map(encoder);

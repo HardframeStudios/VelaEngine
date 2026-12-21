@@ -2,6 +2,16 @@
 //! one uniform upload per emitter and no readback, sorting or CPU simulation.
 use wgpu as w;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/particles.wgsl"));
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticleBlendMode {
+    /// Additive Gaussian glow billboards (`One + One`).
+    #[default]
+    Additive,
+    /// Alpha-blended lit opaque/wet droplets (`SrcAlpha / OneMinusSrcAlpha`, `ColorWrites::COLOR`
+    /// to preserve `hdr_view` alpha for `mip-blur`).
+    AlphaLit,
+}
+
 pub struct Pipeline {
     pub compute: w::ComputePipeline,
     pub draw: w::RenderPipeline,
@@ -12,6 +22,16 @@ impl Pipeline {
         device: &w::Device,
         format: w::TextureFormat,
         depth: Option<w::TextureFormat>,
+    ) -> Self {
+        Self::new_with_mode(device, format, depth, ParticleBlendMode::Additive)
+    }
+
+    /// Billboards with selectable [`ParticleBlendMode`] (`Additive` glow or `AlphaLit` wet droplets).
+    pub fn new_with_mode(
+        device: &w::Device,
+        format: w::TextureFormat,
+        depth: Option<w::TextureFormat>,
+        mode: ParticleBlendMode,
     ) -> Self {
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("particles"),
@@ -25,17 +45,28 @@ impl Pipeline {
             compilation_options: Default::default(),
             cache: vela_shader::pipeline_cache!(device),
         });
-        let blend = w::BlendState {
-            color: w::BlendComponent {
-                src_factor: w::BlendFactor::One,
-                dst_factor: w::BlendFactor::One,
-                operation: w::BlendOperation::Add,
-            },
-            alpha: w::BlendComponent {
-                src_factor: w::BlendFactor::Zero,
-                dst_factor: w::BlendFactor::One,
-                operation: w::BlendOperation::Add,
-            },
+        let (blend, entry_point, write_mask) = match mode {
+            ParticleBlendMode::Additive => (
+                w::BlendState {
+                    color: w::BlendComponent {
+                        src_factor: w::BlendFactor::One,
+                        dst_factor: w::BlendFactor::One,
+                        operation: w::BlendOperation::Add,
+                    },
+                    alpha: w::BlendComponent {
+                        src_factor: w::BlendFactor::Zero,
+                        dst_factor: w::BlendFactor::One,
+                        operation: w::BlendOperation::Add,
+                    },
+                },
+                "spark",
+                w::ColorWrites::ALL,
+            ),
+            ParticleBlendMode::AlphaLit => (
+                w::BlendState::ALPHA_BLENDING,
+                "alpha_lit",
+                w::ColorWrites::COLOR,
+            ),
         };
         let draw = device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("particle billboards"),
@@ -52,12 +83,12 @@ impl Pipeline {
             },
             fragment: Some(w::FragmentState {
                 module: &module,
-                entry_point: Some("spark"),
+                entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(w::ColorTargetState {
                     format,
                     blend: Some(blend),
-                    write_mask: w::ColorWrites::ALL,
+                    write_mask,
                 })],
             }),
             primitive: w::PrimitiveState {

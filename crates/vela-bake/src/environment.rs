@@ -48,6 +48,7 @@ pub fn compress_with_effort(
             diffuse: Some(probe.diffuse),
             bytes: bytemuck::cast_slice(&probe.texels).to_vec(),
             upscale_waste_bytes: 0,
+            bc1_blocked_by: Vec::new(),
         });
     }
     let settings = Settings::new(Format::Bc6hUf16, effort);
@@ -71,5 +72,6 @@ pub fn compress_with_effort(
         diffuse: Some(probe.diffuse),
         bytes,
         upscale_waste_bytes: 0,
+        bc1_blocked_by: Vec::new(),
     })
 }

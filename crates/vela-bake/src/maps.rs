@@ -237,6 +237,135 @@ pub struct ToksvigArgs<'a> {
     pub output: Option<&'a mut Vec<Option<NormalVariancePyramid>>>,
 }
 
+/// Scalar check whether every pixel in an RGBA8 image has alpha >= 254 (BC1 opaque eligible).
+pub fn is_layer_opaque_scalar(img: &RgbaImage) -> bool {
+    img.as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[3] >= 254)
+}
+
+/// SIMD-accelerated check whether every pixel in an RGBA8 image has alpha >= 254.
+/// Checks 16 pixels (64 bytes) per iteration via NEON `vld4q_u8`+`vminvq_u8`, or 4 pixels via SSE2.
+pub fn is_layer_opaque_simd(img: &RgbaImage) -> bool {
+    let raw = img.as_raw();
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0usize;
+        let n = raw.len();
+        // SAFETY: `i + 64 <= n`, so `raw[i..i+64]` (16 RGBA8 pixels) is valid and readable.
+        unsafe {
+            let ptr = raw.as_ptr();
+            while i + 64 <= n {
+                let px = vld4q_u8(ptr.add(i));
+                if vminvq_u8(px.3) < 254 {
+                    return false;
+                }
+                i += 64;
+            }
+        }
+        raw[i..].as_chunks::<4>().0.iter().all(|px| px[3] >= 254)
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        let mut i = 0usize;
+        let n = raw.len();
+        // SAFETY: SSE2 is guaranteed on x86_64; `i + 16 <= n` bounds-checks 4 RGBA8 pixels.
+        unsafe {
+            let ptr = raw.as_ptr();
+            let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            let min_alpha = _mm_set1_epi32(0xFE00_0000u32 as i32);
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let a = _mm_and_si128(v, alpha_mask);
+                // Unsigned >= 0xFE on byte 3 is equivalent to `(a & 0xFE00_0000) == 0xFE00_0000`.
+                let ok = _mm_cmpeq_epi32(_mm_and_si128(a, min_alpha), min_alpha);
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+        }
+        raw[i..].as_chunks::<4>().0.iter().all(|px| px[3] >= 254)
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    is_layer_opaque_scalar(img)
+}
+
+#[cfg(feature = "texture-buckets")]
+pub fn dp_partition_subset(
+    indices: &[usize],
+    dims: &[[u32; 2]],
+    opaque: &[bool],
+    max_k: usize,
+    bc1_weighted: bool,
+) -> Vec<(u128, Vec<Vec<usize>>)> {
+    let count = indices.len();
+    let cap_k = max_k.min(count);
+    let mut best_by_k: Vec<(u128, Vec<Vec<usize>>)> = vec![(u128::MAX, Vec::new()); cap_k + 1];
+    if count == 0 || cap_k == 0 {
+        return best_by_k;
+    }
+    let mut order = indices.to_vec();
+    for mode in 0..3 {
+        order.sort_by_key(|&i| {
+            let [w, h] = dims[i];
+            let area = u64::from(w) * u64::from(h);
+            match mode {
+                0 => (w.max(h), area, w, i),
+                1 => (w, area, h, i),
+                _ => (h, area, w, i),
+            }
+        });
+        let mut dp = vec![vec![u128::MAX; count + 1]; cap_k + 1];
+        let mut prev = vec![vec![0usize; count + 1]; cap_k + 1];
+        dp[0][0] = 0;
+        for k in 1..=cap_k {
+            for end in k..=count {
+                let mut acc = [0u32; 2];
+                let mut all_opaque = true;
+                for start in (k - 1..end).rev() {
+                    let idx = order[start];
+                    acc = [acc[0].max(dims[idx][0]), acc[1].max(dims[idx][1])];
+                    all_opaque &= opaque[idx];
+                    let base = dp[k - 1][start];
+                    if base == u128::MAX {
+                        continue;
+                    }
+                    let bpb: u128 = if bc1_weighted && all_opaque { 8 } else { 16 };
+                    let seg = u128::from(acc[0]) * u128::from(acc[1]) * (end - start) as u128 * bpb;
+                    let total = base.saturating_add(seg);
+                    if total < dp[k][end] {
+                        dp[k][end] = total;
+                        prev[k][end] = start;
+                    }
+                }
+            }
+            if dp[k][count] < best_by_k[k].0 {
+                let mut cuts = vec![0usize; k + 1];
+                let mut cur = count;
+                cuts[k] = cur;
+                for t in (1..=k).rev() {
+                    cur = prev[t][cur];
+                    cuts[t - 1] = cur;
+                }
+                let groups = cuts
+                    .windows(2)
+                    .map(|win| order[win[0]..win[1]].to_vec())
+                    .collect();
+                best_by_k[k] = (dp[k][count], groups);
+            }
+        }
+    }
+    best_by_k
+}
+
 #[cfg(feature = "texture-buckets")]
 pub fn bucket(bake: &mut crate::Bake, slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<()> {
     bucket_with_options(
@@ -281,67 +410,90 @@ pub fn bucket_with_options(
             },
         )
         .min(count);
-    let dims = |i: usize| {
-        let (w, h) = layers[i].borrow().dimensions();
-        [w.div_ceil(4), h.div_ceil(4)]
-    };
-    let extend = |[w, h]: [u32; 2], i| [w.max(dims(i)[0]), h.max(dims(i)[1])];
-    let cost = |[w, h]: [u32; 2], n| u128::from(w) * u128::from(h) * n as u128;
-    let mut order: Vec<usize> = (0..count).collect();
-    let mut best_order = order.clone();
-    let mut best_cuts: Vec<usize> = vec![0, count];
+    let index = slot as usize;
+    let masks = alpha_masks(slot, &bake.materials, count);
+    let dims: Vec<[u32; 2]> = (0..count)
+        .map(|i| {
+            let (w, h) = layers[i].borrow().dimensions();
+            [w.div_ceil(4), h.div_ceil(4)]
+        })
+        .collect();
+    let bc1_slot = cfg!(feature = "profile-bc")
+        && compress_bc1
+        && bake.profile == vela::asset::Profile::Bc
+        && matches!(slot, Slot::Base | Slot::Emissive);
+    let opaque: Vec<bool> = (0..count)
+        .map(|i| bc1_slot && masks[i].is_none() && is_layer_opaque_simd(layers[i].borrow()))
+        .collect();
+
+    let all_indices: Vec<usize> = (0..count).collect();
+    let mixed = dp_partition_subset(&all_indices, &dims, &opaque, max_k, bc1_slot);
     let mut best_cost = u128::MAX;
-    for mode in 0..3 {
-        order.sort_by_key(|&i| {
-            let [w, h] = dims(i);
-            let area = u64::from(w) * u64::from(h);
-            match mode {
-                0 => (w.max(h), area, w, i),
-                1 => (w, area, h, i),
-                _ => (h, area, w, i),
-            }
-        });
-        let mut dp = vec![vec![u128::MAX; count + 1]; max_k + 1];
-        let mut prev = vec![vec![0usize; count + 1]; max_k + 1];
-        dp[0][0] = 0;
-        for k in 1..=max_k {
-            for end in k..=count {
-                let mut acc = [0u32; 2];
-                for start in (k - 1..end).rev() {
-                    acc = extend(acc, order[start]);
-                    let base = dp[k - 1][start];
-                    if base == u128::MAX {
+    let mut best_groups: Vec<Vec<usize>> = Vec::new();
+    for (cost, groups) in mixed.into_iter().skip(1) {
+        if cost < best_cost && !groups.is_empty() {
+            best_cost = cost;
+            best_groups = groups;
+        }
+    }
+
+    // When `--compress-bc1` is enabled and both opaque and alpha-using layers exist, evaluate
+    // splitting opaque (8 B/block BC1) and alpha (16 B/block BC7) into disjoint bucket slots.
+    if bc1_slot && max_k >= 2 {
+        let opaque_idx: Vec<usize> = (0..count).filter(|&i| opaque[i]).collect();
+        let alpha_idx: Vec<usize> = (0..count).filter(|&i| !opaque[i]).collect();
+        if !opaque_idx.is_empty() && !alpha_idx.is_empty() {
+            let op_dp = dp_partition_subset(&opaque_idx, &dims, &opaque, max_k - 1, true);
+            let al_dp = dp_partition_subset(&alpha_idx, &dims, &opaque, max_k - 1, false);
+            for (k_op, (c_op, g_op)) in op_dp.iter().enumerate().skip(1) {
+                let c_op = *c_op;
+                if c_op == u128::MAX || g_op.is_empty() {
+                    continue;
+                }
+                let rem = max_k - k_op;
+                for (c_al, g_al) in al_dp.iter().take(al_dp.len().min(rem + 1)).skip(1) {
+                    let c_al = *c_al;
+                    if c_al == u128::MAX || g_al.is_empty() {
                         continue;
                     }
-                    let total = base.saturating_add(cost(acc, end - start));
-                    if total < dp[k][end] {
-                        dp[k][end] = total;
-                        prev[k][end] = start;
+                    let total = c_op.saturating_add(c_al);
+                    if total < best_cost {
+                        best_cost = total;
+                        let mut combined = Vec::with_capacity(g_op.len() + g_al.len());
+                        combined.extend(g_op.iter().cloned());
+                        combined.extend(g_al.iter().cloned());
+                        best_groups = combined;
                     }
                 }
-            }
-            if dp[k][count] < best_cost {
-                best_cost = dp[k][count];
-                best_order.copy_from_slice(&order);
-                let mut cuts = vec![0usize; k + 1];
-                let mut cur = count;
-                cuts[k] = cur;
-                for t in (1..=k).rev() {
-                    cur = prev[t][cur];
-                    cuts[t - 1] = cur;
-                }
-                best_cuts = cuts;
             }
         }
     }
-    let index = slot as usize;
-    let masks = alpha_masks(slot, &bake.materials, count);
+
+    // Map each unique layer index to the material names referencing it for `--report` diagnostics.
+    let layer_labels = |layer_idx: usize| -> String {
+        let target = (layer_idx + 1) as u32;
+        let mut names = Vec::new();
+        for (mi, m) in bake.materials.iter().enumerate() {
+            if m.maps[index] == target {
+                if let Some(name) = bake.material_names.get(mi) {
+                    names.push(name.as_str());
+                } else {
+                    names.push("material");
+                }
+            }
+        }
+        if names.is_empty() {
+            format!("layer_{layer_idx}")
+        } else {
+            names.join(",")
+        }
+    };
+
     let mut remap = vec![0; count + 1];
     if let Some(out) = variance_out.as_deref_mut() {
         out.resize_with(count, || None);
     }
-    for (tier, win) in best_cuts.windows(2).enumerate() {
-        let group = &best_order[win[0]..win[1]];
+    for (tier, group) in best_groups.iter().enumerate() {
         if group.is_empty() {
             continue;
         }
@@ -375,6 +527,14 @@ pub fn bucket_with_options(
             for (idx, var) in group.iter().copied().zip(src) {
                 dst[idx] = var;
             }
+        }
+        if bc1_slot && data.header.codec() != Some(vela::asset::ImageCodec::Bc1) {
+            data.bc1_blocked_by = group
+                .iter()
+                .copied()
+                .filter(|&i| !opaque[i])
+                .map(&layer_labels)
+                .collect();
         }
         let binding = index + tier * 5;
         data.header.slot = (data.header.slot & !255) | binding as u32;
@@ -503,14 +663,7 @@ pub fn compress_layers_with_options(
         && profile == vela::asset::Profile::Bc
         && matches!(slot, Slot::Base | Slot::Emissive)
         && masks.iter().all(Option::is_none)
-        && layers.iter().all(|l| {
-            l.borrow()
-                .as_raw()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| px[3] >= 254)
-        });
+        && layers.iter().all(|l| is_layer_opaque_simd(l.borrow()));
     let codec = if use_bc1 {
         vela::asset::ImageCodec::Bc1
     } else {
@@ -734,5 +887,6 @@ pub fn compress_layers_with_options(
         diffuse: None,
         bytes,
         upscale_waste_bytes,
+        bc1_blocked_by: Vec::new(),
     })
 }

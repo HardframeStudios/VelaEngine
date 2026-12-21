@@ -156,6 +156,72 @@ pub fn hash_positions_a(
         }
     }
 
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "sse4.1")
+    ))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on x86_64; `i + 4 <= n` keeps all loads/stores in bounds.
+        unsafe {
+            let floor_i32 = |v: __m128| -> __m128i {
+                let t = _mm_cvttps_epi32(v);
+                let f = _mm_cvtepi32_ps(t);
+                // `f > v` gives 0xFFFFFFFF (-1 in i32) for negative non-integers; adding adjusts to floor.
+                _mm_add_epi32(t, _mm_castps_si128(_mm_cmpgt_ps(f, v)))
+            };
+            let mullo_i32 = |a: __m128i, b: __m128i| -> __m128i {
+                let even = _mm_mul_epu32(a, b);
+                let odd = _mm_mul_epu32(_mm_srli_si128(a, 4), _mm_srli_si128(b, 4));
+                _mm_unpacklo_epi32(
+                    _mm_shuffle_epi32(even, 0b00_00_10_00),
+                    _mm_shuffle_epi32(odd, 0b00_00_10_00),
+                )
+            };
+            let vinv = _mm_set1_ps(inv_cell);
+            let vp1 = _mm_set1_epi32(73_856_093_u32 as i32);
+            let vp2 = _mm_set1_epi32(19_349_663_u32 as i32);
+            let vp3 = _mm_set1_epi32(83_492_791_u32 as i32);
+            let vmask = _mm_set1_epi32(mask as u32 as i32);
+            let p_ptr = positions.as_ptr();
+            let cx_ptr = out_cx.as_mut_ptr();
+            let cy_ptr = out_cy.as_mut_ptr();
+            let cz_ptr = out_cz.as_mut_ptr();
+            let b_ptr = out_bucket.as_mut_ptr();
+            while i + 4 <= n {
+                let p0 = _mm_loadu_ps(p_ptr.add(i).cast());
+                let p1 = _mm_loadu_ps(p_ptr.add(i + 1).cast());
+                let p2 = _mm_loadu_ps(p_ptr.add(i + 2).cast());
+                let p3 = _mm_loadu_ps(p_ptr.add(i + 3).cast());
+                let c0 = floor_i32(_mm_mul_ps(p0, vinv));
+                let c1 = floor_i32(_mm_mul_ps(p1, vinv));
+                let c2 = floor_i32(_mm_mul_ps(p2, vinv));
+                let c3 = floor_i32(_mm_mul_ps(p3, vinv));
+                let t0 = _mm_unpacklo_epi32(c0, c2);
+                let t1 = _mm_unpackhi_epi32(c0, c2);
+                let t2 = _mm_unpacklo_epi32(c1, c3);
+                let t3 = _mm_unpackhi_epi32(c1, c3);
+                let xs = _mm_unpacklo_epi32(t0, t2);
+                let ys = _mm_unpackhi_epi32(t0, t2);
+                let zs = _mm_unpacklo_epi32(t1, t3);
+                _mm_storeu_si128(cx_ptr.add(i).cast(), xs);
+                _mm_storeu_si128(cy_ptr.add(i).cast(), ys);
+                _mm_storeu_si128(cz_ptr.add(i).cast(), zs);
+                let h = _mm_and_si128(
+                    _mm_xor_si128(
+                        _mm_xor_si128(mullo_i32(xs, vp1), mullo_i32(ys, vp2)),
+                        mullo_i32(zs, vp3),
+                    ),
+                    vmask,
+                );
+                _mm_storeu_si128(b_ptr.add(i).cast(), h);
+                i += 4;
+            }
+        }
+    }
+
     while i < n {
         // SAFETY: `i < n` and all output slices have length >= `n`.
         unsafe {
@@ -478,9 +544,11 @@ impl SpatialHash3D {
                 let d2 = delta.length_squared();
                 if d2 < d2_limit {
                     let push = correction(i, j, delta, d2);
-                    *ptr.add(i) = pi + push;
-                    *ptr.add(j) = pj - push;
-                    active += 1;
+                    if push != Vec3A::ZERO {
+                        *ptr.add(i) = pi + push;
+                        *ptr.add(j) = pj - push;
+                        active += 1;
+                    }
                 }
             }
         });

@@ -9,6 +9,8 @@ pub mod animation;
 pub mod environment;
 #[cfg(feature = "gltf")]
 pub mod gltf;
+#[cfg(feature = "scene")]
+pub mod gltf_scene;
 #[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
@@ -127,6 +129,8 @@ pub struct TextureData {
     pub diffuse: Option<[[f32; 4]; 9]>,
     pub bytes: Vec<u8>,
     pub upscale_waste_bytes: usize,
+    /// Material/layer labels that prevented BC1 compression when `--compress-bc1` was requested.
+    pub bc1_blocked_by: Vec<String>,
 }
 
 pub fn chain_size(h: ImageHeader) -> Result<usize> {
@@ -143,6 +147,7 @@ pub struct Bake {
     /// Use full FEM + Hausdorff DAG quality when `build_dag` is `true`.
     pub dag_quality: bool,
     pub materials: Vec<Surface>,
+    pub material_names: Vec<String>,
     pub geometries: Vec<Geometry>,
     pub nodes: Vec<(Node, String)>,
     #[cfg(feature = "scene")]

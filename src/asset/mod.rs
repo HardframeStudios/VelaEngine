@@ -390,6 +390,25 @@ pub struct AssetData<N, I> {
     /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }
+
+impl<N, I> AssetData<N, I> {
+    /// 1-based node index of the V4 `CAMERA` component marked with [`components::FLAG_ACTIVE`].
+    #[cfg(feature = "asset-scene")]
+    pub fn active_camera_node(&self) -> Option<u32> {
+        self.components
+            .iter()
+            .find(|c| c.is_active())
+            .map(|c| c.node)
+    }
+
+    /// 0-based index into [`Self::nodes`] of the V4 `CAMERA` component marked with [`components::FLAG_ACTIVE`].
+    #[cfg(feature = "asset-scene")]
+    pub fn active_camera_index(&self) -> Option<usize> {
+        self.active_camera_node()
+            .and_then(|n| n.checked_sub(1))
+            .map(|n| n as usize)
+    }
+}
 impl<N: AsRef<str>, I> AssetData<N, I> {
     /// Instantiate baked asset nodes into `scene` with `static_caster = true` so
     /// baked environment geometry participates in CSM and local shadow caching.

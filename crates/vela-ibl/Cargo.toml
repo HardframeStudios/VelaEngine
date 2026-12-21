@@ -1,6 +1,6 @@
 [package]
 name = "vela-ibl"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 description = "Equirectangular environment probe baking and split-sum image-based lighting for Vela"
 license-file.workspace = true

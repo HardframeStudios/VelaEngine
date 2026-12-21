@@ -1,6 +1,6 @@
 [package]
 name = "vela-post"
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 description = "Temporal HDR, photographic optics and GPU post-processing for Vela"
 license-file.workspace = true
@@ -21,13 +21,13 @@ glsl = ["vela-shader?/glsl"]
 gpu = ["glam/f64", "dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.1", optional = true, features = ["glsl"] }
+vela-shader = { path = "../vela-shader", version = "0.1.2", optional = true, features = ["glsl"] }
 
 [dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
 wgpu = { version = "30.0.2", optional = true }
-vela-shader = { path = "../vela-shader", version = "0.1.1", optional = true, features = ["wgpu"] }
+vela-shader = { path = "../vela-shader", version = "0.1.2", optional = true, features = ["wgpu"] }
 
 [lints]
 workspace = true

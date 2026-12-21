@@ -1,6 +1,6 @@
 [package]
 name = "vela-fluid"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Real-time fluid simulation for Vela"
 license-file.workspace = true

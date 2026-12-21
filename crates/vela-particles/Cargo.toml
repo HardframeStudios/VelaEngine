@@ -1,6 +1,6 @@
 [package]
 name = "vela-particles"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Fixed-capacity CPU and GPU particles and Aetherloom effect systems for Vela"
 license-file.workspace = true
@@ -20,10 +20,10 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
 glam = { version = "0.34.3", default-features = false, features = ["std"], optional = true }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true }
-vela-shader = { path = "../vela-shader", version = "0.1.1", default-features = false, optional = true }
+vela-shader = { path = "../vela-shader", version = "0.1.2", default-features = false, optional = true }
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.1", features = ["glsl"], optional = true }
+vela-shader = { path = "../vela-shader", version = "0.1.2", features = ["glsl"], optional = true }
 
 [lints]
 workspace = true

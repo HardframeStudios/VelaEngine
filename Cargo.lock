@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "vela-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cpal",
  "glam",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "vela-bake"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "base64",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "vela-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "vela-lighting"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2619,7 +2619,7 @@ dependencies = [
 
 [[package]]
 name = "vela-particles"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "vela-physics"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "glam",
  "serde",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "vela-post"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "vela-shader"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "naga",
  "wgpu",
@@ -2673,7 +2673,7 @@ version = "0.1.1"
 
 [[package]]
 name = "vela-water"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
 ]

@@ -366,8 +366,12 @@ pub unsafe fn erf_sse2(x: __m128) -> __m128 {
 /// # Safety
 /// Sound on every `x86_64` CPU: SSE2 is part of the baseline ISA, so callers carry no extra
 /// feature-detection obligation.
+/// Compute both `(phi1(-u), exp(-u))` from a single SSE2 `exp_sse2(-u)` evaluation.
+///
+/// # Safety
+/// SSE2 is mandatory on `x86_64`.
 #[inline]
-pub unsafe fn phi1_neg_sse2(u: __m128) -> __m128 {
+pub unsafe fn phi1_and_exp_neg_sse2(u: __m128) -> (__m128, __m128) {
     // SAFETY: SSE2 is mandatory on x86_64.
     unsafe {
         let abs_u = _mm_and_ps(u, _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFF)));
@@ -384,7 +388,18 @@ pub unsafe fn phi1_neg_sse2(u: __m128) -> __m128 {
             _mm_max_ps(_mm_sub_ps(_mm_set1_ps(0.0), u), _mm_set1_ps(-85.0)),
             _mm_set1_ps(40.0),
         );
-        let exact = _mm_div_ps(_mm_sub_ps(one, exp_sse2(neg_u)), u_safe);
-        sse2_select(small, poly, exact)
+        let e = exp_sse2(neg_u);
+        let exact = _mm_div_ps(_mm_sub_ps(one, e), u_safe);
+        (sse2_select(small, poly, exact), e)
     }
+}
+
+/// Evaluate `phi1(-u)` via SSE2.
+///
+/// # Safety
+/// Requires SSE2 (mandatory on `x86_64`).
+#[inline]
+pub unsafe fn phi1_neg_sse2(u: __m128) -> __m128 {
+    // SAFETY: SSE2 is mandatory on x86_64.
+    unsafe { phi1_and_exp_neg_sse2(u).0 }
 }

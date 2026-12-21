@@ -58,44 +58,7 @@ impl Orbital {
     }
 }
 
-/// Convert `f32` to IEEE-754 binary16 bits with round-to-nearest-even (matching WGSL `pack2x16float`).
-#[inline]
-pub fn f32_to_f16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-    if exp == 255 {
-        return sign | 0x7C00 | u16::from(mant != 0);
-    }
-    let e = exp - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7C00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let full = mant | 0x0080_0000;
-        let shift = (14 - e) as u32;
-        let half = 1u32 << (shift - 1);
-        let low = full & ((1u32 << shift) - 1);
-        let mut m = full >> shift;
-        if low > half || (low == half && (m & 1) != 0) {
-            m += 1;
-        }
-        return sign | (m as u16);
-    }
-    let low = mant & 0x1FFF;
-    let mut h = ((e as u32) << 10) | (mant >> 13);
-    if low > 0x1000 || (low == 0x1000 && (h & 1) != 0) {
-        h += 1;
-    }
-    if h >= 0x7C00 {
-        return sign | 0x7C00;
-    }
-    sign | (h as u16)
-}
+pub use crate::simd::{f16_to_f32, f32_to_f16, pack2x16f, unpack2x16f};
 
 /// Deterministic PCG32 per-particle hash in `[0, 1)` matching `cloud_common.glsl`.
 #[inline]
@@ -108,39 +71,6 @@ pub fn subpixel_hash(inst_idx: u32, sphere_idx: u32) -> f32 {
     state = ((state >> shift) ^ state).wrapping_mul(277_803_737);
     state = (state >> 22) ^ state;
     (state & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
-}
-
-/// Convert IEEE-754 binary16 bits to `f32` (matching WGSL `unpack2x16float`).
-#[inline]
-pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h & 0x8000) << 16;
-    let exp = u32::from((h >> 10) & 0x1F);
-    let mant = u32::from(h & 0x03FF);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let shift = mant.leading_zeros() - 21;
-            let e = (127 - 14) - shift;
-            let m = (mant << shift) & 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-#[inline]
-pub fn pack2x16f(a: f32, b: f32) -> u32 {
-    u32::from(f32_to_f16(a)) | (u32::from(f32_to_f16(b)) << 16)
-}
-
-#[inline]
-pub fn unpack2x16f(v: u32) -> [f32; 2] {
-    [f16_to_f32(v as u16), f16_to_f32((v >> 16) as u16)]
 }
 
 #[inline]

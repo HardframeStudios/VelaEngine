@@ -32,7 +32,7 @@ impl Paint {
     }
     /// Scanline fallback for rect-only backends. No overlapping alpha at seams.
     pub fn rasterize(self, p: &mut (impl Painter + ?Sized), [x, y, w, h]: Rect) {
-        if w <= 0. || h <= 0. {
+        if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
             return;
         }
         if self.radius == 0. && self.stroke == 0. && self.top == self.bottom {

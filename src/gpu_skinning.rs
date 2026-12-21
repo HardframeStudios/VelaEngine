@@ -159,6 +159,7 @@ impl GpuSkin {
             vertices: g.0.vertices.clone(),
             indices: g.0.indices.clone(),
             attributes: g.0.attributes.clone(),
+            #[cfg(feature = "virtual-geometry")]
             clusters: None,
             bounds: input.bounds.union(g.bounds()),
         }));

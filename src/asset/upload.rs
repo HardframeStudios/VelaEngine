@@ -293,6 +293,34 @@ impl Asset<'_> {
         Ok([primary, secondary])
     }
 
+    /// Inspect all occupied resolution bucket layouts (`[bucket0, bucket1, bucket2, bucket3]`)
+    /// for a material slot across both 2-bucket (`texture-buckets`) and 4-bucket (`texture-buckets-4`) layouts.
+    pub fn slot_bucket_layouts(
+        &self,
+        slot: Slot,
+    ) -> Result<[Option<TextureLayout>; 4], TextureError> {
+        if slot == Slot::Environment {
+            return Err(TextureError::InvalidSize);
+        }
+        let base = slot as usize;
+        let read = |idx: usize| -> Result<Option<TextureLayout>, TextureError> {
+            self.images[idx]
+                .as_ref()
+                .map(|i| i.header.layout(0))
+                .transpose()
+        };
+        let b0 = read(base)?;
+        #[cfg(feature = "texture-buckets")]
+        let b1 = read(base + 5)?;
+        #[cfg(not(feature = "texture-buckets"))]
+        let b1 = None;
+        #[cfg(feature = "texture-buckets-4")]
+        let (b2, b3) = (read(base + 10)?, read(base + 15)?);
+        #[cfg(not(feature = "texture-buckets-4"))]
+        let (b2, b3) = (None, None);
+        Ok([b0, b1, b2, b3])
+    }
+
     #[cfg(feature = "pbr")]
     pub fn upload_materials(
         &self,

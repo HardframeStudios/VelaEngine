@@ -230,7 +230,11 @@ impl AnimationAsset {
             let mut inverse_bind = Vec::with_capacity(count);
             for _ in 0..count {
                 joints.push(r.index(skeleton.joints.len())?);
-                inverse_bind.push(Mat4::from_cols_array(&r.floats()?));
+                let ib = Mat4::from_cols_array(&r.floats()?);
+                if !Skin::invertible(ib) {
+                    return Err(Archive);
+                }
+                inverse_bind.push(ib);
             }
             Ok(Skin {
                 joints,

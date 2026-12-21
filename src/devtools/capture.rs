@@ -286,7 +286,7 @@ impl Probe {
             view.mesh_epoch,
             view.instanced_epoch,
             view.objects().len(),
-            view.cloud_objects().len(),
+            view.cloud_count(),
             view.view_projection().to_cols_array().map(f32::to_bits),
         );
         let pooled = if cache.last_pick_key == pick_key

@@ -80,8 +80,10 @@ pub fn decode(mut bytes: &[u8]) -> Result<Geometry, ObjError> {
         Ok(Default::default())
     })
     .map_err(ObjError::Parse)?;
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
+    let total_verts: usize = models.iter().map(|m| m.mesh.positions.len() / 3).sum();
+    let total_indices: usize = models.iter().map(|m| m.mesh.indices.len()).sum();
+    let mut vertices = Vec::with_capacity(total_verts);
+    let mut indices = Vec::with_capacity(total_indices);
     let mut merged_uvs: Option<Vec<[f32; 2]>> = None;
     for model in models {
         let DecodedMesh {

@@ -1,4 +1,6 @@
-use super::{CloudRenderer, lock_scene, pool::InstanceScatterState};
+#[cfg(feature = "clouds")]
+use super::CloudRenderer;
+use super::{lock_scene, pool::InstanceScatterState};
 use crate::lighting::LightingPipeline;
 impl LightingPipeline {
     /// Warm sparse edits, HDR resolve and optional cloud output variants during loading.
@@ -20,6 +22,7 @@ impl LightingPipeline {
                 crate::lighting::gpu_targets::HDR_FORMAT,
             )
         });
+        #[cfg(feature = "clouds")]
         if clouds {
             // Prewarming is idempotent even after rendering to a linear target.
             if self.cloud.as_ref().is_some_and(|c| c.linear_output) {
@@ -32,6 +35,8 @@ impl LightingPipeline {
                 CloudRenderer::with_output(device, wgpu::TextureFormat::Rgba16Float, true)
             });
         }
+        #[cfg(not(feature = "clouds"))]
+        let _ = clouds;
         self
     }
 }

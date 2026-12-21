@@ -43,13 +43,13 @@ impl Default for CasterList {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
-            batches: Vec::with_capacity(16),
+            batches: Vec::new(),
             groups: KeyMap::default(),
             masked_groups: KeyMap::default(),
             lod_rows: Vec::new(),
             fading: 0,
-            visible: Vec::with_capacity(64),
-            partial: Vec::with_capacity(64),
+            visible: Vec::new(),
+            partial: Vec::new(),
             tails: Vec::new(),
             last: (usize::MAX, false, 0),
             triangles: 0,

@@ -126,10 +126,10 @@ impl Default for LocalShadowExtractState {
             allocated_budget: 0,
             last_scene_id: None,
             last_origin_generation: 0,
-            last_owners: Vec::with_capacity(MAX_LOCAL_SHADOWS),
-            ranked: Vec::with_capacity(64),
-            assigned: Vec::with_capacity(MAX_LOCAL_SHADOWS),
-            pending: Vec::with_capacity(64),
+            last_owners: Vec::new(),
+            ranked: Vec::new(),
+            assigned: Vec::new(),
+            pending: Vec::new(),
             cull_bits: Vec::new(),
         }
     }

@@ -1,6 +1,6 @@
 //! CPU conversion from float attribute planes. Time only the pack into reused storage.
 use std::{hint::black_box, time::Instant};
-use vela::cloud::f32_to_f16;
+use vela::simd::f32_to_f16;
 
 use vela::geometry::packed::{pack_normals, pack_positions, pack_uvs};
 

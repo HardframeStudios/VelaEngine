@@ -11,7 +11,7 @@ repository.workspace = true
 test = false
 
 [features]
-default = ["gpu"]
+default = []
 cpu = ["dep:glam"]
 aetherloom = ["cpu"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
@@ -20,10 +20,10 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
 glam = { version = "0.34.3", default-features = false, features = ["std"], optional = true }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true }
-vela-shader = { path = "../vela-shader", version = "0.1.0", default-features = false, optional = true }
+vela-shader = { path = "../vela-shader", version = "0.1.1", default-features = false, optional = true }
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.0", features = ["glsl"], optional = true }
+vela-shader = { path = "../vela-shader", version = "0.1.1", features = ["glsl"], optional = true }
 
 [lints]
 workspace = true

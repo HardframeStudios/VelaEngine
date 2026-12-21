@@ -74,6 +74,7 @@ impl PostProcessor {
 
     /// Install a pre-chain GLSL function body (e.g. `return radiance / (1.0 + radiance);`).
     /// `None` removes it. Compilation failure leaves the active graph untouched.
+    #[cfg(feature = "glsl")]
     pub fn set_pre_tonemap(
         &mut self,
         body: Option<&str>,
@@ -91,6 +92,7 @@ impl PostProcessor {
     /// TAA, metering, bloom, and linear grading, and before grain and gamma.
     /// `None` restores the built-in transform. Compilation failure leaves the
     /// active pipeline and temporal/metering history untouched.
+    #[cfg(feature = "glsl")]
     pub fn set_display_transform(
         &mut self,
         body: Option<&str>,

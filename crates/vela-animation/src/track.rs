@@ -273,13 +273,19 @@ pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
     ] {
         p = p * d + Vec4::splat(c);
     }
-    let theta = p * (Vec4::ONE - d).max(Vec4::ZERO).map(f32::sqrt);
+    let theta = p * (Vec4::ONE - d).max(Vec4::ZERO).sqrt();
     let madd = |a: Vec4, b: Vec4, c: Vec4| {
-        #[cfg(target_feature = "fma")]
+        #[cfg(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
         {
             a.mul_add(b, c)
         }
-        #[cfg(not(target_feature = "fma"))]
+        #[cfg(not(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         {
             a * b + c
         }
@@ -303,7 +309,7 @@ pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
     let mut q = std::array::from_fn(|i| madd(b[i], sb, a[i] * sa) / denom);
     if linear.any() {
         let lerp = std::array::from_fn(|i| a[i] * v + b[i] * u);
-        let len = dot(lerp, lerp).map(f32::sqrt);
+        let len = dot(lerp, lerp).sqrt();
         q = std::array::from_fn(|i| Vec4::select(linear, lerp[i] / len, q[i]));
     }
     transpose(q)

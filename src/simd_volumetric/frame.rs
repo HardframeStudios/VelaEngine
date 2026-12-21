@@ -3,7 +3,7 @@ use super::SoftwareVolumetricScratch;
 use crate::{
     lighting::{LightingSettings, SunLight, camera_slice_from_view},
     scene::Scene,
-    software::{Canvas, ShadowMap, cloud, orient_normal},
+    software::{Canvas, ShadowMap, orient_normal},
     view::{Light, RenderList},
 };
 use glam::Vec3;
@@ -113,8 +113,16 @@ impl SoftwareVolumetricScratch {
                     self.hdr[i] = crate::software::shade_hdr(instance, n, v, light, vis);
                 }
             });
+        #[cfg(feature = "clouds")]
         if list.has_clouds() {
-            cloud::render_spheres_to(canvas, list, light, shadow, 0.0, Some(&mut self.hdr));
+            crate::software::cloud::render_spheres_to(
+                canvas,
+                list,
+                light,
+                shadow,
+                0.0,
+                Some(&mut self.hdr),
+            );
         }
     }
 }

@@ -88,7 +88,9 @@ pub struct MotionHistory {
     pub lenses: HashMap<Object, Affine3A>,
     #[cfg(feature = "transmission")]
     pub prior_lenses: HashMap<Object, Affine3A>,
+    #[cfg(feature = "clouds")]
     pub clouds: HashMap<Object, crate::cloud::CloudInstance>,
+    #[cfg(feature = "clouds")]
     pub prior_clouds: HashMap<Object, crate::cloud::CloudInstance>,
 }
 
@@ -138,6 +140,7 @@ impl MotionHistory {
 
     /// Match visible clouds by generation-checked object, not by draw order.
     /// IDs above the 26-bit mesh range share the sparse motion lookup.
+    #[cfg(feature = "clouds")]
     pub fn capture_clouds(
         &mut self,
         list: &crate::view::RenderList,
@@ -384,6 +387,7 @@ impl super::LightingPipeline {
                 #[cfg(feature = "transmission")]
                 self.motion
                     .capture_lenses(&self.optics, frame, post.previous);
+                #[cfg(feature = "clouds")]
                 self.motion.capture_clouds(list, frame, post.previous);
                 Some(crate::post::ObjectMotion {
                     visibility: &self.renderer.screen.vis_view,
@@ -392,6 +396,7 @@ impl super::LightingPipeline {
             } else {
                 self.motion.transforms.clear();
                 self.motion.table_id = 0;
+                #[cfg(feature = "clouds")]
                 self.motion.clouds.clear();
                 #[cfg(feature = "transmission")]
                 self.motion.lenses.clear();

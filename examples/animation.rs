@@ -13,8 +13,6 @@ pub mod feedback;
 #[cfg(feature = "animation-demo")]
 #[path = "animation/live.rs"]
 mod live;
-#[path = "shader_lab/readback.rs"]
-pub mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 use anyhow::{Context, Result};
@@ -454,14 +452,8 @@ pub fn main() -> Result<()> {
         .metric("contacts", contacts)
         .metric("animation_ms", wall_ms);
     if output.is_some() || !benchmark {
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        readback::read_texture_rgba(&device, &queue, &target, &mut rgba)?;
-        let rgb = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect();
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        vela::devtools::readback::read_rgb(&device, &queue, &target, &mut rgb)?;
         frame.pixels(devtools::Image::new(width, height, rgb)?);
         std::fs::write(
             output.as_deref().unwrap_or("animation.png"),

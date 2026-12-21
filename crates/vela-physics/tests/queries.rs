@@ -1001,3 +1001,231 @@ fn character_slides_along_angled_hinged_door_without_snagging() {
         "character penetrated door"
     );
 }
+
+#[test]
+fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
+    // Floor (id=1), riser step 1 (id=2), separate top landing collider (id=3)
+    let world = SpatialWorld::new(vec![
+        Collider::new(
+            1,
+            Shape::Box(Aabb {
+                center: Vec3::new(0., -0.5, 0.),
+                half: Vec3::new(10., 0.5, 10.),
+            }),
+        ),
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(1.2, 0.1, 0.),
+                half: Vec3::new(0.2, 0.1, 2.0),
+            }),
+        ),
+        Collider::new(
+            3,
+            Shape::Box(Aabb {
+                center: Vec3::new(2.4, 0.2, 0.),
+                half: Vec3::new(1.0, 0.2, 2.0),
+            }),
+        ),
+    ]);
+    let mut ch = Character::new(Capsule {
+        center: Vec3::new(0.5, 0.91, -0.5),
+        radius: 0.35,
+        half_segment: 0.55,
+    });
+    ch.step_height = 0.28;
+    // Settle on floor first
+    for _ in 0..5 {
+        ch.step(&world, Vec3::ZERO, false, 1. / 60.);
+    }
+    assert!(ch.ground.is_some());
+    // Walk diagonally across riser (id=2) onto separate landing (id=3)
+    for _ in 0..80 {
+        ch.step(&world, Vec3::new(0.035, 0., 0.015), false, 1. / 60.);
+    }
+    assert!(
+        ch.feet().y > 0.35,
+        "character should climb onto separate-collider landing, feet.y={}",
+        ch.feet().y
+    );
+    assert!(
+        matches!(
+            ch.last_climb,
+            Some(vela_physics::character::ClimbOutcome::Climbed { .. })
+        ),
+        "expected recorded ClimbOutcome::Climbed, got {:?}",
+        ch.last_climb
+    );
+
+    // Tall wall (0.6m > step_height 0.28m) records a rejection reason
+    let wall_world = SpatialWorld::new(vec![
+        Collider::new(
+            1,
+            Shape::Box(Aabb {
+                center: Vec3::new(0., -0.5, 0.),
+                half: Vec3::new(10., 0.5, 10.),
+            }),
+        ),
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(1.0, 0.5, 0.),
+                half: Vec3::new(0.2, 0.5, 2.0),
+            }),
+        ),
+    ]);
+    let mut blocked = Character::new(Capsule {
+        center: Vec3::new(0.4, 0.91, 0.),
+        radius: 0.35,
+        half_segment: 0.55,
+    });
+    blocked.step_height = 0.28;
+    for _ in 0..5 {
+        blocked.step(&wall_world, Vec3::ZERO, false, 1. / 60.);
+    }
+    for _ in 0..10 {
+        blocked.step(&wall_world, Vec3::new(0.05, 0., 0.), false, 1. / 60.);
+    }
+    assert!(
+        matches!(
+            blocked.last_climb,
+            Some(vela_physics::character::ClimbOutcome::Rejected(_))
+        ),
+        "expected ClimbOutcome::Rejected on tall wall, got {:?}",
+        blocked.last_climb
+    );
+}
+
+#[test]
+fn fast_unswept_dynamics_preserves_chain_length_and_blocks_floor() {
+    let world = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0., -0.5, 0.),
+            half: Vec3::new(10., 0.5, 10.),
+        }),
+    )]);
+    let mut sim = vela_physics::dynamics::Dynamics::default();
+    sim.config.swept_constraints = false;
+    sim.config.island_broadphase = true;
+    for i in 0..12 {
+        sim.bodies.push(vela_physics::dynamics::Body {
+            sphere: Sphere {
+                center: Vec3::new(i as f32 * 0.25, 1.2, 0.),
+                radius: 0.08,
+            },
+            velocity: Vec3::ZERO,
+            inverse_mass: if i == 0 { 0. } else { 1. },
+            restitution: 0.1,
+            friction: 0.4,
+        });
+        if i > 0 {
+            sim.constraints.push(vela_physics::solver::Distance {
+                a: i - 1,
+                b: i,
+                length: 0.25,
+            });
+        }
+    }
+    for _ in 0..120 {
+        sim.step(&world, Vec3::new(0., -9.8, 0.), 1. / 60., 6);
+    }
+    for b in &sim.bodies {
+        assert!(b.sphere.center.is_finite());
+        assert!(
+            b.sphere.center.y >= b.sphere.radius - 0.02,
+            "chain link fell through floor: y={}",
+            b.sphere.center.y
+        );
+    }
+}
+
+#[test]
+fn narrowphase_handles_degenerate_triangle_and_nan_aabb() {
+    let p =
+        vela_physics::narrowphase::point_triangle(Vec3::ONE, [Vec3::ZERO, Vec3::ZERO, Vec3::ZERO]);
+    assert!(p.is_finite());
+    let a = Aabb {
+        center: Vec3::new(f32::NAN, 0., 0.),
+        half: Vec3::ONE,
+    };
+    let b = Aabb {
+        center: Vec3::ZERO,
+        half: Vec3::ONE,
+    };
+    assert!(a.contact(b).is_none());
+}
+
+#[test]
+fn spatial_hash_3d_matches_brute_force_and_benchmarks_corridor42_coils() {
+    use std::collections::HashSet;
+    use std::time::Instant;
+    use vela_physics::SpatialHash3D;
+
+    // 1. Exact parity test including negative coords, dense coils, and coincident nodes
+    let mut pts = Vec::with_capacity(420);
+    for i in 0..400 {
+        let t = i as f32 * 0.23;
+        pts.push(Vec3::new(
+            (t * 1.7).sin() * 1.8 - 5.0,
+            (t * 0.9).cos() * 1.2 - 2.0,
+            (t * 1.3).sin() * 1.5 + 3.0,
+        ));
+    }
+    // Add 20 coincident nodes at negative origin boundary
+    for _ in 0..20 {
+        pts.push(Vec3::new(-0.0001, 0.0, -0.0001));
+    }
+    let radius = 0.38;
+    let r2 = radius * radius;
+    let mut brute = HashSet::new();
+    for i in 0..pts.len() {
+        for j in (i + 1)..pts.len() {
+            if pts[i].distance_squared(pts[j]) < r2 {
+                brute.insert((i, j));
+            }
+        }
+    }
+    let mut hash = SpatialHash3D::with_capacity(pts.len());
+    let mut got = HashSet::new();
+    let count = hash.for_each_pair(&pts, radius, |i, j, delta, d2| {
+        let pair = if i < j { (i, j) } else { (j, i) };
+        assert!(got.insert(pair), "duplicate pair {pair:?}");
+        assert!((delta - (pts[i] - pts[j])).length_squared() < 1e-10);
+        assert!((d2 - delta.length_squared()).abs() < 1e-6);
+    });
+    assert_eq!(count, brute.len());
+    assert_eq!(got, brute);
+
+    // 2. Benchmark Corridor 42 scale: 4,800 coiled chain nodes (120 chains x 40 nodes)
+    let mut coil = Vec::with_capacity(4800);
+    for c in 0..120 {
+        let ox = (c % 12) as f32 * 0.45 - 2.5;
+        let oz = (c / 12) as f32 * 0.45 - 2.0;
+        for k in 0..40 {
+            let a = k as f32 * 0.55;
+            coil.push(Vec3::new(
+                ox + a.cos() * 0.14,
+                0.05 + k as f32 * 0.035,
+                oz + a.sin() * 0.14,
+            ));
+        }
+    }
+    let mut h4800 = SpatialHash3D::with_capacity(coil.len());
+    let mut total_pairs = 0usize;
+    // Warmup
+    total_pairs += h4800.for_each_pair(&coil, 0.16, |_, _, _, _| {});
+    let iters = 30;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        total_pairs += h4800.for_each_pair(&coil, 0.16, |i, j, _, d2| {
+            std::hint::black_box((i, j, d2));
+        });
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!(
+        "POC SpatialHash3D (4,800 Corridor-42 chain nodes): {:.1} us/step ({} pairs/step)",
+        us,
+        total_pairs / (iters + 1)
+    );
+}

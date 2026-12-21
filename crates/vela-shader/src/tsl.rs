@@ -10,7 +10,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
-    hash::{Hash, Hasher},
+    hash::{BuildHasherDefault, Hash, Hasher},
 };
 
 /// Compact 4-byte index into [`TslArena::nodes`].
@@ -360,7 +360,7 @@ impl Hasher for FnvHasher {
 /// Preallocated flat arena storing TSL expression nodes, CSE deduplication table, and statement stack.
 pub struct TslArena {
     pub nodes: Vec<Node>,
-    pub cse: HashMap<Node, NodeId>,
+    pub cse: HashMap<Node, NodeId, BuildHasherDefault<FnvHasher>>,
     pub decls: Vec<RawDecl>,
     pub resources: Vec<ResourceDecl>,
     pub workgroups: Vec<WorkgroupDecl>,
@@ -381,7 +381,7 @@ impl TslArena {
     pub fn with_capacity(node_cap: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(node_cap),
-            cse: HashMap::with_capacity(node_cap),
+            cse: HashMap::with_capacity_and_hasher(node_cap, BuildHasherDefault::default()),
             decls: Vec::with_capacity(16),
             resources: Vec::with_capacity(16),
             workgroups: Vec::with_capacity(4),

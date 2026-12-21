@@ -121,6 +121,7 @@ pub struct Data {
     pub attributes: VertexAttributes,
     /// Runs of `indices` that are culled one by one when an instance is only
     /// partly in view. Set by [`Geometry::clustered`].
+    #[cfg(feature = "virtual-geometry")]
     pub clusters: Option<crate::clusters::Clusters>,
 }
 #[derive(Clone)]
@@ -189,6 +190,7 @@ impl Geometry {
             indices: Arc::from(indices),
             bounds: Bounds::from_min_max(min, max),
             attributes,
+            #[cfg(feature = "virtual-geometry")]
             clusters: None,
         })))
     }
@@ -210,7 +212,8 @@ impl Geometry {
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
             attributes: attrs,
-            clusters: None,
+            #[cfg(feature = "virtual-geometry")]
+            clusters: self.0.clusters.clone(),
         })))
     }
     pub fn with_colors(&self, colors: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
@@ -231,7 +234,8 @@ impl Geometry {
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
             attributes: attrs,
-            clusters: None,
+            #[cfg(feature = "virtual-geometry")]
+            clusters: self.0.clusters.clone(),
         })))
     }
     pub fn with_tangents(&self, tangents: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
@@ -252,7 +256,8 @@ impl Geometry {
             indices: Arc::clone(&self.0.indices),
             bounds: self.0.bounds,
             attributes: attrs,
-            clusters: None,
+            #[cfg(feature = "virtual-geometry")]
+            clusters: self.0.clusters.clone(),
         })))
     }
     pub fn uvs(&self) -> Option<&[[f32; 2]]> {
@@ -280,11 +285,24 @@ impl Geometry {
         }
         self.0.bounds
     }
+    /// True when this geometry carries CPU/GPU cluster or virtual-geometry DAG metadata.
+    pub fn has_clusters(&self) -> bool {
+        #[cfg(feature = "virtual-geometry")]
+        {
+            self.0.clusters.is_some()
+        }
+        #[cfg(not(feature = "virtual-geometry"))]
+        {
+            false
+        }
+    }
     /// The clusters of a geometry built by [`Geometry::clustered`] or [`Geometry::virtualized`].
+    #[cfg(feature = "virtual-geometry")]
     pub fn clusters(&self) -> Option<&crate::clusters::Clusters> {
         self.0.clusters.as_ref()
     }
     /// The multi-level watertight cluster DAG built by [`Geometry::virtualized`].
+    #[cfg(feature = "virtual-geometry")]
     pub fn dag(&self) -> Option<&crate::dag::ClusterDag> {
         self.0.clusters.as_ref().and_then(|c| c.dag.as_deref())
     }
@@ -400,9 +418,12 @@ impl Geometry {
         }
         let n = radial_segments;
         let slope = (radius_bottom - radius_top) / height;
-        let mut vertices = Vec::new();
-        let mut uvs = Vec::new();
-        let mut indices = Vec::new();
+        let caps = usize::from(radius_top > 0.) + usize::from(radius_bottom > 0.);
+        let v_cap = 2 * (n as usize + 1) + caps * (n as usize + 2);
+        let i_cap = 6 * n as usize + caps * 3 * n as usize;
+        let mut vertices = Vec::with_capacity(v_cap);
+        let mut uvs = Vec::with_capacity(v_cap);
+        let mut indices = Vec::with_capacity(i_cap);
         // Side: a top and a bottom ring with a duplicated seam column.
         for column in 0..=n {
             let u = column as f32 / n as f32;
@@ -747,16 +768,19 @@ impl Mesh {
     /// Replace the geometry by its clustered form (see [`Geometry::clustered`]):
     /// a view that sees only part of the mesh then draws only the clusters in
     /// its frustum. Worth it for meshes far larger than a cluster.
+    #[cfg(feature = "virtual-geometry")]
     pub fn with_clusters(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.clustered(max_triangles)?;
         Ok(self)
     }
     /// Replace the geometry by its Stage 3 watertight virtual-geometry DAG form.
+    #[cfg(feature = "virtual-geometry")]
     pub fn with_virtual_geometry(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.virtualized(max_triangles)?;
         Ok(self)
     }
     /// Replace the geometry by a fast QEM-only Stage 3 virtual-geometry DAG form.
+    #[cfg(feature = "virtual-geometry")]
     pub fn with_virtual_geometry_fast(mut self, max_triangles: u32) -> Result<Self, GeometryError> {
         self.geometry = self.geometry.virtualized_fast(max_triangles)?;
         Ok(self)
@@ -883,4 +907,48 @@ impl Mesh {
     pub fn has_lod(&self) -> bool {
         self.levels.is_some()
     }
+}
+
+/// Closest point on triangle `(a, b, c)` to `p` and its barycentric weights `[u, v, w]`.
+#[inline]
+pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 3]) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0]);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-20);
+        return (a + ab * v, [1.0 - v, v, 0.0]);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-20);
+        return (a + ac * w, [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-20);
+        return (b + (c - b) * w, [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-20);
+    let v = vb * denom;
+    let w = vc * denom;
+    (a + ab * v + ac * w, [1.0 - v - w, v, w])
 }

@@ -7,7 +7,8 @@
 use super::{GardenDemo, bench, shader_bench::ShaderMode, world::PRESETS};
 use std::fmt::{self, Write};
 use vela::hud_kit::{
-    Corner, Spark, anchor, bars, bounds, brackets, chip, chrome, segments, space, spark,
+    Corner, MfdLayout as Layout, Spark, anchor, bars, bounds, brackets, chip, chrome, segments,
+    space, spark,
 };
 use vela::{
     input::Actions,
@@ -15,7 +16,7 @@ use vela::{
         STAGE_CLUSTERED_LIGHTS, STAGE_CONTACT_SHADOWS, STAGE_CSM, STAGE_GOD_RAYS, STAGE_GTAO,
         STAGE_HDR, STAGE_SHADOW_CACHE,
     },
-    ui::{Element, Point, Rect, Ui, UiInput, button, column, row, text},
+    ui::{Element, Rect, Ui, UiInput, button, column, row, text},
     winit::{event::MouseButton, keyboard::KeyCode},
 };
 
@@ -83,32 +84,6 @@ pub struct Readout {
     pub shader: Option<(f64, usize)>,
 }
 
-/// Physical-pixel metrics shared by every panel.
-#[derive(Clone, Copy, Debug)]
-pub struct Layout {
-    pub screen: Point,
-    /// Integer text scale; keeps the 8×8 font crisp on HiDPI targets.
-    pub k: f32,
-    pub px: f32,
-    pub margin: f32,
-}
-
-impl Layout {
-    pub fn new(width: u32, height: u32) -> Self {
-        let k = if width >= 2200 && height >= 1200 {
-            2.
-        } else {
-            1.
-        };
-        Self {
-            screen: [width as f32, height as f32],
-            k,
-            px: k,
-            margin: 14. * k,
-        }
-    }
-}
-
 /// Overlay state owned by the demo: input bridge, UI focus and text slots.
 pub struct Overlay {
     pub feedback: crate::feedback::Feedback,
@@ -161,29 +136,6 @@ impl Overlay {
     }
 }
 
-/// Append `label` in uppercase without allocating.
-pub fn upper(out: &mut String, label: &str) {
-    out.extend(label.chars().map(|c| c.to_ascii_uppercase()));
-}
-
-/// Compact count: `950`, `24.3K`, `4.61M`.
-pub fn count(out: &mut String, n: u64) -> fmt::Result {
-    match n {
-        0..1_000 => write!(out, "{n}"),
-        1_000..1_000_000 => write!(out, "{:.1}K", n as f64 / 1e3),
-        _ => write!(out, "{:.2}M", n as f64 / 1e6),
-    }
-}
-
-/// Milliseconds or `--` when the timer has no sample yet.
-pub fn millis(out: &mut String, ms: Option<f64>) -> fmt::Result {
-    match ms {
-        Some(ms) => write!(out, "{ms:5.2}"),
-        None => out.write_str("   --"),
-    }
-}
-
-/// Short dock tag for the shader mode.
 pub fn shader_tag(mode: ShaderMode) -> &'static str {
     match mode {
         ShaderMode::Lighting => "LIT",
@@ -195,7 +147,7 @@ pub fn shader_tag(mode: ShaderMode) -> &'static str {
 impl GardenDemo {
     /// Lay out the whole overlay for this frame.
     pub fn build_hud(&mut self, width: u32, height: u32, readout: Readout) -> fmt::Result {
-        let l = Layout::new(width, height);
+        let l = Layout::for_viewport(width, height);
         self.hud.begin(width, height);
         self.nav_panel(l)?;
         let telemetry = self.telemetry_panel(l, readout)?;
@@ -223,14 +175,14 @@ impl GardenDemo {
         let o = &mut self.overlay;
         o.nav.iter_mut().for_each(String::clear);
         let [head, alt, sun, pos, view, geom] = &mut o.nav;
-        upper(head, PRESETS[self.world.preset_index].name);
+        chrome::fmt_upper(head, PRESETS[self.world.preset_index].name);
         write!(alt, "{:5.1} M", self.altitude)?;
         write!(sun, "{:5.0} DEG", self.world.sun_azimuth.to_degrees())?;
         if self.opts.sun_move {
             sun.push_str(" ORBIT");
         }
         write!(pos, "{:+6.0} {:+6.0}", self.cam_pos.x, self.cam_pos.z)?;
-        upper(view, self.settings.debug_view.label());
+        chrome::fmt_upper(view, self.settings.debug_view.label());
         geom.push_str(if !self.world.virtualized {
             "WHOLE"
         } else if self.view.gpu_clusters {
@@ -296,10 +248,10 @@ impl GardenDemo {
         o.telemetry.iter_mut().for_each(String::clear);
         let [fps, present, ms, gpu, vis, shader] = &mut o.telemetry;
         write!(fps, "{:>4.0}", sum.fps)?;
-        upper(present, &self.present_label);
+        chrome::fmt_upper(present, &self.present_label);
         write!(ms, "MS  {:5.2}  P95 {:5.2}", sum.mean_ms, sum.p95_ms)?;
         gpu.push_str("GPU ");
-        millis(gpu, readout.gpu_ms)?;
+        chrome::fmt_millis(gpu, readout.gpu_ms)?;
         write!(gpu, "  CPU {:5.2}", readout.cpu_ms)?;
         write!(
             vis,
@@ -375,7 +327,7 @@ impl GardenDemo {
             tm.tonemap_ms,
         ];
         for (out, ms) in o.passes.iter_mut().zip(times) {
-            millis(out, ms)?;
+            chrome::fmt_millis(out, ms)?;
         }
         let [mesh, tris, shdw, lite, strm, occl, csm, simd] = &mut o.stats;
         write!(
@@ -384,7 +336,7 @@ impl GardenDemo {
             st.considered.saturating_sub(st.culled),
             st.considered
         )?;
-        count(tris, st.triangles)?;
+        chrome::fmt_count(tris, st.triangles)?;
         write!(
             shdw,
             "{}S {}M  CACHE {}/{}",
@@ -430,7 +382,7 @@ impl GardenDemo {
             }
             None => csm.push_str("--"),
         }
-        upper(simd, vela::simd::level().name());
+        chrome::fmt_upper(simd, vela::simd::level().name());
         write!(simd, "  SYNC {}", st.refreshed)?;
 
         let meters: [[Element<'_, Command>; 10]; 8] = std::array::from_fn(|i| {

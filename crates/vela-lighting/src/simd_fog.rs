@@ -271,7 +271,43 @@ pub fn fast_erf_x4(x: [f32; 4]) -> [f32; 4] {
     }
 }
 
+/// Evaluate both `(phi1(-u), exp(-u))` for 4 lanes using a single SIMD exponential.
 #[inline]
+pub fn phi1_and_exp_neg_x4(u: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let mut p = [0.0f32; 4];
+            let mut e = [0.0f32; 4];
+            let v = core::arch::aarch64::vld1q_f32(u.as_ptr());
+            let (vp, ve) = neon::phi1_and_exp_negq(v);
+            core::arch::aarch64::vst1q_f32(p.as_mut_ptr(), vp);
+            core::arch::aarch64::vst1q_f32(e.as_mut_ptr(), ve);
+            (p, e)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on x86_64.
+        unsafe {
+            let mut p = [0.0f32; 4];
+            let mut e = [0.0f32; 4];
+            let v = core::arch::x86_64::_mm_loadu_ps(u.as_ptr());
+            let (vp, ve) = x86::phi1_and_exp_neg_sse2(v);
+            core::arch::x86_64::_mm_storeu_ps(p.as_mut_ptr(), vp);
+            core::arch::x86_64::_mm_storeu_ps(e.as_mut_ptr(), ve);
+            (p, e)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let p = u.map(crate::volumetric::phi1_neg_scalar);
+        let e = u.map(|x| (-x).clamp(-85.0, 40.0).exp());
+        (p, e)
+    }
+}
+
 pub fn phi1_neg_x4(u: [f32; 4]) -> [f32; 4] {
     #[cfg(target_arch = "aarch64")]
     {

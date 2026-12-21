@@ -189,47 +189,145 @@ pub fn stencil(
     assert_eq!(velocity.len(), out.len());
     let n = velocity.len();
     assert!(stride > 0 && h.len() > n && stride <= (h.len() - n - 1) / 2);
-    #[cfg(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "x86_64", target_feature = "sse2")
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    let done = {
+        use std::arch::aarch64::*;
+        let mut i = 0usize;
+        // SAFETY: NEON enabled; for `i + 8 <= n`, `p = h + i + stride + 1`, the reads span
+        // `[i + 1 .. i + 8 + 2*stride]` which fits inside `h` by the assertion above.
+        unsafe {
+            let vk = vdupq_n_f32(k);
+            let vdamp = vdupq_n_f32(damping);
+            let vdt = vdupq_n_f32(dt);
+            let v4 = vdupq_n_f32(4.);
+            let hp = h.as_ptr().add(stride + 1);
+            let vp = velocity.as_mut_ptr();
+            let op = out.as_mut_ptr();
+            while i + 8 <= n {
+                let p0 = hp.add(i);
+                let p1 = hp.add(i + 4);
+                let c0 = vld1q_f32(p0);
+                let c1 = vld1q_f32(p1);
+                let s0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p0.sub(1)), vld1q_f32(p0.add(1))),
+                    vaddq_f32(vld1q_f32(p0.sub(stride)), vld1q_f32(p0.add(stride))),
+                );
+                let s1 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p1.sub(1)), vld1q_f32(p1.add(1))),
+                    vaddq_f32(vld1q_f32(p1.sub(stride)), vld1q_f32(p1.add(stride))),
+                );
+                let lap0 = vsubq_f32(s0, vmulq_f32(v4, c0));
+                let lap1 = vsubq_f32(s1, vmulq_f32(v4, c1));
+                let sp0 = vmulq_f32(vaddq_f32(vld1q_f32(vp.add(i)), vmulq_f32(lap0, vk)), vdamp);
+                let sp1 = vmulq_f32(
+                    vaddq_f32(vld1q_f32(vp.add(i + 4)), vmulq_f32(lap1, vk)),
+                    vdamp,
+                );
+                vst1q_f32(vp.add(i), sp0);
+                vst1q_f32(vp.add(i + 4), sp1);
+                vst1q_f32(op.add(i), vaddq_f32(c0, vmulq_f32(sp0, vdt)));
+                vst1q_f32(op.add(i + 4), vaddq_f32(c1, vmulq_f32(sp1, vdt)));
+                i += 8;
+            }
+            while i + 4 <= n {
+                let p0 = hp.add(i);
+                let c0 = vld1q_f32(p0);
+                let s0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p0.sub(1)), vld1q_f32(p0.add(1))),
+                    vaddq_f32(vld1q_f32(p0.sub(stride)), vld1q_f32(p0.add(stride))),
+                );
+                let lap0 = vsubq_f32(s0, vmulq_f32(v4, c0));
+                let sp0 = vmulq_f32(vaddq_f32(vld1q_f32(vp.add(i)), vmulq_f32(lap0, vk)), vdamp);
+                vst1q_f32(vp.add(i), sp0);
+                vst1q_f32(op.add(i), vaddq_f32(c0, vmulq_f32(sp0, vdt)));
+                i += 4;
+            }
+        }
+        i
+    };
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+    let done = {
+        use std::arch::x86_64::*;
+        let mut i = 0usize;
+        // SAFETY: AVX2 enabled; reads/writes fit inside `h`, `velocity`, `out` by the assertion above.
+        unsafe {
+            let vk = _mm256_set1_ps(k);
+            let vdamp = _mm256_set1_ps(damping);
+            let vdt = _mm256_set1_ps(dt);
+            let v4 = _mm256_set1_ps(4.);
+            let hp = h.as_ptr().add(stride + 1);
+            let vp = velocity.as_mut_ptr();
+            let op = out.as_mut_ptr();
+            while i + 8 <= n {
+                let p0 = hp.add(i);
+                let c0 = _mm256_loadu_ps(p0);
+                let x = _mm256_add_ps(_mm256_loadu_ps(p0.sub(1)), _mm256_loadu_ps(p0.add(1)));
+                let z = _mm256_add_ps(
+                    _mm256_loadu_ps(p0.sub(stride)),
+                    _mm256_loadu_ps(p0.add(stride)),
+                );
+                let lap = _mm256_sub_ps(_mm256_add_ps(x, z), _mm256_mul_ps(v4, c0));
+                let sp = _mm256_mul_ps(
+                    _mm256_add_ps(_mm256_loadu_ps(vp.add(i)), _mm256_mul_ps(lap, vk)),
+                    vdamp,
+                );
+                _mm256_storeu_ps(vp.add(i), sp);
+                _mm256_storeu_ps(op.add(i), _mm256_add_ps(c0, _mm256_mul_ps(sp, vdt)));
+                i += 8;
+            }
+        }
+        i
+    };
+
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "avx2")
     ))]
     let done = {
-        #[cfg(target_arch = "aarch64")]
-        use std::arch::aarch64::{
-            vaddq_f32 as add, vdupq_n_f32 as splat, vld1q_f32 as load, vmulq_f32 as mul,
-            vst1q_f32 as store, vsubq_f32 as sub,
-        };
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::{
-            _mm_add_ps as add, _mm_loadu_ps as load, _mm_mul_ps as mul, _mm_set1_ps as splat,
-            _mm_storeu_ps as store, _mm_sub_ps as sub,
-        };
+        use std::arch::x86_64::*;
         let (speeds, _) = velocity.as_chunks_mut::<4>();
         let (heights, _) = out.as_chunks_mut::<4>();
-        // SAFETY: the target enables the selected ISA. Each pair contains
-        // four disjoint writable floats. For i in 0..n the five reads range
-        // from i+1 to i+2*stride+1 inclusive, within h by the assertion above.
-        // Loads/stores permit unaligned addresses; h cannot alias either output.
+        // SAFETY: SSE2 enabled; reads/writes fit inside `h`, `velocity`, `out` by the assertion above.
         unsafe {
-            let (k, damping, dt) = (splat(k), splat(damping), splat(dt));
+            let (vk, vdamp, vdt, v4) = (
+                _mm_set1_ps(k),
+                _mm_set1_ps(damping),
+                _mm_set1_ps(dt),
+                _mm_set1_ps(4.),
+            );
             for (i, (v, next)) in speeds.iter_mut().zip(heights).enumerate() {
                 let p = h.as_ptr().add(4 * i + stride + 1);
-                let center = load(p);
-                let x = add(load(p.sub(1)), load(p.add(1)));
-                let z = add(load(p.sub(stride)), load(p.add(stride)));
-                let lap = sub(add(x, z), mul(splat(4.), center));
-                let speed = mul(add(load(v.as_ptr()), mul(lap, k)), damping);
-                store(v.as_mut_ptr(), speed);
-                store(next.as_mut_ptr(), add(center, mul(speed, dt)));
+                let center = _mm_loadu_ps(p);
+                let x = _mm_add_ps(_mm_loadu_ps(p.sub(1)), _mm_loadu_ps(p.add(1)));
+                let z = _mm_add_ps(_mm_loadu_ps(p.sub(stride)), _mm_loadu_ps(p.add(stride)));
+                let lap = _mm_sub_ps(_mm_add_ps(x, z), _mm_mul_ps(v4, center));
+                let speed = _mm_mul_ps(
+                    _mm_add_ps(_mm_loadu_ps(v.as_ptr()), _mm_mul_ps(lap, vk)),
+                    vdamp,
+                );
+                _mm_storeu_ps(v.as_mut_ptr(), speed);
+                _mm_storeu_ps(
+                    next.as_mut_ptr(),
+                    _mm_add_ps(center, _mm_mul_ps(speed, vdt)),
+                );
             }
         }
         speeds.len() * 4
     };
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "x86_64", target_feature = "sse2")
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
     )))]
     let done = 0;
+
     scalar(
         &h[done..],
         &mut velocity[done..],
@@ -240,7 +338,6 @@ pub fn stencil(
         dt,
     );
 }
-
 pub fn scalar(
     h: &[f32],
     velocity: &mut [f32],

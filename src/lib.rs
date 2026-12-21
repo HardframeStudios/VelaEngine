@@ -40,6 +40,7 @@ pub use vela_water as water;
 pub mod collision;
 #[cfg(feature = "collision")]
 pub use vela_physics as physics;
+#[cfg(feature = "shader")]
 pub use vela_shader;
 #[cfg(feature = "textures")]
 pub use vela_texture as texture;
@@ -50,8 +51,11 @@ pub use vela_texture as texture;
 pub use winit;
 #[cfg(feature = "asset")]
 pub mod asset;
+#[cfg(feature = "clouds")]
 pub mod cloud;
+#[cfg(feature = "virtual-geometry")]
 pub mod clusters;
+#[cfg(feature = "virtual-geometry")]
 pub mod dag;
 #[cfg(feature = "devtools")]
 pub mod devtools;
@@ -89,15 +93,25 @@ pub mod pacing;
 pub mod preview;
 pub mod runtime;
 pub mod scene;
+#[cfg(feature = "shader")]
 pub mod shader;
+#[cfg(feature = "shader")]
 pub mod shader_contracts;
 pub mod simd;
-#[cfg(all(feature = "software", any(feature = "csm", feature = "hdr")))]
+#[cfg(all(
+    feature = "software",
+    any(
+        feature = "volumetric-fog",
+        feature = "mip-blur",
+        feature = "sunset-clouds",
+        feature = "aerial-perspective"
+    )
+))]
 pub mod simd_volumetric;
 #[cfg(feature = "software")]
 pub mod software;
 pub mod store;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", feature = "virtual-geometry"))]
 pub mod streaming;
 pub mod three;
 pub mod view;
@@ -125,6 +139,10 @@ pub mod prelude {
     pub use crate::audio::{Clip, Mixer, Voice};
     #[cfg(feature = "audio-occlusion")]
     pub use crate::audio_scene::Occlusion;
+    #[cfg(feature = "clouds")]
+    pub use crate::cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud};
+    #[cfg(feature = "virtual-geometry")]
+    pub use crate::dag::{ClusterDag, DagBuildConfig};
     #[cfg(feature = "events")]
     pub use crate::events::{Events, GameplayEvent, Trigger};
     #[cfg(feature = "input")]
@@ -140,6 +158,8 @@ pub mod prelude {
     pub use crate::optics::Dielectric;
     #[cfg(feature = "prefab")]
     pub use crate::prefab::Prefab;
+    #[cfg(feature = "shader")]
+    pub use crate::shader::{CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl};
     #[cfg(feature = "software")]
     pub use crate::software::Canvas;
     #[cfg(feature = "pbr")]
@@ -153,14 +173,14 @@ pub mod prelude {
     pub use crate::ui::kit;
     #[cfg(feature = "ui")]
     pub use crate::ui::{Ui, UiInput, button, column, menu, row, text};
+    #[cfg(feature = "clouds")]
+    pub use crate::view::CloudBatch;
     #[cfg(feature = "audio-scene")]
     pub use crate::{
         audio::{AudioListener, AudioSource},
         audio_scene::AudioScene,
     };
     pub use crate::{
-        cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud},
-        dag::{ClusterDag, DagBuildConfig},
         geometry::{
             Bounds, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex,
             VertexAttributes,
@@ -169,10 +189,11 @@ pub mod prelude {
         lights::{DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight},
         runtime::{App, Hook, Plugin, Resources, Schedule, Stage, Time, World},
         scene::{Object, Scene, SceneError, Transform},
-        shader::{CompiledShader, NodeMaterial, ShaderContract, ShaderError, tsl},
+    };
+    pub use crate::{
         simd::BoundingSphere,
         three::{Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster},
-        view::{Camera, CloudBatch, Hit, Light, RenderList, ViewError},
+        view::{Camera, Hit, Light, RenderList, ViewError},
     };
     pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 }

@@ -11,10 +11,13 @@
 //! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
 
 /// Shared GLSL header bundled with `vela-shader` (`shaders/lighting.glsl`): tone mapping and BRDF fits.
+#[cfg(feature = "glsl")]
 pub const LIGHTING_GLSL: &str = include_str!("../shaders/lighting.glsl");
 /// Shared GLSL header bundled with `vela-shader` (`shaders/lod.glsl`): spatial noise and LOD helpers.
+#[cfg(feature = "glsl")]
 pub const LOD_GLSL: &str = include_str!("../shaders/lod.glsl");
 /// Shared GLSL header bundled with `vela-shader` (`shaders/material_maps.glsl`): PBR material map bindings.
+#[cfg(feature = "glsl")]
 pub const MATERIAL_MAPS_GLSL: &str = include_str!("../shaders/material_maps.glsl");
 
 pub mod background;

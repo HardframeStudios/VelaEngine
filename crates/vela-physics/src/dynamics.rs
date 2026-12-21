@@ -106,35 +106,130 @@ impl Body {
         travel
     }
 }
+/// Solver options for [`Dynamics::step`].
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicsConfig {
+    /// Sweep every constraint projection against the world (default `true` for strict wall blocking).
+    /// Setting `false` runs fast unswept PBD distance iterations followed by one sweep per moving body.
+    pub swept_constraints: bool,
+    /// When `swept_constraints` is `false`, skip per-body sweeps if the entire moving island's
+    /// swept AABB does not overlap any collider in the world.
+    pub island_broadphase: bool,
+}
+impl Default for DynamicsConfig {
+    fn default() -> Self {
+        Self {
+            swept_constraints: true,
+            island_broadphase: true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Dynamics {
     pub bodies: Vec<Body>,
     pub constraints: Vec<Distance>,
     pub filter: Filter,
+    pub config: DynamicsConfig,
+    /// Reusable previous-center scratch for the unswept fast path (zero per-step allocations).
+    pub prev_centers: Vec<Vec3>,
 }
 impl Dynamics {
     pub fn step(&mut self, world: &SpatialWorld, gravity: Vec3, dt: f32, iterations: u32) {
         if dt <= 0. || !dt.is_finite() || !gravity.is_finite() {
             return;
         }
+        if self.config.swept_constraints {
+            let acceleration_step = gravity * dt;
+            for body in &mut self.bodies {
+                if body.inverse_mass > 0. && body.valid() {
+                    let velocity = body.velocity + acceleration_step;
+                    if (velocity * dt).is_finite() {
+                        body.velocity = velocity;
+                        body.sweep_integrated(
+                            world,
+                            velocity * dt,
+                            self.filter,
+                            Some(acceleration_step),
+                        );
+                    }
+                }
+            }
+            for _ in 0..iterations {
+                for constraint in &self.constraints {
+                    constraint.solve(&mut self.bodies, world, self.filter, dt);
+                }
+            }
+            return;
+        }
+
+        // Fast unswept XPBD/PBD path: one AABB broadphase test + at most one sweep per moving node.
         let acceleration_step = gravity * dt;
+        self.prev_centers.clear();
+        self.prev_centers.reserve(self.bodies.len());
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut any_moving = false;
         for body in &mut self.bodies {
+            self.prev_centers.push(body.sphere.center);
             if body.inverse_mass > 0. && body.valid() {
                 let velocity = body.velocity + acceleration_step;
-                if (velocity * dt).is_finite() {
+                let step = velocity * dt;
+                if step.is_finite() {
                     body.velocity = velocity;
-                    body.sweep_integrated(
-                        world,
-                        velocity * dt,
-                        self.filter,
-                        Some(acceleration_step),
-                    );
+                    body.sphere.center += step;
+                    let r = Vec3::splat(body.sphere.radius);
+                    lo = lo.min(body.sphere.center - r);
+                    hi = hi.max(body.sphere.center + r);
+                    any_moving = true;
                 }
             }
         }
         for _ in 0..iterations {
             for constraint in &self.constraints {
-                constraint.solve(&mut self.bodies, world, self.filter, dt);
+                constraint.solve_unswept(&mut self.bodies);
+            }
+        }
+        if !any_moving {
+            return;
+        }
+        for (body, &prev) in self.bodies.iter().zip(&self.prev_centers) {
+            if body.inverse_mass > 0. && body.valid() {
+                let r = Vec3::splat(body.sphere.radius);
+                lo = lo.min(prev - r).min(body.sphere.center - r);
+                hi = hi.max(prev + r).max(body.sphere.center + r);
+            }
+        }
+        let island_hit = if self.config.island_broadphase && lo.is_finite() && hi.is_finite() {
+            let island = crate::Aabb {
+                center: (lo + hi) * 0.5,
+                half: (hi - lo) * 0.5 + Vec3::splat(1e-3),
+            };
+            world.overlaps_aabb(island, self.filter)
+        } else {
+            true
+        };
+        let inv_dt = 1. / dt;
+        for (body, &prev) in self.bodies.iter_mut().zip(&self.prev_centers) {
+            if body.inverse_mass <= 0. || !body.valid() {
+                continue;
+            }
+            let target = body.sphere.center;
+            let delta = target - prev;
+            if island_hit && delta.is_finite() {
+                body.sphere.center = prev;
+                let travel =
+                    body.sweep_integrated(world, delta, self.filter, Some(acceleration_step));
+                let corrected = (travel - (body.velocity * dt)).clamp_length_max(50. * dt) * inv_dt;
+                let velocity = body.velocity + corrected;
+                if velocity.is_finite() {
+                    body.velocity = velocity;
+                }
+            } else if delta.is_finite() {
+                let velocity = (delta * inv_dt).clamp_length_max(50. + body.velocity.length());
+                if velocity.is_finite() {
+                    body.velocity = velocity;
+                }
             }
         }
     }

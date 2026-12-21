@@ -24,8 +24,20 @@ impl DynamicResolution {
         } else {
             1.
         };
-        let min = self.min_scale.max(0.5).min(max);
+        let min = if self.min_scale.is_finite() {
+            self.min_scale.max(0.5).min(max)
+        } else {
+            0.5_f32.min(max)
+        };
         scale.max(min).min(max)
+    }
+
+    /// Bit-exact equality treating NaN fields consistently so invalid configs never loop-reset.
+    #[inline]
+    pub fn same_config(self, other: Self) -> bool {
+        self.target_ms.to_bits() == other.target_ms.to_bits()
+            && self.min_scale.to_bits() == other.min_scale.to_bits()
+            && self.max_scale.to_bits() == other.max_scale.to_bits()
     }
 }
 
@@ -37,6 +49,14 @@ pub struct ResolutionController {
     pub overload: u8,
     pub last_ms: Option<f32>,
     pub view: Option<([u32; 2], DynamicResolution)>,
+    /// Lowest render scale observed since the last reset.
+    pub min_scale_observed: f32,
+    /// Highest render scale observed since the last reset.
+    pub max_scale_observed: f32,
+    /// Number of update ticks spent pinned at `config.min_scale`.
+    pub frames_at_min_scale: u64,
+    /// Number of times the controller actually changed `scale`.
+    pub resize_count: u64,
 }
 
 impl Default for ResolutionController {
@@ -48,6 +68,10 @@ impl Default for ResolutionController {
             overload: 0,
             last_ms: None,
             view: None,
+            min_scale_observed: 1.,
+            max_scale_observed: 1.,
+            frames_at_min_scale: 0,
+            resize_count: 0,
         }
     }
 }
@@ -60,11 +84,20 @@ impl ResolutionController {
     /// Supply each fresh GPU duration once. Missing samples hold the current scale.
     /// A changed budget or display starts a fresh window at the upper bound.
     pub fn update(&mut self, display: [u32; 2], config: DynamicResolution, ms: Option<f32>) -> f32 {
-        if self.view != Some((display, config)) {
+        let same = self
+            .view
+            .is_some_and(|(d, c)| d == display && c.same_config(config));
+        if !same {
             self.reset();
             self.view = Some((display, config));
             self.scale = config.clamp(1.);
+            self.min_scale_observed = self.scale;
+            self.max_scale_observed = self.scale;
             return self.scale;
+        }
+        let min_bound = config.clamp(0.5);
+        if (self.scale - min_bound).abs() <= 1e-4 {
+            self.frames_at_min_scale += 1;
         }
         let Some(ms) = ms.filter(|ms| ms.is_finite() && *ms > 0.) else {
             return self.scale;
@@ -104,7 +137,13 @@ impl ResolutionController {
             } else {
                 rounded.max(units.floor() + 1.)
             } / 32.;
-            self.scale = config.clamp(step.clamp(self.scale - 0.125, self.scale + 0.0625));
+            let next_scale = config.clamp(step.clamp(self.scale - 0.125, self.scale + 0.0625));
+            if next_scale != self.scale {
+                self.scale = next_scale;
+                self.resize_count += 1;
+                self.min_scale_observed = self.min_scale_observed.min(self.scale);
+                self.max_scale_observed = self.max_scale_observed.max(self.scale);
+            }
         }
         self.scale
     }

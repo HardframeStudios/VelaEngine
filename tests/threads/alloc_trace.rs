@@ -1,0 +1,507 @@
+//! Steady-state heap allocation tracer across every core Vela subsystem.
+use crate::{exclusive_pool, trace_allocations};
+use anyhow::Result;
+use std::sync::Arc;
+use vela::{
+    animation::{
+        AnimationClip, AnimationLayer, AnimationLod, AnimationMixer, AnimationTrack, BonePalette,
+        Channel, Interpolation, Joint, LayerBlend, Local, Pose, Skeleton, Skin,
+    },
+    audio::{AudioRenderer, Clip, Playback},
+    audio_scene::AudioScene,
+    glam::{Mat4, Quat, Vec2, Vec3, Vec3A, Vec4},
+    navigation::{NavGrid, Pathfinder, Route},
+    physics::{
+        Aabb, Capsule, Character, Collider, Shape, SpatialWorld, Sphere,
+        crawlers::{Block, Colony, Settings as CrawlerSettings},
+        dynamics::{Body, Dynamics},
+        solver::Distance,
+    },
+    prelude::*,
+    ui::{Ui, UiInput, column, text},
+};
+
+#[test]
+fn trace_steady_state_allocations_across_subsystems() -> Result<()> {
+    let _guard = exclusive_pool();
+
+    // 1. Scene::update_world + RenderList::capture + SceneLightingExtractor
+    let mut scene = Scene::new();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    for i in 0..128 {
+        scene
+            .add("box")
+            .at((i % 16) as f32 * 2.5, 0., (i / 16) as f32 * 2.5)
+            .with(Mesh::new(cube.clone(), Material::default()));
+    }
+    let cam = scene
+        .add("cam")
+        .at(10., 12., 28.)
+        .look_at(Vec3::new(10., 0., 10.))
+        .with(Camera::perspective(50., 0.1, 200.))
+        .id();
+    scene.add("sun").with(DirectionalLight::new(Vec3::ONE, 2.0));
+    scene
+        .add("pt")
+        .at(8., 3., 8.)
+        .with(PointLight::new(Vec3::new(1., 0.8, 0.5), 10., 25.));
+
+    let mut list = RenderList::new();
+    let mut extractor = vela::lighting::SceneLightingExtractor::default();
+    let settings = vela::lighting::LightingSettings::default();
+    let sun = vela::lighting::SunLight::default();
+
+    // Warmup 2 frames
+    for _ in 0..2 {
+        scene.update_world();
+        list.capture(&mut scene, cam, 1280, 720)?;
+        extractor.extract(&scene, &list, sun, &settings, 1280, 720);
+    }
+
+    let (_, a_def, b_def) = trace_allocations(|| {
+        let e = vela::lighting::SceneLightingExtractor::default();
+        std::hint::black_box(e);
+    });
+    let (res, a_view, b_view) = trace_allocations(|| -> Result<()> {
+        scene.update_world();
+        list.capture(&mut scene, cam, 1280, 720)?;
+        Ok(())
+    });
+    res?;
+    let (_, a_ext, b_ext) = trace_allocations(|| {
+        extractor.extract(&scene, &list, sun, &settings, 1280, 720);
+    });
+
+    // 2. Crawlers (worms physics)
+    let mut colony = Colony::new(
+        CrawlerSettings {
+            count: 64,
+            ..Default::default()
+        },
+        &[Block::new([0., 0.], [1., 1.], 1.)],
+    )
+    .ok_or_else(|| anyhow::anyhow!("colony"))?;
+    colony.step(Vec3A::ZERO);
+    let (_, a_worms, b_worms) = trace_allocations(|| {
+        colony.step(Vec3A::new(1., 0., 0.));
+    });
+
+    // 3. Liquid (vela-fluid)
+    let mut liquid = vela::fluid::Liquid::new(256, 0.1).ok_or_else(|| anyhow::anyhow!("liquid"))?;
+    liquid.ball(Vec3::new(0., 1., 0.), 0.3, Vec3::ZERO, 1);
+    liquid.step(1. / 60., |_| Vec3::new(0., -9.8, 0.));
+    let (_, a_liq, b_liq) = trace_allocations(|| {
+        liquid.step(1. / 60., |_| Vec3::new(0., -9.8, 0.));
+    });
+
+    // 4. Water Ripples + Droplet
+    let mut ripples =
+        vela::water::Ripples::new(64, 64, 0.1, 1.0).ok_or_else(|| anyhow::anyhow!("ripples"))?;
+    ripples.splash(Vec2::splat(3.2), 0.4, 1.0);
+    ripples.step(1. / 60.);
+    let (_, a_rip, b_rip) = trace_allocations(|| {
+        ripples.step(1. / 60.);
+    });
+
+    let mut drop =
+        vela::water::Droplet::new(128, |_| 0.5).ok_or_else(|| anyhow::anyhow!("drop"))?;
+    drop.step(1. / 60.);
+    let (_, a_drop, b_drop) = trace_allocations(|| {
+        drop.step(1. / 60.);
+    });
+
+    // 5. Particles Pool
+    let mut pool = vela::particles::cpu::Pool::new(512, 7);
+    pool.burst(vela::particles::cpu::Source::default(), 256);
+    pool.step(1. / 60., Vec3::new(0., -9.8, 0.), 0.1);
+    let (_, a_part, b_part) = trace_allocations(|| {
+        pool.step(1. / 60., Vec3::new(0., -9.8, 0.), 0.1);
+    });
+
+    // 6. Physics SpatialWorld + Character + Dynamics
+    let mut world = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0., -0.5, 0.),
+            half: Vec3::new(20., 0.5, 20.),
+        }),
+    )]);
+    world.rebuild();
+    let mut ch = Character::new(Capsule {
+        center: Vec3::new(0., 1.2, 0.),
+        radius: 0.35,
+        half_segment: 0.55,
+    });
+    ch.step(&world, Vec3::new(0.05, 0., 0.), false, 1. / 60.);
+    let (_, a_phys, b_phys) = trace_allocations(|| {
+        ch.step(&world, Vec3::new(0.05, 0., 0.), false, 1. / 60.);
+    });
+
+    let mut dyn_sim = Dynamics::default();
+    for i in 0..16 {
+        dyn_sim.bodies.push(Body {
+            sphere: Sphere {
+                center: Vec3::new(0., 5. - i as f32 * 0.25, 0.),
+                radius: 0.08,
+            },
+            velocity: Vec3::ZERO,
+            inverse_mass: if i == 0 { 0. } else { 1. },
+            restitution: 0.1,
+            friction: 0.4,
+        });
+        if i > 0 {
+            dyn_sim.constraints.push(Distance {
+                a: i - 1,
+                b: i,
+                length: 0.25,
+            });
+        }
+    }
+    dyn_sim.step(&world, Vec3::new(0., -9.8, 0.), 1. / 60., 4);
+    let (_, a_dyn, b_dyn) = trace_allocations(|| {
+        dyn_sim.step(&world, Vec3::new(0., -9.8, 0.), 1. / 60., 4);
+    });
+
+    // 7. Navigation Pathfinder
+    let nav = NavGrid::new([32, 32], 1.0).ok_or_else(|| anyhow::anyhow!("nav"))?;
+    let mut pf = Pathfinder::new(&nav);
+    let mut route = Route::default();
+    let _ = pf.find(&nav, [1, 1], [28, 28], &mut route);
+    let (_, a_nav, b_nav) = trace_allocations(|| {
+        let _ = pf.find(&nav, [1, 1], [28, 28], &mut route);
+    });
+
+    // 8. Audio Mixer + AudioScene
+    let clip = Clip::new(48000, vec![[0.25, 0.25]; 1024]);
+    let (mut control, mut renderer) = AudioRenderer::channel(48000, [clip], 8, 8, 32);
+    let h = control.play(
+        0,
+        Playback {
+            looping: true,
+            ..Default::default()
+        },
+    )?;
+    let mut ascene = AudioScene::new(control);
+    let mut asrc = Scene::new();
+    asrc.add("l").with(AudioListener::default());
+    asrc.add("s").at(3., 0., 0.).with(AudioSource::new(h));
+    asrc.update_world();
+    let mut block = [[0.; 2]; 256];
+    ascene.sync(&asrc)?;
+    renderer.render(&mut block);
+    let (_, a_aud_render, b_aud_render) = trace_allocations(|| {
+        renderer.render(&mut block);
+    });
+    let (ares, a_aud_sync, b_aud_sync) = trace_allocations(|| ascene.sync(&asrc));
+    ares?;
+
+    // 9. AnimationMixer + BonePalette (with a layer active!)
+    let skeleton = Arc::new(Skeleton::new(vec![
+        Joint {
+            name: "root".into(),
+            parent: None,
+            rest: Local::default(),
+        },
+        Joint {
+            name: "child".into(),
+            parent: Some(0),
+            rest: Local {
+                translation: Vec3::Y,
+                ..Default::default()
+            },
+        },
+    ])?);
+    let track = AnimationTrack::compress(
+        Channel::Rotation,
+        1,
+        Interpolation::Linear,
+        &[0., 1.],
+        &[
+            Vec4::from(Quat::IDENTITY),
+            Vec4::from(Quat::from_rotation_y(0.5)),
+        ],
+    )?;
+    let clip = Arc::new(AnimationClip::new("walk", vec![track]));
+    let mut mixer = AnimationMixer::new(skeleton.clone(), clip.clone())?;
+    mixer
+        .layers
+        .push(AnimationLayer::new(clip, LayerBlend::Override));
+    let rest = Pose::new(skeleton.clone());
+    let skin = Skin::bind(&rest, vec![0, 1], Mat4::IDENTITY)?;
+    let mut palette = BonePalette::new(2);
+    mixer.update(1. / 60., AnimationLod::default())?;
+    palette.update(&skin, Some(&mixer.pose), Mat4::IDENTITY)?;
+    let (anim_res, a_anim, b_anim) = trace_allocations(|| -> Result<()> {
+        mixer.update(1. / 60., AnimationLod::default())?;
+        palette.update(&skin, Some(&mixer.pose), Mat4::IDENTITY)?;
+        Ok(())
+    });
+    anim_res?;
+
+    // 10. UI + SoftwareHud
+    let mut ui = Ui::<usize>::default();
+    let mut hud_rows = vec![[0u32; 320]; 240];
+    let mut sw_hud = vela::hud::software::SoftwareHud(&mut hud_rows);
+    let items = [text("FPS 120"), text("MS 8.3")];
+    let panel = column(&items).padding(6.);
+    ui.show(&mut sw_hud, [10., 10.], UiInput::default(), panel);
+    let (_, a_ui, b_ui) = trace_allocations(|| {
+        let items = [text("FPS 120"), text("MS 8.3")];
+        let panel = column(&items).padding(6.);
+        ui.show(&mut sw_hud, [10., 10.], UiInput::default(), panel);
+    });
+
+    // 11. Simd culling
+    let mut box_cx = vec![0.0f32; 256];
+    let box_cy = vec![0.0f32; 256];
+    let box_cz = vec![-10.0f32; 256];
+    let box_hx = vec![1.0f32; 256];
+    let box_hy = vec![1.0f32; 256];
+    let box_hz = vec![1.0f32; 256];
+    for (i, x) in box_cx.iter_mut().enumerate() {
+        *x = (i as f32) * 0.1;
+    }
+    let planes = [
+        Vec4::new(1., 0., 0., 100.),
+        Vec4::new(-1., 0., 0., 100.),
+        Vec4::new(0., 1., 0., 100.),
+        Vec4::new(0., -1., 0., 100.),
+        Vec4::new(0., 0., 1., 100.),
+        Vec4::new(0., 0., -1., 100.),
+    ];
+    let mut out_vis = Vec::with_capacity(4);
+    let boxes = vela::simd::Boxes {
+        cx: &box_cx,
+        cy: &box_cy,
+        cz: &box_cz,
+        hx: &box_hx,
+        hy: &box_hy,
+        hz: &box_hz,
+    };
+    vela::simd::cull_boxes(&planes, boxes, &mut out_vis);
+    let (_, a_cull, b_cull) = trace_allocations(|| {
+        vela::simd::cull_boxes(&planes, boxes, &mut out_vis);
+    });
+
+    println!(
+        "ALLOC TRACE:\n\
+         - SceneLightingExtractor::default : {a_def:4} allocs, {b_def:7} B\n\
+         - Scene::update + RenderList      : {a_view:4} allocs, {b_view:7} B\n\
+         - SceneLightingExtractor::extract : {a_ext:4} allocs, {b_ext:7} B\n\
+         - Colony::step (worms)            : {a_worms:4} allocs, {b_worms:7} B\n\
+         - Liquid::step (fluid)            : {a_liq:4} allocs, {b_liq:7} B\n\
+         - Ripples::step (water)           : {a_rip:4} allocs, {b_rip:7} B\n\
+         - Droplet::step (water)           : {a_drop:4} allocs, {b_drop:7} B\n\
+         - Pool::step (particles)          : {a_part:4} allocs, {b_part:7} B\n\
+         - Character::step (physics)       : {a_phys:4} allocs, {b_phys:7} B\n\
+         - Dynamics::step (physics)        : {a_dyn:4} allocs, {b_dyn:7} B\n\
+         - Pathfinder::find (navigation)   : {a_nav:4} allocs, {b_nav:7} B\n\
+         - AudioRenderer::render           : {a_aud_render:4} allocs, {b_aud_render:7} B\n\
+         - AudioScene::sync                : {a_aud_sync:4} allocs, {b_aud_sync:7} B\n\
+         - AnimationMixer + BonePalette    : {a_anim:4} allocs, {b_anim:7} B\n\
+         - Ui::show + SoftwareHud          : {a_ui:4} allocs, {b_ui:7} B\n\
+         - simd::cull_boxes                : {a_cull:4} allocs, {b_cull:7} B"
+    );
+
+    assert_eq!(
+        a_def, 0,
+        "SceneLightingExtractor::default must not allocate"
+    );
+    assert_eq!(
+        a_view, 0,
+        "steady-state Scene::update_world + RenderList::capture allocated"
+    );
+    assert_eq!(
+        a_ext, 0,
+        "steady-state SceneLightingExtractor::extract allocated"
+    );
+    assert_eq!(a_worms, 0, "steady-state Colony::step allocated");
+    assert_eq!(a_liq, 0, "steady-state Liquid::step allocated");
+    assert_eq!(a_rip, 0, "steady-state Ripples::step allocated");
+    assert_eq!(a_drop, 0, "steady-state Droplet::step allocated");
+    assert_eq!(a_part, 0, "steady-state Pool::step allocated");
+    assert_eq!(a_phys, 0, "steady-state Character::step allocated");
+    assert_eq!(a_dyn, 0, "steady-state Dynamics::step allocated");
+    assert_eq!(a_nav, 0, "steady-state Pathfinder::find allocated");
+    assert_eq!(
+        a_aud_render, 0,
+        "steady-state AudioRenderer::render allocated"
+    );
+    assert_eq!(a_aud_sync, 0, "steady-state AudioScene::sync allocated");
+    assert_eq!(
+        a_anim, 0,
+        "steady-state AnimationMixer + BonePalette allocated"
+    );
+    assert_eq!(a_ui, 0, "steady-state Ui::show allocated");
+    assert_eq!(a_cull, 0, "steady-state simd::cull_boxes allocated");
+    Ok(())
+}
+
+#[test]
+fn trace_full_featured_steady_state_allocations() -> Result<()> {
+    let _guard = exclusive_pool();
+
+    // Rich scene: static + dynamic meshes, local shadow-casting lights, fog volumes, weather zones
+    let mut scene = Scene::new();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let mut dynamic_ids = Vec::with_capacity(16);
+    for i in 0..64 {
+        let mut mesh = Mesh::new(cube.clone(), Material::default());
+        mesh.cast_shadows = true;
+        mesh.static_caster = i < 48;
+        let id = scene
+            .add("box")
+            .at((i % 8) as f32 * 2.5, 0., (i / 8) as f32 * 2.5)
+            .with(mesh)
+            .id();
+        if i >= 48 {
+            dynamic_ids.push(id);
+        }
+    }
+    let cam = scene
+        .add("cam")
+        .at(10., 12., 28.)
+        .look_at(Vec3::new(10., 0., 10.))
+        .with(Camera::perspective(50., 0.1, 200.))
+        .id();
+    scene.add("sun").with(DirectionalLight::new(Vec3::ONE, 2.0));
+    for i in 0..4 {
+        let mut l = vela::lighting::LocalLight::point(Vec3::new(1., 0.85, 0.7), 20.);
+        l.cast_shadow = true;
+        scene.add("ll").at(4. + i as f32 * 4., 4., 8.).with(l);
+    }
+    scene
+        .add("spot")
+        .at(12., 6., 4.)
+        .look_at(Vec3::new(10., 0., 10.))
+        .with(SpotLight::new(Vec3::ONE, 15., 30., 0.3, 0.6));
+    scene
+        .add("area")
+        .at(6., 5., 12.)
+        .with(RectAreaLight::new(Vec3::ONE, 8., 2., 1.));
+    scene
+        .add("fogvol")
+        .at(10., 2., 10.)
+        .with(vela::lighting::LocalFogVolume::default());
+    scene
+        .add("weather")
+        .at(10., 0., 10.)
+        .with(vela::lighting::WeatherZone::default());
+
+    let mut list = RenderList::new();
+    let mut extractor = vela::lighting::SceneLightingExtractor::new();
+    let mut settings = vela::lighting::LightingSettings::default();
+    settings.local_shadows.budget = 4;
+    settings.fog_density = 0.02;
+    let sun = vela::lighting::SunLight::default();
+
+    // Warmup 3 frames while moving dynamic meshes & camera slightly
+    for frame in 0..8 {
+        for (idx, &id) in dynamic_ids.iter().enumerate() {
+            let x = (idx % 4) as f32 * 2.5 + frame as f32 * 0.05;
+            scene.transform_mut(id)?.position = Vec3::new(x, 0.5, 14.);
+        }
+        scene.transform_mut(cam)?.position = Vec3::new(10. + frame as f32 * 0.05, 12., 28.);
+        scene.update_world();
+        list.capture(&mut scene, cam, 1280, 720)?;
+        extractor.extract(&scene, &list, sun, &settings, 1280, 720);
+    }
+
+    // Trace frame 4 with moving objects + moving camera + local shadows + fog volumes
+    let (res, a_rich_view, b_rich_view) = trace_allocations(|| -> Result<()> {
+        for (idx, &id) in dynamic_ids.iter().enumerate() {
+            let x = (idx % 4) as f32 * 2.5 + 0.2;
+            scene.transform_mut(id)?.position = Vec3::new(x, 0.5, 14.);
+        }
+        scene.transform_mut(cam)?.position = Vec3::new(10.2, 12., 28.);
+        scene.update_world();
+        list.capture(&mut scene, cam, 1280, 720)?;
+        Ok(())
+    });
+    res?;
+
+    let (_, a_rich_ext, b_rich_ext) = trace_allocations(|| {
+        extractor.extract(&scene, &list, sun, &settings, 1280, 720);
+    });
+
+    // Software Canvas
+    let mut canvas = vela::software::Canvas::new(160, 120)?;
+    canvas.render(&mut scene, cam)?;
+    let (sw_res, a_sw, b_sw) = trace_allocations(|| canvas.render(&mut scene, cam));
+    sw_res?;
+
+    // SoftwareFroxelGrid::integrate_simd
+    let mut froxel = vela::lighting::simd_fog_cull::SoftwareFroxelGrid::new();
+    froxel.resize(32, 18, 16, Vec4::new(0.1, 100., 16., 0.));
+    froxel.integrate_simd();
+    let (_, a_froxel, b_froxel) = trace_allocations(|| {
+        froxel.integrate_simd();
+    });
+
+    // AudioScene::sync_occluded
+    let clip = Clip::new(48000, vec![[0.25, 0.25]; 1024]);
+    let (mut control, _renderer) = AudioRenderer::channel(48000, [clip], 8, 8, 32);
+    let h = control.play(
+        0,
+        Playback {
+            looping: true,
+            ..Default::default()
+        },
+    )?;
+    let mut ascene = AudioScene::new(control);
+    let mut asrc = Scene::new();
+    asrc.add("l").with(AudioListener::default());
+    asrc.add("s").at(5., 0., 0.).with(AudioSource::new(h));
+    asrc.update_world();
+    let world = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(2.5, 0., 0.),
+            half: Vec3::new(0.2, 2., 2.),
+        }),
+    )]);
+    ascene.sync_occluded(&asrc, &world)?;
+    let (occ_res, a_aocc, b_aocc) = trace_allocations(|| ascene.sync_occluded(&asrc, &world));
+    occ_res?;
+
+    // Events + Sensor::update
+    let mut events = vela::events::Events::default();
+    let mut ev_scene = Scene::new();
+    let actor = ev_scene.add("actor").at(0., 0., 0.).id();
+    ev_scene
+        .add("trigger")
+        .at(0., 0., 0.)
+        .with(vela::events::Trigger {
+            half: Vec3::splat(2.0),
+            interactive: false,
+        });
+    ev_scene.update_world();
+    let mut sensor = vela::events::Sensor::new(actor);
+    sensor.update(&ev_scene, false, &mut events);
+    events.pending.clear();
+    let (_, a_ev, b_ev) = trace_allocations(|| {
+        sensor.update(&ev_scene, false, &mut events);
+        events.pending.clear();
+    });
+
+    println!(
+        "FULL-FEATURED ALLOC TRACE:\n\
+         - Rich Scene::update + RenderList : {a_rich_view:4} allocs, {b_rich_view:7} B\n\
+         - Rich Extractor (CSM+LS+FogVol)  : {a_rich_ext:4} allocs, {b_rich_ext:7} B\n\
+         - Software Canvas::render         : {a_sw:4} allocs, {b_sw:7} B\n\
+         - SoftwareFroxelGrid::integrate   : {a_froxel:4} allocs, {b_froxel:7} B\n\
+         - AudioScene::sync_occluded       : {a_aocc:4} allocs, {b_aocc:7} B\n\
+         - Sensor::update (events)         : {a_ev:4} allocs, {b_ev:7} B"
+    );
+
+    assert_eq!(a_rich_view, 0, "rich steady-state view allocated");
+    assert_eq!(
+        a_rich_ext, 0,
+        "rich steady-state lighting extract allocated"
+    );
+    assert_eq!(a_sw, 0, "Software Canvas::render allocated");
+    assert_eq!(a_froxel, 0, "SoftwareFroxelGrid::integrate allocated");
+    assert_eq!(a_aocc, 0, "AudioScene::sync_occluded allocated");
+    assert_eq!(a_ev, 0, "Sensor::update allocated");
+    Ok(())
+}

@@ -11,7 +11,8 @@ Features: `devtools`, `devtools-capture` (default: `readback`/`capture_surface`/
 - **Call `capture_surface` on EVERY draw BEFORE publish-throttle early-returns & BEFORE `queue.present`.** Without `Frame::pixels(...)`, set `frame.size = Some([w, h])` explicitly.
 - **`Inspector::update` closure gets immutable `&App`** and may be skipped on unwatched ticks (bool = "published").
 - **`occluded_target` returns `Some` ONLY while `hub.media.active` (60 Hz cap)** — use `WaitUntil` + `ResumeTimeReached` on macOS ([desktop.md](desktop.md)).
-- **Wire details:** poll `/api/frame` during asset startup (`ECONNREFUSED`); **`POST /api/screenshot` returns raw `200 image/png`** (MCP `tools/call` returns base64 JSON); **`node.world` is a 16-float column-major array** (translation = `.world[12:15]`).
+- **Wire details:** poll `GET /api/health` (zero-block liveness + sequence/paused JSON) or `GET /api/frame` during asset startup (`ECONNREFUSED`); static assets (`/`, `.css`, `.js`) serve immediately without waiting for `await_fresh`; **`POST /api/screenshot` accepts empty bodies (no `Content-Type` header required) and returns raw `200 image/png`** (MCP `tools/call` returns base64 JSON); **`node.world` is a 16-float column-major array** (translation = `.world[12:15]`).
+- **SIMD Readback (`vela::devtools::readback`, available under `devtools`):** `read_rgb` / `read_rgb_with` / `read_rgba` / `save_image` / `save_image_with` / `save_ppm_rgb` auto-swizzle BGRA8/RGBA8 via NEON `vld4q_u8`+`vst3q_u8` / x86 SSSE3 `_mm_shuffle_epi8`.
 
 ## Structs & Host Wiring
 
@@ -33,7 +34,8 @@ inspector.update(&mut app, dt, |app, probe| {
 })?;
 ```
 
-- **Custom host (no `App`):** Service 1 `inspector.recorder.pending()` per tick even while paused (no blocking `Hub::send` on handler thread): `Pause`→`advance=false,paused=true`; `Step`→`advance=true,paused=true`; `Resume`→`advance=true,paused=false`. Reject unsupported `Command::Edit` with `Err(Error::msg("..."))`. Publish via `inspector.recorder.publish(frame, paused)` then reply `Ok(json!({"paused": paused, "capture": id, "frame": n}))`.
+- **`LiveBridge` (standalone `Scene` + `RenderList` loops):** retain `LiveBridge::start(capacity, port, headless, interval)` (`publish_while_paused`, `pause_on_edit`), call `bridge.poll_command(&mut scene, &mut paused) -> (step_once, edited)` before stepping, and `bridge.publish(&LiveTarget { scene, time, camera, view, paused }, |frame| { ... })` after rendering.
+- **Custom host (no `App`/`Scene`):** use `Inspector::for_mode(cap, port, headless)?`, `inspector.poll_custom(|name, args| ...)` + `inspector.finish_custom(pending, || frame)`, or manually: Service 1 `inspector.recorder.pending()` per tick even while paused (no blocking `Hub::send` on handler thread): `Pause`→`advance=false,paused=true`; `Step`→`advance=true,paused=true`; `Resume`→`advance=true,paused=false`. Reject unsupported `Command::Edit` with `Err(Error::msg("..."))`. Publish via `inspector.recorder.publish(frame, paused)` then reply `Ok(json!({"paused": paused, "capture": id, "frame": n}))`.
 
 ## Live Media
 

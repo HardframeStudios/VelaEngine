@@ -39,7 +39,10 @@ impl Geometry {
         }
         let vertices = self.vertices();
         let faces = self.indices().as_chunks::<3>().0;
+        #[cfg(feature = "virtual-geometry")]
         let source = self.clusters().and_then(|c| c.source_triangles.as_deref());
+        #[cfg(not(feature = "virtual-geometry"))]
+        let source: Option<&[u32]> = None;
         let mut best = None;
         let mut distance = sphere.radius * sphere.radius;
         let mut visit = |first: usize, count: usize| {
@@ -50,7 +53,7 @@ impl Geometry {
                 if normal.length_squared() == 0. {
                     continue;
                 }
-                let (point, _) = crate::dag::closest_point_on_triangle(sphere.center, a, b, c);
+                let (point, _) = crate::geometry::closest_point_on_triangle(sphere.center, a, b, c);
                 let delta = sphere.center - point;
                 let d2 = delta.length_squared();
                 if d2 <= distance {
@@ -66,6 +69,7 @@ impl Geometry {
                 }
             }
         };
+        #[cfg(feature = "virtual-geometry")]
         if let Some(clusters) = self.clusters() {
             let boxes = clusters.boxes();
             for (i, &[first, count]) in clusters.ranges.iter().enumerate() {
@@ -79,6 +83,8 @@ impl Geometry {
         } else {
             visit(0, faces.len());
         }
+        #[cfg(not(feature = "virtual-geometry"))]
+        visit(0, faces.len());
         best
     }
 }

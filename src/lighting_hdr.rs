@@ -279,16 +279,22 @@ impl LightingPipeline {
                 .renderer
                 .device
                 .create_command_encoder(&Default::default());
-            cloud_res = compute(self, &mut encoder).and_then(|()| {
-                self.encode_clouds(queue, &mut encoder, &list, light, [width, height])
-                    .map_err(RenderError::from)
-            });
+            cloud_res = compute(self, &mut encoder);
+            #[cfg(feature = "clouds")]
+            if cloud_res.is_ok() {
+                cloud_res = self
+                    .encode_clouds(queue, &mut encoder, &list, light, [width, height])
+                    .map_err(RenderError::from);
+            }
+            #[cfg(not(feature = "clouds"))]
+            let _ = light;
             if cloud_res.is_ok() {
                 #[cfg(feature = "post")]
                 if let Some(timers) = &mut self.renderer.timers {
                     timers.defer_finish = post_active;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
+                #[cfg(feature = "clouds")]
                 self.draw_clouds_into(&mut encoder, target);
                 #[cfg(feature = "transmission")]
                 self.draw_optics(queue, &mut encoder, &list, light);

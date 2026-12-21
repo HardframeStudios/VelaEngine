@@ -479,11 +479,26 @@ impl Scene {
     /// Visit `id` and then all of its descendants, parents first, like three.js `traverse`.
     pub fn traverse(&self, id: Object, mut visit: impl FnMut(Object)) -> Result<(), SceneError> {
         self.node(id)?;
-        let mut stack = vec![id];
-        while let Some(id) = stack.pop() {
-            visit(id);
-            if self.graph.node(id).is_some() {
-                stack.extend(self.graph.meta[id.index()].children.iter().rev());
+        let mut inline = [id; 32];
+        let mut inline_len = 1usize;
+        let mut overflow = Vec::new();
+        while inline_len > 0 || !overflow.is_empty() {
+            let cur = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                inline_len -= 1;
+                inline[inline_len]
+            };
+            visit(cur);
+            if self.graph.node(cur).is_some() {
+                for &child in self.graph.meta[cur.index()].children.iter().rev() {
+                    if overflow.is_empty() && inline_len < inline.len() {
+                        inline[inline_len] = child;
+                        inline_len += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
             }
         }
         Ok(())

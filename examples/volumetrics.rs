@@ -29,22 +29,19 @@ pub mod hud;
 ))]
 #[path = "shared/outdoors.rs"]
 pub mod outdoors;
-#[path = "atom_sim/readback.rs"]
-pub mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 #[path = "volumetrics_sim/scene.rs"]
 pub mod scene;
 
 use anyhow::{Context, Result};
-use devtools::{VolumetricDevtoolsSnapshot, VolumetricsDevtools};
+use devtools::VolumetricDevtoolsSnapshot;
 use scene::{
     PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_post_camera, step_world,
 };
 use std::{
     fs::File,
     io::BufWriter,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use vela::{
@@ -57,12 +54,9 @@ use vela::{
     simd_volumetric::SoftwareVolumetricScratch,
     software::ShadowMap,
     winit::{
-        application::ApplicationHandler,
-        dpi::LogicalSize,
         event::{ElementState, WindowEvent},
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::ActiveEventLoop,
         keyboard::{KeyCode, PhysicalKey},
-        window::{Window, WindowId},
     },
 };
 
@@ -486,19 +480,16 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         println!("Last resolution feedback window: {ms:.2}ms");
     }
     if let Some(path) = &opts.output {
-        readback::save(&device, &queue, &target, path)?;
+        vela::devtools::readback::save_image(&device, &queue, &target, path)?;
     }
     Ok(())
 }
 
-struct InteractiveApp {
-    window: Option<Arc<Window>>,
-    surface: Option<w::Surface<'static>>,
-    config: Option<w::SurfaceConfiguration>,
-    device: Option<w::Device>,
-    queue: Option<w::Queue>,
-    pipeline: Option<LightingPipeline>,
-    hud: Option<Hud>,
+struct VolumetricsHost {
+    device: w::Device,
+    queue: w::Queue,
+    pipeline: LightingPipeline,
+    hud: Hud,
     world: VolumetricWorld,
     preset_idx: usize,
     droplet_um: f32,
@@ -506,19 +497,15 @@ struct InteractiveApp {
     paused: bool,
     frames: FrameTimes<120>,
     time: Time,
-    last: Instant,
-    dt_bridge: VolumetricsDevtools,
+    dt_bridge: vela::devtools::LiveBridge,
     overlay: hud::Overlay,
     show_hud: bool,
-    /// CPU time of the previous `render_with`, shown by the next frame's HUD.
     cpu_ms: f64,
     cam_pos: Vec3,
     yaw: f32,
-    pacer: vela::pacing::FramePacer,
 }
 
-impl InteractiveApp {
-    /// The single command path shared by keys and dock clicks.
+impl VolumetricsHost {
     fn apply(&mut self, command: hud::Command) {
         self.overlay.feedback.click();
         let mut changed = false;
@@ -532,35 +519,43 @@ impl InteractiveApp {
                 changed = true;
             }
             hud::Command::View => {
-                if let Some(p) = &mut self.pipeline {
-                    p.settings.debug_view = p.settings.debug_view.next();
-                }
+                self.pipeline.settings.debug_view = self.pipeline.settings.debug_view.next();
             }
             hud::Command::Post => {
                 self.post = self.post.next();
-                if let Some(p) = &mut self.pipeline {
-                    self.post.apply(p);
-                }
+                self.post.apply(&mut self.pipeline);
             }
             hud::Command::Pause => self.paused = !self.paused,
         }
-        if changed && let Some(p) = &mut self.pipeline {
-            let dv = p.settings.debug_view;
-            apply_preset(&mut p.settings, self.preset_idx, self.droplet_um);
-            p.settings.debug_view = dv;
-            self.post.apply(p);
+        if changed {
+            let dv = self.pipeline.settings.debug_view;
+            apply_preset(
+                &mut self.pipeline.settings,
+                self.preset_idx,
+                self.droplet_um,
+            );
+            self.pipeline.settings.debug_view = dv;
+            self.post.apply(&mut self.pipeline);
         }
     }
+}
 
-    /// One frame: step the world, render and present.
-    fn frame(&mut self) {
+impl vela::preview::WindowHost for VolumetricsHost {
+    fn device(&self) -> &w::Device {
+        &self.device
+    }
+    fn queue(&self) -> &w::Queue {
+        &self.queue
+    }
+    fn inspector(&mut self) -> Option<&mut vela::devtools::Inspector> {
+        Some(&mut self.dt_bridge.inspector)
+    }
+    fn draw(&mut self, tick: vela::preview::FrameTick<'_>) -> Result<()> {
         if let Some(command) = self.overlay.command.take() {
             self.apply(command);
         }
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().clamp(0.0, 0.1);
-        self.last = now;
-        let step_once = self
+        let dt = tick.dt.as_secs_f32().clamp(0.0, 0.1);
+        let (step_once, _) = self
             .dt_bridge
             .poll_command(&mut self.world.scene, &mut self.paused);
         if !self.paused || step_once {
@@ -575,62 +570,29 @@ impl InteractiveApp {
         if self.post != PostMode::Off {
             step_post_camera(&mut self.world, self.cam_pos.z - 28., self.yaw);
         }
-
-        let (Some(surf), Some(dev), Some(queue), Some(pipeline), Some(hud), Some(cfg)) = (
-            &self.surface,
-            &self.device,
-            &self.queue,
-            &mut self.pipeline,
-            &mut self.hud,
-            &self.config,
-        ) else {
-            return;
-        };
-        let frame_tex = match surf.get_current_texture() {
-            w::CurrentSurfaceTexture::Success(frame)
-            | w::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            w::CurrentSurfaceTexture::Outdated | w::CurrentSurfaceTexture::Lost => {
-                surf.configure(dev, cfg);
-                return;
-            }
-            w::CurrentSurfaceTexture::Timeout
-            | w::CurrentSurfaceTexture::Occluded
-            | w::CurrentSurfaceTexture::Validation => {
-                if let Some(win) = &self.window {
-                    self.pacer.starved(win);
-                }
-                return;
-            }
-        };
-        let view = frame_tex
-            .texture
-            .create_view(&w::TextureViewDescriptor::default());
-        // The HUD reports the previous frame, so that it can be encoded
-        // into this frame's command buffer: one submission, not two.
         let cpu_ms = self.cpu_ms;
         self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
         let summary = self.frames.summary();
-        let tm = pipeline.renderer.poll_timings();
+        let tm = self.pipeline.renderer.poll_timings();
         self.time.frame = self.time.frame.wrapping_add(1);
         self.time.elapsed += Duration::from_secs_f32(dt);
-
         let timing = ("pre-post", tm.total_ms().unwrap_or(0.0));
         #[cfg(feature = "dynamic-resolution")]
-        let timing = pipeline
+        let timing = self
+            .pipeline
             .post
             .as_ref()
             .and_then(|post| post.resolution.last_ms)
             .map_or(timing, |ms| ("feedback", f64::from(ms)));
-        let debug = if pipeline.settings.debug_view == DebugView::Lit {
+        let debug = if self.pipeline.settings.debug_view == DebugView::Lit {
             "Lit"
         } else {
-            pipeline.settings.debug_view.label()
+            self.pipeline.settings.debug_view.label()
         };
         let render = [
-            pipeline.renderer.screen.width,
-            pipeline.renderer.screen.height,
+            self.pipeline.renderer.screen.width,
+            self.pipeline.renderer.screen.height,
         ];
-        let size = [cfg.width, cfg.height];
         let simd = VolumetricSimdIsa::active().label();
         let post = self.post.label();
         let show_hud = self.show_hud;
@@ -645,207 +607,93 @@ impl InteractiveApp {
                 droplet_um: self.droplet_um,
                 debug_view: debug,
                 paused: self.paused,
-                size,
+                size: tick.size,
                 render,
                 simd,
-                motion_rows: pipeline.motion.transforms.len(),
-                fog_volumes: pipeline.extractor.telemetry.visible_fog_volumes,
+                motion_rows: self.pipeline.motion.transforms.len(),
+                fog_volumes: self.pipeline.extractor.telemetry.visible_fog_volumes,
                 timing,
             };
-            if let Err(err) = self.overlay.show(hud, &frame) {
+            if let Err(err) = self.overlay.show(&mut self.hud, &frame) {
                 eprintln!("HUD layout failed: {err}");
             }
         } else {
             self.overlay.idle();
         }
-        pipeline.post_delta_seconds = dt;
+        self.pipeline.post_delta_seconds = dt;
         let t0 = Instant::now();
-        let rendered = pipeline.render_with(
+        let dev = &self.device;
+        let queue = &self.queue;
+        let hud = &mut self.hud;
+        self.pipeline.render_with(
             queue,
             &mut self.world.scene,
             self.world.camera,
-            &view,
+            tick.target,
             |enc| {
                 if show_hud {
-                    let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
-                        label: Some("volumetrics hud"),
-                        color_attachments: &[Some(w::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: w::Operations {
-                                load: w::LoadOp::Load,
-                                store: w::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
-                    hud.draw_without_depth(dev, queue, &mut pass);
+                    hud.render_overlay(enc, dev, queue, tick.target);
                 }
             },
+        )?;
+        self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        devtools::publish(
+            &mut self.dt_bridge,
+            self.paused,
+            &VolumetricDevtoolsSnapshot {
+                scene: &self.world.scene,
+                time: self.time,
+                camera: self.world.camera,
+                view: &self.pipeline.list,
+                settings: &self.pipeline.settings,
+                telemetry: self.pipeline.extractor.telemetry,
+                preset_label: PRESETS[self.preset_idx].short_name,
+                post_label: self.post.label(),
+                droplet_um: self.droplet_um,
+                fps: summary.fps,
+                cpu_ms: self.cpu_ms,
+            },
         );
-        if rendered.is_ok() {
-            self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.dt_bridge.maybe_publish(
-                self.paused,
-                &VolumetricDevtoolsSnapshot {
-                    scene: &self.world.scene,
-                    time: self.time,
-                    camera: self.world.camera,
-                    view: &pipeline.list,
-                    settings: &pipeline.settings,
-                    telemetry: pipeline.extractor.telemetry,
-                    preset_label: PRESETS[self.preset_idx].short_name,
-                    post_label: self.post.label(),
-                    droplet_um: self.droplet_um,
-                    fps: summary.fps,
-                    cpu_ms: self.cpu_ms,
-                },
-            );
-        }
-        #[cfg(feature = "devtools-capture")]
-        self.dt_bridge
-            .inspector
-            .capture_surface(dev, queue, &frame_tex.texture);
-        queue.present(frame_tex);
-        if let Some(win) = &self.window {
-            self.pacer.presented(win, false);
-        }
+        Ok(())
     }
-}
-
-impl ApplicationHandler for InteractiveApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title(
-                "Vela — Volumetric & Fog Showcase (1-6 presets, [/] Mie um, V debug, O post)",
-            )
-            .with_inner_size(LogicalSize::new(WIDTH, HEIGHT));
-        let Ok(win) = event_loop.create_window(attrs) else {
-            event_loop.exit();
-            return;
-        };
-        let window = Arc::new(win);
-        let instance = w::Instance::new(vela::gpu::instance_descriptor());
-        let Ok(surface) = instance.create_surface(window.clone()) else {
-            event_loop.exit();
-            return;
-        };
-        let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }))
-            .ok()
-        else {
-            event_loop.exit();
-            return;
-        };
-        let Ok((device, queue)) = pollster::block_on(vela::gpu::request_device(&adapter)) else {
-            event_loop.exit();
-            return;
-        };
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let (Some(mut config), Some(format)) = (
-            surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)),
-            caps.formats.iter().copied().find(w::TextureFormat::is_srgb),
-        ) else {
-            event_loop.exit();
-            return;
-        };
-        #[cfg(feature = "devtools-capture")]
-        {
-            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
-        }
-        config.format = format;
-        config.present_mode = w::PresentMode::AutoNoVsync;
-        surface.configure(&device, &config);
-        let mut pipeline =
-            LightingPipeline::new(&device, &queue, format, config.width, config.height, 2048);
-        #[cfg(any(
-            feature = "ibl",
-            all(feature = "textured-geometry", feature = "texture-rgba8")
-        ))]
-        if let Err(error) = sanctuary_lighting(&mut pipeline, &queue) {
-            eprintln!("Sanctuary lighting: {error:#}");
-            event_loop.exit();
-            return;
-        }
-        pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
-        apply_preset(&mut pipeline.settings, self.preset_idx, self.droplet_um);
-        self.post.apply(&mut pipeline);
-        let mut hud = Hud::new(&device, format);
-        hud.glyphs.reserve(1536);
-        self.window = Some(window);
-        self.surface = Some(surface);
-        self.config = Some(config);
-        self.device = Some(device);
-        self.queue = Some(queue);
-        self.pipeline = Some(pipeline);
-        self.hud = Some(hud);
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        self.pacer.window_event(&event);
+    fn event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: WindowEvent,
+        _size: [u32; 2],
+    ) -> Result<()> {
         self.overlay.actions.window_event(&event);
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(sz) => {
-                if sz.width > 0
-                    && sz.height > 0
-                    && let (Some(surf), Some(dev), Some(cfg)) =
-                        (&self.surface, &self.device, &mut self.config)
-                {
-                    cfg.width = sz.width;
-                    cfg.height = sz.height;
-                    surf.configure(dev, cfg);
-                }
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = event
+            && event.state == ElementState::Pressed
+            && let PhysicalKey::Code(code) = event.physical_key
+        {
+            match code {
+                KeyCode::Escape => event_loop.exit(),
+                KeyCode::KeyW => self.cam_pos.z -= 2.0,
+                KeyCode::KeyS => self.cam_pos.z += 2.0,
+                KeyCode::KeyA => self.yaw += 0.1,
+                KeyCode::KeyD => self.yaw -= 0.1,
+                KeyCode::BracketLeft => self.apply(hud::Command::Droplet(-1)),
+                KeyCode::BracketRight => self.apply(hud::Command::Droplet(1)),
+                _ if event.repeat => {}
+                KeyCode::Digit1 => self.apply(hud::Command::Preset(0)),
+                KeyCode::Digit2 => self.apply(hud::Command::Preset(1)),
+                KeyCode::Digit3 => self.apply(hud::Command::Preset(2)),
+                KeyCode::Digit4 => self.apply(hud::Command::Preset(3)),
+                KeyCode::Digit5 => self.apply(hud::Command::Preset(4)),
+                KeyCode::Digit6 => self.apply(hud::Command::Preset(5)),
+                KeyCode::KeyV => self.apply(hud::Command::View),
+                KeyCode::KeyO => self.apply(hud::Command::Post),
+                KeyCode::KeyP => self.apply(hud::Command::Pause),
+                KeyCode::KeyH => self.show_hud = !self.show_hud,
+                _ => {}
             }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } if event.state == ElementState::Pressed => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
-                };
-                match code {
-                    KeyCode::Escape => event_loop.exit(),
-                    KeyCode::KeyW => self.cam_pos.z -= 2.0,
-                    KeyCode::KeyS => self.cam_pos.z += 2.0,
-                    KeyCode::KeyA => self.yaw += 0.1,
-                    KeyCode::KeyD => self.yaw -= 0.1,
-                    KeyCode::BracketLeft => self.apply(hud::Command::Droplet(-1)),
-                    KeyCode::BracketRight => self.apply(hud::Command::Droplet(1)),
-                    _ if event.repeat => {}
-                    KeyCode::Digit1 => self.apply(hud::Command::Preset(0)),
-                    KeyCode::Digit2 => self.apply(hud::Command::Preset(1)),
-                    KeyCode::Digit3 => self.apply(hud::Command::Preset(2)),
-                    KeyCode::Digit4 => self.apply(hud::Command::Preset(3)),
-                    KeyCode::Digit5 => self.apply(hud::Command::Preset(4)),
-                    KeyCode::Digit6 => self.apply(hud::Command::Preset(5)),
-                    KeyCode::KeyV => self.apply(hud::Command::View),
-                    KeyCode::KeyO => self.apply(hud::Command::Post),
-                    KeyCode::KeyP => self.apply(hud::Command::Pause),
-                    KeyCode::KeyH => self.show_hud = !self.show_hud,
-                    _ => {}
-                }
-            }
-            WindowEvent::RedrawRequested => self.frame(),
-            _ => {}
         }
-    }
-
-    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.pacer.about_to_wait(event_loop, false) {
-            self.frame();
-        }
+        Ok(())
     }
 }
 
@@ -858,33 +706,55 @@ fn main() -> Result<()> {
     if opts.headless {
         return run_headless_gpu(&opts);
     }
-    let world = build_world()?;
-    let dt_bridge = VolumetricsDevtools::start(opts.port, false);
-    let event_loop = EventLoop::new()?;
-    let mut app = InteractiveApp {
-        preset_idx: opts.preset,
-        droplet_um: opts.droplet_um,
-        post: opts.post,
-        window: None,
-        surface: None,
-        config: None,
-        device: None,
-        queue: None,
-        pipeline: None,
-        hud: None,
-        world,
-        paused: false,
-        frames: FrameTimes::default(),
-        time: Time::default(),
-        last: Instant::now(),
-        dt_bridge,
-        overlay: hud::Overlay::default(),
-        show_hud: true,
-        cpu_ms: 0.0,
-        cam_pos: Vec3::new(0.0, 5.2, 28.0),
-        yaw: 0.0,
-        pacer: vela::pacing::FramePacer::new(),
+    let preset_idx = opts.preset;
+    let droplet_um = opts.droplet_um;
+    let post = opts.post;
+    let port = opts.port;
+    let cfg = vela::preview::WindowConfig {
+        title:
+            "Vela Volumetric & Fog Showcase [1-6: Presets | V: View | O: Post | P: Pause | H: HUD]"
+                .into(),
+        size: [WIDTH, HEIGHT],
+        vsync: false,
+        frames: None,
+        ..Default::default()
     };
-    event_loop.run_app(&mut app)?;
-    Ok(())
+    vela::preview::run_window_with(cfg, move |adapter, format, size| {
+        let (device, queue) = pollster::block_on(vela::gpu::request_device(adapter))?;
+        let mut pipeline = LightingPipeline::new(&device, &queue, format, size[0], size[1], 2048);
+        #[cfg(any(
+            feature = "ibl",
+            all(feature = "textured-geometry", feature = "texture-rgba8")
+        ))]
+        sanctuary_lighting(&mut pipeline, &queue)?;
+        pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
+        apply_preset(&mut pipeline.settings, preset_idx, droplet_um);
+        post.apply(&mut pipeline);
+        let mut hud = Hud::new(&device, format);
+        hud.glyphs.reserve(1536);
+        Ok(VolumetricsHost {
+            device,
+            queue,
+            pipeline,
+            hud,
+            world: build_world()?,
+            preset_idx,
+            droplet_um,
+            post,
+            paused: false,
+            frames: FrameTimes::default(),
+            time: Time::default(),
+            dt_bridge: {
+                let mut b =
+                    vela::devtools::LiveBridge::start(90, port, false, Duration::from_millis(120));
+                b.publish_while_paused = true;
+                b
+            },
+            overlay: hud::Overlay::default(),
+            show_hud: true,
+            cpu_ms: 0.0,
+            cam_pos: Vec3::new(0.0, 5.2, 28.0),
+            yaw: 0.0,
+        })
+    })
 }

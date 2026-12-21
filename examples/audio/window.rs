@@ -133,6 +133,7 @@ pub struct Host {
     pub image: Vec<u32>,
     pub inspector: Inspector,
     pub surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    pub surface_size: [u32; 2],
     pub window: Option<Arc<Window>>,
     pub clock: Instant,
     pub phase: f32,
@@ -302,12 +303,15 @@ impl Host {
             image,
         );
         let surface = self.surface.as_mut().context("surface")?;
-        surface
-            .resize(
-                NonZeroU32::new(size.width).context("width")?,
-                NonZeroU32::new(size.height).context("height")?,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if self.surface_size != [size.width, size.height] {
+            surface
+                .resize(
+                    NonZeroU32::new(size.width).context("width")?,
+                    NonZeroU32::new(size.height).context("height")?,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.surface_size = [size.width, size.height];
+        }
         let mut buffer = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
         if [w, h] == SIZE {
             buffer.copy_from_slice(image);
@@ -447,6 +451,7 @@ pub fn run(
         inspector,
         window: None,
         surface: None,
+        surface_size: [0, 0],
         clock: Instant::now(),
         phase: 0.,
         frames,

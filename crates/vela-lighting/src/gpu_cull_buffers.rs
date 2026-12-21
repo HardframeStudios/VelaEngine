@@ -205,11 +205,16 @@ pub struct CullLayouts {
 pub struct VirtualPipelineLayouts<'a> {
     pub surface_format: w::TextureFormat,
     pub lit_bgl: &'a w::BindGroupLayout,
+    pub lit_mod: &'a w::ShaderModule,
     pub instances_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "hdr")]
     pub prepass_bgl: &'a w::BindGroupLayout,
+    #[cfg(feature = "hdr")]
+    pub prepass_mod: &'a w::ShaderModule,
     #[cfg(feature = "csm")]
     pub shadow_bgl: &'a w::BindGroupLayout,
+    #[cfg(feature = "csm")]
+    pub shadow_mod: &'a w::ShaderModule,
 }
 
 /// Bundled arguments for preparing one [`ClusterSlotBuffers`] channel.
@@ -892,6 +897,16 @@ pub fn make_compute(
     })
 }
 
+pub fn virtual_depth_state(write: bool, compare: w::CompareFunction) -> w::DepthStencilState {
+    w::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
 pub fn create_lit_pipeline_virtual(
     device: &w::Device,
     layout: &w::PipelineLayout,
@@ -910,13 +925,7 @@ pub fn create_lit_pipeline_virtual(
             buffers: &[],
         },
         primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: Some(virtual_depth_state(depth_write, depth_compare)),
         multisample: Default::default(),
         fragment: Some(w::FragmentState {
             module: shader,
@@ -945,13 +954,7 @@ pub fn create_prepass_pipeline_virtual(
             buffers: &[],
         },
         primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: Some(virtual_depth_state(true, w::CompareFunction::Greater)),
         multisample: Default::default(),
         fragment: Some(w::FragmentState {
             module: shader,
@@ -984,13 +987,7 @@ pub fn create_shadow_pipeline_virtual(
             buffers: &[],
         },
         primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: Some(virtual_depth_state(true, w::CompareFunction::Greater)),
         multisample: Default::default(),
         fragment: Some(crate::gpu_layouts::shadow_coverage(shader)),
         multiview_mask: None,

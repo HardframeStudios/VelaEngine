@@ -75,46 +75,11 @@ impl Occlusion {
                 OCCLUSION_SHADER,
             )
         };
-        let storage = |binding, read_only| w::BindGroupLayoutEntry {
-            binding,
-            visibility: w::ShaderStages::COMPUTE,
-            ty: w::BindingType::Buffer {
-                ty: w::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-            label: Some("vela-lighting occlusion"),
-            entries: &[
-                w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::COMPUTE,
-                    ty: w::BindingType::Buffer {
-                        ty: w::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                storage(1, true),
-                storage(2, true),
-                storage(3, true),
-                storage(4, false),
-                w::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: w::ShaderStages::COMPUTE,
-                    ty: w::BindingType::Texture {
-                        sample_type: w::TextureSampleType::Float { filterable: false },
-                        view_dimension: w::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                storage(6, false),
-            ],
-        });
+        let layout = crate::contracts::occlusion_contract().create_bind_group_layout(
+            device,
+            0,
+            Some("vela-lighting occlusion"),
+        );
         let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting occlusion"),
             bind_group_layouts: &[Some(&layout)],

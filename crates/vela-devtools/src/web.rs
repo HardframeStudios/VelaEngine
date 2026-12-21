@@ -159,9 +159,19 @@ pub fn serve(hub: &crate::Hub, mut stream: TcpStream, addr: SocketAddr) {
         match read_request(&mut reader, addr) {
             Ok(request) => {
                 allow_post = request.target == "/mcp" && cfg!(feature = "devtools");
-                // An unwatched host stops capturing: wake it and answer from its next frame.
-                hub.watch.touch();
-                hub.await_fresh(FRESH, PATIENCE);
+                let is_health = request.method == "GET" && request.target == "/api/health";
+                let is_static = request.method == "GET"
+                    && matches!(
+                        request.target.as_str(),
+                        "/" | "/style.css" | "/media.js" | "/app.js"
+                    );
+                if !is_health {
+                    // An unwatched host stops capturing: wake it immediately.
+                    hub.watch.touch();
+                    if !is_static {
+                        hub.await_fresh(FRESH, PATIENCE);
+                    }
+                }
                 route(hub, &request)
             }
             Err(Fail::Close) => return,
@@ -365,6 +375,24 @@ pub fn route(hub: &crate::Hub, request: &HttpRequest) -> Reply {
             asset(script, "text/javascript; charset=utf-8")
         }
         ("GET", "/app.js") => asset(APP_JS, "text/javascript; charset=utf-8"),
+        ("GET", "/api/health") => {
+            let frames = hub.history.read().map(|h| h.frames.len()).unwrap_or(0);
+            let paused = hub.history.read().map(|h| h.paused).unwrap_or(false);
+            (
+                200,
+                "application/json",
+                serde_json::json!({ "ok": true, "frames": frames, "paused": paused })
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        ("GET", "/api/frame") => {
+            let args = serde_json::json!({ "include_nodes": false, "include_batches": false });
+            match hub.query_json("frame", args) {
+                Ok(text) => (200, "application/json", text.into_bytes()),
+                Err(e) => error_message(400, &e.to_string()),
+            }
+        }
         #[cfg(feature = "devtools")]
         ("POST", "/mcp") => mcp_response(hub, request),
         #[cfg(feature = "devtools")]
@@ -418,15 +446,20 @@ pub fn post_response(hub: &crate::Hub, request: &HttpRequest) -> Reply {
     {
         return error(404);
     }
-    if !is_json(request) {
-        return error(415);
-    }
-    let Ok(arguments) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
-        return error(400);
+    let arguments = if tool == "screenshot" && request.body.is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        if !is_json(request) {
+            return error(415);
+        }
+        let Ok(arguments) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return error(400);
+        };
+        if !arguments.is_object() {
+            return error(400);
+        }
+        arguments
     };
-    if !arguments.is_object() {
-        return error(400);
-    }
     #[cfg(feature = "capture")]
     match tool {
         "screenshot" => {

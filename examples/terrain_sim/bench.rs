@@ -290,36 +290,36 @@ pub fn bench_cluster_count(
 ) -> ClusterMicroRow {
     let n = clusters.len();
     let mut cull = ClusterCull::with_capacity(n);
-    cull.cx.resize(n, 0.0);
-    cull.cy.resize(n, 0.0);
-    cull.cz.resize(n, 0.0);
-    cull.hx.resize(n, 0.0);
-    cull.hy.resize(n, 0.0);
-    cull.hz.resize(n, 0.0);
+    let mut cx = vec![0.0; n];
+    let mut cy = vec![0.0; n];
+    let mut cz = vec![0.0; n];
+    let mut hx = vec![0.0; n];
+    let mut hy = vec![0.0; n];
+    let mut hz = vec![0.0; n];
     let src = clusters.boxes();
 
     let mut bench_xform = |lvl: simd::Level| -> f64 {
         let mut samples = Vec::with_capacity(60);
         for _ in 0..10 {
             let dst = BoxesMut {
-                cx: &mut cull.cx,
-                cy: &mut cull.cy,
-                cz: &mut cull.cz,
-                hx: &mut cull.hx,
-                hy: &mut cull.hy,
-                hz: &mut cull.hz,
+                cx: &mut cx,
+                cy: &mut cy,
+                cz: &mut cz,
+                hx: &mut hx,
+                hy: &mut hy,
+                hz: &mut hz,
             };
             black_box(simd::transform_boxes_with(lvl, world, src, dst));
         }
         for _ in 0..60 {
             let start = Instant::now();
             let dst = BoxesMut {
-                cx: &mut cull.cx,
-                cy: &mut cull.cy,
-                cz: &mut cull.cz,
-                hx: &mut cull.hx,
-                hy: &mut cull.hy,
-                hz: &mut cull.hz,
+                cx: &mut cx,
+                cy: &mut cy,
+                cz: &mut cz,
+                hx: &mut hx,
+                hy: &mut hy,
+                hz: &mut hz,
             };
             black_box(simd::transform_boxes_with(lvl, world, src, dst));
             samples.push(start.elapsed().as_secs_f64() * 1000.0);

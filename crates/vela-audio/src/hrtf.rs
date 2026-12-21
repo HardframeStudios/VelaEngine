@@ -79,15 +79,51 @@ impl Bank {
             dir
         };
         let mut best = f32::NEG_INFINITY;
-        let mut offset = 0;
-        for (i, &d) in self.directions.iter().enumerate() {
-            let score = d.dot(axis);
-            if score > best {
-                best = score;
-                offset = i * self.taps;
+        let mut best_idx = 0usize;
+        let mut i = 0usize;
+        let n = self.directions.len();
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON enabled; `Vec3` is 3 tightly packed `f32`s (`size_of::<Vec3>() == 12`).
+            const {
+                assert!(size_of::<Vec3>() == 12);
+            }
+            unsafe {
+                let ax = vdupq_n_f32(axis.x);
+                let ay = vdupq_n_f32(axis.y);
+                let az = vdupq_n_f32(axis.z);
+                let ptr = self.directions.as_ptr().cast::<f32>();
+                while i + 4 <= n {
+                    let d = vld3q_f32(ptr.add(i * 3));
+                    let dot = vfmaq_f32(vfmaq_f32(vmulq_f32(d.0, ax), d.1, ay), d.2, az);
+                    if vmaxvq_f32(dot) > best {
+                        let mut scores = [0.0f32; 4];
+                        vst1q_f32(scores.as_mut_ptr(), dot);
+                        for (lane, &score) in scores.iter().enumerate() {
+                            if score > best {
+                                best = score;
+                                best_idx = i + lane;
+                            }
+                        }
+                    }
+                    i += 4;
+                }
             }
         }
-        Measurement { offset, mirrored }
+        while i < n {
+            // SAFETY: `i < n == self.directions.len()`.
+            let score = unsafe { self.directions.get_unchecked(i) }.dot(axis);
+            if score > best {
+                best = score;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        Measurement {
+            offset: best_idx * self.taps,
+            mirrored,
+        }
     }
     pub fn convolve(&self, key: Measurement, history: &[f32]) -> Frame {
         let Some(impulse) = self

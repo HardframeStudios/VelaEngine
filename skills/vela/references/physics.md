@@ -75,3 +75,11 @@ sim.constraints.push(Distance { a: 0, b: 1, length: 2. });
 sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
 - **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts, &sites, |face| ...)` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
+
+## Stairs, Chains & Unbounded Spatial Hash
+
+- **Stair climb diagnostics (`character`):** `Character::last_climb: Option<ClimbOutcome>` (`ClimbOutcome::{None, Climbed { rise, landed_on }, Rejected(ClimbRejection)}`) reports why a step-up succeeded or failed (`NoStepHeight`, `WallNotSteep`, `NoTread`, `RiseOutOfRange`, `HeadroomBlocked`, `LandingBlocked`). `try_climb` uses inward `-wall_normal_xz` + inset tread probes and allows stepping onto adjacent landing colliders or partial forward clearance.
+- **BVH & Rays (`spatial`):** `SpatialWorld::overlaps_aabb(aabb, filter) -> bool` early-exits on the first hit; `raycast::PreparedRay::new(ray)` precomputes `inv_dir` + Ize-2013 watertight pad (`1 + 4*EPSILON`) to replace per-node divisions with multiplies.
+- **Dense chains / fabric (`dynamics`, `spatial`):**
+  - `Dynamics::step_with_config(&space, gravity, dt, iterations, DynamicsConfig { swept_constraints, island_broadphase })` reuses internal scratch (`prev_centers`, `scratch_colliders`) with zero steady-state allocations; disable `swept_constraints` for soft chains or enable `island_broadphase` to batch world queries per connected island.
+  - `vela::physics::spatial_hash::SpatialHash3D` provides an unbounded, zero-steady-state-alloc CSR + pure-bucket 14-cell SIMD (NEON/SSE2/AVX2) spatial hash for large point/bead swarms across arbitrary negative/positive coordinates (`rebuild(&positions, cell_size)`, `for_each_pair_within(&positions, radius, |i, j, dist_sq| ...)`).

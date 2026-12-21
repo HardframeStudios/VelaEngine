@@ -24,23 +24,19 @@ pub mod report;
 use anyhow::{Context, Result};
 use std::{
     fmt::Write,
-    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 use vela::{
-    devtools::{Action, Command, Error, Inspector, Reply, edit, json, web},
+    devtools::{LiveBridge, LiveTarget},
     diagnostics::FrameTimes,
-    gpu::{self, pick_present_mode, wgpu as w},
+    gpu::{self, wgpu as w},
     hud::Hud,
     lighting::{LightingPipeline, OcclusionStats, PassTimings, gpu::Occlusion, sun_from_light},
     prelude::*,
     winit::{
-        application::ApplicationHandler,
-        dpi::PhysicalSize,
         event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::ActiveEventLoop,
         keyboard::{Key, NamedKey},
-        window::{Window, WindowId},
     },
 };
 
@@ -198,146 +194,59 @@ pub fn build_terrain(size: u32) -> Result<Geometry> {
 }
 
 /// Loopback inspector and MCP endpoint: the scene, the view and the cluster statistics.
-pub struct Devtools {
-    pub inspector: Inspector,
-    pub server: Option<web::Server>,
-    pub last_publish: Instant,
-    pub pending_reply: Option<mpsc::SyncSender<Reply>>,
-    pub force_publish: bool,
-}
-impl Devtools {
-    pub fn start(port: Option<u16>, headless: bool) -> Self {
-        let inspector = Inspector::new(90);
-        let server = (!headless)
-            .then(|| web::listen_with_fallback(inspector.hub(), port))
-            .and_then(|server| match server {
-                Ok(server) => {
-                    eprintln!("DevTools UI: http://{}/", server.addr);
-                    eprintln!("DevTools MCP: http://{}/mcp", server.addr);
-                    Some(server)
-                }
-                Err(error) => {
-                    eprintln!("DevTools listener skipped: {error}");
-                    None
-                }
-            });
-        Self {
-            inspector,
-            server,
-            last_publish: Instant::now() - Duration::from_secs(1),
-            pending_reply: None,
-            force_publish: false,
-        }
-    }
-    /// Apply at most one queued command. Returns whether the camera was edited.
-    pub fn poll(&mut self, scene: &mut Scene, camera: Object, paused: &mut bool) -> bool {
-        let Some(request) = self.inspector.recorder.pending() else {
-            return false;
-        };
-        let mut edited = false;
-        match request.command {
-            Command::Control(Action::Pause | Action::Step) => *paused = true,
-            Command::Control(Action::Resume) => *paused = false,
-            Command::Edit(patch) => match edit(scene, &patch) {
-                Ok(id) => edited = id == camera,
-                Err(message) => {
-                    let _ = request.reply.send(Err(Error::msg(message)));
-                    return false;
-                }
-            },
-            Command::Custom { name, .. } => {
-                let _ = request
-                    .reply
-                    .send(Err(Error::msg(format!("unknown custom command: {name}"))));
-                return false;
-            }
-        }
-        self.force_publish = true;
-        self.pending_reply = Some(request.reply);
-        edited
-    }
-    pub fn publish(&mut self, demo: &TerrainStats<'_>) {
-        let reply = self.pending_reply.take();
-        if self.server.is_none() && reply.is_none() {
-            self.force_publish = false;
-            return;
-        }
-        let due = self.force_publish
-            || reply.is_some()
-            || self.inspector.recorder.sequence == 0
-            || (self.inspector.recorder.hub.watch.watched()
-                && !demo.paused
-                && self.last_publish.elapsed() >= Duration::from_millis(250));
-        self.force_publish = false;
-        if due {
-            self.last_publish = Instant::now();
-            let captured =
-                self.inspector
-                    .probe
-                    .capture_scene(demo.scene, demo.time, demo.camera, demo.view);
-            match captured {
-                Ok(mut frame) => {
-                    let stats = demo.view.stats();
-                    frame.sample.wall_ms = demo.wall_ms;
-                    frame.sample.extract_ms = demo.cpu_ms;
-                    frame.sample.render_ms = demo.timings.total_ms().unwrap_or(demo.cpu_ms);
-                    frame
-                        .metric(
-                            "Application",
-                            if demo.dag_groups > 0 {
-                                "Terrain · virtualized DAG geometry"
-                            } else {
-                                "Terrain · clustered geometry"
-                            },
-                        )
-                        .metric("Drawn by clusters", demo.clustered)
-                        .metric("DAG groups", demo.dag_groups)
-                        .metric("DAG levels", demo.dag_levels)
-                        .metric("Resident groups", demo.resident_groups)
-                        .metric("GPU occlusion culling", demo.occlusion)
-                        .metric(
-                            "Occlusion candidates",
-                            if demo.occlusion_stats.candidates > 0 {
-                                demo.occlusion_stats.candidates as usize
-                            } else {
-                                demo.view.cluster_boxes.len()
-                            },
-                        )
-                        .metric("Occlusion early drawn", demo.occlusion_stats.early_drawn)
-                        .metric("Occlusion late drawn", demo.occlusion_stats.late_drawn)
-                        .metric("Occlusion skipped", demo.occlusion_stats.skipped)
-                        .metric("Triangles in the mesh", demo.triangles)
-                        .metric("Triangles drawn", stats.triangles)
-                        .metric("Clusters tested", stats.clusters)
-                        .metric("Clusters in view", stats.clusters_visible)
-                        .metric("Cluster index ranges", demo.view.clusters.len())
-                        .metric("Culling kernel", vela::simd::level().name())
-                        .metric("GPU Shadows ms", demo.timings.shadows_ms)
-                        .metric("GPU Occl Early ms", demo.timings.occlusion_early_ms)
-                        .metric("GPU Prepass ms", demo.timings.prepass_ms)
-                        .metric("GPU Pyramid ms", demo.timings.pyramid_ms)
-                        .metric("GPU Occl Late ms", demo.timings.occlusion_late_ms)
-                        .metric("GPU Prepass Late ms", demo.timings.prepass_late_ms)
-                        .metric("GPU Lit ms", demo.timings.lighting_ms)
-                        .metric("GPU Total ms", demo.timings.total_ms());
-                    self.inspector.recorder.publish(frame, demo.paused);
-                }
-                Err(error) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(Error::msg(error.to_string())));
-                    }
-                    return;
-                }
-            }
-        }
-        if let Some(reply) = reply {
-            let _ = reply.send(Ok(json!({
-                "paused": demo.paused,
-                "capture": self.inspector.recorder.sequence,
-                "frame": demo.time.frame()
-            })));
-        }
-    }
+pub fn publish_terrain_devtools(bridge: &mut LiveBridge, demo: &TerrainStats<'_>) {
+    let target = LiveTarget {
+        scene: demo.scene,
+        time: demo.time,
+        camera: demo.camera,
+        view: demo.view,
+        paused: demo.paused,
+    };
+    bridge.publish(&target, |frame| {
+        let stats = demo.view.stats();
+        frame.sample.wall_ms = demo.wall_ms;
+        frame.sample.extract_ms = demo.cpu_ms;
+        frame.sample.render_ms = demo.timings.total_ms().unwrap_or(demo.cpu_ms);
+        frame
+            .metric(
+                "Application",
+                if demo.dag_groups > 0 {
+                    "Terrain · virtualized DAG geometry"
+                } else {
+                    "Terrain · clustered geometry"
+                },
+            )
+            .metric("Drawn by clusters", demo.clustered)
+            .metric("DAG groups", demo.dag_groups)
+            .metric("DAG levels", demo.dag_levels)
+            .metric("Resident groups", demo.resident_groups)
+            .metric("GPU occlusion culling", demo.occlusion)
+            .metric(
+                "Occlusion candidates",
+                if demo.occlusion_stats.candidates > 0 {
+                    demo.occlusion_stats.candidates as usize
+                } else {
+                    demo.view.cluster_boxes.len()
+                },
+            )
+            .metric("Occlusion early drawn", demo.occlusion_stats.early_drawn)
+            .metric("Occlusion late drawn", demo.occlusion_stats.late_drawn)
+            .metric("Occlusion skipped", demo.occlusion_stats.skipped)
+            .metric("Triangles in the mesh", demo.triangles)
+            .metric("Triangles drawn", stats.triangles)
+            .metric("Clusters tested", stats.clusters)
+            .metric("Clusters in view", stats.clusters_visible)
+            .metric("Cluster index ranges", demo.view.clusters.len())
+            .metric("Culling kernel", vela::simd::level().name())
+            .metric("GPU Shadows ms", demo.timings.shadows_ms)
+            .metric("GPU Occl Early ms", demo.timings.occlusion_early_ms)
+            .metric("GPU Prepass ms", demo.timings.prepass_ms)
+            .metric("GPU Pyramid ms", demo.timings.pyramid_ms)
+            .metric("GPU Occl Late ms", demo.timings.occlusion_late_ms)
+            .metric("GPU Prepass Late ms", demo.timings.prepass_late_ms)
+            .metric("GPU Lit ms", demo.timings.lighting_ms)
+            .metric("GPU Total ms", demo.timings.total_ms());
+    });
 }
 /// What one frame shows in the HUD, the status line and DevTools.
 pub struct TerrainStats<'a> {
@@ -381,7 +290,7 @@ pub struct TerrainDemo {
     pub last: Option<Instant>,
     pub time: Time,
     pub status: String,
-    pub devtools: Devtools,
+    pub devtools: LiveBridge,
 }
 impl TerrainDemo {
     pub fn new(
@@ -473,7 +382,9 @@ impl TerrainDemo {
             .add("camera")
             .with(Camera::perspective(55.0, 0.3, 2400.0))
             .id();
-        let devtools = Devtools::start(opts.port, opts.headless);
+        let mut devtools =
+            LiveBridge::start(90, opts.port, opts.headless, Duration::from_millis(250));
+        devtools.pause_on_edit = false;
         pipeline.settings.clustered_shadows = opts.clustered_shadows;
         pipeline.list.table.force_rebuild = !opts.retained_table;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
@@ -538,7 +449,9 @@ impl TerrainDemo {
         self.time.elapsed += wall;
         if self
             .devtools
-            .poll(&mut self.scene, self.camera, &mut self.paused)
+            .poll_command(&mut self.scene, &mut self.paused)
+            .1
+            == Some(self.camera)
             && let Ok(transform) = self.scene.transform(self.camera)
         {
             self.cam_pos = transform.position;
@@ -610,21 +523,8 @@ impl TerrainDemo {
                     cpu_ms,
                 },
             )?;
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("vela terrain hud"),
-                color_attachments: &[Some(w::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: w::LoadOp::Load,
-                        store: w::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
             self.hud
-                .draw_without_depth(&self.device, &self.queue, &mut pass);
+                .render_overlay(&mut encoder, &self.device, &self.queue, target);
         } else {
             self.overlay.idle();
         }
@@ -694,7 +594,7 @@ impl TerrainDemo {
         );
         let _ = write!(self.status, "{line1} | {line2}");
         self.queue.submit([encoder.finish()]);
-        self.devtools.publish(&stats);
+        publish_terrain_devtools(&mut self.devtools, &stats);
         (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
         Ok(cpu_ms)
     }
@@ -741,124 +641,19 @@ pub fn run_headless(opts: Options) -> Result<()> {
     }
     if let Some(path) = &opts.output {
         demo.draw(&view, WIDTH, HEIGHT)?;
-        readback::save(&demo.device, &demo.queue, &texture, path)?;
+        vela::devtools::readback::save_image(&demo.device, &demo.queue, &texture, path)?;
     }
     Ok(())
 }
-#[path = "atom_sim/readback.rs"]
-pub mod readback;
-
-pub struct Session {
-    pub window: Arc<Window>,
-    pub surface: w::Surface<'static>,
-    pub config: w::SurfaceConfiguration,
-    pub modes: Vec<w::PresentMode>,
-    pub demo: TerrainDemo,
-    pub report: Instant,
-    pub rendered: u32,
-    pub pacer: vela::pacing::FramePacer,
+struct TerrainHost {
+    demo: TerrainDemo,
+    report: Instant,
+    rendered: u32,
+    vsync_req: Option<bool>,
 }
-impl Session {
-    pub fn new(events: &ActiveEventLoop, opts: Options) -> Result<Self> {
-        let attributes = Window::default_attributes()
-            .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-            .with_title(
-                "Vela · Terrain clusters | C: clusters/whole | O: occlusion | WASD | Arrows",
-            );
-        let window = Arc::new(events.create_window(attributes)?);
-        let mut descriptor =
-            w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
-        descriptor.flags = vela::gpu::instance_flags();
-        let instance = w::Instance::new(descriptor);
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            power_preference: w::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))?;
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .context("no surface config")?;
-        #[cfg(feature = "devtools-capture")]
-        {
-            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
-        }
-        config.format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(w::TextureFormat::is_srgb)
-            .context("sRGB surface needed")?;
-        config.present_mode = pick_present_mode(&caps.present_modes, opts.vsync);
-        let demo = TerrainDemo::new(opts, &adapter, config.format, (config.width, config.height))?;
-        surface.configure(&demo.device, &config);
-        window.request_redraw();
-        Ok(Self {
-            window,
-            surface,
-            config,
-            modes: caps.present_modes,
-            demo,
-            report: Instant::now(),
-            rendered: 0,
-            pacer: vela::pacing::FramePacer::new(),
-        })
-    }
-    pub fn resize(&mut self) {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
-        (self.config.width, self.config.height) = (size.width, size.height);
-        self.surface.configure(&self.demo.device, &self.config);
-        self.window.request_redraw();
-    }
-    pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        use w::CurrentSurfaceTexture::*;
-        // VSYNC can reconfigure the surface, which requires no outstanding frame.
-        if let Some(command) = self.demo.overlay.command.take() {
-            self.apply(command)?;
-        }
-        let frame = match self.surface.get_current_texture() {
-            Success(frame) | Suboptimal(frame) => frame,
-            Outdated | Lost => {
-                self.resize();
-                return Ok(());
-            }
-            Timeout | Occluded => {
-                self.pacer.starved(&self.window);
-                return Ok(());
-            }
-            Validation => anyhow::bail!("surface validation failed"),
-        };
-        let view = frame.texture.create_view(&Default::default());
-        self.demo
-            .draw(&view, self.config.width, self.config.height)?;
-        self.window.pre_present_notify();
-        #[cfg(feature = "devtools-capture")]
-        self.demo.devtools.inspector.capture_surface(
-            &self.demo.device,
-            &self.demo.queue,
-            &frame.texture,
-        );
-        self.demo.queue.present(frame);
-        self.rendered += 1;
-        let done = self.demo.opts.frames == Some(self.rendered);
-        if self.report.elapsed().as_secs() >= 2 || done {
-            println!("{}", self.demo.status);
-            self.report = Instant::now();
-        }
-        if done {
-            events.exit();
-        } else {
-            self.pacer.presented(&self.window, self.demo.opts.vsync);
-        }
-        Ok(())
-    }
-    /// The single command path shared by keys and dock clicks.
-    pub fn apply(&mut self, command: hud::Command) -> Result<()> {
+
+impl TerrainHost {
+    fn apply(&mut self, command: hud::Command) -> Result<()> {
         self.demo.overlay.feedback.click();
         let d = &mut self.demo;
         match command {
@@ -871,101 +666,87 @@ impl Session {
             }
             hud::Command::Vsync => {
                 d.opts.vsync = !d.opts.vsync;
-                self.config.present_mode = pick_present_mode(&self.modes, d.opts.vsync);
-                self.surface.configure(&d.device, &self.config);
+                self.vsync_req = Some(d.opts.vsync);
             }
         }
         Ok(())
     }
+}
 
-    pub fn key(&mut self, events: &ActiveEventLoop, key: Key, repeat: bool) -> Result<()> {
-        let mut command = None;
-        match key {
-            Key::Named(NamedKey::Escape) => events.exit(),
-            Key::Named(NamedKey::ArrowLeft) => self.demo.yaw += 0.05,
-            Key::Named(NamedKey::ArrowRight) => self.demo.yaw -= 0.05,
-            Key::Named(NamedKey::ArrowUp) => self.demo.pitch = (self.demo.pitch + 0.04).min(1.2),
-            Key::Named(NamedKey::ArrowDown) => self.demo.pitch = (self.demo.pitch - 0.04).max(-1.2),
-            Key::Named(NamedKey::Space) if !repeat => command = Some(hud::Command::Pause),
-            Key::Character(c) => {
-                let text = c.to_ascii_lowercase();
-                match text.as_str() {
+impl vela::preview::WindowHost for TerrainHost {
+    fn device(&self) -> &w::Device {
+        &self.demo.device
+    }
+    fn queue(&self) -> &w::Queue {
+        &self.demo.queue
+    }
+    fn inspector(&mut self) -> Option<&mut vela::devtools::Inspector> {
+        Some(&mut self.demo.devtools.inspector)
+    }
+    fn take_vsync_request(&mut self) -> Option<bool> {
+        self.vsync_req.take()
+    }
+    fn draw(&mut self, tick: vela::preview::FrameTick<'_>) -> Result<()> {
+        if let Some(command) = self.demo.overlay.command.take() {
+            self.apply(command)?;
+        }
+        self.demo.draw(tick.target, tick.size[0], tick.size[1])?;
+        self.rendered += 1;
+        let done = self.demo.opts.frames == Some(self.rendered);
+        if self.report.elapsed().as_secs() >= 2 || done {
+            println!("{}", self.demo.status);
+            self.report = Instant::now();
+        }
+        Ok(())
+    }
+    fn should_exit(&self) -> bool {
+        self.demo.opts.frames == Some(self.rendered)
+    }
+    fn event(
+        &mut self,
+        events: &ActiveEventLoop,
+        event: WindowEvent,
+        _size: [u32; 2],
+    ) -> Result<()> {
+        self.demo.overlay.actions.window_event(&event);
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = event
+            && event.state.is_pressed()
+        {
+            let mut command = None;
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) => events.exit(),
+                Key::Named(NamedKey::ArrowLeft) => self.demo.yaw += 0.05,
+                Key::Named(NamedKey::ArrowRight) => self.demo.yaw -= 0.05,
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.demo.pitch = (self.demo.pitch + 0.04).min(1.2)
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.demo.pitch = (self.demo.pitch - 0.04).max(-1.2)
+                }
+                Key::Named(NamedKey::Space) if !event.repeat => command = Some(hud::Command::Pause),
+                Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                     "w" => self.demo.walk(6.0, 0.0),
                     "s" => self.demo.walk(-6.0, 0.0),
                     "a" => self.demo.walk(0.0, -6.0),
                     "d" => self.demo.walk(0.0, 6.0),
-                    _ if repeat => {}
+                    _ if event.repeat => {}
                     "c" => command = Some(hud::Command::Clusters),
                     "o" => command = Some(hud::Command::Occlusion),
                     "v" => command = Some(hud::Command::Vsync),
                     "h" => self.demo.opts.hud = !self.demo.opts.hud,
                     _ => {}
-                }
+                },
+                _ => {}
             }
-            _ => {}
-        }
-        if let Some(command) = command {
-            self.apply(command)?;
+            if let Some(command) = command {
+                self.apply(command)?;
+            }
         }
         Ok(())
-    }
-}
-pub struct Host {
-    pub initial: Option<Options>,
-    pub session: Option<Session>,
-    pub error: Option<anyhow::Error>,
-}
-impl ApplicationHandler for Host {
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        let Some(opts) = self.initial.take() else {
-            return;
-        };
-        match Session::new(events, opts) {
-            Ok(session) => self.session = Some(session),
-            Err(error) => {
-                self.error = Some(error);
-                events.exit();
-            }
-        }
-    }
-    // Uncapped frames come from here: a compositor paces `request_redraw` to the display.
-    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if let Some(session) = &mut self.session
-            && session.pacer.about_to_wait(events, session.demo.opts.vsync)
-            && let Err(e) = session.draw(events)
-        {
-            self.error = Some(e);
-            events.exit();
-        }
-    }
-
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        session.pacer.window_event(&event);
-        session.demo.overlay.actions.window_event(&event);
-        let result = match event {
-            WindowEvent::CloseRequested => {
-                events.exit();
-                Ok(())
-            }
-            WindowEvent::Resized(_) => {
-                session.resize();
-                Ok(())
-            }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } if event.state.is_pressed() => session.key(events, event.logical_key, event.repeat),
-            WindowEvent::RedrawRequested => session.draw(events),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            self.error = Some(error);
-            events.exit();
-        }
     }
 }
 
@@ -974,11 +755,19 @@ fn main() -> Result<()> {
     if opts.headless {
         return run_headless(opts);
     }
-    let mut host = Host {
-        initial: Some(opts),
-        session: None,
-        error: None,
+    let cfg = vela::preview::WindowConfig {
+        title: "Vela · Terrain Clusters & GPU Hi-Z Occlusion | WASD/Arrows | C: clusters | O: occlusion | V: VSync | Space: pause".into(),
+        size: [WIDTH, HEIGHT],
+        vsync: opts.vsync,
+        frames: opts.frames,
+        ..Default::default()
     };
-    EventLoop::new()?.run_app(&mut host)?;
-    host.error.map_or(Ok(()), Err)
+    vela::preview::run_window_with(cfg, move |adapter, format, size| {
+        Ok(TerrainHost {
+            demo: TerrainDemo::new(opts, adapter, format, (size[0], size[1]))?,
+            report: Instant::now(),
+            rendered: 0,
+            vsync_req: None,
+        })
+    })
 }

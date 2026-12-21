@@ -45,6 +45,20 @@ impl Stream {
         targets: &[Option<w::ColorTargetState>],
         write_depth: bool,
     ) -> Option<Self> {
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("effect"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        Self::with_module(device, &module, uniform_size, bytes, targets, write_depth)
+    }
+    pub fn with_module(
+        device: &w::Device,
+        module: &w::ShaderModule,
+        uniform_size: u64,
+        bytes: u64,
+        targets: &[Option<w::ColorTargetState>],
+        write_depth: bool,
+    ) -> Option<Self> {
         if bytes == 0
             || bytes
                 > device
@@ -54,21 +68,17 @@ impl Stream {
         {
             return None;
         }
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("effect"),
-            source: w::ShaderSource::Wgsl(source.into()),
-        });
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("effect"),
             layout: None,
             vertex: w::VertexState {
-                module: &module,
+                module,
                 entry_point: Some("vertex"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(w::FragmentState {
-                module: &module,
+                module,
                 entry_point: Some("fragment"),
                 targets,
                 compilation_options: Default::default(),

@@ -49,31 +49,11 @@ impl DepthPyramid {
                 DEPTH_PYRAMID_SHADER,
             )
         };
-        let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-            label: Some("vela-lighting depth pyramid"),
-            entries: &[
-                w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::COMPUTE,
-                    ty: w::BindingType::Texture {
-                        sample_type: w::TextureSampleType::Float { filterable: false },
-                        view_dimension: w::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                w::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: w::ShaderStages::COMPUTE,
-                    ty: w::BindingType::StorageTexture {
-                        access: w::StorageTextureAccess::WriteOnly,
-                        format: PYRAMID_FORMAT,
-                        view_dimension: w::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let layout = crate::contracts::depth_pyramid_contract().create_bind_group_layout(
+            device,
+            0,
+            Some("vela-lighting depth pyramid"),
+        );
         let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting depth pyramid"),
             bind_group_layouts: &[Some(&layout)],

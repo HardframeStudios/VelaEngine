@@ -1,7 +1,6 @@
 //! Position-based self-contact for large sets of equal-radius, equal-mass beads.
 use crate::Aabb;
 use glam::{Vec3, Vec3A};
-use std::num::NonZeroU32;
 
 /// A dense grid with sparse clearing. Each cell spans one diameter. The extra
 /// layer on all six faces lets every query scan all 27 cells without branches.
@@ -10,10 +9,14 @@ use std::num::NonZeroU32;
 pub struct SphereGrid {
     pub origin: Vec3A,
     pub diameter: f32,
+    pub inv_diameter: f32,
+    pub diameter_sq: f32,
     /// Padded cell counts in XYZ order. Storage is X-fastest, then Z, then Y.
     pub size: [usize; 3],
-    pub heads: Vec<Option<NonZeroU32>>,
-    pub next: Vec<Option<NonZeroU32>>,
+    /// 1-based bead indices (`0` = empty).
+    pub heads: Vec<u32>,
+    /// 1-based next links (`0` = end of list).
+    pub next: Vec<u32>,
     pub occupied: Vec<usize>,
 }
 
@@ -28,7 +31,7 @@ impl SphereGrid {
             || !bounds.half.cmpge(Vec3::ZERO).all()
             || !diameter.is_finite()
             || diameter <= 0.
-            || capacity > u32::MAX as usize
+            || capacity >= u32::MAX as usize
         {
             return None;
         }
@@ -40,7 +43,7 @@ impl SphereGrid {
         let cells = size.into_iter().try_fold(1usize, usize::checked_mul)?;
         let mut heads = Vec::default();
         heads.try_reserve_exact(cells).ok()?;
-        heads.resize(cells, None);
+        heads.resize(cells, 0);
         let mut next = Vec::default();
         next.try_reserve_exact(capacity).ok()?;
         let mut occupied = Vec::default();
@@ -48,6 +51,8 @@ impl SphereGrid {
         Some(Self {
             origin: origin.into(),
             diameter,
+            inv_diameter: diameter.recip(),
+            diameter_sq: diameter * diameter,
             size,
             heads,
             next,
@@ -55,9 +60,9 @@ impl SphereGrid {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn cell(&self, position: Vec3A) -> usize {
-        let p = (position - self.origin) / self.diameter;
+        let p = (position - self.origin) * self.inv_diameter;
         let [width, height, depth] = self.size;
         let x = (p.x as usize).min(width - 3);
         let y = (p.y as usize).min(height - 3);
@@ -70,7 +75,7 @@ impl SphereGrid {
     /// once. Corrections can create new contacts, so rebuild on each solver pass.
     ///
     /// # Panics
-    /// If there are more than `u32::MAX` positions.
+    /// If there are more than `u32::MAX - 1` positions.
     pub fn separate(&mut self, points: &mut [Vec3A]) -> usize {
         let diameter = self.diameter;
         self.project(points, |_, _, delta, _| {
@@ -86,47 +91,75 @@ impl SphereGrid {
         points: &mut [Vec3A],
         mut correction: impl FnMut(usize, usize, Vec3A, f32) -> Vec3A,
     ) -> usize {
-        assert!(u32::try_from(points.len()).is_ok());
-        for cell in self.occupied.drain(..) {
-            self.heads[cell] = None;
+        assert!(points.len() < u32::MAX as usize);
+        let heads = self.heads.as_mut_slice();
+        for &cell in &self.occupied {
+            // SAFETY: Every entry in `occupied` came from `self.cell(p)` in `0..heads.len()`.
+            unsafe {
+                *heads.get_unchecked_mut(cell) = 0;
+            }
         }
+        self.occupied.clear();
         self.next.clear();
         self.next.reserve(points.len());
-        self.occupied.reserve(points.len().min(self.heads.len()));
+        self.occupied.reserve(points.len().min(heads.len()));
         let [width, _, depth] = self.size;
         let slice = width * depth;
-        let mut pairs = 0;
+        let d2_limit = self.diameter_sq;
+        let mut pairs = 0usize;
+
         for i in 0..points.len() {
             let (earlier, rest) = points.split_at_mut(i);
             let mut p = rest[0];
             let cell = self.cell(p);
             let first = cell - slice - width - 1;
+            let heads_ptr = self.heads.as_ptr();
+            let next_ptr = self.next.as_ptr();
+            let earlier_ptr = earlier.as_mut_ptr();
+
             for layer in [first, first + slice, first + 2 * slice] {
                 for row in [layer, layer + width, layer + 2 * width] {
-                    for &head in &self.heads[row..row + 3] {
-                        let mut entry = head;
-                        while let Some(id) = entry {
-                            let j = id.get() as usize - 1;
-                            entry = self.next[j];
-                            pairs += 1;
-                            let delta = p - earlier[j];
-                            let squared = delta.length_squared();
-                            if squared < self.diameter * self.diameter {
-                                let push = correction(i, j, delta, squared);
-                                p += push;
-                                earlier[j] -= push;
+                    // SAFETY: `cell` has a 1-cell border on all 6 faces, so `row + 2 < heads.len()`.
+                    let (h0, h1, h2) = unsafe {
+                        (
+                            *heads_ptr.add(row),
+                            *heads_ptr.add(row + 1),
+                            *heads_ptr.add(row + 2),
+                        )
+                    };
+                    if (h0 | h1 | h2) == 0 {
+                        continue;
+                    }
+                    for mut entry in [h0, h1, h2] {
+                        while entry != 0 {
+                            let j = (entry - 1) as usize;
+                            // SAFETY: Every stored `entry` encodes `j + 1` with `j < i == self.next.len() == earlier.len()`.
+                            unsafe {
+                                entry = *next_ptr.add(j);
+                                pairs += 1;
+                                let ej = &mut *earlier_ptr.add(j);
+                                let delta = p - *ej;
+                                let squared = delta.length_squared();
+                                if squared < d2_limit {
+                                    let push = correction(i, j, delta, squared);
+                                    p += push;
+                                    *ej -= push;
+                                }
                             }
                         }
                     }
                 }
             }
             rest[0] = p;
-            let old = self.heads[cell];
+            // SAFETY: `cell < self.heads.len()`.
+            let old = unsafe { *self.heads.get_unchecked(cell) };
             self.next.push(old);
-            if old.is_none() {
+            if old == 0 {
                 self.occupied.push(cell);
             }
-            self.heads[cell] = NonZeroU32::new(i as u32 + 1);
+            unsafe {
+                *self.heads.get_unchecked_mut(cell) = i as u32 + 1;
+            }
         }
         pairs
     }

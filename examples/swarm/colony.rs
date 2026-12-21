@@ -344,15 +344,25 @@ impl Colony {
         self.ticks += 1;
         self.seconds += dt;
     }
+    pub fn beetle_at(&mut self, mut index: usize) -> Option<&Beetle> {
+        for g in &mut self.groups {
+            let bugs = &g.get_mut().unwrap_or_else(PoisonError::into_inner).bugs;
+            if index < bugs.len() {
+                return Some(&bugs[index]);
+            }
+            index -= bugs.len();
+        }
+        None
+    }
     pub fn focus_zoom(&mut self, tracked: usize) -> f32 {
-        self.beetles().nth(tracked).map_or(140., |b| match b.kind {
+        self.beetle_at(tracked).map_or(140., |b| match b.kind {
             Titan => 64.,
             Spark => 420.,
             _ => 140.,
         })
     }
     pub fn next_species(&mut self, tracked: usize) -> usize {
-        let Some(current) = self.beetles().nth(tracked).map(|b| b.kind as usize) else {
+        let Some(current) = self.beetle_at(tracked).map(|b| b.kind as usize) else {
             return 0;
         };
         let n = self.counts.len();

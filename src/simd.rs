@@ -249,11 +249,9 @@ pub const CULL_BOXES_PER_WORKER: usize = 8_192;
 pub unsafe fn plane_side<V: Lanes>(q: &[V; 7], c: [V; 3], h: [V; 3], inside: V::Mask) -> V::Mask {
     // SAFETY: the caller vouches for the instruction set.
     unsafe {
-        let d = q[0]
-            .mul(c[0])
-            .add(q[1].mul(c[1]))
-            .add(q[2].mul(c[2]).add(q[3]))
-            .add(q[4].mul(h[0]).add(q[5].mul(h[1])).add(q[6].mul(h[2])));
+        let dc = q[0].mul_add(c[0], q[1].mul_add(c[1], q[2].mul_add(c[2], q[3])));
+        let dh = q[4].mul_add(h[0], q[5].mul_add(h[1], q[6].mul(h[2])));
+        let d = dc.add(dh);
         V::and_mask(inside, d.ge_mask(V::splat(0.0)))
     }
 }
@@ -269,8 +267,9 @@ pub unsafe fn cull_boxes_slice_lanes<V: Lanes>(
     bits: &mut [u64],
 ) -> usize {
     let n = boxes.len().min(bits.len().saturating_mul(64));
+    let full_words = n / 64;
     let mut count = 0;
-    let mut i = 0;
+    let mut i = full_words * 64;
     // SAFETY: the caller vouches for the instruction set. Every load reads `V::N`
     // floats starting at `i`, and `i + V::N <= n <=` the length of each stream.
     unsafe {
@@ -287,24 +286,50 @@ pub unsafe fn cull_boxes_slice_lanes<V: Lanes>(
                 V::splat(q.z.abs()),
             ];
         }
+        // Accumulate 64 boxes into one register `word_bits` before storing to `bits[word]`.
+        for (word_idx, word_slot) in bits.iter_mut().enumerate().take(full_words) {
+            let base = word_idx * 64;
+            let mut word_bits = 0u64;
+            let mut lane = 0usize;
+            while lane < 64 {
+                let idx = base + lane;
+                let c = [
+                    V::load(boxes.cx.as_ptr().add(idx)),
+                    V::load(boxes.cy.as_ptr().add(idx)),
+                    V::load(boxes.cz.as_ptr().add(idx)),
+                ];
+                let h = [
+                    V::load(boxes.hx.as_ptr().add(idx)),
+                    V::load(boxes.hy.as_ptr().add(idx)),
+                    V::load(boxes.hz.as_ptr().add(idx)),
+                ];
+                let mut inside = plane_side(&p[0], c, h, V::all_true_mask());
+                inside = plane_side(&p[1], c, h, inside);
+                if V::any_true(inside) {
+                    for q in &p[2..] {
+                        inside = plane_side(q, c, h, inside);
+                    }
+                    word_bits |= u64::from(V::movemask(inside)) << lane;
+                }
+                lane += V::N;
+            }
+            *word_slot |= word_bits;
+            count += word_bits.count_ones() as usize;
+        }
         while i + V::N <= n {
-            let (cx, cy, cz) = (
+            let c = [
                 V::load(boxes.cx.as_ptr().add(i)),
                 V::load(boxes.cy.as_ptr().add(i)),
                 V::load(boxes.cz.as_ptr().add(i)),
-            );
-            let (hx, hy, hz) = (
+            ];
+            let h = [
                 V::load(boxes.hx.as_ptr().add(i)),
                 V::load(boxes.hy.as_ptr().add(i)),
                 V::load(boxes.hz.as_ptr().add(i)),
-            );
-            let (c, h) = ([cx, cy, cz], [hx, hy, hz]);
-            // Everything behind the camera fails the left or the right plane,
-            // and rows of one place follow each other: most registers are
-            // empty after two planes and skip the other four. Same bits.
+            ];
             let mut inside = plane_side(&p[0], c, h, V::all_true_mask());
             inside = plane_side(&p[1], c, h, inside);
-            if V::movemask(inside) != 0 {
+            if V::any_true(inside) {
                 for q in &p[2..] {
                     inside = plane_side(q, c, h, inside);
                 }

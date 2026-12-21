@@ -217,7 +217,11 @@ impl Droplet {
     /// Merge equal-density liquid. Momentum changes the centre of mass;
     /// relative normal momentum excites the surrounding surface.
     pub fn absorb(&mut self, index: usize, volume: f32, velocity: Vec3) {
-        if volume <= 0. || !(self.volume + volume).is_finite() || !velocity.is_finite() {
+        if index >= self.nodes.len()
+            || volume <= 0.
+            || !(self.volume + volume).is_finite()
+            || !velocity.is_finite()
+        {
             return;
         }
         let relative = velocity - self.velocity;
@@ -249,16 +253,22 @@ impl Droplet {
                 self.nodes[i].speed = (n.speed + k * (a + b + c + d - 4. * n.height)) * damping;
             }
             for n in &mut self.nodes {
-                n.height = (n.height + sub * n.speed).clamp(-0.45 * n.rest, 0.45 * n.rest);
+                let limit = 0.45 * n.rest * self.scale;
+                n.height = (n.height + sub * n.speed).clamp(-limit, limit);
             }
         }
         self.rebuild();
         // Enforce the enclosed volume after radial integration. Uniform
         // rescaling preserves normals and includes all incoming liquid.
-        let correction = (self.volume / self.mesh_volume()).cbrt();
-        for (p, node) in self.points.iter_mut().zip(&mut self.nodes) {
-            *p *= correction;
-            node.height += (node.rest * self.scale + node.height) * (correction - 1.);
+        let mv = self.mesh_volume();
+        if mv > 1e-12 && mv.is_finite() {
+            let correction = (self.volume / mv).cbrt();
+            if correction.is_finite() && correction > 0. {
+                for (p, node) in self.points.iter_mut().zip(&mut self.nodes) {
+                    *p *= correction;
+                    node.height += (node.rest * self.scale + node.height) * (correction - 1.);
+                }
+            }
         }
         count
     }

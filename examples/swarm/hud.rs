@@ -13,7 +13,8 @@ use std::{
     time::Duration,
 };
 use vela::hud_kit::{
-    Corner, Spark, anchor, bars, bounds, chip, chrome, fill, segments, space, spark,
+    Corner, MfdLayout as Layout, Spark, anchor, bars, bounds, chip, chrome, fill, segments, space,
+    spark,
 };
 use vela::{
     diagnostics::FrameTimes,
@@ -108,32 +109,6 @@ impl Slots {
     }
 }
 
-/// Physical-pixel metrics shared by every panel.
-#[derive(Clone, Copy, Debug)]
-pub struct Layout {
-    pub screen: Point,
-    /// Integer text scale; keeps the 8×8 bitmap font crisp on HiDPI targets.
-    pub k: f32,
-    pub px: f32,
-    pub margin: f32,
-}
-
-impl Layout {
-    pub fn new([width, height]: Point) -> Self {
-        let k = if width >= 2200. && height >= 1200. {
-            2.
-        } else {
-            1.
-        };
-        Self {
-            screen: [width, height],
-            k,
-            px: k,
-            margin: 14. * k,
-        }
-    }
-}
-
 /// Borrowed swarm state the overlay reads each frame.
 pub struct Frame<'a> {
     pub colony: &'a Colony,
@@ -150,7 +125,7 @@ impl Mfd {
     pub fn draw(&mut self, hud: &mut Hud, f: &Frame<'_>, input: UiInput) -> fmt::Result {
         self.frames.record(f.dt);
         let summary = self.frames.summary();
-        let l = Layout::new(f.size);
+        let l = Layout::for_viewport(f.size[0] as u32, f.size[1] as u32);
         let Layout { k, px, .. } = l;
         let colony = f.colony;
         let agents = f.opts.agents;

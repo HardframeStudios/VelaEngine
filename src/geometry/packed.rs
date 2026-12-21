@@ -5,7 +5,7 @@
 //! reject mismatched slice lengths before writing. Inputs are assumed finite.
 
 use super::GeometryError;
-use crate::cloud::f32_to_f16;
+use crate::simd::f32_to_f16;
 
 /// Quantize XYZ to `Uint16x4` (W = 0), saturating outside the supplied box.
 /// Decode a `uvec4` input `q` with `min_position + vec3(q.xyz) * (extent / 65535.0)`.

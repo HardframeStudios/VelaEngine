@@ -3,8 +3,6 @@
 //! after the output path to preview progressive uploads under pressure.
 //! Read, upload, draw, and save a DevTools capture. A standalone texture or
 //! environment is previewed on a sphere instead of requiring a second file.
-#[path = "shader_lab/readback.rs"]
-pub mod readback;
 use anyhow::{Context, Result};
 use vela::{
     devtools,
@@ -175,14 +173,8 @@ pub fn main() -> Result<()> {
     pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
     let mut frame =
         devtools::Probe::default().capture_scene(&scene, Time::default(), camera, &pipe.list)?;
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    readback::read_texture_rgba(&device, &queue, &target, &mut rgba)?;
-    let rgb = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| [p[0], p[1], p[2]])
-        .collect();
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    vela::devtools::readback::read_rgb(&device, &queue, &target, &mut rgb)?;
     frame.pixels(devtools::Image::new(width, height, rgb)?);
     std::fs::write(
         &output,

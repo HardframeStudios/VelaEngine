@@ -4,7 +4,9 @@
 //! Kept free of `wgpu` dependencies so both `build.rs` (via `#[path = "src/shader_contracts.rs"]`)
 //! and the library crate (`pub mod shader_contracts;`) share a single source of truth.
 
-use vela_shader::{AttrFormat, ShaderContract, StageMask, VertexAttrSpec, VertexStep};
+#[cfg(any(feature = "hud", feature = "textures"))]
+use vela_shader::{AttrFormat, VertexAttrSpec, VertexStep};
+use vela_shader::{ShaderContract, StageMask};
 
 /// Canonical contract for `src/shaders/scene.glsl` (`depth`, `vertex`, `fragment`).
 pub fn scene_contract() -> ShaderContract {
@@ -102,6 +104,7 @@ pub fn instance_scatter_contract() -> ShaderContract {
 }
 
 /// Contract for `src/shaders/cloud_compute.glsl` (QAVR v3 5-entry compute pipeline).
+#[cfg(feature = "clouds")]
 pub fn cloud_compute_contract() -> ShaderContract {
     ShaderContract::new("cloud_compute")
         .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 304)
@@ -120,6 +123,7 @@ pub fn cloud_compute_contract() -> ShaderContract {
 }
 
 /// Contract for `src/shaders/cloud_render.glsl` (QAVR v3 macro, micro, and orbital passes).
+#[cfg(feature = "clouds")]
 pub fn cloud_render_contract() -> ShaderContract {
     let contract = ShaderContract::new("cloud_render")
         .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(304))
@@ -146,6 +150,7 @@ pub fn cloud_render_contract() -> ShaderContract {
 }
 
 /// Contract for `src/shaders/hud.glsl` (instanced 8x8 bitmap glyph overlay, zero resource bindings).
+#[cfg(feature = "hud")]
 pub fn hud_contract() -> ShaderContract {
     ShaderContract::new("hud")
         .vertex_stream(
@@ -289,10 +294,13 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         #[cfg(all(feature = "gpu-skinning", feature = "post"))]
         deformation_contract(),
         instance_scatter_contract(),
+        #[cfg(feature = "clouds")]
         cloud_compute_contract(),
+        #[cfg(feature = "clouds")]
         cloud_render_contract(),
         #[cfg(feature = "crawler-view")]
         crawlers_contract(),
+        #[cfg(feature = "hud")]
         hud_contract(),
     ]
 }

@@ -950,10 +950,11 @@ impl ResidencyManager {
             )?
         {
             #[cfg(feature = "mip-reuse")]
-            if let Some(old) = &e.active {
+            if let Some(old) = &e.active
+                && let Some(start) = old.tail.first.checked_sub(tail.first)
+            {
                 let encoder = copies
                     .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
-                let start = old.tail.first - tail.first;
                 for mip in start..upload.layout.mip_count {
                     encoder.copy_texture_to_texture(
                         w::TexelCopyTextureInfo {

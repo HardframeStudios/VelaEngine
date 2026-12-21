@@ -109,10 +109,12 @@ pub struct LightingPipeline {
     pub post_camera: Option<(u32, crate::scene::Object, u64)>,
     pub sun_radius: f32,
     /// Lazily constructed QAVR sphere-cloud renderer used when a scene has [`crate::cloud::SphereCloud`]s.
+    #[cfg(feature = "clouds")]
     pub cloud: Option<crate::gpu::CloudRenderer>,
-    #[cfg(feature = "pipeline-cache")]
+    #[cfg(all(feature = "clouds", feature = "pipeline-cache"))]
     pub alternate_cloud: Option<crate::gpu::CloudRenderer>,
     /// True when [`Self::encode_clouds`] encoded active sphere-cloud draws for the current frame.
+    #[cfg(feature = "clouds")]
     pub cloud_active: bool,
     #[cfg(feature = "transmission")]
     pub optics: optics::SceneOptics,
@@ -217,9 +219,11 @@ impl LightingPipeline {
             #[cfg(feature = "post")]
             post_camera: None,
             sun_radius: SunLight::default().source_radius,
+            #[cfg(feature = "clouds")]
             cloud: None,
-            #[cfg(feature = "pipeline-cache")]
+            #[cfg(all(feature = "clouds", feature = "pipeline-cache"))]
             alternate_cloud: None,
+            #[cfg(feature = "clouds")]
             cloud_active: false,
             #[cfg(feature = "transmission")]
             optics: optics::SceneOptics::default(),
@@ -850,68 +854,78 @@ impl LightingPipeline {
 
             #[cfg(feature = "local-shadows")]
             if extracted.local_shadows.dirty_mask != 0 {
+                use vela_lighting::gpu_local_shadows::LocalShadowPassInput as PassIn;
+                const MAX_LOCAL_PASSES: usize = vela_lighting::MAX_LOCAL_SHADOWS * 2;
                 let mut static_draws = std::mem::take(&mut self.local_shadow_draws);
                 let mut movable_draws = std::mem::take(&mut self.local_movable_draws);
-                let mut passes = Vec::with_capacity(vela_lighting::MAX_LOCAL_SHADOWS * 2);
-                let budget = extracted.local_shadows.allocated_budget;
-                let mut smask = extracted.local_shadows.static_dirty_mask;
-                while smask != 0 {
-                    let slot = smask.trailing_zeros() as usize;
-                    smask &= smask - 1;
-                    resolve_shadow_draws(
-                        &self.local_shadow_streams[slot],
-                        &extracted.local_shadows.static_lists[slot],
-                        pool,
-                        &mut static_draws[slot],
-                    );
-                }
-                let mut mmask = extracted.local_shadows.movable_dirty_mask;
-                while mmask != 0 {
-                    let slot = mmask.trailing_zeros() as usize;
-                    mmask &= mmask - 1;
-                    resolve_shadow_draws(
-                        &self.local_movable_streams[slot],
-                        &extracted.local_shadows.movable_lists[slot],
-                        pool,
-                        &mut movable_draws[slot],
-                    );
-                }
+                let mut buf =
+                    [const { std::mem::MaybeUninit::<PassIn<'_>>::uninit() }; MAX_LOCAL_PASSES];
+                let mut count = 0usize;
+                let ls = &extracted.local_shadows;
+                let resolve_mask = |mut m: u32, s: &[_], l: &[_], d: &mut [_]| {
+                    while m != 0 {
+                        let slot = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        resolve_shadow_draws(&s[slot], &l[slot], pool, &mut d[slot]);
+                    }
+                };
+                resolve_mask(
+                    ls.static_dirty_mask,
+                    &self.local_shadow_streams,
+                    &ls.static_lists,
+                    &mut static_draws,
+                );
+                resolve_mask(
+                    ls.movable_dirty_mask,
+                    &self.local_movable_streams,
+                    &ls.movable_lists,
+                    &mut movable_draws,
+                );
                 // Static passes run first so subsequent movable overlays can copy fresh static depth.
-                let mut smask = extracted.local_shadows.static_dirty_mask;
-                while smask != 0 {
+                let mut smask = ls.static_dirty_mask;
+                while smask != 0 && count < MAX_LOCAL_PASSES {
                     let slot = smask.trailing_zeros() as usize;
                     smask &= smask - 1;
-                    passes.push(vela_lighting::gpu_local_shadows::LocalShadowPassInput {
+                    let stream = stream_ref(
+                        buffers,
+                        &self.local_shadow_streams[slot],
+                        &static_draws[slot],
+                    );
+                    buf[count].write(PassIn {
                         slot,
                         target_layer: slot as u32,
                         copy_from_layer: None,
                         clear: true,
-                        stream: stream_ref(
-                            buffers,
-                            &self.local_shadow_streams[slot],
-                            &static_draws[slot],
-                        ),
+                        stream,
                     });
+                    count += 1;
                 }
-                let mut mmask = extracted.local_shadows.movable_dirty_mask;
-                while mmask != 0 {
+                let mut mmask = ls.movable_dirty_mask;
+                while mmask != 0 && count < MAX_LOCAL_PASSES {
                     let slot = mmask.trailing_zeros() as usize;
                     mmask &= mmask - 1;
-                    let copy_static =
-                        (extracted.local_shadows.copy_static_mask & (1u32 << slot)) != 0;
-                    passes.push(vela_lighting::gpu_local_shadows::LocalShadowPassInput {
+                    let copy = (ls.copy_static_mask & (1u32 << slot)) != 0;
+                    let stream = stream_ref(
+                        buffers,
+                        &self.local_movable_streams[slot],
+                        &movable_draws[slot],
+                    );
+                    buf[count].write(PassIn {
                         slot,
-                        target_layer: slot as u32 + budget,
-                        copy_from_layer: copy_static.then_some(slot as u32),
-                        clear: !copy_static,
-                        stream: stream_ref(
-                            buffers,
-                            &self.local_movable_streams[slot],
-                            &movable_draws[slot],
-                        ),
+                        target_layer: slot as u32 + ls.allocated_budget,
+                        copy_from_layer: copy.then_some(slot as u32),
+                        clear: !copy,
+                        stream,
                     });
+                    count += 1;
                 }
-                self.renderer.encode_local_shadows(encoder, &passes);
+                const {
+                    assert!(!std::mem::needs_drop::<PassIn<'_>>());
+                }
+                // SAFETY: `buf[..count]` were initialized above and hold no Drop types.
+                let passes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PassIn<'_>>(), count) };
+                self.renderer.encode_local_shadows(encoder, passes);
                 self.local_shadow_draws = static_draws;
                 self.local_movable_draws = movable_draws;
             }
@@ -967,7 +981,7 @@ pub mod stream;
 #[cfg(feature = "gpu")]
 pub use stream::*;
 
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", feature = "clouds"))]
 #[path = "lighting_clouds.rs"]
 pub mod clouds;
 

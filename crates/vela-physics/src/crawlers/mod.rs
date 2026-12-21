@@ -75,6 +75,8 @@ pub struct Colony {
     pub points: Vec<Vec3A>,
     pub previous: Vec<Vec3A>,
     pub velocities: Vec<Vec3A>,
+    pub worm_of: Vec<u16>,
+    pub is_head: Vec<u8>,
     pub field: Field,
     pub grid: SphereGrid,
     pub time: f32,
@@ -164,6 +166,10 @@ impl Colony {
             previous: points.clone(),
             points,
             velocities: vec![Vec3A::ZERO; count * POINTS],
+            worm_of: (0..count * POINTS).map(|k| (k / POINTS) as u16).collect(),
+            is_head: (0..count * POINTS)
+                .map(|k| u8::from(k % POINTS == 0))
+                .collect(),
             field,
             grid: SphereGrid::new(bounds, radius, count * POINTS)?,
             time: -(settings.settle_ticks as f32) / HZ,
@@ -286,31 +292,41 @@ impl Colony {
             }
             Self::links(points, &worm.rest);
         }
-        let previous = &self.previous;
+        let previous = self.previous.as_slice();
+        let worm_of = self.worm_of.as_slice();
+        let is_head = self.is_head.as_slice();
+        let worms = self.worms.as_slice();
+        let two_r = cfg.radius * 2.;
+        let thrust_scale = cfg.speed * ready / HZ;
+        let friction = cfg.friction;
         self.pairs = self.grid.project(&mut self.points, |i, j, delta, squared| {
-            if i == j + 1 && i % POINTS != 0 {
-                return Vec3A::ZERO;
-            }
-            let distance = squared.sqrt();
-            let normal = if distance > f32::EPSILON {
-                delta / distance
-            } else {
-                Vec3A::Y
-            };
-            let depth = cfg.radius * 2. - distance;
-            // Let the upper worm tread against the lower one. Project only
-            // relative slip, capped by friction, so the pile gains no momentum.
-            let mut relative = previous[i] - previous[j];
-            if i / POINTS != j / POINTS {
-                let thrust = if normal.y >= 0. {
-                    self.worms[i / POINTS].heading
+            // SAFETY: `i, j < points.len() == previous.len() == worm_of.len() == is_head.len()`,
+            // and `worm_of[k] < worms.len()`.
+            unsafe {
+                if i == j + 1 && *is_head.get_unchecked(i) == 0 {
+                    return Vec3A::ZERO;
+                }
+                let distance = squared.sqrt();
+                let normal = if distance > f32::EPSILON {
+                    delta / distance
                 } else {
-                    self.worms[j / POINTS].heading
+                    Vec3A::Y
                 };
-                relative += thrust * (normal.y * cfg.speed * ready / HZ);
+                let depth = two_r - distance;
+                let mut relative = *previous.get_unchecked(i) - *previous.get_unchecked(j);
+                let wi = *worm_of.get_unchecked(i) as usize;
+                let wj = *worm_of.get_unchecked(j) as usize;
+                if wi != wj {
+                    let thrust = if normal.y >= 0. {
+                        worms.get_unchecked(wi).heading
+                    } else {
+                        worms.get_unchecked(wj).heading
+                    };
+                    relative += thrust * (normal.y * thrust_scale);
+                }
+                let tangent = relative - normal * normal.dot(relative);
+                (normal * depth + tangent.clamp_length_max(friction * depth)) * 0.5
             }
-            let tangent = relative - normal * normal.dot(relative);
-            (normal * depth + tangent.clamp_length_max(cfg.friction * depth)) * 0.5
         });
         let mut sum = Vec3A::ZERO;
         for (points, worm) in self
@@ -342,17 +358,84 @@ impl Colony {
     /// Solve disjoint bonds together before alternating parity. No adjacent
     /// dependencies inside each batch, so the CPU overlaps their square roots.
     pub fn links(points: &mut [Vec3A; POINTS], rest: &[f32; POINTS - 1]) {
-        for start in [0, 1, 0, 1, 0] {
-            for ([a, b], &length) in points[start..]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(rest[start..].iter().step_by(2))
+        // Explicit 4-wide SIMD batching of disjoint parity bonds (computing 4 sqrts+divs in one vector op).
+        for start in [0usize, 1, 0, 1, 0] {
+            let mut k = start;
+            #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
             {
-                let d = *b - *a;
-                let correction = d * (0.5 - 0.5 * length / d.length().max(f32::EPSILON));
-                *a += correction;
-                *b -= correction;
+                use std::arch::aarch64::*;
+                // SAFETY: NEON enabled; `k + 7 < POINTS` guarantees all 4 disjoint bond endpoints exist.
+                unsafe {
+                    let half = vdupq_n_f32(0.5);
+                    let eps = vdupq_n_f32(f32::EPSILON);
+                    let xyz_mask = vld1q_u32([u32::MAX, u32::MAX, u32::MAX, 0].as_ptr());
+                    while k + 7 < POINTS {
+                        let ptr = points.as_mut_ptr();
+                        let a0 = vld1q_f32(ptr.add(k).cast());
+                        let b0 = vld1q_f32(ptr.add(k + 1).cast());
+                        let a1 = vld1q_f32(ptr.add(k + 2).cast());
+                        let b1 = vld1q_f32(ptr.add(k + 3).cast());
+                        let a2 = vld1q_f32(ptr.add(k + 4).cast());
+                        let b2 = vld1q_f32(ptr.add(k + 5).cast());
+                        let a3 = vld1q_f32(ptr.add(k + 6).cast());
+                        let b3 = vld1q_f32(ptr.add(k + 7).cast());
+                        let d0 = vreinterpretq_f32_u32(vandq_u32(
+                            vreinterpretq_u32_f32(vsubq_f32(b0, a0)),
+                            xyz_mask,
+                        ));
+                        let d1 = vreinterpretq_f32_u32(vandq_u32(
+                            vreinterpretq_u32_f32(vsubq_f32(b1, a1)),
+                            xyz_mask,
+                        ));
+                        let d2 = vreinterpretq_f32_u32(vandq_u32(
+                            vreinterpretq_u32_f32(vsubq_f32(b2, a2)),
+                            xyz_mask,
+                        ));
+                        let d3 = vreinterpretq_f32_u32(vandq_u32(
+                            vreinterpretq_u32_f32(vsubq_f32(b3, a3)),
+                            xyz_mask,
+                        ));
+                        let p01 = vpaddq_f32(vmulq_f32(d0, d0), vmulq_f32(d1, d1));
+                        let p23 = vpaddq_f32(vmulq_f32(d2, d2), vmulq_f32(d3, d3));
+                        let len = vmaxq_f32(vsqrtq_f32(vpaddq_f32(p01, p23)), eps);
+                        let rv = vld1q_f32(
+                            [
+                                *rest.get_unchecked(k),
+                                *rest.get_unchecked(k + 2),
+                                *rest.get_unchecked(k + 4),
+                                *rest.get_unchecked(k + 6),
+                            ]
+                            .as_ptr(),
+                        );
+                        let s = vsubq_f32(half, vdivq_f32(vmulq_f32(half, rv), len));
+                        let c0 = vmulq_laneq_f32::<0>(d0, s);
+                        let c1 = vmulq_laneq_f32::<1>(d1, s);
+                        let c2 = vmulq_laneq_f32::<2>(d2, s);
+                        let c3 = vmulq_laneq_f32::<3>(d3, s);
+                        vst1q_f32(ptr.add(k).cast(), vaddq_f32(a0, c0));
+                        vst1q_f32(ptr.add(k + 1).cast(), vsubq_f32(b0, c0));
+                        vst1q_f32(ptr.add(k + 2).cast(), vaddq_f32(a1, c1));
+                        vst1q_f32(ptr.add(k + 3).cast(), vsubq_f32(b1, c1));
+                        vst1q_f32(ptr.add(k + 4).cast(), vaddq_f32(a2, c2));
+                        vst1q_f32(ptr.add(k + 5).cast(), vsubq_f32(b2, c2));
+                        vst1q_f32(ptr.add(k + 6).cast(), vaddq_f32(a3, c3));
+                        vst1q_f32(ptr.add(k + 7).cast(), vsubq_f32(b3, c3));
+                        k += 8;
+                    }
+                }
+            }
+            while k + 1 < POINTS {
+                // SAFETY: `k + 1 < POINTS` and `k < POINTS - 1 == rest.len()`.
+                unsafe {
+                    let a = *points.get_unchecked(k);
+                    let b = *points.get_unchecked(k + 1);
+                    let length = *rest.get_unchecked(k);
+                    let d = b - a;
+                    let correction = d * (0.5 - 0.5 * length / d.length().max(f32::EPSILON));
+                    *points.get_unchecked_mut(k) = a + correction;
+                    *points.get_unchecked_mut(k + 1) = b - correction;
+                }
+                k += 2;
             }
         }
     }

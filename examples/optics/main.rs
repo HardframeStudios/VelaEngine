@@ -11,13 +11,9 @@ mod cosmos;
 pub mod feedback;
 mod horizon;
 mod hud;
-#[path = "../afterlight/orbit.rs"]
-mod orbit;
 #[path = "../afterlight/orbit_input.rs"]
 mod orbit_input;
 use hud::Input;
-#[path = "../atom_sim/readback.rs"]
-pub mod readback;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
 mod sky_shader;
@@ -186,11 +182,13 @@ impl Chamber {
         })
     }
     fn orbit(&mut self, angles: Vec3, zoom: f32) -> Result<()> {
-        orbit::apply(
+        vela::input::OrbitRig::apply(
             self.scene.transform_mut(self.camera)?,
             cosmos::PIVOT,
             angles,
             zoom,
+            2.4,
+            9.8,
         );
         Ok(())
     }
@@ -280,20 +278,7 @@ impl Chamber {
         pipe.post_delta_seconds = dt.as_secs_f32();
         pipe.render_with(queue, &mut self.scene, self.camera, target, |encoder| {
             if self.opts.hud {
-                let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                    label: Some("orrery telemetry"),
-                    color_attachments: &[Some(w::RenderPassColorAttachment {
-                        view: target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: w::Operations {
-                            load: w::LoadOp::Load,
-                            store: w::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                hud.draw_without_depth(device, queue, &mut pass);
+                hud.render_overlay(encoder, device, queue, target);
             }
         })?;
         if request.is_some()
@@ -408,7 +393,7 @@ fn main() -> Result<()> {
     let r = &demo.renderer;
     r.device.poll(w::PollType::wait_indefinitely())?;
     if let Some(path) = &demo.opts.output {
-        readback::save(&r.device, &r.queue, &target, path)?;
+        vela::devtools::readback::save_image(&r.device, &r.queue, &target, path)?;
     }
     Ok(())
 }

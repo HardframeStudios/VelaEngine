@@ -62,8 +62,12 @@ pub fn reduce<const FIRST: bool>(src: &[Vec4], width: usize, dst: &mut Vec<Vec4>
 
 #[inline]
 pub fn bilinear(level: &[Vec4], w: usize, h: usize, uv: Vec2) -> Vec4 {
-    let p = (uv * Vec2::new(w as f32, h as f32) - Vec2::splat(0.5)).max(Vec2::ZERO);
-    let (x, y) = (p.x as usize, p.y as usize);
+    if w == 0 || h == 0 || level.len() < w * h {
+        return Vec4::ZERO;
+    }
+    let max_p = Vec2::new((w - 1) as f32, (h - 1) as f32);
+    let p = (uv * Vec2::new(w as f32, h as f32) - Vec2::splat(0.5)).clamp(Vec2::ZERO, max_p);
+    let (x, y) = ((p.x as usize).min(w - 1), (p.y as usize).min(h - 1));
     let sample = |j: usize| {
         let row = &level[j * w..][..w];
         row[x].lerp(row[(x + 1).min(w - 1)], p.x - x as f32)

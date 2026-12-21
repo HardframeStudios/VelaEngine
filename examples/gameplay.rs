@@ -8,8 +8,6 @@
 pub mod feedback;
 #[path = "gameplay_sim/hud.rs"]
 pub mod hud;
-#[path = "atom_sim/readback.rs"]
-mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 #[path = "afterlight/window.rs"]
@@ -509,7 +507,12 @@ fn main() -> Result<()> {
         .poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);
     if let Some(path) = &demo.opts.output {
-        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+        vela::devtools::readback::save_image(
+            &demo.renderer.device,
+            &demo.renderer.queue,
+            &target,
+            path,
+        )?;
     }
     let game = demo.app.world.resources.get_mut::<Game>().context("game")?;
     if frames > 30 {

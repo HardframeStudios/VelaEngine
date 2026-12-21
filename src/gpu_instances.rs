@@ -663,3 +663,71 @@ pub async fn request_device(
 ) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
     adapter.request_device(&device_descriptor(adapter)).await
 }
+
+/// Sorted, coalescing range free-list `[start, len]` for sub-allocating pool slots without repacks.
+#[derive(Default, Clone, Debug)]
+pub struct RangeFreeList {
+    pub ranges: Vec<[u64; 2]>,
+}
+
+impl RangeFreeList {
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+    }
+
+    /// Allocate `len` elements via first-fit, returning the start offset.
+    pub fn alloc(&mut self, len: u64) -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        for i in 0..self.ranges.len() {
+            let [start, avail] = self.ranges[i];
+            if avail >= len {
+                if avail == len {
+                    self.ranges.remove(i);
+                } else {
+                    self.ranges[i] = [start + len, avail - len];
+                }
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    /// Return `[start, start + len)` and coalesce adjacent free intervals.
+    pub fn free(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let pos = self.ranges.partition_point(|r| r[0] < start);
+        self.ranges.insert(pos, [start, len]);
+        if pos + 1 < self.ranges.len() {
+            let [a_s, a_l] = self.ranges[pos];
+            let [b_s, b_l] = self.ranges[pos + 1];
+            if a_s + a_l == b_s {
+                self.ranges[pos] = [a_s, a_l + b_l];
+                self.ranges.remove(pos + 1);
+            }
+        }
+        if pos > 0 {
+            let [p_s, p_l] = self.ranges[pos - 1];
+            let [c_s, c_l] = self.ranges[pos];
+            if p_s + p_l == c_s {
+                self.ranges[pos - 1] = [p_s, p_l + c_l];
+                self.ranges.remove(pos);
+            }
+        }
+    }
+
+    /// Reclaim trailing free interval directly into the bump cursor `cursor`.
+    pub fn trim_tail(&mut self, cursor: &mut u64) {
+        while let Some(&[start, len]) = self.ranges.last() {
+            if start + len == *cursor {
+                *cursor = start;
+                self.ranges.pop();
+            } else {
+                break;
+            }
+        }
+    }
+}

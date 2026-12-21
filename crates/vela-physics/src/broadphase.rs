@@ -190,6 +190,47 @@ impl SpatialWorld {
         nodes[index] = node;
         (index, b)
     }
+    /// Fast early-exit check: returns true iff any accepted collider AABB overlaps `b`.
+    pub fn overlaps_aabb(&self, b: Aabb, filter: Filter) -> bool {
+        for c in &self.dynamic {
+            if filter.accepts(c) && b.overlaps(c.shape.bounds()) {
+                return true;
+            }
+        }
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let min = (b.center - b.half).map(f32::next_up);
+        let max = (b.center + b.half).map(f32::next_down);
+        const DEPTH: usize = usize::BITS.div_ceil(2) as usize;
+        let mut stack = [std::mem::MaybeUninit::<usize>::uninit(); 1 + 3 * DEPTH];
+        let mut len = 1;
+        stack[0].write(0);
+        while len != 0 {
+            len -= 1;
+            // SAFETY: every slot below `len` was written when it was pushed.
+            let node = &self.nodes[unsafe { stack[len].assume_init() }];
+            let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
+            if node.leaf {
+                while hits != 0 {
+                    let lane = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    let c = &self.colliders[node.links[lane]];
+                    if filter.accepts(c) {
+                        return true;
+                    }
+                }
+            } else {
+                for (lane, &link) in node.links[..node.count].iter().enumerate().rev() {
+                    if hits & (1 << lane) != 0 {
+                        stack[len].write(link);
+                        len += 1;
+                    }
+                }
+            }
+        }
+        false
+    }
     pub fn query(&self, b: Aabb, filter: Filter, mut visit: impl FnMut(&Collider)) {
         if !self.nodes.is_empty() {
             // Plain overlaps use the original closed intervals. Shift both

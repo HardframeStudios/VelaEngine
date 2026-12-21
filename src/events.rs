@@ -176,7 +176,7 @@ impl Sensor {
         });
         if self.inside.len() < triggers.ids.len() {
             for (&target, &trigger) in triggers.ids.iter().zip(&triggers.values) {
-                if inside(target, trigger) && !self.inside.contains(&target) {
+                if !self.inside.contains(&target) && inside(target, trigger) {
                     self.inside.push(target);
                     events.send(GameplayEvent::Enter { actor, target });
                 }

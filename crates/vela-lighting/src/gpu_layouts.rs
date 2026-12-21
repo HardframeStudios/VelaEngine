@@ -8,10 +8,11 @@ use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::VIS_FORMAT;
-use crate::volumetric_layouts::{GpuFogVolume, tex2d_entry, tex3d_entry, uniform_entry};
+use crate::volumetric_layouts::GpuFogVolume;
 use crate::{CameraSliceInput, LightingSettings, SunLight};
 use glam::Vec3;
 use std::ops::Range;
+pub use vela_shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module};
 use wgpu as w;
 pub const FORWARD_LIT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/forward_lit.wgsl"));
 #[cfg(feature = "csm")]
@@ -398,38 +399,11 @@ pub fn storage_buffer(device: &w::Device, label: &str, size: u64) -> w::Buffer {
     })
 }
 
-/// High-performance pipeline compilation options disabling redundant workgroup zero-initialization.
-pub const FAST_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
-    w::PipelineCompilationOptions {
-        constants: &[],
-        zero_initialize_workgroup_memory: false,
-    };
-
 pub fn shader_module(device: &w::Device, label: &str, source: &str) -> w::ShaderModule {
     device.create_shader_module(w::ShaderModuleDescriptor {
         label: Some(label),
         source: w::ShaderSource::Wgsl(source.into()),
     })
-}
-
-/// # Safety
-/// The caller must guarantee `source` was validated at build time against its contract, all
-/// storage/texture indices are explicitly bounds-checked, and all loops terminate.
-pub unsafe fn create_trusted_shader_module(
-    device: &w::Device,
-    label: Option<&str>,
-    source: &str,
-) -> w::ShaderModule {
-    // SAFETY: Caller upholds all `wgpu::ShaderRuntimeChecks::unchecked()` invariants above.
-    unsafe {
-        device.create_shader_module_trusted(
-            w::ShaderModuleDescriptor {
-                label,
-                source: w::ShaderSource::Wgsl(source.into()),
-            },
-            w::ShaderRuntimeChecks::unchecked(),
-        )
-    }
 }
 
 pub fn mesh_vertex_buffers() -> [Option<w::VertexBufferLayout<'static>>; 2] {
@@ -465,96 +439,12 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
 }
 
 pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let frag = w::ShaderStages::FRAGMENT;
-    let depth_array = |binding| w::BindGroupLayoutEntry {
-        binding,
-        visibility: frag,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Depth,
-            view_dimension: w::TextureViewDimension::D2Array,
-            multisampled: false,
-        },
-        count: None,
-    };
-    let blocker_array = |binding| w::BindGroupLayoutEntry {
-        binding,
-        visibility: frag,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Float { filterable: false },
-            view_dimension: w::TextureViewDimension::D2Array,
-            multisampled: false,
-        },
-        count: None,
-    };
-    let ro_storage = |binding| w::BindGroupLayoutEntry {
-        binding,
-        visibility: frag,
-        ty: w::BindingType::Buffer {
-            ty: w::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let sampler_entry = |binding, ty| w::BindGroupLayoutEntry {
-        binding,
-        visibility: frag,
-        ty: w::BindingType::Sampler(ty),
-        count: None,
-    };
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting lit bgl"),
-        entries: &[
-            uniform_entry(0, w::ShaderStages::VERTEX_FRAGMENT),
-            depth_array(1),
-            sampler_entry(2, w::SamplerBindingType::Comparison),
-            tex2d_entry(3, frag, true),
-            tex2d_entry(4, frag, true),
-            sampler_entry(5, w::SamplerBindingType::Filtering),
-            ro_storage(6),
-            ro_storage(7),
-            ro_storage(8),
-            depth_array(9),
-            uniform_entry(10, frag),
-            ro_storage(11),
-            ro_storage(12),
-            tex3d_entry(13, frag, true),
-            tex2d_entry(14, frag, true),
-            tex2d_entry(15, frag, false),
-            blocker_array(16),
-            blocker_array(17),
-            #[cfg(feature = "ibl")]
-            w::BindGroupLayoutEntry {
-                binding: 18,
-                visibility: frag,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Float { filterable: true },
-                    view_dimension: w::TextureViewDimension::Cube,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            #[cfg(feature = "ibl")]
-            uniform_entry(19, frag),
-            #[cfg(feature = "local-shadows")]
-            depth_array(20),
-            #[cfg(feature = "local-shadows")]
-            uniform_entry(21, frag),
-            #[cfg(feature = "spot-cookies")]
-            w::BindGroupLayoutEntry {
-                binding: 22,
-                visibility: frag,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Float { filterable: true },
-                    view_dimension: w::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
+    crate::contracts::forward_lit_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting lit bgl"),
+    )
 }
-
 pub fn create_lit_pipeline(
     device: &w::Device,
     layout: &w::PipelineLayout,
@@ -691,42 +581,12 @@ pub fn create_prepass_pipeline(
 
 #[cfg(feature = "hdr")]
 pub fn create_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let tex = |binding| w::BindGroupLayoutEntry {
-        binding,
-        visibility: w::ShaderStages::FRAGMENT,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Float { filterable: true },
-            view_dimension: w::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting resolve bgl"),
-        entries: &[
-            w::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            tex(1),
-            tex(2),
-            tex(3),
-            w::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    })
+    crate::contracts::tonemap_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting resolve bgl"),
+    )
 }
-
 #[cfg(feature = "hdr")]
 pub fn build_resolve_bg(
     device: &w::Device,
@@ -797,7 +657,7 @@ pub fn create_resolve_pipeline(
 
 #[cfg(any(feature = "gtao", feature = "contact-shadows"))]
 pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroupLayout {
-    let mut entries = vec![
+    let entries = [
         w::BindGroupLayoutEntry {
             binding: 0,
             visibility: w::ShaderStages::COMPUTE,
@@ -838,9 +698,7 @@ pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroup
             },
             count: None,
         },
-    ];
-    if with_raw_input {
-        entries.push(w::BindGroupLayoutEntry {
+        w::BindGroupLayoutEntry {
             binding: 4,
             visibility: w::ShaderStages::COMPUTE,
             ty: w::BindingType::Texture {
@@ -849,11 +707,12 @@ pub fn create_gtao_bgl(device: &w::Device, with_raw_input: bool) -> w::BindGroup
                 multisampled: false,
             },
             count: None,
-        });
-    }
+        },
+    ];
+    let len = if with_raw_input { 5 } else { 4 };
     device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela-lighting screen compute bgl"),
-        entries: &entries,
+        entries: &entries[..len],
     })
 }
 
@@ -867,7 +726,7 @@ pub fn build_ao_bg(
     out_view: &w::TextureView,
     raw_in: Option<&w::TextureView>,
 ) -> w::BindGroup {
-    let mut entries = vec![
+    let entries = [
         w::BindGroupEntry {
             binding: 0,
             resource: uniform.as_entire_binding(),
@@ -884,53 +743,26 @@ pub fn build_ao_bg(
             binding: 3,
             resource: w::BindingResource::TextureView(out_view),
         },
-    ];
-    if let Some(raw) = raw_in {
-        entries.push(w::BindGroupEntry {
+        w::BindGroupEntry {
             binding: 4,
-            resource: w::BindingResource::TextureView(raw),
-        });
-    }
+            resource: w::BindingResource::TextureView(raw_in.unwrap_or(out_view)),
+        },
+    ];
+    let len = if raw_in.is_some() { 5 } else { 4 };
     device.create_bind_group(&w::BindGroupDescriptor {
         label: Some("vela-lighting screen compute bg"),
         layout,
-        entries: &entries,
+        entries: &entries[..len],
     })
 }
-
 #[cfg(feature = "clustered-lights")]
 pub fn create_grid_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let storage = |binding, read_only| w::BindGroupLayoutEntry {
-        binding,
-        visibility: w::ShaderStages::COMPUTE,
-        ty: w::BindingType::Buffer {
-            ty: w::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting light grid bgl"),
-        entries: &[
-            w::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: w::ShaderStages::COMPUTE,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            storage(1, true),
-            storage(2, false),
-            storage(3, false),
-            storage(4, false),
-        ],
-    })
+    crate::contracts::light_grid_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting light grid bgl"),
+    )
 }
-
 #[cfg(feature = "clustered-lights")]
 pub fn build_grid_bg(
     device: &w::Device,

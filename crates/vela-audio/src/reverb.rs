@@ -158,16 +158,52 @@ impl Reverb {
     /// Normalized eight-point Hadamard butterfly: redistribute feedback
     /// without amplifying it. Only the two damping coefficients remove energy.
     #[inline]
-    pub fn scatter(mut x: [f32; 8]) -> [f32; 8] {
-        for width in [4, 2, 1] {
-            for pair in x.chunks_exact_mut(2 * width) {
-                let (a, b) = pair.split_at_mut(width);
-                for (a, b) in a.iter_mut().zip(b) {
-                    (*a, *b) = (*a + *b, *a - *b);
-                }
+    pub fn scatter(x: [f32; 8]) -> [f32; 8] {
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON enabled; `x` has exact length 8 floats.
+            unsafe {
+                let a = vld1q_f32(x.as_ptr());
+                let b = vld1q_f32(x.as_ptr().add(4));
+                // Stage 1 (width = 4)
+                let s0 = vaddq_f32(a, b);
+                let s1 = vsubq_f32(a, b);
+                // Stage 2 (width = 2): swap low/high pairs via vextq_f32::<2>
+                let p0_lo = vcombine_f32(vget_low_f32(s0), vget_low_f32(s1));
+                let p0_hi = vcombine_f32(vget_high_f32(s0), vget_high_f32(s1));
+                let t_sum = vaddq_f32(p0_lo, p0_hi);
+                let t_dif = vsubq_f32(p0_lo, p0_hi);
+                // Reassemble: [s0_0+s0_2, s0_1+s0_3, s0_0-s0_2, s0_1-s0_3] & [s1_...]
+                let u0 = vcombine_f32(vget_low_f32(t_sum), vget_low_f32(t_dif));
+                let u1 = vcombine_f32(vget_high_f32(t_sum), vget_high_f32(t_dif));
+                // Stage 3 (width = 1): deinterleave even/odd lanes
+                let ev = vuzp1q_f32(u0, u1);
+                let od = vuzp2q_f32(u0, u1);
+                let scale = vdupq_n_f32(0.5 * std::f32::consts::FRAC_1_SQRT_2);
+                let r_sum = vmulq_f32(vaddq_f32(ev, od), scale);
+                let r_dif = vmulq_f32(vsubq_f32(ev, od), scale);
+                let out0 = vzip1q_f32(r_sum, r_dif);
+                let out1 = vzip2q_f32(r_sum, r_dif);
+                let mut out = [0.0f32; 8];
+                vst1q_f32(out.as_mut_ptr(), out0);
+                vst1q_f32(out.as_mut_ptr().add(4), out1);
+                out
             }
         }
-        x.map(|v| v * (0.5 * std::f32::consts::FRAC_1_SQRT_2))
+        #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let mut x = x;
+            for width in [4, 2, 1] {
+                for pair in x.chunks_exact_mut(2 * width) {
+                    let (a, b) = pair.split_at_mut(width);
+                    for (a, b) in a.iter_mut().zip(b) {
+                        (*a, *b) = (*a + *b, *a - *b);
+                    }
+                }
+            }
+            x.map(|v| v * (0.5 * std::f32::consts::FRAC_1_SQRT_2))
+        }
     }
 
     /// Render only the return for one stereo frame. The input can be an

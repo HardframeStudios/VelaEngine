@@ -57,9 +57,13 @@ impl LiquidPass {
                 write_mask: w::ColorWrites::RED,
             })
         };
-        let splat = Stream::with_targets(
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("liquid"),
+            source: w::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let splat = Stream::with_module(
             device,
-            SHADER,
+            &module,
             48,
             u64::from(capacity) * 64,
             &[
@@ -68,10 +72,6 @@ impl LiquidPass {
             ],
             false,
         )?;
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("liquid"),
-            source: w::ShaderSource::Wgsl(SHADER.into()),
-        });
         let composite = device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("liquid composite"),
             layout: None,
@@ -268,7 +268,7 @@ impl LiquidPass {
                 * (self.shutter * (1. - density) / support))
                 .clamp_length_max(5.);
             let shape = Mat3A::IDENTITY + covariance * 12. + Moments::outer(travel) * (5. / 12.);
-            let shape = shape * (support * support / shape.determinant().cbrt());
+            let shape = shape * (support * support / shape.determinant().max(1e-6).cbrt());
             let inverse = shape.inverse();
             let center =
                 camera.transform_point3a(p.position.into()) + mean * (0.55 * liquid.spacing);

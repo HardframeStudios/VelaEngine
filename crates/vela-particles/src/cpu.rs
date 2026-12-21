@@ -169,6 +169,34 @@ impl Pool {
         };
         let shift = acceleration * lift;
         let impulse = acceleration * travel;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON enabled; `Vec3` is 3 contiguous f32s; we read/write only `[x, y, z]`
+            // via lane-masked / 3-float load+store without touching adjacent struct fields.
+            unsafe {
+                let vtravel = vdupq_n_f32(travel);
+                let vdecay = vdupq_n_f32(decay);
+                let vshift = vld1q_f32([shift.x, shift.y, shift.z, 0.].as_ptr());
+                let vimp = vld1q_f32([impulse.x, impulse.y, impulse.z, 0.].as_ptr());
+                for p in &mut self.live {
+                    let pa = [p.position.x, p.position.y, p.position.z, p.age];
+                    let va = [p.velocity.x, p.velocity.y, p.velocity.z, 0.];
+                    let pv = vld1q_f32(pa.as_ptr());
+                    let vv = vld1q_f32(va.as_ptr());
+                    let new_p = vaddq_f32(vfmaq_f32(pv, vv, vtravel), vshift);
+                    let new_v = vfmaq_f32(vimp, vv, vdecay);
+                    let mut out_p = [0f32; 4];
+                    let mut out_v = [0f32; 4];
+                    vst1q_f32(out_p.as_mut_ptr(), new_p);
+                    vst1q_f32(out_v.as_mut_ptr(), new_v);
+                    p.position = Vec3::new(out_p[0], out_p[1], out_p[2]);
+                    p.velocity = Vec3::new(out_v[0], out_v[1], out_v[2]);
+                    p.age = out_p[3] + dt;
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for p in &mut self.live {
             p.position += p.velocity * travel + shift;
             p.velocity = p.velocity * decay + impulse;

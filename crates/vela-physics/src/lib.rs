@@ -11,6 +11,10 @@ pub use broadphase::*;
 pub mod sphere_grid;
 #[cfg(feature = "spatial")]
 pub use sphere_grid::SphereGrid;
+#[cfg(feature = "spatial")]
+pub mod spatial_hash;
+#[cfg(feature = "spatial")]
+pub use spatial_hash::SpatialHash3D;
 #[cfg(feature = "crawlers")]
 pub mod crawlers;
 #[cfg(feature = "spatial")]

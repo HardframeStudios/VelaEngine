@@ -211,7 +211,7 @@ impl Rows<'_> {
             double_sided[i] = u8::from(mesh.double_sided);
             kind[i] = kinds.intern(mesh);
             lod_scale[i] = stretch(world.matrix3);
-            any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
+            any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
             any_lod |= mesh.has_lod();
         }
         (any_clustered, any_lod)
@@ -455,7 +455,7 @@ impl InstanceTable {
                     .unwrap_or(Affine3A::IDENTITY);
                 let ds = u8::from(im.mesh.double_sided);
                 let kind = self.kinds.intern(&im.mesh);
-                any_clustered |= im.mesh.use_clusters && im.mesh.geometry.clusters().is_some();
+                any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
                 any_lod |= im.mesh.has_lod();
                 for (inst_idx, &local) in im.transforms.iter().enumerate() {
                     let world = parent_world * local;
@@ -512,6 +512,8 @@ impl InstanceTable {
         self.lod_scale.resize(rows, 1.);
         if rows == 0 {
             self.kinds.clear();
+        } else {
+            self.kinds.ensure_blank();
         }
         self.seen_words.resize(rows.div_ceil(64), 0);
     }
@@ -560,7 +562,7 @@ impl InstanceTable {
         self.instances[row] = packed;
         self.double_sided[row] = u8::from(mesh.double_sided);
         self.lod_scale[row] = stretch(world.matrix3);
-        self.any_clustered |= mesh.use_clusters && mesh.geometry.clusters().is_some();
+        self.any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
         self.any_lod |= mesh.has_lod();
         self.dirty.push(row as u32);
         true

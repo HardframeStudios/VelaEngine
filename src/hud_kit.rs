@@ -306,4 +306,125 @@ pub mod chrome {
     pub fn divider<M>(width: f32, px: f32) -> Element<'static, M> {
         fill(width, px, SHADOW)
     }
+
+    /// Two-column `LABEL  VALUE` readout row.
+    pub fn line<'a, M>(
+        caption: &'a str,
+        reading: &'a str,
+        scale: f32,
+        color: Color,
+    ) -> [Element<'a, M>; 2] {
+        [
+            label(caption, scale),
+            text(reading).scale(scale).color(color),
+        ]
+    }
+
+    /// Append `label` in ASCII uppercase into `out` without allocating.
+    pub fn fmt_upper(out: &mut String, label: &str) {
+        out.extend(label.chars().map(|c| c.to_ascii_uppercase()));
+    }
+
+    /// Format a compact human count (`950`, `24.3K`, `4.61M`) into `out`.
+    pub fn fmt_count(out: &mut String, n: u64) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        match n {
+            0..1_000 => write!(out, "{n}"),
+            1_000..1_000_000 => write!(out, "{:.1}K", n as f64 / 1e3),
+            _ => write!(out, "{:.2}M", n as f64 / 1e6),
+        }
+    }
+
+    /// Format an optional millisecond timing (`{:5.2}`) or `"   --"` into `out`.
+    pub fn fmt_millis(out: &mut String, ms: Option<f64>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        match ms {
+            Some(ms) => write!(out, "{ms:5.2}"),
+            None => out.write_str("   --"),
+        }
+    }
+}
+
+/// Physical-pixel MFD layout metrics derived from viewport dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct MfdLayout {
+    pub screen: Point,
+    /// Integer text scale; keeps the 8×8 bitmap font crisp on HiDPI targets.
+    pub k: f32,
+    pub px: f32,
+    pub margin: f32,
+    pub pad: f32,
+    pub gap: f32,
+}
+impl MfdLayout {
+    #[inline]
+    pub fn for_height(height: u32) -> Self {
+        let k = (height as f32 / 540.).clamp(1., 3.).round();
+        Self {
+            screen: [0., height as f32],
+            k,
+            px: k.max(1.),
+            margin: 12. * k,
+            pad: 8. * k,
+            gap: 4. * k,
+        }
+    }
+
+    /// Integer HiDPI layout metrics (`k = 2` at >= 2200x1200, else `1`; `margin = 14 * k`).
+    #[inline]
+    pub fn for_viewport(width: u32, height: u32) -> Self {
+        let k = if width >= 2200 && height >= 1200 {
+            2.
+        } else {
+            1.
+        };
+        Self {
+            screen: [width as f32, height as f32],
+            k,
+            px: k,
+            margin: 14. * k,
+            pad: 8. * k,
+            gap: 4. * k,
+        }
+    }
+}
+
+/// Reusable pointer/keyboard state for interactive HUD docks (clears cleanly when hidden).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DockPointer {
+    pub cursor: Option<Point>,
+    pub down: bool,
+    pub pressed: bool,
+    pub released: bool,
+    pub rect: Option<Rect>,
+}
+
+impl DockPointer {
+    /// Reset transient hover/press state (call whenever the dock is hidden or loses focus).
+    pub fn reset(&mut self) {
+        self.cursor = None;
+        self.down = false;
+        self.pressed = false;
+        self.released = false;
+    }
+
+    /// True if `point` lies inside the last rendered dock rectangle.
+    #[inline]
+    pub fn hits(&self, [px, py]: Point) -> bool {
+        self.rect
+            .is_some_and(|[x, y, w, h]| px >= x && px <= x + w && py >= y && py <= y + h)
+    }
+
+    /// Consume one frame's [`crate::ui::UiInput`] from pointer state, resetting edge flags.
+    pub fn take_input(&mut self) -> crate::ui::UiInput<'_> {
+        let input = crate::ui::UiInput {
+            pointer: self.cursor,
+            pressed: self.pressed,
+            released: self.released,
+            ..Default::default()
+        };
+        self.pressed = false;
+        self.released = false;
+        input
+    }
 }

@@ -13,7 +13,7 @@ pub use dag::*;
 
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::HDR_FORMAT;
-use crate::{OcclusionStats, gpu_layouts::FORWARD_LIT_SHADER, gpu_pyramid::DepthPyramid};
+use crate::{OcclusionStats, gpu_pyramid::DepthPyramid};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use wgpu as w;
 
@@ -104,19 +104,11 @@ impl GpuClusterCuller {
                 },
             ],
         });
-        let compact_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-            label: Some("vela-lighting cluster compact bgl"),
-            entries: &[
-                compute_uniform(0),
-                ro_storage(1, cs),
-                ro_storage(2, cs),
-                ro_storage(3, cs),
-                ro_storage(4, cs),
-                ro_storage(5, cs),
-                rw_storage(6),
-                rw_storage(7),
-            ],
-        });
+        let compact_bgl = crate::contracts::cluster_compact_contract().create_bind_group_layout(
+            device,
+            0,
+            Some("vela-lighting cluster compact bgl"),
+        );
         let inst_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela-lighting inst cull bgl"),
             entries: &[
@@ -199,14 +191,6 @@ impl GpuClusterCuller {
             immediate_size: 0,
         });
 
-        // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::forward_lit_contract().
-        let lit_mod = unsafe {
-            crate::gpu_layouts::create_trusted_shader_module(
-                device,
-                Some("vela-lighting forward_lit"),
-                FORWARD_LIT_SHADER,
-            )
-        };
         let lit_v_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("vela-lighting lit virtual pl"),
             bind_group_layouts: &[Some(pl.lit_bgl), Some(pl.instances_bgl), Some(&virtual_bgl)],
@@ -215,7 +199,7 @@ impl GpuClusterCuller {
         // The two forward pipelines compile the whole lighting model: build them on
         // their own threads while the culling pipelines are made here.
         let lit_job = |format, depth_write, depth_compare| {
-            let (device, layout, module) = (device.clone(), lit_v_pl.clone(), lit_mod.clone());
+            let (device, layout, module) = (device.clone(), lit_v_pl.clone(), pl.lit_mod.clone());
             vela_shader::Background::spawn(move || {
                 create_lit_pipeline_virtual(
                     &device,
@@ -232,14 +216,6 @@ impl GpuClusterCuller {
         let lit_hdr_virtual = lit_job(HDR_FORMAT, false, w::CompareFunction::GreaterEqual);
         #[cfg(feature = "hdr")]
         let prepass_virtual = {
-            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::prepass_contract().
-            let pre_mod = unsafe {
-                crate::gpu_layouts::create_trusted_shader_module(
-                    device,
-                    Some("vela-lighting prepass"),
-                    crate::gpu_layouts::PREPASS_SHADER,
-                )
-            };
             let pre_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting prepass virtual pl"),
                 bind_group_layouts: &[
@@ -249,18 +225,10 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            create_prepass_pipeline_virtual(device, &pre_pl, &pre_mod)
+            create_prepass_pipeline_virtual(device, &pre_pl, pl.prepass_mod)
         };
         #[cfg(feature = "csm")]
         let shadow_virtual = {
-            // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::shadow_depth_contract().
-            let shd_mod = unsafe {
-                crate::gpu_layouts::create_trusted_shader_module(
-                    device,
-                    Some("vela-lighting shadow_depth"),
-                    crate::gpu_layouts::SHADOW_DEPTH_SHADER,
-                )
-            };
             let shd_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting shadow virtual pl"),
                 bind_group_layouts: &[
@@ -270,7 +238,7 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            create_shadow_pipeline_virtual(device, &shd_pl, &shd_mod)
+            create_shadow_pipeline_virtual(device, &shd_pl, pl.shadow_mod)
         };
 
         let fallback_tex = device.create_texture(&w::TextureDescriptor {

@@ -422,3 +422,135 @@ pub mod gamepad {
         }
     }
 }
+
+/// Axis-free trackball/arcball orbit camera helper (no world-up pole).
+pub struct OrbitRig;
+impl OrbitRig {
+    /// Convert screen-space pixel drag to local Euler rotation angles.
+    /// One viewport height equals a half-turn (`PI` radians).
+    #[inline]
+    pub fn drag(delta: glam::Vec2, height: u32, roll: bool) -> glam::Vec3 {
+        let d = delta * (std::f32::consts::PI / height.max(1) as f32);
+        if roll {
+            glam::Vec3::Z * d.x
+        } else {
+            glam::Vec3::new(-d.y, -d.x, 0.)
+        }
+    }
+
+    /// Rotate `camera` and its offset together around `pivot`, clamping radius to `[min_dist, max_dist]`.
+    #[inline]
+    pub fn apply(
+        camera: &mut crate::scene::Transform,
+        pivot: glam::Vec3,
+        angles: glam::Vec3,
+        zoom: f32,
+        min_dist: f32,
+        max_dist: f32,
+    ) {
+        let offset = camera.position - pivot;
+        let distance = (offset.length() * zoom.exp()).clamp(min_dist, max_dist);
+        let rotation = glam::Quat::from_scaled_axis(camera.rotation * angles);
+        camera.position = pivot + (rotation * offset).normalize_or_zero() * distance;
+        camera.rotation = (rotation * camera.rotation).normalize();
+    }
+}
+
+/// Reusable mouse-orbit + wheel-zoom + keyboard router for desktop previews.
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+#[derive(Default)]
+pub struct OrbitInput {
+    pub cursor: Option<glam::Vec2>,
+    pub drag: Option<winit::event::MouseButton>,
+}
+
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+#[derive(Clone, Copy, Debug)]
+pub enum OrbitEvent {
+    Orbit { angles: glam::Vec3, zoom: f32 },
+    Key(winit::keyboard::KeyCode),
+    Exit,
+}
+
+#[cfg(all(
+    feature = "desktop",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+impl OrbitInput {
+    /// Consume a `winit::event::WindowEvent` and emit at most one high-level [`OrbitEvent`].
+    pub fn handle(&mut self, event: &winit::event::WindowEvent, height: u32) -> Option<OrbitEvent> {
+        use winit::{
+            event::{MouseButton, MouseScrollDelta, WindowEvent},
+            keyboard::{KeyCode, PhysicalKey},
+        };
+        match event {
+            WindowEvent::MouseInput {
+                state,
+                button: button @ (MouseButton::Left | MouseButton::Right),
+                ..
+            } => {
+                if state.is_pressed() {
+                    self.drag = Some(*button);
+                } else if self.drag == Some(*button) {
+                    self.drag = None;
+                }
+                None
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = glam::Vec2::new(position.x as f32, position.y as f32);
+                if let (Some(last), Some(button)) = (self.cursor.replace(pos), self.drag) {
+                    let angles = OrbitRig::drag(pos - last, height, button == MouseButton::Right);
+                    return Some(OrbitEvent::Orbit { angles, zoom: 0. });
+                }
+                None
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                self.cursor = None;
+                self.drag = None;
+                None
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 0.1,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.002,
+                };
+                Some(OrbitEvent::Orbit {
+                    angles: glam::Vec3::ZERO,
+                    zoom: -amount,
+                })
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state.is_pressed() => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if code == KeyCode::Escape {
+                        return Some(OrbitEvent::Exit);
+                    }
+                    if !event.repeat
+                        || matches!(
+                            code,
+                            KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::Equal
+                                | KeyCode::Minus
+                        )
+                    {
+                        return Some(OrbitEvent::Key(code));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}

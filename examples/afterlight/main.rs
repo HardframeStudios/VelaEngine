@@ -11,11 +11,8 @@
 #[path = "../shared/feedback.rs"]
 pub mod feedback;
 mod hud;
-mod orbit;
 mod orbit_input;
 use hud::Input;
-#[path = "../atom_sim/readback.rs"]
-pub mod readback;
 mod renderer;
 mod window;
 
@@ -240,7 +237,14 @@ impl Chamber {
                 .into_iter()
                 .zip(angles.to_array())
             {
-                orbit::apply(pose, vertex, axis * (angle % 360.).to_radians(), 0.);
+                vela::input::OrbitRig::apply(
+                    pose,
+                    vertex,
+                    axis * (angle % 360.).to_radians(),
+                    0.,
+                    2.4,
+                    9.8,
+                );
             }
         } else {
             Self::flyby(pose, opts.start);
@@ -293,7 +297,14 @@ impl Chamber {
 
     fn orbit(&mut self, angles: Vec3, zoom: f32) -> Result<()> {
         let pivot = self.scene.transform(self.collision)?.position;
-        orbit::apply(self.scene.transform_mut(self.camera)?, pivot, angles, zoom);
+        vela::input::OrbitRig::apply(
+            self.scene.transform_mut(self.camera)?,
+            pivot,
+            angles,
+            zoom,
+            2.4,
+            9.8,
+        );
         self.guided = false;
         Ok(())
     }
@@ -494,7 +505,7 @@ fn main() -> Result<()> {
         demo.opts.field
     );
     if let Some(path) = &demo.opts.output {
-        readback::save(&r.device, &r.queue, &target, path)?;
+        vela::devtools::readback::save_image(&r.device, &r.queue, &target, path)?;
     }
     Ok(())
 }

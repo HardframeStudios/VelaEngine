@@ -1,12 +1,17 @@
 //! Opt-in owner-thread debugger. No listener is started by enabling a feature.
 //! See `examples/atom_sim/devtools.rs` for a host with HTTP and MCP support.
 pub mod capture;
-#[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod readback;
 pub use capture::*;
+#[cfg(all(
+    feature = "softbuffer",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub use softbuffer;
 pub use vela_devtools::*;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-pub use {softbuffer, winit};
+pub use winit;
 
 use crate::{prelude::*, runtime::FrameStats};
 use std::time::{Duration, Instant};
@@ -25,7 +30,11 @@ pub struct Inspector {
     pub paused: bool,
     pub previous: Option<Instant>,
     pub pick_serial: u64,
+    pub profile_capacity: usize,
 }
+/// Pending DevTools command reply channel plus optional custom JSON payload.
+pub type PendingReply = (std::sync::mpsc::SyncSender<Reply>, Option<Value>);
+
 impl Inspector {
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -38,6 +47,7 @@ impl Inspector {
             paused: false,
             previous: None,
             pick_serial: 0,
+            profile_capacity: 0,
         }
     }
     pub fn hub(&self) -> Hub {
@@ -156,7 +166,7 @@ impl Inspector {
         let published = advance || edited || self.recorder.sequence == 0;
         if published {
             let stats = if advance {
-                app.profile = Some(Vec::new());
+                app.profile = Some(Vec::with_capacity(self.profile_capacity));
                 app.step(dt)
             } else {
                 FrameStats {
@@ -166,7 +176,9 @@ impl Inspector {
             };
             let step_ms = ms(start.elapsed());
             let systems = if advance {
-                app.profile.take().unwrap_or_default()
+                let s = app.profile.take().unwrap_or_default();
+                self.profile_capacity = self.profile_capacity.max(s.len());
+                s
             } else {
                 Vec::new()
             };
@@ -295,4 +307,233 @@ pub fn edit(scene: &mut Scene, patch: &Edit) -> Result<Object, String> {
         }
     }
     Ok(id)
+}
+
+impl Inspector {
+    /// Create an [`Inspector`] that starts an HTTP/MCP listener on `port` only when `!headless`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_mode(
+        capacity: usize,
+        port: u16,
+        headless: bool,
+    ) -> std::io::Result<(Self, Option<web::Server>)> {
+        let inspector = Self::new(capacity);
+        let server = if headless {
+            None
+        } else {
+            Some(web::listen(inspector.hub(), port)?)
+        };
+        Ok((inspector, server))
+    }
+
+    /// Process at most one queued DevTools command (`Control` or `Custom`) for non-`App` hosts,
+    /// returning `(should_advance, pending_reply)` and automatically updating `self.paused`.
+    pub fn poll_custom(
+        &mut self,
+        mut on_command: impl FnMut(&str, Value) -> Reply,
+    ) -> (bool, Option<PendingReply>) {
+        let mut advance = !self.paused;
+        let mut pending = None;
+        if let Some(request) = self.recorder.pending() {
+            match request.command {
+                Command::Control(action) => {
+                    self.paused = !matches!(action, Action::Resume);
+                    advance = !matches!(action, Action::Pause);
+                    self.recorder.set_paused(self.paused);
+                    pending = Some((request.reply, None));
+                }
+                Command::Custom { name, args } => match on_command(&name, args) {
+                    Ok(payload) => {
+                        pending = Some((request.reply, Some(payload)));
+                    }
+                    Err(e) => {
+                        let _ = request.reply.send(Err(e));
+                    }
+                },
+                Command::Edit(_) => {
+                    let _ = request
+                        .reply
+                        .send(Err(Error::msg("scene edit unsupported by this host")));
+                }
+            }
+        }
+        (advance, pending)
+    }
+
+    /// Finish a [`Self::poll_custom`] tick: publish `frame` if a reply is pending or
+    /// the throttled audience wants an update, and acknowledge the pending command.
+    pub fn finish_custom(
+        &mut self,
+        pending: Option<PendingReply>,
+        build_frame: impl FnOnce() -> Frame,
+    ) -> bool {
+        let wants =
+            pending.is_some() || self.recorder.sequence == 0 || self.recorder.hub.watch.watched();
+        if !wants {
+            return false;
+        }
+        let frame = build_frame();
+        let seq = self.recorder.publish(frame, self.paused);
+        if let Some((reply, payload)) = pending {
+            let body = match payload {
+                Some(v) => v,
+                None => json!({ "capture": seq, "paused": self.paused }),
+            };
+            let _ = reply.send(Ok(body));
+        }
+        true
+    }
+}
+
+/// Frame inputs captured by [`LiveBridge::publish`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LiveTarget<'a> {
+    pub scene: &'a Scene,
+    pub time: Time,
+    pub camera: Object,
+    pub view: &'a RenderList,
+    pub paused: bool,
+}
+
+/// Non-blocking DevTools HTTP/MCP bridge for standalone render loops that own a
+/// [`Scene`] and [`RenderList`] directly instead of driving [`App`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LiveBridge {
+    pub inspector: Inspector,
+    pub server: Option<web::Server>,
+    pub last_publish: std::time::Instant,
+    pub pending_reply: Option<std::sync::mpsc::SyncSender<Reply>>,
+    pub force_publish: bool,
+    pub interval: std::time::Duration,
+    pub publish_while_paused: bool,
+    pub pause_on_edit: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LiveBridge {
+    /// Start an inspector and, unless `headless`, bind an HTTP/MCP listener on `port`
+    /// (falling back to an ephemeral port if taken).
+    pub fn start(
+        capacity: usize,
+        port: Option<u16>,
+        headless: bool,
+        interval: std::time::Duration,
+    ) -> Self {
+        let inspector = Inspector::new(capacity);
+        let server = (!headless)
+            .then(|| web::listen_with_fallback(inspector.hub(), port))
+            .and_then(|res| match res {
+                Ok(s) => {
+                    eprintln!("DevTools UI:  http://{}/", s.addr);
+                    eprintln!("DevTools MCP: http://{}/mcp", s.addr);
+                    Some(s)
+                }
+                Err(e) => {
+                    eprintln!("DevTools listener skipped: {e}");
+                    None
+                }
+            });
+        Self {
+            inspector,
+            server,
+            last_publish: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            pending_reply: None,
+            force_publish: false,
+            interval,
+            publish_while_paused: false,
+            pause_on_edit: true,
+        }
+    }
+
+    /// Consume at most one queued DevTools control or scene-edit command.
+    /// Returns `(step_once, edited_object)`.
+    pub fn poll_command(&mut self, scene: &mut Scene, paused: &mut bool) -> (bool, Option<Object>) {
+        let Some(req) = self.inspector.recorder.pending() else {
+            return (false, None);
+        };
+        match req.command {
+            Command::Control(Action::Pause) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
+            }
+            Command::Control(Action::Resume) => {
+                *paused = false;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (false, None)
+            }
+            Command::Control(Action::Step) => {
+                *paused = true;
+                self.force_publish = true;
+                self.pending_reply = Some(req.reply);
+                (true, None)
+            }
+            Command::Edit(patch) => match edit(scene, &patch) {
+                Ok(id) => {
+                    if self.pause_on_edit {
+                        *paused = true;
+                    }
+                    self.force_publish = true;
+                    self.pending_reply = Some(req.reply);
+                    (false, Some(id))
+                }
+                Err(msg) => {
+                    let _ = req.reply.send(Err(Error::msg(msg)));
+                    (false, None)
+                }
+            },
+            Command::Custom { name, .. } => {
+                let _ = req
+                    .reply
+                    .send(Err(Error::msg(format!("unknown custom command: {name}"))));
+                (false, None)
+            }
+        }
+    }
+
+    /// Capture the live [`Scene`] & [`RenderList`] when due (on first frame, pending command,
+    /// or throttled while a client is watching), call `fill` to attach app metrics, and reply.
+    pub fn publish(&mut self, target: &LiveTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+        let reply = self.pending_reply.take();
+        if self.server.is_none() && reply.is_none() {
+            self.force_publish = false;
+            return;
+        }
+        let due = self.force_publish
+            || reply.is_some()
+            || self.inspector.recorder.sequence == 0
+            || (self.inspector.recorder.hub.watch.watched()
+                && (self.publish_while_paused || !target.paused)
+                && self.last_publish.elapsed() >= self.interval);
+        self.force_publish = false;
+        if due {
+            self.last_publish = std::time::Instant::now();
+            match self.inspector.probe.capture_scene(
+                target.scene,
+                target.time,
+                target.camera,
+                target.view,
+            ) {
+                Ok(mut frame) => {
+                    fill(&mut frame);
+                    self.inspector.recorder.publish(frame, target.paused);
+                }
+                Err(e) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(Error::msg(e.to_string())));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = reply {
+            let _ = tx.send(Ok(json!({
+                "paused": target.paused,
+                "capture": self.inspector.recorder.sequence,
+                "frame": target.time.frame()
+            })));
+        }
+    }
 }

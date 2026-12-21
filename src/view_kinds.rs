@@ -143,6 +143,7 @@ pub type KindMap = HashMap<KindKey, u32, BuildHasherDefault<KeyHasher>>;
 
 /// The kinds of one [`InstanceTable`], counted by the rows that use them so a
 /// replaced geometry is released as soon as its last row is rewritten.
+#[derive(Default)]
 pub struct MeshKinds {
     /// Entry zero is the blank kind of rows not written yet: on no layer, never drawn.
     pub kinds: Vec<MeshKind>,
@@ -155,18 +156,6 @@ pub struct MeshKinds {
     pub slots: u32,
     /// Slots of the kinds in use.
     pub live_slots: u32,
-}
-impl Default for MeshKinds {
-    fn default() -> Self {
-        Self {
-            kinds: vec![MeshKind::blank()],
-            map: KindMap::default(),
-            free: Vec::new(),
-            last: None,
-            slots: 0,
-            live_slots: 0,
-        }
-    }
 }
 impl MeshKind {
     pub fn blank() -> Self {
@@ -189,9 +178,17 @@ impl MeshKind {
     }
 }
 impl MeshKinds {
+    #[inline]
+    pub fn ensure_blank(&mut self) {
+        if self.kinds.is_empty() {
+            self.kinds.push(MeshKind::blank());
+        }
+    }
     pub fn clear(&mut self) {
         self.kinds.clear();
-        self.kinds.push(MeshKind::blank());
+        if self.kinds.capacity() > 0 {
+            self.kinds.push(MeshKind::blank());
+        }
         self.map.clear();
         self.free.clear();
         self.last = None;
@@ -218,7 +215,10 @@ impl MeshKinds {
         let level = |geometry: &Geometry, error: f32| KindLevel {
             geometry: geometry.clone(),
             error,
+            #[cfg(feature = "virtual-geometry")]
             clusters: geometry.clusters().map(|c| c.len() as u32),
+            #[cfg(not(feature = "virtual-geometry"))]
+            clusters: None,
         };
         let lods = mesh.levels.as_deref().map_or(&[][..], Vec::as_slice);
         let mut levels = Vec::with_capacity(1 + lods.len());
@@ -243,6 +243,7 @@ impl MeshKinds {
     }
     /// Store a kind that is not in the map yet and give it fresh batch slots.
     pub fn push(&mut self, mut kind: MeshKind) -> u32 {
+        self.ensure_blank();
         let count = kind.levels.len() as u32;
         kind.first_slot = self.slots;
         self.slots += count;
@@ -293,12 +294,14 @@ impl MeshKinds {
         remap.clear();
         remap.reserve(worker.kinds.len());
         remap.push(0);
-        for kind in worker.kinds.drain(1..) {
-            let index = match self.map.get(&kind.key) {
-                Some(&index) => index,
-                None => self.push(kind),
-            };
-            remap.push(index);
+        if worker.kinds.len() > 1 {
+            for kind in worker.kinds.drain(1..) {
+                let index = match self.map.get(&kind.key) {
+                    Some(&index) => index,
+                    None => self.push(kind),
+                };
+                remap.push(index);
+            }
         }
         worker.clear();
     }
@@ -599,6 +602,7 @@ impl RenderList {
                         self.partial.push(self.visible.len() as u32);
                         self.batches[batch].clustered += 1;
                     } else {
+                        #[cfg(feature = "virtual-geometry")]
                         self.classify_clusters(ctx, row, batch);
                     }
                 }

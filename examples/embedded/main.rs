@@ -249,13 +249,8 @@ impl Renderer {
             self.hud.begin(extent[0], extent[1]);
             self.hud
                 .text([16.0, 14.0], scale, [230, 242, 255, 255], text);
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("embedded hud"),
-                color_attachments: &[attachment(target, w::LoadOp::Load)],
-                ..Default::default()
-            });
             self.hud
-                .draw_without_depth(&self.device, &self.queue, &mut pass);
+                .render_overlay(&mut encoder, &self.device, &self.queue, target);
         }
         self.queue.submit([encoder.finish()]);
         Ok(camera)
@@ -266,7 +261,7 @@ impl Renderer {
 pub struct Demo {
     pub renderer: Renderer,
     pub inspector: Inspector,
-    pub server: web::Server,
+    pub server: Option<web::Server>,
     pub timing: FrameTimes<120>,
     pub last: Instant,
     pub frame: u64,
@@ -277,10 +272,24 @@ pub struct Demo {
 
 impl Demo {
     pub fn new(adapter: &w::Adapter, format: w::TextureFormat, extent: [u32; 2]) -> Result<Self> {
+        Self::new_with_mode(adapter, format, extent, false)
+    }
+
+    pub fn new_with_mode(
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        extent: [u32; 2],
+        headless: bool,
+    ) -> Result<Self> {
         let renderer = Renderer::new(adapter, format, extent)?;
         let inspector = Inspector::new(32);
-        let server = web::listen_with_fallback(inspector.hub(), None)?;
-        eprintln!("DevTools: http://{}/", server.addr);
+        let server = if headless {
+            None
+        } else {
+            let srv = web::listen_with_fallback(inspector.hub(), None)?;
+            eprintln!("DevTools: http://{}/", srv.addr);
+            Some(srv)
+        };
         Ok(Self {
             renderer,
             inspector,
@@ -375,7 +384,7 @@ pub fn headless(options: Options) -> Result<()> {
     let instance = w::Instance::new(gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = Demo::new(&adapter, format, SIZE)?;
+    let mut demo = Demo::new_with_mode(&adapter, format, SIZE, true)?;
     let target = graph::image_with_usage(
         &demo.renderer.device,
         "headless",

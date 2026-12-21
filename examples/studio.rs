@@ -4,14 +4,10 @@
 //! `--output /tmp/studio.ppm`, `--compact`, `--day`, `--benchmark --save`.
 #[path = "shared/feedback.rs"]
 pub mod feedback;
-#[path = "atom_sim/readback.rs"]
-mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 #[path = "studio/view.rs"]
 pub mod view;
-#[path = "afterlight/window.rs"]
-mod window;
 use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use vela::{
@@ -308,10 +304,51 @@ fn main() -> Result<()> {
     }
     ensure!(opts.frames != Some(0), "--frames must be positive");
     opts.headless |= opts.benchmark || opts.output.is_some();
-    if !opts.headless {
-        return window::run(opts);
-    }
     let size = if opts.compact { [680, 1320] } else { SIZE };
+    if !opts.headless {
+        let cfg = vela::preview::WindowConfig {
+            title: TITLE.into(),
+            size,
+            vsync: opts.vsync,
+            frames: opts.frames,
+            ..Default::default()
+        };
+        return vela::preview::run_window_with(cfg, move |adapter, format, extent| {
+            struct StudioHost {
+                demo: Chamber,
+                input: Input,
+            }
+            impl vela::preview::WindowHost for StudioHost {
+                fn device(&self) -> &w::Device {
+                    &self.demo.renderer.device
+                }
+                fn queue(&self) -> &w::Queue {
+                    &self.demo.renderer.queue
+                }
+                fn inspector(&mut self) -> Option<&mut Inspector> {
+                    Some(&mut self.demo.inspector)
+                }
+                fn draw(&mut self, tick: vela::preview::FrameTick<'_>) -> Result<()> {
+                    self.demo.draw(tick.target, tick.dt)
+                }
+                fn event(
+                    &mut self,
+                    events: &ActiveEventLoop,
+                    event: WindowEvent,
+                    size: [u32; 2],
+                ) -> Result<()> {
+                    self.input.handle(&mut self.demo, events, event, size[1])
+                }
+                fn should_exit(&self) -> bool {
+                    self.demo.opts.frames.map(u64::from) == Some(self.demo.clock.frame)
+                }
+            }
+            Ok(StudioHost {
+                demo: Chamber::new(adapter, format, extent, opts)?,
+                input: Input::default(),
+            })
+        });
+    }
     let instance = w::Instance::new(gpu::instance_descriptor());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
@@ -341,7 +378,12 @@ fn main() -> Result<()> {
         .poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);
     if let Some(path) = &demo.opts.output {
-        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+        vela::devtools::readback::save_image(
+            &demo.renderer.device,
+            &demo.renderer.queue,
+            &target,
+            path,
+        )?;
     }
     if demo.opts.benchmark {
         let cpu = demo.cpu.summary();

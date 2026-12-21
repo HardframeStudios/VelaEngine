@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
     num::NonZeroUsize,
     sync::{
-        Arc, Condvar, LazyLock, Mutex, OnceLock,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -483,18 +483,44 @@ pub fn parallel_for<F: Fn(usize) + Sync>(count: usize, max_workers: usize, body:
     });
 }
 
-/// [`parallel_for`] that collects `task(index)` in index order.
+/// [`parallel_for`] that collects `task(index)` in index order in one allocation.
 pub fn parallel_map<T, F>(count: usize, max_workers: usize, task: F) -> Vec<T>
 where
     T: Send + Sync,
     F: Fn(usize) -> T + Sync,
 {
-    let slots: Vec<OnceLock<T>> = (0..count).map(|_| OnceLock::new()).collect();
+    struct OutPtr<T>(*mut std::mem::MaybeUninit<T>);
+    // SAFETY: `parallel_for` hands each unique `index in 0..count` to at most one
+    // worker, so writes to `ptr.add(index)` are strictly disjoint.
+    unsafe impl<T: Send> Sync for OutPtr<T> {}
+    impl<T> OutPtr<T> {
+        #[inline]
+        unsafe fn write(&self, index: usize, value: T) {
+            // SAFETY: caller ensures `index < count` and exclusive ownership of slot `index`.
+            unsafe { (*self.0.add(index)).write(value) };
+        }
+    }
+
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<std::mem::MaybeUninit<T>> = Vec::with_capacity(count);
+    let ptr = OutPtr(out.as_mut_ptr());
+    let initialized = AtomicUsize::new(0);
     parallel_for(count, max_workers, |index| {
-        // Every index is handed out once: its slot is empty.
-        let _ = slots[index].set(task(index));
+        let value = task(index);
+        // SAFETY: `parallel_for` guarantees every `index in 0..count` executes once.
+        unsafe { ptr.write(index, value) };
+        initialized.fetch_add(1, Ordering::Relaxed);
     });
-    slots.into_iter().filter_map(OnceLock::into_inner).collect()
+    debug_assert_eq!(initialized.load(Ordering::Relaxed), count);
+    let len = count;
+    let cap = out.capacity();
+    let raw = out.as_mut_ptr().cast::<T>();
+    std::mem::forget(out);
+    // SAFETY: all `0..count` elements were written exactly once before `parallel_for` returned,
+    // `MaybeUninit<T>` has identical layout and alignment to `T`, and `raw` came from `Vec`.
+    unsafe { Vec::from_raw_parts(raw, len, cap) }
 }
 
 /// Elements below which [`parallel_fill`] copies on the caller alone.

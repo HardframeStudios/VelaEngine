@@ -37,3 +37,5 @@ let tex = Texture::upload_with_extra(&device, &queue, base_layout, &base_levels,
 let tex = Texture::upload_per_layer(&device, &queue, single_layout, &[&layer0_mips, &layer1_mips])?;
 ```
 - All layers in one array share `(w, h, format, mip_count)` and must satisfy `< max_texture_array_layers` and `< BUCKET`.
+- **All-bucket inspection:** `asset.slot_bucket_layouts(Slot::Base)?` returns `[Option<TextureLayout>; 4]` across all resolution buckets (rather than only primary/secondary).
+- **ORM+Height baking (`vela-bake`):** set `BakeOptions::preserve_orm_height = true` (or `gltf_materials::orm_with_height`) to preserve the alpha height channel through constant-folding and mip generation for POM.

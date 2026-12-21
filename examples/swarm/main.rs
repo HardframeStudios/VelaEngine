@@ -10,8 +10,6 @@ pub mod colony;
 pub mod feedback;
 mod hud;
 pub mod planet;
-#[path = "../atom_sim/readback.rs"]
-mod readback;
 mod render;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
@@ -605,7 +603,12 @@ fn main() -> Result<()> {
         ai.push(demo.ai_ms);
         if sequence && let Some(pattern) = &demo.opts.output {
             let path = pattern.replace("{frame}", &format!("{frame:06}"));
-            readback::save(&demo.renderer.device, &demo.renderer.queue, &target, &path)?;
+            vela::devtools::readback::save_image(
+                &demo.renderer.device,
+                &demo.renderer.queue,
+                &target,
+                &path,
+            )?;
         }
     }
     let colony = demo
@@ -627,7 +630,12 @@ fn main() -> Result<()> {
     if let Some(path) = &demo.opts.output
         && !sequence
     {
-        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+        vela::devtools::readback::save_image(
+            &demo.renderer.device,
+            &demo.renderer.queue,
+            &target,
+            path,
+        )?;
     }
     let summarize = |samples: &mut [f64]| {
         samples.sort_unstable_by(f64::total_cmp);

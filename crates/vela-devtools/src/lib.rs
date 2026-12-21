@@ -109,7 +109,7 @@ pub struct Recorder {
     pub hub: Hub,
     pub commands: mpsc::Receiver<Request>,
     pub sequence: u64,
-    last_publish: Option<Instant>,
+    pub last_publish: Option<Instant>,
 }
 impl Recorder {
     pub fn new(capacity: usize) -> Self {

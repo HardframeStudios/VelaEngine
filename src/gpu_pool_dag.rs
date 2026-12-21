@@ -18,6 +18,63 @@ pub const GPU_DAG_TILE_VEC4S: u32 = 4;
 /// Size in `vec4u` units of one `GpuDagGroup` in `dag_hierarchy` (`2 x vec4u = 32 B`).
 pub const GPU_DAG_GROUP_VEC4S: u32 = 2;
 
+/// Shared grow-and-copy allocator for linear storage slabs with a free list.
+pub struct SlabGrowth<'a> {
+    pub label: &'static str,
+    pub stride: u64,
+    pub max_elems: u64,
+    pub free: &'a mut crate::gpu::RangeFreeList,
+    pub buffer: &'a mut w::Buffer,
+    pub len: &'a mut u64,
+    pub capacity: &'a mut u64,
+    pub generation: &'a mut u64,
+}
+
+impl SlabGrowth<'_> {
+    pub fn alloc(
+        self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        if let Some(off) = self.free.alloc(count) {
+            return Ok(off);
+        }
+        let need = *self.len + count;
+        let limit = (GeometryPool::storage_limit(device) / self.stride).min(self.max_elems);
+        if need > limit {
+            return Err(BufferTooLarge {
+                required: need * self.stride,
+                limit: limit * self.stride,
+            });
+        }
+        if need > *self.capacity {
+            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
+            let old = std::mem::replace(
+                self.buffer,
+                GeometryPool::make_buffer(
+                    device,
+                    self.label,
+                    cap * self.stride,
+                    w::BufferUsages::STORAGE
+                        | w::BufferUsages::COPY_SRC
+                        | w::BufferUsages::COPY_DST,
+                ),
+            );
+            if *self.len > 0 {
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&old, 0, self.buffer, 0, *self.len * self.stride);
+                queue.submit([enc.finish()]);
+            }
+            *self.capacity = cap;
+            *self.generation += 1;
+        }
+        let off = *self.len;
+        *self.len += count;
+        Ok(off)
+    }
+}
+
 impl GeometryPool {
     /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
     pub fn alloc_cluster_range(
@@ -26,48 +83,17 @@ impl GeometryPool {
         queue: &w::Queue,
         count: u64,
     ) -> Result<u64, BufferTooLarge> {
-        if let Some(off) = self.free_clusters.alloc(count) {
-            return Ok(off);
+        SlabGrowth {
+            label: "vela clusters",
+            stride: size_of::<GpuClusterMeta>() as u64,
+            max_elems: u64::MAX,
+            free: &mut self.free_clusters,
+            buffer: &mut self.clusters,
+            len: &mut self.cluster_len,
+            capacity: &mut self.cluster_capacity,
+            generation: &mut self.generation,
         }
-        let need = self.cluster_len + count;
-        if need > self.cluster_capacity {
-            let limit = Self::storage_limit(device) / size_of::<GpuClusterMeta>() as u64;
-            if need > limit {
-                self.ensure_overflow_slab(device);
-                return Err(BufferTooLarge {
-                    required: need * size_of::<GpuClusterMeta>() as u64,
-                    limit: limit * size_of::<GpuClusterMeta>() as u64,
-                });
-            }
-            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
-            let old = std::mem::replace(
-                &mut self.clusters,
-                Self::make_buffer(
-                    device,
-                    "vela clusters",
-                    cap * size_of::<GpuClusterMeta>() as u64,
-                    w::BufferUsages::STORAGE
-                        | w::BufferUsages::COPY_SRC
-                        | w::BufferUsages::COPY_DST,
-                ),
-            );
-            let mut enc = device.create_command_encoder(&Default::default());
-            if self.cluster_len > 0 {
-                enc.copy_buffer_to_buffer(
-                    &old,
-                    0,
-                    &self.clusters,
-                    0,
-                    self.cluster_len * size_of::<GpuClusterMeta>() as u64,
-                );
-            }
-            queue.submit([enc.finish()]);
-            self.cluster_capacity = cap;
-            self.generation += 1;
-        }
-        let off = self.cluster_len;
-        self.cluster_len += count;
-        Ok(off)
+        .alloc(device, queue, count)
     }
 
     /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
@@ -77,48 +103,17 @@ impl GeometryPool {
         queue: &w::Queue,
         count: u64,
     ) -> Result<u64, BufferTooLarge> {
-        if let Some(off) = self.free_cluster_verts.alloc(count) {
-            return Ok(off);
+        SlabGrowth {
+            label: "vela cluster verts",
+            stride: 4,
+            max_elems: Self::MAX_CLUSTER_VERT_WORDS,
+            free: &mut self.free_cluster_verts,
+            buffer: &mut self.cluster_verts,
+            len: &mut self.cluster_vert_len,
+            capacity: &mut self.cluster_vert_capacity,
+            generation: &mut self.generation,
         }
-        let need = self.cluster_vert_len + count;
-        if need > self.cluster_vert_capacity {
-            let limit = (Self::storage_limit(device) / 4).min(Self::MAX_CLUSTER_VERT_WORDS);
-            if need > limit {
-                self.ensure_overflow_slab(device);
-                return Err(BufferTooLarge {
-                    required: need * 4,
-                    limit: limit * 4,
-                });
-            }
-            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
-            let old = std::mem::replace(
-                &mut self.cluster_verts,
-                Self::make_buffer(
-                    device,
-                    "vela cluster verts",
-                    cap * 4,
-                    w::BufferUsages::STORAGE
-                        | w::BufferUsages::COPY_SRC
-                        | w::BufferUsages::COPY_DST,
-                ),
-            );
-            let mut enc = device.create_command_encoder(&Default::default());
-            if self.cluster_vert_len > 0 {
-                enc.copy_buffer_to_buffer(
-                    &old,
-                    0,
-                    &self.cluster_verts,
-                    0,
-                    self.cluster_vert_len * 4,
-                );
-            }
-            queue.submit([enc.finish()]);
-            self.cluster_vert_capacity = cap;
-            self.generation += 1;
-        }
-        let off = self.cluster_vert_len;
-        self.cluster_vert_len += count;
-        Ok(off)
+        .alloc(device, queue, count)
     }
 
     /// Allocate `count` `u32` words in `cluster_tris` (reusing `free_cluster_tris` holes first).
@@ -128,43 +123,18 @@ impl GeometryPool {
         queue: &w::Queue,
         count: u64,
     ) -> Result<u64, BufferTooLarge> {
-        if let Some(off) = self.free_cluster_tris.alloc(count) {
-            return Ok(off);
+        SlabGrowth {
+            label: "vela cluster tris",
+            stride: 4,
+            // Visibility records reserve the high bit of the triangle offset for sidedness.
+            max_elems: 1 << 31,
+            free: &mut self.free_cluster_tris,
+            buffer: &mut self.cluster_tris,
+            len: &mut self.cluster_tri_len,
+            capacity: &mut self.cluster_tri_capacity,
+            generation: &mut self.generation,
         }
-        let need = self.cluster_tri_len + count;
-        // Visibility records reserve the high bit of the triangle offset for sidedness.
-        let limit = (Self::storage_limit(device) / 4).min(1 << 31);
-        if need > limit {
-            self.ensure_overflow_slab(device);
-            return Err(BufferTooLarge {
-                required: need * 4,
-                limit: limit * 4,
-            });
-        }
-        if need > self.cluster_tri_capacity {
-            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
-            let old = std::mem::replace(
-                &mut self.cluster_tris,
-                Self::make_buffer(
-                    device,
-                    "vela cluster tris",
-                    cap * 4,
-                    w::BufferUsages::STORAGE
-                        | w::BufferUsages::COPY_SRC
-                        | w::BufferUsages::COPY_DST,
-                ),
-            );
-            let mut enc = device.create_command_encoder(&Default::default());
-            if self.cluster_tri_len > 0 {
-                enc.copy_buffer_to_buffer(&old, 0, &self.cluster_tris, 0, self.cluster_tri_len * 4);
-            }
-            queue.submit([enc.finish()]);
-            self.cluster_tri_capacity = cap;
-            self.generation += 1;
-        }
-        let off = self.cluster_tri_len;
-        self.cluster_tri_len += count;
-        Ok(off)
+        .alloc(device, queue, count)
     }
 
     /// Allocate `vec4_count` `vec4u` slots in `dag_hierarchy` (reusing holes).
@@ -174,43 +144,18 @@ impl GeometryPool {
         queue: &w::Queue,
         vec4_count: u64,
     ) -> Result<u64, BufferTooLarge> {
-        if let Some(off) = self.free_dag_vec4s.alloc(vec4_count) {
-            return Ok(off);
+        SlabGrowth {
+            label: "vela dag hierarchy",
+            stride: 16,
+            max_elems: u64::MAX,
+            free: &mut self.free_dag_vec4s,
+            buffer: &mut self.dag_hierarchy,
+            len: &mut self.dag_vec4_len,
+            capacity: &mut self.dag_vec4_capacity,
+            generation: &mut self.generation,
         }
-        let need = self.dag_vec4_len + vec4_count;
-        if need > self.dag_vec4_capacity {
-            let limit = Self::storage_limit(device) / 16;
-            if need > limit {
-                return Err(BufferTooLarge {
-                    required: need * 16,
-                    limit: limit * 16,
-                });
-            }
-            let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
-            let old = std::mem::replace(
-                &mut self.dag_hierarchy,
-                Self::make_buffer(
-                    device,
-                    "vela dag hierarchy",
-                    cap * 16,
-                    w::BufferUsages::STORAGE
-                        | w::BufferUsages::COPY_SRC
-                        | w::BufferUsages::COPY_DST,
-                ),
-            );
-            let mut enc = device.create_command_encoder(&Default::default());
-            if self.dag_vec4_len > 0 {
-                enc.copy_buffer_to_buffer(&old, 0, &self.dag_hierarchy, 0, self.dag_vec4_len * 16);
-            }
-            queue.submit([enc.finish()]);
-            self.dag_vec4_capacity = cap;
-            self.generation += 1;
-        }
-        let off = self.dag_vec4_len;
-        self.dag_vec4_len += vec4_count;
-        Ok(off)
+        .alloc(device, queue, vec4_count)
     }
-
     /// Allocate parallel residency and transient feedback planes in one binding.
     pub fn alloc_residency(
         &mut self,
@@ -242,8 +187,8 @@ impl GeometryPool {
                         | w::BufferUsages::COPY_DST,
                 ),
             );
-            let mut enc = device.create_command_encoder(&Default::default());
             if self.residency_len > 0 {
+                let mut enc = device.create_command_encoder(&Default::default());
                 enc.copy_buffer_to_buffer(
                     &old,
                     0,
@@ -258,8 +203,8 @@ impl GeometryPool {
                     cap * 4,
                     self.residency_len * 4,
                 );
+                queue.submit([enc.finish()]);
             }
-            queue.submit([enc.finish()]);
             self.residency_capacity = cap;
             self.generation += 1;
         }

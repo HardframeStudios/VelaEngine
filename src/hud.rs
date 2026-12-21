@@ -217,4 +217,34 @@ impl Hud {
         pass.set_vertex_buffer(0, buffer.slice(..));
         pass.draw(0..4, 0..self.glyphs.len() as u32);
     }
+
+    /// Encode a load-preserving color-only HUD overlay pass over `target`.
+    pub fn render_overlay(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        device: &w::Device,
+        queue: &w::Queue,
+        target: &w::TextureView,
+    ) {
+        if self.glyphs.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("vela hud overlay"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.draw_without_depth(device, queue, &mut pass);
+    }
 }

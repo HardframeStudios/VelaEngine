@@ -3,7 +3,7 @@
 
 use crate::{
     CameraSliceInput, SunLight,
-    simd_fog::{SoftwareFogLighting, fast_exp_x4, phi1_neg_x4},
+    simd_fog::{SoftwareFogLighting, phi1_and_exp_neg_x4},
     volumetric::{
         FogSettings, FroxelFogConfig, LocalFogVolume, froxel_depth_from_slice,
         froxel_slice_from_depth, lfv_sort_key, volume_inverse,
@@ -420,22 +420,14 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
     {
         // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` verified.
         unsafe {
-            use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+            use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld4q_f32, vst1q_f32};
             let vx = vdupq_n_f32(p.x);
             let vy = vdupq_n_f32(p.y);
             let vz = vdupq_n_f32(p.z);
+            let ptr = planes.as_ptr().cast::<f32>();
             while i + 4 <= n {
-                let p0 = *planes.get_unchecked(i);
-                let p1 = *planes.get_unchecked(i + 1);
-                let p2 = *planes.get_unchecked(i + 2);
-                let p3 = *planes.get_unchecked(i + 3);
-                let nx = [p0.x, p1.x, p2.x, p3.x];
-                let ny = [p0.y, p1.y, p2.y, p3.y];
-                let nz = [p0.z, p1.z, p2.z, p3.z];
-                let nw = [p0.w, p1.w, p2.w, p3.w];
-                let mut d = vfmaq_f32(vld1q_f32(nw.as_ptr()), vld1q_f32(nx.as_ptr()), vx);
-                d = vfmaq_f32(d, vld1q_f32(ny.as_ptr()), vy);
-                d = vfmaq_f32(d, vld1q_f32(nz.as_ptr()), vz);
+                let pl = vld4q_f32(ptr.add(i * 4));
+                let d = vfmaq_f32(vfmaq_f32(vfmaq_f32(pl.3, pl.0, vx), pl.1, vy), pl.2, vz);
                 vst1q_f32(out.as_mut_ptr().add(i), d);
                 i += 4;
             }
@@ -540,21 +532,20 @@ pub fn find_convex_x_span_simd(x_dists: &[f32], r: f32) -> (usize, usize) {
         // SAFETY: NEON is mandatory on aarch64; `ix + 4 <= nx` implies `ix + 5 <= x_dists.len()`.
         unsafe {
             use core::arch::aarch64::{
-                vandq_u32, vcgeq_f32, vcleq_f32, vdupq_n_f32, vld1q_f32, vmaxvq_u32,
+                vaddvq_u32, vandq_u32, vcgeq_f32, vcleq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32,
             };
             let v_neg = vdupq_n_f32(neg_r);
             let v_pos = vdupq_n_f32(r);
+            let weights = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let xp = x_dists.as_ptr();
             while ix + 4 <= nx {
-                let dl = vld1q_f32(x_dists.as_ptr().add(ix));
-                let dr = vld1q_f32(x_dists.as_ptr().add(ix + 1));
+                let dl = vld1q_f32(xp.add(ix));
+                let dr = vld1q_f32(xp.add(ix + 1));
                 let mask = vandq_u32(vcgeq_f32(dl, v_neg), vcleq_f32(dr, v_pos));
-                if vmaxvq_u32(mask) != 0 {
-                    for lane in 0..4 {
-                        if x_dists[ix + lane] >= neg_r && x_dists[ix + lane + 1] <= r {
-                            bx = bx.min(ix + lane);
-                            ex = ex.max(ix + lane + 1);
-                        }
-                    }
+                let bits = vaddvq_u32(vandq_u32(mask, weights));
+                if bits != 0 {
+                    bx = bx.min(ix + bits.trailing_zeros() as usize);
+                    ex = ex.max(ix + (32 - bits.leading_zeros() as usize));
                 }
                 ix += 4;
             }
@@ -709,11 +700,12 @@ impl SoftwareFroxelGrid {
                 let [sr, sg, sb, st] = src.map(|v| Vec4::from_slice(&v[c..]));
                 let ds = Vec4::from_slice(&self.col_inv_cos[c..]) * dz;
                 let u = st * ds;
-                let w = at * ds * Vec4::from_array(phi1_neg_x4(u.to_array()));
+                let (p1, exp_neg) = phi1_and_exp_neg_x4(u.to_array());
+                let w = at * ds * Vec4::from_array(p1);
                 (ar + sr * w).write_to_slice(&mut r[c..]);
                 (ag + sg * w).write_to_slice(&mut g[c..]);
                 (ab + sb * w).write_to_slice(&mut b[c..]);
-                (at * Vec4::from_array(fast_exp_x4((-u).to_array()))).write_to_slice(&mut t[c..]);
+                (at * Vec4::from_array(exp_neg)).write_to_slice(&mut t[c..]);
                 c += 4;
             }
             for col in c..cols {

@@ -6,7 +6,7 @@ pub fn measure(text: &str, scale: f32) -> Point {
     let (columns, breaks) = cells(text);
     [
         columns as f32 * 8. * scale.max(0.),
-        (8. + 11. * breaks as f32) * scale,
+        (8. + 11. * breaks as f32) * scale.max(0.),
     ]
 }
 

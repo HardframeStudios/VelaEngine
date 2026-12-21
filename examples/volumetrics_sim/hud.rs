@@ -5,13 +5,15 @@
 
 use crate::scene::{PRESET_COUNT, PRESETS};
 use std::fmt::{self, Write};
-use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
+use vela::hud_kit::{
+    Corner, MfdLayout as Layout, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark,
+};
 use vela::{
     diagnostics::FrameTimes,
     hud::Hud,
     input::Actions,
     lighting::PassTimings,
-    ui::{Element, Point, Ui, button, column, row, text},
+    ui::{Element, Ui, button, column, row, text},
     winit::{event::MouseButton, keyboard::KeyCode},
 };
 
@@ -84,32 +86,6 @@ impl Overlay {
     }
 }
 
-/// Physical-pixel metrics shared by every panel.
-#[derive(Clone, Copy, Debug)]
-pub struct Layout {
-    pub screen: Point,
-    /// Integer text scale; keeps the 8×8 bitmap font crisp on HiDPI targets.
-    pub k: f32,
-    pub px: f32,
-    pub margin: f32,
-}
-
-impl Layout {
-    pub fn new(width: u32, height: u32) -> Self {
-        let k = if width >= 2200 && height >= 1200 {
-            2.
-        } else {
-            1.
-        };
-        Self {
-            screen: [width as f32, height as f32],
-            k,
-            px: k,
-            margin: 14. * k,
-        }
-    }
-}
-
 /// Borrowed state the overlay reads each frame.
 pub struct Frame<'a> {
     pub frames: &'a FrameTimes<120>,
@@ -132,14 +108,6 @@ pub struct Frame<'a> {
     pub timing: (&'static str, f64),
 }
 
-/// Milliseconds or `--` when the timer has no sample yet.
-pub fn millis(out: &mut String, ms: Option<f64>) -> fmt::Result {
-    match ms {
-        Some(ms) => write!(out, "{ms:5.2}"),
-        None => out.write_str("   --"),
-    }
-}
-
 impl Overlay {
     /// Lay out the whole overlay for this frame into `hud`.
     pub fn show(&mut self, hud: &mut Hud, f: &Frame<'_>) -> fmt::Result {
@@ -149,7 +117,7 @@ impl Overlay {
             Pointer::Next,
             Pointer::Accept,
         );
-        let l = Layout::new(f.size[0], f.size[1]);
+        let l = Layout::for_viewport(f.size[0], f.size[1]);
         let Layout { k, px, .. } = l;
         let summary = f.summary;
         hud.begin(f.size[0], f.size[1]);
@@ -190,7 +158,7 @@ impl Overlay {
         )?;
         write!(cpu, "CPU {:5.2}", f.cpu_ms)?;
         gpu.push_str("GPU ");
-        millis(gpu, f.timings.total_ms())?;
+        chrome::fmt_millis(gpu, f.timings.total_ms())?;
         write!(simd, "SIMD {}", f.simd)?;
         write!(motion, "{} ROWS", f.motion_rows)?;
         write!(screen, "{}x{}", f.render[0], f.render[1])?;
@@ -206,7 +174,7 @@ impl Overlay {
             f.timings.total_ms(),
         ];
         for (out, ms) in self.passes.iter_mut().zip(times) {
-            millis(out, ms)?;
+            chrome::fmt_millis(out, ms)?;
         }
 
         // Sanctuary MFD: preset, post stack, Mie diameter and debug view.

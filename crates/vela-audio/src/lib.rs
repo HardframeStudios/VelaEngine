@@ -159,6 +159,9 @@ pub struct Voice {
     pub route: AudioBus,
     #[cfg(feature = "voices")]
     pub priority: u8,
+    /// Monotonic onset sequence assigned when the voice starts playing.
+    #[cfg(feature = "voices")]
+    pub onset: u64,
     #[cfg(all(feature = "voices", feature = "spatial"))]
     pub transmission: f32,
     #[cfg(feature = "occlusion")]
@@ -189,6 +192,8 @@ impl Voice {
             route: AudioBus::Effects,
             #[cfg(feature = "voices")]
             priority: 0,
+            #[cfg(feature = "voices")]
+            onset: 0,
             #[cfg(all(feature = "voices", feature = "spatial"))]
             transmission: 1.,
             #[cfg(feature = "occlusion")]

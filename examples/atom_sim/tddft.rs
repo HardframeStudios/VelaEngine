@@ -8,11 +8,6 @@ pub const RADIAL_POINTS: usize = 256;
 
 /// Real angular basis for a *complete* s + p shell. Summing the equally
 /// occupied p densities gives (x²+y²+z²)/r², rather than two isolated lobes.
-#[inline]
-pub fn angular(orb: usize, p: Vec3, r: f32) -> f32 {
-    if orb == 0 { 1.0 } else { p[orb - 1] / r }
-}
-
 /// Fast 1D radial finite-difference Kohn-Sham SCF solver (`O(256)` Thomas backward-Euler
 /// imaginary-time propagation) returning converged `(u_s, u_p)` where `u(r) = r R(r)`.
 pub fn solve_radial_scf_1d() -> ([f32; RADIAL_POINTS], [f32; RADIAL_POINTS]) {
@@ -321,68 +316,6 @@ impl TddftAtom {
                 }
             }
         }
-    }
-
-    /// Startup SCF spherical harmonic symmetry projection + Gram-Schmidt Pauli orthonormalization.
-    pub fn project_and_orthonormalize_scf(&mut self) {
-        const BINS: usize = GRID / 2;
-        let Some(re) = Arc::get_mut(&mut self.psi_re) else {
-            return;
-        };
-
-        for orb in 0..NUM_ORBITALS {
-            let off = orb * GRID_CELLS;
-            let mut num = [0.0_f32; BINS];
-            let mut den = [0.0_f32; BINS];
-            for iz in 1..(GRID - 1) {
-                for iy in 1..(GRID - 1) {
-                    for ix in 1..(GRID - 1) {
-                        let p = index_to_bohr(ix, iy, iz);
-                        let r = p.length();
-                        if r < 1e-4 || r >= BOHR_HALF {
-                            continue;
-                        }
-                        let bin = ((r / BOHR_HALF) * (BINS - 1) as f32).round() as usize;
-                        let bin = bin.min(BINS - 1);
-                        let y_lm = angular(orb, p, r);
-                        let g = off + grid_index(ix, iy, iz);
-                        num[bin] += re[g] * y_lm;
-                        den[bin] += y_lm * y_lm;
-                    }
-                }
-            }
-            for b in 0..BINS {
-                num[b] = if den[b] > 1e-8 { num[b] / den[b] } else { 0.0 };
-            }
-            if orb == 0 && den[0] <= 1e-8 {
-                num[0] = num[1];
-            }
-            for iz in 1..(GRID - 1) {
-                for iy in 1..(GRID - 1) {
-                    for ix in 1..(GRID - 1) {
-                        let p = index_to_bohr(ix, iy, iz);
-                        let r = p.length();
-                        let g = off + grid_index(ix, iy, iz);
-                        if r >= BOHR_HALF {
-                            re[g] = 0.0;
-                            continue;
-                        }
-                        if r < 1e-4 {
-                            re[g] = if orb == 0 { num[0] } else { 0.0 };
-                            continue;
-                        }
-                        let fb =
-                            ((r / BOHR_HALF) * (BINS - 1) as f32).clamp(0.0, (BINS - 2) as f32);
-                        let b0 = fb as usize;
-                        let frac = fb - b0 as f32;
-                        let radial = num[b0] * (1.0 - frac) + num[b0 + 1] * frac;
-                        let y_lm = angular(orb, p, r);
-                        re[g] = radial * y_lm;
-                    }
-                }
-            }
-        }
-        self.orthonormalize_gram_schmidt();
     }
 
     /// Parallel zero-copy evaluation of density ρ(r,t), shell-balanced density, and current J.

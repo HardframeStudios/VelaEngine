@@ -1,9 +1,9 @@
 //! Reusable GPU resources and two alternating binding plans. No texture copies,
 //! bind-group creation, pipeline compilation or host reads on a steady-state frame.
 use crate::{PostSettings, contracts::*, gpu::PostInputs};
-use vela_shader::{
-    CompiledShader, FAST_PIPELINE_OPTIONS, ShaderError, create_checked_shader_module,
-};
+#[cfg(feature = "glsl")]
+use vela_shader::{CompiledShader, ShaderError};
+use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
 use wgpu as w;
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
@@ -111,6 +111,7 @@ impl Pipelines {
     }
 
     /// Build the pass for [`custom_tonemap_shader`].
+    #[cfg(feature = "glsl")]
     pub fn custom_tonemap(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
         let compiled = custom_tonemap_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
@@ -124,6 +125,7 @@ impl Pipelines {
     }
 
     /// Build the final display pass for [`display_transform_shader`].
+    #[cfg(feature = "glsl")]
     pub fn display_transform_pipeline(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
         let compiled = display_transform_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post display transform"));
@@ -175,6 +177,7 @@ impl Pipelines {
 }
 
 /// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no device.
+#[cfg(feature = "glsl")]
 pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
     let mut contract = post_contract();
     contract.entry_points.clear();
@@ -203,6 +206,7 @@ void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-6550
 /// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
 /// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
 /// filmic/AgX transform inside the final composite pass. Needs no device.
+#[cfg(feature = "glsl")]
 pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
     let mut contract = post_contract();
     contract.entry_points.clear();

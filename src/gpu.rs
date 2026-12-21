@@ -359,6 +359,8 @@ impl Stream {
         double_sided: &[u8],
         cam: Option<DagCameraHint<'_>>,
     ) {
+        #[cfg(not(feature = "virtual-geometry"))]
+        let _ = (double_sided, cam);
         self.args.clear();
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
@@ -372,6 +374,7 @@ impl Stream {
         self.multi_draw = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        #[cfg(feature = "virtual-geometry")]
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
             self.dag_jobs.reserve(self.clustered_instances.len() * 2);
@@ -623,10 +626,13 @@ pub use pool::{
     lock_scene, request_device,
 };
 
+#[cfg(feature = "clouds")]
 #[path = "gpu_cloud.rs"]
 pub mod cloud;
+#[cfg(feature = "clouds")]
 #[path = "gpu_cloud_layouts.rs"]
 pub mod cloud_layouts;
+#[cfg(feature = "clouds")]
 pub use cloud::{
     CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFrame,
     CloudRenderer, CloudStats,

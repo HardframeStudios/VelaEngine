@@ -5,11 +5,11 @@ use crate::{TextureError, TextureFormat};
 use std::sync::LazyLock;
 
 /// Remap linear quantized 3-bit index (0 = min/e1 .. 7 = max/e0) to BC4 palette order.
-const BC4_REMAP: [u8; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
+pub const BC4_REMAP: [u8; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
 /// Remap linear quantized 2-bit index (0 = c0 .. 3 = c1) to BC1 4-color palette order.
-const BC1_REMAP: [u8; 4] = [0, 2, 3, 1];
+pub const BC1_REMAP: [u8; 4] = [0, 2, 3, 1];
 /// BC7 Mode 6 4-bit interpolation weights (denominator = 64).
-const BC7_W4: [f32; 16] = [
+pub const BC7_W4: [f32; 16] = [
     0.0 / 64.0,
     4.0 / 64.0,
     9.0 / 64.0,
@@ -29,7 +29,7 @@ const BC7_W4: [f32; 16] = [
 ];
 
 /// Fixed-point reciprocal table `round((7 << 16) / span)` for `span in 1..=255`.
-const BC4_RECIP: [u32; 256] = {
+pub const BC4_RECIP: [u32; 256] = {
     let mut t = [0u32; 256];
     let mut s = 1usize;
     while s < 256 {
@@ -39,12 +39,12 @@ const BC4_RECIP: [u32; 256] = {
     t
 };
 
-struct SrgbLuts {
-    to_lin: [f32; 256],
-    to_srgb: [u8; 4096],
+pub struct SrgbLuts {
+    pub to_lin: [f32; 256],
+    pub to_srgb: [u8; 4096],
 }
 
-fn srgb_luts() -> &'static SrgbLuts {
+pub fn srgb_luts() -> &'static SrgbLuts {
     static LUTS: LazyLock<SrgbLuts> = LazyLock::new(|| {
         let mut to_lin = [0.0f32; 256];
         for (i, slot) in to_lin.iter_mut().enumerate() {

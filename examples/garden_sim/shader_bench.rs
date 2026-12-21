@@ -319,21 +319,8 @@ pub fn draw_shader_mode(
                 shader: Some((us, bytes)),
             },
         )?;
-        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("vela garden shader hud"),
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: w::LoadOp::Load,
-                    store: w::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
         demo.hud
-            .draw_without_depth(&demo.device, &demo.queue, &mut pass);
+            .render_overlay(&mut enc, &demo.device, &demo.queue, target);
     } else {
         demo.overlay.idle();
     }

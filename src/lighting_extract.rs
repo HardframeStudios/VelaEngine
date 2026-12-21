@@ -491,7 +491,9 @@ impl SceneLightingExtractor {
                     });
             } else {
                 let mut table = std::mem::take(&mut self.table);
-                table.sync(scene);
+                if !table.is_current(scene) {
+                    table.sync(scene);
+                }
                 self.local_shadows
                     .extract(local_shadows::LocalShadowExtractInput {
                         scene,

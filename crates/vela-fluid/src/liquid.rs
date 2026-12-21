@@ -25,6 +25,26 @@ pub struct Pair {
     pub gradient: Vec3,
     pub weight: f32,
 }
+pub const LIQUID_BUCKET_EMPTY: u8 = 0;
+pub const LIQUID_BUCKET_PURE: u8 = 1;
+pub const LIQUID_BUCKET_MIXED: u8 = 2;
+
+pub const LIQUID_FORWARD_OFFSETS: [[i32; 3]; 13] = [
+    [1, 0, 0],
+    [-1, 1, 0],
+    [0, 1, 0],
+    [1, 1, 0],
+    [-1, -1, 1],
+    [0, -1, 1],
+    [1, -1, 1],
+    [-1, 0, 1],
+    [0, 0, 1],
+    [1, 0, 1],
+    [-1, 1, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+];
+
 pub struct Liquid {
     pub parcels: Vec<Parcel>,
     pub scratch: Vec<Constraint>,
@@ -36,6 +56,21 @@ pub struct Liquid {
     /// Attractive acceleration at the free surface in m/s².
     pub cohesion: f32,
     pub dropped_pairs: usize,
+    /// Compact CSR spatial hash tables for SIMD 14-cell neighbor discovery (zero per-step alloc).
+    pub csr_counts: Vec<u32>,
+    pub csr_starts: Vec<u32>,
+    pub csr_ends: Vec<u32>,
+    pub csr_state: Vec<u8>,
+    pub csr_cell: Vec<[i32; 3]>,
+    pub csr_non_empty: Vec<u32>,
+    pub in_bucket: Vec<u32>,
+    pub sx: Vec<f32>,
+    pub sy: Vec<f32>,
+    pub sz: Vec<f32>,
+    pub scx: Vec<i32>,
+    pub scy: Vec<i32>,
+    pub scz: Vec<i32>,
+    pub sorig: Vec<u32>,
 }
 impl Liquid {
     pub fn new(capacity: usize, spacing: f32) -> Option<Self> {
@@ -46,16 +81,31 @@ impl Liquid {
         if pairs > isize::MAX as usize / size_of::<Pair>() {
             return None;
         }
+        let table = (capacity.max(8) * 2).next_power_of_two();
         Some(Self {
             parcels: Vec::with_capacity(capacity),
             scratch: vec![Constraint::default(); capacity],
-            buckets: vec![None; capacity.next_power_of_two() * 2],
+            buckets: Vec::new(),
             pairs: Vec::with_capacity(pairs),
             spacing,
             iterations: 3,
             viscosity: 0.085,
             cohesion: 6.,
             dropped_pairs: 0,
+            csr_counts: vec![0; table],
+            csr_starts: vec![0; table],
+            csr_ends: vec![0; table],
+            csr_state: vec![LIQUID_BUCKET_EMPTY; table],
+            csr_cell: vec![[0; 3]; table],
+            csr_non_empty: Vec::with_capacity(capacity.min(table)),
+            in_bucket: Vec::with_capacity(capacity),
+            sx: Vec::with_capacity(capacity),
+            sy: Vec::with_capacity(capacity),
+            sz: Vec::with_capacity(capacity),
+            scx: Vec::with_capacity(capacity),
+            scy: Vec::with_capacity(capacity),
+            scz: Vec::with_capacity(capacity),
+            sorig: Vec::with_capacity(capacity),
         })
     }
     /// Emit a complete ball or nothing if the remaining capacity is too small.
@@ -98,51 +148,303 @@ impl Liquid {
         (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)) as usize
             & mask
     }
-    /// Each unordered pair occurs once. Resolve hash collisions by comparing
-    /// full signed cell coordinates, including across the origin.
+    /// Each unordered pair occurs once using compact counting-sort CSR + 14-cell
+    /// half-neighborhood + SIMD (`NEON`/`SSE2`/`AVX2`) squared-distance filtering.
+    /// Resolve hash collisions by comparing full signed cell coordinates.
     pub fn neighbors(&mut self) {
-        if self.scratch.len() < self.parcels.len() {
-            self.scratch
-                .resize(self.parcels.len(), Constraint::default());
+        let n = self.parcels.len();
+        if self.scratch.len() < n {
+            self.scratch.resize(n, Constraint::default());
         }
         self.pairs.clear();
-        self.buckets.fill(None);
         self.dropped_pairs = 0;
-        let mask = self.buckets.len() - 1;
+        if n < 2 {
+            return;
+        }
+        let needed = (n.max(8) * 2).next_power_of_two();
+        if self.csr_counts.len() < needed {
+            self.csr_counts.clear();
+            self.csr_counts.resize(needed, 0);
+            self.csr_starts.clear();
+            self.csr_starts.resize(needed, 0);
+            self.csr_ends.clear();
+            self.csr_ends.resize(needed, 0);
+            self.csr_state.clear();
+            self.csr_state.resize(needed, LIQUID_BUCKET_EMPTY);
+            self.csr_cell.clear();
+            self.csr_cell.resize(needed, [0; 3]);
+            self.csr_non_empty.clear();
+        } else {
+            for &b in &self.csr_non_empty {
+                let idx = b as usize;
+                // SAFETY: Every `b` in `csr_non_empty` is `< csr_counts.len()`.
+                unsafe {
+                    *self.csr_counts.get_unchecked_mut(idx) = 0;
+                    *self.csr_starts.get_unchecked_mut(idx) = 0;
+                    *self.csr_ends.get_unchecked_mut(idx) = 0;
+                    *self.csr_state.get_unchecked_mut(idx) = LIQUID_BUCKET_EMPTY;
+                }
+            }
+            self.csr_non_empty.clear();
+        }
+        let mask = self.csr_counts.len() - 1;
         let h = self.spacing * 2.;
         let h2 = h * h;
         let inv_h = h.recip();
-        for i in 0..self.parcels.len() {
-            let p = self.scratch[i].predicted;
-            let cell = IVec3::from_array((p * inv_h).floor().to_array().map(|v| v as i32));
-            for z in -1..=1 {
-                for y in -1..=1 {
-                    for x in -1..=1 {
-                        let key = cell.wrapping_add(IVec3::new(x, y, z));
-                        let mut cursor = self.buckets[Self::bucket(key, mask)];
-                        while let Some(j) = cursor {
-                            let other = &self.scratch[j];
-                            cursor = other.next;
-                            if other.cell != key || p.distance_squared(other.predicted) >= h2 {
-                                continue;
-                            }
-                            if self.pairs.len() == self.pairs.capacity() {
-                                self.dropped_pairs += 1;
-                                continue;
-                            }
-                            self.pairs.push(Pair {
-                                a: i,
-                                b: j,
-                                gradient: Vec3::ZERO,
-                                weight: 0.,
+        self.in_bucket.resize(n, 0);
+        self.sx.resize(n, 0.);
+        self.sy.resize(n, 0.);
+        self.sz.resize(n, 0.);
+        self.scx.resize(n, 0);
+        self.scy.resize(n, 0);
+        self.scz.resize(n, 0);
+        self.sorig.resize(n, 0);
+
+        // Pass 1: hash, count, track pure/mixed buckets.
+        for i in 0..n {
+            // SAFETY: `i < n <= scratch.len()`.
+            let p = unsafe { self.scratch.get_unchecked(i).predicted };
+            let cx = (p.x * inv_h).floor() as i32;
+            let cy = (p.y * inv_h).floor() as i32;
+            let cz = (p.z * inv_h).floor() as i32;
+            let b = Self::bucket(IVec3::new(cx, cy, cz), mask);
+            unsafe {
+                self.scratch.get_unchecked_mut(i).cell = IVec3::new(cx, cy, cz);
+                *self.in_bucket.get_unchecked_mut(i) = b as u32;
+                let st = self.csr_state.get_unchecked_mut(b);
+                if *st == LIQUID_BUCKET_EMPTY {
+                    *st = LIQUID_BUCKET_PURE;
+                    *self.csr_cell.get_unchecked_mut(b) = [cx, cy, cz];
+                    self.csr_non_empty.push(b as u32);
+                } else if *st == LIQUID_BUCKET_PURE
+                    && *self.csr_cell.get_unchecked(b) != [cx, cy, cz]
+                {
+                    *st = LIQUID_BUCKET_MIXED;
+                }
+                *self.csr_counts.get_unchecked_mut(b) += 1;
+            }
+        }
+
+        // Pass 2: sparse prefix sum over occupied buckets.
+        let mut cursor = 0u32;
+        for &b in &self.csr_non_empty {
+            let idx = b as usize;
+            unsafe {
+                let c = *self.csr_counts.get_unchecked(idx);
+                *self.csr_starts.get_unchecked_mut(idx) = cursor;
+                *self.csr_ends.get_unchecked_mut(idx) = cursor;
+                cursor += c;
+            }
+        }
+
+        // Pass 3: scatter to cache-contiguous SoA arrays.
+        for i in 0..n {
+            unsafe {
+                let b = *self.in_bucket.get_unchecked(i) as usize;
+                let dst = *self.csr_ends.get_unchecked(b) as usize;
+                *self.csr_ends.get_unchecked_mut(b) = (dst + 1) as u32;
+                let s = self.scratch.get_unchecked(i);
+                *self.sx.get_unchecked_mut(dst) = s.predicted.x;
+                *self.sy.get_unchecked_mut(dst) = s.predicted.y;
+                *self.sz.get_unchecked_mut(dst) = s.predicted.z;
+                *self.scx.get_unchecked_mut(dst) = s.cell.x;
+                *self.scy.get_unchecked_mut(dst) = s.cell.y;
+                *self.scz.get_unchecked_mut(dst) = s.cell.z;
+                *self.sorig.get_unchecked_mut(dst) = i as u32;
+            }
+        }
+
+        // Pass 4: 14-cell half-neighborhood SIMD scan.
+        let cap = self.pairs.capacity();
+        let pairs_vec = &mut self.pairs;
+        let dropped = &mut self.dropped_pairs;
+        let mut push_pair = |ia: usize, ib: usize| {
+            if pairs_vec.len() == cap {
+                *dropped += 1;
+                return;
+            }
+            pairs_vec.push(Pair {
+                a: ia,
+                b: ib,
+                gradient: Vec3::ZERO,
+                weight: 0.,
+            });
+        };
+
+        let sx = self.sx.as_slice();
+        let sy = self.sy.as_slice();
+        let sz = self.sz.as_slice();
+        let scx = self.scx.as_slice();
+        let scy = self.scy.as_slice();
+        let scz = self.scz.as_slice();
+        let sorig = self.sorig.as_slice();
+
+        for &b_u32 in &self.csr_non_empty {
+            let b_idx = b_u32 as usize;
+            let (start, end, st) = unsafe {
+                (
+                    *self.csr_starts.get_unchecked(b_idx) as usize,
+                    *self.csr_ends.get_unchecked(b_idx) as usize,
+                    *self.csr_state.get_unchecked(b_idx),
+                )
+            };
+            if st == LIQUID_BUCKET_PURE {
+                let [cx, cy, cz] = unsafe { *self.csr_cell.get_unchecked(b_idx) };
+                for a in start..end.saturating_sub(1) {
+                    let (pa, ia) = unsafe {
+                        (
+                            [
+                                *sx.get_unchecked(a),
+                                *sy.get_unchecked(a),
+                                *sz.get_unchecked(a),
+                            ],
+                            *sorig.get_unchecked(a) as usize,
+                        )
+                    };
+                    scan_liquid_pure(pa, h2, a + 1..end, sx, sy, sz, |j| {
+                        let ib = unsafe { *sorig.get_unchecked(j) as usize };
+                        push_pair(ia, ib);
+                    });
+                }
+                for [ox, oy, oz] in LIQUID_FORWARD_OFFSETS {
+                    let nc = [
+                        cx.wrapping_add(ox),
+                        cy.wrapping_add(oy),
+                        cz.wrapping_add(oz),
+                    ];
+                    let nh = Self::bucket(IVec3::from_array(nc), mask);
+                    let nst = unsafe { *self.csr_state.get_unchecked(nh) };
+                    if nst == LIQUID_BUCKET_EMPTY {
+                        continue;
+                    }
+                    let nstart = unsafe { *self.csr_starts.get_unchecked(nh) } as usize;
+                    let nend = unsafe { *self.csr_ends.get_unchecked(nh) } as usize;
+                    if nst == LIQUID_BUCKET_PURE {
+                        if unsafe { *self.csr_cell.get_unchecked(nh) } != nc {
+                            continue;
+                        }
+                        for a in start..end {
+                            let (pa, ia) = unsafe {
+                                (
+                                    [
+                                        *sx.get_unchecked(a),
+                                        *sy.get_unchecked(a),
+                                        *sz.get_unchecked(a),
+                                    ],
+                                    *sorig.get_unchecked(a) as usize,
+                                )
+                            };
+                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
+                                push_pair(ia, ib);
                             });
+                        }
+                    } else {
+                        for a in start..end {
+                            let (pa, ia) = unsafe {
+                                (
+                                    [
+                                        *sx.get_unchecked(a),
+                                        *sy.get_unchecked(a),
+                                        *sz.get_unchecked(a),
+                                    ],
+                                    *sorig.get_unchecked(a) as usize,
+                                )
+                            };
+                            for j in nstart..nend {
+                                unsafe {
+                                    if *scx.get_unchecked(j) != nc[0]
+                                        || *scy.get_unchecked(j) != nc[1]
+                                        || *scz.get_unchecked(j) != nc[2]
+                                    {
+                                        continue;
+                                    }
+                                    let dx = pa[0] - *sx.get_unchecked(j);
+                                    let dy = pa[1] - *sy.get_unchecked(j);
+                                    let dz = pa[2] - *sz.get_unchecked(j);
+                                    if dx * dx + dy * dy + dz * dz < h2 {
+                                        push_pair(ia, *sorig.get_unchecked(j) as usize);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for a in start..end {
+                    let (pa, cell, ia) = unsafe {
+                        (
+                            [
+                                *sx.get_unchecked(a),
+                                *sy.get_unchecked(a),
+                                *sz.get_unchecked(a),
+                            ],
+                            [
+                                *scx.get_unchecked(a),
+                                *scy.get_unchecked(a),
+                                *scz.get_unchecked(a),
+                            ],
+                            *sorig.get_unchecked(a) as usize,
+                        )
+                    };
+                    for j in a + 1..end {
+                        unsafe {
+                            if *scx.get_unchecked(j) != cell[0]
+                                || *scy.get_unchecked(j) != cell[1]
+                                || *scz.get_unchecked(j) != cell[2]
+                            {
+                                continue;
+                            }
+                            let dx = pa[0] - *sx.get_unchecked(j);
+                            let dy = pa[1] - *sy.get_unchecked(j);
+                            let dz = pa[2] - *sz.get_unchecked(j);
+                            if dx * dx + dy * dy + dz * dz < h2 {
+                                push_pair(ia, *sorig.get_unchecked(j) as usize);
+                            }
+                        }
+                    }
+                    for [ox, oy, oz] in LIQUID_FORWARD_OFFSETS {
+                        let nc = [
+                            cell[0].wrapping_add(ox),
+                            cell[1].wrapping_add(oy),
+                            cell[2].wrapping_add(oz),
+                        ];
+                        let nh = Self::bucket(IVec3::from_array(nc), mask);
+                        let nst = unsafe { *self.csr_state.get_unchecked(nh) };
+                        if nst == LIQUID_BUCKET_EMPTY {
+                            continue;
+                        }
+                        let nstart = unsafe { *self.csr_starts.get_unchecked(nh) } as usize;
+                        let nend = unsafe { *self.csr_ends.get_unchecked(nh) } as usize;
+                        if nst == LIQUID_BUCKET_PURE {
+                            if unsafe { *self.csr_cell.get_unchecked(nh) } != nc {
+                                continue;
+                            }
+                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
+                                push_pair(ia, ib);
+                            });
+                        } else {
+                            for j in nstart..nend {
+                                unsafe {
+                                    if *scx.get_unchecked(j) != nc[0]
+                                        || *scy.get_unchecked(j) != nc[1]
+                                        || *scz.get_unchecked(j) != nc[2]
+                                    {
+                                        continue;
+                                    }
+                                    let dx = pa[0] - *sx.get_unchecked(j);
+                                    let dy = pa[1] - *sy.get_unchecked(j);
+                                    let dz = pa[2] - *sz.get_unchecked(j);
+                                    if dx * dx + dy * dy + dz * dz < h2 {
+                                        push_pair(ia, *sorig.get_unchecked(j) as usize);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            let index = Self::bucket(cell, mask);
-            self.scratch[i].cell = cell;
-            self.scratch[i].next = self.buckets[index].replace(i);
         }
     }
     /// Rebuild pairs from current positions after compaction or emission.
@@ -267,5 +569,130 @@ impl Liquid {
         for (p, s) in self.parcels.iter_mut().zip(rows) {
             p.velocity += s.sum;
         }
+    }
+}
+
+/// SIMD (`NEON` / `AVX2` / `SSE2`) squared-distance scan over a contiguous pure bucket slice.
+#[inline(always)]
+pub fn scan_liquid_pure(
+    a: [f32; 3],
+    h2: f32,
+    range: std::ops::Range<usize>,
+    sx: &[f32],
+    sy: &[f32],
+    sz: &[f32],
+    mut on_hit: impl FnMut(usize),
+) {
+    let [ax, ay, az] = a;
+    let mut j = range.start;
+    let end = range.end;
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON enabled; `j + 4 <= end <= sx.len() == sy.len() == sz.len()`.
+        unsafe {
+            let vax = vdupq_n_f32(ax);
+            let vay = vdupq_n_f32(ay);
+            let vaz = vdupq_n_f32(az);
+            let vh2 = vdupq_n_f32(h2);
+            let weights = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let px = sx.as_ptr();
+            let py = sy.as_ptr();
+            let pz = sz.as_ptr();
+            while j + 4 <= end {
+                let dx = vsubq_f32(vax, vld1q_f32(px.add(j)));
+                let dy = vsubq_f32(vay, vld1q_f32(py.add(j)));
+                let dz = vsubq_f32(vaz, vld1q_f32(pz.add(j)));
+                let d2 = vfmaq_f32(vfmaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz);
+                let mut mask = vaddvq_u32(vandq_u32(vcltq_f32(d2, vh2), weights));
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    on_hit(j + lane);
+                }
+                j += 4;
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: AVX2 enabled; `j + 8 <= end <= sx.len() == sy.len() == sz.len()`.
+        unsafe {
+            let vax = _mm256_set1_ps(ax);
+            let vay = _mm256_set1_ps(ay);
+            let vaz = _mm256_set1_ps(az);
+            let vh2 = _mm256_set1_ps(h2);
+            let px = sx.as_ptr();
+            let py = sy.as_ptr();
+            let pz = sz.as_ptr();
+            while j + 8 <= end {
+                let dx = _mm256_sub_ps(vax, _mm256_loadu_ps(px.add(j)));
+                let dy = _mm256_sub_ps(vay, _mm256_loadu_ps(py.add(j)));
+                let dz = _mm256_sub_ps(vaz, _mm256_loadu_ps(pz.add(j)));
+                let d2 = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                    _mm256_mul_ps(dz, dz),
+                );
+                let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, vh2)) as u32;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    on_hit(j + lane);
+                }
+                j += 8;
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "avx2")
+    ))]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 enabled; `j + 4 <= end <= sx.len() == sy.len() == sz.len()`.
+        unsafe {
+            let vax = _mm_set1_ps(ax);
+            let vay = _mm_set1_ps(ay);
+            let vaz = _mm_set1_ps(az);
+            let vh2 = _mm_set1_ps(h2);
+            let px = sx.as_ptr();
+            let py = sy.as_ptr();
+            let pz = sz.as_ptr();
+            while j + 4 <= end {
+                let dx = _mm_sub_ps(vax, _mm_loadu_ps(px.add(j)));
+                let dy = _mm_sub_ps(vay, _mm_loadu_ps(py.add(j)));
+                let dz = _mm_sub_ps(vaz, _mm_loadu_ps(pz.add(j)));
+                let d2 = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                    _mm_mul_ps(dz, dz),
+                );
+                let mut mask = _mm_movemask_ps(_mm_cmplt_ps(d2, vh2)) as u32;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    on_hit(j + lane);
+                }
+                j += 4;
+            }
+        }
+    }
+
+    while j < end {
+        // SAFETY: `j < end <= sx.len() == sy.len() == sz.len()`.
+        unsafe {
+            let dx = ax - *sx.get_unchecked(j);
+            let dy = ay - *sy.get_unchecked(j);
+            let dz = az - *sz.get_unchecked(j);
+            if dx * dx + dy * dy + dz * dz < h2 {
+                on_hit(j);
+            }
+        }
+        j += 1;
     }
 }

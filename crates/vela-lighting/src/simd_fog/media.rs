@@ -413,10 +413,10 @@ pub fn eval_local_fog_segment_x4(
                 midpoint[k] = 0.5 * (t0 + t1) * scale[k];
                 valid[k] = true;
             }
-            let p1 = phi1_neg_x4(u_h);
-            let exp_h = fast_exp_x4(exp_h_arg);
             let mut tau_h = [0.0f32; 4];
             if vol.height_density > 0.0 {
+                let p1 = phi1_neg_x4(u_h);
+                let exp_h = fast_exp_x4(exp_h_arg);
                 for k in 0..4 {
                     if valid[k] {
                         tau_h[k] = (vol.height_density * exp_h[k] * dt_arr[k] * p1[k]).max(0.0);

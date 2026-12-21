@@ -18,8 +18,6 @@ pub mod feedback;
 pub mod observatory;
 #[path = "rings/orbits.rs"]
 pub mod orbits;
-#[path = "shader_lab/readback.rs"]
-pub mod readback;
 #[path = "rings/window.rs"]
 pub mod window;
 use anyhow::{Context, Result, ensure};
@@ -63,7 +61,10 @@ impl Drop for Pack {
 }
 impl Pack {
     pub fn create(device: &w::Device, slots: u32) -> Result<WorldAssets> {
-        let path = std::env::temp_dir().join(format!("vela-world-{}.bin", std::process::id()));
+        static NEXT_PACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_PACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("vela-world-{}-{seq}.bin", std::process::id()));
         let mut file = BufWriter::with_capacity(256 << 10, File::create_new(&path)?);
         let pack = Self(path);
         let header = ImageHeader {
@@ -299,7 +300,6 @@ pub struct Survey {
     pub next: RenderList,
     pub inspector: Inspector,
     pub server: web::Server,
-    pub rgba: Vec<u8>,
     pub demand: Vec<u32>,
     pub time: Time,
     pub evicted: usize,
@@ -391,7 +391,6 @@ impl Survey {
             next: RenderList::new(),
             inspector,
             server,
-            rgba: Vec::with_capacity((WIDTH * HEIGHT * 4) as usize),
             demand: Vec::with_capacity(TEXTURES),
             time: Time::default(),
             evicted: 0,
@@ -419,7 +418,6 @@ impl Survey {
             cameras,
             next,
             inspector,
-            rgba,
             demand,
             time,
             evicted,
@@ -609,18 +607,18 @@ impl Survey {
                 .metric("Compacted early", live[0])
                 .metric("Compacted late", live[1])
                 .metric("Indirect candidates", pipe.whole_batches.len());
-            readback::read_texture_rgba(&manager.device, &manager.queue, target.texture(), rgba)?;
+            let mut rgb = Vec::with_capacity((WIDTH * HEIGHT * 3) as usize);
+            vela::devtools::readback::read_rgb(
+                &manager.device,
+                &manager.queue,
+                target.texture(),
+                &mut rgb,
+            )?;
             if frame == frames
                 && let Some(path) = &opts.output
             {
-                readback::save_ppm(path, WIDTH, HEIGHT, rgba)?;
+                vela::devtools::readback::save_rgb_image(WIDTH, HEIGHT, &rgb, path)?;
             }
-            let rgb = rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect();
             snap.pixels(devtools::Image::new(WIDTH, HEIGHT, rgb)?);
             inspector.recorder.publish(snap, flight.paused);
             println!(

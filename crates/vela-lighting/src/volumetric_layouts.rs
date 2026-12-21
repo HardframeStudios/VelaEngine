@@ -272,203 +272,30 @@ impl GpuFogUniform {
 
 /// Bind-group layout for `god_rays.glsl` (`god_rays_cs`).
 pub fn create_god_rays_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let cs = w::ShaderStages::COMPUTE;
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting god rays bgl"),
-        entries: &[
-            uniform_entry(0, cs),
-            depth_array_entry(1, cs),
-            depth_array_entry(2, cs),
-            cmp_sampler_entry(3, cs),
-            tex2d_entry(4, cs, false),
-            storage_ro_entry(5, cs),
-            storage_ro_entry(6, cs),
-            storage_ro_entry(7, cs),
-            storage_tex2d_entry(8, cs, w::TextureFormat::Rgba16Float),
-            #[cfg(feature = "local-shadows")]
-            depth_array_entry(9, cs),
-            #[cfg(feature = "local-shadows")]
-            uniform_entry(10, cs),
-            uniform_entry(13, cs),
-        ],
-    })
+    crate::contracts::god_rays_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting god rays bgl"),
+    )
 }
 
 /// Bind-group layout for `froxel_scatter.glsl` (`froxel_scatter_cs`).
 pub fn create_froxel_scatter_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let cs = w::ShaderStages::COMPUTE;
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting froxel scatter bgl"),
-        entries: &[
-            uniform_entry(0, cs),
-            depth_array_entry(1, cs),
-            depth_array_entry(2, cs),
-            cmp_sampler_entry(3, cs),
-            tex2d_entry(4, cs, false),
-            #[cfg(feature = "local-shadows")]
-            depth_array_entry(5, cs),
-            #[cfg(feature = "local-shadows")]
-            uniform_entry(6, cs),
-            storage_ro_entry(7, cs),
-            storage_ro_entry(8, cs),
-            storage_ro_entry(9, cs),
-            storage_ro_entry(10, cs),
-            storage_ro_entry(11, cs),
-            storage_tex3d_entry(12, cs, w::TextureFormat::Rgba16Float),
-            uniform_entry(13, cs),
-        ],
-    })
+    crate::contracts::froxel_scatter_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting froxel scatter bgl"),
+    )
 }
 
 /// Bind-group layout for `froxel_integrate.glsl` (`froxel_integrate_cs` — separate to prevent
 /// `TEXTURE_BINDING` / `STORAGE_BINDING` usage aliasing in `wgpu`).
 pub fn create_froxel_integrate_bgl(device: &w::Device) -> w::BindGroupLayout {
-    let cs = w::ShaderStages::COMPUTE;
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting froxel integrate bgl"),
-        entries: &[
-            uniform_entry(0, cs),
-            tex3d_entry(1, cs, false),
-            storage_tex3d_entry(2, cs, w::TextureFormat::Rgba16Float),
-            tex3d_entry(3, cs, true),
-            sampler_entry(4, cs),
-            storage_tex3d_entry(5, cs, w::TextureFormat::Rgba16Float),
-        ],
-    })
-}
-
-#[inline]
-pub fn uniform_entry(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Buffer {
-            ty: w::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn storage_ro_entry(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Buffer {
-            ty: w::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn depth_array_entry(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Depth,
-            view_dimension: w::TextureViewDimension::D2Array,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn tex2d_entry(
-    binding: u32,
-    visibility: w::ShaderStages,
-    filterable: bool,
-) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Float { filterable },
-            view_dimension: w::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn tex3d_entry(
-    binding: u32,
-    visibility: w::ShaderStages,
-    filterable: bool,
-) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Float { filterable },
-            view_dimension: w::TextureViewDimension::D3,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn storage_tex2d_entry(
-    binding: u32,
-    visibility: w::ShaderStages,
-    format: w::TextureFormat,
-) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::StorageTexture {
-            access: w::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: w::TextureViewDimension::D2,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn storage_tex3d_entry(
-    binding: u32,
-    visibility: w::ShaderStages,
-    format: w::TextureFormat,
-) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::StorageTexture {
-            access: w::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: w::TextureViewDimension::D3,
-        },
-        count: None,
-    }
-}
-
-#[inline]
-pub fn sampler_entry(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
-#[inline]
-pub fn cmp_sampler_entry(binding: u32, visibility: w::ShaderStages) -> w::BindGroupLayoutEntry {
-    w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
-        count: None,
-    }
+    crate::contracts::froxel_integrate_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting froxel integrate bgl"),
+    )
 }
 
 /// Compute `prev_clip_rel` centered at current `eye` for jitter-free temporal reprojection in

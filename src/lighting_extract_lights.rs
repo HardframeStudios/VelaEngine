@@ -43,11 +43,20 @@ impl SceneLightingExtractor {
         });
         let view_affine = view.view_matrix();
 
+        let total_lights = local_col.map_or(0, |c| c.ids.len())
+            + point_col.map_or(0, |c| c.ids.len())
+            + spot_col.map_or(0, |c| c.ids.len())
+            + rect_col.map_or(0, |c| c.ids.len());
         self.light_cx.clear();
         self.light_cy.clear();
         self.light_cz.clear();
         self.light_r.clear();
         self.light_sources.clear();
+        self.light_cx.reserve(total_lights);
+        self.light_cy.reserve(total_lights);
+        self.light_cz.reserve(total_lights);
+        self.light_r.reserve(total_lights);
+        self.light_sources.reserve(total_lights);
         const MIN_LIGHT_ENERGY: f32 = 1e-6;
         if let Some(lights) = local_col {
             for (row, (&id, light)) in lights.ids.iter().zip(&lights.values).enumerate() {
@@ -161,7 +170,8 @@ impl SceneLightingExtractor {
                         #[cfg(feature = "local-shadows")]
                         if light.cast_shadow {
                             let flux = light.color.max_element().max(0.0);
-                            let key_id = id.index() as u64;
+                            let key_id =
+                                (u64::from(id.generation & 0x00FF_FFFF) << 32) | u64::from(id.slot);
                             let s_kind = if light.is_spot() {
                                 ShadowLightKind::Spot {
                                     pos,
@@ -203,7 +213,9 @@ impl SceneLightingExtractor {
                             let flux = (pt.color * pt.intensity.max(0.0)).max_element();
                             shadow_cands.push(ShadowLightCandidate {
                                 light_index,
-                                key_id: (1u64 << 56) | id.index() as u64,
+                                key_id: (1u64 << 56)
+                                    | ((u64::from(id.generation & 0x00FF_FFFF) << 32)
+                                        | u64::from(id.slot)),
                                 flux,
                                 world_pos: pos,
                                 kind: ShadowLightKind::Point { pos, radius },
@@ -241,7 +253,9 @@ impl SceneLightingExtractor {
                             let flux = (sp.color * sp.intensity.max(0.0)).max_element();
                             shadow_cands.push(ShadowLightCandidate {
                                 light_index,
-                                key_id: (2u64 << 56) | id.index() as u64,
+                                key_id: (2u64 << 56)
+                                    | ((u64::from(id.generation & 0x00FF_FFFF) << 32)
+                                        | u64::from(id.slot)),
                                 flux,
                                 world_pos: pos,
                                 kind: ShadowLightKind::Spot {
@@ -307,7 +321,9 @@ impl SceneLightingExtractor {
                                 .max_element();
                             shadow_cands.push(ShadowLightCandidate {
                                 light_index,
-                                key_id: (3u64 << 56) | id.index() as u64,
+                                key_id: (3u64 << 56)
+                                    | ((u64::from(id.generation & 0x00FF_FFFF) << 32)
+                                        | u64::from(id.slot)),
                                 flux,
                                 world_pos: pos,
                                 kind: ShadowLightKind::RectArea {

@@ -41,3 +41,4 @@ post.encode(&queue, &mut encoder, PostInputs { color: &hdr, depth: &z, velocity:
 post.set_display_transform(Some("return color / (1.0 + color);"))?; // inside composite (vec3 color, vec2 uv); keeps TAA/meter history!
 post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;  // before TAA/meter/bloom
 ```
+- **Dynamic resolution telemetry (`dynamic-resolution`):** `ResolutionController` tracks `min_scale_observed`, `max_scale_observed`, `frames_at_min_scale`, and `resize_count` (and compares config via bit-equality so NaN configs never cause infinite resets). Pair with `PassTimings::frame_ms` (total GPU frame span populated by `StageTimers::poll`).

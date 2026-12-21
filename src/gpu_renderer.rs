@@ -1,15 +1,17 @@
 //! Core single-pass GPU [`Renderer`] and render-pass helpers.
 
 use super::{
-    BufferTooLarge, CloudEncode, CloudRenderer, DEPTH_FORMAT, GpuScene, ROW_ATTRIBUTES,
-    RenderError, SHADER, SharedGpuScene, Stream, VERTEX_ATTRIBUTES, lock_scene, wgpu as w,
+    BufferTooLarge, DEPTH_FORMAT, GpuScene, ROW_ATTRIBUTES, RenderError, SHADER, SharedGpuScene,
+    Stream, VERTEX_ATTRIBUTES, lock_scene, wgpu as w,
 };
+#[cfg(feature = "clouds")]
+use super::{CloudEncode, CloudRenderer};
 use crate::{
     geometry::Vertex,
     lights::DirectionalLight,
     scene::{Object, Scene},
     shader::{
-        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError, compile_glsl_str,
+        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
         create_checked_shader_module, create_trusted_shader_module, scene_contract,
     },
     view::{Camera, Light, RenderList},
@@ -45,6 +47,7 @@ pub struct Renderer {
     /// Reusable caster list for automatic directional shadows in [`Renderer::render`].
     pub shadow_list: RenderList,
     /// Lazily constructed sphere-cloud renderer used when [`Renderer::render`] sees [`crate::cloud::SphereCloud`]s.
+    #[cfg(feature = "clouds")]
     pub cloud: Option<CloudRenderer>,
     /// Depth target of [`Renderer::render`] and the size it was created for.
     pub depth: Option<(w::TextureView, [u32; 2])>,
@@ -67,10 +70,13 @@ impl Renderer {
             .instances
             .scatter
             .get_or_insert_with(|| super::pool::InstanceScatterState::new(&self.device));
+        #[cfg(feature = "clouds")]
         if clouds {
             self.cloud
                 .get_or_insert_with(|| CloudRenderer::new(&self.device, self.surface_format));
         }
+        #[cfg(not(feature = "clouds"))]
+        let _ = clouds;
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
             pbr.blend_pipeline.get_or_insert_with(|| {
@@ -138,7 +144,8 @@ impl Renderer {
             &compiled.wgsl,
         ))
     }
-    /// Compile GLSL `#version 450` source against [`scene_contract`] and construct a renderer.
+    /// Compile GLSL `#version 450` source against [`crate::shader::scene_contract`] and construct a renderer.
+    #[cfg(feature = "glsl")]
     pub fn with_glsl(
         device: &w::Device,
         format: w::TextureFormat,
@@ -146,7 +153,11 @@ impl Renderer {
         glsl_source: &str,
         includes: &[(&str, &str)],
     ) -> Result<Self, ShaderError> {
-        let compiled = compile_glsl_str(glsl_source, includes, scene_contract())?;
+        let compiled = crate::shader::compile_glsl_str(
+            glsl_source,
+            includes,
+            crate::shader::scene_contract(),
+        )?;
         Self::with_compiled_shader(device, format, shadow_size, &compiled)
     }
     /// Compile a Three.js-style TSL [`NodeMaterial`] against [`scene_contract`] and construct a renderer.
@@ -253,6 +264,7 @@ impl Renderer {
             casters: Stream::default(),
             list: RenderList::new(),
             shadow_list: RenderList::new(),
+            #[cfg(feature = "clouds")]
             cloud: None,
             depth: None,
             shadows: false,
@@ -321,7 +333,9 @@ impl Renderer {
             let mut gpu = lock_scene(&self.scene_gpu);
             gpu.instances.flush_scatter(&mut encoder);
         }
+        #[cfg(feature = "clouds")]
         let has_clouds = self.list.has_clouds();
+        #[cfg(feature = "clouds")]
         if has_clouds {
             let cloud = self
                 .cloud
@@ -344,6 +358,7 @@ impl Renderer {
         if let Some((depth, _)) = &self.depth {
             let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
             self.draw_opaque(&mut pass);
+            #[cfg(feature = "clouds")]
             if has_clouds && let Some(cloud) = &self.cloud {
                 cloud.draw(&mut pass);
             }

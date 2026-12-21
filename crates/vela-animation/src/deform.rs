@@ -39,9 +39,70 @@ impl MorphTargets {
             if w == 0. {
                 continue;
             }
-            for (p, d) in out.iter_mut().zip(deltas) {
-                p.position += d.position * w;
-                p.normal += d.normal * w;
+            let floats = self.vertices * 6;
+            const {
+                assert!(size_of::<SurfacePoint>() == 24 && align_of::<SurfacePoint>() == 4);
+            }
+            #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+            let done_f = {
+                use std::arch::aarch64::*;
+                let mut idx = 0usize;
+                // SAFETY: NEON enabled; `SurfacePoint` is 6 contiguous `f32`s, both slices have `floats` elements.
+                unsafe {
+                    let vw = vdupq_n_f32(w);
+                    let op = out.as_mut_ptr().cast::<f32>();
+                    let dp = deltas.as_ptr().cast::<f32>();
+                    while idx + 8 <= floats {
+                        let o0 = vld1q_f32(op.add(idx));
+                        let o1 = vld1q_f32(op.add(idx + 4));
+                        vst1q_f32(op.add(idx), vfmaq_f32(o0, vld1q_f32(dp.add(idx)), vw));
+                        vst1q_f32(
+                            op.add(idx + 4),
+                            vfmaq_f32(o1, vld1q_f32(dp.add(idx + 4)), vw),
+                        );
+                        idx += 8;
+                    }
+                    while idx + 4 <= floats {
+                        let o0 = vld1q_f32(op.add(idx));
+                        vst1q_f32(op.add(idx), vfmaq_f32(o0, vld1q_f32(dp.add(idx)), vw));
+                        idx += 4;
+                    }
+                }
+                idx
+            };
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            let done_f = {
+                use std::arch::x86_64::*;
+                let mut idx = 0usize;
+                // SAFETY: SSE2 enabled; `SurfacePoint` is 6 contiguous `f32`s.
+                unsafe {
+                    let vw = _mm_set1_ps(w);
+                    let op = out.as_mut_ptr().cast::<f32>();
+                    let dp = deltas.as_ptr().cast::<f32>();
+                    while idx + 4 <= floats {
+                        let o0 = _mm_loadu_ps(op.add(idx));
+                        let d0 = _mm_loadu_ps(dp.add(idx));
+                        _mm_storeu_ps(op.add(idx), _mm_add_ps(o0, _mm_mul_ps(d0, vw)));
+                        idx += 4;
+                    }
+                }
+                idx
+            };
+            #[cfg(not(all(
+                feature = "simd",
+                any(
+                    all(target_arch = "aarch64", target_feature = "neon"),
+                    all(target_arch = "x86_64", target_feature = "sse2")
+                )
+            )))]
+            let done_f = 0usize;
+            // SAFETY: `done_f <= floats`, both pointers span `floats` f32s.
+            unsafe {
+                let op = out.as_mut_ptr().cast::<f32>();
+                let dp = deltas.as_ptr().cast::<f32>();
+                for idx in done_f..floats {
+                    *op.add(idx) += *dp.add(idx) * w;
+                }
             }
         }
         for p in out {

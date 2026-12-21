@@ -5,8 +5,6 @@ mod contracts;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=src/contracts.rs");
-    #[cfg(not(feature = "gpu"))]
-    let _ = vela_shader::StageMask::NONE;
     #[cfg(feature = "gpu")]
     {
         let all = contracts::all_lighting_contracts();
@@ -77,13 +75,7 @@ fn compile(
         (cfg!(feature = "local-shadows"), "VELA_LOCAL_SHADOWS"),
         (cfg!(feature = "spot-cookies"), "VELA_SPOT_COOKIES"),
     ];
-    for (enabled, symbol) in defines {
-        if enabled {
-            source
-                .source
-                .insert_str("#version 450".len(), &format!("\n#define {symbol} 1"));
-        }
-    }
+    source.define_enabled(&defines);
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();

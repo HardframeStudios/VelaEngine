@@ -206,7 +206,12 @@ impl Room {
         } else {
             self.stencil();
         }
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+        self.stencil_neon();
+        #[cfg(not(any(
+            all(feature = "simd", target_arch = "x86_64"),
+            all(feature = "simd", target_arch = "aarch64", target_feature = "neon")
+        )))]
         self.stencil();
         // Equal and opposite flux from the pressure-driven panel acceleration.
         // Keep the sparse pass separate from the vectorized air stencil.
@@ -223,6 +228,86 @@ impl Room {
             self.previous[i] += drive * (self.neighbor[i] / (COURANT * COURANT));
         }
         std::mem::swap(&mut self.pressure, &mut self.previous);
+    }
+    /// Explicit 2x-unrolled NEON FMA stencil (8 cells per loop iteration).
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    pub fn stencil_neon(&mut self) {
+        use std::arch::aarch64::*;
+        let w = self.width;
+        let p = &self.pressure;
+        let end = p.len() - w;
+        let n = end - w;
+        let dst = &mut self.previous[w..end];
+        let center = &self.center[w..end];
+        let neighbor = &self.neighbor[w..end];
+        let memory = &self.memory[w..end];
+        let (left, right) = (&p[w - 1..end - 1], &p[w + 1..end + 1]);
+        let (up, down) = (&p[..n], &p[2 * w..]);
+        let now = &p[w..end];
+        let mut i = 0usize;
+        // SAFETY: NEON enabled; every slice above has length `>= n` and `dst` is disjoint from all inputs.
+        unsafe {
+            let lp = left.as_ptr();
+            let rp = right.as_ptr();
+            let up_p = up.as_ptr();
+            let dp = down.as_ptr();
+            let np = now.as_ptr();
+            let cp = center.as_ptr();
+            let nbp = neighbor.as_ptr();
+            let mp = memory.as_ptr();
+            let out = dst.as_mut_ptr();
+            while i + 8 <= n {
+                let nb0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(lp.add(i)), vld1q_f32(rp.add(i))),
+                    vaddq_f32(vld1q_f32(up_p.add(i)), vld1q_f32(dp.add(i))),
+                );
+                let nb1 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(lp.add(i + 4)), vld1q_f32(rp.add(i + 4))),
+                    vaddq_f32(vld1q_f32(up_p.add(i + 4)), vld1q_f32(dp.add(i + 4))),
+                );
+                let cur0 = vld1q_f32(np.add(i));
+                let cur1 = vld1q_f32(np.add(i + 4));
+                let lap0 = vfmsq_f32(nb0, vld1q_f32(cp.add(i)), cur0);
+                let lap1 = vfmsq_f32(nb1, vld1q_f32(cp.add(i + 4)), cur1);
+                let vel0 = vsubq_f32(cur0, vld1q_f32(out.add(i)));
+                let vel1 = vsubq_f32(cur1, vld1q_f32(out.add(i + 4)));
+                let acc0 = vfmaq_f32(
+                    vmulq_f32(vld1q_f32(mp.add(i)), vel0),
+                    vld1q_f32(nbp.add(i)),
+                    lap0,
+                );
+                let acc1 = vfmaq_f32(
+                    vmulq_f32(vld1q_f32(mp.add(i + 4)), vel1),
+                    vld1q_f32(nbp.add(i + 4)),
+                    lap1,
+                );
+                vst1q_f32(out.add(i), vaddq_f32(cur0, acc0));
+                vst1q_f32(out.add(i + 4), vaddq_f32(cur1, acc1));
+                i += 8;
+            }
+            while i + 4 <= n {
+                let nb0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(lp.add(i)), vld1q_f32(rp.add(i))),
+                    vaddq_f32(vld1q_f32(up_p.add(i)), vld1q_f32(dp.add(i))),
+                );
+                let cur0 = vld1q_f32(np.add(i));
+                let lap0 = vfmsq_f32(nb0, vld1q_f32(cp.add(i)), cur0);
+                let vel0 = vsubq_f32(cur0, vld1q_f32(out.add(i)));
+                let acc0 = vfmaq_f32(
+                    vmulq_f32(vld1q_f32(mp.add(i)), vel0),
+                    vld1q_f32(nbp.add(i)),
+                    lap0,
+                );
+                vst1q_f32(out.add(i), vaddq_f32(cur0, acc0));
+                i += 4;
+            }
+        }
+        for i in i..n {
+            let neighbors = (left[i] + right[i]) + (up[i] + down[i]);
+            let laplacian = neighbors - center[i] * now[i];
+            let velocity = now[i] - dst[i];
+            dst[i] = now[i] + (memory[i] * velocity + neighbor[i] * laplacian);
+        }
     }
     #[inline(always)]
     pub fn stencil(&mut self) {

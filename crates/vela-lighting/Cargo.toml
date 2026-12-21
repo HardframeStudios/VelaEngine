@@ -37,17 +37,17 @@ volumetric-fog = ["hdr"]
 aerial-perspective = ["hdr"]
 mip-blur = ["hdr"]
 sunset-clouds = ["hdr"]
-software = []
-gpu = ["dep:wgpu", "dep:bytemuck", "vela-shader/glsl"]
+software = ["dep:vela-shader"]
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:vela-shader", "vela-shader/wgpu"]
 full = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.1", default-features = false }
+vela-shader = { path = "../vela-shader", version = "0.1.1", optional = true, features = ["glsl"] }
 
 [dependencies]
 vela-ibl = { path = "../vela-ibl", version = "0.1.0", optional = true }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
-vela-shader = { path = "../vela-shader", version = "0.1.1", default-features = false }
+vela-shader = { path = "../vela-shader", version = "0.1.1", optional = true, default-features = false }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
 

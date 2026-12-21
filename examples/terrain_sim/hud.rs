@@ -5,11 +5,13 @@
 
 use super::TerrainDemo;
 use std::fmt::{self, Write};
-use vela::hud_kit::{Corner, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark};
+use vela::hud_kit::{
+    Corner, MfdLayout as Layout, Spark, anchor, bars, bounds, chip, chrome, segments, space, spark,
+};
 use vela::{
     input::Actions,
     lighting::{OcclusionStats, PassTimings},
-    ui::{Element, Point, Ui, button, column, row, text},
+    ui::{Element, Ui, button, column, row, text},
     view::ViewStats,
     winit::{event::MouseButton, keyboard::KeyCode},
 };
@@ -79,32 +81,6 @@ impl Overlay {
     }
 }
 
-/// Physical-pixel metrics shared by every panel.
-#[derive(Clone, Copy, Debug)]
-pub struct Layout {
-    pub screen: Point,
-    /// Integer text scale; keeps the 8×8 bitmap font crisp on HiDPI targets.
-    pub k: f32,
-    pub px: f32,
-    pub margin: f32,
-}
-
-impl Layout {
-    pub fn new(width: u32, height: u32) -> Self {
-        let k = if width >= 2200 && height >= 1200 {
-            2.
-        } else {
-            1.
-        };
-        Self {
-            screen: [width as f32, height as f32],
-            k,
-            px: k,
-            margin: 14. * k,
-        }
-    }
-}
-
 /// Borrowed frame statistics the overlay reads each frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Readout {
@@ -122,32 +98,10 @@ pub struct Readout {
     pub cpu_ms: f64,
 }
 
-/// Append `label` in uppercase without allocating.
-pub fn upper(out: &mut String, label: &str) {
-    out.extend(label.chars().map(|c| c.to_ascii_uppercase()));
-}
-
-/// Compact count: `950`, `24.3K`, `4.61M`.
-pub fn count(out: &mut String, n: u64) -> fmt::Result {
-    match n {
-        0..1_000 => write!(out, "{n}"),
-        1_000..1_000_000 => write!(out, "{:.1}K", n as f64 / 1e3),
-        _ => write!(out, "{:.2}M", n as f64 / 1e6),
-    }
-}
-
-/// Milliseconds or `--` when the timer has no sample yet.
-pub fn millis(out: &mut String, ms: Option<f64>) -> fmt::Result {
-    match ms {
-        Some(ms) => write!(out, "{ms:5.2}"),
-        None => out.write_str("   --"),
-    }
-}
-
 impl TerrainDemo {
     /// Lay out the whole overlay for this frame.
     pub fn build_hud(&mut self, width: u32, height: u32, r: Readout) -> fmt::Result {
-        let l = Layout::new(width, height);
+        let l = Layout::for_viewport(width, height);
         let Layout { k, px, .. } = l;
         let summary = r.summary;
         let paused = self.paused;
@@ -189,13 +143,13 @@ impl TerrainDemo {
             summary.mean_ms, summary.p95_ms
         )?;
         gpu.push_str("GPU ");
-        millis(gpu, r.timings.total_ms())?;
+        chrome::fmt_millis(gpu, r.timings.total_ms())?;
         write!(cpu, "CPU {:5.2}", r.cpu_ms)?;
-        count(tris, r.stats.triangles)?;
-        count(total, r.triangles as u64)?;
+        chrome::fmt_count(tris, r.stats.triangles)?;
+        chrome::fmt_count(total, r.triangles as u64)?;
         write!(clus, "{}/{}", r.stats.clusters_visible, r.stats.clusters)?;
         write!(range, "{}", r.ranges)?;
-        upper(kernel, simd);
+        chrome::fmt_upper(kernel, simd);
         if r.dag_groups > 0 {
             write!(
                 dag,
@@ -224,7 +178,7 @@ impl TerrainDemo {
             r.timings.total_ms(),
         ];
         for (out, ms) in o.passes.iter_mut().zip(times) {
-            millis(out, ms)?;
+            chrome::fmt_millis(out, ms)?;
         }
 
         // Survey MFD: what the renderer draws and how.

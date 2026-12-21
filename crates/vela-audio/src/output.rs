@@ -7,6 +7,9 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
+/// Type-erased audio render callback shared across output sample formats.
+pub type RenderCallback = Box<dyn FnMut(&mut [Frame]) + Send>;
+
 pub struct Output {
     pub device: Device,
     pub config: SupportedStreamConfig,
@@ -24,6 +27,8 @@ impl Output {
         render: impl FnMut(&mut [Frame]) + Send + 'static,
         on_error: impl FnMut(Error) + Send + 'static,
     ) -> Result<Stream, Error> {
+        let render: RenderCallback = Box::new(render);
+        let on_error: Box<dyn FnMut(Error) + Send> = Box::new(on_error);
         match self.config.sample_format() {
             SampleFormat::F32 => self.start::<f32>(render, on_error),
             SampleFormat::I16 => self.start::<i16>(render, on_error),
@@ -40,7 +45,7 @@ impl Output {
         data: &mut [T],
         channels: usize,
         scratch: &mut [Frame],
-        render: &mut impl FnMut(&mut [Frame]),
+        render: &mut (impl FnMut(&mut [Frame]) + ?Sized),
     ) {
         let chunk_size = channels.saturating_mul(scratch.len());
         if chunk_size == 0 {
@@ -79,14 +84,14 @@ impl Output {
     }
     pub fn start<T: SizedSample + FromSample<f32>>(
         &self,
-        mut render: impl FnMut(&mut [Frame]) + Send + 'static,
-        on_error: impl FnMut(Error) + Send + 'static,
+        mut render: RenderCallback,
+        on_error: Box<dyn FnMut(Error) + Send>,
     ) -> Result<Stream, Error> {
         let channels = usize::from(self.config.channels());
         let mut scratch = [[0.; 2]; 512];
         let stream = self.device.build_output_stream(
             self.config.config(),
-            move |data: &mut [T], _| Self::render_into(data, channels, &mut scratch, &mut render),
+            move |data: &mut [T], _| Self::render_into(data, channels, &mut scratch, &mut *render),
             on_error,
             None,
         )?;

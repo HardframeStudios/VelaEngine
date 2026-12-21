@@ -1,6 +1,34 @@
 use crate::{Capsule, Filter, SpatialWorld};
 use glam::Vec3;
 
+/// Why [`Character::try_climb`] declined a curb/stair step-up attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClimbRejection {
+    NoHorizontalMotion,
+    BlockedHeadroom,
+    BlockedForward,
+    NoLandingSurface,
+    UnwalkableLanding,
+    RiseOutOfRange,
+}
+
+/// Diagnostic outcome of [`Character::try_climb`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClimbOutcome {
+    Climbed {
+        rise: f32,
+        normal: Vec3,
+        collider_id: u32,
+    },
+    Rejected(ClimbRejection),
+}
+
+impl ClimbOutcome {
+    pub fn climbed(self) -> bool {
+        matches!(self, Self::Climbed { .. })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Character {
     pub body: Capsule,
@@ -15,6 +43,8 @@ pub struct Character {
     /// Maximum grounded curb rise, in world units. Zero disables extra casts.
     pub step_height: f32,
     pub skin: f32,
+    /// Outcome of the most recent stair/curb climb attempt, for debugging.
+    pub last_climb: Option<ClimbOutcome>,
 }
 impl Character {
     pub fn new(body: Capsule) -> Self {
@@ -29,6 +59,7 @@ impl Character {
             snap: 0.12,
             step_height: 0.,
             skin: 0.001,
+            last_climb: None,
         }
     }
     pub fn feet(&self) -> Vec3 {
@@ -44,53 +75,115 @@ impl Character {
             .map_or(1., |(_, hit)| hit.fraction);
         self.body.center += offset * fraction;
     }
-    /// Try a swept up/forward/down detour. Never add horizontal distance. At
-    /// small tick sizes the foot may still be on the rounded lip: require a
-    /// walkable tread on that same collider within one radius ahead.
+    /// Try a swept up/forward/down detour. Never add horizontal distance.
     pub fn climb(&mut self, world: &SpatialWorld, delta: Vec3, threshold: f32) -> bool {
+        self.try_climb(world, delta, threshold, None).climbed()
+    }
+    /// Diagnostic stair/curb climb supporting partial headroom, partial forward
+    /// travel on narrow landings, adjacent landing colliders, and inward riser
+    /// tread probing for diagonal approaches.
+    pub fn try_climb(
+        &mut self,
+        world: &SpatialWorld,
+        delta: Vec3,
+        threshold: f32,
+        wall_normal: Option<Vec3>,
+    ) -> ClimbOutcome {
+        let outcome = self.try_climb_inner(world, delta, threshold, wall_normal);
+        self.last_climb = Some(outcome);
+        outcome
+    }
+    pub fn try_climb_inner(
+        &mut self,
+        world: &SpatialWorld,
+        delta: Vec3,
+        threshold: f32,
+        wall_normal: Option<Vec3>,
+    ) -> ClimbOutcome {
         let forward = Vec3::new(delta.x, 0., delta.z);
         let Some(dir) = forward.try_normalize() else {
-            return false;
+            return ClimbOutcome::Rejected(ClimbRejection::NoHorizontalMotion);
         };
-        let up = Vec3::Y * (self.step_height + self.skin);
+        let tol = self.body.sweep_tolerance();
+        let max_up = self.step_height + self.skin;
         let mut body = self.body;
-        if world.sweep_capsule(body, up, self.filter).is_some() {
-            return false;
-        }
+        let up_dist = match world.sweep_capsule(body, Vec3::Y * max_up, self.filter) {
+            None => max_up,
+            Some((_, hit)) => {
+                let clear = (max_up * hit.fraction - self.skin).max(0.);
+                if clear <= tol {
+                    return ClimbOutcome::Rejected(ClimbRejection::BlockedHeadroom);
+                }
+                clear
+            }
+        };
+        let up = Vec3::Y * up_dist;
         body.center += up;
-        if world.sweep_capsule(body, forward, self.filter).is_some() {
-            return false;
-        }
-        body.center += forward;
+        let fwd_actual = match world.sweep_capsule(body, forward, self.filter) {
+            None => forward,
+            Some((_, hit)) => {
+                let part = forward * hit.fraction;
+                if part.length_squared() <= tol * tol {
+                    return ClimbOutcome::Rejected(ClimbRejection::BlockedForward);
+                }
+                part
+            }
+        };
+        body.center += fwd_actual;
         let Some((id, hit)) = world.sweep_capsule(body, -up, self.filter) else {
-            return false;
+            return ClimbOutcome::Rejected(ClimbRejection::NoLandingSurface);
         };
         let mut normal = hit.contact.normal;
-        if normal.y <= 0. || hit.contact.depth > 0. {
-            return false;
+        let mut land_id = id;
+        if normal.y <= 0. || hit.contact.depth > self.skin * 2. + tol {
+            return ClimbOutcome::Rejected(ClimbRejection::UnwalkableLanding);
         }
         if normal.y < threshold {
-            let probe = self.feet() + forward + dir * self.body.radius + up;
-            let Some(tread) = world.raycast(probe, -Vec3::Y, up.y, self.filter) else {
-                return false;
-            };
-            if tread.id != id || tread.normal.y < threshold || tread.distance < self.skin {
-                return false;
+            // Foot capsule is on a rounded riser lip: verify a walkable tread ahead
+            // (along travel, inward from the riser normal, or inset for narrow treads).
+            // Allow adjacent landing colliders whose height matches the swept rise.
+            let rise_est = (up.y * (1. - hit.fraction)).max(0.);
+            let base = self.feet() + fwd_actual + up;
+            let inward = wall_normal.and_then(|wn| Vec3::new(-wn.x, 0., -wn.z).try_normalize());
+            let probes = [
+                Some(base + dir * self.body.radius),
+                inward.map(|n| base + n * (self.body.radius * 0.65)),
+                Some(base + dir * (self.body.radius * 0.35)),
+            ];
+            let mut found = None;
+            for probe in probes.into_iter().flatten() {
+                if let Some(tread) = world.raycast(probe, -Vec3::Y, up.y, self.filter) {
+                    let tread_rise = up.y - tread.distance;
+                    let height_ok = tread.id == id
+                        || (tread_rise > tol
+                            && tread_rise <= self.step_height + tol
+                            && (tread_rise - rise_est).abs() <= self.body.radius + self.skin);
+                    if tread.normal.y >= threshold && tread.distance >= self.skin && height_ok {
+                        found = Some((tread.id, tread.normal));
+                        break;
+                    }
+                }
             }
-            normal = tread.normal;
+            let Some((tid, tn)) = found else {
+                return ClimbOutcome::Rejected(ClimbRejection::UnwalkableLanding);
+            };
+            land_id = tid;
+            normal = tn;
         }
         // Stay within the vertical interval already swept clear.
         body.center.y += (self.skin - up.y * hit.fraction).min(0.);
         let rise = body.center.y - self.body.center.y;
-        if rise <= self.body.sweep_tolerance()
-            || rise > self.step_height + self.body.sweep_tolerance()
-        {
-            return false;
+        if rise <= tol || rise > self.step_height + tol {
+            return ClimbOutcome::Rejected(ClimbRejection::RiseOutOfRange);
         }
         self.body = body;
         self.ground = Some(normal);
         self.vertical_speed = 0.;
-        true
+        ClimbOutcome::Climbed {
+            rise,
+            normal,
+            collider_id: land_id,
+        }
     }
     /// Consume world-space horizontal *displacement* (e.g. root motion) at a
     /// fixed tick. The controller owns gravity, slope projection and jumping.
@@ -178,8 +271,8 @@ impl Character {
                 if self.step_height > 0.
                     && previous.is_some()
                     && !launched
-                    && hit.contact.depth == 0.
-                    && self.climb(world, delta, threshold)
+                    && hit.contact.depth <= self.skin * 2. + self.body.sweep_tolerance()
+                    && self.try_climb(world, delta, threshold, Some(n)).climbed()
                 {
                     return self.body.center - start;
                 }

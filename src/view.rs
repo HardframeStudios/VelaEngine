@@ -1,8 +1,10 @@
 //! Backend-neutral, owned snapshots. Nothing in the extracted list borrows the
 //! scene. Multiple cameras (or a renderer thread) can keep independent lists.
+#[cfg(feature = "clouds")]
+use crate::cloud::{CloudInstance, SphereCloud};
+#[cfg(feature = "virtual-geometry")]
+use crate::clusters::ClusterCull;
 use crate::{
-    cloud::{CloudInstance, SphereCloud},
-    clusters::ClusterCull,
     geometry::{Bounds, Geometry, Material, Mesh},
     scene::{Object, Scene},
     simd,
@@ -10,7 +12,9 @@ use crate::{
     three::InstancedMesh,
 };
 use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
-use std::{collections::HashMap, fmt, ops::Range};
+#[cfg(feature = "clouds")]
+use std::collections::HashMap;
+use std::{fmt, ops::Range};
 
 #[path = "view_kinds.rs"]
 pub mod kinds;
@@ -255,6 +259,7 @@ pub struct ClusterDraw {
     pub first_index: u32,
     pub index_count: u32,
 }
+#[cfg(feature = "clouds")]
 #[derive(Clone)]
 pub struct CloudBatch {
     pub cloud: SphereCloud,
@@ -320,8 +325,11 @@ pub struct RenderList {
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
+    #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
+    #[cfg(feature = "clouds")]
     pub cloud_instances: Vec<CloudInstance>,
+    #[cfg(feature = "clouds")]
     pub cloud_objects: Vec<Object>,
     /// Geometry key to batch index.
     pub groups: KeyMap<usize>,
@@ -346,6 +354,7 @@ pub struct RenderList {
     /// Next slot of every batch's clustered tail while instances are placed.
     pub tails: Vec<u32>,
     /// Cluster culling workspace.
+    #[cfg(feature = "virtual-geometry")]
     pub cluster_cull: ClusterCull,
     /// When `true`, clustered meshes are routed directly to GPU cluster culling
     /// without running CPU `ClusterCull::run` or returning early on wholly-inside boxes.
@@ -354,8 +363,10 @@ pub struct RenderList {
     /// `self.instances`, leaving `self.rows` + `self.table.instances` as the source of truth.
     pub skip_cpu_instances: bool,
     /// SphereCloud key to cloud batch index.
+    #[cfg(feature = "clouds")]
     pub cloud_groups: HashMap<usize, usize>,
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
+    #[cfg(feature = "clouds")]
     pub cloud_visible: Vec<(usize, usize)>,
     pub stats: ViewStats,
     /// CPU extraction time in milliseconds for the most recent `extract_filtered` call.
@@ -419,8 +430,11 @@ impl RenderList {
             objects: self.objects.clone(),
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
+            #[cfg(feature = "clouds")]
             cloud_batches: self.cloud_batches.clone(),
+            #[cfg(feature = "clouds")]
             cloud_instances: self.cloud_instances.clone(),
+            #[cfg(feature = "clouds")]
             cloud_objects: self.cloud_objects.clone(),
             stats: self.stats,
             extract_ms: self.extract_ms,
@@ -441,17 +455,37 @@ impl RenderList {
     pub fn batches(&self) -> &[Batch] {
         &self.batches
     }
+    #[cfg(feature = "clouds")]
     pub fn cloud_batches(&self) -> &[CloudBatch] {
         &self.cloud_batches
     }
+    #[cfg(feature = "clouds")]
     pub fn cloud_instances(&self) -> &[CloudInstance] {
         &self.cloud_instances
     }
+    #[cfg(feature = "clouds")]
     pub fn cloud_objects(&self) -> &[Object] {
         &self.cloud_objects
     }
+    pub fn cloud_count(&self) -> usize {
+        #[cfg(feature = "clouds")]
+        {
+            self.cloud_objects.len()
+        }
+        #[cfg(not(feature = "clouds"))]
+        {
+            0
+        }
+    }
     pub fn has_clouds(&self) -> bool {
-        !self.cloud_batches.is_empty()
+        #[cfg(feature = "clouds")]
+        {
+            !self.cloud_batches.is_empty()
+        }
+        #[cfg(not(feature = "clouds"))]
+        {
+            false
+        }
     }
     pub fn stats(&self) -> ViewStats {
         self.stats
@@ -592,9 +626,12 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
-        self.cloud_groups.clear();
-        self.cloud_batches.clear();
-        self.cloud_visible.clear();
+        #[cfg(feature = "clouds")]
+        {
+            self.cloud_groups.clear();
+            self.cloud_batches.clear();
+            self.cloud_visible.clear();
+        }
         self.stats = ViewStats::default();
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let planes = [w + x, w - x, w + y, w - y, z, w - z];
@@ -733,7 +770,10 @@ impl RenderList {
             self.rows.clear();
             self.instances.clear();
         }
+        #[cfg(feature = "clouds")]
         let res = self.extract_clouds(scene, camera, cam.layers, &planes);
+        #[cfg(not(feature = "clouds"))]
+        let res = Ok(());
         self.extract_ms = extract_start.elapsed().as_secs_f64() * 1000.0;
         res
     }
@@ -802,6 +842,7 @@ impl RenderList {
     /// the frustum, and record the runs in view. Kept out of line: the per-mesh
     /// loop of [`RenderList::classify`] stays small for scenes without clusters.
     #[inline(never)]
+    #[cfg(feature = "virtual-geometry")]
     pub fn classify_clusters(&mut self, ctx: &MeshExtractCtx, row: usize, batch: usize) {
         let geometry = self.batches[batch].geometry.clone();
         let Some(clusters) = geometry.clusters() else {

@@ -259,26 +259,24 @@ pub fn telemetry(
     let volume = tank.body.mass.volume
         + tank.body.liquid.parcels.len() as f32 * super::asteroid::SPACING.powi(3);
     h.text([x, y], 1.5 * s, muted, "WATER");
-    h.text(
-        [x + unit(115.), y],
-        1.5 * s,
-        aqua,
-        &format!("{volume:.1} M3"),
-    );
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(32);
+    let _ = write!(line, "{volume:.1} M3");
+    h.text([x + unit(115.), y], 1.5 * s, aqua, &line);
     h.rect([x, y + unit(24.), unit(224.), unit(1.5)], muted);
-    h.text(
-        [x, y + unit(40.)],
-        1.5 * s,
-        white,
-        &format!("{parcels:04} PBF  {:05} FX", tank.live() - parcels),
-    );
-    let rate = fps.map_or_else(|| "FIXED".to_owned(), |v| format!("{:3.0} FPS", v));
-    h.text(
-        [x, y + unit(68.)],
-        1.5 * s,
-        muted,
-        &format!("{}  {:4.2} MS", rate, tank.sim_ms),
-    );
+    line.clear();
+    let _ = write!(line, "{parcels:04} PBF  {:05} FX", tank.live() - parcels);
+    h.text([x, y + unit(40.)], 1.5 * s, white, &line);
+    line.clear();
+    match fps {
+        Some(v) => {
+            let _ = write!(line, "{v:3.0} FPS  {:4.2} MS", tank.sim_ms);
+        }
+        None => {
+            let _ = write!(line, "FIXED  {:4.2} MS", tank.sim_ms);
+        }
+    }
+    h.text([x, y + unit(68.)], 1.5 * s, muted, &line);
     let y = b - m - unit(48.);
     let mut x = (w - unit(1110.)) * 0.5;
     h.rect([x, y, unit(1110.), unit(48.)], ink);

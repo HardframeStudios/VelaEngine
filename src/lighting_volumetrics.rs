@@ -86,6 +86,7 @@ impl VolumetricExtractState {
         // 1. Blend iX-Ray-style spatial WeatherZones around camera position.
         self.weather_zones.clear();
         if let Some(zones) = scene.components.get::<WeatherZone>() {
+            self.weather_zones.reserve(zones.ids.len());
             for (&id, &zone) in zones.ids.iter().zip(&zones.values) {
                 if let Some(&world) = scene.slot_visible_world(id) {
                     self.weather_zones.push((world, zone));
@@ -107,6 +108,7 @@ impl VolumetricExtractState {
         if (active_vol & STAGE_LOCAL_FOG) != 0
             && let Some(vols) = scene.components.get::<LocalFogVolume>()
         {
+            self.volumes.reserve(vols.ids.len());
             for (&id, &vol) in vols.ids.iter().zip(&vols.values) {
                 let Some(&world) = scene.slot_visible_world(id) else {
                     continue;

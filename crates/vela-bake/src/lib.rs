@@ -61,6 +61,8 @@ pub struct BakeOptions {
     pub strip_tangents: bool,
     /// Fold constant/flat material textures into `Surface` scalar factors to save VRAM.
     pub fold_constant_maps: bool,
+    /// Preserve the metallic-roughness alpha channel as parallax height in packed ORMH textures (`Slot::Orm`).
+    pub preserve_orm_height: bool,
     /// Strength of vMF Toksvig normal-length variance folding into ORM roughness mips (`0.0` disables).
     pub toksvig_strength: f32,
     /// Optional JSON sidecar file supplying `AREA`, `WORLD`, and `VIEW_COLOR` scene components.
@@ -91,6 +93,7 @@ impl Default for BakeOptions {
             light_units: LightUnits::Compat,
             strip_tangents: false,
             fold_constant_maps: false,
+            preserve_orm_height: false,
             toksvig_strength: 1.0,
             scene_sidecar: None,
             slot: None,

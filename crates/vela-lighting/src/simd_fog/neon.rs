@@ -132,8 +132,12 @@ pub unsafe fn erfq(x: float32x4_t) -> float32x4_t {
 ///
 /// # Safety
 /// Caller must run on `aarch64`.
+/// Compute both `(phi1(-u), exp(-u))` from a single NEON `expq(-u)` evaluation.
+///
+/// # Safety
+/// NEON is mandatory on `aarch64`; pure register arithmetic.
 #[inline]
-pub unsafe fn phi1_negq(u: float32x4_t) -> float32x4_t {
+pub unsafe fn phi1_and_exp_negq(u: float32x4_t) -> (float32x4_t, float32x4_t) {
     // SAFETY: NEON is mandatory on aarch64; register-only math.
     unsafe {
         let small = vcltq_f32(vabsq_f32(u), vdupq_n_f32(1e-2));
@@ -146,7 +150,18 @@ pub unsafe fn phi1_negq(u: float32x4_t) -> float32x4_t {
             vmaxq_f32(vnegq_f32(u), vdupq_n_f32(-85.0)),
             vdupq_n_f32(40.0),
         );
-        let exact = vdivq_f32(vsubq_f32(one, expq(neg_u)), u_safe);
-        vbslq_f32(small, poly, exact)
+        let e = expq(neg_u);
+        let exact = vdivq_f32(vsubq_f32(one, e), u_safe);
+        (vbslq_f32(small, poly, exact), e)
     }
+}
+
+/// Evaluate `phi1(-u)` via NEON.
+///
+/// # Safety
+/// Requires NEON (mandatory on `aarch64`).
+#[inline]
+pub unsafe fn phi1_negq(u: float32x4_t) -> float32x4_t {
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe { phi1_and_exp_negq(u).0 }
 }

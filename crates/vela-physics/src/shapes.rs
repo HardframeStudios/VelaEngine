@@ -198,7 +198,7 @@ impl Aabb {
         let delta = self.center - obstacle.center;
         let overlap = self.half + obstacle.half - delta.abs();
         let depth = overlap.min_element();
-        if depth < 0. {
+        if !overlap.is_finite() || depth < 0. {
             return None;
         }
         let axis = if depth == overlap.x {

@@ -1,13 +1,18 @@
-//! On-demand native surface readback. Queue the copy before presentation; map,
-//! unpack padded rows and recycle staging buffers on the requesting thread.
-use super::{Frame, Image, Inspector, media};
-use media::anyhow::{self, Result, ensure};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+//! On-demand native surface readback, SIMD RGBA/BGRA->RGB24 unpacking, and PPM/PNG image export.
+use std::io::Write;
 use wgpu as w;
+#[cfg(feature = "devtools-capture")]
+use {
+    super::{Frame, Image, Inspector, media},
+    media::anyhow::{self, Result, ensure},
+    std::sync::{Arc, Mutex, mpsc},
+    std::time::{Duration, Instant},
+};
 
+#[cfg(feature = "devtools-capture")]
 pub type Pool = Arc<Mutex<Vec<w::Buffer>>>;
 
+#[cfg(feature = "devtools-capture")]
 impl Inspector {
     /// Some compositors stop providing drawables when the dashboard covers the
     /// window. Render offscreen only during a request, at most 60 times/s.
@@ -177,6 +182,8 @@ impl Inspector {
 }
 
 /// Drop alpha, optionally exchanging red and blue. No row padding in either slice.
+/// Uses NEON `vld4q_u8` + `vst3q_u8` (16 pixels = 64B -> 48B in two structure ops),
+/// x86_64 SSSE3 `_mm_shuffle_epi8`, and portable scalar fallback.
 pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
     assert_eq!(src.len() % 4, 0);
     assert_eq!(src.len() / 4 * 3, dst.len());
@@ -185,46 +192,50 @@ pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
         use std::arch::aarch64::*;
         let (input, tail) = src.as_chunks::<64>();
         let (output, rest) = dst.as_chunks_mut::<48>();
-        // Each 16-byte output spans two neighboring input vectors. Index
-        // channel n at 4*(n/3) + channel - 16*block, reversing RGB for BGRA.
-        for (pixels, rgb) in input.iter().zip(output) {
-            // SAFETY: NEON is enabled at compile time. The 64-byte input holds
-            // four full vectors, and all three unaligned stores fit in 48 bytes.
-            unsafe {
-                let p = pixels.as_ptr();
-                let q = rgb.as_mut_ptr();
-                let a = vld1q_u8(p);
-                let b = vld1q_u8(p.add(16));
-                let c = vld1q_u8(p.add(32));
-                let d = vld1q_u8(p.add(48));
-                let indices = if bgra {
-                    [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22]
-                } else {
-                    [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20]
-                };
-                let i = vld1q_u8(indices.as_ptr());
-                let indices = if bgra {
-                    [5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22, 21, 20, 26, 25]
-                } else {
-                    [5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25]
-                };
-                let j = vld1q_u8(indices.as_ptr());
-                let indices = if bgra {
-                    [
-                        8, 14, 13, 12, 18, 17, 16, 22, 21, 20, 26, 25, 24, 30, 29, 28,
-                    ]
-                } else {
-                    [
-                        10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30,
-                    ]
-                };
-                let k = vld1q_u8(indices.as_ptr());
-                vst1q_u8(q, vqtbl2q_u8(uint8x16x2_t(a, b), i));
-                vst1q_u8(q.add(16), vqtbl2q_u8(uint8x16x2_t(b, c), j));
-                vst1q_u8(q.add(32), vqtbl2q_u8(uint8x16x2_t(c, d), k));
+        if bgra {
+            for (pixels, rgb) in input.iter().zip(output) {
+                // SAFETY: NEON enabled; `pixels` is 64 bytes (16 BGRA pixels), `rgb` is 48 bytes.
+                unsafe {
+                    let c = vld4q_u8(pixels.as_ptr());
+                    vst3q_u8(rgb.as_mut_ptr(), uint8x16x3_t(c.2, c.1, c.0));
+                }
+            }
+        } else {
+            for (pixels, rgb) in input.iter().zip(output) {
+                // SAFETY: NEON enabled; `pixels` is 64 bytes (16 RGBA pixels), `rgb` is 48 bytes.
+                unsafe {
+                    let c = vld4q_u8(pixels.as_ptr());
+                    vst3q_u8(rgb.as_mut_ptr(), uint8x16x3_t(c.0, c.1, c.2));
+                }
             }
         }
         (tail, rest)
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    let (src, dst) = {
+        use std::arch::x86_64::*;
+        let (input, tail) = src.as_chunks::<16>();
+        let (output, rest) = dst.as_chunks_mut::<12>();
+        if input.len() >= 2 {
+            // SAFETY: SSSE3 enabled; every iteration writes 16 bytes for 12-byte output except the
+            // last chunk (safe because `output[..n-1]` always has >= 4 trailing bytes inside `dst`).
+            unsafe {
+                let shuf = if bgra {
+                    _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+                } else {
+                    _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+                };
+                let n = input.len() - 1;
+                for idx in 0..n {
+                    let v = _mm_loadu_si128(input[idx].as_ptr().cast());
+                    let packed = _mm_shuffle_epi8(v, shuf);
+                    _mm_storeu_si128(output[idx].as_mut_ptr().cast(), packed);
+                }
+                (&src[n * 16..], &mut dst[n * 12..])
+            }
+        } else {
+            (src, dst)
+        }
     };
     for (&[r, g, b, _], pixel) in src
         .as_chunks::<4>()
@@ -294,5 +305,210 @@ pub fn downscale_rgb_simd(rgb: &[u8], width: u32, height: u32, scale: u32) -> (u
         }
         return (dw as u32, dh as u32, out);
     }
-    media::downscale_rgb_box(rgb, width, height, scale)
+    #[cfg(feature = "devtools-capture")]
+    {
+        media::downscale_rgb_box(rgb, width, height, scale)
+    }
+    #[cfg(not(feature = "devtools-capture"))]
+    {
+        (width, height, rgb.to_vec())
+    }
+}
+
+/// Returns true for BGRA texture formats whose R and B channels must be swapped to RGB.
+#[inline]
+pub const fn is_bgra(format: w::TextureFormat) -> bool {
+    matches!(
+        format,
+        w::TextureFormat::Bgra8Unorm | w::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// Copy a `COPY_SRC` 8-bit color texture into a reusable `rgb` buffer (`width * height * 3` bytes)
+/// using a caller-owned `MAP_READ` staging buffer, SIMD `unpack`, and automatic BGRA swizzle.
+pub fn read_rgb_with(
+    readback: &w::Buffer,
+    rgb: &mut Vec<u8>,
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+) -> std::io::Result<(u32, u32)> {
+    let size = color.size();
+    let (width, height) = (size.width, size.height);
+    let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        color.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: readback,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(w::PollType::wait_indefinitely())
+        .map_err(std::io::Error::other)?;
+    rx.recv()
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)?;
+    let bytes = readback
+        .slice(..)
+        .get_mapped_range()
+        .map_err(std::io::Error::other)?;
+    let row_rgb = width as usize * 3;
+    rgb.resize(row_rgb * height as usize, 0);
+    let bgra = is_bgra(color.format());
+    for (src, dst) in bytes
+        .chunks_exact(stride as usize)
+        .zip(rgb.chunks_exact_mut(row_rgb))
+    {
+        unpack(&src[..width as usize * 4], dst, bgra);
+    }
+    drop(bytes);
+    readback.unmap();
+    Ok((width, height))
+}
+
+/// Copy a `COPY_SRC` 8-bit color texture into a reusable `rgb` buffer (`width * height * 3` bytes).
+pub fn read_rgb(
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+    rgb: &mut Vec<u8>,
+) -> std::io::Result<(u32, u32)> {
+    let size = color.size();
+    let stride = (size.width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela readback"),
+        size: u64::from(stride) * u64::from(size.height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    read_rgb_with(&readback, rgb, device, queue, color)
+}
+
+/// Write packed RGB24 bytes as a binary P6 PPM image in one buffered syscall.
+pub fn save_ppm_rgb(width: u32, height: u32, rgb: &[u8], path: &str) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(out, "P6\n{width} {height}\n255\n")?;
+    out.write_all(rgb)?;
+    out.flush()
+}
+
+/// Save packed RGB24 bytes to `path` (`.png` when `devtools-capture` is enabled, otherwise binary PPM).
+pub fn save_rgb_image(width: u32, height: u32, rgb: &[u8], path: &str) -> std::io::Result<()> {
+    #[cfg(feature = "devtools-capture")]
+    if path.ends_with(".png") {
+        let png = Image::new(width, height, rgb.to_vec())
+            .map_err(std::io::Error::other)?
+            .encode()
+            .map_err(std::io::Error::other)?;
+        return std::fs::write(path, png);
+    }
+    save_ppm_rgb(width, height, rgb, path)
+}
+
+/// Blocking texture capture saving `.png` (with `devtools-capture`) or `.ppm` via SIMD unpack.
+pub fn save_image(
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+    path: &str,
+) -> std::io::Result<()> {
+    let mut rgb = Vec::new();
+    let (w, h) = read_rgb(device, queue, color, &mut rgb)?;
+    #[cfg(feature = "devtools-capture")]
+    if path.ends_with(".png") {
+        let png = Image::new(w, h, rgb)
+            .map_err(std::io::Error::other)?
+            .encode()
+            .map_err(std::io::Error::other)?;
+        return std::fs::write(path, png);
+    }
+    save_ppm_rgb(w, h, &rgb, path)
+}
+
+/// Pooled variant of [`save_image`] reusing both the GPU staging buffer and CPU `rgb` buffer.
+pub fn save_image_with(
+    readback: &w::Buffer,
+    rgb: &mut Vec<u8>,
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+    path: &str,
+) -> std::io::Result<()> {
+    let (w, h) = read_rgb_with(readback, rgb, device, queue, color)?;
+    save_rgb_image(w, h, rgb, path)
+}
+
+/// Read an RGBA8 or BGRA8 `COPY_SRC` texture into tightly packed RGBA8 bytes (auto-swizzling BGRA).
+pub fn read_rgba(
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+    out_rgba: &mut Vec<u8>,
+) -> std::io::Result<(u32, u32)> {
+    let size = color.size();
+    let (width, height) = (size.width, size.height);
+    let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&w::BufferDescriptor {
+        label: Some("vela readback rgba"),
+        size: u64::from(stride) * u64::from(height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        color.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(w::PollType::wait_indefinitely())
+        .map_err(std::io::Error::other)?;
+    rx.recv()
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)?;
+    let bytes = readback
+        .slice(..)
+        .get_mapped_range()
+        .map_err(std::io::Error::other)?;
+    let bgra = is_bgra(color.format());
+    let total = (width as usize) * (height as usize) * 4;
+    out_rgba.clear();
+    out_rgba.reserve(total.saturating_sub(out_rgba.capacity()));
+    let row_bytes = width as usize * 4;
+    for row in bytes.chunks_exact(stride as usize) {
+        if bgra {
+            for px in row[..row_bytes].as_chunks::<4>().0 {
+                out_rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        } else {
+            out_rgba.extend_from_slice(&row[..row_bytes]);
+        }
+    }
+    drop(bytes);
+    readback.unmap();
+    Ok((width, height))
 }

@@ -20,7 +20,7 @@ pub fn point_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0. && d1 >= 0. && d3 <= 0. {
-        return a + ab * (d1 / (d1 - d3));
+        return a + ab * (d1 / (d1 - d3).max(1e-20));
     }
     let cp = p - c;
     let d5 = ab.dot(cp);
@@ -30,13 +30,13 @@ pub fn point_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0. && d2 >= 0. && d6 <= 0. {
-        return a + ac * (d2 / (d2 - d6));
+        return a + ac * (d2 / (d2 - d6).max(1e-20));
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0. && d4 >= d3 && d5 >= d6 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-20));
     }
-    a + (ab * vb + ac * vc) / (va + vb + vc)
+    a + (ab * vb + ac * vc) / (va + vb + vc).max(1e-20)
 }
 /// Closest vector from an edge to the vertical axis segment. For a fixed edge
 /// parameter the axis point is just the clamped height. The remaining convex
@@ -57,7 +57,7 @@ pub fn edge_delta(c: Capsule, a: Vec3, b: Vec3) -> Vec3 {
     let t = if h == y {
         t
     } else {
-        p.dot(d) / d.length_squared()
+        p.dot(d) / d.length_squared().max(1e-20)
     };
     let v = o - d * t.clamp(0., 1.);
     v - Vec3::Y * v.y.clamp(-c.half_segment, c.half_segment)

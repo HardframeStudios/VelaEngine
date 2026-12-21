@@ -45,6 +45,7 @@ impl Block {
 pub struct Field {
     pub cells: Vec<u32>,
     pub limit: f32,
+    pub inv_cell: f32,
     pub radius: f32,
 }
 impl Field {
@@ -58,6 +59,7 @@ impl Field {
         let mut field = Self {
             cells: vec![0; Self::SIDE * Self::SIDE],
             limit,
+            inv_cell: Self::SIDE as f32 * 0.5 / limit,
             radius,
         };
         for (i, b) in blocks.iter().enumerate() {
@@ -82,14 +84,15 @@ impl Field {
         }
         Some(field)
     }
-    #[inline]
+    #[inline(always)]
     pub fn bin(&self, value: f32) -> usize {
-        (((value + self.limit) * (Self::SIDE as f32 * 0.5 / self.limit)) as usize)
-            .min(Self::SIDE - 1)
+        (((value + self.limit) * self.inv_cell) as usize).min(Self::SIDE - 1)
     }
-    #[inline]
+    #[inline(always)]
     pub fn mask(&self, p: Vec3A) -> u32 {
-        self.cells[self.bin(p.z) * Self::SIDE + self.bin(p.x)]
+        let idx = self.bin(p.z) * Self::SIDE + self.bin(p.x);
+        // SAFETY: `bin` clamps both coordinates to `< Self::SIDE`, and `cells.len() == SIDE * SIDE`.
+        unsafe { *self.cells.get_unchecked(idx) }
     }
     /// Returns the contact normal and signed rise to the top of the obstacle.
     /// Prioritize a loaded wall over the floor at its foot, so the tread can

@@ -5,7 +5,7 @@ use crate::{Bake, BakeOptions, maps};
 use anyhow::Result;
 use gltf::{Document, material::AlphaMode};
 use image::{
-    Rgba, RgbaImage,
+    RgbaImage,
     imageops::{FilterType, resize},
 };
 use std::{borrow::Cow, collections::HashMap, path::Path};
@@ -223,10 +223,19 @@ pub fn import_selected_with_options(
                             entry.insert(fetch(id)?);
                         }
                     }
-                    let img = orm(
-                        ao.and_then(|i| decoded.get(&i)),
-                        mr.and_then(|i| decoded.get(&i)),
-                    );
+                    let img = if opts.preserve_orm_height {
+                        orm_with_height(
+                            ao.and_then(|i| decoded.get(&i)),
+                            mr.and_then(|i| decoded.get(&i)),
+                            None,
+                            true,
+                        )
+                    } else {
+                        orm(
+                            ao.and_then(|i| decoded.get(&i)),
+                            mr.and_then(|i| decoded.get(&i)),
+                        )
+                    };
                     for id in ao.into_iter().chain(mr) {
                         if let Some(count) = remaining.get_mut(&id) {
                             *count -= 1;
@@ -269,7 +278,11 @@ pub fn import_selected_with_options(
                     Slot::Base | Slot::Emissive => true,
                     // Strength is ignored without a sampled AO map. A constant
                     // roughness can still vary across Toksvig-corrected mips.
-                    Slot::Orm => c[0] == 255 && normal_variances.is_empty(),
+                    Slot::Orm => {
+                        c[0] == 255
+                            && (!opts.preserve_orm_height || c[3] == 255)
+                            && normal_variances.is_empty()
+                    }
                     Slot::Environment => false,
                 };
                 if foldable {
@@ -415,19 +428,49 @@ pub fn import_selected_with_options(
 }
 
 pub fn orm(ao: Option<&RgbaImage>, mr: Option<&RgbaImage>) -> RgbaImage {
+    orm_with_height(ao, mr, None, false)
+}
+
+/// Pack `[Occlusion, Roughness, Metallic, Height]` into `Slot::Orm`.
+/// When `height` is `Some`, its red channel fills alpha; otherwise when `preserve_mr_alpha`
+/// is `true`, `mr`'s alpha channel is preserved; otherwise alpha is `255`.
+pub fn orm_with_height(
+    ao: Option<&RgbaImage>,
+    mr: Option<&RgbaImage>,
+    height: Option<&RgbaImage>,
+    preserve_mr_alpha: bool,
+) -> RgbaImage {
     let (w, h) = ao
         .into_iter()
         .chain(mr)
+        .chain(height)
         .fold((1, 1), |(w, h), p| (w.max(p.width()), h.max(p.height())));
     let fit = |img: &RgbaImage| {
         (img.dimensions() != (w, h)).then(|| resize(img, w, h, FilterType::Triangle))
     };
-    let (a, b) = (ao.and_then(fit), mr.and_then(fit));
-    RgbaImage::from_fn(w, h, |x, y| {
-        let occlusion = a.as_ref().or(ao).map_or(255, |p| p.get_pixel(x, y)[0]);
-        let channels = b.as_ref().or(mr).map_or([255; 4], |p| p.get_pixel(x, y).0);
-        Rgba([occlusion, channels[1], channels[2], 255])
-    })
+    let (a, b, c) = (ao.and_then(fit), mr.and_then(fit), height.and_then(fit));
+    let a_raw = a.as_ref().or(ao).map(|p| p.as_raw().as_slice());
+    let b_raw = b.as_ref().or(mr).map(|p| p.as_raw().as_slice());
+    let c_raw = c.as_ref().or(height).map(|p| p.as_raw().as_slice());
+    let pixels = (w as usize) * (h as usize);
+    let mut out = vec![255u8; pixels * 4];
+    for i in 0..pixels {
+        let o = i * 4;
+        if let Some(ar) = a_raw {
+            out[o] = ar[o];
+        }
+        if let Some(br) = b_raw {
+            out[o + 1] = br[o + 1];
+            out[o + 2] = br[o + 2];
+            if c_raw.is_none() && preserve_mr_alpha {
+                out[o + 3] = br[o + 3];
+            }
+        }
+        if let Some(cr) = c_raw {
+            out[o + 3] = cr[o];
+        }
+    }
+    RgbaImage::from_raw(w, h, out).unwrap_or_else(|| RgbaImage::new(w, h))
 }
 
 /// Flip normal-map Y in place, preserving red, blue and alpha exactly (NEON + SSE2 + scalar).

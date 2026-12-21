@@ -1,9 +1,10 @@
 //! Secondary extraction helpers for [`RenderList`]: [`InstancedMesh`] rows and [`SphereCloud`]s.
-use super::{
-    Batch, CloudBatch, Instance, InstanceTable, RenderList, ViewError, ViewStats, in_frustum, lod,
-};
+use super::{Batch, Instance, InstanceTable, RenderList, ViewError, ViewStats, lod};
+#[cfg(feature = "clouds")]
+use super::{CloudBatch, in_frustum};
+#[cfg(feature = "clouds")]
+use crate::cloud::{self, CloudInstance, SphereCloud};
 use crate::{
-    cloud::{self, CloudInstance, SphereCloud},
     geometry::Mesh,
     scene::{Object, Scene},
     simd,
@@ -85,6 +86,7 @@ impl RenderList {
     }
 
     /// Extract visible [`SphereCloud`] instances for the current frustum.
+    #[cfg(feature = "clouds")]
     pub fn extract_clouds(
         &mut self,
         scene: &Scene,
@@ -225,12 +227,15 @@ impl RenderList {
         self.objects.extend_from_slice(&src.objects);
         self.batches.clear();
         self.batches.extend(src.batches.iter().cloned());
-        self.cloud_batches.clear();
-        self.cloud_batches.extend(src.cloud_batches.iter().cloned());
-        self.cloud_instances.clear();
-        self.cloud_instances.extend_from_slice(&src.cloud_instances);
-        self.cloud_objects.clear();
-        self.cloud_objects.extend_from_slice(&src.cloud_objects);
+        #[cfg(feature = "clouds")]
+        {
+            self.cloud_batches.clear();
+            self.cloud_batches.extend(src.cloud_batches.iter().cloned());
+            self.cloud_instances.clear();
+            self.cloud_instances.extend_from_slice(&src.cloud_instances);
+            self.cloud_objects.clear();
+            self.cloud_objects.extend_from_slice(&src.cloud_objects);
+        }
         self.stats = src.stats;
     }
 
@@ -275,11 +280,14 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
-        self.cloud_groups.clear();
-        self.cloud_batches.clear();
-        self.cloud_visible.clear();
-        self.cloud_instances.clear();
-        self.cloud_objects.clear();
+        #[cfg(feature = "clouds")]
+        {
+            self.cloud_groups.clear();
+            self.cloud_batches.clear();
+            self.cloud_visible.clear();
+            self.cloud_instances.clear();
+            self.cloud_objects.clear();
+        }
         self.stats = ViewStats::default();
         if table.is_empty() {
             self.objects.clear();

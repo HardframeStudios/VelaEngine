@@ -34,7 +34,7 @@ pub mod textures;
 pub mod window;
 
 use anyhow::{Context, Result};
-use devtools::{ShaderDevtools, ShaderSnapshot};
+use devtools::ShaderSnapshot;
 use materials::{DiffPipeline, compile_pair};
 use readback::ParityReport;
 use scene::GalleryScene;
@@ -281,7 +281,7 @@ pub struct ShaderLab {
     pub rgba_tsl: Vec<u8>,
     pub present_label: String,
     pub status: String,
-    pub dt_bridge: ShaderDevtools,
+    pub dt_bridge: vela::devtools::LiveBridge,
 }
 
 impl ShaderLab {
@@ -390,7 +390,12 @@ impl ShaderLab {
             pipe
         };
         let paused = opts.frozen;
-        let dt_bridge = ShaderDevtools::start(opts.port, opts.headless);
+        let dt_bridge = vela::devtools::LiveBridge::start(
+            90,
+            opts.port,
+            opts.headless,
+            Duration::from_millis(100),
+        );
 
         let rgba_cap = (width.max(1) as usize) * (height.max(1) as usize) * 4;
         Ok(Self {
@@ -703,21 +708,8 @@ impl ShaderLab {
                 )?;
                 self.gpu_ms = self.lighting.extractor.telemetry.timings.total_ms();
                 if self.opts.hud {
-                    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                        label: Some("lit gallery HUD"),
-                        color_attachments: &[Some(w::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: w::Operations {
-                                load: w::LoadOp::Load,
-                                store: w::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
                     self.hud
-                        .draw_without_depth(&self.device, &self.queue, &mut pass);
+                        .render_overlay(&mut encoder, &self.device, &self.queue, target);
                 }
             }
             mode => {
@@ -772,7 +764,7 @@ impl ShaderLab {
             cpu_ms,
             parity: self.parity,
         };
-        self.dt_bridge.publish(self.paused, &snap);
+        devtools::publish(&mut self.dt_bridge, self.paused, &snap);
         Ok(())
     }
 

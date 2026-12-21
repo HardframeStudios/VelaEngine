@@ -31,11 +31,44 @@ impl Default for Occlusion {
     }
 }
 
+/// Opt-in pose & epoch cache and per-frame ray budget for [`AudioScene::sync_occluded`].
+#[cfg(feature = "audio-occlusion")]
+#[derive(Clone, Copy, Debug)]
+pub struct OcclusionCacheConfig {
+    /// Enable cached occlusion reuse when listener, emitter, and `obstruction_epoch` stay within `position_epsilon`.
+    pub enabled: bool,
+    /// Position movement tolerance in metres before invalidating a cached transmission value.
+    pub position_epsilon: f32,
+    /// Maximum occlusion raycasts allowed per `sync_occluded` call (`usize::MAX` = unlimited).
+    pub ray_budget: usize,
+}
+#[cfg(feature = "audio-occlusion")]
+impl Default for OcclusionCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position_epsilon: 0.02,
+            ray_budget: usize::MAX,
+        }
+    }
+}
+
+/// Per-frame occlusion query counters recorded by [`AudioScene::sync_occluded`].
+#[cfg(feature = "audio-occlusion")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OcclusionStats {
+    pub cache_hits: usize,
+    pub rays_cast: usize,
+    pub deferred: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct Binding {
     pub handle: Option<AudioHandle>,
     pub sent: Option<(Emitter, f32)>,
     pub desired: Option<(Emitter, f32)>,
+    #[cfg(feature = "audio-occlusion")]
+    pub cached_occlusion: Option<(Vec3, Vec3, u64, f32)>,
 }
 
 /// One binding per logical playback slot. The first listener in scene order
@@ -45,6 +78,15 @@ pub struct AudioScene {
     pub bindings: Box<[Binding]>,
     pub listener: Listener,
     pub next: usize,
+    #[cfg(feature = "audio-occlusion")]
+    pub occlusion_cache: OcclusionCacheConfig,
+    /// Caller-incremented epoch bumped whenever doors/moving colliders change.
+    #[cfg(feature = "audio-occlusion")]
+    pub obstruction_epoch: u64,
+    #[cfg(feature = "audio-occlusion")]
+    pub occlusion_cursor: usize,
+    #[cfg(feature = "audio-occlusion")]
+    pub occlusion_stats: OcclusionStats,
 }
 impl AudioScene {
     pub fn new(control: AudioControl) -> Self {
@@ -53,6 +95,14 @@ impl AudioScene {
             control,
             listener: Listener::default(),
             next: 0,
+            #[cfg(feature = "audio-occlusion")]
+            occlusion_cache: OcclusionCacheConfig::default(),
+            #[cfg(feature = "audio-occlusion")]
+            obstruction_epoch: 0,
+            #[cfg(feature = "audio-occlusion")]
+            occlusion_cursor: 0,
+            #[cfg(feature = "audio-occlusion")]
+            occlusion_stats: OcclusionStats::default(),
         }
     }
 
@@ -84,11 +134,36 @@ impl AudioScene {
         scene: &Scene,
         world: &crate::physics::SpatialWorld,
     ) -> Result<(), AudioError> {
-        self.extract(scene, |object, origin, position| {
+        let cfg = self.occlusion_cache;
+        let epoch = self.obstruction_epoch;
+        let eps_sq = cfg.position_epsilon.max(0.) * cfg.position_epsilon.max(0.);
+        let mut stats = OcclusionStats::default();
+        let res = self.extract_with_binding(scene, |binding, object, origin, position| {
             let Some(obstruction) = scene.get::<Occlusion>(object) else {
+                binding.cached_occlusion = None;
                 return 1.;
             };
+            if cfg.enabled
+                && let Some((c_orig, c_pos, c_epoch, c_gain)) = binding.cached_occlusion
+                && c_epoch == epoch
+                && origin.distance_squared(c_orig) <= eps_sq
+                && position.distance_squared(c_pos) <= eps_sq
+            {
+                stats.cache_hits += 1;
+                return c_gain;
+            }
             let delta = position - origin;
+            let radius = obstruction.radius;
+            let need_rays = if radius.is_finite() && radius > 0. && delta.try_normalize().is_some()
+            {
+                5
+            } else {
+                1
+            };
+            if stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
+                stats.deferred += 1;
+                return binding.cached_occlusion.map_or(1., |c| c.3);
+            }
             let blocked = |ray: Vec3| {
                 let length = ray.length();
                 length > 0.
@@ -96,7 +171,6 @@ impl AudioScene {
                         .raycast(origin, ray, length.next_down(), obstruction.filter)
                         .is_some()
             };
-            let radius = obstruction.radius;
             let mut hits = u32::from(blocked(delta));
             let mut rays = 1;
             if radius.is_finite()
@@ -109,18 +183,24 @@ impl AudioScene {
                 }
                 rays = 5;
             }
-            if hits == 0 {
-                return 1.;
-            }
-            let t = obstruction.transmission.clamp(0., 1.);
-            // Equal-area samples represent independent patches of the source.
-            // Average power, not amplitude, for partially visible emitters.
-            if hits == rays {
-                t
+            stats.rays_cast += rays as usize;
+            let gain = if hits == 0 {
+                1.
             } else {
-                (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
-            }
-        })
+                let t = obstruction.transmission.clamp(0., 1.);
+                // Equal-area samples represent independent patches of the source.
+                // Average power, not amplitude, for partially visible emitters.
+                if hits == rays {
+                    t
+                } else {
+                    (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
+                }
+            };
+            binding.cached_occlusion = Some((origin, position, epoch, gain));
+            gain
+        });
+        self.occlusion_stats = stats;
+        res
     }
 
     /// Unchanged poses cost no queue traffic. On `QueueFull`, call again next
@@ -129,6 +209,16 @@ impl AudioScene {
         &mut self,
         scene: &Scene,
         mut transmission: impl FnMut(Object, Vec3, Vec3) -> f32,
+    ) -> Result<(), AudioError> {
+        self.extract_with_binding(scene, |_, object, origin, pos| {
+            transmission(object, origin, pos)
+        })
+    }
+
+    pub fn extract_with_binding(
+        &mut self,
+        scene: &Scene,
+        mut transmission: impl FnMut(&mut Binding, Object, Vec3, Vec3) -> f32,
     ) -> Result<(), AudioError> {
         self.control.collect();
         let listener = Self::listener_pose(scene);
@@ -142,13 +232,15 @@ impl AudioScene {
             }
             let binding = &mut self.bindings[h.slot];
             if binding.handle != Some(h) {
-                binding.handle = Some(h);
-                binding.sent = None;
+                *binding = Binding {
+                    handle: Some(h),
+                    ..Default::default()
+                };
             }
             let mut emitter = source.emitter;
             if let Some(world) = scene.world_matrix(object) {
                 emitter.position = world.transform_point3(emitter.position);
-                let gain = transmission(object, listener.position, emitter.position);
+                let gain = transmission(binding, object, listener.position, emitter.position);
                 binding.desired = Some((emitter, gain));
             } else {
                 binding.desired = binding.sent.or(Some((emitter, 0.)));

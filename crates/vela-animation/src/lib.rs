@@ -185,15 +185,11 @@ impl AnimationClip {
         let duration = tracks.iter().map(|t| t.duration).fold(0., f32::max);
         // Group linear rotation tracks contiguously so 4-wide SIMD slerp4 batches
         // hit 100% even when glTF channels arrive interleaved as (T, R, S, ...).
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "aarch64", target_feature = "neon"),
-                all(target_arch = "x86_64", target_feature = "sse2"),
-                all(target_arch = "wasm32", target_feature = "simd128"),
-            )
-        ))]
-        tracks.sort_by_key(|t| (!batchable(t), t.channel as u8, t.index));
+        tracks.sort_by_key(|t| {
+            let linear_rot =
+                t.channel == Channel::Rotation && t.interpolation == Interpolation::Linear;
+            (!linear_rot, t.channel as u8, t.index)
+        });
         Self {
             name: name.into(),
             duration,

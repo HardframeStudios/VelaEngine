@@ -2,13 +2,11 @@ mod atlas;
 mod hud;
 mod moon;
 mod runner;
-use super::{readback, report};
+use super::report;
 use vela::{
     particles::{Emitter, Particles, Pipeline},
     physics::{Aabb, Collider, Filter, Shape, SpatialWorld},
 };
-#[path = "../afterlight/orbit.rs"]
-mod orbit;
 #[path = "../afterlight/orbit_input.rs"]
 mod orbit_input;
 use hud::Input;
@@ -177,11 +175,13 @@ impl Chamber {
         })
     }
     fn orbit(&mut self, angles: Vec3, zoom: f32) -> Result<()> {
-        orbit::apply(
+        vela::input::OrbitRig::apply(
             self.scene.transform_mut(self.camera)?,
             self.moon.pivot,
             angles,
             zoom,
+            2.4,
+            9.8,
         );
         Ok(())
     }
@@ -350,20 +350,7 @@ impl Chamber {
             ),
             |encoder| {
                 if show_hud {
-                    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                        label: Some("runner telemetry"),
-                        color_attachments: &[Some(w::RenderPassColorAttachment {
-                            view: target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: w::Operations {
-                                load: w::LoadOp::Load,
-                                store: w::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
-                    hud.draw_without_depth(device, queue, &mut pass);
+                    hud.render_overlay(encoder, device, queue, target);
                 }
             },
         )?;
@@ -462,15 +449,7 @@ pub fn run() -> Result<()> {
         }
     }
     if let Some(path) = &demo.opts.output {
-        let mut rgba = Vec::with_capacity((SIZE[0] * SIZE[1] * 4) as usize);
-        let (w, h) = readback::read_texture_rgba(&r.device, &r.queue, &target, &mut rgba)?;
-        let rgb = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect();
-        std::fs::write(path, vela::devtools::Image::new(w, h, rgb)?.encode()?)?;
+        vela::devtools::readback::save_image(&r.device, &r.queue, &target, path)?;
     }
     Ok(())
 }

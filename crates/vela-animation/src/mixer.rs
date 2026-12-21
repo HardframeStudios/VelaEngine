@@ -420,7 +420,7 @@ impl AnimationMixer {
 }
 
 #[inline]
-fn blend_local_slice(dst: &mut [Local], from: &[Local], t: f32) {
+pub fn blend_local_slice(dst: &mut [Local], from: &[Local], t: f32) {
     let n = dst.len().min(from.len());
     #[cfg(all(
         feature = "simd",

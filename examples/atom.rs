@@ -13,8 +13,6 @@ pub mod lattice;
 pub mod model;
 #[path = "atom_sim/pool.rs"]
 pub mod pool;
-#[path = "atom_sim/readback.rs"]
-pub mod readback;
 #[path = "atom_sim/tddft.rs"]
 pub mod tddft;
 #[path = "atom_sim/window.rs"]
@@ -425,7 +423,7 @@ pub struct AtomDemo {
     pub present_label: String,
     pub status: String,
     pub overlay: hud::Overlay,
-    pub dt_bridge: devtools::AtomDevtools,
+    pub dt_bridge: vela::devtools::LiveBridge,
 }
 
 impl AtomDemo {
@@ -452,7 +450,12 @@ impl AtomDemo {
         let crystal = opts.crystal();
         let (scene, camera, atom_ids, zoom) =
             build_atom_scene(&crystal, opts.display_cloud(initial_data));
-        let dt_bridge = devtools::AtomDevtools::start(opts.port, opts.headless);
+        let dt_bridge = vela::devtools::LiveBridge::start(
+            90,
+            opts.port,
+            opts.headless,
+            Duration::from_millis(50),
+        );
 
         Ok(Self {
             opts,
@@ -644,7 +647,7 @@ impl AtomDemo {
             wall_ms: s.mean_ms,
             cpu_ms,
         };
-        self.dt_bridge.publish(self.paused, &snap);
+        devtools::publish(&mut self.dt_bridge, self.paused, &snap);
         Ok(())
     }
 }
@@ -743,7 +746,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
         demo.opts.hud = demo.opts.capture_hud;
         demo.paused = true;
         demo.draw(&view, WIDTH, HEIGHT, true)?;
-        readback::save(&demo.device, &demo.queue, &tex, &path)?;
+        vela::devtools::readback::save_image(&demo.device, &demo.queue, &tex, &path)?;
     }
     Ok(())
 }

@@ -23,8 +23,6 @@ pub mod hud;
 ))]
 #[path = "shared/outdoors.rs"]
 pub mod outdoors;
-#[path = "atom_sim/readback.rs"]
-pub mod readback;
 #[path = "garden_sim/report.rs"]
 pub mod report;
 #[path = "garden_sim/shader_bench.rs"]
@@ -279,7 +277,7 @@ pub struct GardenDemo {
     pub time: Time,
     pub present_label: String,
     pub status: String,
-    pub dt_bridge: devtools::GardenDevtools,
+    pub dt_bridge: vela::devtools::LiveBridge,
     pub shader_lab: Option<shader_bench::GardenShaderLab>,
 }
 
@@ -366,7 +364,12 @@ impl GardenDemo {
                 roughness: 0.61 + 0.37 * moss,
             }
         })?;
-        let dt_bridge = devtools::GardenDevtools::start(opts.port, opts.headless);
+        let dt_bridge = vela::devtools::LiveBridge::start(
+            90,
+            opts.port,
+            opts.headless,
+            Duration::from_millis(250),
+        );
         let paused = opts.frozen;
         let altitude = opts.altitude;
         let mut view = RenderList::new();
@@ -601,7 +604,8 @@ impl GardenDemo {
         if self.opts.shader_mode != shader_bench::ShaderMode::Lighting {
             let extract_ms =
                 shader_bench::draw_shader_mode(self, target, width, height, cpu_start)?;
-            self.dt_bridge.publish(
+            devtools::publish(
+                &mut self.dt_bridge,
                 self.paused,
                 &devtools::GardenSnapshot {
                     world: &self.world,
@@ -670,28 +674,16 @@ impl GardenDemo {
                     shader: None,
                 },
             )?;
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("vela garden hud"),
-                color_attachments: &[Some(w::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: w::LoadOp::Load,
-                        store: w::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
             self.hud
-                .draw_without_depth(&self.device, &self.queue, &mut pass);
+                .render_overlay(&mut encoder, &self.device, &self.queue, target);
         } else {
             self.overlay.idle();
         }
         self.queue.submit([encoder.finish()]);
 
         self.format_status(extract_ms, summary);
-        self.dt_bridge.publish(
+        devtools::publish(
+            &mut self.dt_bridge,
             self.paused,
             &devtools::GardenSnapshot {
                 world: &self.world,
@@ -840,7 +832,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
 
         if let Some(path) = &opts.output {
             demo.draw(&view, WIDTH, HEIGHT)?;
-            readback::save(&demo.device, &demo.queue, &tex, path)?;
+            vela::devtools::readback::save_image(&demo.device, &demo.queue, &tex, path)?;
         }
         tex
     };

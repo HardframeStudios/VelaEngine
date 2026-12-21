@@ -128,9 +128,38 @@ impl Ray {
         })
     }
 }
+/// Precomputed reciprocal ray direction for division-free BVH slab traversal.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedRay {
+    pub ray: Ray,
+    pub inv_dir: [f32; 3],
+    pub axis_zero: [bool; 3],
+}
+impl PreparedRay {
+    #[inline]
+    pub fn new(ray: Ray) -> Self {
+        let d = ray.direction.to_array();
+        Self {
+            ray,
+            inv_dir: [
+                if d[0] == 0. { 0. } else { d[0].recip() },
+                if d[1] == 0. { 0. } else { d[1].recip() },
+                if d[2] == 0. { 0. } else { d[2].recip() },
+            ],
+            axis_zero: [d[0] == 0., d[1] == 0., d[2] == 0.],
+        }
+    }
+}
+
 impl crate::broadphase::Packet {
     #[inline]
     pub fn ray_mask(&self, ray: Ray, limit: f32) -> u32 {
+        self.ray_mask_prepared(PreparedRay::new(ray), limit)
+    }
+
+    #[inline]
+    pub fn ray_mask_prepared(&self, prep: PreparedRay, limit: f32) -> u32 {
+        let ray = prep.ray;
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {
             use std::arch::aarch64::*;
@@ -146,16 +175,16 @@ impl crate::broadphase::Packet {
                     let origin = vdupq_n_f32(ray.origin[axis]);
                     let low = vsubq_f32(vld1q_f32(self.min[axis].as_ptr()), origin);
                     let high = vsubq_f32(vld1q_f32(self.max[axis].as_ptr()), origin);
-                    let d = ray.direction[axis];
-                    if d == 0. {
+                    if prep.axis_zero[axis] {
                         let reject = vorrq_u32(vcgtq_f32(low, zero), vcltq_f32(high, zero));
                         alive = vbicq_u32(alive, reject);
                     } else {
-                        let dir = vdupq_n_f32(d);
-                        let a = vdivq_f32(low, dir);
-                        let b = vdivq_f32(high, dir);
+                        let inv = vdupq_n_f32(prep.inv_dir[axis]);
+                        let a = vmulq_f32(low, inv);
+                        let b = vmulq_f32(high, inv);
                         let lo = vminnmq_f32(a, b);
-                        let hi = vmaxnmq_f32(a, b);
+                        // Conservative 4-ULP outward pad matches IEEE division rounding (Ize 2013).
+                        let hi = vmulq_f32(vmaxnmq_f32(a, b), vdupq_n_f32(1. + 4. * f32::EPSILON));
                         near = vmaxnmq_f32(lo, near);
                         far = vminnmq_f32(hi, far);
                         alive = vandq_u32(alive, vcleq_f32(near, far));
@@ -179,16 +208,16 @@ impl crate::broadphase::Packet {
                     let origin = _mm_set1_ps(ray.origin[axis]);
                     let low = _mm_sub_ps(_mm_loadu_ps(self.min[axis].as_ptr()), origin);
                     let high = _mm_sub_ps(_mm_loadu_ps(self.max[axis].as_ptr()), origin);
-                    let d = ray.direction[axis];
-                    if d == 0. {
+                    if prep.axis_zero[axis] {
                         let reject = _mm_or_ps(_mm_cmpgt_ps(low, zero), _mm_cmplt_ps(high, zero));
                         alive = _mm_andnot_ps(reject, alive);
                     } else {
-                        let dir = _mm_set1_ps(d);
-                        let a = _mm_div_ps(low, dir);
-                        let b = _mm_div_ps(high, dir);
+                        let inv = _mm_set1_ps(prep.inv_dir[axis]);
+                        let a = _mm_mul_ps(low, inv);
+                        let b = _mm_mul_ps(high, inv);
+                        let hi = _mm_mul_ps(_mm_max_ps(a, b), _mm_set1_ps(1. + 4. * f32::EPSILON));
                         near = _mm_max_ps(_mm_min_ps(a, b), near);
-                        far = _mm_min_ps(_mm_max_ps(a, b), far);
+                        far = _mm_min_ps(hi, far);
                         alive = _mm_and_ps(alive, _mm_cmple_ps(near, far));
                     }
                 }
@@ -250,7 +279,7 @@ impl SpatialWorld {
             end = visit(c, end);
         }
         if !self.nodes.is_empty() {
-            self.trace(0, ray, end, &mut visit);
+            self.trace_prepared(0, PreparedRay::new(ray), end, &mut visit);
         }
         nearest
     }
@@ -258,27 +287,38 @@ impl SpatialWorld {
         &self,
         index: usize,
         ray: Ray,
+        limit: f32,
+        visit: &mut impl FnMut(&Collider, f32) -> f32,
+    ) -> f32 {
+        self.trace_prepared(index, PreparedRay::new(ray), limit, visit)
+    }
+    pub fn trace_prepared(
+        &self,
+        index: usize,
+        prep: PreparedRay,
         mut limit: f32,
         visit: &mut impl FnMut(&Collider, f32) -> f32,
     ) -> f32 {
-        let node = &self.nodes[index];
+        // SAFETY: `index` is always 0 or a valid child index from `node.links[lane]`.
+        let node = unsafe { self.nodes.get_unchecked(index) };
         let lanes = (1 << node.count) - 1;
-        let mut hits = node.bounds.ray_mask(ray, limit) & lanes;
+        let mut hits = node.bounds.ray_mask_prepared(prep, limit) & lanes;
         while hits != 0 {
             let lane = hits.trailing_zeros() as usize;
             hits &= hits - 1;
             let link = node.links[lane];
             let before = limit;
             limit = if node.leaf {
-                visit(&self.colliders[link], limit)
+                // SAFETY: Leaf `link` is always in `0..self.colliders.len()`.
+                visit(unsafe { self.colliders.get_unchecked(link) }, limit)
             } else {
-                self.trace(link, ray, limit, visit)
+                self.trace_prepared(link, prep, limit, visit)
             };
             // Visitors can tighten or extend the ray. Retest only later
             // siblings so callback order matches a lane-by-lane traversal.
             if limit != before && lane + 1 < node.count {
                 let remaining = lanes & (u32::MAX << (lane + 1));
-                hits = node.bounds.ray_mask(ray, limit) & remaining;
+                hits = node.bounds.ray_mask_prepared(prep, limit) & remaining;
             }
         }
         limit

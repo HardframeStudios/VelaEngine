@@ -23,17 +23,29 @@ pub struct VoiceStats {
     pub virtualized: usize,
 }
 
+/// How [`VoiceBudget`] breaks ties between voices with identical priority and peak gain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TieBreaker {
+    /// Earlier slot index wins (default, deterministic across fixed-slot pools).
+    #[default]
+    SlotIndex,
+    /// More recently started voice (`Voice::onset`) wins (prevents stale ambient loops from starving fresh onsets).
+    NewestOnset,
+}
+
 pub struct Candidate {
-    pub rank: (u8, u32, Reverse<usize>),
+    pub slot: usize,
+    pub rank: (u8, u32, u64),
     pub params: MixParams,
 }
 
 /// Preallocate two batches of winners. Compact in place by linear selection
 /// whenever the scratch fills, so logical voice count is not limited by RAM
-/// reserved here. Priorities run high to low, then louder, then earlier slot.
+/// reserved here. Priorities run high to low, then louder, then [`TieBreaker`].
 pub struct VoiceBudget {
     pub limit: usize,
     pub threshold: f32,
+    pub tie_breaker: TieBreaker,
     pub stats: VoiceStats,
     pub candidates: Vec<Candidate>,
 }
@@ -42,6 +54,7 @@ impl VoiceBudget {
         Self {
             limit,
             threshold: 0.0001,
+            tie_breaker: TieBreaker::default(),
             stats: VoiceStats::default(),
             candidates: Vec::with_capacity(limit * 2),
         }
@@ -55,8 +68,7 @@ impl VoiceBudget {
             .select_nth_unstable_by_key(limit, |c| Reverse(c.rank));
         self.stats.virtualized += self.candidates.len() - limit;
         for c in self.candidates.drain(limit..) {
-            let Reverse(slot) = c.rank.2;
-            voices[slot].advance_virtual(frames, rate, c.params);
+            voices[c.slot].advance_virtual(frames, rate, c.params);
         }
     }
 
@@ -87,9 +99,14 @@ impl VoiceBudget {
                 voice.advance_virtual(frames, bus.rate, params);
                 self.stats.virtualized += 1;
             } else {
+                let tie = match self.tie_breaker {
+                    TieBreaker::SlotIndex => u64::MAX - slot as u64,
+                    TieBreaker::NewestOnset => voice.onset,
+                };
                 // Nonnegative finite f32 bits sort as unsigned integers.
                 self.candidates.push(Candidate {
-                    rank: (voice.priority, peak.to_bits(), Reverse(slot)),
+                    slot,
+                    rank: (voice.priority, peak.to_bits(), tie),
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
@@ -100,8 +117,7 @@ impl VoiceBudget {
         self.prune(voices, frames, bus.rate, limit);
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
-            let Reverse(slot) = c.rank.2;
-            voices[slot].mix_prepared(output, bus, c.params);
+            voices[c.slot].mix_prepared(output, bus, c.params);
         }
     }
 }
@@ -245,6 +261,7 @@ pub enum AudioCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioError {
     InvalidClip,
+    InvalidPlayback,
     NoSlots,
     QueueFull,
     Disconnected,
@@ -290,6 +307,9 @@ impl AudioControl {
     pub fn play(&mut self, clip: usize, settings: Playback) -> Result<AudioHandle, AudioError> {
         if clip >= self.clips {
             return Err(AudioError::InvalidClip);
+        }
+        if !settings.gain.is_finite() || !settings.pitch.is_finite() || settings.pitch <= 0. {
+            return Err(AudioError::InvalidPlayback);
         }
         self.collect();
         let &slot = self.free.last().ok_or(AudioError::NoSlots)?;
@@ -391,6 +411,7 @@ impl AudioRenderer {
                 v.pitch = settings.pitch;
                 v.gain = settings.gain;
                 v.priority = settings.priority;
+                v.onset = h.generation;
                 v.route = settings.route;
                 #[cfg(feature = "spatial")]
                 {

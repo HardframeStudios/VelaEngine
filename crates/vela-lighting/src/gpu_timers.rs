@@ -218,8 +218,9 @@ impl StageTimers {
             if mapped {
                 if let Ok(bytes) = slot_ref.staging.get_mapped_range(..) {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
-                    #[cfg(feature = "frame-timing")]
                     let mut first = u64::MAX;
+                    let mut last_frame_end = 0u64;
+                    let mut frame_ms_opt = None;
                     let mut intervals = [(0, 0); MAX_TIMER_SPANS];
                     let mut count = 0;
                     let mut sums = [0.0f64; STAGE_SLOTS];
@@ -240,19 +241,24 @@ impl StageTimers {
                         if let Some(delta) = end.checked_sub(start) {
                             sums[slot] += delta as f64 * self.ms_per_tick;
                             valid[slot] = true;
+                            last_frame_end = last_frame_end.max(end);
                             #[cfg(feature = "frame-timing")]
-                            if slot == SLOT_COMPOSITE || slot == SLOT_POST {
-                                self.frame_ms = end
+                            let is_composite = slot == SLOT_COMPOSITE;
+                            #[cfg(not(feature = "frame-timing"))]
+                            let is_composite = false;
+                            if is_composite || slot == SLOT_POST {
+                                frame_ms_opt = end
                                     .checked_sub(first)
-                                    .map(|dt| (dt as f64 * self.ms_per_tick) as f32);
-                                if slot == SLOT_COMPOSITE {
+                                    .map(|dt| dt as f64 * self.ms_per_tick);
+                                #[cfg(feature = "frame-timing")]
+                                {
+                                    self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
+                                }
+                                if is_composite {
                                     continue;
                                 }
                             }
-                            #[cfg(feature = "frame-timing")]
-                            {
-                                first = first.min(start);
-                            }
+                            first = first.min(start);
                             intervals[count] = (start, end);
                             count += 1;
                         }
@@ -261,9 +267,16 @@ impl StageTimers {
                         |slot: usize| -> Option<f64> { valid[slot].then_some(sums[slot]) };
                     self.sample_seq = self.sample_seq.wrapping_add(1);
                     let totals = scene_intervals(&mut intervals[..count]);
+                    let frame_ms = frame_ms_opt.or_else(|| {
+                        (first != u64::MAX)
+                            .then(|| last_frame_end.checked_sub(first))
+                            .flatten()
+                            .map(|dt| dt as f64 * self.ms_per_tick)
+                    });
                     self.latest = PassTimings {
                         active_ms: totals.map(|(dt, _)| dt as f64 * self.ms_per_tick),
                         elapsed_ms: totals.map(|(_, dt)| dt as f64 * self.ms_per_tick),
+                        frame_ms,
                         sample_seq: self.sample_seq,
                         shadows_ms: slot_ms(SLOT_SHADOWS),
                         occlusion_early_ms: slot_ms(SLOT_OCCLUSION_EARLY),

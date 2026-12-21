@@ -162,7 +162,8 @@ pub fn run(save: bool) -> Result<()> {
     results.push(("draw", image.len(), p50, p95));
     let date = report::utc_date_fallback();
     let cpu = report::probe_cpu();
-    let commit = report::cmd_stdout("git", &["rev-parse", "HEAD"]).context("git")?;
+    let commit =
+        report::cmd_stdout("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "nogit00".into());
     let mut md = format!(
         "# Audio / {cpu}\n\n{date} · {commit} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step. Draw: full display at tick 950, excluding presentation.\n\n| Work | Voices, cells or pixels | p50 ns | p95 ns |\n|---|---:|---:|---:|\n"
     );
@@ -173,7 +174,7 @@ pub fn run(save: bool) -> Result<()> {
     if save {
         let stem = format!(
             "benchmarks/{date}_{}_{}-audio",
-            &commit[..7],
+            &commit[..commit.len().min(7)],
             report::slugify(&cpu)
         );
         let rows = results

@@ -6,8 +6,10 @@
 //! with Reverse-Z depth (`1.0` near, `0.0` far).
 
 pub use glam;
+#[cfg(feature = "gpu")]
 pub use vela_shader;
 
+#[cfg(feature = "gpu")]
 pub mod contracts;
 
 #[cfg(feature = "csm")]
@@ -289,6 +291,8 @@ pub struct PassTimings {
     pub active_ms: Option<f64>,
     /// First scene start through last scene end, including scheduler gaps.
     pub elapsed_ms: Option<f64>,
+    /// End-to-end GPU frame span from first scene pass through post/composite.
+    pub frame_ms: Option<f64>,
     pub shadows_ms: Option<f64>,
     pub occlusion_early_ms: Option<f64>,
     pub prepass_ms: Option<f64>,

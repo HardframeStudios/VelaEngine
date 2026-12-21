@@ -17,5 +17,6 @@ workspace = true
 
 [features]
 default = []
+simd = []
 ripples = []
 droplet = []

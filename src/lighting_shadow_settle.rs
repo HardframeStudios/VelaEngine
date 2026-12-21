@@ -77,9 +77,16 @@ macro_rules! lighting_shadow_settle_methods {
                 .static_lists
                 .get(cascade)
                 .map_or(0, |list| list.rows.len());
+            let needed_words = self.row_caster_meta.len().div_ceil(64);
             if let Some(page) = self.settled_pages.get_mut(cascade) {
+                if page.len() < needed_words {
+                    page.resize(needed_words, 0);
+                }
                 page.fill(0);
             }
+            let Some(page) = self.settled_pages.get_mut(cascade) else {
+                return;
+            };
             for i in 0..n {
                 let row =
                     (self.static_lists[cascade].rows[i] & crate::view::lod::ROW_MASK) as usize;
@@ -91,7 +98,6 @@ macro_rules! lighting_shadow_settle_methods {
                     continue;
                 }
                 let word = row >> 6;
-                let page = &mut self.settled_pages[cascade];
                 if page.len() <= word {
                     page.resize(word + 1, 0);
                 }

@@ -46,3 +46,7 @@ Implement `preview::Preview` for the scene: supply `device`/`queue`/`inspector`,
 Headless PPM capture uses its own RGBA8 readback and works with or without `devtools-capture`; the desktop surface adds `COPY_SRC` only under `devtools-capture`.
 `run` prints the host timings merged with `Preview::metrics()` and returns `Some(Report)` only for `--save`; the caller saves it.
 Windowed `--frames N` falls back to a reusable offscreen target when the compositor withholds images. An unlimited interactive preview sleeps while covered unless DevTools requests a capture.
+
+## Generic Window Host (`vela::preview::{WindowHost, WindowConfig, FrameTick, run_window}`, feature `preview`)
+
+For custom render loops that do not fit `Preview` / `App`, implement the dyn-compatible `WindowHost` trait (`device`, `queue`, `inspector`, `draw`, `event`, `resize`, `should_exit`, `take_vsync_request`, `on_present_mode`, `on_window_ready`, `cursor_icon`) and call `preview::run_window(config, host)` (or `run_window_with` when the host needs the initial surface format). `run_window` owns `EventLoop`, `Surface`, `FramePacer`, Wayland/macOS occluded offscreen fallback (`ControlFlow::WaitUntil`), `pre_present_notify`, and live `DevTools` capture once for the whole workspace. For offscreen/headless setups use `preview::headless_adapter()` and `preview::create_headless_target(&device, width, height, format)`.

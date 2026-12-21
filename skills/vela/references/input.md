@@ -26,3 +26,7 @@ actions
 // Gamepad (`gamepad`): create `Gilrs::new().ok()` ONCE; drain `pad.next_event()` into `actions.gamepad_event(&ev)`.
 // UI first: feed `actions.ui_input(Act::Click, Act::Prev, Act::Next, Act::Accept)`, suppress gameplay click if UI captures, then `actions.end_frame()`.
 ```
+
+## Orbit Camera Rig (`vela::input::{OrbitRig, OrbitInput, OrbitEvent}`)
+
+`OrbitRig` stores spherical camera state (`yaw`, `pitch`, `distance`, `target`, clamp bounds) with `eye()`, `transform()`, `drag(dx, dy)`, `zoom(scroll)`, and `orbit_step(dt)` without duplicating spherical trig per scene. On desktop (`desktop` feature), `OrbitInput` tracks mouse drag/wheel state from `WindowEvent` and returns `OrbitEvent::{None, Moved, Reset}`.

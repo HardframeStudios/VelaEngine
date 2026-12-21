@@ -76,6 +76,28 @@ pub struct PreprocessedGlsl {
     pub included_files: Vec<PathBuf>,
 }
 
+impl PreprocessedGlsl {
+    /// Insert `#define <symbol> 1` immediately after the `#version` directive.
+    pub fn define(&mut self, symbol: &str) {
+        let pos = self
+            .source
+            .find("#version")
+            .and_then(|start| self.source[start..].find('\n').map(|n| start + n))
+            .unwrap_or(0);
+        self.source
+            .insert_str(pos, &format!("\n#define {symbol} 1"));
+    }
+
+    /// Insert `#define <symbol> 1` for every enabled flag in `defines`.
+    pub fn define_enabled(&mut self, defines: &[(bool, &str)]) {
+        for &(enabled, symbol) in defines {
+            if enabled {
+                self.define(symbol);
+            }
+        }
+    }
+}
+
 /// Source provider for `#include "..."` directives.
 pub enum IncludeSource<'a> {
     /// Resolve `#include` paths relative to the including file on disk.

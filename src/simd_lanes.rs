@@ -28,6 +28,15 @@ pub trait Lanes: Copy {
     /// # Safety
     /// See [`Lanes`].
     unsafe fn mul(self, o: Self) -> Self;
+    /// Fused or unfused multiply-add: `self * a + b`.
+    ///
+    /// # Safety
+    /// See [`Lanes`].
+    #[inline(always)]
+    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+        // SAFETY: caller upholds [`Lanes`].
+        unsafe { self.mul(a).add(b) }
+    }
     /// Mask with every lane set true.
     ///
     /// # Safety
@@ -48,6 +57,15 @@ pub trait Lanes: Copy {
     /// # Safety
     /// See [`Lanes`].
     unsafe fn movemask(m: Self::Mask) -> u32;
+    /// Fast predicate: true if any lane in `m` is true.
+    ///
+    /// # Safety
+    /// See [`Lanes`].
+    #[inline(always)]
+    unsafe fn any_true(m: Self::Mask) -> bool {
+        // SAFETY: caller upholds [`Lanes`].
+        unsafe { Self::movemask(m) != 0 }
+    }
     /// Bit `i` is set when lane `i` of `self` is `>=` lane `i` of `o`. False for NaN.
     ///
     /// # Safety
@@ -232,7 +250,7 @@ pub mod neon {
     use super::Lanes;
     use core::arch::aarch64::{
         float32x4_t, uint32x4_t, vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vdupq_n_f32,
-        vdupq_n_u32, vld1q_f32, vld1q_u32, vmulq_f32, vst1q_f32, vsubq_f32,
+        vdupq_n_u32, vfmaq_f32, vld1q_f32, vld1q_u32, vmaxvq_u32, vmulq_f32, vst1q_f32, vsubq_f32,
     };
     pub const LANE_BITS: [u32; 4] = [1, 2, 4, 8];
     impl Lanes for float32x4_t {
@@ -269,6 +287,11 @@ pub mod neon {
             unsafe { vmulq_f32(self, o) }
         }
         #[inline(always)]
+        unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+            // SAFETY: NEON is mandatory on aarch64.
+            unsafe { vfmaq_f32(b, self, a) }
+        }
+        #[inline(always)]
         unsafe fn all_true_mask() -> Self::Mask {
             // SAFETY: NEON is mandatory on aarch64.
             unsafe { vdupq_n_u32(u32::MAX) }
@@ -287,6 +310,11 @@ pub mod neon {
         unsafe fn movemask(m: Self::Mask) -> u32 {
             // SAFETY: NEON is mandatory on aarch64; `LANE_BITS` is four readable `u32`.
             unsafe { vaddvq_u32(vandq_u32(m, vld1q_u32(LANE_BITS.as_ptr()))) }
+        }
+        #[inline(always)]
+        unsafe fn any_true(m: Self::Mask) -> bool {
+            // SAFETY: NEON is mandatory on aarch64.
+            unsafe { vmaxvq_u32(m) != 0 }
         }
     }
 }

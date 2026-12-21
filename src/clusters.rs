@@ -41,7 +41,7 @@ pub struct GpuClusterDesc {
 
 /// Index ranges of one geometry and their object-space boxes as parallel streams,
 /// plus GPU-ready tight spheres, normal cones, and cluster-local vertex/triangle tables.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Clusters {
     /// First index and index count of every cluster.
     pub ranges: Vec<[u32; 2]>,
@@ -370,25 +370,12 @@ impl Geometry {
 /// Reusable workspace for culling the clusters of one instance.
 #[derive(Default)]
 pub struct ClusterCull {
-    /// World boxes of the clusters of the last instance (retained for microbenchmarks/compat).
-    pub cx: Vec<f32>,
-    pub cy: Vec<f32>,
-    pub cz: Vec<f32>,
-    pub hx: Vec<f32>,
-    pub hy: Vec<f32>,
-    pub hz: Vec<f32>,
     /// One bit per cluster of the last instance: set when it touches the frustum.
     pub mask: Vec<u64>,
 }
 impl ClusterCull {
     pub fn with_capacity(count: usize) -> Self {
         Self {
-            cx: Vec::with_capacity(count),
-            cy: Vec::with_capacity(count),
-            cz: Vec::with_capacity(count),
-            hx: Vec::with_capacity(count),
-            hy: Vec::with_capacity(count),
-            hz: Vec::with_capacity(count),
             mask: Vec::with_capacity(count.div_ceil(64)),
         }
     }

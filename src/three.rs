@@ -1,15 +1,19 @@
 //! Three.js-style high-level scene building blocks: [`Group`], [`Lod`],
 //! [`InstancedMesh`], [`Raycaster`], and [`Clock`].
 
+#[cfg(feature = "clouds")]
+use crate::cloud::{self, SphereCloud};
+#[cfg(feature = "shader")]
 pub use crate::shader::{CompiledShader, NodeMaterial, ShaderContract, tsl};
+#[cfg(feature = "virtual-geometry")]
+use crate::view::pick::ray_boxes_x4;
 use crate::{
-    cloud::{self, SphereCloud},
     geometry::{Geometry, GeometryError, Material, Mesh},
     scene::{Builder, Object, Scene},
     simd,
     view::{
         Camera, Hit, RenderList, ViewError,
-        pick::{PickRay, intersects, intersects_inv, pick_triangles_mapped, ray_boxes_x4},
+        pick::{PickRay, intersects, intersects_inv, pick_triangles_mapped},
     },
 };
 use glam::{Affine3A, Mat4, Vec2, Vec3};
@@ -265,7 +269,7 @@ impl LodGroup {
         };
         let cam_pos = Vec3::from(cam_world.translation);
         let proj = cam.projection_matrix(1.0)?;
-        let perspective = !matches!(cam.projection, crate::view::Projection::Orthographic { .. });
+        let perspective = matches!(cam.projection, crate::view::Projection::Perspective { .. });
         let proj_px = viewport_height as f32 * proj.y_axis.y.abs();
         let screen_px_per_unit = if proj_px.is_finite() && proj_px > 0.0 {
             0.5 * proj_px
@@ -491,6 +495,7 @@ impl Raycaster {
                 );
             }
         }
+        #[cfg(feature = "clouds")]
         for b in list.cloud_batches() {
             let data = &b.cloud.data;
             for idx in b.instances.clone() {
@@ -574,6 +579,7 @@ impl Raycaster {
                 }
             }
         }
+        #[cfg(feature = "clouds")]
         if let Some(clouds) = scene.components.get::<SphereCloud>() {
             for (&id, c) in clouds.ids.iter().zip(&clouds.values) {
                 if c.layers & self.layers == 0 {
@@ -638,6 +644,7 @@ pub fn raycast_geometry(
         object,
         instance,
     };
+    #[cfg(feature = "virtual-geometry")]
     if let Some(clusters) = geom.clusters() {
         let boxes = clusters.boxes();
         let src_map = clusters.source_triangles.as_deref();
@@ -682,9 +689,15 @@ pub fn raycast_geometry(
     } else {
         pick_triangles_mapped(vertices, all_tris, 0, None, pick_ray, best, hit);
     }
+    #[cfg(not(feature = "virtual-geometry"))]
+    {
+        let _ = (non_zero, inv_d);
+        pick_triangles_mapped(vertices, all_tris, 0, None, pick_ray, best, hit);
+    }
 }
 
 /// Raycast one [`cloud::CloudInstance`] against an analytical [`cloud::CloudData`].
+#[cfg(feature = "clouds")]
 pub fn raycast_cloud_inst(
     data: &cloud::CloudData,
     inst: cloud::CloudInstance,

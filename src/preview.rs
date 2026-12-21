@@ -1,5 +1,9 @@
 //! Reusable native preview runner for custom GPU scenes.
 
+#[path = "preview_window.rs"]
+pub mod window;
+pub use window::*;
+
 use crate::{
     devtools::{Inspector, Value, json},
     gpu::{self, wgpu as w},
@@ -14,7 +18,6 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use std::{
-    io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -102,53 +105,13 @@ pub struct Report {
 
 pub fn save_ppm(
     readback: &w::Buffer,
-    rgb: &mut [u8],
+    rgb: &mut Vec<u8>,
     device: &w::Device,
     queue: &w::Queue,
     color: &w::Texture,
     path: &str,
 ) -> anyhow::Result<()> {
-    let size = color.size();
-    let (width, height) = (size.width, size.height);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let align = w::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let stride = (width * 4).next_multiple_of(align);
-    encoder.copy_texture_to_buffer(
-        color.as_image_copy(),
-        w::TexelCopyBufferInfo {
-            buffer: readback,
-            layout: w::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        size,
-    );
-    queue.submit([encoder.finish()]);
-    let (send, recv) = std::sync::mpsc::channel();
-    readback.slice(..).map_async(w::MapMode::Read, move |r| {
-        let _ = send.send(r);
-    });
-    device.poll(w::PollType::wait_indefinitely())?;
-    recv.recv()??;
-    let bytes = readback.slice(..).get_mapped_range()?;
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-    write!(out, "P6\n{width} {height}\n255\n")?;
-    for row in bytes.chunks_exact(stride as usize) {
-        for (dst, px) in rgb
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(row.as_chunks::<4>().0)
-        {
-            dst.copy_from_slice(&px[..3]);
-        }
-        out.write_all(rgb)?;
-    }
-    out.flush()?;
-    drop(bytes);
-    readback.unmap();
+    crate::devtools::readback::save_image_with(readback, rgb, device, queue, color, path)?;
     println!("wrote {path}");
     Ok(())
 }
@@ -230,7 +193,10 @@ pub fn headless<P: Preview>(
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        (readback, vec![0; width as usize * 3])
+        (
+            readback,
+            Vec::with_capacity(width as usize * height as usize * 3),
+        )
     });
     let mut physics = Vec::with_capacity(frames as usize);
     let mut wall = Vec::with_capacity(frames as usize);

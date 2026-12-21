@@ -4,8 +4,6 @@
 mod asteroid;
 mod barrage;
 mod cavity;
-#[path = "../atom_sim/readback.rs"]
-mod readback;
 mod render;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
@@ -396,7 +394,12 @@ fn main() -> Result<()> {
         body.mass.volume * f32::EPSILON * (8 + body.injected + body.barrage.ejected) as f32;
     ensure!(error.abs() <= tolerance, "unbalanced water volume: {error}");
     if let Some(path) = &demo.opts.output {
-        readback::save(&demo.renderer.device, &demo.renderer.queue, &target, path)?;
+        vela::devtools::readback::save_image(
+            &demo.renderer.device,
+            &demo.renderer.queue,
+            &target,
+            path,
+        )?;
     }
     let mut summary = |i: usize| {
         samples.sort_unstable_by(|a, b| a[i].total_cmp(&b[i]));

@@ -271,23 +271,23 @@ impl LitRenderer {
         };
 
         #[cfg(feature = "csm")]
-        let (shadow_uniform, shadow_stride, shadow_bgl, shadow_bg, shadow_pipeline, shadow_masked) = {
+        let (
+            shadow_uniform,
+            shadow_stride,
+            shadow_bgl,
+            shadow_bg,
+            shadow_mod,
+            shadow_pipeline,
+            shadow_masked,
+        ) = {
             let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
             let stride = (size_of::<ShadowViewUniform>() as u32).next_multiple_of(align);
             let buf = uniform_buffer(device, "vela-lighting shadow views", (stride * 8) as u64);
-            let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-                label: Some("vela-lighting shadow bgl"),
-                entries: &[w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                    ty: w::BindingType::Buffer {
-                        ty: w::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: w::BufferSize::new(size_of::<ShadowViewUniform>() as u64),
-                    },
-                    count: None,
-                }],
-            });
+            let bgl = crate::contracts::shadow_depth_contract().create_bind_group_layout(
+                device,
+                0,
+                Some("vela-lighting shadow bgl"),
+            );
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting shadow bg"),
                 layout: &bgl,
@@ -315,13 +315,13 @@ impl LitRenderer {
             };
             let pipe = create_shadow_pipeline(device, &pl, &sm);
             let masked = shadow_depth_pipeline(device, &pl, &sm, true);
-            (buf, stride, bgl, bg, pipe, masked)
+            (buf, stride, bgl, bg, sm, pipe, masked)
         };
         #[cfg(feature = "local-shadows")]
         let local_shadows = crate::gpu_local_shadows::LocalShadowGpu::new(device, &shadow_bgl);
 
         #[cfg(feature = "hdr")]
-        let (prepass_uniform, prepass_bgl, prepass_bg, prepass_pipeline) = {
+        let (prepass_uniform, prepass_bgl, prepass_bg, prepass_mod, prepass_pipeline) = {
             let buf = uniform_buffer(
                 device,
                 "vela-lighting prepass uniform",
@@ -335,19 +335,11 @@ impl LitRenderer {
                     PREPASS_SHADER,
                 )
             };
-            let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-                label: Some("vela-lighting prepass bgl"),
-                entries: &[w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                    ty: w::BindingType::Buffer {
-                        ty: w::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+            let bgl = crate::contracts::prepass_contract().create_bind_group_layout(
+                device,
+                0,
+                Some("vela-lighting prepass bgl"),
+            );
             let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting prepass pl"),
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
@@ -362,7 +354,7 @@ impl LitRenderer {
                     resource: buf.as_entire_binding(),
                 }],
             });
-            (buf, bgl, bg, pipe)
+            (buf, bgl, bg, sm, pipe)
         };
 
         let culler = GpuClusterCuller::new(
@@ -370,11 +362,16 @@ impl LitRenderer {
             VirtualPipelineLayouts {
                 surface_format,
                 lit_bgl: &lit_bgl,
+                lit_mod: &lit_mod,
                 instances_bgl: &instances_bgl,
                 #[cfg(feature = "hdr")]
                 prepass_bgl: &prepass_bgl,
+                #[cfg(feature = "hdr")]
+                prepass_mod: &prepass_mod,
                 #[cfg(feature = "csm")]
                 shadow_bgl: &shadow_bgl,
+                #[cfg(feature = "csm")]
+                shadow_mod: &shadow_mod,
             },
         );
         let supports_gpu_cull = device

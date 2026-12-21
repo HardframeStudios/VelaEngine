@@ -3,7 +3,7 @@
 //! triangle indices even on clustered/virtualized geometries), and analytical
 //! sphere-cloud picking.
 
-use crate::{cloud, scene::Object, simd, view::RenderList};
+use crate::{scene::Object, simd, view::RenderList};
 use glam::{Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +115,7 @@ pub fn ray_boxes_x4(
                 vminq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
                 vminq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
             );
-            let ok = vcleq_f32(near, tmax);
+            let ok = vcleq_f32(near, vmulq_f32(tmax, vdupq_n_f32(1.0 + 8.0 * f32::EPSILON)));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
         }
     }
@@ -156,7 +156,10 @@ pub fn ray_boxes_x4(
                 _mm_min_ps(_mm_set1_ps(far), _mm_max_ps(x0, x1)),
                 _mm_min_ps(_mm_max_ps(y0, y1), _mm_max_ps(z0, z1)),
             );
-            _mm_movemask_ps(_mm_cmple_ps(near, tmax)) as u8
+            _mm_movemask_ps(_mm_cmple_ps(
+                near,
+                _mm_mul_ps(tmax, _mm_set1_ps(1.0 + 8.0 * f32::EPSILON)),
+            )) as u8
         }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -196,7 +199,10 @@ pub fn ray_boxes_x4(
                 f32x4_min(f32x4_splat(far), f32x4_max(x0, x1)),
                 f32x4_min(f32x4_max(y0, y1), f32x4_max(z0, z1)),
             );
-            i32x4_bitmask(f32x4_le(near, tmax)) as u8
+            i32x4_bitmask(f32x4_le(
+                near,
+                f32x4_mul(tmax, f32x4_splat(1.0 + 8.0 * f32::EPSILON)),
+            )) as u8
         }
     }
     #[cfg(not(any(
@@ -635,7 +641,7 @@ impl RenderList {
     pub fn pick(&self, ndc: Vec2) -> Option<Hit> {
         if !ndc.is_finite()
             || ndc.abs().max_element() > 1.
-            || (self.objects.is_empty() && self.cloud_objects.is_empty())
+            || (self.objects.is_empty() && !self.has_clouds())
         {
             return None;
         }
@@ -645,132 +651,33 @@ impl RenderList {
         let mut best = 1.;
         let mut hit = None;
         for b in &self.batches {
-            let vertices = b.geometry.vertices();
-            let all_tris = b.geometry.indices().as_chunks::<3>().0;
-            let clusters = b.geometry.clusters();
             for index in b.instances.clone() {
                 let Some(inst) = self.instance_at(index as usize) else {
                     continue;
                 };
-                let inv = inst.world().inverse();
-                let o = inv.transform_point3(start);
-                let d = inv.transform_vector3(ray);
-                let bounds = b.geometry.bounds();
-                let non_zero_dir = d.x != 0. && d.y != 0. && d.z != 0.;
-                let inv_d = if non_zero_dir {
-                    let r = simd::rcp_nr_x4([d.x, d.y, d.z, 1.0]);
-                    [r[0], r[1], r[2]]
-                } else {
-                    [0.0; 3]
-                };
-                // Slab test before the triangle walk, including axis-parallel rays.
-                let p = o - bounds.center;
-                let box_hit = if non_zero_dir {
-                    intersects_inv(p, inv_d, bounds.half_size, best)
-                } else {
-                    intersects(p, d, bounds.half_size, best)
-                };
-                if !box_hit {
-                    continue;
-                }
-                let pick_ray = PickRay {
-                    local_origin: o,
-                    local_dir: d,
-                    world_start: start,
-                    world_ray: ray,
-                    object: self.objects[index as usize],
-                    instance: index as usize,
-                };
-                if let Some(clusters) = clusters {
-                    let boxes = clusters.boxes();
-                    let src_map = clusters.source_triangles.as_deref();
-                    let n_clusters = clusters.ranges.len().min(boxes.len());
-                    let mut ci = 0usize;
-                    if non_zero_dir {
-                        while ci + 4 <= n_clusters {
-                            let mut mask = ray_boxes_x4(o, inv_d, best, boxes, ci);
-                            while mask != 0 {
-                                let lane = mask.trailing_zeros() as usize;
-                                mask &= mask - 1;
-                                let cidx = ci + lane;
-                                let [first_index, index_count] = clusters.ranges[cidx];
-                                let tri_start = (first_index / 3) as usize;
-                                let tri_count = (index_count / 3) as usize;
-                                if let Some(slice) = all_tris.get(tri_start..tri_start + tri_count)
-                                {
-                                    pick_triangles_mapped(
-                                        vertices, slice, tri_start, src_map, pick_ray, &mut best,
-                                        &mut hit,
-                                    );
-                                }
-                            }
-                            ci += 4;
-                        }
-                    }
-                    while ci < n_clusters {
-                        let c = Vec3::from(boxes.center(ci));
-                        let h = Vec3::from(boxes.half(ci));
-                        let hit_box = if non_zero_dir {
-                            intersects_inv(o - c, inv_d, h, best)
-                        } else {
-                            intersects(o - c, d, h, best)
-                        };
-                        if hit_box {
-                            let [first_index, index_count] = clusters.ranges[ci];
-                            let tri_start = (first_index / 3) as usize;
-                            let tri_count = (index_count / 3) as usize;
-                            if let Some(slice) = all_tris.get(tri_start..tri_start + tri_count) {
-                                pick_triangles_mapped(
-                                    vertices, slice, tri_start, src_map, pick_ray, &mut best,
-                                    &mut hit,
-                                );
-                            }
-                        }
-                        ci += 1;
-                    }
-                } else {
-                    pick_triangles_mapped(
-                        vertices, all_tris, 0, None, pick_ray, &mut best, &mut hit,
-                    );
-                }
+                crate::three::raycast_geometry(
+                    &b.geometry,
+                    inst.world(),
+                    (self.objects[index as usize], index as usize),
+                    start,
+                    ray,
+                    &mut best,
+                    &mut hit,
+                );
             }
         }
+        #[cfg(feature = "clouds")]
         for b in &self.cloud_batches {
-            let data = &b.cloud.data;
-            let b_center = data.bounds.center;
-            let b_rad = data.radius;
-            let b_rad2 = b_rad * b_rad;
             for index in b.instances.clone() {
-                let inst = self.cloud_instances[index as usize];
-                let (o_local, d_local) = inst.inverse_ray(start, ray);
-                if b_rad > 0.0 {
-                    let inside = (o_local - b_center).length_squared() <= b_rad2;
-                    if !inside
-                        && cloud::intersect_sphere(o_local, d_local, b_center, b_rad, best)
-                            .is_none()
-                    {
-                        continue;
-                    }
-                }
-                for (idx, s) in data.spheres.iter().enumerate() {
-                    let r = s.core_radius();
-                    if let Some(t) =
-                        cloud::intersect_sphere(o_local, d_local, s.center_vec(), r, best)
-                    {
-                        best = t;
-                        let w_center = inst.transform_point(s.center_vec());
-                        let w_radius = r * inst.scale().abs();
-                        hit = Some(Hit {
-                            object: self.cloud_objects[index as usize],
-                            instance: index as usize,
-                            triangle: idx,
-                            raw_triangle: idx,
-                            position: start + t * ray,
-                            barycentric: Vec3::X,
-                            cloud_sphere: Some((w_center, w_radius)),
-                        });
-                    }
-                }
+                crate::three::raycast_cloud_inst(
+                    &b.cloud.data,
+                    self.cloud_instances[index as usize],
+                    (self.cloud_objects[index as usize], index as usize),
+                    start,
+                    ray,
+                    &mut best,
+                    &mut hit,
+                );
             }
         }
         hit

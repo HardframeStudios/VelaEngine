@@ -1,5 +1,6 @@
 //! Headless reference path. Reuses vertex, depth and color storage. No window,
 //! file encoder dependency, readback or GPU adapter needed.
+#[cfg(feature = "clouds")]
 #[path = "software_cloud.rs"]
 pub mod cloud;
 use crate::{
@@ -30,6 +31,7 @@ impl std::error::Error for CanvasError {}
 pub struct Canvas {
     pub depth: Depth,
     pub pixels: Vec<u8>,
+    #[cfg(feature = "clouds")]
     pub cloud_scratch: cloud::CloudScratch,
     /// The view of the last [`Canvas::render`], retained between frames.
     pub list: RenderList,
@@ -45,6 +47,7 @@ impl Canvas {
         Ok(Self {
             depth,
             pixels: vec![0; bytes],
+            #[cfg(feature = "clouds")]
             cloud_scratch: cloud::CloudScratch::default(),
             list: RenderList::new(),
         })
@@ -108,13 +111,21 @@ impl Canvas {
             let rgb = shade(instance, n, v, light, visibility);
             self.pixels[i * 3..i * 3 + 3].copy_from_slice(&srgb(rgb));
         });
+        #[cfg(feature = "clouds")]
         if list.has_clouds() {
             cloud::render_spheres(self, list, light, shadow, time_seconds);
         }
+        #[cfg(not(feature = "clouds"))]
+        let _ = time_seconds;
     }
 
     /// Render the scene and composite Vela's SIMD volumetric & fog pipeline over 16x16 tiles.
-    #[cfg(any(feature = "csm", feature = "hdr"))]
+    #[cfg(any(
+        feature = "volumetric-fog",
+        feature = "mip-blur",
+        feature = "sunset-clouds",
+        feature = "aerial-perspective"
+    ))]
     pub fn render_volumetric(
         &mut self,
         scene: &mut Scene,
@@ -492,11 +503,11 @@ pub fn clipped(tri: [Varying; 3], mut emit: impl FnMut([Varying; 3])) {
         let mut d = plane.dot(last.clip);
         for &next in &a[..len] {
             let e = plane.dot(next.clip);
-            if (d < 0.) != (e < 0.) {
+            if ((d < 0. && e > 0.) || (d > 0. && e < 0.)) && count < b.len() {
                 b[count] = last.lerp(next, d / (d - e));
                 count += 1;
             }
-            if e >= 0. {
+            if e >= 0. && count < b.len() {
                 b[count] = next;
                 count += 1;
             }

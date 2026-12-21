@@ -3,7 +3,7 @@ name: vela
 description: "VelaEngine (vela-engine, lib vela) and vela-bake — Scene/App/winit/wgpu, LightingPipeline (PBR, CSM, RectAreaLight, local shadows, IBL, fog, optics, TAA/AgX post), GpuSkin/animation, SpatialWorld physics, Liquid/water/particles, audio, UI kit, GLSL 450 ShaderContract, DevTools MCP."
 ---
 
-`vela-engine` (0.1.8) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).
+`vela-engine` (0.1.9) → `use vela::prelude::*;` (crates.io `vela` unrelated; avoid `git =` on SHA-256 repos).
 Re-exports: `use vela::{glam, bytemuck, wgpu, winit, font8x8, devtools::json};` · check: `cargo tree -e features -i vela-engine`.
 Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RGB (`0xRRGGBB` sRGB→lin), tangent normals `+dP/dv` (`vela-bake` auto-flips glTF G).
 

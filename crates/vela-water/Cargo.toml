@@ -1,6 +1,6 @@
 [package]
 name = "vela-water"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Real-time water simulation for Vela"
 license-file.workspace = true

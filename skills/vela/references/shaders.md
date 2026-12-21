@@ -54,3 +54,11 @@ let stride = bytes.next_multiple_of(u64::from(device.limits().min_uniform_buffer
 let binding = w::BufferBinding { buffer: &ring, offset: 0, size: w::BufferSize::new(bytes) };
 pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset per dynamic binding
 ```
+
+## Crawlers View (`crawler-view`)
+
+`src/shaders/crawlers.glsl` compiles at build time through `crawlers_contract()` to `crawlers.wgsl` (`crawlers::render::Renderer` includes that artifact; no runtime GLSL compile). The contract declares uniform `frame` (`13 + 2 * (MAX_BLOCKS + 1)` `vec4`s = 1264 bytes for `MAX_BLOCKS = 32`), storage `spine` (48-byte `Bead`: center+tint, tangent+solved local length, right+frequency), shadow `texture2D`/`samplerShadow` on group 1, and entries `skin_vs`, `skin_depth`, `skin_fs`, `room_vs`, `room_depth`, `room_fs`.
+
+- `frame.boxes` starts with two floor slots, then two `vec4`s per obstacle (`center.xyz`, `half extents`). Keep `MAX_BLOCKS = 32` and `boxes[66]` aligned; `prepare` uploads `0..=MAX_BLOCKS` blocks and `draw` ranges instances to the active count.
+- The shader indexes `POINTS = 14` beads per instance (`int(gl_InstanceIndex) * 14`). Keep `POINTS`, `SIDES = 8`, and `INDICES` synchronized with the mesh.
+- Per-bead `tangent.w` carries the solved local length; the vertex shader uses it (with the uniform link length) for mild volume-preserving thickness instead of time-based pulsing. `right` frames are transported across frames on the CPU and made robust to antiparallel or zero-length tangents in both CPU projection and GLSL fallbacks.

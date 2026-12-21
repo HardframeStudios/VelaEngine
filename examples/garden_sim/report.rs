@@ -719,6 +719,21 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
+    if let Some(r) = root.get("worms") {
+        let (width, height) = resolution(r);
+        let _ = writeln!(
+            out,
+            "\n## Worms — containment ({width}x{height})\n\n{} worms, {} beads, {} frames. One fixed tick per frame; full frame waits for GPU completion. {} candidate pairs/tick (mean).\n\n| Workload | Mean | p95 |\n| --- | ---: | ---: |\n| Simulation | {} ms | {} ms |\n| Full frame | {} ms | {} ms |",
+            r["worms"],
+            r["beads"],
+            r["frames"],
+            opt_f(r.get("pairs"), 0),
+            opt_f(r.get("simulation_ms"), 3),
+            opt_f(r.get("simulation_p95_ms"), 3),
+            opt_f(r.get("wall_ms"), 3),
+            opt_f(r.get("wall_p95_ms"), 3)
+        );
+    }
     if let Some(r) = root.get("swarm") {
         let (width, height) = resolution(r);
         let _ = writeln!(

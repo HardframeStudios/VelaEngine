@@ -243,6 +243,33 @@ pub fn liquid_contract() -> ShaderContract {
         .fragment_entry("resolve")
 }
 
+/// Maximum obstacle boxes supported by `crawlers.glsl` (`boxes` has two floor
+/// slots plus two vectors per block).
+pub const CRAWLERS_MAX_BLOCKS: usize = 32;
+
+/// Contract for `src/shaders/crawlers.glsl` (`crawler-view` isolated preview).
+#[cfg(feature = "crawler-view")]
+pub fn crawlers_contract() -> ShaderContract {
+    let uniform_bytes = ((13 + 2 * (CRAWLERS_MAX_BLOCKS + 1)) * 16) as u64;
+    ShaderContract::new("crawlers")
+        .uniform(
+            0,
+            0,
+            "frame",
+            StageMask::VERTEX_FRAGMENT,
+            Some(uniform_bytes),
+        )
+        .storage_ro(0, 1, "spine", StageMask::VERTEX, Some(48))
+        .depth_texture_2d(1, 0, "shadow_map", StageMask::FRAGMENT)
+        .comparison_sampler(1, 1, "shadow_sampler", StageMask::FRAGMENT)
+        .vertex_entry("skin_vs")
+        .vertex_entry("skin_depth")
+        .fragment_entry("skin_fs")
+        .vertex_entry("room_vs")
+        .vertex_entry("room_depth")
+        .fragment_entry("room_fs")
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -264,6 +291,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         instance_scatter_contract(),
         cloud_compute_contract(),
         cloud_render_contract(),
+        #[cfg(feature = "crawler-view")]
+        crawlers_contract(),
         hud_contract(),
     ]
 }

@@ -1,0 +1,516 @@
+//! Reusable native preview runner for custom GPU scenes.
+
+use crate::{
+    devtools::{Inspector, Value, json},
+    gpu::{self, wgpu as w},
+    pacing::FramePacer,
+    winit::{
+        application::ApplicationHandler,
+        dpi::PhysicalSize,
+        event::WindowEvent,
+        event_loop::{ActiveEventLoop, EventLoop},
+        window::{Window, WindowId},
+    },
+};
+use anyhow::{Context, bail, ensure};
+use std::{
+    io::Write,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub frames: Option<u32>,
+    pub vsync: bool,
+    pub headless: bool,
+    pub benchmark: bool,
+    pub save: bool,
+    pub output: Option<String>,
+    pub hide: bool,
+}
+impl Options {
+    pub fn parse(
+        mut args: impl Iterator<Item = String>,
+        mut custom: impl FnMut(&str, &mut dyn Iterator<Item = String>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let mut opts = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--frames" => opts.frames = Some(value(&mut args, &arg)?.parse()?),
+                "--no-hud" => opts.hide = true,
+                "--vsync" => opts.vsync = true,
+                "--headless" => opts.headless = true,
+                "--benchmark" => opts.benchmark = true,
+                "--save" => opts.save = true,
+                "--output" => opts.output = Some(value(&mut args, &arg)?),
+                _ => custom(&arg, &mut args)?,
+            }
+        }
+        ensure!(
+            opts.frames.is_none_or(|f| (1..=1000000).contains(&f)),
+            "--frames must be 1..=1000000"
+        );
+        ensure!(!opts.save || opts.benchmark, "--save requires --benchmark");
+        ensure!(
+            !opts.benchmark
+                || !opts
+                    .output
+                    .as_deref()
+                    .is_some_and(|path| path.contains("{frame}")),
+            "sequence capture is incompatible with --benchmark"
+        );
+        opts.headless |= opts.benchmark || opts.output.is_some();
+        Ok(opts)
+    }
+}
+
+pub fn value(args: &mut dyn Iterator<Item = String>, flag: &str) -> anyhow::Result<String> {
+    args.next()
+        .with_context(|| format!("missing value for {flag}"))
+}
+
+pub trait Preview: Sized {
+    type Setup;
+    fn new(
+        adapter: &w::Adapter,
+        format: w::TextureFormat,
+        size: [u32; 2],
+        setup: Self::Setup,
+        opts: Options,
+    ) -> anyhow::Result<Self>;
+    fn device(&self) -> &w::Device;
+    fn queue(&self) -> &w::Queue;
+    fn inspector(&mut self) -> &mut Inspector;
+    fn draw(&mut self, target: &w::TextureView, dt: Duration) -> anyhow::Result<()>;
+    fn input(
+        &mut self,
+        events: &ActiveEventLoop,
+        event: WindowEvent,
+        height: u32,
+    ) -> anyhow::Result<()>;
+    fn fixed(&self) -> Duration;
+    fn sample(&self) -> anyhow::Result<(f64, usize)>;
+    fn metrics(&self) -> anyhow::Result<Value>;
+}
+
+pub struct Report {
+    pub info: w::AdapterInfo,
+    pub resolution: [u32; 2],
+    pub payload: Value,
+}
+
+pub fn save_ppm(
+    readback: &w::Buffer,
+    rgb: &mut [u8],
+    device: &w::Device,
+    queue: &w::Queue,
+    color: &w::Texture,
+    path: &str,
+) -> anyhow::Result<()> {
+    let size = color.size();
+    let (width, height) = (size.width, size.height);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let align = w::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let stride = (width * 4).next_multiple_of(align);
+    encoder.copy_texture_to_buffer(
+        color.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: readback,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (send, recv) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(w::MapMode::Read, move |r| {
+        let _ = send.send(r);
+    });
+    device.poll(w::PollType::wait_indefinitely())?;
+    recv.recv()??;
+    let bytes = readback.slice(..).get_mapped_range()?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(out, "P6\n{width} {height}\n255\n")?;
+    for row in bytes.chunks_exact(stride as usize) {
+        for (dst, px) in rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(row.as_chunks::<4>().0)
+        {
+            dst.copy_from_slice(&px[..3]);
+        }
+        out.write_all(rgb)?;
+    }
+    out.flush()?;
+    drop(bytes);
+    readback.unmap();
+    println!("wrote {path}");
+    Ok(())
+}
+
+pub fn run<P: Preview>(
+    title: &str,
+    size: [u32; 2],
+    setup: P::Setup,
+    opts: Options,
+) -> anyhow::Result<Option<Report>> {
+    ensure!(!size.contains(&0), "empty preview surface");
+    if opts.headless {
+        return headless::<P>(title, size, setup, opts);
+    }
+    let mut host = Host::<P> {
+        title: title.to_owned(),
+        size,
+        setup: Some(setup),
+        options: Some(opts),
+        session: None,
+        error: None,
+    };
+    EventLoop::new()?.run_app(&mut host)?;
+    if let Some(error) = host.error {
+        return Err(error);
+    }
+    Ok(None)
+}
+
+/// Single-sample target for headless frames or a covered, finite preview.
+pub fn offscreen(
+    device: &w::Device,
+    [width, height]: [u32; 2],
+    format: w::TextureFormat,
+    label: &str,
+) -> w::TextureView {
+    device
+        .create_texture(&w::TextureDescriptor {
+            label: Some(label),
+            size: w::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format,
+            usage: w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+pub fn headless<P: Preview>(
+    title: &str,
+    size: [u32; 2],
+    setup: P::Setup,
+    opts: Options,
+) -> anyhow::Result<Option<Report>> {
+    let instance = w::Instance::new(gpu::instance_descriptor());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let frames = opts.frames.unwrap_or(if opts.benchmark { 180 } else { 60 });
+    ensure!((1..=1000000).contains(&frames), "invalid frame count");
+    let warmup = if opts.benchmark { 12 } else { 0 };
+    let save = opts.save;
+    let output = opts.output.clone();
+    let mut demo = P::new(&adapter, format, size, setup, opts)?;
+    let view = offscreen(demo.device(), size, format, title);
+    let texture = view.texture();
+    let sequence = output.as_deref().filter(|path| path.contains("{frame}"));
+    let mut capture = output.as_ref().map(|_| {
+        let [width, height] = size;
+        let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = demo.device().create_buffer(&w::BufferDescriptor {
+            label: Some("preview PPM readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        (readback, vec![0; width as usize * 3])
+    });
+    let mut physics = Vec::with_capacity(frames as usize);
+    let mut wall = Vec::with_capacity(frames as usize);
+    let mut pairs = 0u64;
+    for i in 0..frames + warmup {
+        let start = Instant::now();
+        let dt = demo.fixed();
+        demo.draw(&view, dt)?;
+        demo.device().poll(w::PollType::wait_indefinitely())?;
+        if i >= warmup {
+            wall.push(start.elapsed().as_secs_f64() * 1000.);
+            let (ms, count) = demo.sample()?;
+            pairs += count as u64;
+            physics.push(ms);
+            if let Some(pattern) = sequence
+                && let Some((buffer, rgb)) = &mut capture
+            {
+                let path = pattern.replace("{frame}", &format!("{i:06}"));
+                save_ppm(buffer, rgb, demo.device(), demo.queue(), texture, &path)?;
+            }
+        }
+    }
+    if let Some(path) = &output
+        && sequence.is_none()
+        && let Some((buffer, rgb)) = &mut capture
+    {
+        save_ppm(buffer, rgb, demo.device(), demo.queue(), texture, path)?;
+    }
+    let summarize = |xs: &mut [f64]| {
+        xs.sort_unstable_by(f64::total_cmp);
+        (
+            xs.iter().sum::<f64>() / xs.len() as f64,
+            xs[xs.len() - 1 - xs.len() / 20],
+        )
+    };
+    let (simulation_ms, simulation_p95_ms) = summarize(&mut physics);
+    let (wall_ms, wall_p95_ms) = summarize(&mut wall);
+    let mut payload = json!({
+        "resolution": size,
+        "frames": frames,
+        "warmup": warmup,
+        "pairs": pairs as f64 / f64::from(frames),
+        "simulation_ms": simulation_ms,
+        "simulation_p95_ms": simulation_p95_ms,
+        "wall_ms": wall_ms,
+        "wall_p95_ms": wall_p95_ms,
+    });
+    let Value::Object(metrics) = demo.metrics()? else {
+        bail!("preview metrics must be a JSON object");
+    };
+    payload
+        .as_object_mut()
+        .context("preview payload must be a JSON object")?
+        .extend(metrics);
+    println!("{payload}");
+    Ok(save.then(|| Report {
+        info: adapter.get_info(),
+        resolution: size,
+        payload,
+    }))
+}
+
+pub struct Session<P: Preview> {
+    pub window: Arc<Window>,
+    pub surface: w::Surface<'static>,
+    pub config: w::SurfaceConfiguration,
+    pub device: w::Device,
+    pub queue: w::Queue,
+    pub demo: P,
+    pub last: Instant,
+    pub rendered: u32,
+    pub frame_limit: Option<u32>,
+    pub fallback: Option<w::TextureView>,
+    pub vsync: bool,
+    pub pacer: FramePacer,
+}
+
+impl<P: Preview> Session<P> {
+    pub fn new(
+        events: &ActiveEventLoop,
+        title: &str,
+        size: [u32; 2],
+        setup: P::Setup,
+        options: Options,
+    ) -> anyhow::Result<Self> {
+        let window = Arc::new(
+            events.create_window(
+                Window::default_attributes()
+                    .with_title(title)
+                    .with_inner_size(PhysicalSize::new(size[0], size[1])),
+            )?,
+        );
+        let mut descriptor =
+            w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
+        descriptor.flags = gpu::instance_flags();
+        let instance = w::Instance::new(descriptor);
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))?;
+        let physical = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let mut config = surface
+            .get_default_config(&adapter, physical.width.max(1), physical.height.max(1))
+            .context("no surface configuration")?;
+        #[cfg(feature = "devtools-capture")]
+        {
+            config.usage |= caps.usages & w::TextureUsages::COPY_SRC;
+        }
+        let vsync = options.vsync;
+        let frame_limit = options.frames;
+        config.present_mode = gpu::pick_present_mode(&caps.present_modes, vsync);
+        config.format = caps
+            .formats
+            .into_iter()
+            .find(w::TextureFormat::is_srgb)
+            .context("sRGB surface needed")?;
+        let demo = P::new(
+            &adapter,
+            config.format,
+            [config.width, config.height],
+            setup,
+            options,
+        )?;
+        let device = demo.device().clone();
+        let queue = demo.queue().clone();
+        surface.configure(&device, &config);
+        window.request_redraw();
+        Ok(Self {
+            window,
+            surface,
+            config,
+            device,
+            queue,
+            demo,
+            last: Instant::now(),
+            rendered: 0,
+            frame_limit,
+            fallback: None,
+            vsync,
+            pacer: FramePacer::new(),
+        })
+    }
+
+    pub fn draw(&mut self, events: &ActiveEventLoop) -> anyhow::Result<()> {
+        use w::CurrentSurfaceTexture::*;
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        match self.surface.get_current_texture() {
+            Success(frame) | Suboptimal(frame) => {
+                let now = Instant::now();
+                let view = frame.texture.create_view(&Default::default());
+                self.demo.draw(&view, now - self.last)?;
+                self.last = now;
+                self.window.pre_present_notify();
+                #[cfg(feature = "devtools-capture")]
+                self.demo
+                    .inspector()
+                    .capture_surface(&self.device, &self.queue, &frame.texture);
+                self.queue.present(frame);
+                self.fallback = None;
+                self.pacer.presented(&self.window, self.vsync);
+            }
+            Lost | Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+                return Ok(());
+            }
+            Timeout | Occluded => {
+                self.pacer.starved(&self.window);
+                // Interactive previews sleep while covered. A finite run must
+                // still reach its frame limit if the compositor withholds images.
+                if self.frame_limit.is_none() {
+                    #[cfg(feature = "devtools-capture")]
+                    self.occluded()?;
+                    return Ok(());
+                }
+                let view = self.fallback.get_or_insert_with(|| {
+                    offscreen(
+                        &self.device,
+                        [self.config.width, self.config.height],
+                        self.config.format,
+                        "covered preview",
+                    )
+                });
+                let now = Instant::now();
+                self.demo.draw(view, now - self.last)?;
+                self.last = now;
+                #[cfg(feature = "devtools-capture")]
+                self.demo
+                    .inspector()
+                    .capture_surface(&self.device, &self.queue, view.texture());
+            }
+            Validation => bail!("surface validation failed"),
+        }
+        self.rendered = self.rendered.saturating_add(1);
+        if self.frame_limit == Some(self.rendered) {
+            events.exit();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "devtools-capture")]
+    pub fn occluded(&mut self) -> anyhow::Result<()> {
+        if let Some(view) = self
+            .demo
+            .inspector()
+            .occluded_target(&self.device, &self.config)
+        {
+            let now = Instant::now();
+            self.demo.draw(&view, now - self.last)?;
+            self.last = now;
+            self.demo
+                .inspector()
+                .capture_surface(&self.device, &self.queue, view.texture());
+        }
+        Ok(())
+    }
+
+    pub fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> anyhow::Result<()> {
+        self.pacer.window_event(&event);
+        match event {
+            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                self.fallback = None;
+                self.config.width = size.width;
+                self.config.height = size.height;
+                self.surface.configure(&self.device, &self.config);
+                self.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.draw(events)?,
+            _ => self.demo.input(events, event, self.config.height)?,
+        }
+        Ok(())
+    }
+}
+
+pub struct Host<P: Preview> {
+    pub title: String,
+    pub size: [u32; 2],
+    pub setup: Option<P::Setup>,
+    pub options: Option<Options>,
+    pub session: Option<Session<P>>,
+    pub error: Option<anyhow::Error>,
+}
+
+impl<P: Preview> ApplicationHandler for Host<P> {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if let (Some(setup), Some(options)) = (self.setup.take(), self.options.take()) {
+            match Session::new(events, &self.title, self.size, setup, options) {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    self.error = Some(error);
+                    events.exit();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let Some(session) = &mut self.session
+            && let Err(error) = session.event(events, event)
+        {
+            self.error = Some(error);
+            events.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.pacer.about_to_wait(events, session.vsync)
+            && let Err(error) = session.draw(events)
+        {
+            self.error = Some(error);
+            events.exit();
+        }
+    }
+}

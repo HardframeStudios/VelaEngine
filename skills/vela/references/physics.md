@@ -48,6 +48,23 @@ for p in &mut chain_nodes {
 }
 ```
 
+## Worms: deformable swarms (`examples/worms`)
+
+`cargo run --release --example worms` runs 600 independently driven chains. Move to lure, click to scatter, right-drag to orbit, wheel to zoom, `A` to resume the tour. Use `-- --worms 600 --benchmark --save` for GPU-complete timings or `-- --frames 300 --burst 220 --output /tmp/worms.ppm` for a snapshot.
+
+```rust
+use vela::physics::crawlers::{Block, Colony, Settings};
+let dock = Block::new([-3.45, -0.65], [1.26, 1.35], 1.05);
+let mut sim = Colony::new(Settings::default(), &[dock])?; // Option, CPU-only `crawlers`
+sim.step(dock.top()); // 1/60 s, manual target overrides this goal
+```
+
+- The wave travels head → tail: phase `ωt + φ - i·wave_spacing`; `rest = link·(1 - contraction·(1 + cos(phase))/2)`. Local curvature corrections have zero sum (`-½, 1, -½`). Heading changes pad velocity **only** at a supporting contact. On a wall the component pressing into the wall redirects up, on release gravity takes over. Impulses change velocities, never the two interpolated poses.
+- Front pads steer; rear pads progressively favor sliding along the spine. `adhesion` holds pads on loaded walls and `crest_links` controls how early to slow at a rim. On other bodies, the upper worm pushes back against the lower one. Alternate odd/even batches of disjoint bonds before and after contacts to restore length.
+- `SphereGrid::project` (`spatial`) visits each overlapping pair at most once per sweep. Return the correction to `i`; `j` gets its negative. Skip direct bonds and limit tangential slip by `friction·penetration`. The 27-cell query precedes insertion; rebuild on the next sweep because projection can invalidate a bin. HUD pairs count candidates, not collisions.
+- `Field` bakes XZ candidate masks for ≤32 floor extrusions. Resolve the exact rounded box rim at the current bead position. Rebuild after changing the room. These are discrete contacts, not continuous collision detection; avoid sub-bead obstacles or impulses crossing an entire wall per tick.
+- `crawler-view`: `Habitat::simulation()` builds a fixed-update plugin for `App`, or use `preview::run::<CrawlerView>` for a complete window/headless view. `route` animates only the lure. `src/shaders/crawlers.glsl` expands the solved points into tapered tubes with Hermite midpoints and strain-driven thickness in both shadow and color passes.
+
 ## `Dynamics` & `Voronoi` Fracture
 
 ```rust

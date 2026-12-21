@@ -15,6 +15,7 @@ default = []
 simd = []
 fracture = ["glam/f64"]
 spatial = []
+crawlers = ["spatial"]
 character = ["spatial"]
 dynamics = ["spatial"]
 

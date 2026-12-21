@@ -32,7 +32,7 @@ test = false
 [features]
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj",
-    "devtools", "devtools-capture", "input", "events", "navigation", "ui-charts",
+    "devtools", "devtools-capture", "input", "events", "navigation", "ui-charts", "crawler-view",
     "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "example-sound", "pelagia",
 ]
 software = ["vela-lighting?/software"]
@@ -80,6 +80,9 @@ animation-asset = ["skinning", "morph-targets", "vela-animation/archive"]
 gpu-skinning = ["skinning", "gpu", "vela-post?/deformation"]
 collision = ["dep:vela-physics", "vela-animation?/collision"]
 spatial = ["collision", "vela-physics/spatial", "vela-physics/simd"]
+crawlers = ["spatial", "vela-physics/crawlers"]
+preview = ["devtools", "dep:anyhow", "dep:pollster"]
+crawler-view = ["crawlers", "preview"]
 character = ["spatial", "vela-physics/character"]
 dynamics = ["spatial", "vela-physics/dynamics"]
 input = []
@@ -221,6 +224,8 @@ pollster = "0.4"
 naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "wgsl-out", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+anyhow = { version = "1", optional = true }
+pollster = { version = "0.4", optional = true }
 winit = { version = "0.30.13", optional = true }
 gilrs = { version = "0.11.2", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
@@ -244,6 +249,10 @@ required-features = ["devtools", "pelagia"]
 [[example]]
 name = "swarm"
 required-features = ["devtools", "input", "events", "navigation", "ui"]
+
+[[example]]
+name = "worms"
+required-features = ["devtools", "crawler-view"]
 
 [[example]]
 name = "optics"

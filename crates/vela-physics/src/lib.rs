@@ -8,6 +8,12 @@ pub mod broadphase;
 #[cfg(feature = "spatial")]
 pub use broadphase::*;
 #[cfg(feature = "spatial")]
+pub mod sphere_grid;
+#[cfg(feature = "spatial")]
+pub use sphere_grid::SphereGrid;
+#[cfg(feature = "crawlers")]
+pub mod crawlers;
+#[cfg(feature = "spatial")]
 pub mod narrowphase;
 #[cfg(feature = "spatial")]
 pub mod raycast;

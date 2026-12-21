@@ -70,6 +70,11 @@ pub mod lighting;
 pub mod lights;
 #[cfg(feature = "post")]
 pub use vela_post as post;
+#[cfg(all(
+    feature = "crawler-view",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+pub mod crawlers;
 #[cfg(feature = "obj")]
 pub mod obj;
 #[cfg(all(
@@ -77,6 +82,11 @@ pub mod obj;
     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
 ))]
 pub mod pacing;
+#[cfg(all(
+    feature = "preview",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+pub mod preview;
 pub mod runtime;
 pub mod scene;
 pub mod shader;

@@ -1,0 +1,5 @@
+# Corridor 42 — Character::climb, vela-physics 0.1.2 / Vela 0.1.7
+
+Instantiate assets/world_heat.vela with the game's normal LOD removal and per-mesh collider IDs. Start capsule feet at (2.8, 1.22, -28.55), radius 0.35, half_segment 0.55, step_height 0.25, slope limit 45 degrees. Walk toward -X at 60 Hz using Character::step, accelerating at 3.6 m/s² to 1.616 m/s and feeding back resolved horizontal velocity. The last riser stalls at x ≈ -1.177, feet y ≈ 2.729 instead of reaching the 2.88 landing. The next flight from (-2.1, 2.88, -26.30) toward +X can stall near x ≈ -1.674. Reproduce in the game with the retry disabled and `cargo test ascend_baked_stairs_without_jumping`.
+
+The same swept Character::climb with threshold zero can advance on the lip; a separate downward ray finds a walkable tread inside the step budget. Consider optional tread validation across adjacent mesh IDs and sampling along the horizontal contact normal as well as the travel direction, with an inset for narrow stairs. A diagnostic rejection reason would help distinguish ID mismatch, steep probe, and clearance failure without duplicating native sweeps.

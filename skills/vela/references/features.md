@@ -18,6 +18,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
 | 3D liquid + sprites | `pelagia` (`devtools,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
+| CPU muscle chains / native interactive view | `crawlers` (`spatial`) / `crawler-view` (`crawlers,preview`); `preview` includes `devtools` |
 
 Gotchas: `devtools`→`diagnostics,desktop,hud,software` (`desktop`→`gpu`→`glsl`); `lighting` **does not** pull `gpu,post,ibl,pbr`; `pbr` pulls `textures` (**not** `texture-rgba8`); `set_materials` needs `advanced-lighting`. `lighting` = `csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`. `showcase` = `texture-rgba8,textured-geometry,ibl,hdr-transparency`. `gameplay` = `character,input,events,prefab,navigation,ui`.
 

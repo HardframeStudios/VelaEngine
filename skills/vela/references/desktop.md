@@ -36,3 +36,13 @@ window.request_redraw();
    - `Success(f) | Suboptimal(f)` → advance once, render, `inspector.capture_surface(&device, &queue, &f.texture)`, `window.pre_present_notify(); queue.present(f); pacer.presented(&window, vsync);`
    - `Lost | Outdated` → reconfigure + redraw · `Timeout | Occluded` → `pacer.hidden = true` · `Validation` → record error + `events.exit()`.
 5. **FPS grab:** `let g = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok(); window.set_cursor_visible(!g);` — read `DeviceEvent::MouseMotion { delta }` while focused; release + `actions.cancel()` on Esc/`Focused(false)`.
+
+## Reusable Preview Host (`vela::preview`, feature `preview`)
+
+`preview::run::<CrawlerView>(title, size, habitat, opts)` owns both loops instead of copying `window.rs` and the headless benchmark loop into each example.
+For a crawler scene use `habitat.run(title, [1600, 900], std::env::args().skip(1))` to parse these options plus `--worms 1..=2000` and `--burst <frame>`.
+Implement `preview::Preview` for the scene: supply `device`/`queue`/`inspector`, draw into the target, route `WindowEvent` through `input(events, event, height)`, and report `fixed()` plus `sample()` and `metrics()`.
+`Options` holds only the shared CLI fields (`--frames`, `--vsync`, `--headless`, `--benchmark`, `--save`, `--output`, `--no-hud`); pass `custom` to `Options::parse` for scene flags.
+Headless PPM capture uses its own RGBA8 readback and works with or without `devtools-capture`; the desktop surface adds `COPY_SRC` only under `devtools-capture`.
+`run` prints the host timings merged with `Preview::metrics()` and returns `Some(Report)` only for `--save`; the caller saves it.
+Windowed `--frames N` falls back to a reusable offscreen target when the compositor withholds images. An unlimited interactive preview sleeps while covered unless DevTools requests a capture.

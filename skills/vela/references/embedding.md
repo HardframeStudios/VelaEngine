@@ -15,7 +15,7 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 ## Custom HDR Pass in `render_captured_with_effects`
 
 ```rust
-// Effects hook runs AFTER transparents, BEFORE post. `list.clip` is TAA-jittered (upload `list.clip.to_cols_array_2d()`).
+// Effects hook runs AFTER transparents, BEFORE post (and before `hdr_blur_mips` when `settings.hdr.hdr_blur_mips_after_effects = true`). Built-in HDR passes: `pipe.draw_crawlers_hdr(...)` (`gpu-crawlers`), `pipe.draw_water_hdr(...)` (`hdr-water`), `pipe.encode_hdr_blur_mips(enc)` (`mip-blur`). `list.clip` is TAA-jittered (upload `list.clip.to_cols_array_2d()`).
 // Pipeline target: `Rgba16Float`, depth: `DEPTH_FORMAT` (`Depth32Float`), `GreaterEqual`, `depth_write_enabled: false`.
 pipe.capture_view(&mut scene, camera, &target)?;
 pipe.render_captured_with_effects(&queue, &mut scene, camera, &target, (

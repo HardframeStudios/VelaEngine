@@ -257,6 +257,30 @@ impl Capsule {
                 ))
             }
             Shape::Triangle(tri @ [a, b, c]) => {
+                if self.half_segment == 0. {
+                    let cross = (b - a).cross(c - a);
+                    let c2 = cross.length_squared();
+                    if c2 <= 0. || !c2.is_finite() {
+                        return None;
+                    }
+                    let v = self.center - point_triangle(self.center, tri);
+                    let d2 = v.length_squared();
+                    if d2 > 1e-14 {
+                        let distance = d2.sqrt();
+                        return Some(Contact {
+                            normal: v / distance,
+                            depth: self.radius - distance,
+                        });
+                    }
+                    let mut n = cross * c2.sqrt().recip();
+                    if n.dot(self.center - a) < 0. {
+                        n = -n;
+                    }
+                    return Some(Contact {
+                        normal: n,
+                        depth: self.radius - d2.sqrt(),
+                    });
+                }
                 let mut n = (b - a).cross(c - a).try_normalize()?;
                 if n.dot(self.center - a) < 0. {
                     n = -n;
@@ -310,5 +334,37 @@ impl Capsule {
                 Some(radial(v, self.radius, n))
             }
         }
+    }
+}
+
+impl Sphere {
+    /// Overlap contact between this sphere and a triangle (`None` if separated or degenerate).
+    #[inline]
+    pub fn contact_triangle(self, tri @ [a, b, c]: [Vec3; 3]) -> Option<Contact> {
+        let cross = (b - a).cross(c - a);
+        let c2 = cross.length_squared();
+        if c2 <= 0. || !c2.is_finite() {
+            return None;
+        }
+        let v = self.center - point_triangle(self.center, tri);
+        let d2 = v.length_squared();
+        if d2 > self.radius * self.radius {
+            return None;
+        }
+        if d2 > 1e-14 {
+            let distance = d2.sqrt();
+            return Some(Contact {
+                normal: v / distance,
+                depth: self.radius - distance,
+            });
+        }
+        let mut n = cross * c2.sqrt().recip();
+        if n.dot(self.center - a) < 0. {
+            n = -n;
+        }
+        Some(Contact {
+            normal: n,
+            depth: self.radius - d2.sqrt(),
+        })
     }
 }

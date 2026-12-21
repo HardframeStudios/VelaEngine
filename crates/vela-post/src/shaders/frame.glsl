@@ -10,7 +10,7 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec4 bloom;                // threshold, knee, strength, scatter
     vec4 response;             // filmic chroma, bloom center / inner / outer weights
     vec4 lens;                 // distortion, aberration px, sharpening, vignette
-    vec4 film;                 // grain, inverse gamma, filmic enabled, peak white
+    vec4 film;                 // grain, inverse gamma, tone (0 off, 1 filmic, 2 PBR Neutral), peak white
     vec4 grade[3];             // precomposed 3x4 linear color transform
     mat4 world_from_clip;      // unjittered, for underwater surfaces
     vec4 eye;                  // camera world position and caustic intensity
@@ -22,7 +22,9 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     uvec2 motion_ids;          // inclusive visibility ID bounds, 0 disables sparse motion
     vec2 percentiles;          // low and high CDF fractions retained for exposure
     vec4 prior;                // previous jitter UV and projection zz, wz
-    vec4 agx;                  // mode (0 off, 1 contrast, 2 punchy), contrast, saturation, power
+    vec4 agx;                  // enabled (0 off, 1 on), contrast, saturation, power
+    vec4 water_absorption;     // Beer-Lambert extinction rgb, unused
+    vec4 glass_tint;           // condensation fog-film rgb, ambient glint intensity
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;
 layout(set = 0, binding = 2) uniform texture2D source_tex;

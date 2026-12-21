@@ -23,7 +23,7 @@ pub const SIDES: u16 = 8;
 pub const MAX_BLOCKS: usize = crate::shader_contracts::CRAWLERS_MAX_BLOCKS;
 pub const INDICES: u32 = 6 * SIDES as u32 * (2 * (POINTS as u32 - 1) + 4);
 pub type Uniform = [[f32; 4]; 13 + 2 * (MAX_BLOCKS + 1)];
-pub type Spine = [[f32; 4]; 3];
+pub use crate::physics::crawlers::{Spine, WormFrame};
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/crawlers.wgsl"));
 
@@ -34,30 +34,6 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<Uniform>() == 1264);
 const _: () = assert!(size_of::<Spine>() == 48);
-
-/// A rotation-minimizing frame. Retain only the head across frames; transporting
-/// the same basis down the whole chain prevents adjacent rings twisting apart.
-#[derive(Clone, Copy, Debug)]
-pub struct WormFrame {
-    pub tangent: Vec3A,
-    pub right: Vec3A,
-}
-impl WormFrame {
-    pub fn transport(self, tangent: Vec3A) -> Self {
-        // Shortest-arc rotation on a vector perpendicular to the old tangent.
-        // At an exact reversal choose the old right as the half-turn axis.
-        let denom = 1. + self.tangent.dot(tangent);
-        let right = if denom > 1e-4 {
-            self.right - (self.tangent + tangent) * (self.right.dot(tangent) / denom)
-        } else {
-            self.right
-        };
-        let right = (right - tangent * tangent.dot(right))
-            .try_normalize()
-            .unwrap_or_else(|| tangent.any_orthonormal_vector());
-        Self { tangent, right }
-    }
-}
 
 pub fn attachment(
     device: &w::Device,

@@ -12,7 +12,7 @@
 | `is_visible` `false` / `world_matrix` `None` | Call `scene.update_world()` first (or `local_visibility(id)`) ([scene](scene.md)). |
 | `with_colors` / `with_tangents` invisible | Ignored by built-in GPU shaders; use `MaterialTable` or custom pass ([geometry](geometry.md)). |
 | `GeometryError::Deformable` | Call `.with_uvs(uvs)?` **before** `GpuSkin::new` ([animation](animation.md)). |
-| `.vanim` untextured or scrambled UVs | `.vanim` strips UVs & uses glTF DFS order; match `skeleton.joints[mesh.node].name` ([animation](animation.md)). |
+| `.vanim` untextured or scrambled UVs | `.vanim` V3 preserves quantized `TEXCOORD_0` UVs (V2 strips UVs) & uses glTF DFS order; match `skeleton.joints[mesh.node].name` ([animation](animation.md)). |
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook ([animation](animation.md)). |
 | `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` ([material-arrays](material-arrays.md)). |
 | Normal map inverted vertically | Vela uses `+dP/dv` (DirectX G); `vela-bake` auto-flips glTF, runtime uploads must match ([materials](materials.md)). |
@@ -24,8 +24,8 @@
 | Dynamic offsets / depth-write hazard | Pass all dynamic offsets in ascending binding order (incl. `0`); never sample a depth target in its writing pass ([shaders](shaders.md)). |
 | Post absent / exposure stuck / TAA smear | Custom post needs `Rgba16Float` + `R32Float` reverse-Z (not `Depth32Float`); check `min/max_gain` & `bodycam()` lift/contrast; `reset_history()` on cuts ([post](post.md)). |
 | `Capsule::separation` hits in air | Returns `Some` with `depth < 0` when separated; filter `depth >= 0.` ([physics](physics.md)). |
-| Slow swarm collision / `Liquid` drops pairs | Batch `space.query(union_aabb, ...)`, keep `dynamic` small ([physics](physics.md)); `pairs.try_reserve(dropped_pairs)` ([fluids-water](fluids-water.md)). |
+| Slow swarm collision / `Liquid` drops pairs | Use `SpatialHash3D` / `PlanePatchCache` (`voxel-cache`) or batch `space.query(union_aabb, ...)` ([physics](physics.md)); `pairs.try_reserve(dropped_pairs)` ([fluids-water](fluids-water.md)). |
 | Mouse look 2× speed | Don't feed `MouseMotion` while forwarding `CursorMoved` to `actions.window_event` ([input](input.md)). |
-| macOS occlusion 100% CPU / MCP timeout | Don't loop `starved()`; use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` is media-only) ([desktop](desktop.md), [devtools](devtools.md)). |
+| macOS occlusion 100% CPU / MCP timeout | Don't loop `starved()`; use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` runs while `media.active \|\| watch.watched()`) ([desktop](desktop.md), [devtools](devtools.md)). |
 | MCP `ECONNREFUSED` / escape-wrapped PNG | Poll `/api/frame` on startup; `POST /api/screenshot` returns raw `image/png` bytes ([devtools](devtools.md)). |
 | HUD gone / UI clicks off / offscreen ≠ live | HUD loads target after post; match `config.format` (BGRA) & logical/physical coords ([hud](hud.md), [editors](editors.md), [coordinates](coordinates.md)). |

@@ -15,6 +15,10 @@ pub use sphere_grid::SphereGrid;
 pub mod spatial_hash;
 #[cfg(feature = "spatial")]
 pub use spatial_hash::SpatialHash3D;
+#[cfg(feature = "voxel-cache")]
+pub mod voxel_cache;
+#[cfg(feature = "voxel-cache")]
+pub use voxel_cache::*;
 #[cfg(feature = "crawlers")]
 pub mod crawlers;
 #[cfg(feature = "spatial")]

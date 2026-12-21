@@ -47,6 +47,8 @@ pub struct Field {
     pub limit: f32,
     pub inv_cell: f32,
     pub radius: f32,
+    /// Optional indoor ceiling height (`p.y <= ceiling - radius`).
+    pub ceiling: Option<f32>,
 }
 impl Field {
     pub const SIDE: usize = 128;
@@ -61,6 +63,7 @@ impl Field {
             limit,
             inv_cell: Self::SIDE as f32 * 0.5 / limit,
             radius,
+            ceiling: None,
         };
         for (i, b) in blocks.iter().enumerate() {
             let outer = b.half + Vec2::splat(radius * 2.);
@@ -110,9 +113,21 @@ impl Field {
         }
         (p.y <= skin).then_some((Vec3A::Y, 0.))
     }
+    /// Attach an optional indoor ceiling height (`p.y` clamped to `ceiling - radius`).
+    pub fn with_ceiling(mut self, ceiling: Option<f32>) -> Self {
+        self.ceiling = ceiling.filter(|c| c.is_finite() && *c > self.radius);
+        self
+    }
     pub fn project(&self, p: &mut Vec3A, blocks: &[Block]) {
         let wall = self.limit - self.radius;
-        *p = p.clamp(Vec3A::new(-wall, self.radius, -wall), Vec3A::splat(wall));
+        let max_y = self
+            .ceiling
+            .map_or(wall, |c| (c - self.radius).min(wall))
+            .max(self.radius);
+        *p = p.clamp(
+            Vec3A::new(-wall, self.radius, -wall),
+            Vec3A::new(wall, max_y, wall),
+        );
         let mut mask = self.mask(*p);
         while mask != 0 {
             let b = blocks[mask.trailing_zeros() as usize];

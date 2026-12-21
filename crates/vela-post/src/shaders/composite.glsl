@@ -167,7 +167,7 @@ vec3 underwater(vec3 color, vec2 uv, float t) {
             color *= max(vec3(0.0),1.0+strength*(focus-0.32));
         }
     }
-    vec3 trans = exp(-vec3(0.083,0.032,0.019)*min(dist+2.0,100.0));
+    vec3 trans = exp(-max(f.water_absorption.rgb,vec3(0.0))*min(dist+2.0,100.0));
     return mix(color,mix(f.water.rgb,color,trans),f.water.w);
 }
 
@@ -221,12 +221,12 @@ void main() {
     // Flares are internal reflections, not objects behind the water column.
     if (f.sun.z > 0.0 && meter.y > 0.001) { color += flare(uv,meter.y); }
     if (f.glass.x+f.glass.y > 0.0) {
-        color = mix(color,vec3(0.41,0.49,0.57),fog*0.27);
+        color = mix(color,max(f.glass_tint.rgb,vec3(0.0)),fog*0.27);
         vec2 to_sun = (f.sun.xy-v_uv)*vec2(f.size.x/f.size.y,1.0);
         vec2 light = to_sun*inversesqrt(max(dot(to_sun,to_sun),0.0001));
         float spec = max(0.0,dot(wet.xy,light));
         float glint = max(0.0,dot(wet.xy,vec2(-0.6,-0.8)));
-        color += 0.27*glint*glint*glint*glint + f.solar.rgb*(spec*spec*spec*spec*f.sun.z*meter.y);
+        color += max(f.glass_tint.w,0.0)*glint*glint*glint*glint + f.solar.rgb*(spec*spec*spec*spec*f.sun.z*meter.y);
     }
     vec4 rgb = vec4(color,1.0);
     color = max(vec3(dot(f.grade[0],rgb),dot(f.grade[1],rgb),dot(f.grade[2],rgb)),vec3(0.0));

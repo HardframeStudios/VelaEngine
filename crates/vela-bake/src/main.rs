@@ -6,7 +6,7 @@ use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits};
 const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud] \
 [--profile bc|astc|etc2] [--effort fast|default|slow] \
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
-[--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--toksvig F] \
+[--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
 [--scene-sidecar FILE.json] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
 [--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
@@ -94,6 +94,7 @@ pub fn main() -> Result<()> {
             "--max-emissive" => opts.max_slot_size[3] = value()?.parse()?,
             "--strip-tangents" => opts.strip_tangents = true,
             "--fold-constants" => opts.fold_constant_maps = true,
+            "--preserve-orm-height" => opts.preserve_orm_height = true,
             "--toksvig" => opts.toksvig_strength = value()?.parse::<f32>()?.max(0.0),
             "--scene-sidecar" => opts.scene_sidecar = Some(PathBuf::from(value()?)),
             "--linear" => opts.linear = true,

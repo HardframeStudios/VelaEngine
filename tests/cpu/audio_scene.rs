@@ -104,3 +104,72 @@ fn filtered_obstruction_uses_only_the_listener_source_segment() -> anyhow::Resul
     assert_eq!(out[127], [0., 0.5]);
     Ok(())
 }
+
+#[cfg(feature = "audio-occlusion")]
+#[test]
+fn occlusion_ray_budget_rotates_round_robin_without_starvation() -> anyhow::Result<()> {
+    use vela::physics::{Aabb, Collider, Shape, SpatialWorld};
+    use vela::prelude::{
+        AudioListener, AudioSource, Occlusion, OcclusionCacheConfig, OcclusionStats, TieBreaker,
+    };
+    let _tie = TieBreaker::NewestOnset;
+    let _stats = OcclusionStats::default();
+    let (mut control, mut renderer) =
+        AudioRenderer::channel(48_000, [Clip::mono(48_000, &[1.; 64])], 16, 16, 64);
+    let mut scene = Scene::new();
+    scene.add("listener").with(AudioListener::default());
+    for i in 0..3 {
+        let h = control.play(
+            0,
+            Playback {
+                looping: true,
+                gain: 0.5,
+                ..Default::default()
+            },
+        )?;
+        scene
+            .add(format!("src_{i}"))
+            .at(2., 0., (i as f32) * 0.5)
+            .with(AudioSource::new(h))
+            .with(Occlusion::default());
+    }
+    let mut audio = AudioScene::new(control);
+    audio.occlusion_cache = OcclusionCacheConfig {
+        enabled: true,
+        position_epsilon: 0.01,
+        ray_budget: 1,
+    };
+    scene.update_world();
+    let world = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(1., 0., 0.5),
+            half: Vec3::new(0.1, 2., 3.),
+        }),
+    )]);
+    // With ray_budget = 1 across 3 sources, 3 ticks must visit all 3 sources via round-robin cursor
+    for _ in 0..3 {
+        audio.sync_occluded(&scene, &world)?;
+    }
+    let cached_count = audio
+        .bindings
+        .iter()
+        .filter(|b| b.cached_occlusion.is_some())
+        .count();
+    assert_eq!(
+        cached_count, 3,
+        "round-robin cursor starved later occluded emitters"
+    );
+    // 4th tick hits cache for all 3 (0 rays cast!)
+    audio.sync_occluded(&scene, &world)?;
+    assert_eq!(audio.occlusion_stats.rays_cast, 0);
+    assert_eq!(audio.occlusion_stats.cache_hits, 3);
+    // Bumping epoch invalidates cache cleanly
+    let e = audio.bump_obstruction_epoch();
+    assert_eq!(e, 1);
+    audio.sync_occluded(&scene, &world)?;
+    assert_eq!(audio.occlusion_stats.rays_cast, 1);
+    let mut out = [[0.; 2]; 32];
+    renderer.render(&mut out);
+    Ok(())
+}

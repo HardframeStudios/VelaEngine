@@ -49,6 +49,54 @@ impl LightingPipeline {
         self.renderer.screen.views()
     }
 
+    /// Generate or refresh the HDR blur-mip pyramid (`ScreenViews::hdr_pyramid_view`)
+    /// from the current linear-HDR target, usable mid-`effects` between custom passes.
+    #[cfg(all(feature = "hdr", feature = "mip-blur"))]
+    pub fn encode_hdr_blur_mips(&self, encoder: &mut w::CommandEncoder) {
+        self.renderer.encode_hdr_blur_mips_untimed(encoder);
+    }
+
+    /// Draw a [`vela_lighting::CrawlerHdrPass`] inside an `effects` closure into `hdr_view` + `vis_view`.
+    #[cfg(feature = "gpu-crawlers")]
+    pub fn draw_crawlers_hdr(
+        &self,
+        pass: &vela_lighting::CrawlerHdrPass,
+        encoder: &mut w::CommandEncoder,
+        worm_count: u32,
+    ) {
+        pass.encode(
+            encoder,
+            &self.renderer.lit_bg,
+            &self.renderer.screen,
+            worm_count,
+        );
+    }
+
+    /// Snapshot `hdr_texture` and draw a [`vela_lighting::HdrWaterPass`] inside an `effects` closure.
+    #[cfg(feature = "hdr-water")]
+    pub fn draw_water_hdr(
+        &self,
+        pass: &mut vela_lighting::HdrWaterPass,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        list: &RenderList,
+        mut config: vela_lighting::HdrWaterConfig,
+    ) {
+        config.near_far_ortho = [
+            list.near,
+            list.far,
+            if list.parallel().is_some() { 1. } else { 0. },
+        ];
+        pass.encode(
+            &self.renderer.device,
+            queue,
+            encoder,
+            &self.renderer.lit_bg,
+            &self.renderer.screen,
+            config,
+        );
+    }
+
     /// Current linear-HDR output view, reverse-Z depth view, extent and generation.
     #[cfg(feature = "hdr")]
     pub fn hdr_target(&self) -> HdrTarget<'_> {
@@ -289,9 +337,16 @@ impl LightingPipeline {
             #[cfg(not(feature = "clouds"))]
             let _ = light;
             if cloud_res.is_ok() {
+                #[cfg(all(feature = "hdr", feature = "mip-blur"))]
+                let defer_mip_blur = self.renderer.vis_resolve.defer_mips;
+                #[cfg(not(all(feature = "hdr", feature = "mip-blur")))]
+                let defer_mip_blur = false;
                 #[cfg(feature = "post")]
+                let defer_post = post_active;
+                #[cfg(not(feature = "post"))]
+                let defer_post = false;
                 if let Some(timers) = &mut self.renderer.timers {
-                    timers.defer_finish = post_active;
+                    timers.defer_finish = defer_post || defer_mip_blur;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 #[cfg(feature = "clouds")]
@@ -303,6 +358,14 @@ impl LightingPipeline {
                 #[cfg(feature = "transmission")]
                 self.finish_optics_into(&mut encoder, target);
                 effects(self, &list, &mut encoder);
+                #[cfg(all(feature = "hdr", feature = "mip-blur"))]
+                if defer_mip_blur {
+                    self.renderer.encode_hdr_blur_mips(&mut encoder);
+                    if !defer_post && let Some(timers) = &mut self.renderer.timers {
+                        timers.defer_finish = false;
+                        timers.finish(&mut encoder);
+                    }
+                }
                 #[cfg(feature = "post")]
                 if let (Some(frame), Some(target)) = (post_frame, target) {
                     self.encode_post(queue, &mut encoder, scene, &list, target, frame);

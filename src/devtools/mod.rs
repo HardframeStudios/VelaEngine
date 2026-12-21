@@ -448,6 +448,19 @@ impl LiveBridge {
     /// Consume at most one queued DevTools control or scene-edit command.
     /// Returns `(step_once, edited_object)`.
     pub fn poll_command(&mut self, scene: &mut Scene, paused: &mut bool) -> (bool, Option<Object>) {
+        self.poll_command_with_custom(scene, paused, |name, _| {
+            Err(format!("unknown custom command: {name}"))
+        })
+    }
+
+    /// Variant of [`Self::poll_command`] that routes `Command::Custom { name, args }`
+    /// to `on_custom` and publishes a fresh frame on `Ok(payload)`.
+    pub fn poll_command_with_custom(
+        &mut self,
+        scene: &mut Scene,
+        paused: &mut bool,
+        on_custom: impl FnOnce(&str, &Value) -> Result<Value, String>,
+    ) -> (bool, Option<Object>) {
         let Some(req) = self.inspector.recorder.pending() else {
             return (false, None);
         };
@@ -484,12 +497,17 @@ impl LiveBridge {
                     (false, None)
                 }
             },
-            Command::Custom { name, .. } => {
-                let _ = req
-                    .reply
-                    .send(Err(Error::msg(format!("unknown custom command: {name}"))));
-                (false, None)
-            }
+            Command::Custom { name, args } => match on_custom(&name, &args) {
+                Ok(value) => {
+                    self.force_publish = true;
+                    let _ = req.reply.send(Ok(value));
+                    (false, None)
+                }
+                Err(msg) => {
+                    let _ = req.reply.send(Err(Error::msg(msg)));
+                    (false, None)
+                }
+            },
         }
     }
 

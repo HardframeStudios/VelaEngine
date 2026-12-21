@@ -756,7 +756,7 @@ Lighting shade(Surface i, vec4 reflection) {
                               rough * probe.params.w).rgb * probe.params.z;
     }
 #endif
-#if defined(VELA_SSR) && defined(ENTRY_vis_resolve_fs)
+#if defined(VELA_SSR) && (defined(ENTRY_vis_resolve_fs) || defined(ENTRY_blend_fs))
     env_spec = mix(env_spec,reflection.rgb,reflection.a);
 #endif
     gtao_vis *= i.ao;
@@ -849,7 +849,13 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
 }
 #endif
 
-#ifdef ENTRY_fragment
+#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs)
+#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
+layout(set = 2, binding = 10) uniform utexture2D vis_tex;
+layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
+layout(set = 2, binding = 13) uniform texture2D hdr_snapshot;
+#include "reflections.glsl"
+#endif
 layout(location = 0) in vec3 v_p;
 layout(location = 1) in vec3 v_n;
 layout(location = 2) flat in vec4 v_base;
@@ -886,7 +892,17 @@ void main() {
         o_color = cluster_debug(uint(v_base.x), normalize(v_n));
         return;
     }
-    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface,vec4(0.0)), false);
+    vec4 reflection = vec4(0.0);
+#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
+    if (frame.ssr.w > 0.0) {
+        surface.n = normalize(surface.n);
+        vec4 hit = trace_reflection(surface);
+        if (hit.w > 0.0) {
+            reflection = vec4(texelFetch(hdr_snapshot, ivec2(hit.xy), 0).rgb, hit.w);
+        }
+    }
+#endif
+    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface, reflection), false);
     o_color = vec4(min(color.rgb, vec3(65504.0)), alpha);
 }
 #endif

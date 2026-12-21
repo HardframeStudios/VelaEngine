@@ -283,6 +283,58 @@ impl SpatialWorld {
         }
         nearest
     }
+    /// Early-exit occlusion / line-of-sight query across dynamic and static colliders.
+    /// Returns `true` on the first hit within `[0, limit]`, skipping distance sorting.
+    pub fn raycast_any(&self, origin: Vec3, direction: Vec3, limit: f32, filter: Filter) -> bool {
+        if !origin.is_finite() || limit.is_nan() || limit < 0. {
+            return false;
+        }
+        let Some(direction) = direction.try_normalize() else {
+            return false;
+        };
+        let ray = Ray { origin, direction };
+        for c in &self.dynamic {
+            if filter.accepts(c) && ray.hit(c, limit).is_some() {
+                return true;
+            }
+        }
+        if self.nodes.is_empty() {
+            return false;
+        }
+        const DEPTH: usize = usize::BITS.div_ceil(2) as usize;
+        let prep = PreparedRay::new(ray);
+        let mut stack = [core::mem::MaybeUninit::<usize>::uninit(); 1 + 3 * DEPTH];
+        stack[0].write(0);
+        let mut top = 1usize;
+        while top > 0 {
+            top -= 1;
+            // SAFETY: every slot in `0..top` was initialized before `top` was incremented.
+            let index = unsafe { stack[top].assume_init() };
+            // SAFETY: `index` is always 0 or a valid child index from `node.links[lane]`.
+            let node = unsafe { self.nodes.get_unchecked(index) };
+            let lanes = (1u32 << node.count) - 1;
+            let mut hits = node.bounds.ray_mask_prepared(prep, limit) & lanes;
+            if node.leaf {
+                while hits != 0 {
+                    let lane = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    // SAFETY: leaf `links[lane]` is always in `0..self.colliders.len()`.
+                    let c = unsafe { self.colliders.get_unchecked(node.links[lane]) };
+                    if filter.accepts(c) && ray.hit(c, limit).is_some() {
+                        return true;
+                    }
+                }
+            } else {
+                while hits != 0 {
+                    let lane = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    stack[top].write(node.links[lane]);
+                    top += 1;
+                }
+            }
+        }
+        false
+    }
     pub fn trace(
         &self,
         index: usize,

@@ -445,6 +445,93 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
         Some("vela-lighting lit bgl"),
     )
 }
+#[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+pub fn create_blend_ssr_bgl(device: &w::Device) -> w::BindGroupLayout {
+    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("vela-lighting blend ssr bgl"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Uint,
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: false },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            w::BindGroupLayoutEntry {
+                binding: 13,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Float { filterable: false },
+                    view_dimension: w::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+pub struct LitPipelineSpec<'a> {
+    pub layout: &'a w::PipelineLayout,
+    pub shader: &'a w::ShaderModule,
+    pub fragment_entry: &'a str,
+    pub format: w::TextureFormat,
+    pub depth_write: bool,
+    pub depth_compare: w::CompareFunction,
+    pub blend: Option<w::BlendState>,
+}
+
+pub fn create_lit_pipeline_spec(
+    device: &w::Device,
+    spec: LitPipelineSpec<'_>,
+) -> w::RenderPipeline {
+    let buffers = mesh_vertex_buffers();
+    device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some("vela-lighting forward_lit"),
+        layout: Some(spec.layout),
+        vertex: w::VertexState {
+            module: spec.shader,
+            entry_point: Some("vertex"),
+            compilation_options: FAST_PIPELINE_OPTIONS,
+            buffers: &buffers,
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(w::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(spec.depth_write),
+            depth_compare: Some(spec.depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(w::FragmentState {
+            module: spec.shader,
+            entry_point: Some(spec.fragment_entry),
+            compilation_options: FAST_PIPELINE_OPTIONS,
+            targets: &[Some(w::ColorTargetState {
+                format: spec.format,
+                blend: spec.blend,
+                write_mask: w::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: vela_shader::pipeline_cache!(device),
+    })
+}
+
 pub fn create_lit_pipeline(
     device: &w::Device,
     layout: &w::PipelineLayout,
@@ -454,38 +541,18 @@ pub fn create_lit_pipeline(
     depth_compare: w::CompareFunction,
     blend: Option<w::BlendState>,
 ) -> w::RenderPipeline {
-    let buffers = mesh_vertex_buffers();
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela-lighting forward_lit"),
-        layout: Some(layout),
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some("vertex"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &buffers,
+    create_lit_pipeline_spec(
+        device,
+        LitPipelineSpec {
+            layout,
+            shader,
+            fragment_entry: "fragment",
+            format,
+            depth_write,
+            depth_compare,
+            blend,
         },
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(w::FragmentState {
-            module: shader,
-            entry_point: Some("fragment"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[Some(w::ColorTargetState {
-                format,
-                blend,
-                write_mask: w::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
+    )
 }
 
 #[cfg(feature = "csm")]

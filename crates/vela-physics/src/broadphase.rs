@@ -117,6 +117,8 @@ pub struct SpatialWorld {
     pub nodes: Vec<Node>,
     pub colliders: Vec<Collider>,
     pub dynamic: Vec<Collider>,
+    /// Monotonically incremented on every [`Self::rebuild`], allowing external caches to detect staleness.
+    pub epoch: u64,
 }
 impl SpatialWorld {
     pub fn new(colliders: Vec<Collider>) -> Self {
@@ -130,6 +132,7 @@ impl SpatialWorld {
     /// Rebuild after modifying `colliders`. IDs survive reordering. Supply
     /// finite geometry, nonnegative extents and unique IDs for deterministic ties.
     pub fn rebuild(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.nodes.clear();
         if !self.colliders.is_empty() {
             // At level k, balanced partitions differ by at most one item.

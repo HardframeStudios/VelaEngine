@@ -103,7 +103,7 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 10] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 12] = [
     ("mip_blur", cfg!(feature = "mip-blur")),
     ("liquid", cfg!(feature = "gpu-liquid")),
     ("water", cfg!(feature = "gpu-water")),
@@ -117,6 +117,8 @@ pub const OPTIONAL_SHADERS: [(&str, bool); 10] = [
         cfg!(all(feature = "gpu-skinning", feature = "post")),
     ),
     ("crawlers", cfg!(feature = "crawler-view")),
+    ("crawlers_hdr", cfg!(feature = "gpu-crawlers")),
+    ("water_hdr", cfg!(feature = "hdr-water")),
 ];
 
 /// Every form an `out` / `inout` argument can take. `values` receives what the calls left behind.

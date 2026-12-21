@@ -228,7 +228,8 @@ impl Instance {
                 material.emissive.x,
                 material.emissive.y,
                 material.emissive.z,
-                material.roughness.clamp(0.08, 1.),
+                // Keep > 0 so the negative sign bit can carry the no-contact-shadow flag.
+                material.roughness.clamp(0.005, 1.),
             ],
         }
     }
@@ -493,6 +494,10 @@ impl RenderList {
     pub fn view_projection(&self) -> Mat4 {
         self.clip
     }
+    /// Six inward-facing reverse-Z frustum planes for this frame's `clip` matrix.
+    pub fn frustum_planes(&self) -> [Vec4; 6] {
+        frustum_planes(self.clip)
+    }
     pub fn view_matrix(&self) -> Affine3A {
         self.view
     }
@@ -633,8 +638,8 @@ impl RenderList {
             self.cloud_visible.clear();
         }
         self.stats = ViewStats::default();
-        let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
-        let planes = [w + x, w - x, w + y, w - y, z, w - z];
+        let w = clip.row(3);
+        let planes = frustum_planes(clip);
         if meshes_col.is_some() || instanced_col.is_some() {
             let considered = meshes_col.map_or(0, |m| m.ids.len())
                 + instanced_col.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
@@ -921,6 +926,25 @@ impl RenderList {
 
 /// Conservative box test against six inward-facing clip planes. Same result
 /// as the batched [`simd::cull_boxes`] on every CPU.
+/// Extract six inward-facing reverse-Z frustum planes `[left, right, bottom, top, far, near]`
+/// from a clip (view-projection) matrix (`x, y in [-w, w]`, `z in [0, w]`).
+/// Unnormalized planes are exact for AABB tests via [`in_frustum`] and [`simd::cull_boxes`].
+#[inline]
+pub fn frustum_planes(clip: Mat4) -> [Vec4; 6] {
+    let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
+    [w + x, w - x, w + y, w - y, z, w - z]
+}
+
+/// Extract six unit-normal inward-facing reverse-Z frustum planes from `clip`,
+/// suitable for bounding-sphere tests such as [`simd::cull_spheres`].
+#[inline]
+pub fn normalized_frustum_planes(clip: Mat4) -> [Vec4; 6] {
+    frustum_planes(clip).map(|p| {
+        let len = p.truncate().length();
+        if len > 1e-6 { p / len } else { p }
+    })
+}
+
 pub fn in_frustum(b: Bounds, planes: &[Vec4; 6]) -> bool {
     simd::box_in_planes(planes, b.center.to_array(), b.half_size.to_array())
 }

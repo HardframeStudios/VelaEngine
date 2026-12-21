@@ -146,6 +146,10 @@ pub struct ScreenTargets {
     /// Monotonic generation token bumped whenever `hdr_texture`/`hdr_view` is allocated or resized.
     #[cfg(feature = "hdr")]
     pub hdr_generation: u64,
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub hdr_snapshot: Option<(w::Texture, w::TextureView)>,
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub hdr_snapshot_generation: u64,
     #[cfg(feature = "gtao")]
     pub gtao_width: u32,
     #[cfg(feature = "gtao")]
@@ -201,6 +205,42 @@ impl ScreenTargets {
         self.hdr_pyramid_view = self.hdr_texture.create_view(&Default::default());
         self.hdr_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Lazily allocate/resize `hdr_snapshot` to match `hdr_texture` and copy mip 0 into it.
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub fn snapshot_hdr(&mut self, device: &w::Device, encoder: &mut w::CommandEncoder) -> u64 {
+        let w_hdr = self.hdr_texture.width().max(1);
+        let h_hdr = self.hdr_texture.height().max(1);
+        let needs_alloc = self
+            .hdr_snapshot
+            .as_ref()
+            .is_none_or(|(t, _)| t.width() != w_hdr || t.height() != h_hdr);
+        if needs_alloc {
+            let tex = create_2d(
+                device,
+                "vela-lighting hdr snapshot",
+                w_hdr,
+                h_hdr,
+                HDR_FORMAT,
+                w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
+            );
+            let view = tex.create_view(&Default::default());
+            self.hdr_snapshot = Some((tex, view));
+            self.hdr_snapshot_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((tex, _)) = &self.hdr_snapshot {
+            encoder.copy_texture_to_texture(
+                self.hdr_texture.as_image_copy(),
+                tex.as_image_copy(),
+                w::Extent3d {
+                    width: w_hdr,
+                    height: h_hdr,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.hdr_snapshot_generation
     }
 
     /// Borrow all active screen-target views alongside both `generation` and `hdr_generation`.
@@ -330,6 +370,10 @@ impl ScreenTargets {
             hdr_pyramid_view,
             #[cfg(feature = "hdr")]
             hdr_generation: NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed),
+            #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+            hdr_snapshot: None,
+            #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+            hdr_snapshot_generation: 0,
             #[cfg(feature = "gtao")]
             gtao_width,
             #[cfg(feature = "gtao")]

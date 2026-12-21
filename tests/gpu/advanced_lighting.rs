@@ -340,6 +340,15 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         diffuse: None,
     };
 
+    // Feature-aware zero-allocation slot_layout_entries covers all occupied buckets cleanly.
+    let entries: Vec<_> = asset.slot_layout_entries(Slot::Base)?.collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, 0);
+    assert_eq!((entries[0].1.size.width, entries[0].1.size.height), (8, 8));
+    assert_eq!(entries[1].0, 5);
+    assert_eq!((entries[1].1.size.width, entries[1].1.size.height), (4, 4));
+    assert_eq!(asset.slot_layout_entries(Slot::Normal)?.count(), 0);
+
     // Unmatched size when both buckets are occupied must fail cleanly before allocation.
     let bad_16 = [blue; 16].concat();
     let bad_8 = [blue; 4].concat();

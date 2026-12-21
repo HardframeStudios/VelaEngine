@@ -165,12 +165,7 @@ pub fn reverse_z_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -
 
 #[inline]
 pub fn frustum_planes_from_vp(vp: Mat4) -> [Vec4; 6] {
-    let [x, y, z, w] = vp.transpose().to_cols_array_2d().map(Vec4::from);
-    // Reverse-Z NDC: x in [-w, w], y in [-w, w], z in [0, w].
-    [w + x, w - x, w + y, w - y, z, w - z].map(|p| {
-        let len = p.truncate().length();
-        if len > 1e-6 { p / len } else { p }
-    })
+    crate::view::normalized_frustum_planes(vp)
 }
 
 const POINT_FACES: [(Vec3, Vec3); 6] = [

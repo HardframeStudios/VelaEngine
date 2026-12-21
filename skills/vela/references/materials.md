@@ -5,16 +5,16 @@ Features: `textures`, `texture-rgba8`/`profile-{bc,astc,etc2}`, `pbr`, `advanced
 ## Invariants
 
 - **Normal-map convention is `+dP/dv` (DirectX Y-down / flipped G vs glTF/OpenGL):** `vela-bake` auto-flips glTF normals; runtime normal uploads must encode `+dP/dv` (`Rgba8Unorm`/`Rg8Unorm`/`Bc5RgUnorm`, linear, `>=2` ch; +Z reconstructed).
-- **Channel boundaries:** metallic-roughness + AO + normal + emissive + alpha + `SurfaceDetail` only (no clearcoat, subsurface, sheen, anisotropy, per-mesh custom shader, or vertex colors).
+- **Channel boundaries:** metallic-roughness + AO + `orm.a` POM height (`parallax`) + normal + emissive + alpha + `SurfaceDetail` only (no clearcoat, subsurface, sheen, anisotropy, per-mesh custom shader, or vertex colors).
 - **Maps multiply scalar `Material` factors:** set `mesh.material = Material { color: ONE, roughness: 1., metalness: 1., emissive: ZERO }` (or unit values) when textures drive PBR.
-- **Format checks (`MaterialTable::validate`):** base/emissive = sRGB; normal = linear `>=2` ch; ORM = linear `>=3` ch `[ao, rough, metal, 255]` (`pack_orm`). Customize filtering via `table.base.sampler` before `pipe.set_materials(table)?`.
+- **Format checks (`MaterialTable::validate`):** enforces normal = linear `>=2` ch and ORM = linear `>=3` ch (`[ao, rough, metal, height]` via `pack_orm`/`pack_ormh`); author base/emissive as sRGB. Customize filtering via `table.base.sampler` or `table.set_sampler(&device, SamplerConfig::default())` before `pipe.set_materials(table)?`.
 
 ## Structs & Minimal PBR Table
 
 ```rust
 // PbrMaterial { base_map: None, normal_map: None, orm_map: None, emissive_map: None,
-//               normal_scale: 1., occlusion_strength: 1., opacity: 1., alpha: AlphaMode::Opaque /*|Mask(f32)|Blend*/ }
-// MaterialTable { base: Texture, normal, orm, emissive: Option<Texture>, #[cfg(buckets)] buckets: [Option<Texture>;4], entries: Vec<PbrMaterial> }
+//               normal_scale: 1., occlusion_strength: 1., parallax_scale: 0., opacity: 1., alpha: AlphaMode::Opaque /*|Mask(f32)|Blend*/ }
+// MaterialTable { base: Texture, normal, orm, emissive: Option<Texture>, #[cfg(texture-buckets)] buckets: [Option<Texture>;4], #[cfg(texture-buckets-4)] buckets_extra: [Option<Texture>;8], entries: Vec<PbrMaterial> }
 use vela::{prelude::*, texture::{Extent3d, Texture, TextureFormat, TextureLayout}};
 
 let layout = TextureLayout { size: Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, format: TextureFormat::Rgba8UnormSrgb, mip_count: 2 };

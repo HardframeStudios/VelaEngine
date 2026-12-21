@@ -503,5 +503,56 @@ fn trace_full_featured_steady_state_allocations() -> Result<()> {
     assert_eq!(a_froxel, 0, "SoftwareFroxelGrid::integrate allocated");
     assert_eq!(a_aocc, 0, "AudioScene::sync_occluded allocated");
     assert_eq!(a_ev, 0, "Sensor::update allocated");
+
+    // Warm PlanePatchCache (voxel-cache) + masked Ripples steady-state zero-alloc checks
+    #[cfg(feature = "voxel-cache")]
+    {
+        use vela::physics::{Collider, Filter, PlanePatchCache, Shape, SpatialWorld};
+        let world = SpatialWorld::new(vec![Collider::new(
+            1,
+            Shape::Triangle([
+                Vec3::new(-1., 0., -1.),
+                Vec3::new(-1., 0., 1.),
+                Vec3::new(1., 0., -1.),
+            ]),
+        )]);
+        let mut cache = PlanePatchCache::default();
+        // Warm up visited voxel
+        let _ = cache.resolve_sphere(
+            &world,
+            Filter::default(),
+            Vec3::new(0.1, 0.08, 0.1),
+            Vec3::new(0.1, 0.02, 0.1),
+            0.05,
+        );
+        let (_, a_vc, _) = trace_allocations(|| {
+            for _ in 0..64 {
+                let _ = cache.resolve_sphere(
+                    &world,
+                    Filter::default(),
+                    Vec3::new(0.1, 0.08, 0.1),
+                    Vec3::new(0.1, 0.02, 0.1),
+                    0.05,
+                );
+            }
+        });
+        assert_eq!(a_vc, 0, "warm PlanePatchCache::resolve_sphere allocated");
+    }
+    #[cfg(feature = "ripples")]
+    {
+        if let Some(mut rip) = vela::water::Ripples::new(32, 32, 0.1, 0.4) {
+            let mut solid = vec![0u8; 32 * 32];
+            solid[16 * 32 + 16] = 1;
+            rip.set_solid_mask(&solid);
+            rip.splash(glam::Vec2::new(0.5, 0.5), 0.2, 1.0);
+            rip.step(0.016);
+            let mut flat = vec![0.0f32; 32 * 32];
+            let (_, a_rip, _) = trace_allocations(|| {
+                rip.step(0.016);
+                rip.pack_interior(&mut flat);
+            });
+            assert_eq!(a_rip, 0, "masked Ripples::step + pack_interior allocated");
+        }
+    }
     Ok(())
 }

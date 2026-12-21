@@ -133,12 +133,12 @@ pub mod prelude {
     #[cfg(feature = "audio-voices")]
     pub use crate::audio::{
         AudioBus, AudioCommand, AudioControl, AudioError, AudioHandle, AudioRenderer, Playback,
-        VoiceBudget, VoiceStats,
+        TieBreaker, VoiceBudget, VoiceStats,
     };
     #[cfg(feature = "audio")]
     pub use crate::audio::{Clip, Mixer, Voice};
     #[cfg(feature = "audio-occlusion")]
-    pub use crate::audio_scene::Occlusion;
+    pub use crate::audio_scene::{Occlusion, OcclusionCacheConfig, OcclusionStats};
     #[cfg(feature = "clouds")]
     pub use crate::cloud::{CloudData, CloudInstance, CloudSphere, Orbital, Sphere, SphereCloud};
     #[cfg(feature = "virtual-geometry")]
@@ -193,7 +193,7 @@ pub mod prelude {
     pub use crate::{
         simd::BoundingSphere,
         three::{Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster},
-        view::{Camera, Hit, Light, RenderList, ViewError},
+        view::{Camera, Hit, Light, RenderList, ViewError, frustum_planes},
     };
     pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 }

@@ -27,6 +27,7 @@ impl Inspector {
             .media
             .active
             .load(std::sync::atomic::Ordering::Acquire)
+            && !self.recorder.hub.watch.watched()
         {
             self.fallback = None;
             return None;
@@ -496,19 +497,80 @@ pub fn read_rgba(
         .map_err(std::io::Error::other)?;
     let bgra = is_bgra(color.format());
     let total = (width as usize) * (height as usize) * 4;
-    out_rgba.clear();
-    out_rgba.reserve(total.saturating_sub(out_rgba.capacity()));
+    out_rgba.resize(total, 0);
     let row_bytes = width as usize * 4;
-    for row in bytes.chunks_exact(stride as usize) {
+    for (src_row, dst_row) in bytes
+        .chunks_exact(stride as usize)
+        .zip(out_rgba.chunks_exact_mut(row_bytes))
+    {
         if bgra {
-            for px in row[..row_bytes].as_chunks::<4>().0 {
-                out_rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
+            swizzle_bgra_to_rgba(&src_row[..row_bytes], dst_row);
         } else {
-            out_rgba.extend_from_slice(&row[..row_bytes]);
+            dst_row.copy_from_slice(&src_row[..row_bytes]);
         }
     }
     drop(bytes);
     readback.unmap();
     Ok((width, height))
+}
+
+/// SIMD BGRA8 -> RGBA8 row swizzle (NEON `vqtbl1q_u8` 64 B/iter, SSSE3 `_mm_shuffle_epi8`, scalar tail).
+#[inline]
+pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
+    let n = src.len().min(dst.len()) & !3;
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 64 <= n` and `i + 16 <= n` keep all loads/stores in bounds.
+        unsafe {
+            let shuf = vld1q_u8([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15].as_ptr());
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr();
+            while i + 64 <= n {
+                vst1q_u8(dp.add(i), vqtbl1q_u8(vld1q_u8(sp.add(i)), shuf));
+                vst1q_u8(dp.add(i + 16), vqtbl1q_u8(vld1q_u8(sp.add(i + 16)), shuf));
+                vst1q_u8(dp.add(i + 32), vqtbl1q_u8(vld1q_u8(sp.add(i + 32)), shuf));
+                vst1q_u8(dp.add(i + 48), vqtbl1q_u8(vld1q_u8(sp.add(i + 48)), shuf));
+                i += 64;
+            }
+            while i + 16 <= n {
+                vst1q_u8(dp.add(i), vqtbl1q_u8(vld1q_u8(sp.add(i)), shuf));
+                i += 16;
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSSE3 enabled via cfg; `i + 16 <= n` keeps all unaligned loads/stores in bounds.
+        unsafe {
+            let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr();
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(sp.add(i).cast());
+                _mm_storeu_si128(dp.add(i).cast(), _mm_shuffle_epi8(v, shuf));
+                i += 16;
+            }
+        }
+    }
+    for (s, d) in src[i..n]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst[i..n].as_chunks_mut::<4>().0.iter_mut())
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+}
+
+/// Standalone PNG encoder for packed RGB8 bytes without requiring an [`Inspector`].
+#[cfg(feature = "devtools-capture")]
+pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> std::io::Result<Vec<u8>> {
+    let image = super::Image::new(width, height, rgb.to_vec()).map_err(std::io::Error::other)?;
+    Ok(image.encode().map_err(std::io::Error::other)?.to_vec())
 }

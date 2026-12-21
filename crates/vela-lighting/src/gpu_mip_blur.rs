@@ -17,7 +17,8 @@ pub fn required_mip_levels(hdr_on: bool, s: &crate::LightingSettings, w: u32, h:
         return 0;
     }
     let dist = !s.hdr.linear_output && s.hdr.mip_blur.is_some_and(|blur| blur.parameters()[1] > 0.);
-    let lin = s.hdr.linear_output && (s.hdr.hdr_blur_mips || s.hdr.mip_blur.is_some());
+    let lin = s.hdr.linear_output
+        && (s.hdr.hdr_blur_mips || s.hdr.hdr_blur_mips_after_effects || s.hdr.mip_blur.is_some());
     if lin {
         if w.min(h) >= 16 { 5 } else { 3 }
     } else if dist {

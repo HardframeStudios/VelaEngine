@@ -39,8 +39,16 @@ pub use cluster::{GpuLocalLight, LightGridConfig, LocalLight, MAX_LOCAL_SHADOWS}
 #[cfg(all(feature = "gpu", feature = "local-shadows"))]
 pub mod gpu_local_shadows;
 
+#[cfg(feature = "crawlers")]
+pub mod gpu_crawlers;
 #[cfg(all(feature = "gpu", feature = "mip-blur"))]
 pub mod gpu_mip_blur;
+#[cfg(feature = "crawlers")]
+pub use gpu_crawlers::{CrawlerHdrConfig, CrawlerHdrPass};
+#[cfg(feature = "hdr-water")]
+pub mod gpu_water;
+#[cfg(feature = "hdr-water")]
+pub use gpu_water::{HdrWaterConfig, HdrWaterPass};
 #[cfg(feature = "mip-blur")]
 pub use split::MipBlur;
 pub mod volumetric;
@@ -287,6 +295,10 @@ impl CameraSliceInput {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimings {
     pub sample_seq: u64,
+    /// Scene render extent `[width, height]` captured for this timed frame.
+    pub extent: [u32; 2],
+    /// True if screen targets or resolution-dependent GPU buffers were reallocated on this timed frame.
+    pub reallocated: bool,
     /// Union of measured scene passes; excludes gaps and the post composite.
     pub active_ms: Option<f64>,
     /// First scene start through last scene end, including scheduler gaps.

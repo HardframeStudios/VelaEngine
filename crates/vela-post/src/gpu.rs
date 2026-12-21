@@ -334,6 +334,8 @@ pub struct FrameUniform {
     pub percentiles: [f32; 2],
     pub prior: [f32; 4],
     pub agx: [f32; 4],
+    pub water_absorption: [f32; 4],
+    pub glass_tint: [f32; 4],
 }
 const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
 
@@ -492,6 +494,17 @@ impl FrameUniform {
                 p.z_axis.w,
             ],
             agx: c.agx.map_or([0.; 4], AgxLook::params),
+            water_absorption: s
+                .underwater
+                .absorption
+                .max(Vec3::ZERO)
+                .extend(0.)
+                .to_array(),
+            glass_tint: g
+                .fog_tint
+                .max(Vec3::ZERO)
+                .extend(g.ambient_glint.max(0.))
+                .to_array(),
         }
     }
 }

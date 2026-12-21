@@ -246,6 +246,8 @@ impl Default for Glass {
             droplets: 0.,
             refraction_px: 9.,
             speed: 1.,
+            fog_tint: Vec3::new(0.41, 0.49, 0.57),
+            ambient_glint: 0.27,
         }
     }
 }
@@ -257,6 +259,7 @@ impl Default for Underwater {
             tint: Vec3::new(0.016, 0.165, 0.214),
             refraction_px: 2.8,
             caustics: 0.42,
+            absorption: Vec3::new(0.083, 0.032, 0.019),
         }
     }
 }
@@ -267,6 +270,10 @@ pub struct Glass {
     pub droplets: f32,
     pub refraction_px: f32,
     pub speed: f32,
+    /// Condensation fog-film RGB tint (`Vec3::ZERO` keeps pitch-black indoor rooms dark).
+    pub fog_tint: Vec3,
+    /// Unconditional ambient specular glint strength on droplets (`0.0` disables in dark interiors).
+    pub ambient_glint: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,6 +283,8 @@ pub struct Underwater {
     pub refraction_px: f32,
     /// Intensity of animated, world-anchored light bands on nearby surfaces.
     pub caustics: f32,
+    /// Beer-Lambert extinction coefficients `(r, g, b)` per world unit (default clear ocean `(0.083, 0.032, 0.019)`).
+    pub absorption: Vec3,
 }
 
 #[derive(Clone, Copy, Debug)]

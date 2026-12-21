@@ -13,14 +13,14 @@ With **`texture-buckets`**, `Asset::upload_materials_with_extra(&device, &queue,
 ```rust
 // MipLayout { mip: u32, physical: Extent3d, bytes_per_row: u32, rows_per_image: u32, bytes: usize } = layout.level(mip)?
 // ExtraLayer::new(slot: Slot, width, height, format, levels: &[&[u8]]) // depth=1, mip_count=levels.len()
-use vela::{asset::{Asset, ExtraLayer, Slot}, prelude::*, texture::TextureFormat};
+use vela::{asset::{Asset, ExtraLayer, OwnedExtraLayer, Slot}, prelude::*, texture::{SamplerConfig, TextureFormat}};
 
 let layouts = asset.slot_layouts(Slot::Base)?; // [Option<TextureLayout>; 2] (primary, secondary)
 let extra = [
     ExtraLayer::new(Slot::Base, 256, 256, TextureFormat::Rgba8UnormSrgb, &base_mips),
     ExtraLayer::new(Slot::Orm,  256, 256, TextureFormat::Rgba8Unorm,     &orm_mips),
 ];
-let (mut table, ids) = asset.upload_materials_with_extra(&device, &queue, &extra)?; // or OwnedExtraLayer::from_rgba8(slot, w, h, fmt, rgba)? + table.set_sampler(&device, SamplerConfig::default()) (defaults 8x aniso)
+let (mut table, ids) = asset.upload_materials_with_extra(&device, &queue, &extra)?; // OwnedExtraLayer::from_rgba8(slot, w, h, fmt, rgba)? -> let s = owned.level_slices(); owned.as_extra(&s); table.set_sampler(&device, SamplerConfig::default()) (defaults 8x aniso)
 let mat_id = table.entries.len() as u32;
 table.entries.push(PbrMaterial { base_map: Some(ids[0]), orm_map: Some(ids[1]), ..Default::default() });
 pipe.set_materials(table)?; // assign mesh.material_id = Some(mat_id)
@@ -36,6 +36,6 @@ maps.write_layers_at(&queue, first_layer, layer_count, &levels)?;
 let tex = Texture::upload_with_extra(&device, &queue, base_layout, &base_levels, &[&extra_layer_mips])?;
 let tex = Texture::upload_per_layer(&device, &queue, single_layout, &[&layer0_mips, &layer1_mips])?;
 ```
-- All layers in one array share `(w, h, format, mip_count)` and must satisfy `< max_texture_array_layers` and `< BUCKET`.
-- **All-bucket inspection:** `asset.slot_bucket_layouts(Slot::Base)?` returns `[Option<TextureLayout>; 4]` across all resolution buckets (rather than only primary/secondary).
-- **ORM+Height baking (`vela-bake`):** set `BakeOptions::preserve_orm_height = true` (or `gltf_materials::orm_with_height`) to preserve the alpha height channel through constant-folding and mip generation for POM.
+- All layers in one array share `(w, h, format, mip_count)` and must satisfy `< max_texture_array_layers` and `< BUCKET_LIMIT` (`1 << 28`, leaving top bits for 4-bucket `BUCKET_FLAGS`).
+- **All-bucket inspection:** `asset.slot_bucket_layouts(Slot::Base)?` returns `[Option<TextureLayout>; 4]`; feature-aware zero-alloc **`asset.slot_layout_entries(Slot::Base)?`** (available on both `Asset` and `CachedAsset`) iterates `(binding, TextureLayout)` across every occupied bucket (1, 2, or 4 depending on `texture-buckets`/`texture-buckets-4`).
+- **ORM+Height baking (`vela-bake`):** pass `--preserve-orm-height` on the CLI or set `BakeOptions::preserve_orm_height = true` (library: `vela_bake::gltf::materials::orm_with_height`) to preserve the alpha height channel through constant-folding and mip generation for POM.

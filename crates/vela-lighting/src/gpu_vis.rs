@@ -128,6 +128,8 @@ pub struct VisResolveState {
     pub filtered_pipeline: Option<w::RenderPipeline>,
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
+    #[cfg(feature = "mip-blur")]
+    pub defer_mips: bool,
     pub edge_aa: bool,
     pub linear_output: bool,
     pub dummy_instances: w::Buffer,
@@ -189,6 +191,8 @@ impl VisResolveState {
             filtered_pipeline: None,
             #[cfg(feature = "mip-blur")]
             mips: None,
+            #[cfg(feature = "mip-blur")]
+            defer_mips: false,
             edge_aa: false,
             linear_output: false,
             dummy_instances,
@@ -297,7 +301,9 @@ impl LitRenderer {
         pass.draw(0..3, 0..1);
         drop(pass);
         #[cfg(feature = "mip-blur")]
-        if let Some(mips) = &self.vis_resolve.mips {
+        if !self.vis_resolve.defer_mips
+            && let Some(mips) = &self.vis_resolve.mips
+        {
             let ts = self
                 .timers
                 .as_mut()
@@ -306,6 +312,27 @@ impl LitRenderer {
         }
         if filter && let Some(target) = target {
             self.encode_tonemap(encoder, target);
+        }
+    }
+
+    /// Generate/refresh the HDR blur-mip pyramid (`ScreenViews::hdr_pyramid_view`) with GPU timing.
+    #[cfg(all(feature = "hdr", feature = "mip-blur"))]
+    pub fn encode_hdr_blur_mips(&mut self, encoder: &mut w::CommandEncoder) {
+        if let Some(mips) = &self.vis_resolve.mips {
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(crate::gpu_timers::SLOT_MIP_BLUR));
+            mips.encode(encoder, &self.screen, ts);
+        }
+    }
+
+    /// Generate/refresh the HDR blur-mip pyramid from an immutable renderer reference
+    /// (e.g. mid-`effects` between custom linear-HDR passes).
+    #[cfg(all(feature = "hdr", feature = "mip-blur"))]
+    pub fn encode_hdr_blur_mips_untimed(&self, encoder: &mut w::CommandEncoder) {
+        if let Some(mips) = &self.vis_resolve.mips {
+            mips.encode(encoder, &self.screen, None);
         }
     }
 }

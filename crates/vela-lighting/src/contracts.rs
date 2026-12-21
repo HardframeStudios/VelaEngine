@@ -96,9 +96,9 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
     }
 }
 
-/// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
-pub fn forward_lit_contract() -> ShaderContract {
-    let contract = ShaderContract::new("forward_lit")
+/// Shared Group 0 (`lit_bg`) contract bindings for any pass reusing `LightingPipeline`'s scene lighting.
+pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
+    let contract = ShaderContract::new(name)
         .uniform(
             0,
             0,
@@ -127,22 +127,7 @@ pub fn forward_lit_contract() -> ShaderContract {
         .storage_ro(0, 12, "lfv_tiles", StageMask::FRAGMENT, Some(4))
         .texture_3d(0, 13, "froxel_lut", StageMask::FRAGMENT, true)
         .texture_2d(0, 14, "god_rays_tex", StageMask::FRAGMENT, true)
-        .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false)
-        .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
-        .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
-        .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
-        .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
-        .utexture_2d(2, 10, "vis_tex", StageMask::FRAGMENT)
-        .texture_2d(2, 11, "vis_depth_tex", StageMask::FRAGMENT, false)
-        .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
-        .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
-        .vertex_entry_invariant("vertex")
-        .vertex_entry_invariant("vertex_virtual")
-        .fragment_entry("fragment")
-        .vertex_entry("vis_resolve_vs")
-        .fragment_entry("vis_resolve_fs");
-    #[cfg(feature = "materials")]
-    let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
+        .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false);
     #[cfg(feature = "ibl")]
     let contract = contract
         .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
@@ -173,7 +158,53 @@ pub fn forward_lit_contract() -> ShaderContract {
             multisampled: false,
         },
     });
+    contract
+}
+
+/// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
+pub fn forward_lit_contract() -> ShaderContract {
+    let contract = lit_group0_contract("forward_lit")
+        .storage_ro(1, 0, "instances", StageMask::VERTEX_FRAGMENT, Some(80))
+        .storage_ro(2, 0, "v_pool_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 1, "v_cluster_verts", StageMask::VERTEX, Some(4))
+        .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
+        .utexture_2d(2, 10, "vis_tex", StageMask::FRAGMENT)
+        .texture_2d(2, 11, "vis_depth_tex", StageMask::FRAGMENT, false)
+        .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
+        .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
+        .vertex_entry_invariant("vertex")
+        .vertex_entry_invariant("vertex_virtual")
+        .fragment_entry("fragment")
+        .vertex_entry("vis_resolve_vs")
+        .fragment_entry("vis_resolve_fs");
+    #[cfg(feature = "materials")]
+    let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    let contract = contract
+        .texture_2d(2, 13, "hdr_snapshot", StageMask::FRAGMENT, false)
+        .fragment_entry("blend_fs");
     surface_contract(contract, false)
+}
+
+#[cfg(feature = "crawlers")]
+pub fn crawlers_hdr_contract() -> ShaderContract {
+    lit_group0_contract("crawlers_hdr")
+        .uniform(1, 0, "crawler", StageMask::VERTEX_FRAGMENT, Some(64))
+        .storage_ro(1, 1, "spine", StageMask::VERTEX, Some(48))
+        .vertex_entry("skin_hdr_vs")
+        .fragment_entry("skin_hdr_fs")
+}
+
+#[cfg(feature = "hdr-water")]
+pub fn water_hdr_contract() -> ShaderContract {
+    lit_group0_contract("water_hdr")
+        .uniform(1, 0, "water", StageMask::VERTEX_FRAGMENT, Some(112))
+        .texture_2d(1, 1, "hdr_snapshot", StageMask::FRAGMENT, true)
+        .texture_2d(1, 2, "scene_depth", StageMask::FRAGMENT, false)
+        .texture_2d(1, 3, "ripples_tex", StageMask::FRAGMENT, false)
+        .sampler(1, 4, "water_sampler", StageMask::FRAGMENT)
+        .vertex_entry("water_hdr_vs")
+        .fragment_entry("water_hdr_fs")
 }
 
 /// Contract for `src/shaders/depth_pyramid.glsl` (Reverse-Z Hi-Z min-depth reduction).
@@ -500,6 +531,10 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         tonemap_contract(),
         #[cfg(feature = "mip-blur")]
         mip_blur_contract(),
+        #[cfg(feature = "crawlers")]
+        crawlers_hdr_contract(),
+        #[cfg(feature = "hdr-water")]
+        water_hdr_contract(),
         gtao_contract(),
         contact_shadows_contract(),
         light_grid_contract(),

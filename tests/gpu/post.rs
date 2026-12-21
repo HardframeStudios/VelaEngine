@@ -885,6 +885,61 @@ fn resolution_budget_feedback() {
     assert_eq!(controller.scale, 0.59375);
     assert_eq!(scaled_extent([1, 1], 0.5), [1, 1]);
     assert_eq!(scaled_extent(display, f32::NAN), display);
+
+    // Verify rolling scale range, time-at-min-scale, and reset_stats without disturbing scale
+    let mut rc = ResolutionController::default();
+    rc.update(display, budget, None);
+    for _ in 0..20 {
+        rc.update(display, budget, Some(25.));
+    }
+    assert_eq!(rc.scale, budget.min_scale);
+    assert!(rc.resize_count >= 1);
+    assert!(rc.frames_at_min_scale >= 1);
+    assert!(rc.ms_at_min_scale > 0.);
+    let (r_lo, r_hi) = rc.rolling_scale_range();
+    assert!(r_lo <= r_hi && (r_lo - budget.min_scale).abs() < 1e-4);
+    let saved_scale = rc.scale;
+    rc.reset_stats();
+    assert_eq!(rc.scale, saved_scale);
+    assert_eq!(rc.frames_at_min_scale, 0);
+    assert_eq!(rc.ms_at_min_scale, 0.);
+    assert_eq!(rc.resize_count, 0);
+}
+
+#[test]
+fn indoor_wet_glass_and_underwater_absorption_stay_dark_with_zero_light() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 16);
+    let mut settings = PostSettings::linear();
+    settings.glass.condensation = 0.8;
+    settings.glass.droplets = 0.8;
+    settings.glass.fog_tint = Vec3::ZERO;
+    settings.glass.ambient_glint = 0.0;
+    settings.underwater.amount = 0.8;
+    settings.underwater.tint = Vec3::ZERO;
+    settings.underwater.absorption = Vec3::new(0.9, 0.7, 0.5);
+    pipe.post = Some(PostProcessor::new(&device, format, settings));
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let camera = scene
+        .add("cam")
+        .at(0., 0., 3.)
+        .with(Camera::perspective(60., 0.1, 30.))
+        .id();
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    pipe.render(&queue, &mut scene, camera, &view)?;
+    let px = read_texel::<4>(&device, &queue, &target, [32, 32])?;
+    assert!(
+        px[0] == 0 && px[1] == 0 && px[2] == 0,
+        "pitch-black indoor glass/underwater glowed: {px:?}"
+    );
+    Ok(())
 }
 
 #[cfg(all(feature = "transmission", feature = "motion-vectors", feature = "taa"))]

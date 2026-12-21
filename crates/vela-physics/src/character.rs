@@ -29,6 +29,35 @@ impl ClimbOutcome {
     }
 }
 
+/// Tunable edge-case parameters for [`Character::try_climb`].
+#[derive(Clone, Copy, Debug)]
+pub struct ClimbConfig {
+    /// Contacts with `|normal.y| < grazing_normal_y` and penetration within skin
+    /// tolerance are ignored on vertical climb sweeps (`+up` / `-up`) and ground-snap.
+    pub grazing_normal_y: f32,
+    /// Horizontal collide-and-slide iterations during the lifted forward sweep.
+    pub slide_iterations: u32,
+    /// Maximum non-forward lateral clearance shift (world units) off steep side
+    /// overhangs such as wall handrails/conduits (`-threshold < normal.y < -grazing`).
+    pub overhang_clearance: f32,
+    /// Inward offsets past the exact bottom-hemisphere lip contact for narrow open-riser treads.
+    pub lip_probe_inward: [f32; 4],
+    /// Lateral `±` offset around each lip probe to sidestep tread bumps or rebar.
+    pub lip_probe_lateral: f32,
+}
+
+impl Default for ClimbConfig {
+    fn default() -> Self {
+        Self {
+            grazing_normal_y: 0.05,
+            slide_iterations: 3,
+            overhang_clearance: 0.08,
+            lip_probe_inward: [0.015, 0.045, 0.095, 0.165],
+            lip_probe_lateral: 0.03,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Character {
     pub body: Capsule,
@@ -43,6 +72,8 @@ pub struct Character {
     /// Maximum grounded curb rise, in world units. Zero disables extra casts.
     pub step_height: f32,
     pub skin: f32,
+    /// Tunable parameters for stair/curb climbing.
+    pub climb: ClimbConfig,
     /// Outcome of the most recent stair/curb climb attempt, for debugging.
     pub last_climb: Option<ClimbOutcome>,
 }
@@ -59,6 +90,7 @@ impl Character {
             snap: 0.12,
             step_height: 0.,
             skin: 0.001,
+            climb: ClimbConfig::default(),
             last_climb: None,
         }
     }
@@ -93,6 +125,29 @@ impl Character {
         self.last_climb = Some(outcome);
         outcome
     }
+    /// Vertical capsule sweep that ignores grazing nearly-vertical wall contacts.
+    pub fn sweep_vertical_filtered(
+        &self,
+        world: &SpatialWorld,
+        body: Capsule,
+        delta: Vec3,
+        tol: f32,
+    ) -> Option<(u32, crate::SweepHit)> {
+        let grazing = self.climb.grazing_normal_y.max(0.);
+        let skin_limit = self.skin * 2. + tol;
+        let mut best = None;
+        world.sweep_capsule_hits(body, delta, self.filter, |id, hit| {
+            if hit.contact.normal.y.abs() < grazing && hit.contact.depth <= skin_limit {
+                return;
+            }
+            if best.is_none_or(|(old_id, old): (u32, crate::SweepHit)| {
+                (hit.fraction, -hit.contact.depth, id) < (old.fraction, -old.contact.depth, old_id)
+            }) {
+                best = Some((id, hit));
+            }
+        });
+        best
+    }
     pub fn try_climb_inner(
         &mut self,
         world: &SpatialWorld,
@@ -107,30 +162,108 @@ impl Character {
         let tol = self.body.sweep_tolerance();
         let max_up = self.step_height + self.skin;
         let mut body = self.body;
-        let up_dist = match world.sweep_capsule(body, Vec3::Y * max_up, self.filter) {
+
+        // 1. Upward lift: filter grazing vertical walls, and allow a small strictly
+        //    perpendicular clearance shift off steep side overhangs (handrails/conduits)
+        //    while stopping strictly on real ceilings/soffits (`normal.y <= -threshold`).
+        let mut up_hit = self.sweep_vertical_filtered(world, body, Vec3::Y * max_up, tol);
+        let mut up_dist = match up_hit {
             None => max_up,
-            Some((_, hit)) => {
-                let clear = (max_up * hit.fraction - self.skin).max(0.);
-                if clear <= tol {
-                    return ClimbOutcome::Rejected(ClimbRejection::BlockedHeadroom);
-                }
-                clear
-            }
+            Some((_, hit)) => (max_up * hit.fraction - self.skin).max(0.),
         };
+        if let Some((_, hit)) = up_hit
+            && up_dist < max_up - tol
+            && hit.contact.normal.y > -threshold
+            && self.climb.overhang_clearance > tol
+        {
+            let horiz = Vec3::new(hit.contact.normal.x, 0., hit.contact.normal.z);
+            let lateral = horiz - dir * horiz.dot(dir);
+            let side = horiz - dir * horiz.dot(dir).max(0.);
+            // Require meaningful lateral deflection (> ~11.5 deg) so head-on sloped
+            // overhangs do not push backward, while side conduits shift non-forward.
+            if lateral.length_squared() > 0.04 * horiz.length_squared()
+                && let Some(side_dir) = side.try_normalize()
+            {
+                let max_shift = self.climb.overhang_clearance;
+                let probe_shifts = [max_shift * 0.4, max_shift];
+                for shift_len in probe_shifts {
+                    let shift = side_dir * shift_len;
+                    let frac = world
+                        .sweep_capsule(self.body, shift, self.filter)
+                        .map_or(1., |(_, h)| h.fraction);
+                    let actual_len = (shift_len * frac - self.skin).max(0.);
+                    if actual_len <= tol {
+                        continue;
+                    }
+                    let mut shifted = self.body;
+                    shifted.center += side_dir * actual_len;
+                    let retry_hit =
+                        self.sweep_vertical_filtered(world, shifted, Vec3::Y * max_up, tol);
+                    let retry_dist = match retry_hit {
+                        None => max_up,
+                        Some((_, h)) => (max_up * h.fraction - self.skin).max(0.),
+                    };
+                    if retry_dist > up_dist + tol {
+                        body = shifted;
+                        up_hit = retry_hit;
+                        up_dist = retry_dist;
+                        if up_hit.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if up_dist <= tol {
+            return ClimbOutcome::Rejected(ClimbRejection::BlockedHeadroom);
+        }
         let up = Vec3::Y * up_dist;
         body.center += up;
-        let fwd_actual = match world.sweep_capsule(body, forward, self.filter) {
-            None => forward,
-            Some((_, hit)) => {
-                let part = forward * hit.fraction;
-                if part.length_squared() <= tol * tol {
-                    return ClimbOutcome::Rejected(ClimbRejection::BlockedForward);
-                }
-                part
+
+        // 2. Lifted forward sweep with horizontal collide-and-slide along side walls
+        //    and horizontal skin clearance before sweeping downward.
+        let iters = self.climb.slide_iterations.max(1);
+        let mut remaining = forward;
+        let mut moved = Vec3::ZERO;
+        for _ in 0..iters {
+            if remaining.length_squared() <= tol * tol {
+                break;
             }
-        };
-        body.center += fwd_actual;
-        let Some((id, hit)) = world.sweep_capsule(body, -up, self.filter) else {
+            match world.sweep_capsule(body, remaining, self.filter) {
+                None => {
+                    body.center += remaining;
+                    moved += remaining;
+                    break;
+                }
+                Some((_, hit)) => {
+                    let step = remaining * hit.fraction;
+                    body.center += step;
+                    moved += step;
+                    let wn = Vec3::new(hit.contact.normal.x, 0., hit.contact.normal.z);
+                    let Some(wn_dir) = wn.try_normalize() else {
+                        break;
+                    };
+                    if self.skin > 0. {
+                        let clear_vec = wn_dir * self.skin;
+                        let clear_frac = world
+                            .sweep_capsule(body, clear_vec, self.filter)
+                            .map_or(1., |(_, h)| h.fraction);
+                        body.center += clear_vec * clear_frac;
+                    }
+                    remaining *= 1. - hit.fraction;
+                    remaining -= wn_dir * remaining.dot(wn_dir).min(0.);
+                    if remaining.dot(dir) <= 0. {
+                        break;
+                    }
+                }
+            }
+        }
+        if moved.dot(dir) <= tol {
+            return ClimbOutcome::Rejected(ClimbRejection::BlockedForward);
+        }
+
+        // 3. Downward landing sweep (filtering grazing nearly-vertical side walls).
+        let Some((id, hit)) = self.sweep_vertical_filtered(world, body, -up, tol) else {
             return ClimbOutcome::Rejected(ClimbRejection::NoLandingSurface);
         };
         let mut normal = hit.contact.normal;
@@ -139,27 +272,71 @@ impl Character {
             return ClimbOutcome::Rejected(ClimbRejection::UnwalkableLanding);
         }
         if normal.y < threshold {
-            // Foot capsule is on a rounded riser lip: verify a walkable tread ahead
-            // (along travel, inward from the riser normal, or inset for narrow treads).
-            // Allow adjacent landing colliders whose height matches the swept rise.
+            // Foot capsule rests on a riser lip or narrow open-riser tread edge:
+            // compute the exact bottom-hemisphere contact and probe tightly inward
+            // (with small lateral offsets for diamond-plate/rebar bumps), then fall
+            // back to wider radius-fraction probes for rounded solid lips.
             let rise_est = (up.y * (1. - hit.fraction)).max(0.);
-            let base = self.feet() + fwd_actual + up;
-            let inward = wall_normal.and_then(|wn| Vec3::new(-wn.x, 0., -wn.z).try_normalize());
-            let probes = [
-                Some(base + dir * self.body.radius),
-                inward.map(|n| base + n * (self.body.radius * 0.65)),
-                Some(base + dir * (self.body.radius * 0.35)),
-            ];
+            let landed_center = body.center - up * hit.fraction;
+            let sphere_center = landed_center - Vec3::Y * body.half_segment;
+            let contact = sphere_center - normal * body.radius;
+            let probe_top_y = self.feet().y + up.y;
+            let lip_inward = Vec3::new(-normal.x, 0., -normal.z)
+                .try_normalize()
+                .or_else(|| wall_normal.and_then(|wn| Vec3::new(-wn.x, 0., -wn.z).try_normalize()))
+                .unwrap_or(dir);
+            let lip_lat = Vec3::new(-lip_inward.z, 0., lip_inward.x);
+            let check_probe = |probe: Vec3| -> Option<(u32, Vec3)> {
+                let tread = world.raycast(probe, -Vec3::Y, up.y, self.filter)?;
+                let tread_rise = up.y - tread.distance;
+                let height_ok = tread.id == id
+                    || (tread_rise > tol
+                        && tread_rise <= self.step_height + tol
+                        && (tread_rise - rise_est).abs() <= self.body.radius + self.skin);
+                if tread.normal.y >= threshold && tread.distance >= self.skin && height_ok {
+                    Some((tread.id, tread.normal))
+                } else {
+                    None
+                }
+            };
             let mut found = None;
-            for probe in probes.into_iter().flatten() {
-                if let Some(tread) = world.raycast(probe, -Vec3::Y, up.y, self.filter) {
-                    let tread_rise = up.y - tread.distance;
-                    let height_ok = tread.id == id
-                        || (tread_rise > tol
-                            && tread_rise <= self.step_height + tol
-                            && (tread_rise - rise_est).abs() <= self.body.radius + self.skin);
-                    if tread.normal.y >= threshold && tread.distance >= self.skin && height_ok {
-                        found = Some((tread.id, tread.normal));
+            let lat_offs = if self.climb.lip_probe_lateral > 0. {
+                [
+                    0.,
+                    self.climb.lip_probe_lateral,
+                    -self.climb.lip_probe_lateral,
+                ]
+            } else {
+                [0., 0., 0.]
+            };
+            'lip: for &in_d in &self.climb.lip_probe_inward {
+                for &lat in &lat_offs {
+                    let pt = Vec3::new(
+                        contact.x + lip_inward.x * in_d + lip_lat.x * lat,
+                        probe_top_y,
+                        contact.z + lip_inward.z * in_d + lip_lat.z * lat,
+                    );
+                    if let Some(hit_tread) = check_probe(pt) {
+                        found = Some(hit_tread);
+                        break 'lip;
+                    }
+                    if self.climb.lip_probe_lateral <= 0. {
+                        break;
+                    }
+                }
+            }
+            if found.is_none() {
+                let base = Vec3::new(body.center.x, probe_top_y, body.center.z);
+                let wall_in =
+                    wall_normal.and_then(|wn| Vec3::new(-wn.x, 0., -wn.z).try_normalize());
+                let fallbacks = [
+                    Some(base + dir * self.body.radius),
+                    wall_in.map(|n| base + n * (self.body.radius * 0.65)),
+                    Some(base + dir * (self.body.radius * 0.35)),
+                ];
+                for probe in fallbacks.into_iter().flatten() {
+                    if let Some(hit_tread) = check_probe(probe) {
+                        found = Some(hit_tread);
                         break;
                     }
                 }
@@ -170,7 +347,7 @@ impl Character {
             land_id = tid;
             normal = tn;
         }
-        // Stay within the vertical interval already swept clear.
+        // Stay within the vertical interval already verified clear by the upward sweep.
         body.center.y += (self.skin - up.y * hit.fraction).min(0.);
         let rise = body.center.y - self.body.center.y;
         if rise <= tol || rise > self.step_height + tol {
@@ -185,8 +362,6 @@ impl Character {
             collider_id: land_id,
         }
     }
-    /// Consume world-space horizontal *displacement* (e.g. root motion) at a
-    /// fixed tick. The controller owns gravity, slope projection and jumping.
     pub fn step(&mut self, world: &SpatialWorld, motion: Vec3, jump: bool, dt: f32) -> Vec3 {
         if !dt.is_finite()
             || dt <= 0.
@@ -327,9 +502,14 @@ impl Character {
             // Still stop the snap at a genuinely earlier blocking surface.
             let mut first = 1_f32;
             let mut support = None;
+            let grazing = self.climb.grazing_normal_y.max(0.);
+            let skin_limit = self.skin * 2. + self.body.sweep_tolerance();
             world.sweep_capsule_hits(self.body, down, self.filter, |id, hit| {
-                first = first.min(hit.fraction);
                 let y = hit.contact.normal.y;
+                if y.abs() < grazing && hit.contact.depth <= skin_limit {
+                    return;
+                }
+                first = first.min(hit.fraction);
                 if y > 0.
                     && y >= threshold
                     && support.is_none_or(|(old_id, old): (u32, crate::SweepHit)| {

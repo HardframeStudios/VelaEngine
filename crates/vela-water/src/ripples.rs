@@ -14,6 +14,10 @@ pub struct Ripples {
     pub elevation: Vec<f32>,
     pub velocity: Vec<f32>,
     pub next: Vec<f32>,
+    /// Optional precomputed 1-stream Neumann neighbor-degree mask (`len == height * (width + 2) - 2`).
+    /// Empty when unmasked (zero overhead). When non-empty: `>= 0.0` holds the count of fluid
+    /// 4-neighbors for fluid cells, and `-1.0` marks solid obstacles / halo columns.
+    pub degree: Vec<f32>,
 }
 impl Ripples {
     pub fn new(width: usize, height: usize, spacing: f32, depth: f32) -> Option<Self> {
@@ -39,6 +43,7 @@ impl Ripples {
             elevation: vec![0.; n],
             velocity: vec![0.; n],
             next: vec![0.; n],
+            degree: Vec::new(),
         })
     }
     pub fn index(&self, x: usize, y: usize) -> usize {
@@ -50,6 +55,115 @@ impl Ripples {
             .skip(1)
             .take(self.height)
             .map(|r| &r[1..=self.width])
+    }
+    /// Copy all `width * height` interior elevations (stripping the 1-cell Neumann halo)
+    /// into a contiguous row-major slice for `R32Float` GPU upload. Returns `false` if
+    /// `dst.len() < width * height`.
+    pub fn pack_interior(&self, dst: &mut [f32]) -> bool {
+        let total = self.width * self.height;
+        if dst.len() < total {
+            return false;
+        }
+        for (y, row) in self.rows().enumerate() {
+            let off = y * self.width;
+            dst[off..off + self.width].copy_from_slice(row);
+        }
+        true
+    }
+    /// Copy interior `[elevation, velocity]` into `WaterPatch::cells`-compatible `[f32; 4]`
+    /// records (preserving existing `.z` dye and `.w` foam channels). Returns `false` if
+    /// `cells.len() < width * height`.
+    pub fn write_water_cells(&self, cells: &mut [[f32; 4]]) -> bool {
+        let total = self.width * self.height;
+        if cells.len() < total {
+            return false;
+        }
+        let stride = self.width + 2;
+        for y in 0..self.height {
+            let src_off = (y + 1) * stride + 1;
+            let dst_off = y * self.width;
+            let h_row = &self.elevation[src_off..src_off + self.width];
+            let v_row = &self.velocity[src_off..src_off + self.width];
+            let dst_row = &mut cells[dst_off..dst_off + self.width];
+            for ((cell, &h), &v) in dst_row.iter_mut().zip(h_row).zip(v_row) {
+                cell[0] = h;
+                cell[1] = v;
+            }
+        }
+        true
+    }
+    /// Configure an interior solid obstacle mask (`width * height` bytes, `0` = fluid,
+    /// non-zero = solid wall/pillar). Ripples reflect off solid cells with exact Neumann
+    /// zero-flux boundaries via a branchless 1-stream SIMD stencil.
+    pub fn set_solid_mask(&mut self, solid: &[u8]) -> bool {
+        let total = self.width * self.height;
+        if solid.len() < total {
+            return false;
+        }
+        let stride = self.width + 2;
+        let inner_len = self.height * stride - 2;
+        self.degree.clear();
+        self.degree.resize(inner_len, -1.0);
+        // Zero the outer halo in both ping-pong buffers so `degree` enforces outer Neumann walls
+        // without per-substep halo mirroring.
+        for x in 0..stride {
+            self.elevation[x] = 0.;
+            self.next[x] = 0.;
+            let bot = (self.height + 1) * stride + x;
+            self.elevation[bot] = 0.;
+            self.next[bot] = 0.;
+        }
+        for y in 1..=self.height {
+            let row = y * stride;
+            self.elevation[row] = 0.;
+            self.elevation[row + stride - 1] = 0.;
+            self.next[row] = 0.;
+            self.next[row + stride - 1] = 0.;
+        }
+        let is_fluid = |x: isize, y: isize| -> f32 {
+            if x < 0 || y < 0 || x >= self.width as isize || y >= self.height as isize {
+                return 0.;
+            }
+            if solid[y as usize * self.width + x as usize] == 0 {
+                1.
+            } else {
+                0.
+            }
+        };
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let c = self.index(x, y);
+                let i = c - (stride + 1);
+                if solid[y * self.width + x] != 0 {
+                    self.degree[i] = -1.0;
+                    self.elevation[c] = 0.;
+                    self.velocity[c] = 0.;
+                    self.next[c] = 0.;
+                } else {
+                    let (xi, yi) = (x as isize, y as isize);
+                    self.degree[i] = is_fluid(xi - 1, yi)
+                        + is_fluid(xi + 1, yi)
+                        + is_fluid(xi, yi - 1)
+                        + is_fluid(xi, yi + 1);
+                }
+            }
+        }
+        true
+    }
+    /// Remove the interior solid obstacle mask and return to the unmasked fast path.
+    pub fn clear_solid_mask(&mut self) {
+        self.degree.clear();
+    }
+    /// Returns `true` if cell `(x, y)` is masked solid (or out of bounds).
+    pub fn is_solid(&self, x: usize, y: usize) -> bool {
+        if x >= self.width || y >= self.height {
+            return true;
+        }
+        if self.degree.is_empty() {
+            return false;
+        }
+        let stride = self.width + 2;
+        self.degree[self.index(x, y) - (stride + 1)] < 0.
     }
     /// Maximum over physical cells only. Bilinear probes are convex
     /// combinations of these heights, so this also bounds every probe.
@@ -67,6 +181,9 @@ impl Ripples {
     }
     /// A central impulse with an equal, opposite annulus. Even corner hits
     /// don't add water. Strength is vertical speed, not displacement per tick.
+    ///
+    /// Returns `false` (no-op) when `point` lies outside `[origin, origin + (width-1, height-1)*spacing]`,
+    /// or when `radius <= 0` or any argument is non-finite. Solid-masked cells are skipped.
     pub fn splash(&mut self, point: Vec2, radius: f32, speed: f32) -> bool {
         let p = (point - self.origin) / self.spacing;
         if !p.is_finite()
@@ -87,17 +204,27 @@ impl Ripples {
         let weight = |x: usize, y: usize| {
             (1. - (Vec2::new(x as f32, y as f32) - p).length_squared() / (r * r)).max(0.)
         };
+        let masked = !self.degree.is_empty();
         let (mut sum, mut square) = (0., 0.);
         for y in ys.clone() {
             for x in xs.clone() {
+                if masked && self.is_solid(x, y) {
+                    continue;
+                }
                 let w = weight(x, y);
                 sum += w;
                 square += w * w;
             }
         }
+        if sum <= 0. {
+            return false;
+        }
         let mean = square / sum;
         for y in ys {
             for x in xs.clone() {
+                if masked && self.is_solid(x, y) {
+                    continue;
+                }
                 let w = weight(x, y);
                 let i = self.index(x, y);
                 self.velocity[i] += 3. * speed * w * (w - mean);
@@ -135,8 +262,10 @@ impl Ripples {
             .normalize_or_zero();
         true
     }
-    /// Symplectic Euler; keep c*dt/dx below 1/sqrt(2). Reject unreasonable
-    /// catch-up instead of silently violating stability or hanging a frame.
+    /// Symplectic Euler with automatic CFL substepping (`c * dt / dx <= 0.68`).
+    ///
+    /// Returns the number of substeps executed, or `0` (no-op) when `dt <= 0`, `dt` is
+    /// non-finite, or the required substep count exceeds `256`.
     pub fn step(&mut self, dt: f32) -> usize {
         let count = (dt * self.speed / self.spacing / 0.68).ceil() as usize;
         if !(1..=256).contains(&count) || !dt.is_finite() || dt <= 0. {
@@ -146,30 +275,49 @@ impl Ripples {
         let k = (self.speed / self.spacing).powi(2) * dt;
         let damping = (-self.damping.max(0.) * dt).exp();
         let stride = self.width + 2;
-        for _ in 0..count {
-            let h = &mut self.elevation;
-            for row in h.chunks_exact_mut(stride).skip(1).take(self.height) {
-                row[0] = row[1];
-                row[stride - 1] = row[stride - 2];
+        let interior = stride + 1..(self.height + 1) * stride - 1;
+        if self.degree.is_empty() {
+            for _ in 0..count {
+                let h = &mut self.elevation;
+                for row in h.chunks_exact_mut(stride).skip(1).take(self.height) {
+                    row[0] = row[1];
+                    row[stride - 1] = row[stride - 2];
+                }
+                h.copy_within(stride..stride * 2, 0);
+                h.copy_within(
+                    self.height * stride..(self.height + 1) * stride,
+                    (self.height + 1) * stride,
+                );
+                // The two halo columns between successive rows are overwritten
+                // before reads; their computed values never feed a physical cell.
+                stencil(
+                    h,
+                    &mut self.velocity[interior.clone()],
+                    &mut self.next[interior.clone()],
+                    stride,
+                    k,
+                    damping,
+                    dt,
+                );
+                std::mem::swap(&mut self.next, &mut self.elevation);
             }
-            h.copy_within(stride..stride * 2, 0);
-            h.copy_within(
-                self.height * stride..(self.height + 1) * stride,
-                (self.height + 1) * stride,
-            );
-            let interior = stride + 1..(self.height + 1) * stride - 1;
-            // The two halo columns between successive rows are overwritten
-            // before reads; their computed values never feed a physical cell.
-            stencil(
-                h,
-                &mut self.velocity[interior.clone()],
-                &mut self.next[interior],
+        } else {
+            let params = StencilParams {
                 stride,
                 k,
                 damping,
                 dt,
-            );
-            std::mem::swap(&mut self.next, &mut self.elevation);
+            };
+            for _ in 0..count {
+                stencil_masked(
+                    &self.elevation,
+                    &self.degree,
+                    &mut self.velocity[interior.clone()],
+                    &mut self.next[interior.clone()],
+                    params,
+                );
+                std::mem::swap(&mut self.next, &mut self.elevation);
+            }
         }
         count
     }
@@ -352,5 +500,257 @@ pub fn scalar(
         let lap = (h[j - 1] + h[j + 1]) + (h[j - stride] + h[j + stride]) - 4. * h[j];
         *v = (*v + lap * k) * damping;
         *next = h[j] + *v * dt;
+    }
+}
+
+/// Scalar step constants shared by [`stencil_masked`].
+#[derive(Clone, Copy, Debug)]
+pub struct StencilParams {
+    pub stride: usize,
+    pub k: f32,
+    pub damping: f32,
+    pub dt: f32,
+}
+
+/// Branchless 1-stream precomputed-degree masked wave stencil (`NEON 8x` / `AVX2 8x` / `SSE2 4x` / scalar).
+///
+/// For fluid cells (`degree[i] >= 0.0`), `lap = h_L + h_R + h_U + h_D - degree[i] * h_c`,
+/// which is algebraically identical to exact Neumann reflection off all solid neighbors and
+/// outer boundaries (since every solid/halo cell stays at `h = 0.0`). Solid cells (`degree[i] < 0.0`)
+/// are branchlessly zeroed.
+pub fn stencil_masked(
+    h: &[f32],
+    degree: &[f32],
+    velocity: &mut [f32],
+    out: &mut [f32],
+    params: StencilParams,
+) {
+    let StencilParams {
+        stride,
+        k,
+        damping,
+        dt,
+    } = params;
+    let n = out.len();
+    assert_eq!(velocity.len(), n);
+    assert_eq!(degree.len(), n);
+    assert!(stride > 0 && h.len() > n && stride <= (h.len() - n - 1) / 2);
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; the assertions above guarantee that
+        // `hp.add(i) +/- 1` and `hp.add(i) +/- stride` stay within `h` for all `i < n`,
+        // and `dp`, `vp`, `op` each have length `n`.
+        unsafe {
+            let hp = h.as_ptr().add(stride + 1);
+            let dp = degree.as_ptr();
+            let vp = velocity.as_mut_ptr();
+            let op = out.as_mut_ptr();
+            let vk = vdupq_n_f32(k);
+            let vdamp = vdupq_n_f32(damping);
+            let vdt = vdupq_n_f32(dt);
+            let zero = vdupq_n_f32(0.);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let p0 = hp.add(i);
+                let hc0 = vld1q_f32(p0);
+                let d0 = vld1q_f32(dp.add(i));
+                let s0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p0.sub(1)), vld1q_f32(p0.add(1))),
+                    vaddq_f32(vld1q_f32(p0.sub(stride)), vld1q_f32(p0.add(stride))),
+                );
+                let lap0 = vfmsq_f32(s0, hc0, d0);
+                let m0 = vcgeq_f32(d0, zero);
+                let vel0 = vbslq_f32(
+                    m0,
+                    vmulq_f32(vfmaq_f32(vld1q_f32(vp.add(i)), lap0, vk), vdamp),
+                    zero,
+                );
+                let nxt0 = vbslq_f32(m0, vfmaq_f32(hc0, vel0, vdt), zero);
+                vst1q_f32(vp.add(i), vel0);
+                vst1q_f32(op.add(i), nxt0);
+
+                let p1 = hp.add(i + 4);
+                let hc1 = vld1q_f32(p1);
+                let d1 = vld1q_f32(dp.add(i + 4));
+                let s1 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p1.sub(1)), vld1q_f32(p1.add(1))),
+                    vaddq_f32(vld1q_f32(p1.sub(stride)), vld1q_f32(p1.add(stride))),
+                );
+                let lap1 = vfmsq_f32(s1, hc1, d1);
+                let m1 = vcgeq_f32(d1, zero);
+                let vel1 = vbslq_f32(
+                    m1,
+                    vmulq_f32(vfmaq_f32(vld1q_f32(vp.add(i + 4)), lap1, vk), vdamp),
+                    zero,
+                );
+                let nxt1 = vbslq_f32(m1, vfmaq_f32(hc1, vel1, vdt), zero);
+                vst1q_f32(vp.add(i + 4), vel1);
+                vst1q_f32(op.add(i + 4), nxt1);
+                i += 8;
+            }
+            while i + 4 <= n {
+                let p0 = hp.add(i);
+                let hc0 = vld1q_f32(p0);
+                let d0 = vld1q_f32(dp.add(i));
+                let s0 = vaddq_f32(
+                    vaddq_f32(vld1q_f32(p0.sub(1)), vld1q_f32(p0.add(1))),
+                    vaddq_f32(vld1q_f32(p0.sub(stride)), vld1q_f32(p0.add(stride))),
+                );
+                let lap0 = vfmsq_f32(s0, hc0, d0);
+                let m0 = vcgeq_f32(d0, zero);
+                let vel0 = vbslq_f32(
+                    m0,
+                    vmulq_f32(vfmaq_f32(vld1q_f32(vp.add(i)), lap0, vk), vdamp),
+                    zero,
+                );
+                let nxt0 = vbslq_f32(m0, vfmaq_f32(hc0, vel0, vdt), zero);
+                vst1q_f32(vp.add(i), vel0);
+                vst1q_f32(op.add(i), nxt0);
+                i += 4;
+            }
+            if i < n {
+                scalar_masked(
+                    &h[i..],
+                    &degree[i..],
+                    &mut velocity[i..],
+                    &mut out[i..],
+                    params,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: AVX2 enabled by cfg; assertions guarantee all stencil offsets are in bounds.
+        unsafe {
+            let hp = h.as_ptr().add(stride + 1);
+            let dp = degree.as_ptr();
+            let vp = velocity.as_mut_ptr();
+            let op = out.as_mut_ptr();
+            let vk = _mm256_set1_ps(k);
+            let vdamp = _mm256_set1_ps(damping);
+            let vdt = _mm256_set1_ps(dt);
+            let zero = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let p0 = hp.add(i);
+                let hc = _mm256_loadu_ps(p0);
+                let d0 = _mm256_loadu_ps(dp.add(i));
+                let s = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_loadu_ps(p0.sub(1)), _mm256_loadu_ps(p0.add(1))),
+                    _mm256_add_ps(
+                        _mm256_loadu_ps(p0.sub(stride)),
+                        _mm256_loadu_ps(p0.add(stride)),
+                    ),
+                );
+                let lap = _mm256_sub_ps(s, _mm256_mul_ps(hc, d0));
+                let mask = _mm256_cmp_ps::<_CMP_GE_OQ>(d0, zero);
+                let vel = _mm256_and_ps(
+                    mask,
+                    _mm256_mul_ps(
+                        _mm256_add_ps(_mm256_loadu_ps(vp.add(i)), _mm256_mul_ps(lap, vk)),
+                        vdamp,
+                    ),
+                );
+                let nxt = _mm256_and_ps(mask, _mm256_add_ps(hc, _mm256_mul_ps(vel, vdt)));
+                _mm256_storeu_ps(vp.add(i), vel);
+                _mm256_storeu_ps(op.add(i), nxt);
+                i += 8;
+            }
+            if i < n {
+                scalar_masked(
+                    &h[i..],
+                    &degree[i..],
+                    &mut velocity[i..],
+                    &mut out[i..],
+                    params,
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is mandatory on x86_64; assertions guarantee all stencil offsets are in bounds.
+        unsafe {
+            let hp = h.as_ptr().add(stride + 1);
+            let dp = degree.as_ptr();
+            let vp = velocity.as_mut_ptr();
+            let op = out.as_mut_ptr();
+            let vk = _mm_set1_ps(k);
+            let vdamp = _mm_set1_ps(damping);
+            let vdt = _mm_set1_ps(dt);
+            let zero = _mm_setzero_ps();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let p0 = hp.add(i);
+                let hc = _mm_loadu_ps(p0);
+                let d0 = _mm_loadu_ps(dp.add(i));
+                let s = _mm_add_ps(
+                    _mm_add_ps(_mm_loadu_ps(p0.sub(1)), _mm_loadu_ps(p0.add(1))),
+                    _mm_add_ps(_mm_loadu_ps(p0.sub(stride)), _mm_loadu_ps(p0.add(stride))),
+                );
+                let lap = _mm_sub_ps(s, _mm_mul_ps(hc, d0));
+                let mask = _mm_cmpge_ps(d0, zero);
+                let vel = _mm_and_ps(
+                    mask,
+                    _mm_mul_ps(
+                        _mm_add_ps(_mm_loadu_ps(vp.add(i)), _mm_mul_ps(lap, vk)),
+                        vdamp,
+                    ),
+                );
+                let nxt = _mm_and_ps(mask, _mm_add_ps(hc, _mm_mul_ps(vel, vdt)));
+                _mm_storeu_ps(vp.add(i), vel);
+                _mm_storeu_ps(op.add(i), nxt);
+                i += 4;
+            }
+            if i < n {
+                scalar_masked(
+                    &h[i..],
+                    &degree[i..],
+                    &mut velocity[i..],
+                    &mut out[i..],
+                    params,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    scalar_masked(h, degree, velocity, out, params);
+}
+
+#[inline]
+pub fn scalar_masked(
+    h: &[f32],
+    degree: &[f32],
+    velocity: &mut [f32],
+    out: &mut [f32],
+    params: StencilParams,
+) {
+    let StencilParams {
+        stride,
+        k,
+        damping,
+        dt,
+    } = params;
+    for i in 0..out.len() {
+        let d = degree[i];
+        if d >= 0. {
+            let c = stride + 1 + i;
+            let hc = h[c];
+            let lap = (h[c - 1] + h[c + 1]) + (h[c - stride] + h[c + stride]) - d * hc;
+            let vel = (velocity[i] + lap * k) * damping;
+            velocity[i] = vel;
+            out[i] = hc + vel * dt;
+        } else {
+            velocity[i] = 0.;
+            out[i] = 0.;
+        }
     }
 }

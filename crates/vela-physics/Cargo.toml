@@ -18,6 +18,7 @@ spatial = []
 crawlers = ["spatial"]
 character = ["spatial"]
 dynamics = ["spatial"]
+voxel-cache = ["spatial"]
 
 [dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std"] }

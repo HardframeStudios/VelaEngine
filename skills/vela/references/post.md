@@ -6,7 +6,7 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 ## Math & Invariants
 
 - **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active.
-- **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. **`bodycam()` sets `lift=(0.002,0.004,0.008)` + `contrast=1.06` → net dark offset `(-0.0088, -0.0068, -0.0028)`!**
+- **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. **`bodycam()` sets `lift=(0.012,0.014,0.018)` + `contrast=1.06` → net dark offset `(+0.0012, +0.0032, +0.0072)` (strictly positive black floor; zero `lift` if you want pure black).**
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → **`display_transform` | `agx` | `filmic`** → grain → gamma).
 - **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts.
 
@@ -18,11 +18,13 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 //   exposure:   { middle_grey: 0.18, percentiles: [0.05, 0.95], min_gain: 0.125, max_gain: 8., compensation_ev: 0., brighten: 1.6, darken: 4. }
 //   bloom:      { threshold: 0.95, knee: 0.5, strength: 0.12, scatter: 0.8, anamorphic: 0., levels: 6 }
 //   lens:       { distortion: 0., aberration_px: 0., sharpening: 0.15, vignette: 0., grain: 0., sun_flare: 0.24, ghosts: 0.35 }
-//   color:      { mixer: IDENTITY, white_balance: ONE, lift: ZERO, saturation: 1., contrast: 1., gamma: 1., filmic: true, highlight_chroma: 0., peak_white: 1., agx: None }
-//   glass:      { condensation: 0., droplets: 0., refraction_px: 9., speed: 1. }
-//   underwater: { amount: 0., tint: (0.016,0.165,0.214), refraction_px: 2.8, caustics: 0.42 }
-// linear():  feedback=0, middle_grey=0, bloom.strength=0, lens=zeros, filmic=false, agx=None
-// bodycam(): shutter=180, lens={0.155, 1.35, 0.28, 0.42, 0.032, 0.52, 0.7}, wb=(1.045,1,0.953), lift=(0.002,0.004,0.008), sat=0.9, contrast=1.06
+//   color:      { mixer: IDENTITY, white_balance: ONE, lift: ZERO, saturation: 1., contrast: 1., gamma: 1., filmic: true, pbr_neutral: false, highlight_chroma: 0., peak_white: 1., agx: None }
+//   glass:      { condensation: 0., droplets: 0., refraction_px: 9., speed: 1., fog_tint: (0.41,0.49,0.57), ambient_glint: 0.27 }
+//   underwater: { amount: 0., tint: (0.016,0.165,0.214), absorption: (0.083,0.032,0.019), refraction_px: 2.8, caustics: 0.42 }
+// linear():  feedback=0, middle_grey=0, bloom.strength=0, lens=zeros, filmic=false, pbr_neutral=false, agx=None
+// bodycam(): shutter=180, lens={0.155, 1.35, 0.28, 0.42, 0.032, 0.52, 0.7}, wb=(1.045,1,0.953), lift=(0.012,0.014,0.018), sat=0.9, contrast=1.06
+// rain(): bodycam + droplets=0.82, condensation=0.48, wb=(0.935,1,1.09) | underwater(): bodycam + amount=0.9, sun_flare=0.1, ghosts=0
+// Indoor dark rooms: set glass.fog_tint = Vec3::ZERO / glass.ambient_glint = 0.0 and underwater.tint = Vec3::ZERO / underwater.caustics = 0.0 so wet-lens & underwater scatter stay dark with zero scene light!
 // Helpers: ColorGrade::with_daylight(kelvin /*4000..25000*/, tint /*±0.05*/); ColorGrade::default() / ColorGrade::with_pbr_neutral() / ColorGrade::with_agx(AgxLook::{Base,Punchy,VeryLowContrast..VeryHighContrast,Custom{contrast,saturation,power}})
 // V4 asset: if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); }
 ```
@@ -37,8 +39,8 @@ let jitter_uv = post.jitter_uv(extent);
 let raster_clip = post::jitter_projection(projection, jitter_uv) * view; // render scene into hdr + z
 post.encode(&queue, &mut encoder, PostInputs { color: &hdr, depth: &z, velocity: None, target: &target },
     PostFrame { projection, view, jitter_uv, delta_seconds: dt.as_secs_f32(), exposure: 1., ..Default::default() });
-// Custom hooks (`None` restores built-in):
+// Custom hooks (require `glsl` feature; `None` restores built-in):
 post.set_display_transform(Some("return color / (1.0 + color);"))?; // inside composite (vec3 color, vec2 uv); keeps TAA/meter history!
 post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;  // before TAA/meter/bloom
 ```
-- **Dynamic resolution telemetry (`dynamic-resolution`):** `ResolutionController` tracks `min_scale_observed`, `max_scale_observed`, `frames_at_min_scale`, and `resize_count` (and compares config via bit-equality so NaN configs never cause infinite resets). Pair with `PassTimings::frame_ms` (total GPU frame span populated by `StageTimers::poll`).
+- **Dynamic resolution telemetry (`dynamic-resolution`):** `ResolutionController` tracks `min_scale_observed`, `max_scale_observed`, `frames_at_min_scale`, `ms_at_min_scale`, `total_frames`, `resize_count`, `rolling_scale_range()` (16-frame window), and `reset_stats()` (compares config via bit-equality so NaN configs never reset). Pair with `PassTimings::{frame_ms, active_ms, elapsed_ms, extent, reallocated}` (`StageTimers::poll`).

@@ -272,6 +272,13 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         let table = [
             #[cfg(feature = "mip-blur")]
             ("mip_blur", vela::lighting::gpu_mip_blur::SHADER),
+            #[cfg(feature = "gpu-crawlers")]
+            (
+                "crawlers_hdr",
+                vela::lighting::gpu_crawlers::CRAWLERS_HDR_SHADER,
+            ),
+            #[cfg(feature = "hdr-water")]
+            ("water_hdr", vela::lighting::gpu_water::WATER_HDR_SHADER),
             ("forward_lit", lg::FORWARD_LIT_SHADER),
             ("depth_pyramid", lg::DEPTH_PYRAMID_SHADER),
             ("occlusion", lg::OCCLUSION_SHADER),

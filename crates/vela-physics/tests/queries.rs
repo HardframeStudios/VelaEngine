@@ -1002,6 +1002,7 @@ fn character_slides_along_angled_hinged_door_without_snagging() {
     );
 }
 
+#[cfg(feature = "character")]
 #[test]
 fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
     // Floor (id=1), riser step 1 (id=2), separate top landing collider (id=3)
@@ -1096,6 +1097,7 @@ fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
     );
 }
 
+#[cfg(feature = "dynamics")]
 #[test]
 fn fast_unswept_dynamics_preserves_chain_length_and_blocks_floor() {
     let world = SpatialWorld::new(vec![Collider::new(
@@ -1228,4 +1230,351 @@ fn spatial_hash_3d_matches_brute_force_and_benchmarks_corridor42_coils() {
         us,
         total_pairs / (iters + 1)
     );
+}
+
+#[cfg(feature = "character")]
+#[test]
+fn character_climbs_open_riser_narrow_treads_grazing_walls_and_conduits() {
+    // 1. Open-riser 6.5 cm steel diamond-plate treads with 19 cm air gaps between steps.
+    let mut colliders = vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0., -0.5, 0.),
+            half: Vec3::new(20., 0.5, 5.),
+        }),
+    )];
+    let mut id = 10u32;
+    for step in 0..4 {
+        let x0 = 1.0 + step as f32 * 0.255;
+        let y_top = (step + 1) as f32 * 0.17;
+        // Thin 6.5 cm deep open-riser steel tread (no solid riser backing!)
+        colliders.push(Collider::new(
+            id,
+            Shape::Box(Aabb {
+                center: Vec3::new(x0 + 0.0325, y_top - 0.01, 0.),
+                half: Vec3::new(0.0325, 0.01, 1.0),
+            }),
+        ));
+        id += 1;
+    }
+    // Top landing after the 4 narrow open-riser treads
+    colliders.push(Collider::new(
+        id,
+        Shape::Box(Aabb {
+            center: Vec3::new(3.0, 0.68 - 0.05, 0.),
+            half: Vec3::new(1.0, 0.05, 1.0),
+        }),
+    ));
+    let world = SpatialWorld::new(colliders);
+    let mut c = Character::new(Capsule {
+        center: Vec3::new(0.3, 0.901, 0.),
+        half_segment: 0.55,
+        radius: 0.35,
+    });
+    c.step_height = 0.25;
+    let dt = 1. / 60.;
+    for _ in 0..95 {
+        c.step(&world, Vec3::new(1.6 * dt, 0., 0.), false, dt);
+    }
+    assert!(
+        c.feet().y >= 0.64 && c.feet().x >= 1.9,
+        "failed to climb open-riser 6.5 cm treads: feet={:?}, last={:?}",
+        c.feet(),
+        c.last_climb
+    );
+
+    // 2 & 3. Grazing slightly tilted side wall (|normal.y| ~ 1e-4) + diagonal wall-brushing climb.
+    let mut wall_colliders = vec![
+        Collider::new(
+            1,
+            Shape::Box(Aabb {
+                center: Vec3::new(0., -0.5, 0.),
+                half: Vec3::new(10., 0.5, 10.),
+            }),
+        ),
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(2.0, 0.09, 0.),
+                half: Vec3::new(1.0, 0.09, 2.0),
+            }),
+        ),
+        Collider::new(
+            3,
+            Shape::Box(Aabb {
+                center: Vec3::new(2.3, 0.18, 0.),
+                half: Vec3::new(0.7, 0.18, 2.0),
+            }),
+        ),
+        // Slightly tilted grazing stairwell wall at z = 0.352 (normal.y ~ -2e-4 and +2e-4)
+        Collider::new(
+            4,
+            Shape::Triangle([
+                Vec3::new(-2., 0., 0.352),
+                Vec3::new(5., 0., 0.352),
+                Vec3::new(5., 3., 0.3514),
+            ]),
+        ),
+        Collider::new(
+            5,
+            Shape::Triangle([
+                Vec3::new(-2., 0., 0.352),
+                Vec3::new(5., 3., 0.3514),
+                Vec3::new(-2., 3., 0.3514),
+            ]),
+        ),
+        // Second grazing panel tilted slightly upward (+3e-4)
+        Collider::new(
+            6,
+            Shape::Triangle([
+                Vec3::new(-2., 0., 0.353),
+                Vec3::new(5., 0., 0.353),
+                Vec3::new(5., 3., 0.354),
+            ]),
+        ),
+    ];
+    // 4. Add a 1.6 cm protruding wall conduit just above shoulder height along the +Z wall
+    //    (capsule head is at y=1.80, shoulder hemisphere starts at y=1.45, so at y=1.82
+    //     it hangs over the shoulder during +up without blocking horizontal spawn).
+    wall_colliders.push(Collider::new(
+        7,
+        Shape::Triangle([
+            Vec3::new(-2.0, 1.82, 0.335),
+            Vec3::new(5.0, 1.82, 0.335),
+            Vec3::new(5.0, 1.86, 0.352),
+        ]),
+    ));
+    wall_colliders.push(Collider::new(
+        8,
+        Shape::Triangle([
+            Vec3::new(-2.0, 1.82, 0.335),
+            Vec3::new(5.0, 1.86, 0.352),
+            Vec3::new(-2.0, 1.86, 0.352),
+        ]),
+    ));
+    let wall_world = SpatialWorld::new(wall_colliders);
+    let mut brushed = Character::new(Capsule {
+        center: Vec3::new(0.5, 0.901, -0.02),
+        half_segment: 0.55,
+        radius: 0.35,
+    });
+    brushed.step_height = 0.25;
+    // Walk at ~20 deg into the +Z wall while climbing both steps
+    let vx = 1.6 * 20_f32.to_radians().cos();
+    let vz = 1.6 * 20_f32.to_radians().sin();
+    for _ in 0..80 {
+        brushed.step(&wall_world, Vec3::new(vx * dt, 0., vz * dt), false, dt);
+    }
+    assert!(
+        brushed.feet().y >= 0.34,
+        "grazing wall / wall-brush / conduit blocked stair climb: feet={:?}, last={:?}",
+        brushed.feet(),
+        brushed.last_climb
+    );
+
+    // Real low ceiling must still strictly reject with BlockedHeadroom!
+    let ceil_world = SpatialWorld::new(vec![
+        Collider::new(
+            1,
+            Shape::Box(Aabb {
+                center: Vec3::new(0., -0.5, 0.),
+                half: Vec3::new(10., 0.5, 10.),
+            }),
+        ),
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(1.5, 0.1, 0.),
+                half: Vec3::new(0.5, 0.1, 2.0),
+            }),
+        ),
+        // Real horizontal ceiling directly above the capsule head (feet 0 -> head 1.80)
+        Collider::new(
+            3,
+            Shape::Box(Aabb {
+                center: Vec3::new(0.5, 1.8515, 0.),
+                half: Vec3::new(3.0, 0.05, 3.0),
+            }),
+        ),
+    ]);
+    let mut low_ceil = Character::new(Capsule {
+        center: Vec3::new(0.64, 0.901, 0.),
+        half_segment: 0.55,
+        radius: 0.35,
+    });
+    low_ceil.step_height = 0.25;
+    let out = low_ceil.try_climb(
+        &ceil_world,
+        Vec3::new(0.1, 0., 0.),
+        45_f32.to_radians().cos(),
+        Some(Vec3::NEG_X),
+    );
+    assert_eq!(
+        out,
+        vela_physics::character::ClimbOutcome::Rejected(
+            vela_physics::character::ClimbRejection::BlockedHeadroom
+        ),
+        "real low ceiling must reject with BlockedHeadroom, got {:?}",
+        out
+    );
+}
+
+#[test]
+fn sphere_triangle_fast_path_and_raycast_any_match_reference() {
+    let tri = [
+        Vec3::new(0., 0., 0.),
+        Vec3::new(2., 0., 0.),
+        Vec3::new(0., 0., 2.),
+    ];
+    let s_hit = Sphere {
+        center: Vec3::new(0.5, 0.2, 0.5),
+        radius: 0.3,
+    };
+    let c1 = s_hit.contact_triangle(tri);
+    let c2 = Capsule::from(s_hit).separation(Shape::Triangle(tri));
+    assert!(c1.is_some() && c2.is_some());
+    if let (Some(a), Some(b)) = (c1, c2) {
+        assert!((a.depth - b.depth).abs() < 1e-6);
+        assert!((a.normal - b.normal).length() < 1e-6);
+    }
+    // Separated sphere: contact_triangle -> None, Capsule::separation -> negative depth
+    let s_sep = Sphere {
+        center: Vec3::new(0.5, 1.0, 0.5),
+        radius: 0.3,
+    };
+    assert!(s_sep.contact_triangle(tri).is_none());
+    assert!(
+        Capsule::from(s_sep)
+            .separation(Shape::Triangle(tri))
+            .is_some_and(|c| c.depth < 0.)
+    );
+    // Degenerate triangle returns None
+    let degen = [Vec3::ZERO, Vec3::X, Vec3::X * 2.];
+    assert!(s_hit.contact_triangle(degen).is_none());
+    assert!(
+        Capsule::from(s_hit)
+            .separation(Shape::Triangle(degen))
+            .is_none()
+    );
+
+    // SpatialWorld::raycast_any vs raycast().is_some() across static + dynamic
+    let mut world = SpatialWorld::new(vec![
+        Collider::new(1, Shape::Triangle(tri)),
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(4., 0.5, 0.),
+                half: Vec3::splat(0.5),
+            }),
+        ),
+    ]);
+    world.dynamic.push(Collider::new(
+        99,
+        Shape::Sphere(Sphere {
+            center: Vec3::new(-3., 0.5, 0.),
+            radius: 0.4,
+        }),
+    ));
+    let rays = [
+        (Vec3::new(0.5, 2., 0.5), Vec3::NEG_Y, 5.0),
+        (Vec3::new(0.5, 2., 0.5), Vec3::Y, 5.0),
+        (Vec3::new(0., 0.5, 0.), Vec3::X, 10.0),
+        (Vec3::new(0., 0.5, 0.), Vec3::NEG_X, 10.0),
+        (Vec3::new(0., 0.5, 0.), Vec3::NEG_X, 1.0),
+        (Vec3::new(0., 0.5, 0.), Vec3::ZERO, 10.0),
+    ];
+    for (o, d, lim) in rays {
+        assert_eq!(
+            world.raycast_any(o, d, lim, Filter::default()),
+            world.raycast(o, d, lim, Filter::default()).is_some(),
+            "raycast_any mismatch for ({o:?}, {d:?}, {lim})"
+        );
+    }
+}
+
+#[test]
+fn spatial_hash_project_built_separates_non_bonded_pairs() {
+    use glam::Vec3A;
+    let mut pts = vec![
+        Vec3A::new(0.0, 0.0, 0.0),
+        Vec3A::new(0.04, 0.0, 0.0),  // bonded to 0
+        Vec3A::new(0.02, 0.01, 0.0), // separate worm colliding with 0 & 1
+    ];
+    let worm_of = [0u16, 0, 1];
+    let mut hash = SpatialHash3D::with_capacity(pts.len());
+    hash.build_a(&pts, 0.12);
+    let active = hash.project_built(&mut pts, 0.10, 0.11, |i, j, delta, d2| {
+        if i.abs_diff(j) == 1 && worm_of[i] == worm_of[j] {
+            return Vec3A::ZERO;
+        }
+        let d = d2.sqrt().max(1e-6);
+        delta * ((0.10 - d) * 0.5 / d)
+    });
+    assert!(active >= 1);
+    assert!((pts[0] - pts[2]).length() >= 0.095 || (pts[1] - pts[2]).length() >= 0.095);
+}
+
+#[cfg(feature = "voxel-cache")]
+#[test]
+fn voxel_plane_patch_cache_merges_dense_tris_and_prevents_floor_tunneling() {
+    // 2,000 coplanar micro-triangles forming a zero-thickness floor at y = 0.0
+    let mut tris = Vec::with_capacity(2000);
+    let mut id = 1u32;
+    for ix in 0..50 {
+        for iz in 0..20 {
+            let x0 = ix as f32 * 0.02;
+            let z0 = iz as f32 * 0.05;
+            tris.push(Collider::new(
+                id,
+                Shape::Triangle([
+                    Vec3::new(x0, 0., z0),
+                    Vec3::new(x0, 0., z0 + 0.05),
+                    Vec3::new(x0 + 0.02, 0., z0),
+                ]),
+            ));
+            id += 1;
+            tris.push(Collider::new(
+                id,
+                Shape::Triangle([
+                    Vec3::new(x0 + 0.02, 0., z0),
+                    Vec3::new(x0, 0., z0 + 0.05),
+                    Vec3::new(x0 + 0.02, 0., z0 + 0.05),
+                ]),
+            ));
+            id += 1;
+        }
+    }
+    let mut world = SpatialWorld::new(tris);
+    let mut cache = vela_physics::PlanePatchCache::default();
+    let r = 0.047;
+    // Sphere started above floor (old_p.y = 0.05), got crushed far below zero-thickness floor (p.y = -0.06)!
+    let res = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(0.2, 0.05, 0.2),
+        Vec3::new(0.2, -0.06, 0.2),
+        r,
+    );
+    assert!(res.hits >= 1);
+    assert!(
+        res.position.y >= r - 1e-4,
+        "sphere tunneled through zero-thickness floor: {:?}",
+        res
+    );
+    assert!(res.normal.is_some_and(|n| n.y > 0.99));
+    // Verify 2,000 micro-tris collapsed into a single 4-wide block (<= 1 patch)
+    assert!(cache.blocks.len() <= 2 && cache.blocks.iter().all(|b| b.active_mask == 1));
+
+    // World rebuild invalidates epoch cleanly
+    let old_epoch = cache.world_epoch;
+    world.rebuild();
+    assert_ne!(world.epoch, old_epoch);
+    let _ = cache.resolve_sphere(
+        &world,
+        Filter::default(),
+        Vec3::new(0.2, 0.05, 0.2),
+        Vec3::new(0.2, 0.02, 0.2),
+        r,
+    );
+    assert_eq!(cache.world_epoch, world.epoch);
 }

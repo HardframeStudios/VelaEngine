@@ -310,3 +310,63 @@ fn fracture_pairs_cut_faces_and_preserves_volume() {
         )));
     }
 }
+
+#[cfg(feature = "ripples")]
+#[test]
+fn ripples_simd_obstacle_mask_flat_pack_and_bounds() {
+    use vela::water::Ripples;
+    let Some(mut rip) = Ripples::new(24, 24, 0.1, 0.4) else {
+        panic!("valid Ripples parameters returned None");
+    };
+    // Place a solid square pillar in the middle (cells 10..15 x 10..15)
+    let mut solid = vec![0u8; 24 * 24];
+    for y in 10..15 {
+        for x in 10..15 {
+            solid[y * 24 + x] = 1;
+        }
+    }
+    assert!(rip.set_solid_mask(&solid));
+    assert!(rip.is_solid(12, 12));
+    assert!(!rip.is_solid(4, 4));
+    // Splash directly inside solid pillar is a no-op returning false
+    assert!(!rip.splash(glam::Vec2::new(1.2, 1.2), 0.15, 2.0));
+    // Splash in fluid next to pillar succeeds and skips solid cells
+    assert!(rip.splash(glam::Vec2::new(0.6, 1.2), 0.25, 2.0));
+    assert!(rip.step(0.016) > 0);
+    for _ in 0..30 {
+        assert!(rip.step(0.016) > 0);
+    }
+    // Every solid cell must remain strictly 0.0 (no wave leakage through pillar)
+    for y in 10..15 {
+        for x in 10..15 {
+            let idx = rip.index(x, y);
+            assert_eq!(
+                rip.elevation[idx], 0.0,
+                "wave leaked into solid pillar at ({x},{y})"
+            );
+            assert_eq!(
+                rip.velocity[idx], 0.0,
+                "velocity leaked into solid pillar at ({x},{y})"
+            );
+        }
+    }
+    // Waves remain active in fluid around the pillar
+    assert!(rip.max_elevation().abs() > 1e-5);
+    // pack_interior matches rows() bit-for-bit
+    let mut flat = vec![0.0f32; 24 * 24];
+    assert!(rip.pack_interior(&mut flat));
+    let from_rows: Vec<f32> = rip.rows().flatten().copied().collect();
+    assert_eq!(flat, from_rows);
+    // write_water_cells writes [h, v] and preserves dye/foam (.z, .w)
+    let mut cells = vec![[0., 0., 0.75, 0.25]; 24 * 24];
+    assert!(rip.write_water_cells(&mut cells));
+    for (i, c) in cells.iter().enumerate() {
+        assert_eq!(c[0], flat[i]);
+        assert_eq!(c[2], 0.75);
+        assert_eq!(c[3], 0.25);
+    }
+    // Substeps exceeding 256 silently return 0
+    assert_eq!(rip.step(100.0), 0);
+    // Out-of-bounds splash returns false
+    assert!(!rip.splash(glam::Vec2::new(-1.0, 0.5), 0.2, 1.0));
+}

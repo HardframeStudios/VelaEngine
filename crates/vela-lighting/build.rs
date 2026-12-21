@@ -11,6 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         compile("forward_lit", &all)?;
         #[cfg(feature = "mip-blur")]
         compile("mip_blur", &all)?;
+        #[cfg(feature = "crawlers")]
+        compile("crawlers_hdr", &all)?;
+        #[cfg(feature = "hdr-water")]
+        compile("water_hdr", &all)?;
         compile("depth_pyramid", &all)?;
         compile("occlusion", &all)?;
         compile("cluster_cull", &all)?;

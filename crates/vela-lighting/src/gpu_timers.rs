@@ -64,6 +64,8 @@ pub struct TimerSlot {
     pub inflight_mask: u32,
     pub inflight_slots: [u8; MAX_TIMER_SPANS],
     pub inflight_count: usize,
+    pub extent: [u32; 2],
+    pub reallocated: bool,
 }
 
 impl TimerSlot {
@@ -98,6 +100,8 @@ impl TimerSlot {
             inflight_mask: 0,
             inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
             inflight_count: 0,
+            extent: [0, 0],
+            reallocated: false,
         }
     }
 
@@ -126,6 +130,8 @@ pub struct StageTimers {
     pub span_slots: [u8; MAX_TIMER_SPANS],
     pub span_count: usize,
     pub open_spans: [u8; STAGE_SLOTS],
+    pub frame_extent: [u32; 2],
+    pub frame_reallocated: bool,
     pub ms_per_tick: f64,
     pub sample_seq: u64,
     pub latest: PassTimings,
@@ -149,6 +155,8 @@ impl StageTimers {
             span_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
             span_count: 0,
             open_spans: [INVALID_SPAN; STAGE_SLOTS],
+            frame_extent: [0, 0],
+            frame_reallocated: false,
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
             sample_seq: 0,
             latest: PassTimings::default(),
@@ -196,6 +204,13 @@ impl StageTimers {
         Some((idx * 2) as u32)
     }
 
+    /// Record the current frame's scene extent and whether targets reallocated so
+    /// asynchronous GPU readback timings carry matching resolution/reallocation metadata.
+    pub fn set_frame_meta(&mut self, extent: [u32; 2], reallocated: bool) {
+        self.frame_extent = extent;
+        self.frame_reallocated |= reallocated;
+    }
+
     /// Consume any completed async GPU readbacks in FIFO ring order before recording passes.
     pub fn poll(&mut self) -> PassTimings {
         for _ in 0..TIMER_RING {
@@ -241,6 +256,7 @@ impl StageTimers {
                         if let Some(delta) = end.checked_sub(start) {
                             sums[slot] += delta as f64 * self.ms_per_tick;
                             valid[slot] = true;
+                            first = first.min(start);
                             last_frame_end = last_frame_end.max(end);
                             #[cfg(feature = "frame-timing")]
                             let is_composite = slot == SLOT_COMPOSITE;
@@ -254,11 +270,8 @@ impl StageTimers {
                                 {
                                     self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
                                 }
-                                if is_composite {
-                                    continue;
-                                }
+                                continue;
                             }
-                            first = first.min(start);
                             intervals[count] = (start, end);
                             count += 1;
                         }
@@ -273,7 +286,10 @@ impl StageTimers {
                             .flatten()
                             .map(|dt| dt as f64 * self.ms_per_tick)
                     });
+                    let (slot_extent, slot_realloc) = (slot_ref.extent, slot_ref.reallocated);
                     self.latest = PassTimings {
+                        extent: slot_extent,
+                        reallocated: slot_realloc,
                         active_ms: totals.map(|(dt, _)| dt as f64 * self.ms_per_tick),
                         elapsed_ms: totals.map(|(_, dt)| dt as f64 * self.ms_per_tick),
                         frame_ms,
@@ -422,6 +438,9 @@ impl StageTimers {
         slot.inflight_mask = self.frame_mask;
         slot.inflight_slots = self.span_slots;
         slot.inflight_count = self.span_count;
+        slot.extent = self.frame_extent;
+        slot.reallocated = self.frame_reallocated;
+        self.frame_reallocated = false;
         self.write_cursor = (active + 1) % TIMER_RING;
         self.frame_mask = 0;
         self.span_count = 0;

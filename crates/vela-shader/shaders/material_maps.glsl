@@ -1,4 +1,4 @@
-#if defined(ENTRY_fragment) || defined(ENTRY_coverage) || defined(ENTRY_prepass_fs) || defined(ENTRY_coverage_fs)
+#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs) || defined(ENTRY_coverage) || defined(ENTRY_prepass_fs) || defined(ENTRY_coverage_fs)
 #ifdef VELA_MATERIALS
 layout(location = 7) in vec2 v_uv;
 layout(set = 1, binding = 8) uniform texture2DArray base_maps;
@@ -127,7 +127,7 @@ float coverage_alpha(SurfaceMaps mat, float alpha) {
 }
 #endif
 
-#if defined(ENTRY_fragment) || defined(ENTRY_prepass_fs)
+#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs) || defined(ENTRY_prepass_fs)
 layout(set = 1, binding = 4) uniform texture2DArray normal_maps;
 layout(set = 1, binding = 5) uniform texture2DArray orm_maps;
 layout(set = 1, binding = 6) uniform texture2DArray emissive_maps;

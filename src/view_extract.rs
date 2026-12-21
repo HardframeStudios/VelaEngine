@@ -10,7 +10,7 @@ use crate::{
     simd,
     store::Column,
 };
-use glam::{Affine3A, Mat4, Vec3, Vec4};
+use glam::{Affine3A, Mat4, Vec3};
 
 impl RenderList {
     /// Place visible whole instances when [`InstancedMesh`] rows are present.
@@ -92,7 +92,7 @@ impl RenderList {
         scene: &Scene,
         camera: Object,
         cam_layers: u32,
-        planes: &[Vec4; 6],
+        planes: &[glam::Vec4; 6],
     ) -> Result<(), ViewError> {
         let Some(clouds) = scene.components.get::<SphereCloud>() else {
             self.cloud_instances.clear();
@@ -296,8 +296,7 @@ impl RenderList {
             return Ok(());
         }
         let meshes = scene.components.get::<Mesh>();
-        let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
-        let planes = [w + x, w - x, w + y, w - y, z, w - z];
+        let planes = super::frustum_planes(clip);
         self.stats.considered = table.len();
         let found = simd::cull_boxes(&planes, table.boxes(), &mut self.mask);
         self.visible.reserve(found);

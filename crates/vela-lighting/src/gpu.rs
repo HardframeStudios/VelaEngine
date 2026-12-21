@@ -50,6 +50,12 @@ pub struct LitRenderer {
     pub mesh_bgl: w::BindGroupLayout,
     #[cfg(feature = "hdr-transparency")]
     pub blend_pipeline: w::RenderPipeline,
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub blend_ssr_bgl: w::BindGroupLayout,
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub blend_ssr_bg: Option<w::BindGroup>,
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    pub blend_ssr_key: (u64, u64),
     pub linear_sampler: w::Sampler,
     pub lit_uniform: w::Buffer,
     #[cfg(feature = "transmission-shadows")]
@@ -237,7 +243,32 @@ impl LitRenderer {
                 )
             })
         };
-        #[cfg(feature = "hdr-transparency")]
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        let blend_ssr_bgl = crate::gpu_layouts::create_blend_ssr_bgl(device);
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        let blend_pipeline = {
+            let blend_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some("vela-lighting blend ssr layout"),
+                bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl), Some(&blend_ssr_bgl)],
+                immediate_size: 0,
+            });
+            let (device, module) = (device.clone(), lit_mod.clone());
+            Background::spawn(move || {
+                create_lit_pipeline_spec(
+                    &device,
+                    LitPipelineSpec {
+                        layout: &blend_layout,
+                        shader: &module,
+                        fragment_entry: "blend_fs",
+                        format: HDR_FORMAT,
+                        depth_write: false,
+                        depth_compare: w::CompareFunction::Greater,
+                        blend: Some(w::BlendState::ALPHA_BLENDING),
+                    },
+                )
+            })
+        };
+        #[cfg(all(feature = "hdr-transparency", not(feature = "ssr")))]
         let blend_pipeline = lit_job(
             HDR_FORMAT,
             false,
@@ -684,6 +715,12 @@ impl LitRenderer {
             spot_cookies: None,
             #[cfg(feature = "hdr-transparency")]
             blend_pipeline: blend_pipeline.finish(),
+            #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+            blend_ssr_bgl,
+            #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+            blend_ssr_bg: None,
+            #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+            blend_ssr_key: (0, 0),
             lit_bg,
             lit_ldr_pipeline: lit_ldr_pipeline.finish(),
             #[cfg(feature = "hdr")]
@@ -825,160 +862,6 @@ impl LitRenderer {
             self.rebuild_bind_groups();
         }
         self.screen.hdr_generation
-    }
-
-    pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
-        let mut dirty = false;
-        let w = inputs.width.max(1);
-        let h = inputs.height.max(1);
-
-        #[cfg(feature = "gtao")]
-        let ds = inputs.settings.gtao.downsample_factor.clamp(1, 2);
-        #[cfg(not(feature = "gtao"))]
-        let ds = 2u32;
-
-        #[cfg(feature = "gtao")]
-        let ds_changed = self.gtao_downsample != ds
-            || self.gtao_spatial_filter != inputs.settings.gtao.spatial_filter;
-        #[cfg(not(feature = "gtao"))]
-        let ds_changed = false;
-
-        if self.screen.width != w || self.screen.height != h || ds_changed {
-            self.screen = ScreenTargets::new(&self.device, w, h, ds);
-            #[cfg(feature = "gtao")]
-            {
-                self.gtao_downsample = ds;
-                self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
-            }
-            dirty = true;
-        }
-
-        #[cfg(feature = "hdr")]
-        {
-            let settings = &inputs.settings;
-            let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
-            let hdr_scratch = hdr_on
-                && (settings.hdr.linear_output
-                    || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
-            #[cfg(feature = "mip-blur")]
-            let mip_levels = crate::gpu_mip_blur::required_mip_levels(hdr_on, settings, w, h);
-            #[cfg(not(feature = "mip-blur"))]
-            let mip_levels = 0u32;
-            if mip_levels == 0 {
-                dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
-                #[cfg(feature = "mip-blur")]
-                {
-                    self.vis_resolve.mips = None;
-                }
-            }
-            #[cfg(feature = "mip-blur")]
-            if mip_levels > 0
-                && (self.screen.set_mip_scratch_levels(&self.device, mip_levels)
-                    || self.vis_resolve.mips.is_none())
-            {
-                use crate::gpu_mip_blur::MipPass;
-                if let Some(mips) = &mut self.vis_resolve.mips {
-                    mips.rebind(&self.device, &self.screen);
-                } else {
-                    self.vis_resolve.mips = Some(MipPass::new(&self.device, &self.screen));
-                }
-                dirty = true;
-            }
-        }
-
-        #[cfg(feature = "csm")]
-        {
-            let target_shadow = if inputs.settings.stage_enabled(crate::STAGE_CSM) {
-                inputs.settings.csm.shadow_size.max(1)
-            } else {
-                1
-            };
-            if self.shadow_targets.size != target_shadow {
-                self.shadow_targets = ShadowTargets::new(&self.device, target_shadow);
-                dirty = true;
-            }
-        }
-
-        #[cfg(feature = "clustered-lights")]
-        {
-            let limits = self.device.limits();
-            let storage_limit = limits
-                .max_buffer_size
-                .min(limits.max_storage_buffer_binding_size);
-            let max_lights = ((storage_limit / size_of::<GpuLocalLight>() as u64) as u32).max(1);
-            let need_lights = (inputs.local_lights.len() as u32).clamp(1, max_lights);
-            if need_lights > self.lights_capacity {
-                self.lights_capacity = need_lights
-                    .checked_next_power_of_two()
-                    .unwrap_or(max_lights)
-                    .min(max_lights);
-                self.lights_buffer = storage_buffer(
-                    &self.device,
-                    "vela-lighting local lights",
-                    (self.lights_capacity as u64) * size_of::<GpuLocalLight>() as u64,
-                );
-                self.uploaded_lights.clear();
-                dirty = true;
-            }
-            let max_cells = ((storage_limit / 8) as u32).max(1);
-            let need_cells = inputs
-                .settings
-                .light_grid
-                .total_cells(w, h)
-                .clamp(1, max_cells);
-            if need_cells > self.cell_capacity {
-                self.cell_capacity = need_cells
-                    .checked_next_power_of_two()
-                    .unwrap_or(max_cells)
-                    .min(max_cells);
-                self.cell_headers = storage_buffer(
-                    &self.device,
-                    "vela-lighting cell headers",
-                    (self.cell_capacity as u64) * 8,
-                );
-                dirty = true;
-            }
-            let max_entries = ((storage_limit / 4) as u32).max(1);
-            let need_entries = inputs
-                .settings
-                .light_grid
-                .max_culled_entries
-                .clamp(1024.min(max_entries), max_entries);
-            if need_entries > self.indices_capacity {
-                self.indices_capacity = need_entries
-                    .checked_next_power_of_two()
-                    .unwrap_or(max_entries)
-                    .min(max_entries);
-                self.cell_indices = storage_buffer(
-                    &self.device,
-                    "vela-lighting cell indices",
-                    (self.indices_capacity as u64) * 4,
-                );
-                dirty = true;
-            }
-        }
-
-        let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
-        let shared_pyr = self.occlusion.is_some();
-        if let Some(occ) = &mut self.occlusion
-            && (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0
-        {
-            let ext = [w, h];
-            if occ.pyramid.source != ext || occ.pyramid.texture.is_none() {
-                occ.pyramid.resize(&self.device, ext);
-                dirty = true;
-            }
-        }
-        if self
-            .volumetric
-            .ensure_resources(&self.device, inputs, vol_mask, shared_pyr)
-        {
-            dirty = true;
-        }
-
-        if dirty {
-            self.rebuild_bind_groups();
-        }
     }
 }
 

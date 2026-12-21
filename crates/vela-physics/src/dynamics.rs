@@ -1,6 +1,6 @@
 //! Optional translation-only sphere bodies. Static-world CCD, no angular
 //! integration, articulated rigs, or general dynamic pair solver.
-use crate::{Filter, SpatialWorld, Sphere, solver::Distance};
+use crate::{Capsule, Collider, Filter, SpatialWorld, Sphere, SweepHit, solver::Distance};
 use glam::Vec3;
 #[derive(Clone, Copy, Debug)]
 pub struct Body {
@@ -51,9 +51,20 @@ impl Body {
     pub fn sweep_integrated(
         &mut self,
         world: &SpatialWorld,
-        mut delta: Vec3,
+        delta: Vec3,
         filter: Filter,
         acceleration_step: Option<Vec3>,
+    ) -> Vec3 {
+        self.sweep_integrated_with(delta, acceleration_step, |cap, d| {
+            world.sweep_capsule(cap, d, filter)
+        })
+    }
+    /// Swept motion using a custom capsule sweep source (e.g. a shared island collider slice).
+    pub fn sweep_integrated_with(
+        &mut self,
+        mut delta: Vec3,
+        acceleration_step: Option<Vec3>,
+        mut sweep: impl FnMut(Capsule, Vec3) -> Option<(u32, SweepHit)>,
     ) -> Vec3 {
         let physical = acceleration_step.is_some();
         let mut force_step = acceleration_step.unwrap_or_default();
@@ -62,7 +73,7 @@ impl Body {
         }
         let mut travel = Vec3::ZERO;
         for _ in 0..4 {
-            let Some((_, hit)) = world.sweep_capsule(self.sphere.into(), delta, filter) else {
+            let Some((_, hit)) = sweep(self.sphere.into(), delta) else {
                 let before = self.sphere.center;
                 self.sphere.center += delta;
                 return travel + (self.sphere.center - before);
@@ -133,6 +144,8 @@ pub struct Dynamics {
     pub config: DynamicsConfig,
     /// Reusable previous-center scratch for the unswept fast path (zero per-step allocations).
     pub prev_centers: Vec<Vec3>,
+    /// Shared island broadphase collider cache reused across unswept steps.
+    pub scratch_colliders: Vec<Collider>,
 }
 impl Dynamics {
     pub fn step(&mut self, world: &SpatialWorld, gravity: Vec3, dt: f32, iterations: u32) {
@@ -200,15 +213,23 @@ impl Dynamics {
                 hi = hi.max(prev + r).max(body.sphere.center + r);
             }
         }
-        let island_hit = if self.config.island_broadphase && lo.is_finite() && hi.is_finite() {
-            let island = crate::Aabb {
-                center: (lo + hi) * 0.5,
-                half: (hi - lo) * 0.5 + Vec3::splat(1e-3),
+        const SHARED_SLICE_LIMIT: usize = 64;
+        self.scratch_colliders.clear();
+        let (island_hit, use_shared) =
+            if self.config.island_broadphase && lo.is_finite() && hi.is_finite() {
+                let pad = Vec3::splat(1e-3);
+                let mut overflow = false;
+                world.query_limits([lo - pad, hi + pad], self.filter, |c| {
+                    if self.scratch_colliders.len() < SHARED_SLICE_LIMIT {
+                        self.scratch_colliders.push(*c);
+                    } else {
+                        overflow = true;
+                    }
+                });
+                (!self.scratch_colliders.is_empty(), !overflow)
+            } else {
+                (true, false)
             };
-            world.overlaps_aabb(island, self.filter)
-        } else {
-            true
-        };
         let inv_dt = 1. / dt;
         for (body, &prev) in self.bodies.iter_mut().zip(&self.prev_centers) {
             if body.inverse_mass <= 0. || !body.valid() {
@@ -218,8 +239,13 @@ impl Dynamics {
             let delta = target - prev;
             if island_hit && delta.is_finite() {
                 body.sphere.center = prev;
-                let travel =
-                    body.sweep_integrated(world, delta, self.filter, Some(acceleration_step));
+                let travel = if use_shared {
+                    body.sweep_integrated_with(delta, Some(acceleration_step), |cap, d| {
+                        SpatialWorld::sweep_capsule_slice(&self.scratch_colliders, cap, d)
+                    })
+                } else {
+                    body.sweep_integrated(world, delta, self.filter, Some(acceleration_step))
+                };
                 let corrected = (travel - (body.velocity * dt)).clamp_length_max(50. * dt) * inv_dt;
                 let velocity = body.velocity + corrected;
                 if velocity.is_finite() {

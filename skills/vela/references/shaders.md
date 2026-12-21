@@ -1,6 +1,6 @@
 # GLSL `#version 450`, `ShaderContract` & Naga Rules
 
-Features: base (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`.
+Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`, `preprocess_file`, `define_enabled`, `compile_preprocessed`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`.
 
 ## Invariants & Naga GLSL 450 Dialect
 
@@ -44,10 +44,17 @@ let module = compiled.create_shader_module(&device, Some("tint")); // entry_poin
 ## Build-Time (`build.rs`) & Dynamic Uniform Ring
 
 ```rust
+// Recommended shared-contract pattern (zero runtime GLSL compile, single source of truth):
 // [build-dependencies] vela-shader = { version = "0.1", default-features = false, features = ["glsl"] }
-let compiled = vela_shader::compile_glsl_file("shaders/fx.glsl", contract)?;
-compiled.emit_rerun_if_changed();
-compiled.write_to_out_dir("fx")?; // runtime: create_checked_shader_module(&device, Some("fx"), include_str!(concat!(env!("OUT_DIR"), "/fx.wgsl")))
+// Put `ShaderContract` builders in `src/shader_contracts.rs` importing `use shader::{ShaderContract, StageMask};`:
+//   - In `build.rs`: `use vela_shader as shader; #[path = "src/shader_contracts.rs"] mod shader_contracts;`
+//     println!("cargo:rerun-if-changed=src/shader_contracts.rs");
+//     let compiled = vela_shader::compile_glsl_file("shaders/fx.glsl", shader_contracts::fx())?;
+//     // (or with defines: preprocess_file("shaders/fx.glsl", &[define_enabled("MY_OPT")]) -> compile_preprocessed(...))
+//     compiled.emit_rerun_if_changed(); compiled.write_to_out_dir("fx")?;
+//   - At runtime (`src/main.rs` or `lib.rs`): `use vela::shader; mod shader_contracts;`
+//     let module = shader::create_checked_shader_module(&device, Some("fx"), include_str!(concat!(env!("OUT_DIR"), "/fx.wgsl")));
+//     let bgl = shader_contracts::fx().create_bind_group_layout(&device, 0, Some("fx"));
 
 // Dynamic uniform ring (std140 [f32;4] lanes, never [Vec3;N]):
 let stride = bytes.next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
@@ -55,7 +62,11 @@ let binding = w::BufferBinding { buffer: &ring, offset: 0, size: w::BufferSize::
 pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset per dynamic binding
 ```
 
-## Crawlers View (`crawler-view`)
+## Linear-HDR Optional Passes (`gpu-crawlers`, `hdr-water`) & `crawler-view`
+
+`vela-lighting` compiles `crawlers_hdr.glsl` (`gpu-crawlers`) and `water_hdr.glsl` (`hdr-water`) at build time, sharing `lit_group0.glsl` (Group 0 `LitFrame` + clustered/area lights + local shadows + IBL) so both composite directly into `LightingPipeline`'s linear-HDR target inside `render_captured_with_effects` without runtime GLSL compilation.
+
+### Crawlers View (`crawler-view`)
 
 `src/shaders/crawlers.glsl` compiles at build time through `crawlers_contract()` to `crawlers.wgsl` (`crawlers::render::Renderer` includes that artifact; no runtime GLSL compile). The contract declares uniform `frame` (`13 + 2 * (MAX_BLOCKS + 1)` `vec4`s = 1264 bytes for `MAX_BLOCKS = 32`), storage `spine` (48-byte `Bead`: center+tint, tangent+solved local length, right+frequency), shadow `texture2D`/`samplerShadow` on group 1, and entries `skin_vs`, `skin_depth`, `skin_fs`, `room_vs`, `room_depth`, `room_fs`.
 

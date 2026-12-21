@@ -279,6 +279,15 @@ impl LightingPipeline {
         if self.materials.blended.is_empty() {
             return;
         }
+        if self.materials.group.is_none() || self.color.buffer.is_none() {
+            return;
+        }
+        #[cfg(feature = "ssr")]
+        {
+            let copy_hdr = self.settings.stage_enabled(vela_lighting::STAGE_SSR)
+                && self.settings.ssr.strength > 0.;
+            let _ = self.renderer.prepare_blend_ssr(encoder, copy_hdr);
+        }
         let (Some(group), Some(rows)) = (&self.materials.group, &self.color.buffer) else {
             return;
         };
@@ -310,6 +319,10 @@ impl LightingPipeline {
             pass.set_pipeline(&self.renderer.blend_pipeline);
             pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
             pass.set_bind_group(1, group, &[]);
+            #[cfg(feature = "ssr")]
+            if let Some(ssr_bg) = &self.renderer.blend_ssr_bg {
+                pass.set_bind_group(2, ssr_bg, &[]);
+            }
             pass.set_vertex_buffer(0, gpu.pool.vertices.slice(..));
             pass.set_vertex_buffer(1, rows.slice(..));
             pass.set_index_buffer(gpu.pool.indices.slice(..), w::IndexFormat::Uint32);

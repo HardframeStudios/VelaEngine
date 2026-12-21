@@ -321,6 +321,12 @@ impl Asset<'_> {
         Ok([b0, b1, b2, b3])
     }
 
+    /// Feature-aware zero-allocation iterator yielding `(binding, TextureLayout)` for every
+    /// occupied resolution bucket of `slot` (1, 2, or 4 buckets depending on enabled features).
+    pub fn slot_layout_entries(&self, slot: Slot) -> Result<SlotLayoutEntries, TextureError> {
+        slot_layout_entries_for(&self.images, slot, |img| &img.header)
+    }
+
     #[cfg(feature = "pbr")]
     pub fn upload_materials(
         &self,
@@ -644,4 +650,59 @@ pub fn plan_extra_layers<'a>(
         per_binding,
         ids,
     })
+}
+
+/// Zero-allocation stack iterator of occupied `(binding, TextureLayout)` entries for a [`Slot`].
+#[derive(Clone, Copy, Debug)]
+pub struct SlotLayoutEntries {
+    pub items: [Option<(usize, TextureLayout)>; 4],
+    pub index: usize,
+    pub len: usize,
+}
+
+impl Iterator for SlotLayoutEntries {
+    type Item = (usize, TextureLayout);
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.index < self.len {
+            let item = self.items[self.index];
+            self.index += 1;
+            if item.is_some() {
+                return item;
+            }
+        }
+        None
+    }
+}
+
+pub fn slot_layout_entries_for<I>(
+    images: &[Option<I>],
+    slot: Slot,
+    header_of: impl Fn(&I) -> &ImageHeader,
+) -> Result<SlotLayoutEntries, TextureError> {
+    if slot == Slot::Environment {
+        return Err(TextureError::InvalidSize);
+    }
+    let bindings = slot_bindings(slot as usize);
+    let mut items = [None; 4];
+    let mut len = 0usize;
+    for binding in bindings {
+        if let Some(Some(img)) = images.get(binding) {
+            items[len] = Some((binding, header_of(img).layout(0)?));
+            len += 1;
+        }
+    }
+    Ok(SlotLayoutEntries {
+        items,
+        index: 0,
+        len,
+    })
+}
+
+#[cfg(feature = "asset-cache")]
+impl super::cache::CachedAsset {
+    /// Feature-aware zero-allocation iterator yielding `(binding, TextureLayout)` for every
+    /// occupied resolution bucket of `slot` on a [`super::cache::CachedAsset`].
+    pub fn slot_layout_entries(&self, slot: Slot) -> Result<SlotLayoutEntries, TextureError> {
+        slot_layout_entries_for(&self.images, slot, |img| &img.header)
+    }
 }

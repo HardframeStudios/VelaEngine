@@ -10,9 +10,9 @@ Features: `devtools`, `devtools-capture` (default: `readback`/`capture_surface`/
 - **`devtools` never auto-starts a listener:** retain `Inspector` + `web::listen_with_fallback(inspector.hub(), None)?` (`:53353` fallback) on the owner thread.
 - **Call `capture_surface` on EVERY draw BEFORE publish-throttle early-returns & BEFORE `queue.present`.** Without `Frame::pixels(...)`, set `frame.size = Some([w, h])` explicitly.
 - **`Inspector::update` closure gets immutable `&App`** and may be skipped on unwatched ticks (bool = "published").
-- **`occluded_target` returns `Some` ONLY while `hub.media.active` (60 Hz cap)** — use `WaitUntil` + `ResumeTimeReached` on macOS ([desktop.md](desktop.md)).
-- **Wire details:** poll `GET /api/health` (zero-block liveness + sequence/paused JSON) or `GET /api/frame` during asset startup (`ECONNREFUSED`); static assets (`/`, `.css`, `.js`) serve immediately without waiting for `await_fresh`; **`POST /api/screenshot` accepts empty bodies (no `Content-Type` header required) and returns raw `200 image/png`** (MCP `tools/call` returns base64 JSON); **`node.world` is a 16-float column-major array** (translation = `.world[12:15]`).
-- **SIMD Readback (`vela::devtools::readback`, available under `devtools`):** `read_rgb` / `read_rgb_with` / `read_rgba` / `save_image` / `save_image_with` / `save_ppm_rgb` auto-swizzle BGRA8/RGBA8 via NEON `vld4q_u8`+`vst3q_u8` / x86 SSSE3 `_mm_shuffle_epi8`.
+- **`occluded_target` returns `Some` while `hub.media.active || hub.watch.watched()` (60 Hz cap)** so both live captures and MCP/HTTP frame watchers drive offscreen rendering on occluded/unfocused windows — use `WaitUntil` + `ResumeTimeReached` on macOS ([desktop.md](desktop.md)).
+- **Wire details:** poll `GET /api/health` (zero-block liveness returning `{"ok":true,"frames":N,"paused":bool}`) or `GET /api/frame` during asset startup (`ECONNREFUSED`); static assets (`/`, `.css`, `.js`) serve immediately without waiting for `await_fresh`; **`POST /api/screenshot` accepts truly bodyless requests (no `Content-Length` or `Content-Type` required, e.g. `curl -fsS -X POST $base/api/screenshot > shot.png`) and returns raw `200 image/png`** (MCP `tools/call` returns base64 JSON); **`node.world` is a 16-float column-major array** (translation = `.world[12:15]`).
+- **SIMD Readback (`vela::devtools::readback`, under `devtools`):** `read_rgb` / `read_rgb_with` / `read_rgba` / `save_image` / `save_image_with` / `save_ppm_rgb` auto-swizzle BGRA8/RGBA8 via NEON `vld4q_u8`+`vst3q_u8` & `vqtbl1q_u8` / SSSE3 `_mm_shuffle_epi8`. Saving `.png` (and standalone `encode_png_rgb(width, height, rgb) -> Result<Vec<u8>>`) requires `devtools-capture`.
 
 ## Structs & Host Wiring
 
@@ -34,15 +34,15 @@ inspector.update(&mut app, dt, |app, probe| {
 })?;
 ```
 
-- **`LiveBridge` (standalone `Scene` + `RenderList` loops):** retain `LiveBridge::start(capacity, port, headless, interval)` (`publish_while_paused`, `pause_on_edit`), call `bridge.poll_command(&mut scene, &mut paused) -> (step_once, edited)` before stepping, and `bridge.publish(&LiveTarget { scene, time, camera, view, paused }, |frame| { ... })` after rendering.
-- **Custom host (no `App`/`Scene`):** use `Inspector::for_mode(cap, port, headless)?`, `inspector.poll_custom(|name, args| ...)` + `inspector.finish_custom(pending, || frame)`, or manually: Service 1 `inspector.recorder.pending()` per tick even while paused (no blocking `Hub::send` on handler thread): `Pause`→`advance=false,paused=true`; `Step`→`advance=true,paused=true`; `Resume`→`advance=true,paused=false`. Reject unsupported `Command::Edit` with `Err(Error::msg("..."))`. Publish via `inspector.recorder.publish(frame, paused)` then reply `Ok(json!({"paused": paused, "capture": id, "frame": n}))`.
+- **`LiveBridge` (standalone `Scene` + `RenderList` loops):** retain `LiveBridge::start(capacity, port, headless, interval)` (`publish_while_paused`, `pause_on_edit`), call `bridge.poll_command(&mut scene, &mut paused)` — or **`bridge.poll_command_with_custom(&mut scene, &mut paused, |name, args| -> Result<Value, String> { ... })`** to handle registered custom commands! — before stepping, and `bridge.publish(&LiveTarget { scene, time, camera, view, paused }, |frame| { ... })` after rendering.
+- **Custom host (no `App`/`Scene`):** use `Inspector::for_mode(cap, port, headless)?`, `inspector.poll_custom(|name, args| ...)` + `inspector.finish_custom(pending, || frame)`, or manually service 1 `inspector.recorder.pending()` per tick even while paused (`Pause`, `Step`, `Resume`, `Command::Custom { name, args }`, and reject unsupported `Command::Edit` with `Err(Error::msg("..."))`), then publish via `inspector.recorder.publish(frame, paused)` and reply `Ok(json!({"paused": paused, "capture": id, "frame": n}))`.
 
 ## Live Media
 
 ```sh
 base=http://127.0.0.1:53353
 curl -fsS -H 'Content-Type: application/json' -d '{"include_nodes":false}' "$base/api/frame"
-curl -fsS -H 'Content-Type: application/json' -d '{}' "$base/api/screenshot" > shot.png
+curl -fsS -X POST "$base/api/screenshot" > shot.png # bodyless POST or -H 'Content-Type: application/json' -d '{}' both work
 curl -fsS -H 'Content-Type: application/json' -d '{"action":"step"}' "$base/api/control" # pause|step|resume
 ```
 
@@ -51,4 +51,4 @@ curl -fsS -H 'Content-Type: application/json' -d '{"action":"step"}' "$base/api/
 | `screenshot` | `{}` or `{"capture":7}` | Next live frame (or retained ID) PNG; HTTP = raw `image/png` (auto-downscales above cap, default 36 Mi px) |
 | `comic` | `{"frames":6,"columns":3,"skip":4}` | Row-major PNG collage (1–32 panels, auto-downscales above cap, default 64 Mi px) |
 | `video` (`devtools-video`) | `{"frames":90,"fps":30,"skip":1}` | Silent H.264 MP4 via `ffmpeg` (1–600 frames, ≤32 MiB) |
-| `timeline`/`frame`/`scene`/`inspect`/`diff`/`pick`/`command` | `scene {"parent":"root","recursive":true}`, `frame {"include_batches":true}`, `command {"name":...,"args":...}` | Live inspection + app custom commands via `hub.register_command(spec)` & `inspector.update_with_commands(...)` |
+| `timeline`/`frame`/`scene`/`inspect`/`diff`/`pick`/`command` | `scene {"parent":1,"recursive":true}` (`Node::id`, not name), `frame {"include_batches":true}`, `command {"name":...,"args":...}` | Live inspection + app custom commands via `hub.register_command(spec)` & `inspector.update_with_commands(...)` / `LiveBridge::poll_command_with_custom` |

@@ -282,8 +282,10 @@ pub fn read_request<R: Read>(
         Some(_) => return Err(Fail::Status(400)),
     };
     let body = if method == "POST" {
-        let Some(length) = length else {
-            return Err(Fail::Status(411));
+        let length = match length {
+            Some(length) => length,
+            None if target == "/api/screenshot" => 0,
+            None => return Err(Fail::Status(411)),
         };
         if length > MAX_BODY {
             return Err(Fail::Status(413));

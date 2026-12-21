@@ -490,3 +490,88 @@ fn resized_capture_picks_the_selected_lod() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn simd_bgra_swizzle_frustum_planes_and_bodyless_screenshot() -> Result<()> {
+    // 1. SIMD BGRA -> RGBA swizzle matches scalar across aligned + unaligned tail widths
+    for px_count in [0usize, 1, 3, 4, 7, 15, 16, 17, 31, 64, 71] {
+        let src: Vec<u8> = (0..px_count * 4)
+            .map(|i| (i.wrapping_mul(37) & 255) as u8)
+            .collect();
+        let mut simd_dst = vec![0u8; src.len()];
+        vela::devtools::readback::swizzle_bgra_to_rgba(&src, &mut simd_dst);
+        for (i, (s, d)) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(simd_dst.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                *d,
+                [s[2], s[1], s[0], s[3]],
+                "mismatch at pixel {i} (n={px_count})"
+            );
+        }
+    }
+
+    // 2. frustum_planes & normalized_frustum_planes agree with in_frustum
+    let cam = Camera::perspective(60., 0.1, 100.);
+    let clip = cam.projection_matrix(16. / 9.)? * glam::Mat4::IDENTITY;
+    let planes = vela::prelude::frustum_planes(clip);
+    let norm = vela::view::normalized_frustum_planes(clip);
+    for p in norm {
+        assert!((p.truncate().length() - 1.0).abs() < 1e-4);
+    }
+    let inside = Bounds {
+        center: Vec3::new(0., 0., -5.),
+        half_size: Vec3::splat(0.5),
+    };
+    let behind = Bounds {
+        center: Vec3::new(0., 0., 5.),
+        half_size: Vec3::splat(0.5),
+    };
+    assert!(vela::view::in_frustum(inside, &planes));
+    assert!(!vela::view::in_frustum(behind, &planes));
+
+    // 3. Bodyless POST /api/screenshot (no Content-Length header) must NOT fail with 411!
+    #[cfg(feature = "devtools-capture")]
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let inspector = Inspector::new(4);
+        let server = vela::devtools::web::listen(inspector.recorder.hub.clone(), 0)?;
+        let addr = server.addr;
+        // Spawn a responder thread that immediately fulfills the screenshot request
+        let hub = inspector.recorder.hub.clone();
+        let feed = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if hub.media.active.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Ok(img) = vela::devtools::Image::new(2, 2, vec![255; 12]) {
+                        let mut frame = vela::devtools::Frame::default();
+                        frame.pixels(img);
+                        let frame = std::sync::Arc::new(frame);
+                        hub.media.offer(|| Box::new(move || Ok(frame)));
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        write!(
+            stream,
+            "POST /api/screenshot HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp)?;
+        let _ = feed.join();
+        let head = String::from_utf8_lossy(&resp[..resp.len().min(64)]);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "bodyless POST /api/screenshot failed: {head:?}"
+        );
+    }
+    Ok(())
+}

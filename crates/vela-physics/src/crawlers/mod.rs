@@ -1,7 +1,9 @@
 //! Position-based, equal-mass muscle chains. The simulation knows nothing about
 //! cameras or paths: supply one world-space goal per fixed tick.
+pub mod chain;
 pub mod terrain;
 use crate::{Aabb, SphereGrid};
+pub use chain::*;
 use glam::{Vec3, Vec3A};
 use std::f32::consts::TAU;
 pub use terrain::{Block, Field};
@@ -34,6 +36,9 @@ pub struct Settings {
     pub friction: f32,
     pub scatter_speed: f32,
     pub settle_ticks: u32,
+    /// Optional indoor ceiling height; when set, `Field::project` clamps beads to `ceiling - radius`
+    /// before and after the second length-constraint pass so wall-climbing worms stay below the ceiling.
+    pub ceiling: Option<f32>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -55,6 +60,7 @@ impl Default for Settings {
             friction: 0.33,
             scatter_speed: 9.,
             settle_ticks: 30,
+            ceiling: None,
         }
     }
 }
@@ -121,7 +127,7 @@ impl Colony {
         {
             return None;
         }
-        let field = Field::bake(blocks, limit, radius)?;
+        let field = Field::bake(blocks, limit, radius)?.with_ceiling(settings.ceiling);
         let bounds = Aabb {
             center: Vec3::Y * (limit * 0.5),
             half: Vec3::new(limit, limit * 0.5, limit),
@@ -189,6 +195,14 @@ impl Colony {
     }
     /// An impulse changes velocity, never either of the interpolated poses.
     pub fn scatter(&mut self, origin: Vec3A) {
+        self.scatter_scaled(origin, self.settings.scatter_speed);
+    }
+    /// Scatter worms away from `origin` with an explicit peak impulse `speed`,
+    /// avoiding temporary mutations to `self.settings.scatter_speed`.
+    pub fn scatter_scaled(&mut self, origin: Vec3A, speed: f32) {
+        if !origin.is_finite() || !speed.is_finite() {
+            return;
+        }
         self.blast = Some((origin, self.time));
         for ((points, velocity), worm) in self
             .points
@@ -202,11 +216,34 @@ impl Colony {
             let impulse = (delta.with_y(0.).normalize_or(worm.axis)
                 + worm.axis * 0.36
                 + Vec3A::Y * (0.24 + worm.tint * 0.55))
-                * (self.settings.scatter_speed * (0.56 + 0.13 * (worm.frequency - 6.))
+                * (speed * (0.56 + 0.13 * (worm.frequency - 6.))
                     / (1. + 0.28 * delta.length_squared()));
             for v in velocity {
                 *v += impulse;
             }
+        }
+    }
+    /// Translate every world-space position inside the colony by `delta` for sliding-origin arenas.
+    pub fn shift_origin(&mut self, delta: Vec3A) {
+        if !delta.is_finite() || delta == Vec3A::ZERO {
+            return;
+        }
+        for p in &mut self.points {
+            *p += delta;
+        }
+        for p in &mut self.previous {
+            *p += delta;
+        }
+        self.center += delta;
+        self.target += delta;
+        if let Some(m) = &mut self.manual {
+            *m += delta;
+        }
+        if let Some((origin, _)) = &mut self.blast {
+            *origin += delta;
+        }
+        if let Some(origin) = &mut self.pending_blast {
+            *origin += delta;
         }
     }
     /// One fixed tick. Only supported pads drive the chain; muscular bending
@@ -358,85 +395,6 @@ impl Colony {
     /// Solve disjoint bonds together before alternating parity. No adjacent
     /// dependencies inside each batch, so the CPU overlaps their square roots.
     pub fn links(points: &mut [Vec3A; POINTS], rest: &[f32; POINTS - 1]) {
-        // Explicit 4-wide SIMD batching of disjoint parity bonds (computing 4 sqrts+divs in one vector op).
-        for start in [0usize, 1, 0, 1, 0] {
-            let mut k = start;
-            #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-            {
-                use std::arch::aarch64::*;
-                // SAFETY: NEON enabled; `k + 7 < POINTS` guarantees all 4 disjoint bond endpoints exist.
-                unsafe {
-                    let half = vdupq_n_f32(0.5);
-                    let eps = vdupq_n_f32(f32::EPSILON);
-                    let xyz_mask = vld1q_u32([u32::MAX, u32::MAX, u32::MAX, 0].as_ptr());
-                    while k + 7 < POINTS {
-                        let ptr = points.as_mut_ptr();
-                        let a0 = vld1q_f32(ptr.add(k).cast());
-                        let b0 = vld1q_f32(ptr.add(k + 1).cast());
-                        let a1 = vld1q_f32(ptr.add(k + 2).cast());
-                        let b1 = vld1q_f32(ptr.add(k + 3).cast());
-                        let a2 = vld1q_f32(ptr.add(k + 4).cast());
-                        let b2 = vld1q_f32(ptr.add(k + 5).cast());
-                        let a3 = vld1q_f32(ptr.add(k + 6).cast());
-                        let b3 = vld1q_f32(ptr.add(k + 7).cast());
-                        let d0 = vreinterpretq_f32_u32(vandq_u32(
-                            vreinterpretq_u32_f32(vsubq_f32(b0, a0)),
-                            xyz_mask,
-                        ));
-                        let d1 = vreinterpretq_f32_u32(vandq_u32(
-                            vreinterpretq_u32_f32(vsubq_f32(b1, a1)),
-                            xyz_mask,
-                        ));
-                        let d2 = vreinterpretq_f32_u32(vandq_u32(
-                            vreinterpretq_u32_f32(vsubq_f32(b2, a2)),
-                            xyz_mask,
-                        ));
-                        let d3 = vreinterpretq_f32_u32(vandq_u32(
-                            vreinterpretq_u32_f32(vsubq_f32(b3, a3)),
-                            xyz_mask,
-                        ));
-                        let p01 = vpaddq_f32(vmulq_f32(d0, d0), vmulq_f32(d1, d1));
-                        let p23 = vpaddq_f32(vmulq_f32(d2, d2), vmulq_f32(d3, d3));
-                        let len = vmaxq_f32(vsqrtq_f32(vpaddq_f32(p01, p23)), eps);
-                        let rv = vld1q_f32(
-                            [
-                                *rest.get_unchecked(k),
-                                *rest.get_unchecked(k + 2),
-                                *rest.get_unchecked(k + 4),
-                                *rest.get_unchecked(k + 6),
-                            ]
-                            .as_ptr(),
-                        );
-                        let s = vsubq_f32(half, vdivq_f32(vmulq_f32(half, rv), len));
-                        let c0 = vmulq_laneq_f32::<0>(d0, s);
-                        let c1 = vmulq_laneq_f32::<1>(d1, s);
-                        let c2 = vmulq_laneq_f32::<2>(d2, s);
-                        let c3 = vmulq_laneq_f32::<3>(d3, s);
-                        vst1q_f32(ptr.add(k).cast(), vaddq_f32(a0, c0));
-                        vst1q_f32(ptr.add(k + 1).cast(), vsubq_f32(b0, c0));
-                        vst1q_f32(ptr.add(k + 2).cast(), vaddq_f32(a1, c1));
-                        vst1q_f32(ptr.add(k + 3).cast(), vsubq_f32(b1, c1));
-                        vst1q_f32(ptr.add(k + 4).cast(), vaddq_f32(a2, c2));
-                        vst1q_f32(ptr.add(k + 5).cast(), vsubq_f32(b2, c2));
-                        vst1q_f32(ptr.add(k + 6).cast(), vaddq_f32(a3, c3));
-                        vst1q_f32(ptr.add(k + 7).cast(), vsubq_f32(b3, c3));
-                        k += 8;
-                    }
-                }
-            }
-            while k + 1 < POINTS {
-                // SAFETY: `k + 1 < POINTS` and `k < POINTS - 1 == rest.len()`.
-                unsafe {
-                    let a = *points.get_unchecked(k);
-                    let b = *points.get_unchecked(k + 1);
-                    let length = *rest.get_unchecked(k);
-                    let d = b - a;
-                    let correction = d * (0.5 - 0.5 * length / d.length().max(f32::EPSILON));
-                    *points.get_unchecked_mut(k) = a + correction;
-                    *points.get_unchecked_mut(k + 1) = b - correction;
-                }
-                k += 2;
-            }
-        }
+        chain::solve_chain_links(points, rest, 5);
     }
 }

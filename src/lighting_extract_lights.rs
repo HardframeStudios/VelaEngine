@@ -3,7 +3,7 @@
 
 use super::SceneLightingExtractor;
 use crate::{lighting::LightingSettings, scene::Scene, simd as light_simd, view::RenderList};
-use glam::{Vec3, Vec4};
+use glam::Vec3;
 use vela_lighting::{STAGE_CLUSTERED_LIGHTS, cluster};
 
 #[cfg(feature = "local-shadows")]
@@ -35,12 +35,7 @@ impl SceneLightingExtractor {
             return;
         }
         let clip = view.view_projection();
-        let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
-        let raw_planes = [w + x, w - x, w + y, w - y, z, w - z];
-        let planes = raw_planes.map(|p| {
-            let len = p.truncate().length();
-            if len > 1e-6 { p / len } else { p }
-        });
+        let planes = crate::view::normalized_frustum_planes(clip);
         let view_affine = view.view_matrix();
 
         let total_lights = local_col.map_or(0, |c| c.ids.len())

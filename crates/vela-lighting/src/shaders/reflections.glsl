@@ -7,7 +7,7 @@ float ssr_depth(float z) {
 }
 
 vec4 trace_reflection(Surface receiver) {
-    float rough = max(0.08,abs(receiver.glow.w));
+    float rough = abs(receiver.glow.w);
     if (rough >= frame.ssr.z || frame.ssr.x <= 0.0 || frame.ssr.y <= 0.0) { return vec4(0.0); }
     vec3 incident = frame.parallel.w > 0.0 ? -frame.parallel.xyz : normalize(receiver.p-frame.eye.xyz);
     vec3 ray = reflect(incident,receiver.n);
@@ -75,6 +75,7 @@ vec4 trace_reflection(Surface receiver) {
     return vec4(0.0);
 }
 
+#ifdef ENTRY_vis_resolve_fs
 // Share one physical lighting kernel between both evaluations. This keeps
 // the bulky shadow and clustered light loops out of the ray march.
 Lighting shade_reflection(Surface receiver) {
@@ -94,3 +95,5 @@ Lighting shade_reflection(Surface receiver) {
     }
     return result;
 }
+
+#endif

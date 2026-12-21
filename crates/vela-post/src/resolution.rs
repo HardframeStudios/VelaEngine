@@ -57,6 +57,14 @@ pub struct ResolutionController {
     pub frames_at_min_scale: u64,
     /// Number of times the controller actually changed `scale`.
     pub resize_count: u64,
+    /// Accumulated measured GPU frame milliseconds spent pinned at `config.min_scale`.
+    pub ms_at_min_scale: f64,
+    /// Total update ticks recorded since the last [`Self::reset`] or [`Self::reset_stats`].
+    pub total_frames: u64,
+    /// Rolling 16-frame history of applied render scales for settling visibility.
+    pub scale_history: [f32; 16],
+    pub scale_history_len: usize,
+    pub scale_history_pos: usize,
 }
 
 impl Default for ResolutionController {
@@ -72,6 +80,11 @@ impl Default for ResolutionController {
             max_scale_observed: 1.,
             frames_at_min_scale: 0,
             resize_count: 0,
+            ms_at_min_scale: 0.,
+            total_frames: 0,
+            scale_history: [1.; 16],
+            scale_history_len: 0,
+            scale_history_pos: 0,
         }
     }
 }
@@ -81,9 +94,56 @@ impl ResolutionController {
         *self = Self::default();
     }
 
+    /// Clear warmup telemetry counters and rolling scale extremes without altering
+    /// the current render `scale`, sample window, or display configuration.
+    pub fn reset_stats(&mut self) {
+        self.min_scale_observed = self.scale;
+        self.max_scale_observed = self.scale;
+        self.frames_at_min_scale = 0;
+        self.resize_count = 0;
+        self.ms_at_min_scale = 0.;
+        self.total_frames = 0;
+        self.scale_history = [self.scale; 16];
+        self.scale_history_len = 0;
+        self.scale_history_pos = 0;
+    }
+
+    /// `(min_scale, max_scale)` across the rolling window of up to 16 recent frames.
+    pub fn rolling_scale_range(&self) -> (f32, f32) {
+        if self.scale_history_len == 0 {
+            return (self.scale, self.scale);
+        }
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &s in &self.scale_history[..self.scale_history_len] {
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        (lo, hi)
+    }
+
+    #[inline]
+    pub fn record_scale_sample(&mut self, min_bound: f32, ms: Option<f32>) {
+        self.total_frames += 1;
+        self.min_scale_observed = self.min_scale_observed.min(self.scale);
+        self.max_scale_observed = self.max_scale_observed.max(self.scale);
+        self.scale_history[self.scale_history_pos] = self.scale;
+        self.scale_history_pos = (self.scale_history_pos + 1) & 15;
+        if self.scale_history_len < self.scale_history.len() {
+            self.scale_history_len += 1;
+        }
+        if (self.scale - min_bound).abs() <= 1e-4 {
+            self.frames_at_min_scale += 1;
+            if let Some(m) = ms.filter(|v| v.is_finite() && *v > 0.) {
+                self.ms_at_min_scale += f64::from(m);
+            }
+        }
+    }
+
     /// Supply each fresh GPU duration once. Missing samples hold the current scale.
     /// A changed budget or display starts a fresh window at the upper bound.
     pub fn update(&mut self, display: [u32; 2], config: DynamicResolution, ms: Option<f32>) -> f32 {
+        let min_bound = config.clamp(0.5);
         let same = self
             .view
             .is_some_and(|(d, c)| d == display && c.same_config(config));
@@ -93,32 +153,33 @@ impl ResolutionController {
             self.scale = config.clamp(1.);
             self.min_scale_observed = self.scale;
             self.max_scale_observed = self.scale;
+            self.record_scale_sample(min_bound, ms);
             return self.scale;
         }
-        let min_bound = config.clamp(0.5);
-        if (self.scale - min_bound).abs() <= 1e-4 {
-            self.frames_at_min_scale += 1;
-        }
-        let Some(ms) = ms.filter(|ms| ms.is_finite() && *ms > 0.) else {
+        let valid_ms = ms.filter(|ms| ms.is_finite() && *ms > 0.);
+        let Some(ms_val) = valid_ms else {
+            self.record_scale_sample(min_bound, None);
             return self.scale;
         };
         let budget = config.target_ms;
         if !budget.is_finite() || budget <= 0. {
+            self.record_scale_sample(min_bound, Some(ms_val));
             return self.scale;
         }
-        self.samples[self.count] = ms;
+        self.samples[self.count] = ms_val;
         self.count += 1;
-        self.overload = if ms > 1.5 * budget {
+        self.overload = if ms_val > 1.5 * budget {
             self.overload + 1
         } else {
             0
         };
         // React to sustained severe overruns without waiting for the entire window.
         let cost = if self.overload >= 4 {
-            ms
+            ms_val
         } else if self.count == self.samples.len() {
             trimmed_ms(&self.samples)
         } else {
+            self.record_scale_sample(min_bound, Some(ms_val));
             return self.scale;
         };
         self.count = 0;
@@ -141,10 +202,9 @@ impl ResolutionController {
             if next_scale != self.scale {
                 self.scale = next_scale;
                 self.resize_count += 1;
-                self.min_scale_observed = self.min_scale_observed.min(self.scale);
-                self.max_scale_observed = self.max_scale_observed.max(self.scale);
             }
         }
+        self.record_scale_sample(min_bound, Some(ms_val));
         self.scale
     }
 }

@@ -128,6 +128,14 @@ impl AudioScene {
         self.extract(scene, |_, _, _| 1.)
     }
 
+    /// Increment [`Self::obstruction_epoch`] to invalidate cached occlusion entries
+    /// (e.g. when a door opens or closes) and return the new epoch.
+    #[cfg(feature = "audio-occlusion")]
+    pub fn bump_obstruction_epoch(&mut self) -> u64 {
+        self.obstruction_epoch = self.obstruction_epoch.wrapping_add(1);
+        self.obstruction_epoch
+    }
+
     #[cfg(feature = "audio-occlusion")]
     pub fn sync_occluded(
         &mut self,
@@ -138,67 +146,84 @@ impl AudioScene {
         let epoch = self.obstruction_epoch;
         let eps_sq = cfg.position_epsilon.max(0.) * cfg.position_epsilon.max(0.);
         let mut stats = OcclusionStats::default();
-        let res = self.extract_with_binding(scene, |binding, object, origin, position| {
-            let Some(obstruction) = scene.get::<Occlusion>(object) else {
-                binding.cached_occlusion = None;
-                return 1.;
-            };
-            if cfg.enabled
-                && let Some((c_orig, c_pos, c_epoch, c_gain)) = binding.cached_occlusion
-                && c_epoch == epoch
-                && origin.distance_squared(c_orig) <= eps_sq
-                && position.distance_squared(c_pos) <= eps_sq
-            {
-                stats.cache_hits += 1;
-                return c_gain;
-            }
-            let delta = position - origin;
-            let radius = obstruction.radius;
-            let need_rays = if radius.is_finite() && radius > 0. && delta.try_normalize().is_some()
-            {
-                5
-            } else {
-                1
-            };
-            if stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
-                stats.deferred += 1;
-                return binding.cached_occlusion.map_or(1., |c| c.3);
-            }
-            let blocked = |ray: Vec3| {
-                let length = ray.length();
-                length > 0.
-                    && world
-                        .raycast(origin, ray, length.next_down(), obstruction.filter)
-                        .is_some()
-            };
-            let mut hits = u32::from(blocked(delta));
-            let mut rays = 1;
-            if radius.is_finite()
-                && radius > 0.
-                && let Some(axis) = delta.try_normalize()
-            {
-                let (u, v) = axis.any_orthonormal_pair();
-                for offset in [u, -u, v, -v] {
-                    hits += u32::from(blocked(delta + offset * radius));
+        let mut evaluated = 0usize;
+        let start = self.occlusion_cursor;
+        let res =
+            self.extract_with_binding_offset(scene, start, |binding, object, origin, emitter| {
+                let position = emitter.position;
+                let Some(obstruction) = scene.get::<Occlusion>(object) else {
+                    binding.cached_occlusion = None;
+                    return 1.;
+                };
+                let delta = position - origin;
+                // Under opt-in caching, skip occlusion rays for effectively silent distant emitters.
+                if cfg.enabled && emitter.rolloff > 0. && emitter.reference_distance > 0. {
+                    let dist = delta.length();
+                    let denom = emitter.reference_distance
+                        + emitter.rolloff * (dist - emitter.reference_distance).max(0.);
+                    if emitter.reference_distance / denom.max(1e-6) < 1e-4 {
+                        stats.cache_hits += 1;
+                        return binding.cached_occlusion.map_or(1., |c| c.3);
+                    }
                 }
-                rays = 5;
-            }
-            stats.rays_cast += rays as usize;
-            let gain = if hits == 0 {
-                1.
-            } else {
-                let t = obstruction.transmission.clamp(0., 1.);
-                // Equal-area samples represent independent patches of the source.
-                // Average power, not amplitude, for partially visible emitters.
-                if hits == rays {
-                    t
+                if cfg.enabled
+                    && let Some((c_orig, c_pos, c_epoch, c_gain)) = binding.cached_occlusion
+                    && c_epoch == epoch
+                    && origin.distance_squared(c_orig) <= eps_sq
+                    && position.distance_squared(c_pos) <= eps_sq
+                {
+                    stats.cache_hits += 1;
+                    return c_gain;
+                }
+                let radius = obstruction.radius;
+                let need_rays =
+                    if radius.is_finite() && radius > 0. && delta.try_normalize().is_some() {
+                        5
+                    } else {
+                        1
+                    };
+                if stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
+                    stats.deferred += 1;
+                    return binding.cached_occlusion.map_or(1., |c| c.3);
+                }
+                evaluated += 1;
+                let blocked = |ray: Vec3| {
+                    let length = ray.length();
+                    length > 0.
+                        && world.raycast_any(origin, ray, length.next_down(), obstruction.filter)
+                };
+                let mut hits = u32::from(blocked(delta));
+                let mut rays = 1;
+                if radius.is_finite()
+                    && radius > 0.
+                    && let Some(axis) = delta.try_normalize()
+                {
+                    let (u, v) = axis.any_orthonormal_pair();
+                    for offset in [u, -u, v, -v] {
+                        hits += u32::from(blocked(delta + offset * radius));
+                    }
+                    rays = 5;
+                }
+                stats.rays_cast += rays as usize;
+                let gain = if hits == 0 {
+                    1.
                 } else {
-                    (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
-                }
-            };
-            binding.cached_occlusion = Some((origin, position, epoch, gain));
-            gain
-        });
+                    let t = obstruction.transmission.clamp(0., 1.);
+                    // Equal-area samples represent independent patches of the source.
+                    // Average power, not amplitude, for partially visible emitters.
+                    if hits == rays {
+                        t
+                    } else {
+                        (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
+                    }
+                };
+                binding.cached_occlusion = Some((origin, position, epoch, gain));
+                gain
+            });
+        let source_count = scene.iter::<AudioSource>().count();
+        if source_count > 0 && (stats.deferred > 0 || evaluated > 0) {
+            self.occlusion_cursor = (start + evaluated.max(1)) % source_count;
+        }
         self.occlusion_stats = stats;
         res
     }
@@ -220,12 +245,33 @@ impl AudioScene {
         scene: &Scene,
         mut transmission: impl FnMut(&mut Binding, Object, Vec3, Vec3) -> f32,
     ) -> Result<(), AudioError> {
+        self.extract_with_binding_offset(scene, 0, |binding, object, origin, emitter| {
+            transmission(binding, object, origin, emitter.position)
+        })
+    }
+
+    pub fn extract_with_binding_offset(
+        &mut self,
+        scene: &Scene,
+        start_offset: usize,
+        mut transmission: impl FnMut(&mut Binding, Object, Vec3, &crate::audio::spatial::Emitter) -> f32,
+    ) -> Result<(), AudioError> {
         self.control.collect();
         let listener = Self::listener_pose(scene);
         for binding in &mut self.bindings {
             binding.desired = None;
         }
-        for (object, source) in scene.iter::<AudioSource>() {
+        let total_sources = scene.iter::<AudioSource>().count();
+        let start = if total_sources > 0 {
+            start_offset % total_sources
+        } else {
+            0
+        };
+        let rotated = scene
+            .iter::<AudioSource>()
+            .skip(start)
+            .chain(scene.iter::<AudioSource>().take(start));
+        for (object, source) in rotated {
             let h = source.handle;
             if !self.control.contains(h) {
                 continue;
@@ -240,7 +286,7 @@ impl AudioScene {
             let mut emitter = source.emitter;
             if let Some(world) = scene.world_matrix(object) {
                 emitter.position = world.transform_point3(emitter.position);
-                let gain = transmission(binding, object, listener.position, emitter.position);
+                let gain = transmission(binding, object, listener.position, &emitter);
                 binding.desired = Some((emitter, gain));
             } else {
                 binding.desired = binding.sent.or(Some((emitter, 0.)));

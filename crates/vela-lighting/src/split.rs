@@ -47,6 +47,11 @@ pub struct HdrConfig {
     /// SSR, defocus/bokeh effects, and post-processing.
     #[cfg(feature = "mip-blur")]
     pub hdr_blur_mips: bool,
+    /// When `true`, defer HDR blur-mip generation until after custom `effects` passes
+    /// (unless `mip_blur` distance fog or active optics requires opaque mips beforehand),
+    /// so custom linear-HDR effects appear in `ScreenViews::hdr_pyramid_view`.
+    #[cfg(feature = "mip-blur")]
+    pub hdr_blur_mips_after_effects: bool,
     /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
     /// for an external post-processing chain. Overrides `edge_aa`.
     pub linear_output: bool,
@@ -62,6 +67,8 @@ impl Default for HdrConfig {
             mip_blur: None,
             #[cfg(feature = "mip-blur")]
             hdr_blur_mips: false,
+            #[cfg(feature = "mip-blur")]
+            hdr_blur_mips_after_effects: false,
             linear_output: false,
         }
     }

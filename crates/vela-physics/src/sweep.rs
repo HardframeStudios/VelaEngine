@@ -167,6 +167,44 @@ impl SpatialWorld {
     }
 
     /// Visit all blocking contacts, including simultaneous supports.
+    /// Sweep a capsule against a pre-filtered slice of colliders without re-traversing the BVH.
+    pub fn sweep_capsule_slice(
+        colliders: &[crate::Collider],
+        body: Capsule,
+        delta: Vec3,
+    ) -> Option<(u32, SweepHit)> {
+        if !body.valid() || !delta.is_finite() {
+            return None;
+        }
+        let mut bounds = body.bounds();
+        bounds.half += Vec3::splat(body.sweep_tolerance());
+        let [lo, hi] = bounds.swept_limits(delta);
+        let mut best = None;
+        for c in colliders {
+            let cb = c.shape.bounds();
+            let cmin = cb.center - cb.half;
+            let cmax = cb.center + cb.half;
+            if cmax.x < lo.x
+                || cmin.x > hi.x
+                || cmax.y < lo.y
+                || cmin.y > hi.y
+                || cmax.z < lo.z
+                || cmin.z > hi.z
+            {
+                continue;
+            }
+            if let Some(hit) = body.sweep(c.shape, delta)
+                && best.is_none_or(|(old_id, old): (u32, SweepHit)| {
+                    (hit.fraction, -hit.contact.depth, c.id)
+                        < (old.fraction, -old.contact.depth, old_id)
+                })
+            {
+                best = Some((c.id, hit));
+            }
+        }
+        best
+    }
+
     pub fn sweep_capsule_hits(
         &self,
         body: Capsule,

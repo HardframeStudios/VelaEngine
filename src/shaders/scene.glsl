@@ -138,7 +138,7 @@ void main() {
 #endif
     float metal = max(v_base.w, 0.0);
     // The sign carries the contact-shadow flag of the instance table.
-    float rough = abs(v_glow.w);
+    float rough = clamp(abs(v_glow.w), 0.08, 1.0);
     vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
     vec3 front = normalize(v_n);
 #ifdef VELA_PBR

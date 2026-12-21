@@ -41,6 +41,137 @@ pub fn hash_cell(x: i32, y: i32, z: i32, mask: usize) -> usize {
     (h as usize) & mask
 }
 
+/// Vectorized coordinate flooring + Teschner cell hashing for `Vec3A` positions.
+#[inline]
+pub fn hash_positions_a(
+    positions: &[Vec3A],
+    inv_cell: f32,
+    mask: usize,
+    out_cx: &mut [i32],
+    out_cy: &mut [i32],
+    out_cz: &mut [i32],
+    out_bucket: &mut [u32],
+) {
+    let n = positions.len();
+    debug_assert!(
+        out_cx.len() >= n && out_cy.len() >= n && out_cz.len() >= n && out_bucket.len() >= n
+    );
+    let mut i = 0usize;
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` keeps all loads/stores in bounds,
+        // and `Vec3A` is 16-byte aligned with 4 `f32` lanes.
+        unsafe {
+            let vinv = vdupq_n_f32(inv_cell);
+            let vp1 = vdupq_n_u32(73_856_093);
+            let vp2 = vdupq_n_u32(19_349_663);
+            let vp3 = vdupq_n_u32(83_492_791);
+            let vmask = vdupq_n_u32(mask as u32);
+            let p_ptr = positions.as_ptr();
+            let cx_ptr = out_cx.as_mut_ptr();
+            let cy_ptr = out_cy.as_mut_ptr();
+            let cz_ptr = out_cz.as_mut_ptr();
+            let b_ptr = out_bucket.as_mut_ptr();
+            while i + 4 <= n {
+                let p0 = vld1q_f32(p_ptr.add(i).cast());
+                let p1 = vld1q_f32(p_ptr.add(i + 1).cast());
+                let p2 = vld1q_f32(p_ptr.add(i + 2).cast());
+                let p3 = vld1q_f32(p_ptr.add(i + 3).cast());
+                let c0 = vcvtq_s32_f32(vrndmq_f32(vmulq_f32(p0, vinv)));
+                let c1 = vcvtq_s32_f32(vrndmq_f32(vmulq_f32(p1, vinv)));
+                let c2 = vcvtq_s32_f32(vrndmq_f32(vmulq_f32(p2, vinv)));
+                let c3 = vcvtq_s32_f32(vrndmq_f32(vmulq_f32(p3, vinv)));
+                let t0 = vzip1q_s32(c0, c2);
+                let t1 = vzip2q_s32(c0, c2);
+                let t2 = vzip1q_s32(c1, c3);
+                let t3 = vzip2q_s32(c1, c3);
+                let xs = vzip1q_s32(t0, t2);
+                let ys = vzip2q_s32(t0, t2);
+                let zs = vzip1q_s32(t1, t3);
+                vst1q_s32(cx_ptr.add(i), xs);
+                vst1q_s32(cy_ptr.add(i), ys);
+                vst1q_s32(cz_ptr.add(i), zs);
+                let h = vandq_u32(
+                    veorq_u32(
+                        veorq_u32(
+                            vmulq_u32(vreinterpretq_u32_s32(xs), vp1),
+                            vmulq_u32(vreinterpretq_u32_s32(ys), vp2),
+                        ),
+                        vmulq_u32(vreinterpretq_u32_s32(zs), vp3),
+                    ),
+                    vmask,
+                );
+                vst1q_u32(b_ptr.add(i), h);
+                i += 4;
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE4.1 is enabled via cfg; `i + 4 <= n` keeps all loads/stores in bounds.
+        unsafe {
+            let vinv = _mm_set1_ps(inv_cell);
+            let vp1 = _mm_set1_epi32(73_856_093_u32 as i32);
+            let vp2 = _mm_set1_epi32(19_349_663_u32 as i32);
+            let vp3 = _mm_set1_epi32(83_492_791_u32 as i32);
+            let vmask = _mm_set1_epi32(mask as u32 as i32);
+            let p_ptr = positions.as_ptr();
+            let cx_ptr = out_cx.as_mut_ptr();
+            let cy_ptr = out_cy.as_mut_ptr();
+            let cz_ptr = out_cz.as_mut_ptr();
+            let b_ptr = out_bucket.as_mut_ptr();
+            while i + 4 <= n {
+                let p0 = _mm_loadu_ps(p_ptr.add(i).cast());
+                let p1 = _mm_loadu_ps(p_ptr.add(i + 1).cast());
+                let p2 = _mm_loadu_ps(p_ptr.add(i + 2).cast());
+                let p3 = _mm_loadu_ps(p_ptr.add(i + 3).cast());
+                let c0 = _mm_cvtps_epi32(_mm_floor_ps(_mm_mul_ps(p0, vinv)));
+                let c1 = _mm_cvtps_epi32(_mm_floor_ps(_mm_mul_ps(p1, vinv)));
+                let c2 = _mm_cvtps_epi32(_mm_floor_ps(_mm_mul_ps(p2, vinv)));
+                let c3 = _mm_cvtps_epi32(_mm_floor_ps(_mm_mul_ps(p3, vinv)));
+                let t0 = _mm_unpacklo_epi32(c0, c2);
+                let t1 = _mm_unpackhi_epi32(c0, c2);
+                let t2 = _mm_unpacklo_epi32(c1, c3);
+                let t3 = _mm_unpackhi_epi32(c1, c3);
+                let xs = _mm_unpacklo_epi32(t0, t2);
+                let ys = _mm_unpackhi_epi32(t0, t2);
+                let zs = _mm_unpacklo_epi32(t1, t3);
+                _mm_storeu_si128(cx_ptr.add(i).cast(), xs);
+                _mm_storeu_si128(cy_ptr.add(i).cast(), ys);
+                _mm_storeu_si128(cz_ptr.add(i).cast(), zs);
+                let h = _mm_and_si128(
+                    _mm_xor_si128(
+                        _mm_xor_si128(_mm_mullo_epi32(xs, vp1), _mm_mullo_epi32(ys, vp2)),
+                        _mm_mullo_epi32(zs, vp3),
+                    ),
+                    vmask,
+                );
+                _mm_storeu_si128(b_ptr.add(i).cast(), h);
+                i += 4;
+            }
+        }
+    }
+
+    while i < n {
+        // SAFETY: `i < n` and all output slices have length >= `n`.
+        unsafe {
+            let p = *positions.get_unchecked(i);
+            let cx = (p.x * inv_cell).floor() as i32;
+            let cy = (p.y * inv_cell).floor() as i32;
+            let cz = (p.z * inv_cell).floor() as i32;
+            *out_cx.get_unchecked_mut(i) = cx;
+            *out_cy.get_unchecked_mut(i) = cy;
+            *out_cz.get_unchecked_mut(i) = cz;
+            *out_bucket.get_unchecked_mut(i) = hash_cell(cx, cy, cz, mask) as u32;
+        }
+        i += 1;
+    }
+}
+
 /// Reusable unbounded 3D CSR spatial hash for zero-allocation proximity queries.
 #[derive(Debug, Default)]
 pub struct SpatialHash3D {
@@ -225,19 +356,22 @@ impl SpatialHash3D {
         if !self.prepare_table(n, cell_size) {
             return;
         }
-        let inv = self.inv_cell_size;
-        let mask = self.mask;
-        for (i, &p) in positions.iter().enumerate() {
-            let cx = (p.x * inv).floor() as i32;
-            let cy = (p.y * inv).floor() as i32;
-            let cz = (p.z * inv).floor() as i32;
-            let h = hash_cell(cx, cy, cz, mask);
+        hash_positions_a(
+            positions,
+            self.inv_cell_size,
+            self.mask,
+            &mut self.in_cx,
+            &mut self.in_cy,
+            &mut self.in_cz,
+            &mut self.in_bucket,
+        );
+        for i in 0..n {
             // SAFETY: `i < n` and `h <= mask < counts.len()`.
             unsafe {
-                *self.in_cx.get_unchecked_mut(i) = cx;
-                *self.in_cy.get_unchecked_mut(i) = cy;
-                *self.in_cz.get_unchecked_mut(i) = cz;
-                *self.in_bucket.get_unchecked_mut(i) = h as u32;
+                let cx = *self.in_cx.get_unchecked(i);
+                let cy = *self.in_cy.get_unchecked(i);
+                let cz = *self.in_cz.get_unchecked(i);
+                let h = *self.in_bucket.get_unchecked(i) as usize;
                 let st = self.state.get_unchecked_mut(h);
                 if *st == BUCKET_EMPTY {
                     *st = BUCKET_PURE;
@@ -269,6 +403,9 @@ impl SpatialHash3D {
 
     /// Visit every unordered pair `(i, j)` with `|positions[i] - positions[j]| < radius`
     /// strictly once. Passes `(i, j, positions[i] - positions[j], dist_sq)`.
+    ///
+    /// Note: pair order follows hash buckets, not particle indices (`i < j` is not guaranteed);
+    /// bonded chain neighbors should be skipped symmetrically via `i.abs_diff(j) == 1`.
     pub fn for_each_pair(
         &mut self,
         positions: &[Vec3],
@@ -298,6 +435,56 @@ impl SpatialHash3D {
         self.visit_built_pairs(radius * radius, |i, j, d, d2| {
             visit(i, j, Vec3A::from_array(d), d2);
         })
+    }
+
+    /// In-place Gauss-Seidel pair projection over an already-built CSR hash.
+    ///
+    /// Mirrors [`crate::SphereGrid::project`] for unbounded 3D coordinates without a dense grid:
+    /// uses SIMD [`Self::visit_built_pairs`] as broadphase candidate filtering (using `query_radius`,
+    /// e.g. `diameter * 1.15` or `diameter`), re-evaluates live `delta = points[i] - points[j]`,
+    /// and when `delta.length_squared() < diameter * diameter` applies
+    /// `points[i] += push; points[j] -= push;` from `correction(i, j, delta, d2)`.
+    ///
+    /// Because pairs arrive in hash-bucket order (`i < j` is not guaranteed), `correction` must
+    /// skip bonded chain neighbors symmetrically (e.g. `i.abs_diff(j) == 1 && chain_of[i] == chain_of[j]`).
+    pub fn project_built(
+        &self,
+        points: &mut [Vec3A],
+        diameter: f32,
+        query_radius: f32,
+        mut correction: impl FnMut(usize, usize, Vec3A, f32) -> Vec3A,
+    ) -> usize {
+        if diameter <= 0.
+            || !diameter.is_finite()
+            || query_radius <= 0.
+            || !query_radius.is_finite()
+        {
+            return 0;
+        }
+        let d2_limit = diameter * diameter;
+        let query_r2 = query_radius.max(diameter).powi(2);
+        let len = points.len();
+        let ptr = points.as_mut_ptr();
+        let mut active = 0usize;
+        self.visit_built_pairs(query_r2, |i, j, _, _| {
+            if i == j || i >= len || j >= len {
+                return;
+            }
+            // SAFETY: `i != j` and both indices are strictly `< points.len()`.
+            unsafe {
+                let pi = *ptr.add(i);
+                let pj = *ptr.add(j);
+                let delta = pi - pj;
+                let d2 = delta.length_squared();
+                if d2 < d2_limit {
+                    let push = correction(i, j, delta, d2);
+                    *ptr.add(i) = pi + push;
+                    *ptr.add(j) = pj - push;
+                    active += 1;
+                }
+            }
+        });
+        active
     }
 
     /// Query all built particles within `radius` of `point`.
@@ -350,6 +537,11 @@ impl SpatialHash3D {
     }
 
     /// Core 14-cell half-neighborhood visitor over an already-built CSR hash.
+    ///
+    /// Pairs `(i, j)` are emitted in hash-sorted bucket order rather than particle
+    /// index order (`i < j` is not guaranteed). Chains or springs must skip bonded
+    /// neighbors symmetrically (e.g. `i.abs_diff(j) == 1 && chain_of[i] == chain_of[j]`),
+    /// unlike [`crate::SphereGrid::project`] which always visits `j < i`.
     pub fn visit_built_pairs(
         &self,
         r2: f32,

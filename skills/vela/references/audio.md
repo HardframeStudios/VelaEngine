@@ -7,7 +7,7 @@ Features: `audio` (`Clip`,`Mixer`,`Voice`), `audio-voices` (`Playback`,`AudioCon
 - **`AudioControl` has ONLY 4 methods (`play`, `send`, `contains`, `collect`):** live stop/gain/pitch/bus edits go through **`control.send(AudioCommand::...)`**!
 - **File vs in-memory decode:** `Decoder::open(path)` decodes WAV/FLAC/Opus/Vorbis from disk. `Decoder::new` expects `Box<dyn symphonia::core::io::MediaSource>` (`symphonia` is NOT re-exported) → for embedded/in-memory bytes, bake `.vaud` and load **`Clip::from_archive(&bytes)?`** (`audio-asset`).
 - **Keep `cpal::Stream` alive on owner thread** (dropping stops playback); `Output::play` callback is `FnMut(&mut [Frame]) + Send + 'static` (no locks/alloc/I/O).
-- **Slots & queues:** `AudioError::{InvalidClip, InvalidPlayback, NoSlots, QueueFull, Disconnected}` (`play` rejects NaN or `<= 0` gain/pitch before reserving a slot). Renderer must keep running to reclaim finished slots (`collect()`). On `QueueFull`, retry next frame. `renderer.voice(handle)` is `None` until `render` processes `Play`.
+- **Slots & queues:** `AudioError::{InvalidClip, InvalidPlayback, NoSlots, QueueFull, Disconnected}` (`play` rejects non-finite gain or non-finite/`<= 0` pitch before reserving a slot; `gain == 0` is valid for silent/faded-in voices). Renderer must keep running to reclaim finished slots (`collect()`). On `QueueFull`, retry next frame. `renderer.voice(handle)` is `None` until `render` processes `Play`.
 
 ## Structs & Live Spatial Recipe
 
@@ -18,7 +18,7 @@ use vela::{audio::{decode::Decoder, output::Output}, prelude::*};
 
 let out = Output::system()?;
 let rate = out.config.sample_rate();
-let clip = Decoder::open("shot.wav")?.clip()?.resampled(rate)?; // or Clip::from_archive(&vaud_bytes)?
+let clip = Decoder::open("shot.wav")?.clip()?.resampled(rate)?; // `.resampled(rate)` & `Clip::from_archive(&vaud_bytes)` require `audio-asset`
 let (control, mut renderer) = AudioRenderer::channel(rate, vec![clip], 32, 16, 128);
 let _stream = out.play(move |blk| renderer.render(blk), |e| eprintln!("audio: {e}"))?;
 
@@ -31,5 +31,5 @@ audio.sync(&scene)?; // or audio.sync_occluded(&scene, &space)?
 ```
 - **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`).
 - **DSP:** `Reverb::new(rate, ReverbSettings::default())` → `rv.process(&mut blk)` (`rv.reset()` on teleport); `Bank::measured(rate, mixer.bus.sinc)` → `Binaural::new(bank)`; `Room::new(w, h, dx, c)` (`dt = 0.7 * dx / c`, `prepare()` after `walls` edits).
-- **Voice stealing (`audio-voices`):** `VoiceBudget::tie_breaker` selects `TieBreaker::SlotIndex` (default) or `TieBreaker::NewestOnset` (evicts oldest/newest equal-priority voices deterministically via `Voice::onset`).
-- **Cached occlusion (`audio-scene,audio-occlusion`):** `AudioScene::occlusion_cache: Option<OcclusionCacheConfig>` caches ray results across frames, invalidates on listener/source movement or `audio.bump_obstruction_epoch()`, caps per-frame ray budget (`ray_budget`), and exposes hit/miss telemetry via `audio.occlusion_stats: OcclusionStats`.
+- **Voice stealing (`audio-voices`):** `VoiceBudget::tie_breaker` (in `prelude::TieBreaker`) selects `TieBreaker::SlotIndex` (default) or `TieBreaker::NewestOnset` (evicts the **oldest** equal-priority voice so newer onsets survive, via `Voice::onset`).
+- **Cached occlusion (`audio-scene,audio-occlusion`):** `AudioScene::occlusion_cache: OcclusionCacheConfig` (in `prelude`; disabled by default with `enabled: false`, NOT `Option`) caches occlusion rays across frames, rotates emitters round-robin (`occlusion_cursor`) so bounded `ray_budget` never starves later sources, uses `SpatialWorld::raycast_any` early-exit, skips distant silent emitters when cached, invalidates on movement or `audio.bump_obstruction_epoch()`, and reports `audio.occlusion_stats: OcclusionStats` (`cache_hits`, `rays_cast`, `deferred`).

@@ -8,7 +8,7 @@ layout(location = 6) flat out uint v_map;
 layout(location = 7) out vec2 v_uv;
 #endif
 
-#if defined(ENTRY_fragment) || defined(ENTRY_prepass_fs)
+#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs) || defined(ENTRY_prepass_fs)
 struct Factors {
     vec4 color;
     vec3 orm;

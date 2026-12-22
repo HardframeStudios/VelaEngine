@@ -8,6 +8,22 @@ pub struct SweepContact {
     pub position: Vec3,
     pub normal: Vec3,
     pub velocity: Vec3,
+    /// Optional collider/material identifier (`0` when unspecified or 2D heightfield contact).
+    pub collider_id: u32,
+}
+impl SweepContact {
+    pub const fn new(position: Vec3, normal: Vec3, velocity: Vec3) -> Self {
+        Self {
+            position,
+            normal,
+            velocity,
+            collider_id: 0,
+        }
+    }
+    pub const fn with_collider(mut self, collider_id: u32) -> Self {
+        self.collider_id = collider_id;
+        self
+    }
 }
 
 /// Applications can supply moving colliders and vector fields without taking
@@ -32,6 +48,7 @@ pub trait Fields {
             position: Vec3::new(to.x, contact.height, to.z),
             normal: contact.normal,
             velocity: contact.velocity,
+            collider_id: 0,
         })
     }
 }
@@ -107,6 +124,8 @@ pub struct Event {
     pub particle: Particle,
     /// Impact surface normal (`Vec3::ZERO` for [`Trigger::Death`]).
     pub normal: Vec3,
+    /// Hit collider/material tag propagated from [`SweepContact::collider_id`] (`0` for death/heightfield).
+    pub collider_id: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -264,13 +283,14 @@ impl Aetherloom {
                     .extend(e.pool.live.iter().map(|p| p.position));
             }
             e.pool.integrate(dt, e.acceleration, e.drag);
-            let mut send = |trigger, particle, normal| {
+            let mut send = |trigger, particle, normal, collider_id| {
                 if self.events.len() < self.events.capacity() {
                     self.events.push(Event {
                         emitter,
                         trigger,
                         particle,
                         normal,
+                        collider_id,
                     });
                 } else {
                     self.lost_events += 1;
@@ -293,7 +313,7 @@ impl Aetherloom {
                     p.position = contact.position;
                     let speed = (p.velocity - contact.velocity).dot(contact.normal);
                     if speed < 0. {
-                        send(Trigger::Impact, *p, contact.normal);
+                        send(Trigger::Impact, *p, contact.normal, contact.collider_id);
                         match e.collision {
                             Collision::Kill => p.age = p.lifetime,
                             Collision::Bounce(b) => {
@@ -304,7 +324,7 @@ impl Aetherloom {
                     }
                 }
                 if p.age >= p.lifetime {
-                    send(Trigger::Death, *p, Vec3::ZERO);
+                    send(Trigger::Death, *p, Vec3::ZERO, 0);
                     false
                 } else {
                     true

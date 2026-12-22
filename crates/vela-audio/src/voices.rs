@@ -1,6 +1,6 @@
 //! Bounded resident playback. Prepare the clip bank and both SPSC queues on
 //! the game thread. Only small value commands cross the callback boundary.
-use crate::{Bus, Clip, Frame, MixParams, Mixer, Voice};
+use crate::{Bus, Clip, Frame, MixParams, Mixer, SendGain, Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     cmp::Reverse,
@@ -126,7 +126,7 @@ impl Voice {
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {
-        let period = self.clip.frames.len() as f64 * f64::from(rate);
+        let period = self.clip.frame_count() as f64 * f64::from(rate);
         if period == 0. || frames == 0 {
             return;
         }
@@ -225,6 +225,7 @@ pub struct Playback {
     pub gain: f32,
     pub pitch: f32,
     pub looping: bool,
+    pub send: SendGain,
     #[cfg(feature = "spatial")]
     pub emitter: Option<crate::spatial::Emitter>,
 }
@@ -236,6 +237,7 @@ impl Default for Playback {
             gain: 1.,
             pitch: 1.,
             looping: false,
+            send: SendGain::default(),
             #[cfg(feature = "spatial")]
             emitter: None,
         }
@@ -247,15 +249,21 @@ pub enum AudioCommand {
     /// Issued by `AudioControl::play` after reserving a free slot.
     Play(AudioHandle, usize, Playback),
     Stop(AudioHandle),
+    /// Smoothly fade out a voice over `seconds` before stopping it (click-free).
+    StopFade(AudioHandle, f32),
     Gain(AudioHandle, f32),
     Pitch(AudioHandle, f32),
     Priority(AudioHandle, u8),
     Route(AudioHandle, AudioBus),
+    SendGain(AudioHandle, SendGain),
     BusGain(AudioBus, f32),
     #[cfg(feature = "spatial")]
     Listener(crate::spatial::Listener),
     #[cfg(feature = "spatial")]
     Spatial(AudioHandle, crate::spatial::Emitter, f32),
+    /// Toggle HRTF binaural processing on/off at runtime without rebuilding the renderer.
+    #[cfg(feature = "hrtf")]
+    Hrtf(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +291,19 @@ pub struct AudioControl {
     pub generation: u64,
 }
 impl AudioControl {
+    pub fn stop(&mut self, handle: AudioHandle) -> Result<(), AudioError> {
+        self.send(AudioCommand::Stop(handle))
+    }
+    pub fn stop_fade(&mut self, handle: AudioHandle, seconds: f32) -> Result<(), AudioError> {
+        self.send(AudioCommand::StopFade(handle, seconds))
+    }
+    pub fn set_send(&mut self, handle: AudioHandle, send: SendGain) -> Result<(), AudioError> {
+        self.send(AudioCommand::SendGain(handle, send))
+    }
+    #[cfg(feature = "hrtf")]
+    pub fn set_hrtf(&mut self, enabled: bool) -> Result<(), AudioError> {
+        self.send(AudioCommand::Hrtf(enabled))
+    }
     pub fn send(&mut self, command: AudioCommand) -> Result<(), AudioError> {
         if self.commands.is_abandoned() {
             return Err(AudioError::Disconnected);
@@ -413,6 +434,7 @@ impl AudioRenderer {
                 v.priority = settings.priority;
                 v.onset = h.generation;
                 v.route = settings.route;
+                v.send = settings.send;
                 #[cfg(feature = "spatial")]
                 {
                     v.emitter = settings.emitter;
@@ -420,8 +442,21 @@ impl AudioRenderer {
                 }
             }
             Stop(h) => {
+                let fade = (self.mixer.bus.rate as f32
+                    * self.mixer.default_stop_fade_seconds.max(0.0))
+                    as u32;
                 if let Some(v) = self.voice(h) {
-                    v.playing = false;
+                    v.begin_fade_out(fade);
+                }
+            }
+            StopFade(h, seconds) => {
+                let fade = if seconds.is_finite() && seconds > 0.0 {
+                    (self.mixer.bus.rate as f32 * seconds).round() as u32
+                } else {
+                    0
+                };
+                if let Some(v) = self.voice(h) {
+                    v.begin_fade_out(fade);
                 }
             }
             Gain(h, gain) => {
@@ -447,12 +482,49 @@ impl AudioRenderer {
             BusGain(bus, gain) => self.mixer.bus.gains[bus as usize] = gain,
             #[cfg(feature = "spatial")]
             Listener(listener) => self.mixer.bus.listener = listener,
+            SendGain(h, send) => {
+                if let Some(v) = self.voice(h) {
+                    v.send = send;
+                }
+            }
             #[cfg(feature = "spatial")]
             Spatial(h, emitter, transmission) => {
                 if let Some(v) = self.voice(h) {
                     v.emitter = Some(emitter);
                     v.transmission = transmission;
                 }
+            }
+            #[cfg(feature = "hrtf")]
+            Hrtf(enabled) => {
+                self.mixer.bus.hrtf_enabled = enabled;
+            }
+        }
+    }
+
+    /// Pre-attach an HRTF [`crate::hrtf::Bank`] to every voice slot once at setup time so
+    /// [`AudioCommand::Hrtf`] can toggle binaural rendering with zero audio-thread allocations.
+    #[cfg(feature = "hrtf")]
+    pub fn with_hrtf(mut self, bank: std::sync::Arc<crate::hrtf::Bank>) -> Self {
+        for v in &mut self.mixer.voices {
+            v.binaural = Some(crate::hrtf::Binaural::new(bank.clone()));
+        }
+        self
+    }
+
+    /// Drain queued commands and render into separate `dry` and `reverb_send` buses.
+    pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
+        for _ in 0..self.commands.slots() {
+            if let Ok(command) = self.commands.pop() {
+                self.apply(command);
+            }
+        }
+        self.mixer.render_with_sends(dry, reverb_send);
+        for (slot, voice) in self.live.iter_mut().zip(&self.mixer.voices) {
+            if !voice.playing
+                && let Some(h) = *slot
+                && self.finished.push(h).is_ok()
+            {
+                *slot = None;
             }
         }
     }

@@ -572,3 +572,151 @@ fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(all(
+    feature = "efx",
+    feature = "archive-qoa",
+    feature = "hrtf",
+    feature = "voices"
+))]
+#[test]
+fn efx_limiter_biquad_sends_stop_fade_hrtf_toggle_compact_mono_and_qoa_stream()
+-> std::io::Result<()> {
+    use std::io::Cursor;
+    use vela_audio::{
+        AudioCommand, AudioRenderer, Clip, Playback, SendGain,
+        archive::{VaudChannels, VaudEncoding, VaudOptions},
+        efx::{BiquadFilter, BiquadKind, SoftLimiter},
+        hrtf::Bank,
+        qoa::QoaStream,
+        resample::SHARED,
+    };
+
+    // 1. SoftLimiter SIMD vs scalar parity + smooth ceiling
+    let limiter = SoftLimiter::default();
+    let mut frames: Vec<[f32; 2]> = (0..67)
+        .map(|i| {
+            let v = (i as f32 - 33.0) * 0.08;
+            [v, -v * 1.3]
+        })
+        .collect();
+    let mut scalar = frames.clone();
+    limiter.process(&mut frames);
+    for f in &mut scalar {
+        f[0] = limiter.process_sample(f[0]);
+        f[1] = limiter.process_sample(f[1]);
+    }
+    for (a, b) in frames.iter().zip(&scalar) {
+        assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+        assert!(a[0].abs() <= limiter.ceiling + 1e-6 && a[1].abs() <= limiter.ceiling + 1e-6);
+    }
+
+    // 2. BiquadFilter LowPass passes DC and attenuates high frequency, SIMD matches scalar
+    let mut lpf_simd = BiquadFilter::new(
+        BiquadKind::LowPass,
+        48_000,
+        800.0,
+        core::f32::consts::FRAC_1_SQRT_2,
+    );
+    let mut lpf_scal = lpf_simd;
+    let mut hi: Vec<[f32; 2]> = (0..256)
+        .map(|i| {
+            let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+            [s, s]
+        })
+        .collect();
+    let mut hi_scal = hi.clone();
+    lpf_simd.process(&mut hi);
+    for f in &mut hi_scal {
+        *f = lpf_scal.process_frame(*f);
+    }
+    for (a, b) in hi.iter().zip(&hi_scal) {
+        assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+    }
+    let tail_peak = hi[128..].iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+    assert!(
+        tail_peak < 0.05,
+        "800 Hz LPF must attenuate 24 kHz Nyquist, got {tail_peak}"
+    );
+
+    // 3. Bank::try_measured non-panicking validation + runtime AudioCommand::Hrtf(bool)
+    assert!(Bank::try_measured(0, &SHARED).is_none());
+    assert!(Bank::try_measured(1_000_000, &SHARED).is_none());
+    let bank = Bank::try_measured(48_000, &SHARED)
+        .ok_or_else(|| std::io::Error::other("expected valid 48 kHz HRTF bank"))?;
+
+    // 4. Compact mono Clip + VAUD v2 QOA streaming decoder parity + mono-preserving resampled()
+    let mono_src: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.05).sin() * 0.6).collect();
+    let clip_stereo = Clip::mono(48_000, &mono_src);
+    let mut bytes = Vec::new();
+    clip_stereo.write_v2(
+        &mut bytes,
+        VaudOptions {
+            encoding: VaudEncoding::Qoa,
+            channels: VaudChannels::Mono,
+        },
+    )?;
+    let compact = Clip::from_archive_compact(&bytes)?;
+    assert!(compact.is_compact_mono());
+    assert_eq!(compact.channels(), 1);
+    assert_eq!(compact.frame_count(), 2048);
+    assert!(compact.frames.is_empty());
+    let resampled_mono = compact.resampled(24_000)?;
+    assert!(resampled_mono.is_compact_mono());
+    assert_eq!(resampled_mono.frame_count(), 1024);
+
+    let full_dec = Clip::from_archive(&bytes)?;
+    let mut stream = QoaStream::open(Cursor::new(&bytes))?;
+    let mut streamed = vec![[0.0f32; 2]; 2048];
+    let mut got = 0;
+    while got < streamed.len() {
+        let n = stream.read_frames(&mut streamed[got..got.saturating_add(73).min(2048)])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    assert_eq!(got, 2048);
+    assert_eq!(streamed, &*full_dec.frames);
+
+    // 5. SendGain dry/reverb routing + StopFade click-free ramp + runtime Hrtf toggle
+    let tone = Clip::mono_compact(48_000, vec![0.5f32; 4096]);
+    let (mut ctrl, renderer) = AudioRenderer::channel(48_000, [tone], 4, 4, 16);
+    let mut renderer = renderer.with_hrtf(bank);
+    let dry_h = ctrl
+        .play(
+            0,
+            Playback {
+                send: SendGain::new(1.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    let wet_h = ctrl
+        .play(
+            0,
+            Playback {
+                send: SendGain::new(0.25, 0.75),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    let mut dry = [[0.0f32; 2]; 128];
+    let mut wet = [[0.0f32; 2]; 128];
+    renderer.render_with_sends(&mut dry, &mut wet);
+    assert!(dry[10][0] > 0.5 && wet[10][0] > 0.3);
+
+    // StopFade over 2 ms (96 frames at 48 kHz) must ramp smoothly down to 0 and finish
+    ctrl.send(AudioCommand::Hrtf(false))
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    ctrl.stop_fade(dry_h, 0.002)
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    ctrl.stop(wet_h)
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    let mut out = [[0.0f32; 2]; 256];
+    renderer.render(&mut out);
+    assert!(!renderer.mixer.bus.hrtf_enabled);
+    assert!(out[0][0] > out[64][0] && out[255][0].abs() < 1e-6);
+    assert!(renderer.voice(dry_h).is_none());
+    Ok(())
+}

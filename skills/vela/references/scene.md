@@ -6,7 +6,7 @@
 ## Math & Public Structs
 
 ```rust
-Transform { pub position: Vec3, pub rotation: Quat, pub scale: Vec3 } // IDENTITY, from_xyz, look_at(t, up), affine()
+Transform { pub position: Vec3, pub rotation: Quat, pub scale: Vec3 } // IDENTITY, from_xyz, from_position, from_rotation, from_scale, from_position_rotation, look_at(t, up), affine(); Builder: at, at_position, transform
 Camera { pub projection: Projection, pub near: f32, pub far: f32, pub layers: u32, pub lod_pixels: f32 }
 // Default: Perspective { fov: 55. }, near: 0.05, far: 1000., layers: u32::MAX, lod_pixels: 1.
 // Projection::{ Perspective { fov }, Orthographic { height }, OrthographicOffCenter { left, right, top, bottom } }

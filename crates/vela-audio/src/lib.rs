@@ -20,6 +20,8 @@ pub mod archive;
     feature = "wav"
 ))]
 pub mod decode;
+#[cfg(feature = "efx")]
+pub mod efx;
 #[cfg(feature = "hrtf")]
 pub mod hrtf;
 #[cfg(feature = "occlusion")]
@@ -44,23 +46,71 @@ pub mod voices;
 pub use voices::*;
 
 pub type Frame = [f32; 2];
+/// Dry / auxiliary reverb send gains for a voice or submix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendGain {
+    pub dry: f32,
+    pub reverb: f32,
+}
+impl Default for SendGain {
+    fn default() -> Self {
+        Self {
+            dry: 1.,
+            reverb: 0.,
+        }
+    }
+}
+impl SendGain {
+    pub const fn new(dry: f32, reverb: f32) -> Self {
+        Self { dry, reverb }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub rate: u32,
     pub frames: Arc<[Frame]>,
+    /// Optional compact mono storage (`50%` RAM vs stereo `frames`). When `Some`, `frames` is
+    /// empty and [`Voice`] / [`Clip::resampled`] operate directly on `mono`.
+    pub mono: Option<Arc<[f32]>>,
 }
 impl Clip {
     pub fn new(rate: u32, frames: impl Into<Arc<[Frame]>>) -> Self {
         Self {
             rate,
             frames: frames.into(),
+            mono: None,
         }
     }
     pub fn mono(rate: u32, samples: &[f32]) -> Self {
         Self {
             rate,
             frames: samples.iter().map(|&s| [s; 2]).collect(),
+            mono: None,
         }
+    }
+    /// Store mono samples without stereo expansion (`50%` less RAM for spatialized 3D SFX).
+    pub fn mono_compact(rate: u32, samples: impl Into<Arc<[f32]>>) -> Self {
+        Self {
+            rate,
+            frames: Arc::from([]),
+            mono: Some(samples.into()),
+        }
+    }
+    /// Total frame count regardless of compact mono or interleaved stereo storage.
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.mono.as_ref().map_or(self.frames.len(), |m| m.len())
+    }
+    /// True when stored in compact 1-channel mono layout (`50%` RAM).
+    #[inline]
+    pub fn is_compact_mono(&self) -> bool {
+        self.mono.is_some()
+    }
+    /// Stored channel count (`1` for compact mono, `2` for stereo frames).
+    #[inline]
+    pub fn channels(&self) -> u8 {
+        if self.mono.is_some() { 1 } else { 2 }
     }
 }
 
@@ -176,6 +226,11 @@ pub struct Voice {
     pub rendered_cursor: f64,
     pub gain: f32,
     pub pitch: f32,
+    pub send: SendGain,
+    /// Remaining frames in an active click-free stop fade (`0` = no fade active).
+    pub fade_out_left: u32,
+    /// Total frames of the active stop fade.
+    pub fade_out_total: u32,
     pub looping: bool,
     pub playing: bool,
     /// Last target gain and source frames per second (pitch and Doppler).
@@ -205,6 +260,9 @@ impl Voice {
             rendered_cursor: 0.,
             gain: 1.,
             pitch: 1.,
+            send: SendGain::default(),
+            fade_out_left: 0,
+            fade_out_total: 0,
             looping: false,
             playing: true,
             previous: None,
@@ -229,12 +287,26 @@ impl Voice {
     }
     pub fn restart(&mut self) {
         self.seek(0.);
+        self.fade_out_left = 0;
+        self.fade_out_total = 0;
         self.playing = true;
+    }
+
+    /// Begin a smooth linear declick fade-out over `frames` output frames; `0` stops immediately.
+    pub fn begin_fade_out(&mut self, frames: u32) {
+        if frames == 0 {
+            self.fade_out_left = 0;
+            self.fade_out_total = 0;
+            self.playing = false;
+        } else if self.fade_out_left == 0 || frames < self.fade_out_left {
+            self.fade_out_total = frames;
+            self.fade_out_left = frames;
+        }
     }
     /// Jump to a fractional source frame without changing the play/pause state.
     /// Unlike editing `cursor`, even a seek to the same frame clears FIR tails.
     pub fn seek(&mut self, frame: f64) {
-        let len = self.clip.frames.len() as f64;
+        let len = self.clip.frame_count() as f64;
         self.cursor = if !frame.is_finite() || frame <= 0. || len == 0. {
             0.
         } else if self.looping {
@@ -268,7 +340,7 @@ impl Voice {
             return None;
         }
         let rate = f64::from(bus.rate);
-        if self.clip.frames.is_empty() || self.clip.rate == 0 {
+        if self.clip.frame_count() == 0 || self.clip.rate == 0 {
             self.playing = false;
             return None;
         }
@@ -292,7 +364,8 @@ impl Voice {
         // Use speaker panning until the control thread prepares a compatible
         // bank. Do not retarget or reset the filter until all controls pass.
         #[cfg(feature = "hrtf")]
-        let binaural = field.is_some()
+        let binaural = bus.hrtf_enabled
+            && field.is_some()
             && self
                 .binaural
                 .as_ref()
@@ -338,6 +411,39 @@ impl Voice {
     }
     #[inline]
     pub fn mix_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        if self.fade_out_left > 0 {
+            let mut scratch = [[0.0f32; 2]; 256];
+            let mut off = 0usize;
+            while off < output.len() && self.playing {
+                let n = (output.len() - off).min(scratch.len());
+                let sub = &mut scratch[..n];
+                sub.fill([0.0; 2]);
+                self.mix_prepared_raw(sub, bus, params);
+                let inv_total = (self.fade_out_total.max(1) as f32).recip();
+                for (dst, src) in output[off..off + n].iter_mut().zip(sub.iter()) {
+                    let g = self.fade_out_left as f32 * inv_total;
+                    dst[0] += src[0] * g;
+                    dst[1] += src[1] * g;
+                    self.fade_out_left = self.fade_out_left.saturating_sub(1);
+                    if self.fade_out_left == 0 {
+                        self.fade_out_total = 0;
+                        self.playing = false;
+                        break;
+                    }
+                }
+                off += n;
+            }
+            return;
+        }
+        self.mix_prepared_raw(output, bus, params);
+    }
+
+    #[inline]
+    pub fn mix_prepared_raw(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        if self.clip.mono.is_some() {
+            self.mix_mono_prepared(output, bus, params);
+            return;
+        }
         let MixParams { target, ticks, .. } = params;
         let rate = f64::from(bus.rate);
         let step = ticks / rate;
@@ -568,6 +674,167 @@ impl Voice {
         self.cursor = phase / rate;
         self.rendered_cursor = self.cursor;
     }
+
+    /// Render a compact mono [`Clip`] (`clip.mono = Some(...)`) directly without stereo expansion.
+    #[inline]
+    pub fn mix_mono_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        let Some(mono_arc) = self.clip.mono.clone() else {
+            return;
+        };
+        let samples = &*mono_arc;
+        let MixParams { target, ticks, .. } = params;
+        let rate = f64::from(bus.rate);
+        let step = ticks / rate;
+        if samples.is_empty() || !step.is_finite() || step <= 0. {
+            return;
+        }
+        #[cfg(feature = "hrtf")]
+        let binaural = params.direction.is_some()
+            && self
+                .binaural
+                .as_ref()
+                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
+        #[cfg(feature = "hrtf")]
+        if let Some(filter) = &mut self.binaural {
+            if let Some(direction) = params.direction {
+                filter.aim(direction);
+            } else if filter.direction.is_some() {
+                filter.reset();
+            }
+        }
+        #[cfg(not(feature = "hrtf"))]
+        let binaural = false;
+        #[cfg(feature = "occlusion")]
+        let obstructed = self.obstruction.active();
+        #[cfg(not(feature = "occlusion"))]
+        let obstructed = false;
+
+        // Native-rate fast path using SIMD `simd::add_mono` directly on `&[f32]`!
+        if step == 1.
+            && self.ramps.step_left == 0
+            && self.ramps.gain_left == 0
+            && !binaural
+            && !obstructed
+            && self.cursor == self.cursor.trunc()
+        {
+            let mut pos = self.cursor as usize;
+            if pos >= samples.len() {
+                pos = if self.looping {
+                    pos % samples.len()
+                } else {
+                    samples.len()
+                };
+            }
+            let mut remaining = output;
+            while !remaining.is_empty() {
+                let source = &samples[pos..];
+                let n = remaining.len().min(source.len());
+                if target != [0.; 2] {
+                    simd::add_mono_samples(&mut remaining[..n], &source[..n], target);
+                }
+                pos += n;
+                if pos == samples.len() {
+                    if !self.looping {
+                        self.playing = false;
+                        break;
+                    }
+                    pos = 0;
+                }
+                remaining = &mut remaining[n..];
+            }
+            self.cursor = pos as f64;
+            self.phase_ticks = self.cursor * rate;
+            self.rendered_cursor = self.cursor;
+            return;
+        }
+
+        // General resampled / ramped / obstructed / HRTF mono path
+        #[cfg(feature = "hrtf")]
+        let mut filter = self
+            .binaural
+            .as_mut()
+            .filter(|f| binaural && f.bank.rate == bus.rate && f.ready());
+        let len = samples.len() as f64;
+        let period = len * rate;
+        let mut phase = self.phase_ticks;
+        if phase / rate != self.cursor {
+            phase = self.cursor * rate;
+        }
+        if self.looping && phase >= period {
+            phase %= period;
+        }
+        for dst in output {
+            let (gain, increment, delta) = self.ramps.advance(target, step, ticks, rate);
+            let active = phase < period;
+            let s = if active {
+                let pos = phase / rate;
+                let sample = if increment == 1. && pos.fract() == 0. {
+                    samples[pos as usize]
+                } else {
+                    bus.sinc.sample_mono(samples, pos, increment, self.looping)
+                };
+                if self.looping {
+                    phase += if delta >= period {
+                        delta % period
+                    } else {
+                        delta
+                    };
+                    if phase >= period {
+                        phase -= period;
+                    }
+                } else {
+                    phase += delta;
+                }
+                sample
+            } else {
+                0.
+            };
+            #[cfg(all(feature = "occlusion", feature = "hrtf"))]
+            let transmitted = self.obstruction.tail > 0;
+            #[cfg(feature = "occlusion")]
+            let s = if self.obstruction.active() {
+                self.obstruction.process(s, active)
+            } else {
+                s
+            };
+            #[cfg(all(feature = "occlusion", feature = "hrtf"))]
+            let active = active || transmitted;
+            #[cfg(feature = "hrtf")]
+            let frame = if let Some(f) = &mut filter {
+                if active {
+                    f.tail = f.bank.taps - 1;
+                } else if f.tail > 0 {
+                    f.tail -= 1;
+                }
+                f.process(s)
+            } else {
+                [s; 2]
+            };
+            #[cfg(not(feature = "hrtf"))]
+            let frame = [s; 2];
+            if gain != [0.; 2] {
+                simd::add_frame(dst, frame, gain);
+            }
+            if !self.looping && phase >= period {
+                #[cfg(feature = "occlusion")]
+                if self.obstruction.tail > 0 {
+                    continue;
+                }
+                #[cfg(feature = "hrtf")]
+                if filter.as_ref().is_some_and(|f| f.tail > 0) {
+                    continue;
+                }
+                self.playing = false;
+                break;
+            }
+        }
+        if !self.looping {
+            phase = phase.min(period);
+        }
+        self.phase_ticks = phase;
+        self.cursor = phase / rate;
+        self.rendered_cursor = self.cursor;
+    }
 }
 
 pub struct Bus {
@@ -578,6 +845,9 @@ pub struct Bus {
     pub sinc: &'static resample::Sinc,
     #[cfg(feature = "spatial")]
     pub listener: spatial::Listener,
+    /// Runtime HRTF switch (toggled safely via `AudioCommand::Hrtf(bool)` with zero allocations).
+    #[cfg(feature = "hrtf")]
+    pub hrtf_enabled: bool,
 }
 pub struct Mixer {
     #[cfg(feature = "voices")]
@@ -586,6 +856,9 @@ pub struct Mixer {
     pub voices: Vec<Voice>,
     #[cfg(feature = "stream")]
     pub music: Vec<stream::Music>,
+    /// Micro-declick ramp duration applied to `AudioCommand::Stop` (default `4 ms`; rounds to
+    /// `0` frames at toy sample rates like 8 Hz and `192` frames at 48 kHz).
+    pub default_stop_fade_seconds: f32,
 }
 impl Mixer {
     pub fn new(rate: u32, capacity: usize) -> Self {
@@ -600,10 +873,13 @@ impl Mixer {
                 sinc: &resample::SHARED,
                 #[cfg(feature = "spatial")]
                 listener: Default::default(),
+                #[cfg(feature = "hrtf")]
+                hrtf_enabled: true,
             },
             voices: Vec::with_capacity(capacity),
             #[cfg(feature = "stream")]
             music: Vec::with_capacity(2),
+            default_stop_fade_seconds: 0.004,
         }
     }
     /// Add resident voices to the block, respecting the optional voice budget.
@@ -632,6 +908,49 @@ impl Mixer {
             #[cfg(feature = "voices")]
             let gain = gain * self.bus.gains[AudioBus::Music as usize];
             music.mix(output, gain);
+        }
+    }
+
+    /// Render voices into separate `dry` and `reverb_send` buses according to each voice's
+    /// [`SendGain`] with zero heap allocations, allowing dry close-mic SFX/UI to bypass reverb.
+    pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
+        let len = dry.len().min(reverb_send.len());
+        dry[..len].fill([0.; 2]);
+        reverb_send[..len].fill([0.; 2]);
+        if self.bus.rate == 0 || len == 0 {
+            return;
+        }
+        let mut scratch = [[0.0f32; 2]; 256];
+        for voice in &mut self.voices {
+            let send = voice.send;
+            if send.reverb == 0. && send.dry == 1. {
+                voice.mix(&mut dry[..len], &self.bus);
+                continue;
+            }
+            let Some(params) = voice.prepare(&self.bus) else {
+                continue;
+            };
+            let mut off = 0usize;
+            while off < len && voice.playing {
+                let n = (len - off).min(scratch.len());
+                let sub = &mut scratch[..n];
+                sub.fill([0.; 2]);
+                voice.mix_prepared(sub, &self.bus, params);
+                if send.dry != 0. {
+                    simd::add(&mut dry[off..off + n], sub, [send.dry; 2]);
+                }
+                if send.reverb != 0. {
+                    simd::add(&mut reverb_send[off..off + n], sub, [send.reverb; 2]);
+                }
+                off += n;
+            }
+        }
+        #[cfg(feature = "stream")]
+        for music in &mut self.music {
+            let gain = self.bus.gain;
+            #[cfg(feature = "voices")]
+            let gain = gain * self.bus.gains[AudioBus::Music as usize];
+            music.mix(&mut dry[..len], gain);
         }
     }
 }

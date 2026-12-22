@@ -395,7 +395,7 @@ impl ShaderLab {
             opts.port,
             opts.headless,
             Duration::from_millis(100),
-        );
+        )?;
 
         let rgba_cap = (width.max(1) as usize) * (height.max(1) as usize) * 4;
         Ok(Self {

@@ -191,7 +191,44 @@ impl Reverb {
                 out
             }
         }
-        #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; `x` has exact length 8 floats.
+            unsafe {
+                let a = _mm_loadu_ps(x.as_ptr());
+                let b = _mm_loadu_ps(x.as_ptr().add(4));
+                // Stage 1 (width = 4)
+                let s0 = _mm_add_ps(a, b);
+                let s1 = _mm_sub_ps(a, b);
+                // Stage 2 (width = 2): [s0_0, s0_1, s1_0, s1_1] & [s0_2, s0_3, s1_2, s1_3]
+                let p_lo = _mm_movelh_ps(s0, s1);
+                let p_hi = _mm_movehl_ps(s1, s0);
+                let t_sum = _mm_add_ps(p_lo, p_hi);
+                let t_dif = _mm_sub_ps(p_lo, p_hi);
+                let u0 = _mm_movelh_ps(t_sum, t_dif);
+                let u1 = _mm_movehl_ps(t_dif, t_sum);
+                // Stage 3 (width = 1): deinterleave even/odd lanes
+                let ev = _mm_shuffle_ps::<0x88>(u0, u1);
+                let od = _mm_shuffle_ps::<0xDD>(u0, u1);
+                let scale = _mm_set1_ps(0.5 * std::f32::consts::FRAC_1_SQRT_2);
+                let r_sum = _mm_mul_ps(_mm_add_ps(ev, od), scale);
+                let r_dif = _mm_mul_ps(_mm_sub_ps(ev, od), scale);
+                let out0 = _mm_unpacklo_ps(r_sum, r_dif);
+                let out1 = _mm_unpackhi_ps(r_sum, r_dif);
+                let mut out = [0.0f32; 8];
+                _mm_storeu_ps(out.as_mut_ptr(), out0);
+                _mm_storeu_ps(out.as_mut_ptr().add(4), out1);
+                out
+            }
+        }
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2")
+            )
+        )))]
         {
             let mut x = x;
             for width in [4, 2, 1] {

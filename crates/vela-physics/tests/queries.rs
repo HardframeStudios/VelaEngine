@@ -193,6 +193,7 @@ fn packets_and_queries_match_brute_force() {
                 radius: 0.5,
             }),
             layers: 2,
+            surface: 0,
         }];
         for i in 0..35 {
             let q = Aabb {
@@ -1734,12 +1735,7 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
         &sups,
         &mut rest,
         &mut st_up,
-        ChainStepInput {
-            goal: Vec3A::new(0.0, 3.0, 5.0), // uphill goal -> climbs!
-            time: 0.5,
-            dt: 1.0 / 60.0,
-            ready: 1.0,
-        },
+        ChainStepInput::new(Vec3A::new(0.0, 3.0, 5.0), 0.5, 1.0 / 60.0, 1.0),
         &cfg,
     );
     let mut pts_down = pts.clone();
@@ -1750,12 +1746,7 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
         &sups,
         &mut rest,
         &mut st_down,
-        ChainStepInput {
-            goal: Vec3A::new(0.0, 0.0, 5.0), // downhill goal (dy = -2.0) -> suppresses climb!
-            time: 0.5,
-            dt: 1.0 / 60.0,
-            ready: 1.0,
-        },
+        ChainStepInput::new(Vec3A::new(0.0, 0.0, 5.0), 0.5, 1.0 / 60.0, 1.0),
         &cfg,
     );
     assert!(
@@ -1866,4 +1857,434 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
             dt_scal / dt_simd.max(1e-9),
         );
     }
+}
+
+#[test]
+fn oriented_capsule_query_batch_surface_and_voxel_dynamic_culling() {
+    use glam::{Quat, Vec3A};
+    use vela_physics::{
+        OrientedBox, OrientedCapsule, PlanePatchCache, PlanePatchConfig, SpatialHash3D,
+        TriangleSurface,
+        crawlers::chain::{
+            ChainContactOptions, ChainLocomotionConfig, ChainState, ChainStepInput,
+            StackedContactConfig, project_chain_contacts_with, step_chain_locomotion,
+        },
+    };
+
+    // 1. Collider::surface fits in existing padding (zero size bloat vs Shape + 16B).
+    assert!(core::mem::size_of::<Collider>() <= core::mem::size_of::<Shape>() + 16);
+
+    // 2. OrientedCapsule narrowphase, raycast, overlap, sweep.
+    let oc = OrientedCapsule::from_transform(
+        Vec3::new(0.0, 1.0, 0.0),
+        0.5,
+        0.2,
+        Quat::from_rotation_z(core::f32::consts::FRAC_PI_4),
+    );
+    assert!(oc.valid());
+    let floor_tri = [
+        Vec3::new(-4.0, 0.4, -4.0),
+        Vec3::new(4.0, 0.4, -4.0),
+        Vec3::new(0.0, 0.4, 4.0),
+    ];
+    let tri_col = Collider::new(7, Shape::Triangle(floor_tri)).with_surface(42);
+    let ts = TriangleSurface::from_collider(&tri_col);
+    assert!(ts.is_some());
+    if let Some(ts) = ts {
+        assert_eq!(ts.surface, 42);
+        assert!(ts.normal.y.abs() > 0.99);
+    }
+    let world = SpatialWorld::new(vec![
+        tri_col,
+        Collider::new(8, Shape::OrientedCapsule(oc)).with_surface(99),
+    ]);
+    let ray = Ray {
+        origin: Vec3::new(0.0, 2.5, 0.0),
+        direction: Vec3::NEG_Y,
+    };
+    let hit = ray
+        .hit(&world.colliders[0], 10.0)
+        .or_else(|| world.raycast(ray.origin, ray.direction, 10.0, Filter::default()));
+    assert!(hit.is_some());
+    let oc_hit = world.raycast(
+        Vec3::new(0.0, 1.0, 2.0),
+        Vec3::NEG_Z,
+        5.0,
+        Filter::default(),
+    );
+    assert!(oc_hit.is_some());
+    if let Some(h) = oc_hit {
+        assert_eq!(h.id, 8);
+        assert_eq!(h.surface, 99);
+    }
+
+    let probe_oc = OrientedCapsule::new(Vec3::new(0.0, 0.55, 0.0), Vec3::new(0.4, 0.95, 0.0), 0.2);
+    let mut overlaps = 0usize;
+    world.overlap_oriented_capsule(probe_oc, Filter::default(), |_, ct| {
+        assert!(ct.depth >= 0.0);
+        overlaps += 1;
+    });
+    assert!(overlaps >= 1);
+    let sw = world.sweep_oriented_capsule(
+        OrientedCapsule::new(Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.4, 2.4, 0.0), 0.15),
+        Vec3::new(0.0, -3.0, 0.0),
+        Filter::default(),
+    );
+    assert!(sw.is_some());
+
+    // 3. SpatialWorld::query_with_bounds & query_batch exact parity against single queries.
+    let mut tris = Vec::with_capacity(1200);
+    for i in 0..1200u32 {
+        let gx = (i % 40) as f32 * 0.5;
+        let gz = (i / 40) as f32 * 0.5;
+        tris.push(
+            Collider::new(
+                i + 1,
+                Shape::Triangle([
+                    Vec3::new(gx, 0.0, gz),
+                    Vec3::new(gx + 0.5, 0.0, gz),
+                    Vec3::new(gx, 0.0, gz + 0.5),
+                ]),
+            )
+            .with_surface((i % 5) + 1),
+        );
+    }
+    let mut big_world = SpatialWorld::new(tris);
+    big_world.dynamic.push(Collider::new(
+        9000,
+        Shape::OrientedBox(OrientedBox::new(
+            Vec3::new(5.0, 0.5, 5.0),
+            Vec3::new(0.4, 1.0, 0.05),
+            Quat::from_rotation_y(0.5),
+        )),
+    ));
+    let mut boxes = Vec::with_capacity(21);
+    for k in 0..21 {
+        let x = 4.5 + (k % 3) as f32 * 0.4;
+        let z = 4.5 + (k / 3) as f32 * 0.3;
+        boxes.push(Aabb {
+            center: Vec3::new(x, 0.1, z),
+            half: Vec3::new(0.25, 0.25, 0.25),
+        });
+    }
+    let mut single_pairs = Vec::new();
+    for (qi, &b) in boxes.iter().enumerate() {
+        big_world.query_with_bounds(b, Filter::default(), |c, bounds| {
+            assert!(b.overlaps(bounds));
+            single_pairs.push((qi, c.id));
+        });
+    }
+    let mut batch_pairs = Vec::new();
+    big_world.query_batch(&boxes, Filter::default(), |qi, c, bounds| {
+        assert!(boxes[qi].overlaps(bounds));
+        batch_pairs.push((qi, c.id));
+    });
+    single_pairs.sort_unstable();
+    batch_pairs.sort_unstable();
+    assert_eq!(single_pairs, batch_pairs);
+    assert!(!batch_pairs.is_empty());
+
+    // 4. PlanePatchCache: SIMD dynamic culling parity, min_wall_rise bevel reject, scratch cap.
+    let mut door_world = SpatialWorld::new(vec![
+        Collider::new(
+            1,
+            Shape::Box(Aabb {
+                center: Vec3::new(0.0, -0.1, 0.0),
+                half: Vec3::new(20.0, 0.1, 20.0),
+            }),
+        ),
+        // Tiny 2cm bevel step on the floor (should be rejected when min_wall_rise = 0.08)
+        Collider::new(
+            2,
+            Shape::Box(Aabb {
+                center: Vec3::new(0.5, 0.01, 0.0),
+                half: Vec3::new(0.05, 0.01, 1.0),
+            }),
+        ),
+    ]);
+    for d in 0..30u32 {
+        door_world.dynamic.push(Collider::new(
+            100 + d,
+            Shape::OrientedBox(OrientedBox::new(
+                Vec3::new((d as f32) * 3.0 + 1.0, 1.0, 0.0),
+                Vec3::new(0.45, 1.0, 0.05),
+                Quat::from_rotation_y(d as f32 * 0.2),
+            )),
+        ));
+    }
+    let mut cache = PlanePatchCache::new(PlanePatchConfig {
+        min_wall_rise: 0.08,
+        ..PlanePatchConfig::default()
+    });
+    // Near the 2cm bevel at x=0.42, y=0.05: rise = 0.02 - 0.05 = 0 < 0.08 -> must return floor (+Y), not wall!
+    let sup = cache.support_for_sphere(
+        &door_world,
+        Filter::default(),
+        Vec3A::new(0.42, 0.05, 0.0),
+        0.08,
+        0.55,
+    );
+    assert!(sup.is_some());
+    if let Some((n, _rise)) = sup {
+        assert!(
+            n.y > 0.8,
+            "bevel sliver should not hijack floor support, got {n:?}"
+        );
+    }
+
+    // Batch resolve parity vs single resolve
+    let prev = vec![
+        Vec3A::new(0.0, 0.12, 0.0),
+        Vec3A::new(0.95, 0.5, 0.0),
+        Vec3A::new(10.0, 0.12, 0.0),
+    ];
+    let mut pts_batch = vec![
+        Vec3A::new(0.0, 0.02, 0.0),
+        Vec3A::new(1.0, 0.5, 0.0),
+        Vec3A::new(10.0, 0.02, 0.0),
+    ];
+    let mut pts_single = pts_batch.clone();
+    let radii = [0.05f32; 3];
+    let hits_batch = cache.resolve_spheres_a(
+        &door_world,
+        Filter::default(),
+        &prev,
+        &mut pts_batch,
+        &radii,
+        None,
+    );
+    let mut hits_single = 0usize;
+    for i in 0..prev.len() {
+        let r = cache.resolve_sphere(
+            &door_world,
+            Filter::default(),
+            Vec3::from(prev[i]),
+            Vec3::from(pts_single[i]),
+            radii[i],
+        );
+        pts_single[i] = Vec3A::from(r.position);
+        if r.hits > 0 {
+            hits_single += 1;
+        }
+    }
+    assert_eq!(hits_batch, hits_single);
+    for (a, b) in pts_batch.iter().zip(&pts_single) {
+        assert!((*a - *b).length() < 1e-5);
+    }
+    let mut sup_batch = vec![None; prev.len()];
+    cache.support_for_spheres_a(
+        &door_world,
+        Filter::default(),
+        &pts_batch,
+        0.08,
+        0.55,
+        &mut sup_batch,
+    );
+    assert!(sup_batch[0].is_some());
+
+    // 5. Crawlers: speed_scale & severed chunk contact discontinuity + dead mask
+    let cfg = ChainLocomotionConfig::default();
+    let mut p_fast = vec![
+        Vec3A::new(0.0, 0.05, 0.0),
+        Vec3A::new(0.0, 0.05, -0.08),
+        Vec3A::new(0.0, 0.05, -0.16),
+    ];
+    let mut p_slow = p_fast.clone();
+    let vels = vec![Vec3A::ZERO; 3];
+    let sups = vec![Some((Vec3A::Y, 0.0)); 3];
+    let mut rest = vec![0.08; 2];
+    let mut s_fast = ChainState {
+        phase: 0.0,
+        frequency: 8.0,
+        axis: Vec3A::X,
+        tint: 0.2,
+        heading: Vec3A::Z,
+    };
+    let mut s_slow = s_fast;
+    step_chain_locomotion(
+        &mut p_fast,
+        &vels,
+        &sups,
+        &mut rest,
+        &mut s_fast,
+        ChainStepInput::new(Vec3A::new(0.0, 0.05, 5.0), 0.2, 1.0 / 60.0, 1.0).with_speed_scale(2.0),
+        &cfg,
+    );
+    step_chain_locomotion(
+        &mut p_slow,
+        &vels,
+        &sups,
+        &mut rest,
+        &mut s_slow,
+        ChainStepInput::new(Vec3A::new(0.0, 0.05, 5.0), 0.2, 1.0 / 60.0, 1.0)
+            .with_speed_scale(0.25),
+        &cfg,
+    );
+    assert!(p_fast[0].z > p_slow[0].z);
+
+    // Severed halves in same chain_of=[0, 0] with distinct chunk_of=[0, 1] MUST collide!
+    let mut cut_pts = vec![Vec3A::new(0.0, 0.0, 0.0), Vec3A::new(0.0, 0.04, 0.0)];
+    let cut_prev = cut_pts.clone();
+    let mut hash = SpatialHash3D::new();
+    hash.build_a(&cut_pts, 0.2);
+    let cut_hits = project_chain_contacts_with(
+        &hash,
+        &mut cut_pts,
+        &cut_prev,
+        &[0, 0],
+        &[Vec3A::Z],
+        &StackedContactConfig::default(),
+        ChainContactOptions {
+            chunk_of: Some(&[0, 1]),
+            friction_of: Some(&[0.8, 0.8]),
+            dead_of: Some(&[true, true]),
+        },
+    );
+    assert!(cut_hits > 0, "severed chunks must collide across the cut");
+    assert!(
+        cut_pts[1].z.abs() < 1e-6,
+        "dead chunk must not get riding thrust"
+    );
+}
+
+#[cfg(feature = "articulated")]
+#[test]
+fn articulated_featherstone_aba_21_link_ragdoll_motors_and_contacts() {
+    use glam::Quat;
+    use vela_physics::articulated::{
+        ArticulatedBody, JointKind, JointLimits, JointMotor, Link, LinkShape, SpatialInertia,
+    };
+
+    // Build a 21-link humanoid articulated body (pelvis + spine + head + 2 arms + 2 legs).
+    let mut links = Vec::with_capacity(21);
+    links.push(Link::new(
+        None,
+        Vec3::ZERO,
+        JointKind::Fixed,
+        SpatialInertia::capsule_y(14.0, 0.12, 0.14),
+        LinkShape::Capsule {
+            a: Vec3::new(0.0, -0.1, 0.0),
+            b: Vec3::new(0.0, 0.1, 0.0),
+            radius: 0.14,
+        },
+    ));
+    for i in 1..21usize {
+        let parent = match i {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            5 => 2,
+            6 => 5,
+            7 => 6,
+            8 => 7,
+            9 => 2,
+            10 => 9,
+            11 => 10,
+            12 => 11,
+            13 => 0,
+            14 => 13,
+            15 => 14,
+            16 => 15,
+            17 => 0,
+            18 => 17,
+            19 => 18,
+            _ => 19,
+        };
+        let offset = match i {
+            1..=4 => Vec3::new(0.0, 0.18, 0.0),
+            5 => Vec3::new(-0.2, 0.1, 0.0),
+            9 => Vec3::new(0.2, 0.1, 0.0),
+            6..=8 | 10..=12 => Vec3::new(0.0, -0.22, 0.0),
+            13 => Vec3::new(-0.12, -0.08, 0.0),
+            17 => Vec3::new(0.12, -0.08, 0.0),
+            _ => Vec3::new(0.0, -0.28, 0.0),
+        };
+        let (joint, limits, motor) = if i % 2 == 0 {
+            (
+                JointKind::Revolute { axis: Vec3::X },
+                JointLimits::Revolute {
+                    min: -1.4,
+                    max: 1.4,
+                },
+                JointMotor {
+                    target_angle: 0.25,
+                    stiffness: 60.0,
+                    damping: 6.0,
+                    max_torque: 80.0,
+                    ..JointMotor::default()
+                },
+            )
+        } else {
+            (
+                JointKind::Spherical,
+                JointLimits::Spherical {
+                    swing_x: 1.2,
+                    swing_z: 1.2,
+                    twist_min: -0.9,
+                    twist_max: 0.9,
+                },
+                JointMotor {
+                    target_quat: Quat::IDENTITY,
+                    stiffness: 50.0,
+                    damping: 5.0,
+                    max_torque: 80.0,
+                    ..JointMotor::default()
+                },
+            )
+        };
+        links.push(
+            Link::new(
+                Some(parent),
+                offset,
+                joint,
+                SpatialInertia::capsule_y(3.0, 0.1, 0.06),
+                LinkShape::Capsule {
+                    a: Vec3::new(0.0, -0.1, 0.0),
+                    b: Vec3::new(0.0, 0.1, 0.0),
+                    radius: 0.06,
+                },
+            )
+            .with_limits(limits)
+            .with_motor(motor),
+        );
+    }
+
+    let floor = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, -0.5, 0.0),
+            half: Vec3::new(20.0, 0.5, 20.0),
+        }),
+    )]);
+
+    let mut ragdoll = ArticulatedBody::new(links, Vec3::new(0.0, 1.5, 0.0), Quat::IDENTITY);
+    ragdoll.self_pairs = vec![(8, 12), (16, 20)];
+
+    for _ in 0..120 {
+        ragdoll.step_world(&floor, Filter::default(), 1.0 / 120.0);
+    }
+    assert!(ragdoll.root_pos.is_finite());
+    assert!(
+        ragdoll.root_pos.y > -0.15 && ragdoll.root_pos.y < 2.0,
+        "ragdoll should settle stably on floor, got root_pos={:?}",
+        ragdoll.root_pos
+    );
+    for (idx, l) in ragdoll.links.iter().enumerate() {
+        assert!(l.world_pos.is_finite(), "link {idx} non-finite pos");
+        assert!(
+            l.world_pos.y > -0.25,
+            "link {idx} fell through floor: {:?}",
+            l.world_pos
+        );
+    }
+
+    // Verify O(depth) external impulse imparts upward velocity cleanly
+    let pre_vy = ragdoll.point_velocity(4, ragdoll.links[4].world_pos).y;
+    ragdoll.apply_world_impulse(4, Vec3::new(0.0, 5.0, 0.0), ragdoll.links[4].world_pos);
+    let post_vy = ragdoll.point_velocity(4, ragdoll.links[4].world_pos).y;
+    assert!(
+        post_vy > pre_vy + 0.1,
+        "impulse on head link must increase upward velocity ({pre_vy} -> {post_vy})"
+    );
 }

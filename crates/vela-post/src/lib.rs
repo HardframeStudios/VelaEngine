@@ -21,7 +21,7 @@ pub fn scaled_extent(display: [u32; 2], scale: f32) -> [u32; 2] {
     display.map(|axis| ((axis as f32 * scale).round() as u32).max(1))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod contracts;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -35,6 +35,8 @@ pub mod motion;
 pub use motion::*;
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Temporal {
     /// Materialize an RGBA16F velocity field for downstream passes. Off by
     /// default: TAA and shutter can evaluate the same motion inline instead.
@@ -71,6 +73,8 @@ impl Temporal {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Exposure {
     /// Desired metered linear luminance. Zero for manual exposure.
     pub middle_grey: f32,
@@ -86,6 +90,8 @@ pub struct Exposure {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Bloom {
     /// Threshold and soft knee in exposed linear light.
     pub threshold: f32,
@@ -99,13 +105,32 @@ pub struct Bloom {
     pub levels: u32,
 }
 
+/// Sensor grain response model used by the post composite pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum GrainModel {
+    /// Traditional midtone bell (`sqrt(tone * (1 - tone))`), vanishing at pure black unless
+    /// [`Lens::shadow_grain`] is non-zero.
+    #[default]
+    FilmicMidtone,
+    /// Physical CMOS ISO noise combining shadow-dominant read noise and photon shot noise.
+    CmosShadowToe,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Lens {
     pub distortion: f32,
     pub aberration_px: f32,
     pub sharpening: f32,
     pub vignette: f32,
     pub grain: f32,
+    /// Additional CMOS ISO read noise concentrated in the dark shadow toe `(1 - tone)^2`.
+    pub shadow_grain: f32,
+    /// Uncorrelated RGB chroma noise amplitude weighted toward dark shadows.
+    pub chroma_grain: f32,
+    pub grain_model: GrainModel,
     pub sun_flare: f32,
     pub ghosts: f32,
 }
@@ -113,6 +138,7 @@ pub struct Lens {
 /// Built-in pure-ALU AgX display transform looks (Rec.2020 inset/outset and
 /// 16.5-stop log2 sigmoid, zero LUTs).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AgxLook {
     #[default]
     Base,
@@ -156,6 +182,8 @@ impl AgxLook {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct ColorGrade {
     /// Linear RGB channel mixer or chromatic adaptation from `with_daylight`.
     pub mixer: Mat3,
@@ -265,6 +293,8 @@ impl Default for Underwater {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Glass {
     pub condensation: f32,
     pub droplets: f32,
@@ -277,6 +307,8 @@ pub struct Glass {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Underwater {
     pub amount: f32,
     pub tint: Vec3,
@@ -288,6 +320,8 @@ pub struct Underwater {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct PostSettings {
     /// Linear scene resolution relative to display, 0.5..=1. Ignored without TAA.
     #[cfg(feature = "temporal-upscaling")]
@@ -303,6 +337,9 @@ pub struct PostSettings {
     pub color: ColorGrade,
     pub glass: Glass,
     pub underwater: Underwater,
+    /// Caller-defined per-frame scratch parameters exposed as `f.user_params[0..4]` in custom
+    /// pre-tonemap and display-transform shaders.
+    pub user_params: [[f32; 4]; 4],
 }
 
 impl Default for PostSettings {
@@ -324,6 +361,7 @@ impl Default for PostSettings {
             color: ColorGrade::default(),
             glass: Glass::default(),
             underwater: Underwater::default(),
+            user_params: [[0.; 4]; 4],
         }
     }
 }
@@ -358,6 +396,9 @@ impl PostSettings {
             sharpening: 0.28,
             vignette: 0.42,
             grain: 0.032,
+            shadow_grain: 0.,
+            chroma_grain: 0.,
+            grain_model: GrainModel::FilmicMidtone,
             sun_flare: 0.52,
             ghosts: 0.7,
         };

@@ -4,7 +4,7 @@
 //! Kept free of `wgpu` dependencies so both `build.rs` (via `#[path = "src/shader_contracts.rs"]`)
 //! and the library crate (`pub mod shader_contracts;`) share a single source of truth.
 
-#[cfg(any(feature = "hud", feature = "textures"))]
+#[cfg(any(feature = "hud", feature = "textures", feature = "debug-draw"))]
 use vela_shader::{AttrFormat, VertexAttrSpec, VertexStep};
 use vela_shader::{ShaderContract, StageMask};
 
@@ -228,7 +228,7 @@ pub fn water_contract() -> ShaderContract {
 #[cfg(feature = "particle-sprites")]
 pub fn sprites_contract() -> ShaderContract {
     ShaderContract::new("sprites")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(128))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(240))
         .storage_ro(0, 1, "sprites", StageMask::VERTEX, Some(48))
         .vertex_entry("vertex")
         .fragment_entry("fragment")
@@ -276,6 +276,32 @@ pub fn crawlers_contract() -> ShaderContract {
         .fragment_entry("room_fs")
 }
 
+/// Contract for `src/shaders/debug_lines.glsl` (`debug-draw` 3D gizmo line overlay).
+#[cfg(feature = "debug-draw")]
+pub fn debug_lines_contract() -> ShaderContract {
+    ShaderContract::new("debug_lines")
+        .uniform(0, 0, "debug_u", StageMask::VERTEX, Some(64))
+        .vertex_stream(
+            0,
+            32,
+            VertexStep::Vertex,
+            &[
+                VertexAttrSpec {
+                    location: 0,
+                    offset: 0,
+                    format: AttrFormat::Float32x4,
+                },
+                VertexAttrSpec {
+                    location: 1,
+                    offset: 16,
+                    format: AttrFormat::Float32x4,
+                },
+            ],
+        )
+        .vertex_entry("vs")
+        .fragment_entry("fs")
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -303,5 +329,7 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         crawlers_contract(),
         #[cfg(feature = "hud")]
         hud_contract(),
+        #[cfg(feature = "debug-draw")]
+        debug_lines_contract(),
     ]
 }

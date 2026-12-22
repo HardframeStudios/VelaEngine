@@ -10,12 +10,13 @@ layout(std140, set = 1, binding = 0) uniform CrawlerHdrUniform {
     vec4 color_b;        // rgb = bright albedo, w = specular_boost (scales specular lobe!)
     vec4 extra;          // x = default_beads, y = use_chunks (>0.5), z = wrap_sss, w = wetness_roughness
     vec4 saddle_params;  // rgb = saddle_color, w = saddle_mix
-    vec4 style_params;   // x = head_darken, y = stripe_strength, z = annuli_freq, w = unused
+    vec4 style_params;   // x = head_darken, y = stripe_strength, z = annuli_freq, w = default_wetness
     vec4 clitellum;      // x = in0, y = in1, z = out0, w = out1
-    vec4 core_color;     // rgb = internal liquid core color, w = unused
+    vec4 core_color;     // rgb = internal liquid core color, w = time
     vec4 extra_spot_pos; // pos.xyz, inv_range (<=0 disables)
     vec4 extra_spot_dir; // dir.xyz, cos_outer
     vec4 extra_spot_col; // rgb, cos_inner
+    vec4 gore_params;    // x = tear_flare, y = tear_jaggedness, z = core_bulge, w = wound_gash_depth
 } crawler;
 
 #ifdef ENTRY_skin_hdr_vs
@@ -37,6 +38,10 @@ struct ChunkMeta {
     float wound_severity;
     float wetness;
     float total_beads;  // original intact creature length for tail taper continuity
+    float wound_angle;  // directional side-carved gash azimuth around spine
+    float pad0;
+    float pad1;
+    float pad2;
 };
 layout(std430, set = 1, binding = 2) readonly buffer Chunks {
     ChunkMeta chunks[];
@@ -45,7 +50,7 @@ layout(std430, set = 1, binding = 2) readonly buffer Chunks {
 layout(location = 0) out vec3 v_p;
 layout(location = 1) out vec3 v_n;
 layout(location = 2) out vec3 v_axis;
-layout(location = 3) out vec4 v_coord; // x = global u, y = tint, z = wetness/freq, w = wound/torn mask
+layout(location = 3) out vec4 v_coord; // x = global u, y = tint, z = wetness, w = wound/torn mask
 
 void main() {
     uint inst = uint(gl_InstanceIndex);
@@ -56,8 +61,9 @@ void main() {
     float u_start = 0.0;
     float wound_u = -100.0;
     float wound_sev = 0.0;
-    float chunk_wet = 0.0;
+    float chunk_wet = clamp(crawler.style_params.w, 0.0, 1.0);
     float total_beads = float(default_beads);
+    float wound_angle = 0.0;
 
     if (crawler.extra.y > 0.5) {
         ChunkMeta cm = chunks[inst];
@@ -69,6 +75,7 @@ void main() {
         wound_sev = clamp(cm.wound_severity, 0.0, 1.0);
         chunk_wet = clamp(cm.wetness, 0.0, 1.0);
         total_beads = max(cm.total_beads, float(beads));
+        wound_angle = cm.wound_angle;
     }
 
     int max_step = (beads - 1) * 2;
@@ -123,19 +130,33 @@ void main() {
         * clamp(mix(1.0, inversesqrt(max(stretch, 0.25)), 0.55), 0.8, 1.2);
     float torn_end = (is_head_cap && head_torn) || (is_tail_cap && tail_torn) ? 1.0 : 0.0;
     float wound_ring = (wound_sev > 0.0) ? wound_sev * exp(-3.5 * (u - wound_u) * (u - wound_u)) : 0.0;
-    float wound_mask = clamp(max(torn_end, wound_ring), 0.0, 1.0);
-    // Slight pinch at localized wound sites.
-    radius *= (1.0 - 0.18 * wound_ring);
+    // Torn cross-section flared jagged collar.
+    float head_torn_prox = head_torn ? exp(-4.5 * u_local * u_local) : 0.0;
+    float tail_dist = max(float(beads - 1) - u_local, 0.0);
+    float tail_torn_prox = tail_torn ? exp(-4.5 * tail_dist * tail_dist) : 0.0;
+    float collar_mask = clamp(max(head_torn_prox, tail_torn_prox), 0.0, 1.0);
+    float jag = 0.55 * sin(angle * 3.0 + u_start * 2.1) + 0.45 * cos(angle * 5.0 - float(inst) * 1.3);
+    radius *= max(1.0 + collar_mask * (crawler.gore_params.x + crawler.gore_params.y * jag), 0.25);
+
+    // Directional side-carved bullet gash + localized wound pinch.
+    float dir_align = pow(max(0.5 + 0.5 * cos(angle - wound_angle), 0.0), 3.0);
+    float gash = wound_ring * dir_align * clamp(crawler.gore_params.w, 0.0, 0.9);
+    float wound_mask = clamp(max(torn_end, wound_ring * mix(1.0, 0.45 + 0.55 * dir_align, step(1.0e-4, crawler.gore_params.w))), 0.0, 1.0);
+    radius *= (1.0 - 0.18 * wound_ring) * (1.0 - gash);
+
+    // Pulsing exposed internal liquid core bulge on torn cross-section caps.
+    float cap_center = torn_end * smoothstep(0.0, 0.35, abs(cap));
+    float pulse = 0.65 + 0.35 * sin(crawler.core_color.w * 5.5 + float(inst) * 1.7);
+    float core_bulge = cap_center * crawler.gore_params.z * pulse * radius;
 
     vec3 out_dir = radial * cos(cap) + axis * sin(cap);
-    vec3 p = center + out_dir * radius;
+    vec3 p = center + out_dir * radius + axis * (sign(cap) * core_bulge);
     vec3 n = normalize(radial * cos(cap) + axis * (sin(cap) * 1.15));
 
     v_p = p;
     v_n = n;
     v_axis = axis;
-    float wet_val = (crawler.extra.y > 0.5) ? chunk_wet : clamp(a.right.w, 0.0, 1.0);
-    v_coord = vec4(u + cap * 0.36, a.center.w, wet_val, wound_mask);
+    v_coord = vec4(u + cap * 0.36, a.center.w, chunk_wet, wound_mask);
     gl_Position = frame.clip * vec4(p, 1.0);
 }
 #endif

@@ -37,7 +37,13 @@ pub fn main() -> Result<()> {
     let height = asset
         .components
         .iter()
-        .find(|c| c.kind == vela::asset::components::CAMERA)
+        .find(|c| c.is_active())
+        .or_else(|| {
+            asset
+                .components
+                .iter()
+                .find(|c| c.kind_code() == vela::asset::components::CAMERA)
+        })
         .map_or(height, |c| {
             (width as f32 / c.aspect).round().clamp(1., 4096.) as u32
         });

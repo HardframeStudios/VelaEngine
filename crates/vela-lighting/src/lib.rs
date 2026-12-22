@@ -6,10 +6,10 @@
 //! with Reverse-Z depth (`1.0` near, `0.0` far).
 
 pub use glam;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "contracts", feature = "gpu"))]
 pub use vela_shader;
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod contracts;
 
 #[cfg(feature = "csm")]
@@ -583,6 +583,9 @@ impl LightingSettings {
     }
 }
 
+pub mod lit_flags;
+pub use lit_flags::*;
+
 /// Shared Group 0 GLSL 450 header (`LitFrame`, `GpuLocalLight`, bindings `0..=19`,
 /// `lit_csm_shadow`, and `eval_clustered_local_lights`) for build-time custom effects
 /// binding `pipe.renderer.lit_bg`.
@@ -593,74 +596,6 @@ pub const LIT_GROUP0_GLSL: &str = include_str!("shaders/lit_group0.glsl");
 /// Pass to `vela_shader::preprocess_file_with_includes` in `build.rs`.
 pub fn shader_include_dir() -> &'static std::path::Path {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders"))
-}
-
-/// Feature flags controlling conditional `#ifdef` fields inside `LitFrame` and Group 0 bindings.
-/// Match these with the enabled `vela-lighting` Cargo features when compiling build-time GLSL effects.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LitGroup0Flags {
-    pub ssr: bool,
-    pub aerial_perspective: bool,
-    pub sunset_clouds: bool,
-    pub mip_blur: bool,
-    pub ibl: bool,
-    pub materials: bool,
-    pub parallax: bool,
-    pub buckets: bool,
-    pub buckets_4: bool,
-    pub textured_geometry: bool,
-    pub hdr_transparency: bool,
-    pub transmission: bool,
-    pub transmission_shadows: bool,
-    pub area_lights: bool,
-    pub local_shadows: bool,
-    pub spot_cookies: bool,
-}
-
-impl LitGroup0Flags {
-    /// Flags matching the Cargo features currently compiled into this `vela-lighting` crate.
-    pub const fn compiled() -> Self {
-        Self {
-            ssr: cfg!(feature = "ssr"),
-            aerial_perspective: cfg!(feature = "aerial-perspective"),
-            sunset_clouds: cfg!(feature = "sunset-clouds"),
-            mip_blur: cfg!(feature = "mip-blur"),
-            ibl: cfg!(feature = "ibl"),
-            materials: cfg!(feature = "materials"),
-            parallax: cfg!(feature = "parallax"),
-            buckets: cfg!(feature = "buckets"),
-            buckets_4: cfg!(feature = "buckets-4"),
-            textured_geometry: cfg!(feature = "textured-geometry"),
-            hdr_transparency: cfg!(feature = "hdr-transparency"),
-            transmission: cfg!(feature = "transmission"),
-            transmission_shadows: cfg!(feature = "transmission-shadows"),
-            area_lights: cfg!(feature = "area-lights"),
-            local_shadows: cfg!(feature = "local-shadows"),
-            spot_cookies: cfg!(feature = "spot-cookies"),
-        }
-    }
-
-    /// Preprocessor define pairs suitable for `PreprocessedGlsl::define_enabled`.
-    pub const fn defines(self) -> [(bool, &'static str); 16] {
-        [
-            (self.ssr, "VELA_SSR"),
-            (self.aerial_perspective, "VELA_AERIAL"),
-            (self.sunset_clouds, "VELA_SUNSET_CLOUDS"),
-            (self.mip_blur, "VELA_MIP_BLUR"),
-            (self.ibl, "VELA_IBL"),
-            (self.materials, "VELA_MATERIALS"),
-            (self.parallax, "VELA_PARALLAX"),
-            (self.buckets, "VELA_BUCKETS"),
-            (self.buckets_4, "VELA_BUCKETS_4"),
-            (self.textured_geometry, "VELA_DAG_UVS"),
-            (self.hdr_transparency, "VELA_BLEND"),
-            (self.hdr_transparency || self.transmission, "VELA_LATE_HDR"),
-            (self.transmission_shadows, "VELA_COLORED_SHADOWS"),
-            (self.area_lights, "VELA_AREA_LIGHTS"),
-            (self.local_shadows, "VELA_LOCAL_SHADOWS"),
-            (self.spot_cookies, "VELA_SPOT_COOKIES"),
-        ]
-    }
 }
 
 /// Preprocessor defines matching the enabled `vela-lighting` Cargo features for Group 0 GLSL shaders.

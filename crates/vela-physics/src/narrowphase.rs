@@ -1,6 +1,6 @@
 //! Signed separation = -depth. The closest feature supplies a supporting plane
 //! for conservative advancement. No sampling along the path or expanded-box corners.
-use crate::{Aabb, Capsule, Contact, OrientedBox, Ray, Shape, Sphere};
+use crate::{Aabb, Capsule, Contact, OrientedBox, OrientedCapsule, Ray, Shape, Sphere};
 use glam::Vec3;
 
 pub fn point_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
@@ -256,6 +256,9 @@ impl Capsule {
                     Vec3::X,
                 ))
             }
+            Shape::OrientedCapsule(c) => {
+                OrientedCapsule::from(self).separation(Shape::OrientedCapsule(c))
+            }
             Shape::Triangle(tri @ [a, b, c]) => {
                 if self.half_segment == 0. {
                     let cross = (b - a).cross(c - a);
@@ -366,5 +369,313 @@ impl Sphere {
             normal: n,
             depth: self.radius - d2.sqrt(),
         })
+    }
+}
+
+/// Exact closest points `(c1, c2)` on 3D segments `[p1, q1]` and `[p2, q2]`
+/// (Christer Ericson, *Real-Time Collision Detection*, §5.1.9).
+#[inline]
+pub fn segment_segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
+    const EPS: f32 = 1e-12;
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0., 0.)
+    } else if a <= EPS {
+        (0., (f / e).clamp(0., 1.))
+    } else {
+        let c = d1.dot(r);
+        if e <= EPS {
+            ((-c / a).clamp(0., 1.), 0.)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > EPS {
+                ((b * f - c * e) / denom).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0. {
+                t = 0.;
+                s = (-c / a).clamp(0., 1.);
+            } else if t > 1. {
+                t = 1.;
+                s = ((b - c) / a).clamp(0., 1.);
+            }
+            (s, t)
+        }
+    };
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+/// Exact signed separation and world contact point between an [`OrientedCapsule`] and an [`OrientedBox`].
+pub fn oriented_capsule_oriented_box(
+    c: OrientedCapsule,
+    b: OrientedBox,
+) -> Option<(Contact, Vec3)> {
+    if !c.valid() || !b.valid() {
+        return None;
+    }
+    let q = b.rotation.normalize();
+    let inv = q.conjugate();
+    let la = inv * (c.a - b.center);
+    let lb = inv * (c.b - b.center);
+    let lv = lb - la;
+    if lv.length_squared() <= 1e-12 {
+        let local_box = Aabb {
+            center: Vec3::ZERO,
+            half: b.half,
+        };
+        let clamped = la.clamp(-b.half, b.half);
+        let v = la - clamped;
+        let (mut contact, pt_local) = if v == Vec3::ZERO {
+            let ct = Sphere {
+                center: la,
+                radius: c.radius,
+            }
+            .contact_box(local_box)?;
+            (ct, la - ct.normal * (c.radius - ct.depth * 0.5))
+        } else {
+            let d = v.length();
+            (
+                Contact {
+                    normal: v / d,
+                    depth: c.radius - d,
+                },
+                clamped,
+            )
+        };
+        contact.normal = (q * contact.normal).normalize();
+        let pt = b.center + q * pt_local;
+        return Some((contact, pt));
+    }
+    let delta = segment_box_delta(la, lv, b.half);
+    let d2 = delta.length_squared();
+    if d2 > 1e-12 {
+        let dist = d2.sqrt();
+        let n_local = delta / dist;
+        // Reconstruct closest point on segment by projecting clamped point back
+        // (approx midpoint on box face when touching).
+        let center_l = (la + lb) * 0.5;
+        let t =
+            ((center_l.clamp(-b.half, b.half) - la).dot(lv) / lv.length_squared()).clamp(0., 1.);
+        let seg_p = la + lv * t;
+        let box_p = seg_p.clamp(-b.half, b.half);
+        let pt = b.center + q * box_p;
+        return Some((
+            Contact {
+                normal: (q * n_local).normalize(),
+                depth: c.radius - dist,
+            },
+            pt,
+        ));
+    }
+    let local_c = (la + lb) * 0.5;
+    let half_seg = lv * 0.5;
+    let axis = half_seg.normalize_or(Vec3::Y);
+    let mut best_depth = f32::INFINITY;
+    let mut best_normal = Vec3::Y;
+    for i in 0..3 {
+        let depth = b.half[i] + half_seg[i].abs() - local_c[i].abs();
+        if depth < best_depth {
+            best_depth = depth;
+            let mut n = Vec3::ZERO;
+            n[i] = local_c[i].signum();
+            best_normal = n;
+        }
+    }
+    for basis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let cross = axis.cross(basis);
+        let len2 = cross.length_squared();
+        if len2 <= 1e-10 {
+            continue;
+        }
+        let u = cross * len2.sqrt().recip();
+        let proj = local_c.dot(u);
+        let depth = b.half.dot(u.abs()) - proj.abs();
+        if depth < best_depth {
+            best_depth = depth;
+            best_normal = if proj >= 0. { u } else { -u };
+        }
+    }
+    let wn = (q * best_normal).normalize();
+    let deep_end = if c.a.dot(wn) < c.b.dot(wn) { c.a } else { c.b };
+    let pt = deep_end - wn * c.radius;
+    Some((
+        Contact {
+            normal: wn,
+            depth: best_depth + c.radius,
+        },
+        pt,
+    ))
+}
+
+/// Exact signed separation and world contact point between an [`OrientedCapsule`] and a triangle.
+pub fn oriented_capsule_triangle(
+    c: OrientedCapsule,
+    tri @ [v0, v1, v2]: [Vec3; 3],
+) -> Option<(Contact, Vec3)> {
+    if !c.valid() {
+        return None;
+    }
+    let cross = (v1 - v0).cross(v2 - v0);
+    let c2 = cross.length_squared();
+    if c2 <= 0. || !c2.is_finite() {
+        return None;
+    }
+    let mut n = cross * c2.sqrt().recip();
+    let center = c.center();
+    if n.dot(center - v0) < 0. {
+        n = -n;
+    }
+    let ab = c.b - c.a;
+    let ab_len2 = ab.length_squared();
+    if ab_len2 <= 1e-12 {
+        let qt = point_triangle(c.a, tri);
+        let v = c.a - qt;
+        let d2 = v.length_squared();
+        let (normal, dist) = if d2 > 1e-14 {
+            let d = d2.sqrt();
+            (v / d, d)
+        } else {
+            (n, 0.)
+        };
+        return Some((
+            Contact {
+                normal,
+                depth: c.radius - dist,
+            },
+            qt,
+        ));
+    }
+    let ab_len = ab_len2.sqrt();
+    let dir = ab / ab_len;
+    let ray = Ray {
+        origin: c.a,
+        direction: dir,
+    };
+    if let Some((t, _)) = ray.triangle(tri)
+        && (0. ..=ab_len).contains(&t)
+    {
+        let hit_pt = c.a + dir * t;
+        let half_len = 0.5 * ab_len;
+        let mut best = Contact {
+            normal: n,
+            depth: c.radius + half_len * n.dot(dir).abs() - n.dot(center - v0),
+        };
+        for (p, q, opposite) in [(v0, v1, v2), (v1, v2, v0), (v2, v0, v1)] {
+            let Some(mut side) = (q - p).cross(dir).try_normalize() else {
+                continue;
+            };
+            if side.dot(opposite - p) > 0. {
+                side = -side;
+            }
+            let depth = c.radius - side.dot(center - p);
+            if depth >= 0. && depth < best.depth {
+                best = Contact {
+                    normal: side,
+                    depth,
+                };
+            }
+        }
+        return Some((best, hit_pt));
+    }
+    let qa = point_triangle(c.a, tri);
+    let mut best_v = c.a - qa;
+    let mut best_d2 = best_v.length_squared();
+    let mut best_pt = qa;
+
+    let qb = point_triangle(c.b, tri);
+    let vb = c.b - qb;
+    let db2 = vb.length_squared();
+    if db2 < best_d2 {
+        best_v = vb;
+        best_d2 = db2;
+        best_pt = qb;
+    }
+    for (p, q) in [(v0, v1), (v1, v2), (v2, v0)] {
+        let (cs, ce) = segment_segment_closest(c.a, c.b, p, q);
+        let v = cs - ce;
+        let d2 = v.length_squared();
+        if d2 < best_d2 {
+            best_v = v;
+            best_d2 = d2;
+            best_pt = ce;
+        }
+    }
+    let dist = best_d2.sqrt();
+    let normal = if dist > 1e-7 { best_v / dist } else { n };
+    Some((
+        Contact {
+            normal,
+            depth: c.radius - dist,
+        },
+        best_pt,
+    ))
+}
+
+impl OrientedCapsule {
+    /// Exact signed separation (`depth = radius - distance`, negative when separated)
+    /// and world contact point on `shape`.
+    pub fn contact_point(self, shape: Shape) -> Option<(Contact, Vec3)> {
+        if !self.valid() {
+            return None;
+        }
+        match shape {
+            Shape::Box(b) => {
+                oriented_capsule_oriented_box(self, OrientedBox::from_aabb(b, glam::Quat::IDENTITY))
+            }
+            Shape::OrientedBox(b) => oriented_capsule_oriented_box(self, b),
+            Shape::Sphere(s) => {
+                if !s.center.is_finite() || !s.radius.is_finite() || s.radius < 0. {
+                    return None;
+                }
+                let p = self.closest_point(s.center);
+                let v = p - s.center;
+                let dist = v.length();
+                let normal = if dist > 1e-7 { v / dist } else { Vec3::Y };
+                Some((
+                    Contact {
+                        normal,
+                        depth: self.radius + s.radius - dist,
+                    },
+                    s.center + normal * s.radius,
+                ))
+            }
+            Shape::Capsule(c) => {
+                if !c.valid() {
+                    return None;
+                }
+                self.contact_point(Shape::OrientedCapsule(OrientedCapsule::from(c)))
+            }
+            Shape::OrientedCapsule(other) => {
+                if !other.valid() {
+                    return None;
+                }
+                let (p1, p2) = segment_segment_closest(self.a, self.b, other.a, other.b);
+                let v = p1 - p2;
+                let dist = v.length();
+                let normal = if dist > 1e-7 { v / dist } else { Vec3::X };
+                Some((
+                    Contact {
+                        normal,
+                        depth: self.radius + other.radius - dist,
+                    },
+                    p2 + normal * other.radius,
+                ))
+            }
+            Shape::Triangle(tri) => oriented_capsule_triangle(self, tri),
+        }
+    }
+
+    /// Exact signed separation (`depth >= 0` when overlapping, `< 0` when separated).
+    #[inline]
+    pub fn separation(self, shape: Shape) -> Option<Contact> {
+        self.contact_point(shape).map(|(c, _)| c)
     }
 }

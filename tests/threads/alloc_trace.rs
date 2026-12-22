@@ -334,6 +334,181 @@ fn trace_steady_state_allocations_across_subsystems() -> Result<()> {
     );
     assert_eq!(a_ui, 0, "steady-state Ui::show allocated");
     assert_eq!(a_cull, 0, "steady-state simd::cull_boxes allocated");
+
+    // 12. PlanePatchCache SIMD dynamic OBB culling + SpatialWorld::query_batch
+    let mut world_dyn = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0., -0.5, 0.),
+            half: Vec3::new(20., 0.5, 20.),
+        }),
+    )]);
+    world_dyn.rebuild();
+    for d in 0..30u32 {
+        world_dyn.dynamic.push(Collider::new(
+            100 + d,
+            Shape::OrientedBox(vela::physics::OrientedBox::new(
+                Vec3::new(d as f32 * 2.0, 1.0, 4.0),
+                Vec3::new(0.4, 1.0, 0.08),
+                Quat::from_rotation_y(0.3),
+            )),
+        ));
+    }
+    let mut cache = vela::physics::voxel_cache::PlanePatchCache::new(
+        vela::physics::voxel_cache::PlanePatchConfig::default(),
+    );
+    let centers = [Vec3A::new(1.0, 0.2, 0.0); 16];
+    let mut prevs = [Vec3A::new(1.0, 0.25, 0.0); 16];
+    let radii = [0.15f32; 16];
+    let mut hit_normals = [None; 16];
+    let mut supports: [Option<(Vec3A, f32)>; 16] = [None; 16];
+    let flt = vela::physics::Filter::default();
+    cache.sync_dynamic(&world_dyn, flt);
+    cache.resolve_spheres_a(
+        &world_dyn,
+        flt,
+        &centers,
+        &mut prevs,
+        &radii,
+        Some(&mut hit_normals),
+    );
+    cache.support_for_spheres_a(&world_dyn, flt, &centers, 0.15, 0.25, &mut supports);
+    let (_, a_vcache, b_vcache) = trace_allocations(|| {
+        cache.sync_dynamic(&world_dyn, flt);
+        cache.resolve_spheres_a(
+            &world_dyn,
+            flt,
+            &centers,
+            &mut prevs,
+            &radii,
+            Some(&mut hit_normals),
+        );
+        cache.support_for_spheres_a(&world_dyn, flt, &centers, 0.15, 0.25, &mut supports);
+    });
+
+    let qboxes: [Aabb; 21] = core::array::from_fn(|i| Aabb {
+        center: Vec3::new((i as f32) * 0.2, 0.2, 0.0),
+        half: Vec3::splat(0.15),
+    });
+    let mut qhits = 0usize;
+    world_dyn.query_batch(&qboxes, flt, |_, _, _| qhits += 1);
+    let (_, a_qbatch, b_qbatch) = trace_allocations(|| {
+        world_dyn.query_batch(&qboxes, flt, |_, _, _| qhits += 1);
+    });
+
+    // 13. ArticulatedBody Featherstone ABA 21-link ragdoll steady-state step
+    #[cfg(feature = "articulated")]
+    let (a_aba, b_aba) = {
+        use vela::physics::articulated::{
+            ArticulatedBody, JointKind, JointLimits, JointMotor, Link, LinkShape, SpatialInertia,
+        };
+        let mut links = Vec::with_capacity(21);
+        links.push(Link::new(
+            None,
+            Vec3::ZERO,
+            JointKind::Fixed,
+            SpatialInertia::capsule_y(12.0, 0.15, 0.14),
+            LinkShape::Capsule {
+                a: Vec3::new(0.0, -0.15, 0.0),
+                b: Vec3::new(0.0, 0.15, 0.0),
+                radius: 0.14,
+            },
+        ));
+        for i in 1..21usize {
+            let parent = if i <= 4 { i - 1 } else { (i - 1) / 2 };
+            let joint = if i % 2 == 0 {
+                JointKind::Revolute { axis: Vec3::X }
+            } else {
+                JointKind::Spherical
+            };
+            let limits = if i % 2 == 0 {
+                JointLimits::Revolute {
+                    min: -1.0,
+                    max: 1.0,
+                }
+            } else {
+                JointLimits::Spherical {
+                    swing_x: 0.7,
+                    swing_z: 0.7,
+                    twist_min: -0.5,
+                    twist_max: 0.5,
+                }
+            };
+            links.push(
+                Link::new(
+                    Some(parent),
+                    Vec3::new(0.0, 0.18, 0.0),
+                    joint,
+                    SpatialInertia::capsule_y(3.0, 0.1, 0.06),
+                    LinkShape::Capsule {
+                        a: Vec3::new(0.0, -0.1, 0.0),
+                        b: Vec3::new(0.0, 0.1, 0.0),
+                        radius: 0.06,
+                    },
+                )
+                .with_limits(limits)
+                .with_motor(JointMotor {
+                    stiffness: 30.0,
+                    damping: 3.0,
+                    max_torque: 50.0,
+                    ..JointMotor::default()
+                }),
+            );
+        }
+        let mut body = ArticulatedBody::new(links, Vec3::new(0.0, 0.8, 0.0), Quat::IDENTITY);
+        body.self_pairs = vec![(8, 12), (16, 20)];
+        body.step_world(&world_dyn, flt, 1. / 120.);
+        let (_, a, b) = trace_allocations(|| {
+            body.step_world(&world_dyn, flt, 1. / 120.);
+        });
+        (a, b)
+    };
+
+    // 14. Audio EFX (render_with_sends + BiquadFilter + SoftLimiter)
+    #[cfg(feature = "audio-efx")]
+    let (a_efx, b_efx) = {
+        let mut wet = [[0.0f32; 2]; 256];
+        let mut lpf = vela::audio::efx::BiquadFilter::new(
+            vela::audio::efx::BiquadKind::LowPass,
+            48000,
+            4000.0,
+            0.707,
+        );
+        let lim = vela::audio::efx::SoftLimiter::default();
+        renderer.render_with_sends(&mut block, &mut wet);
+        lpf.process(&mut block);
+        lim.process(&mut block);
+        let (_, a, b) = trace_allocations(|| {
+            renderer.render_with_sends(&mut block, &mut wet);
+            lpf.process(&mut block);
+            lim.process(&mut block);
+        });
+        (a, b)
+    };
+
+    println!(
+        "NEW HOT-PATH ALLOC TRACE:\n\
+         - PlanePatchCache SIMD dyn        : {a_vcache:4} allocs, {b_vcache:7} B\n\
+         - SpatialWorld::query_batch (21)  : {a_qbatch:4} allocs, {b_qbatch:7} B"
+    );
+    assert_eq!(
+        a_vcache, 0,
+        "steady-state PlanePatchCache SIMD dynamic allocated"
+    );
+    assert_eq!(
+        a_qbatch, 0,
+        "steady-state SpatialWorld::query_batch allocated"
+    );
+    #[cfg(feature = "articulated")]
+    {
+        println!("         - ArticulatedBody::step (21-link) : {a_aba:4} allocs, {b_aba:7} B");
+        assert_eq!(a_aba, 0, "steady-state ArticulatedBody::step allocated");
+    }
+    #[cfg(feature = "audio-efx")]
+    {
+        println!("         - Audio sends+Biquad+Limiter      : {a_efx:4} allocs, {b_efx:7} B");
+        assert_eq!(a_efx, 0, "steady-state Audio EFX allocated");
+    }
     Ok(())
 }
 

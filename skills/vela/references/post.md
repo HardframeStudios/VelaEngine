@@ -40,9 +40,11 @@ let jitter_uv = post.jitter_uv(extent);
 let raster_clip = post::jitter_projection(projection, jitter_uv) * view; // render scene into hdr + z
 post.encode(&queue, &mut encoder, PostInputs { color: &hdr, depth: &z, velocity: None, target: &target },
     PostFrame { projection, view, jitter_uv, delta_seconds: dt.as_secs_f32(), exposure: 1., ..Default::default() });
-// Precompiled WGSL hooks (zero runtime `glsl` needed — compile in build.rs via vela-shader + post::contracts::{pre_tonemap_contract, display_transform_contract} + post::graph::{post_shader_include_dir, pre_tonemap_glsl_source, display_transform_glsl_source}):
-post.set_display_transform_wgsl(Some(DISPLAY_WGSL))?; // or set_display_transform_module(Some(&module))
-post.set_pre_tonemap_wgsl(Some(PRE_WGSL))?;           // or set_pre_tonemap_module(Some(&module))
+// Precompiled WGSL hooks (zero runtime `glsl` needed — build.rs can depend on `shader-contracts` with ZERO `wgpu`! Use `post::contracts::{pre_tonemap_contract, display_transform_contract, post_shader_include_dir, pre_tonemap_glsl_source, display_transform_glsl_source}`):
+post.set_display_transform_wgsl(Some(DISPLAY_WGSL))?; // auto-invalidates cached plans; or set_display_transform_module[_with_layout](...)
+post.set_pre_tonemap_wgsl(Some(PRE_WGSL))?;           // or set_pre_tonemap_module[_with_layout](...)
+// Dynamic custom `set = 1` bind group updates (zero plan rebuild): post.set_display_transform_bind_group(Some(bg)); post.set_pre_tonemap_bind_group(Some(bg));
+// CMOS shadow-toe grain & custom uniform params: `Lens { grain_model: GrainModel::CmosShadowToe, shadow_grain, chroma_grain, .. }`, `PostSettings::user_params: [[f32; 4]; 4]` (visible as `frame.user_params[4]` in hooks), `post-serde` derives `Serialize`/`Deserialize` on all settings, and `PostProcessor::time` wraps cleanly at `TIME_WRAP_PERIOD = 4096.0`.
 // Runtime GLSL hooks (require `glsl` feature; `None` restores built-in):
 post.set_display_transform(Some("return color / (1.0 + color);"))?; // inside composite (vec3 color, vec2 uv); keeps TAA/meter history!
 post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;  // before TAA/meter/bloom

@@ -1,6 +1,6 @@
 //! One processor per camera. All passes are recorded into the caller's encoder.
 use crate::{
-    AgxLook, JITTER, PostFrame, PostSettings,
+    AgxLook, GrainModel, JITTER, PostFrame, PostSettings,
     graph::{Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
@@ -18,6 +18,10 @@ pub struct PostInputs<'a> {
     /// Distinct render attachment matching the processor's output format.
     pub target: &'a w::TextureView,
 }
+
+/// Period (in seconds) at which [`PostProcessor::time`] wraps to prevent `f32` precision drift
+/// in procedural shader noise/ripples during multi-hour sessions.
+pub const TIME_WRAP_PERIOD: f32 = 4096.0;
 
 pub struct PostProcessor {
     #[cfg(feature = "dynamic-resolution")]
@@ -102,6 +106,13 @@ impl PostProcessor {
     /// [`crate::graph::display_transform_glsl_source`] against
     /// [`crate::contracts::display_transform_contract`]. Works without the runtime `glsl` feature.
     /// `None` restores the built-in display transform.
+    /// Invalidate cached render-graph plans after changing the display-transform pipeline.
+    pub fn invalidate_display_transform(&mut self) {
+        if let Some(targets) = &mut self.targets {
+            targets.plans = Default::default();
+        }
+    }
+
     pub fn set_display_transform_wgsl(
         &mut self,
         wgsl: Option<&str>,
@@ -109,6 +120,7 @@ impl PostProcessor {
         self.pipelines.display_transform = wgsl
             .map(|src| self.pipelines.display_transform_wgsl(src))
             .transpose()?;
+        self.invalidate_display_transform();
         Ok(self)
     }
 
@@ -118,6 +130,58 @@ impl PostProcessor {
     pub fn set_display_transform_module(&mut self, module: Option<&w::ShaderModule>) -> &mut Self {
         self.pipelines.display_transform =
             module.map(|m| self.pipelines.display_transform_module(m));
+        self.invalidate_display_transform();
+        self
+    }
+
+    /// Install a display-transform [`w::ShaderModule`] with an optional user `set = 1`
+    /// [`w::BindGroupLayout`] for custom gameplay uniforms or textures.
+    pub fn set_display_transform_module_with_layout(
+        &mut self,
+        module: Option<&w::ShaderModule>,
+        user_layout: Option<&w::BindGroupLayout>,
+    ) -> &mut Self {
+        self.pipelines.display_transform = module.map(|m| {
+            self.pipelines
+                .display_transform_module_with_layout(m, user_layout)
+        });
+        if module.is_none() {
+            self.pipelines.display_user_group = None;
+        }
+        self.invalidate_display_transform();
+        self
+    }
+
+    /// Install a pre-tonemap [`w::ShaderModule`] with an optional user `set = 1`
+    /// [`w::BindGroupLayout`].
+    pub fn set_pre_tonemap_module_with_layout(
+        &mut self,
+        module: Option<&w::ShaderModule>,
+        user_layout: Option<&w::BindGroupLayout>,
+    ) -> &mut Self {
+        self.pipelines.custom = module.map(|m| {
+            self.pipelines
+                .custom_tonemap_module_with_layout(m, user_layout)
+        });
+        if module.is_none() {
+            self.pipelines.custom_user_group = None;
+        }
+        self.targets = None;
+        self.reset_history();
+        self
+    }
+
+    /// Attach or swap the per-frame `set = 1` [`w::BindGroup`] bound by a custom display-transform
+    /// hook without rebuilding cached render-graph plans.
+    pub fn set_display_transform_bind_group(&mut self, group: Option<w::BindGroup>) -> &mut Self {
+        self.pipelines.display_user_group = group;
+        self
+    }
+
+    /// Attach or swap the per-frame `set = 1` [`w::BindGroup`] bound by a custom pre-tonemap hook
+    /// without rebuilding cached render-graph plans.
+    pub fn set_pre_tonemap_bind_group(&mut self, group: Option<w::BindGroup>) -> &mut Self {
+        self.pipelines.custom_user_group = group;
         self
     }
 
@@ -149,9 +213,7 @@ impl PostProcessor {
         self.pipelines.display_transform = body
             .map(|body| self.pipelines.display_transform_pipeline(body))
             .transpose()?;
-        if let Some(targets) = &mut self.targets {
-            targets.plans = Default::default();
-        }
+        self.invalidate_display_transform();
         Ok(self)
     }
 
@@ -262,7 +324,7 @@ impl PostProcessor {
         }
         let index = self.frame_index as usize & 1;
         let dt = frame.delta_seconds.clamp(0., 0.5);
-        self.time += dt;
+        self.time = (self.time + dt).rem_euclid(TIME_WRAP_PERIOD);
         let previous = self.previous.filter(|old| {
             old.view.row(2).truncate().dot(frame.view.row(2).truncate()) > 0.7
                 && old.projection.z_axis.w == frame.projection.z_axis.w
@@ -385,6 +447,8 @@ pub struct FrameUniform {
     pub agx: [f32; 4],
     pub water_absorption: [f32; 4],
     pub glass_tint: [f32; 4],
+    pub grain_params: [f32; 4],
+    pub user_params: [[f32; 4]; 4],
 }
 const _: () = assert!(size_of::<FrameUniform>() as u64 == crate::contracts::FRAME_BYTES);
 
@@ -554,6 +618,16 @@ impl FrameUniform {
                 .max(Vec3::ZERO)
                 .extend(g.ambient_glint.max(0.))
                 .to_array(),
+            grain_params: [
+                s.lens.shadow_grain.clamp(0., 0.5),
+                s.lens.chroma_grain.clamp(0., 0.5),
+                match s.lens.grain_model {
+                    GrainModel::FilmicMidtone => 0.,
+                    GrainModel::CmosShadowToe => 1.,
+                },
+                0.,
+            ],
+            user_params: s.user_params,
         }
     }
 }

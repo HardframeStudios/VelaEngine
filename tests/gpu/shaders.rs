@@ -223,12 +223,15 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "pbr"))
         + usize::from(cfg!(feature = "gpu-skinning"))
         + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")))
-        + usize::from(cfg!(feature = "crawler-view"));
+        + usize::from(cfg!(feature = "crawler-view"))
+        + usize::from(cfg!(feature = "debug-draw"));
     assert_eq!(root.len(), total);
     let mut checked = 0usize;
     for contract in root {
         let wgsl: Cow<'static, str> = match contract.name.as_ref() {
             "scene" => Cow::Borrowed(gpu::SHADER),
+            #[cfg(feature = "debug-draw")]
+            "debug_lines" => Cow::Borrowed(vela::debug_draw::DEBUG_LINES_SHADER),
             #[cfg(feature = "particle-sprites")]
             "sprites" => Cow::Borrowed(gpu::effects::SPRITES_SHADER),
             #[cfg(feature = "gpu-water")]

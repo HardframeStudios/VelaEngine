@@ -1,4 +1,4 @@
-use crate::{Capsule, Contact, Filter, Shape, SpatialWorld, SweepHit};
+use crate::{Capsule, Contact, Filter, OrientedCapsule, Shape, SpatialWorld, SweepHit};
 use glam::Vec3;
 
 impl Capsule {
@@ -73,6 +73,11 @@ impl Capsule {
             Shape::Capsule(c) => Shape::Capsule(Self {
                 center: Vec3::ZERO,
                 ..c
+            }),
+            Shape::OrientedCapsule(c) => Shape::OrientedCapsule(OrientedCapsule {
+                a: c.a - origin,
+                b: c.b - origin,
+                radius: c.radius,
             }),
             Shape::Triangle(t) => Shape::Triangle(t.map(|p| p - origin)),
         };
@@ -216,6 +221,113 @@ impl SpatialWorld {
             return;
         }
         // Retain contacts that conservative advancement accepts within its gap tolerance.
+        let mut bounds = body.bounds();
+        bounds.half += Vec3::splat(body.sweep_tolerance());
+        self.query_limits(bounds.swept_limits(delta), filter, |c| {
+            if let Some(hit) = body.sweep(c.shape, delta) {
+                visit(c.id, hit);
+            }
+        });
+    }
+}
+
+impl OrientedCapsule {
+    #[inline]
+    pub fn sweep_tolerance(self) -> f32 {
+        (self.radius * 1e-4).max(1e-5)
+    }
+
+    /// Conservative advancement of an oriented capsule along `delta` against `shape`.
+    pub fn sweep(self, shape: Shape, delta: Vec3) -> Option<SweepHit> {
+        if !self.valid() || !delta.is_finite() {
+            return None;
+        }
+        let mut fraction = 0.0_f32;
+        let tolerance = self.sweep_tolerance();
+        for _ in 0..32 {
+            let step = delta * fraction;
+            let body = Self {
+                a: self.a + step,
+                b: self.b + step,
+                radius: self.radius,
+            };
+            let mut contact = body.separation(shape)?;
+            let closing = -contact.normal.dot(delta);
+            if contact.depth >= -tolerance {
+                if fraction == 0. && contact.depth <= tolerance && closing <= 0. {
+                    return None;
+                }
+                contact.depth = if fraction == 0. {
+                    contact.depth.max(0.)
+                } else {
+                    0.
+                };
+                return Some(SweepHit { fraction, contact });
+            }
+            if closing <= 0. {
+                return None;
+            }
+            let next = fraction - contact.depth / closing;
+            if next > 1. {
+                return None;
+            }
+            if next == fraction {
+                contact.depth = 0.;
+                return Some(SweepHit { fraction, contact });
+            }
+            fraction = next;
+        }
+        None
+    }
+}
+
+impl SpatialWorld {
+    /// Overlap test between an arbitrary-orientation [`OrientedCapsule`] and static/dynamic colliders.
+    pub fn overlap_oriented_capsule(
+        &self,
+        body: OrientedCapsule,
+        filter: Filter,
+        mut visit: impl FnMut(u32, Contact),
+    ) {
+        if !body.valid() {
+            return;
+        }
+        self.query(body.bounds(), filter, |c| {
+            if let Some(contact) = body.separation(c.shape).filter(|h| h.depth >= 0.) {
+                visit(c.id, contact);
+            }
+        });
+    }
+
+    /// Sweep an arbitrary-orientation [`OrientedCapsule`] along `delta`, returning the earliest hit.
+    pub fn sweep_oriented_capsule(
+        &self,
+        body: OrientedCapsule,
+        delta: Vec3,
+        filter: Filter,
+    ) -> Option<(u32, SweepHit)> {
+        let mut best = None;
+        self.sweep_oriented_capsule_hits(body, delta, filter, |id, hit| {
+            if best.is_none_or(|(old_id, old): (u32, SweepHit)| {
+                (hit.fraction, -hit.contact.depth, id) < (old.fraction, -old.contact.depth, old_id)
+            }) {
+                best = Some((id, hit));
+            }
+        });
+        best
+    }
+
+    /// Visit all blocking contacts along an [`OrientedCapsule`] sweep.
+    pub fn sweep_oriented_capsule_hits(
+        &self,
+        body: OrientedCapsule,
+        delta: Vec3,
+        filter: Filter,
+        mut visit: impl FnMut(u32, SweepHit),
+    ) {
+        if !body.valid() || !delta.is_finite() {
+            return;
+        }
         let mut bounds = body.bounds();
         bounds.half += Vec3::splat(body.sweep_tolerance());
         self.query_limits(bounds.swept_limits(delta), filter, |c| {

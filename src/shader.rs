@@ -1,6 +1,8 @@
 //! Unified GLSL (`#version 450`) and TSL (Rust arena) shader pipeline targeting Vela's
 //! common [`ShaderContract`] → WGSL → `wgpu` backend.
 
+#[cfg(feature = "debug-draw")]
+pub use crate::shader_contracts::debug_lines_contract;
 #[cfg(all(feature = "gpu-skinning", feature = "post"))]
 pub use crate::shader_contracts::deformation_contract;
 #[cfg(feature = "hud")]

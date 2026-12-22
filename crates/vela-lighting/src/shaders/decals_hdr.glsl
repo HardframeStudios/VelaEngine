@@ -20,6 +20,7 @@ struct DecalInstance {
     vec4 color_alpha; // linear rgb + opacity
     vec4 uv_rect;     // u0, v0, u_scale, v_scale
     vec4 material;    // x = roughness, y = wet_spec_boost, z = min_normal_cos, w = depth_edge_fade
+    vec4 params;      // x = age, y = stable_seed, z = drip_rate, w = kind (0 splatter, 1 spall, 2 scorch)
 };
 
 layout(std430, set = 1, binding = 1) readonly buffer DecalsBuf {
@@ -72,14 +73,52 @@ vec3 reconstruct_world(vec2 uv, float z_ndc) {
     return frame.eye.xyz + h.xyz * (1.0 / max(abs(h.w), 1.0e-7)) * sign(h.w);
 }
 
-// Smooth organic splatter silhouette when no external albedo texture is bound.
-float procedural_splatter_mask(vec2 uv, uint seed) {
+// Stable-seed procedural decal mask: kind 0 = splatter + wall gravity drips, 1 = spall, 2 = scorch.
+float procedural_decal_mask(vec2 uv, vec4 params, vec2 grav_dir, float wall_factor) {
     vec2 p = uv * 2.0 - 1.0;
     float r = length(p);
     float ang = atan(p.y, p.x);
-    float ph = float(seed & 255u) * 0.618034;
+    float age = max(params.x, 0.0);
+    float ph = fract(params.y * 0.61803399) * 6.2831853;
+    float drip_rate = max(params.z, 0.0);
+    int kind = int(params.w + 0.5);
+
+    if (kind == 1) {
+        // Chipped impact spall crater.
+        float chip = 0.18 * sin(ang * 5.0 + ph) + 0.11 * cos(ang * 9.0 - ph * 1.9) + 0.07 * sin(ang * 13.0 + ph * 2.7);
+        return 1.0 - smoothstep(0.46 + chip, 0.78 + chip, r);
+    }
+    if (kind == 2) {
+        // Soft radial scorch / blast soot.
+        float streak = 0.10 * sin(ang * 4.0 + ph) + 0.06 * cos(ang * 8.0 - ph * 1.4);
+        return exp(-3.4 * r * r) * (1.0 - smoothstep(0.70 + streak, 1.02 + streak, r));
+    }
+
+    // Kind 0: organic wet splatter with optional world-gravity wall drips.
     float wobble = 0.14 * sin(ang * 3.0 + ph) + 0.09 * sin(ang * 7.0 - ph * 1.7) + 0.05 * cos(ang * 11.0 + ph * 2.3);
-    return 1.0 - smoothstep(0.62 + wobble, 0.92 + wobble, r);
+    float mask = 1.0 - smoothstep(0.62 + wobble, 0.92 + wobble, r);
+
+    float drip_len = clamp(age * drip_rate * wall_factor, 0.0, 0.85);
+    if (drip_len > 0.01) {
+        vec2 perp = vec2(-grav_dir.y, grav_dir.x);
+        float along = dot(p, grav_dir);
+        float across = dot(p, perp);
+        for (int di = 0; di < 3; di = di + 1) {
+            float fi = float(di);
+            float lane_off = (fi - 1.0) * 0.26 + 0.08 * sin(ph * (1.7 + fi) + fi * 2.3);
+            float lane_len = drip_len * (0.65 + 0.35 * fract(sin(ph + fi * 4.17) * 43758.5453));
+            float start_a = 0.20 + 0.12 * cos(ph + fi * 1.9);
+            float end_a = min(start_a + lane_len, 0.94);
+            float t_along = clamp((along - start_a) / max(end_a - start_a, 0.02), 0.0, 1.0);
+            float half_w = mix(0.055, 0.032, t_along) + 0.025 * smoothstep(0.75, 1.0, t_along);
+            float d_lat = abs(across - lane_off);
+            float in_span = smoothstep(start_a - 0.06, start_a + 0.04, along)
+                * (1.0 - smoothstep(end_a - 0.04, end_a + 0.05, along));
+            float trail = (1.0 - smoothstep(half_w * 0.55, half_w, d_lat)) * in_span;
+            mask = max(mask, trail);
+        }
+    }
+    return mask;
 }
 
 void main() {
@@ -125,7 +164,11 @@ void main() {
         albedo *= s.rgb;
         tex_alpha = s.a;
     } else {
-        tex_alpha = procedural_splatter_mask(uv01, v_inst);
+        vec2 grav_raw = (d.inv_model * vec4(0.0, -1.0, 0.0, 0.0)).xy;
+        float grav_len = length(grav_raw);
+        vec2 grav_dir = (grav_len > 1.0e-4) ? (grav_raw / grav_len) : vec2(0.0, -1.0);
+        float wall_factor = clamp(1.0 - abs(proj_axis.y), 0.0, 1.0);
+        tex_alpha = procedural_decal_mask(uv01, d.params, grav_dir, wall_factor);
     }
 
     float alpha = clamp(d.color_alpha.a * tex_alpha * angle_fade * z_edge, 0.0, 1.0);
@@ -139,7 +182,9 @@ void main() {
     float nv = clamp(dot(n, v), 0.001, 1.0);
     float view_depth = max(dot(frame.view_z_row, vec4(world_p, 1.0)), 0.001);
 
-    float rough = clamp(d.material.x, 0.04, 1.0);
+    float dry = (d.params.w < 0.5 && d.params.x > 0.0) ? clamp(d.params.x * 0.015, 0.0, 0.45) : 0.0;
+    albedo *= mix(1.0, 0.72, dry);
+    float rough = clamp(mix(d.material.x, min(d.material.x + 0.35, 0.92), dry), 0.04, 1.0);
     float spec_boost = max(d.material.y, 0.0) * max(decals_u.params.y, 0.0);
     vec3 f0 = vec3(0.04);
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);

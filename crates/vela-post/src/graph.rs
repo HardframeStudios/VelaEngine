@@ -1,6 +1,7 @@
 //! Reusable GPU resources and two alternating binding plans. No texture copies,
 //! bind-group creation, pipeline compilation or host reads on a steady-state frame.
-use crate::{PostSettings, contracts::*, gpu::PostInputs};
+pub use crate::contracts::*;
+use crate::{PostSettings, gpu::PostInputs};
 use vela_shader::{CompiledShader, ShaderError};
 use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
 use wgpu as w;
@@ -32,6 +33,8 @@ pub struct Pipelines {
     pub output_format: w::TextureFormat,
     pub custom: Option<w::RenderPipeline>,
     pub display_transform: Option<w::RenderPipeline>,
+    pub custom_user_group: Option<w::BindGroup>,
+    pub display_user_group: Option<w::BindGroup>,
     #[cfg(feature = "motion-vectors")]
     pub velocity: w::RenderPipeline,
     #[cfg(feature = "taa")]
@@ -94,6 +97,8 @@ impl Pipelines {
             output_format: output,
             custom: None,
             display_transform: None,
+            custom_user_group: None,
+            display_user_group: None,
             #[cfg(feature = "motion-vectors")]
             velocity: pass("velocity_fs", HDR),
             #[cfg(feature = "taa")]
@@ -109,9 +114,40 @@ impl Pipelines {
         }
     }
 
+    pub fn pipeline_layout_with_user(
+        &self,
+        label: &str,
+        user_layout: Option<&w::BindGroupLayout>,
+    ) -> w::PipelineLayout {
+        let layouts: &[Option<&w::BindGroupLayout>] = match user_layout {
+            Some(extra) => &[Some(&self.layout), Some(extra)],
+            None => &[Some(&self.layout)],
+        };
+        self.device
+            .create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: layouts,
+                immediate_size: 0,
+            })
+    }
+
     /// Build the pre-tonemap pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `custom_fs`).
     pub fn custom_tonemap_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
-        fullscreen(&self.device, &self.render_layout, module, "custom_fs", HDR)
+        self.custom_tonemap_module_with_layout(module, None)
+    }
+
+    /// Build the pre-tonemap pass with an optional user `set = 1` [`w::BindGroupLayout`].
+    pub fn custom_tonemap_module_with_layout(
+        &self,
+        module: &w::ShaderModule,
+        user_layout: Option<&w::BindGroupLayout>,
+    ) -> w::RenderPipeline {
+        if let Some(extra) = user_layout {
+            let layout = self.pipeline_layout_with_user("post custom user layout", Some(extra));
+            fullscreen(&self.device, &layout, module, "custom_fs", HDR)
+        } else {
+            fullscreen(&self.device, &self.render_layout, module, "custom_fs", HDR)
+        }
     }
 
     /// Build the pre-tonemap pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
@@ -125,13 +161,33 @@ impl Pipelines {
 
     /// Build the final display pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `composite_fs`).
     pub fn display_transform_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
-        fullscreen(
-            &self.device,
-            &self.render_layout,
-            module,
-            "composite_fs",
-            self.output_format,
-        )
+        self.display_transform_module_with_layout(module, None)
+    }
+
+    /// Build the final display pass with an optional user `set = 1` [`w::BindGroupLayout`].
+    pub fn display_transform_module_with_layout(
+        &self,
+        module: &w::ShaderModule,
+        user_layout: Option<&w::BindGroupLayout>,
+    ) -> w::RenderPipeline {
+        if let Some(extra) = user_layout {
+            let layout = self.pipeline_layout_with_user("post display user layout", Some(extra));
+            fullscreen(
+                &self.device,
+                &layout,
+                module,
+                "composite_fs",
+                self.output_format,
+            )
+        } else {
+            fullscreen(
+                &self.device,
+                &self.render_layout,
+                module,
+                "composite_fs",
+                self.output_format,
+            )
+        }
     }
 
     /// Build the final display pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
@@ -197,73 +253,6 @@ impl Pipelines {
             ],
         })
     }
-}
-
-/// On-disk shader include directory containing `fullscreen.glsl`, `frame.glsl`, and `composite.glsl`
-/// so build scripts can compile pre-tonemap and display-transform hooks via `vela-shader` without
-/// enabling runtime `glsl`.
-pub const fn post_shader_include_dir() -> &'static str {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")
-}
-
-/// Wrap a GLSL function body (`vec3 radiance, vec2 uv` in scope) into a complete `#version 450`
-/// pre-tonemap shader source for build-time compilation against [`crate::contracts::pre_tonemap_contract`].
-pub fn pre_tonemap_glsl_source(body: &str) -> String {
-    format!(
-        r#"#version 450
-#include "fullscreen.glsl"
-#ifdef STAGE_FRAGMENT
-#include "frame.glsl"
-vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
-void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
-#endif"#
-    )
-}
-
-/// Wrap a GLSL display-transform body (`vec3 color, vec2 uv` in scope) into a complete `#version 450`
-/// composite shader source for build-time compilation against [`crate::contracts::display_transform_contract`].
-pub fn display_transform_glsl_source(body: &str) -> String {
-    format!(
-        r#"#version 450
-#define VELA_DISPLAY_TRANSFORM
-#include "fullscreen.glsl"
-#ifdef STAGE_FRAGMENT
-#include "frame.glsl"
-vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
-#include "composite.glsl"
-#endif"#
-    )
-}
-
-/// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no device.
-#[cfg(feature = "glsl")]
-pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
-    let glsl = pre_tonemap_glsl_source(body);
-    vela_shader::compile_glsl_str(
-        &glsl,
-        &[
-            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
-            ("frame.glsl", include_str!("shaders/frame.glsl")),
-        ],
-        crate::contracts::pre_tonemap_contract(),
-    )
-}
-
-/// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
-/// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
-/// filmic/AgX transform inside the final composite pass. Needs no device.
-#[cfg(feature = "glsl")]
-pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
-    let glsl = display_transform_glsl_source(body);
-    vela_shader::compile_glsl_str(
-        &glsl,
-        &[
-            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
-            ("frame.glsl", include_str!("shaders/frame.glsl")),
-            ("composite.glsl", include_str!("shaders/composite.glsl")),
-        ],
-        crate::contracts::display_transform_contract(),
-    )
 }
 
 pub fn fullscreen(
@@ -527,12 +516,15 @@ impl Targets {
         let meter = &self.meter[index];
         let mut source = inputs.color;
         if let (Some(custom), Some(view)) = (&p.custom, &self.custom) {
-            steps.push(Step::draw(
-                custom,
-                p.bind(inputs, source, source, old_meter),
-                view,
-                false,
-            ));
+            steps.push(Step::Draw {
+                pipeline: custom.clone(),
+                group: p.bind(inputs, source, source, old_meter),
+                view: Some(view.clone()),
+                #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+                velocity: None,
+                add: false,
+                user_hook: UserHook::PreTonemap,
+            });
             source = view;
         }
         let velocity = inputs.velocity.cloned();
@@ -551,6 +543,7 @@ impl Targets {
                 #[cfg(feature = "motion-vectors")]
                 velocity: self.velocity.clone(),
                 add: false,
+                user_hook: UserHook::None,
             });
             source = &history[index];
         }
@@ -616,6 +609,11 @@ impl Targets {
         }
         let bloom = self.bloom.first().unwrap_or(source);
         let composite = p.display_transform.as_ref().unwrap_or(&p.composite);
+        let display_hook = if p.display_transform.is_some() {
+            UserHook::DisplayTransform
+        } else {
+            UserHook::None
+        };
         steps.push(Step::Draw {
             pipeline: composite.clone(),
             group: p.bind(inputs, source, bloom, meter),
@@ -623,6 +621,7 @@ impl Targets {
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]
             velocity: None,
             add: false,
+            user_hook: display_hook,
         });
         Plan {
             color: inputs.color.clone(),
@@ -682,6 +681,7 @@ impl Plan {
                     #[cfg(all(feature = "taa", feature = "motion-vectors"))]
                     velocity,
                     add,
+                    user_hook,
                 } => {
                     let load = if *add {
                         w::LoadOp::Load
@@ -720,11 +720,32 @@ impl Plan {
                     });
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, group, &[]);
+                    match user_hook {
+                        UserHook::None => {}
+                        UserHook::PreTonemap => {
+                            if let Some(bg) = &p.custom_user_group {
+                                pass.set_bind_group(1, bg, &[]);
+                            }
+                        }
+                        UserHook::DisplayTransform => {
+                            if let Some(bg) = &p.display_user_group {
+                                pass.set_bind_group(1, bg, &[]);
+                            }
+                        }
+                    }
                     pass.draw(0..3, 0..1);
                 }
             }
         }
     }
+}
+
+/// Identifies whether a render step accepts a user-supplied `set = 1` bind group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserHook {
+    None,
+    PreTonemap,
+    DisplayTransform,
 }
 
 pub enum Step {
@@ -739,6 +760,7 @@ pub enum Step {
         #[cfg(all(feature = "taa", feature = "motion-vectors"))]
         velocity: Option<w::TextureView>,
         add: bool,
+        user_hook: UserHook,
     },
 }
 impl Step {
@@ -755,6 +777,7 @@ impl Step {
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]
             velocity: None,
             add,
+            user_hook: UserHook::None,
         }
     }
 }

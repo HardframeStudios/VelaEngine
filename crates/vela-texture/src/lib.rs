@@ -17,7 +17,7 @@ pub use pbr::{AlphaMode, MaterialTable, PbrMaterial, pack_orm, pack_ormh};
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
-pub use gpu::{SamplerConfig, Texture};
+pub use gpu::{SamplerCache, SamplerConfig, SamplerKey, Texture};
 #[cfg(feature = "ktx2")]
 pub mod container;
 #[cfg(feature = "ktx2")]

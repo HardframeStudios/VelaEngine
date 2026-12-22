@@ -286,6 +286,8 @@ pub struct SupportBest {
     pub wall: Option<(Vec3A, f32)>,
     pub floor_dist2: f32,
     pub floor: Option<(Vec3A, f32)>,
+    /// Minimum vertical crest rise `(top_y - p.y)` required to treat a steep face as a climbable wall.
+    pub min_wall_rise: f32,
 }
 
 impl Default for SupportBest {
@@ -295,16 +297,25 @@ impl Default for SupportBest {
             wall: None,
             floor_dist2: f32::INFINITY,
             floor: None,
+            min_wall_rise: 0.0,
         }
     }
 }
 
 impl SupportBest {
     #[inline(always)]
+    pub fn with_min_wall_rise(min_wall_rise: f32) -> Self {
+        Self {
+            min_wall_rise: min_wall_rise.max(0.0),
+            ..Self::default()
+        }
+    }
+
+    #[inline(always)]
     pub fn consider(&mut self, normal: Vec3, dist2: f32, top_y: f32, p_y: f32, wall_normal_y: f32) {
         if normal.y.abs() < wall_normal_y {
             let rise = (top_y - p_y).max(0.0);
-            if dist2 < self.wall_dist2 {
+            if rise >= self.min_wall_rise && dist2 < self.wall_dist2 {
                 self.wall_dist2 = dist2;
                 self.wall = Some((Vec3A::from(normal), rise));
             }
@@ -474,6 +485,153 @@ pub fn query_support_blocks(
             let d_plane = n.dot(p) - blk.d[k];
             if d_plane >= -skin && d_plane <= skin {
                 best.consider(n, d2, blk.top_y[k], p.y, wall_normal_y);
+            }
+        }
+    }
+}
+
+/// Four dynamic collider AABBs packed in 16-byte-aligned SoA form for SIMD broadphase culling.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub struct DynamicBlock4 {
+    pub min_x: [f32; 4],
+    pub max_x: [f32; 4],
+    pub min_y: [f32; 4],
+    pub max_y: [f32; 4],
+    pub min_z: [f32; 4],
+    pub max_z: [f32; 4],
+    pub indices: [u32; 4],
+    pub active_mask: u32,
+}
+
+impl Default for DynamicBlock4 {
+    fn default() -> Self {
+        Self {
+            min_x: [f32::INFINITY; 4],
+            max_x: [f32::NEG_INFINITY; 4],
+            min_y: [f32::INFINITY; 4],
+            max_y: [f32::NEG_INFINITY; 4],
+            min_z: [f32::INFINITY; 4],
+            max_z: [f32::NEG_INFINITY; 4],
+            indices: [0; 4],
+            active_mask: 0,
+        }
+    }
+}
+
+/// SIMD 4-wide (NEON / SSE2 / scalar) broadphase over [`DynamicBlock4`]s, invoking `visit(dynamic_index)`
+/// only for colliders whose AABB overlaps the sphere `[p - r, p + r]`.
+#[inline(always)]
+pub fn visit_dynamic_blocks(
+    blocks: &[DynamicBlock4],
+    p: Vec3,
+    r: f32,
+    mut visit: impl FnMut(usize),
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let lo = p - Vec3::splat(r);
+    let hi = p + Vec3::splat(r);
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; every `DynamicBlock4` row is 16-byte aligned `[f32; 4]`.
+        unsafe {
+            let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            let lox = vdupq_n_f32(lo.x);
+            let hix = vdupq_n_f32(hi.x);
+            let loy = vdupq_n_f32(lo.y);
+            let hiy = vdupq_n_f32(hi.y);
+            let loz = vdupq_n_f32(lo.z);
+            let hiz = vdupq_n_f32(hi.z);
+            for blk in blocks {
+                let mx = vandq_u32(
+                    vcgeq_f32(hix, vld1q_f32(blk.min_x.as_ptr())),
+                    vcleq_f32(lox, vld1q_f32(blk.max_x.as_ptr())),
+                );
+                let my = vandq_u32(
+                    vcgeq_f32(hiy, vld1q_f32(blk.min_y.as_ptr())),
+                    vcleq_f32(loy, vld1q_f32(blk.max_y.as_ptr())),
+                );
+                let mz = vandq_u32(
+                    vcgeq_f32(hiz, vld1q_f32(blk.min_z.as_ptr())),
+                    vcleq_f32(loz, vld1q_f32(blk.max_z.as_ptr())),
+                );
+                let m = vandq_u32(mx, vandq_u32(my, mz));
+                if vmaxvq_u32(m) == 0 {
+                    continue;
+                }
+                let mut bits = vaddvq_u32(vandq_u32(m, lane_bits)) & blk.active_mask;
+                while bits != 0 {
+                    let k = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    // SAFETY: `bits` is masked by `blk.active_mask <= 0xF`, so `k < 4`.
+                    visit(*blk.indices.get_unchecked(k) as usize);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is enabled; every `DynamicBlock4` row is 16-byte aligned `[f32; 4]`.
+        unsafe {
+            let lox = _mm_set1_ps(lo.x);
+            let hix = _mm_set1_ps(hi.x);
+            let loy = _mm_set1_ps(lo.y);
+            let hiy = _mm_set1_ps(hi.y);
+            let loz = _mm_set1_ps(lo.z);
+            let hiz = _mm_set1_ps(hi.z);
+            for blk in blocks {
+                let mx = _mm_and_ps(
+                    _mm_cmpge_ps(hix, _mm_load_ps(blk.min_x.as_ptr())),
+                    _mm_cmple_ps(lox, _mm_load_ps(blk.max_x.as_ptr())),
+                );
+                let my = _mm_and_ps(
+                    _mm_cmpge_ps(hiy, _mm_load_ps(blk.min_y.as_ptr())),
+                    _mm_cmple_ps(loy, _mm_load_ps(blk.max_y.as_ptr())),
+                );
+                let mz = _mm_and_ps(
+                    _mm_cmpge_ps(hiz, _mm_load_ps(blk.min_z.as_ptr())),
+                    _mm_cmple_ps(loz, _mm_load_ps(blk.max_z.as_ptr())),
+                );
+                let mut bits =
+                    (_mm_movemask_ps(_mm_and_ps(mx, _mm_and_ps(my, mz))) as u32) & blk.active_mask;
+                while bits != 0 {
+                    let k = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    // SAFETY: `bits` is masked by `blk.active_mask <= 0xF`, so `k < 4`.
+                    visit(*blk.indices.get_unchecked(k) as usize);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )))]
+    {
+        for blk in blocks {
+            let mut bits = blk.active_mask;
+            while bits != 0 {
+                let k = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if hi.x >= blk.min_x[k]
+                    && lo.x <= blk.max_x[k]
+                    && hi.y >= blk.min_y[k]
+                    && lo.y <= blk.max_y[k]
+                    && hi.z >= blk.min_z[k]
+                    && lo.z <= blk.max_z[k]
+                {
+                    visit(blk.indices[k] as usize);
+                }
             }
         }
     }

@@ -36,10 +36,11 @@ let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
     }),
     ..Default::default()
 });
+// Optional multi-light spotlight on `Sprites::new_alpha_lit`: `sprites.light.spot = SpriteSpot::from(extra_spot);`
 sprites.draw(&mut pass);
 ```
 
 ## `Aetherloom` (`aetherloom`) & GPU `Particles` (`gpu-particles`)
 
-- **`Aetherloom`:** `Fields` trait (`velocity`, `ceiling`, `surface -> Option<Contact>`, **`sweep(from, to) -> Option<SweepContact>`** for 3D raycast walls/ceilings/stairs with `Event::normal`), `Module::{Vortex, Follow, Custom}`, `Collision::{Ignore, Kill, Bounce(e)}`, `Trigger::{Impact, Death}`, `Route`, `Emitter::{ring_overwrite, burst_ring}` (zero steady-state allocs).
+- **`Aetherloom`:** `Fields` trait (`velocity`, `ceiling`, `surface -> Option<Contact>`, **`sweep(from, to) -> Option<SweepContact>`** for 3D raycast walls/ceilings/stairs carrying `collider_id: u32` onto `Event::collider_id` + `Event::normal`), `Module::{Vortex, Follow, Custom}`, `Collision::{Ignore, Kill, Bounce(e)}`, `Trigger::{Impact, Death}`, `Route`, `Emitter::{ring_overwrite, burst_ring}` (zero steady-state allocs).
 - **GPU `Particles`:** `Pipeline::new` (additive) or **`Pipeline::new_with_mode(&device, format, depth, ParticleBlendMode::{Additive, AlphaLit})`** (`ColorWrites::COLOR` for `AlphaLit`). · `Emitter { origin, half_extent, velocity, spread, gravity, lifetime, color, radius, emitting }` (no `Default`) · `Particles::new(&device, &p, count /* 1..=1<<24 */, emitter) -> Option<Self>` → `reset(&mut enc)`, `simulate(&p, &queue, &mut compute_pass, clip, aspect, dt)`, `draw(&p, &mut pass)`.

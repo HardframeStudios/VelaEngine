@@ -13,7 +13,7 @@ use vela::{
     animation::{
         AnimationClip, AnimationTrack, Channel, Influence, Interpolation, Joint, Local,
         MorphTargets, Skeleton, Skin, SurfacePoint,
-        archive::{AnimationAsset, Primitive},
+        archive::{AnimationAsset, Primitive, PrimitiveMaterial},
     },
     glam::{Mat4, Vec3, Vec4},
 };
@@ -400,5 +400,17 @@ pub fn primitive(
         indices: g.indices().to_vec(),
         influences,
         uvs: g.uvs().map(<[[f32; 2]]>::to_vec).unwrap_or_default(),
+        material: p.material().index().map(|_| {
+            let m = p.material();
+            let pbr = m.pbr_metallic_roughness();
+            PrimitiveMaterial {
+                name: m.name().unwrap_or_default().into(),
+                base_color: pbr.base_color_factor(),
+                roughness: pbr.roughness_factor().clamp(0.0, 1.0),
+                metalness: pbr.metallic_factor().clamp(0.0, 1.0),
+                emissive: m.emissive_factor(),
+                double_sided: m.double_sided(),
+            }
+        }),
     })
 }

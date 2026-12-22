@@ -215,12 +215,7 @@ fn colony_ceiling_shift_origin_scatter_scaled_and_chain_primitives() -> anyhow::
         &supports,
         &mut rest,
         &mut state,
-        vela::physics::crawlers::ChainStepInput {
-            goal: Vec3A::new(-5., 0., 0.),
-            time: 0.25,
-            dt: 1. / 90.,
-            ready: 1.,
-        },
+        vela::physics::crawlers::ChainStepInput::new(Vec3A::new(-5., 0., 0.), 0.25, 1. / 90., 1.),
         &loc_cfg,
     );
     let mut head_frame: Option<WormFrame> = None;

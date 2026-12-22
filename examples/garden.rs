@@ -369,7 +369,7 @@ impl GardenDemo {
             opts.port,
             opts.headless,
             Duration::from_millis(250),
-        );
+        )?;
         let paused = opts.frozen;
         let altitude = opts.altitude;
         let mut view = RenderList::new();

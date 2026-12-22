@@ -2067,3 +2067,128 @@ fn inspector_occluded_target_seeds_frame_zero_once_without_spinning() -> Result<
     );
     Ok(())
 }
+
+#[cfg(all(feature = "debug-draw", not(target_arch = "wasm32")))]
+#[test]
+fn debug_draw_renders_depth_and_xray_gizmos_and_preserves_alpha() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let mut debug =
+        vela::debug_draw::DebugDraw::new(&device, format, w::TextureFormat::Depth32Float, 64);
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .transform(Transform::from_position_rotation(
+            Vec3::new(0., 0., 3.),
+            Quat::IDENTITY,
+        ))
+        .with(Camera::perspective(55., 0.1, 20.))
+        .id();
+    let _probe_mat: Mat3 = Mat3::IDENTITY;
+    scene.update_world();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, cam, 32, 32)?;
+
+    // Depth-tested green cross at z=0 (occluded by depth=0.9) + X-ray red line across center (visible!).
+    debug.line(
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        [0.0, 1.0, 0.0, 1.0],
+    );
+    debug.capsule(
+        Vec3::new(-0.5, -0.3, 0.0),
+        Vec3::new(0.5, 0.3, 0.0),
+        0.15,
+        [0.2, 0.8, 1.0, 1.0],
+    );
+    debug.joint_cone(Vec3::ZERO, Vec3::Y, 0.4, 0.5, [1.0, 1.0, 0.0, 1.0]);
+    debug.contact(Vec3::ZERO, Vec3::Y, 0.25, [1.0, 0.5, 0.0, 1.0]);
+    debug.set_xray(true);
+    debug.line(
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        [1.0, 0.0, 0.0, 1.0],
+    );
+    debug.axes(Vec3::ZERO, _probe_mat, 0.5);
+    assert!(debug.line_count() > 20);
+    debug.upload(&device, &queue, list.clip);
+
+    let color_tex = support::target(&device, format, [32, 32]);
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_tex = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Depth32Float,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&Default::default());
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let _clear = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(0.95), // reverse-Z very close occluder blocks depth-tested z=0 lines
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    debug.encode_overlay(&mut enc, &color_view, Some(&depth_view));
+    queue.submit([enc.finish()]);
+    let px = support::read_pixels(&device, &queue, &color_tex)?;
+    let has_red_xray = px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[0] > 200 && p[1] < 40 && p[3] == 255);
+    assert!(
+        has_red_xray,
+        "expected X-ray red debug line rendered over reverse-Z occluder with alpha=255"
+    );
+    debug.clear();
+    assert_eq!(debug.line_count(), 0);
+
+    #[cfg(feature = "textures")]
+    {
+        let mut cache = vela::texture::SamplerCache::new();
+        let cfg_a = vela::texture::SamplerConfig::default().with_anisotropy(16);
+        let cfg_b = vela::texture::SamplerConfig::default().with_anisotropy(4);
+        let s1 = cache.get_or_create(&device, cfg_a);
+        let s2 = cache.get_or_create(&device, cfg_a);
+        let s3 = cache.get_or_create(&device, cfg_b);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+    }
+    Ok(())
+}

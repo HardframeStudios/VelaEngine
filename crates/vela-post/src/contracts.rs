@@ -1,6 +1,10 @@
+//! Pure-data shader contracts and GLSL wrapper helpers for `vela-post`.
+//! Has zero `wgpu` dependency so build scripts can compile custom post hooks offline.
+#[cfg(feature = "glsl")]
+use vela_shader::{CompiledShader, ShaderError};
 use vela_shader::{ShaderContract, StageMask, StorageFormat, StorageTextureAccess};
 
-pub const FRAME_BYTES: u64 = 32 * 16;
+pub const FRAME_BYTES: u64 = 37 * 16;
 
 /// Shared read-only frame inputs. Only the meter writes a storage texture.
 pub fn post_contract() -> ShaderContract {
@@ -40,9 +44,11 @@ pub fn post_contract() -> ShaderContract {
 }
 
 /// Contract for a pre-tonemap hook shader (`fullscreen_vs` + `custom_fs`) compatible with
-/// [`crate::gpu::PostProcessor::set_pre_tonemap_wgsl`].
+/// `PostProcessor::set_pre_tonemap_wgsl`. Excludes group 1 (`meter_out`) so callers may attach
+/// custom per-frame user uniforms/textures at `set = 1`.
 pub fn pre_tonemap_contract() -> ShaderContract {
     let mut contract = post_contract();
+    contract.bindings.retain(|b| b.group == 0);
     contract.entry_points.clear();
     contract
         .vertex_entry("fullscreen_vs")
@@ -50,11 +56,80 @@ pub fn pre_tonemap_contract() -> ShaderContract {
 }
 
 /// Contract for a display-transform hook shader (`fullscreen_vs` + `composite_fs`) compatible
-/// with [`crate::gpu::PostProcessor::set_display_transform_wgsl`].
+/// with `PostProcessor::set_display_transform_wgsl`. Excludes group 1 (`meter_out`) so callers
+/// may attach custom per-frame user uniforms/textures at `set = 1`.
 pub fn display_transform_contract() -> ShaderContract {
     let mut contract = post_contract();
+    contract.bindings.retain(|b| b.group == 0);
     contract.entry_points.clear();
     contract
         .vertex_entry("fullscreen_vs")
         .fragment_entry("composite_fs")
+}
+
+/// On-disk shader include directory containing `fullscreen.glsl`, `frame.glsl`, and `composite.glsl`
+/// so build scripts can compile pre-tonemap and display-transform hooks via `vela-shader` without
+/// pulling `wgpu` into `[build-dependencies]`.
+pub const fn post_shader_include_dir() -> &'static str {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")
+}
+
+/// Wrap a GLSL function body (`vec3 radiance, vec2 uv` in scope) into a complete `#version 450`
+/// pre-tonemap shader source for build-time compilation against [`pre_tonemap_contract`].
+pub fn pre_tonemap_glsl_source(body: &str) -> String {
+    format!(
+        r#"#version 450
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+vec3 custom_tonemap(vec3 radiance, vec2 uv) {{ {body} }}
+void main() {{ o_color = vec4(clamp(custom_tonemap(source(v_uv),v_uv),vec3(-65504.0),vec3(65504.0)),1.0); }}
+#endif"#
+    )
+}
+
+/// Wrap a GLSL display-transform body (`vec3 color, vec2 uv` in scope) into a complete `#version 450`
+/// composite shader source for build-time compilation against [`display_transform_contract`].
+pub fn display_transform_glsl_source(body: &str) -> String {
+    format!(
+        r#"#version 450
+#define VELA_DISPLAY_TRANSFORM
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
+#include "composite.glsl"
+#endif"#
+    )
+}
+
+/// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no GPU device.
+#[cfg(feature = "glsl")]
+pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let glsl = pre_tonemap_glsl_source(body);
+    vela_shader::compile_glsl_str(
+        &glsl,
+        &[
+            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+            ("frame.glsl", include_str!("shaders/frame.glsl")),
+        ],
+        pre_tonemap_contract(),
+    )
+}
+
+/// Compile a GLSL display-transform body with exposed/bloomed/graded linear HDR
+/// `vec3 color` and lens-warped `vec2 uv` in scope, replacing the built-in
+/// filmic/AgX transform inside the final composite pass. Needs no GPU device.
+#[cfg(feature = "glsl")]
+pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    let glsl = display_transform_glsl_source(body);
+    vela_shader::compile_glsl_str(
+        &glsl,
+        &[
+            ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
+            ("frame.glsl", include_str!("shaders/frame.glsl")),
+            ("composite.glsl", include_str!("shaders/composite.glsl")),
+        ],
+        display_transform_contract(),
+    )
 }

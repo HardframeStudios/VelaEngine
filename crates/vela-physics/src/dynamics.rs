@@ -121,6 +121,7 @@ impl Body {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct DynamicsConfig {
     /// Sweep every constraint projection against the world (default `true` for strict wall blocking).
     /// Setting `false` runs fast unswept PBD distance iterations followed by one sweep per moving body.

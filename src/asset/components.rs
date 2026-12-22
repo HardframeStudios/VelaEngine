@@ -141,11 +141,52 @@ impl ColorManagement {
     }
 }
 
+/// Packed component kind code (low 16 bits) + V4 flags (upper 16 bits).
+///
+/// Wrapped as a transparent newtype so `c.kind == CAMERA` fails to compile instead of silently
+/// returning `false` when V4 flags such as [`FLAG_ACTIVE`] or [`FLAG_CAST_SHADOW`] are set.
+/// Use [`Component::kind_code`] and [`Component::flags`] to inspect components.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable, PartialEq, Eq, Hash)]
+pub struct ComponentKind(pub u32);
+
+impl ComponentKind {
+    /// Construct from a low-16-bit kind code (e.g. [`CAMERA`], [`POINT`]) with zero flags.
+    #[inline]
+    pub const fn from_code(code: u32) -> Self {
+        Self(code & KIND_MASK)
+    }
+
+    /// Construct from a kind code and upper-16-bit flag mask.
+    #[inline]
+    pub const fn new(code: u32, flags: u32) -> Self {
+        Self((code & KIND_MASK) | (flags & !KIND_MASK))
+    }
+
+    /// Low-16-bit component kind code.
+    #[inline]
+    pub const fn kind_code(self) -> u32 {
+        self.0 & KIND_MASK
+    }
+
+    /// Upper-16-bit flag mask.
+    #[inline]
+    pub const fn flags(self) -> u32 {
+        self.0 & !KIND_MASK
+    }
+
+    /// Raw packed `u32` representation (matching on-disk `.vela` V4 layout).
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
 pub struct Component {
     pub node: u32,
-    pub kind: u32,
+    pub kind: ComponentKind,
     pub color: [f32; 3],
     /// Radiant power (W), sun irradiance, background strength or vertical FOV (degrees).
     pub value: f32,
@@ -154,17 +195,19 @@ pub struct Component {
     /// Render aspect ratio for perspective cameras; zero otherwise.
     pub aspect: f32,
 }
+const _: () = assert!(size_of::<Component>() == 36);
+
 impl Component {
     /// Component kind code stripped of upper-16-bit flags.
     #[inline]
     pub const fn kind_code(&self) -> u32 {
-        self.kind & KIND_MASK
+        self.kind.kind_code()
     }
 
     /// Upper-16-bit flag mask stored inside [`Self::kind`].
     #[inline]
     pub const fn flags(&self) -> u32 {
-        self.kind & !KIND_MASK
+        self.kind.flags()
     }
 
     /// Whether this light component casts shadows (`SUN` defaults to true unless
@@ -172,8 +215,8 @@ impl Component {
     #[inline]
     pub const fn cast_shadow(&self) -> bool {
         match self.kind_code() {
-            SUN => (self.kind & FLAG_NO_SHADOW) == 0,
-            POINT | SPOT | AREA => (self.kind & FLAG_CAST_SHADOW) != 0,
+            SUN => (self.kind.0 & FLAG_NO_SHADOW) == 0,
+            POINT | SPOT | AREA => (self.kind.0 & FLAG_CAST_SHADOW) != 0,
             _ => false,
         }
     }
@@ -181,7 +224,7 @@ impl Component {
     /// Whether this `CAMERA` component is marked as the active/spawn camera.
     #[inline]
     pub const fn is_active(&self) -> bool {
-        self.kind_code() == CAMERA && (self.kind & FLAG_ACTIVE) != 0
+        self.kind_code() == CAMERA && (self.kind.0 & FLAG_ACTIVE) != 0
     }
 
     /// Return a copy with shadow-casting flag set or cleared.
@@ -190,16 +233,16 @@ impl Component {
         match self.kind_code() {
             SUN => {
                 if enabled {
-                    self.kind &= !FLAG_NO_SHADOW;
+                    self.kind.0 &= !FLAG_NO_SHADOW;
                 } else {
-                    self.kind |= FLAG_NO_SHADOW;
+                    self.kind.0 |= FLAG_NO_SHADOW;
                 }
             }
             POINT | SPOT | AREA => {
                 if enabled {
-                    self.kind |= FLAG_CAST_SHADOW;
+                    self.kind.0 |= FLAG_CAST_SHADOW;
                 } else {
-                    self.kind &= !FLAG_CAST_SHADOW;
+                    self.kind.0 &= !FLAG_CAST_SHADOW;
                 }
             }
             _ => {}
@@ -212,9 +255,9 @@ impl Component {
     pub const fn with_active(mut self, active: bool) -> Self {
         if self.kind_code() == CAMERA {
             if active {
-                self.kind |= FLAG_ACTIVE;
+                self.kind.0 |= FLAG_ACTIVE;
             } else {
-                self.kind &= !FLAG_ACTIVE;
+                self.kind.0 &= !FLAG_ACTIVE;
             }
         }
         self

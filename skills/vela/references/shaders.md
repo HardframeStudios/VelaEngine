@@ -46,6 +46,7 @@ let module = compiled.create_shader_module(&device, Some("tint")); // entry_poin
 ```rust
 // Recommended shared-contract pattern (zero runtime GLSL compile, single source of truth):
 // [build-dependencies] vela-shader = { version = "0.1", default-features = false, features = ["glsl"] }
+// Or enable `vela-engine` with `default-features = false, features = ["shader-contracts"]` (ZERO `wgpu`) to access `vela::post::contracts::*` and `vela::lighting_contracts::contracts::lit_group0_contract_with(name, LitGroup0Flags)` directly in `build.rs`!
 // Put `ShaderContract` builders in `src/shader_contracts.rs` importing `use shader::{ShaderContract, StageMask};`:
 //   - In `build.rs`: `use vela_shader as shader; #[path = "src/shader_contracts.rs"] mod shader_contracts;`
 //     println!("cargo:rerun-if-changed=src/shader_contracts.rs");

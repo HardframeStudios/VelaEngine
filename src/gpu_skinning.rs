@@ -59,28 +59,21 @@ pub struct PreviousPositions {
 pub mod bounds;
 pub use bounds::SkinBounds;
 
-pub struct GpuSkin {
-    pub bounds: SkinBounds,
-    pub history: bool,
-    pub pending: bool,
-    /// Whether vertex deformation emits screen-space velocity for post shutter blur (default `true`).
-    /// Disable on subtly breathing viewmodels to avoid full-screen idle shutter blur passes.
-    pub deformation_motion: bool,
-    /// Minimum per-component bone/morph delta required before emitting deformation velocity.
-    pub deformation_motion_threshold: f32,
-    pub geometry: Geometry,
+/// Immutable GPU bind-pose vertex/influence/morph buffer and bounds shared across any number
+/// of animated character instances via [`GpuSkin::from_mesh`]. Avoids duplicating bind-vertex
+/// VRAM and CPU packing when spawning multi-instance crowds from the same `.vanim` mesh.
+pub struct SkinMesh {
     pub source: w::Buffer,
-    pub frame: w::Buffer,
-    /// Previous mesh-local positions (vec4 with w=1). Multiply by the previous
-    /// model/view/projection for per-vertex motion; indexed relative to this mesh.
-    pub previous: w::Buffer,
-    pub staging: Vec<[f32; 4]>,
+    pub bounds: SkinBounds,
+    pub template: Geometry,
+    pub initial_bounds: Bounds,
     pub bones: usize,
     pub targets: usize,
-    pub binding: Option<(w::Buffer, w::BindGroup)>,
     pub pipeline: Arc<SkinningPipeline>,
 }
-impl GpuSkin {
+
+impl SkinMesh {
+    /// Pack and upload immutable bind-pose vertices, influences, and optional morph deltas once.
     pub fn new(
         device: &w::Device,
         pipeline: Arc<SkinningPipeline>,
@@ -138,6 +131,65 @@ impl GpuSkin {
             contents: bytemuck::cast_slice(&data),
             usage: w::BufferUsages::STORAGE,
         });
+        let bounds = SkinBounds::new(&input)?;
+        Ok(Self {
+            source,
+            bounds,
+            template: g.clone(),
+            initial_bounds: input.bounds.union(g.bounds()),
+            bones,
+            targets,
+            pipeline,
+        })
+    }
+}
+
+/// Alias emphasizing per-instance state when instancing a shared [`Arc<SkinMesh>`].
+pub type GpuSkinInstance = GpuSkin;
+
+pub struct GpuSkin {
+    /// Shared immutable bind-pose mesh & GPU `source` buffer.
+    pub mesh: Arc<SkinMesh>,
+    pub bounds: SkinBounds,
+    pub history: bool,
+    pub pending: bool,
+    /// Whether vertex deformation emits screen-space velocity for post shutter blur (default `true`).
+    /// Disable on subtly breathing viewmodels to avoid full-screen idle shutter blur passes.
+    pub deformation_motion: bool,
+    /// Minimum per-component bone/morph delta required before emitting deformation velocity.
+    pub deformation_motion_threshold: f32,
+    pub geometry: Geometry,
+    /// Refcounted handle to [`SkinMesh::source`] (shares the same underlying GPU buffer across instances).
+    pub source: w::Buffer,
+    pub frame: w::Buffer,
+    /// Previous mesh-local positions (vec4 with w=1). Multiply by the previous
+    /// model/view/projection for per-vertex motion; indexed relative to this mesh.
+    pub previous: w::Buffer,
+    pub staging: Vec<[f32; 4]>,
+    pub bones: usize,
+    pub targets: usize,
+    pub binding: Option<(w::Buffer, w::BindGroup)>,
+    pub pipeline: Arc<SkinningPipeline>,
+}
+impl GpuSkin {
+    /// Build a standalone single-instance [`GpuSkin`]. For crowds sharing a character mesh,
+    /// construct one [`Arc<SkinMesh>`] via [`SkinMesh::new`] and spawn instances with [`Self::from_mesh`].
+    pub fn new(
+        device: &w::Device,
+        pipeline: Arc<SkinningPipeline>,
+        input: SkinSource<'_>,
+    ) -> Result<Self> {
+        let mesh = Arc::new(SkinMesh::new(device, pipeline, input)?);
+        Ok(Self::from_mesh(device, mesh))
+    }
+
+    /// Spawn a lightweight per-character skinning instance sharing `mesh`'s immutable bind-vertex
+    /// GPU buffer (`source`) and static bounds without re-uploading bind vertices.
+    pub fn from_mesh(device: &w::Device, mesh: Arc<SkinMesh>) -> Self {
+        let g = &mesh.template;
+        let n = g.vertices().len();
+        let bones = mesh.bones;
+        let targets = mesh.targets;
         let staging = vec![[0.; 4]; 1 + bones * 6 + targets];
         let frame = device.create_buffer(&w::BufferDescriptor {
             label: Some("skin pose"),
@@ -153,18 +205,20 @@ impl GpuSkin {
         });
         let geometry = Geometry(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
-            pose_bounds: Some(Box::new(std::sync::RwLock::new(
-                input.bounds.union(g.bounds()),
-            ))),
+            pose_bounds: Some(Box::new(std::sync::RwLock::new(mesh.initial_bounds))),
             vertices: g.0.vertices.clone(),
             indices: g.0.indices.clone(),
             attributes: g.0.attributes.clone(),
             #[cfg(feature = "virtual-geometry")]
             clusters: None,
-            bounds: input.bounds.union(g.bounds()),
+            bounds: mesh.initial_bounds,
         }));
-        Ok(Self {
-            bounds: SkinBounds::new(&input)?,
+        let source = mesh.source.clone();
+        let pipeline = mesh.pipeline.clone();
+        let bounds = mesh.bounds.clone();
+        Self {
+            mesh,
+            bounds,
             history: false,
             pending: false,
             deformation_motion: true,
@@ -178,7 +232,7 @@ impl GpuSkin {
             targets,
             binding: None,
             pipeline,
-        })
+        }
     }
     /// Queue writes precede submission: submit before reusing this instance.
     /// Pass current/previous weights, equal on the first frame or a camera cut.

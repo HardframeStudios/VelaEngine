@@ -94,6 +94,11 @@ impl MaterialTable {
         self.base.set_sampler(device, config);
     }
 
+    /// Install a pre-created shared sampler across the table without creating a new GPU sampler.
+    pub fn set_shared_sampler(&mut self, sampler: wgpu::Sampler) {
+        self.base.set_shared_sampler(sampler);
+    }
+
     /// Set the hardware anisotropy clamp (1..=16) on the shared material sampler.
     pub fn set_anisotropy(&mut self, device: &wgpu::Device, anisotropy: u16) {
         self.set_sampler(

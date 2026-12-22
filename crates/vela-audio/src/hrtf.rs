@@ -25,8 +25,15 @@ pub struct Bank {
     pub impulses: Vec<Frame>,
 }
 impl Bank {
+    /// Non-panicking constructor returning `None` for invalid device rates outside `1..=768000` Hz.
+    pub fn try_measured(rate: u32, sinc: &Sinc) -> Option<Arc<Self>> {
+        if !(1..=768000).contains(&rate) {
+            return None;
+        }
+        Some(Self::measured(rate, sinc))
+    }
     /// Prepare once per output rate and share across emitters.
-    /// Panics for invalid device rates outside 1..=768000 Hz.
+    /// Panics for invalid device rates outside 1..=768000 Hz; prefer [`Self::try_measured`].
     pub fn measured(rate: u32, sinc: &Sinc) -> Arc<Self> {
         assert!((1..=768000).contains(&rate), "invalid device sample rate");
         let bytes = include_bytes!("diffuse.bin");
@@ -105,6 +112,38 @@ impl Bank {
                                 best = score;
                                 best_idx = i + lane;
                             }
+                        }
+                    }
+                    i += 4;
+                }
+            }
+        }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; `i + 4 <= n` keeps all 4 Vec3 reads in bounds.
+            unsafe {
+                let ax = _mm_set1_ps(axis.x);
+                let ay = _mm_set1_ps(axis.y);
+                let az = _mm_set1_ps(axis.z);
+                while i + 4 <= n {
+                    let d0 = *self.directions.get_unchecked(i);
+                    let d1 = *self.directions.get_unchecked(i + 1);
+                    let d2 = *self.directions.get_unchecked(i + 2);
+                    let d3 = *self.directions.get_unchecked(i + 3);
+                    let dx = _mm_setr_ps(d0.x, d1.x, d2.x, d3.x);
+                    let dy = _mm_setr_ps(d0.y, d1.y, d2.y, d3.y);
+                    let dz = _mm_setr_ps(d0.z, d1.z, d2.z, d3.z);
+                    let dot = _mm_add_ps(
+                        _mm_add_ps(_mm_mul_ps(dx, ax), _mm_mul_ps(dy, ay)),
+                        _mm_mul_ps(dz, az),
+                    );
+                    let mut scores = [0.0f32; 4];
+                    _mm_storeu_ps(scores.as_mut_ptr(), dot);
+                    for (lane, &score) in scores.iter().enumerate() {
+                        if score > best {
+                            best = score;
+                            best_idx = i + lane;
                         }
                     }
                     i += 4;

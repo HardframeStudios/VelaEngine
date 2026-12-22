@@ -33,6 +33,7 @@ impl ClimbOutcome {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct ClimbConfig {
     /// Contacts with `|normal.y| < grazing_normal_y` and penetration within skin
     /// tolerance are ignored on vertical climb sweeps (`+up` / `-up`) and ground-snap.
@@ -172,6 +173,8 @@ impl Character {
         });
         best
     }
+    /// Internal step-climb helper invoked by [`Self::try_climb`].
+    #[doc(hidden)]
     pub fn try_climb_inner(
         &mut self,
         world: &SpatialWorld,

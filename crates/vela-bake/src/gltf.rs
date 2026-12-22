@@ -671,7 +671,7 @@ pub fn append_node_components(
         let (target_node, node_val) = alloc_node(bake, cam.name().unwrap_or(name))?;
         let comp = Component {
             node: target_node,
-            kind: CAMERA,
+            kind: vela::asset::components::ComponentKind::from_code(CAMERA),
             color: [0.0; 3],
             value: yfov_deg,
             params: [near, far],
@@ -720,7 +720,7 @@ pub fn append_node_components(
         let (target_node, node_val) = alloc_node(bake, light.name().unwrap_or(name))?;
         let comp = Component {
             node: target_node,
-            kind,
+            kind: vela::asset::components::ComponentKind::from_code(kind),
             color,
             value,
             params,

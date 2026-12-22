@@ -332,14 +332,64 @@ impl Room {
             *value = now[i] + (memory[i] * velocity + neighbor[i] * laplacian);
         }
     }
-    /// Vectorize the same bounds-checked stencil with eight-wide arithmetic.
+    /// Vectorize the 5-point 2D FDTD acoustic stencil with 8-wide AVX2 SIMD.
     ///
     /// # Safety
     /// The CPU must support AVX2.
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
     pub fn stencil_avx2(&mut self) {
-        self.stencil();
+        use std::arch::x86_64::*;
+        let w = self.width;
+        let p = &self.pressure;
+        let end = p.len() - w;
+        let n = end - w;
+        let dst = &mut self.previous[w..end];
+        let center = &self.center[w..end];
+        let neighbor = &self.neighbor[w..end];
+        let memory = &self.memory[w..end];
+        let (left, right) = (&p[w - 1..end - 1], &p[w + 1..end + 1]);
+        let (up, down) = (&p[..n], &p[2 * w..]);
+        let now = &p[w..end];
+        let mut i = 0usize;
+        // SAFETY: AVX2 is guaranteed by `#[target_feature]`; all slices have length >= `n`,
+        // and `i + 8 <= n` ensures every 8-lane unaligned load/store is strictly in bounds.
+        unsafe {
+            let p_dst = dst.as_mut_ptr();
+            let p_now = now.as_ptr();
+            let p_l = left.as_ptr();
+            let p_r = right.as_ptr();
+            let p_u = up.as_ptr();
+            let p_d = down.as_ptr();
+            let p_c = center.as_ptr();
+            let p_nb = neighbor.as_ptr();
+            let p_m = memory.as_ptr();
+            while i + 8 <= n {
+                let vn = _mm256_loadu_ps(p_now.add(i));
+                let vp = _mm256_loadu_ps(p_dst.add(i));
+                let vl = _mm256_loadu_ps(p_l.add(i));
+                let vr = _mm256_loadu_ps(p_r.add(i));
+                let vu = _mm256_loadu_ps(p_u.add(i));
+                let vd = _mm256_loadu_ps(p_d.add(i));
+                let vc = _mm256_loadu_ps(p_c.add(i));
+                let vnb = _mm256_loadu_ps(p_nb.add(i));
+                let vm = _mm256_loadu_ps(p_m.add(i));
+
+                let neighbors = _mm256_add_ps(_mm256_add_ps(vl, vr), _mm256_add_ps(vu, vd));
+                let laplacian = _mm256_sub_ps(neighbors, _mm256_mul_ps(vc, vn));
+                let velocity = _mm256_sub_ps(vn, vp);
+                let delta =
+                    _mm256_add_ps(_mm256_mul_ps(vm, velocity), _mm256_mul_ps(vnb, laplacian));
+                _mm256_storeu_ps(p_dst.add(i), _mm256_add_ps(vn, delta));
+                i += 8;
+            }
+        }
+        for i in i..n {
+            let neighbors = (left[i] + right[i]) + (up[i] + down[i]);
+            let laplacian = neighbors - center[i] * now[i];
+            let velocity = now[i] - dst[i];
+            dst[i] = now[i] + (memory[i] * velocity + neighbor[i] * laplacian);
+        }
     }
 }
 /// Zero-mean Ricker wavelet, peak at t = 1.5 / frequency.

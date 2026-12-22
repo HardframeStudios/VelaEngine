@@ -96,19 +96,23 @@ pub fn surface_contract(contract: ShaderContract, shadow: bool) -> ShaderContrac
     }
 }
 
-/// Shared Group 0 (`lit_bg`) contract bindings for any pass reusing `LightingPipeline`'s scene lighting.
-pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
-    let contract = ShaderContract::new(name)
+/// Shared Group 0 (`lit_bg`) contract bindings parameterized by explicit [`crate::LitGroup0Flags`]
+/// so `build.rs` scripts can compile custom shaders with zero `wgpu` build-dependency.
+pub fn lit_group0_contract_with(
+    name: &'static str,
+    flags: crate::LitGroup0Flags,
+) -> ShaderContract {
+    let mut contract = ShaderContract::new(name)
         .uniform(
             0,
             0,
             "frame",
             StageMask::VERTEX_FRAGMENT,
             Some(
-                960 + 32 * u64::from(cfg!(feature = "ssr"))
-                    + 16 * u64::from(cfg!(feature = "mip-blur"))
-                    + 16 * u64::from(cfg!(feature = "sunset-clouds"))
-                    + 1040 * u64::from(cfg!(feature = "transmission-shadows")),
+                960 + 32 * u64::from(flags.ssr)
+                    + 16 * u64::from(flags.mip_blur)
+                    + 16 * u64::from(flags.sunset_clouds)
+                    + 1040 * u64::from(flags.transmission_shadows),
             ),
         )
         .depth_texture_2d_array(0, 1, "shadow_array", StageMask::FRAGMENT)
@@ -128,37 +132,45 @@ pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
         .texture_3d(0, 13, "froxel_lut", StageMask::FRAGMENT, true)
         .texture_2d(0, 14, "god_rays_tex", StageMask::FRAGMENT, true)
         .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false);
-    #[cfg(feature = "ibl")]
-    let contract = contract
-        .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
-        .with_binding(vela_shader::BindingSpec {
+    if flags.ibl {
+        contract = contract
+            .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
+            .with_binding(vela_shader::BindingSpec {
+                group: 0,
+                binding: 18,
+                name: "environment_cube".into(),
+                visibility: StageMask::FRAGMENT,
+                kind: vela_shader::BindingKind::Texture {
+                    dim: vela_shader::TextureDim::Cube,
+                    sample: vela_shader::SampleKind::Float { filterable: true },
+                    multisampled: false,
+                },
+            });
+    }
+    if flags.local_shadows {
+        contract = contract
+            .depth_texture_2d_array(0, 20, "local_shadow_array", StageMask::FRAGMENT)
+            .uniform(0, 21, "local_shadows", StageMask::FRAGMENT, Some(3088));
+    }
+    if flags.spot_cookies {
+        contract = contract.with_binding(vela_shader::BindingSpec {
             group: 0,
-            binding: 18,
-            name: "environment_cube".into(),
+            binding: 22,
+            name: "spot_cookie_array".into(),
             visibility: StageMask::FRAGMENT,
             kind: vela_shader::BindingKind::Texture {
-                dim: vela_shader::TextureDim::Cube,
+                dim: vela_shader::TextureDim::D2Array,
                 sample: vela_shader::SampleKind::Float { filterable: true },
                 multisampled: false,
             },
         });
-    #[cfg(feature = "local-shadows")]
-    let contract = contract
-        .depth_texture_2d_array(0, 20, "local_shadow_array", StageMask::FRAGMENT)
-        .uniform(0, 21, "local_shadows", StageMask::FRAGMENT, Some(3088));
-    #[cfg(feature = "spot-cookies")]
-    let contract = contract.with_binding(vela_shader::BindingSpec {
-        group: 0,
-        binding: 22,
-        name: "spot_cookie_array".into(),
-        visibility: StageMask::FRAGMENT,
-        kind: vela_shader::BindingKind::Texture {
-            dim: vela_shader::TextureDim::D2Array,
-            sample: vela_shader::SampleKind::Float { filterable: true },
-            multisampled: false,
-        },
-    });
+    }
     contract
+}
+
+/// Shared Group 0 (`lit_bg`) contract bindings for any pass reusing `LightingPipeline`'s scene lighting.
+pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
+    lit_group0_contract_with(name, crate::LitGroup0Flags::compiled())
 }
 
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
@@ -189,9 +201,9 @@ pub fn forward_lit_contract() -> ShaderContract {
 #[cfg(feature = "crawlers")]
 pub fn crawlers_hdr_contract() -> ShaderContract {
     lit_group0_contract("crawlers_hdr")
-        .uniform(1, 0, "crawler", StageMask::VERTEX_FRAGMENT, Some(176))
+        .uniform(1, 0, "crawler", StageMask::VERTEX_FRAGMENT, Some(192))
         .storage_ro(1, 1, "spine", StageMask::VERTEX, Some(48))
-        .storage_ro(1, 2, "chunks", StageMask::VERTEX, Some(32))
+        .storage_ro(1, 2, "chunks", StageMask::VERTEX, Some(48))
         .vertex_entry("skin_hdr_vs")
         .fragment_entry("skin_hdr_fs")
 }
@@ -212,7 +224,7 @@ pub fn water_hdr_contract() -> ShaderContract {
 pub fn decals_hdr_contract() -> ShaderContract {
     lit_group0_contract("decals_hdr")
         .uniform(1, 0, "decals_u", StageMask::FRAGMENT, Some(64))
-        .storage_ro(1, 1, "decals", StageMask::VERTEX_FRAGMENT, Some(176))
+        .storage_ro(1, 1, "decals", StageMask::VERTEX_FRAGMENT, Some(192))
         .texture_2d(1, 2, "scene_depth", StageMask::FRAGMENT, false)
         .utexture_2d(1, 3, "vis_tex", StageMask::FRAGMENT)
         .texture_2d(1, 4, "albedo_tex", StageMask::FRAGMENT, true)

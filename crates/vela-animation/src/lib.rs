@@ -172,6 +172,93 @@ impl Pose {
             self.world[i] = joint.parent.map_or(m, |p| self.world[p as usize] * m);
         }
     }
+
+    /// Traverse joints in parent-first topological order. For each joint `i`, `visit` receives
+    /// `(joint_index, parent_index, parent_world, &mut local[i])`. Returning `Some(world_mat)`
+    /// writes `self.world[i]` directly (zero inverse/re-compose overhead for full-body ragdolls);
+    /// returning `None` composes `parent_world * local[i].matrix()`.
+    pub fn solve_topological(
+        &mut self,
+        mut visit: impl FnMut(usize, Option<usize>, Mat4, &mut Local) -> Option<Mat4>,
+    ) {
+        let joints = &self.skeleton.joints;
+        for i in 0..joints.len() {
+            let parent = joints[i].parent.map(|p| p as usize);
+            let parent_world = parent.map_or(Mat4::IDENTITY, |p| self.world[p]);
+            let local = &mut self.local[i];
+            self.world[i] = match visit(i, parent, parent_world, local) {
+                Some(world) => world,
+                None => parent_world * local.matrix(),
+            };
+        }
+    }
+
+    /// Set a joint's model-space matrix directly and synchronize its parent-relative `local` TRS
+    /// from the already-composed `self.world[parent]`. Safe to call down a parent-first chain
+    /// without an external caller-side scratch buffer.
+    pub fn set_world_from_chain(&mut self, joint: usize, target_world: Mat4) -> Result<()> {
+        if joint >= self.world.len() || !target_world.is_finite() {
+            return Err(AnimationError::Target);
+        }
+        let parent_world = self.skeleton.joints[joint]
+            .parent
+            .map_or(Mat4::IDENTITY, |p| self.world[p as usize]);
+        let rel = parent_world.inverse() * target_world;
+        self.world[joint] = target_world;
+        if let Some(local) = decompose_local_safe(rel) {
+            self.local[joint] = local;
+        }
+        Ok(())
+    }
+
+    /// Re-derive all parent-relative `self.local` TRS entries from `self.world` in one pass
+    /// (useful when transitioning from a direct-world ragdoll back into keyframe blending).
+    pub fn sync_local_from_world(&mut self) {
+        let joints = &self.skeleton.joints;
+        for i in 0..joints.len() {
+            let parent_world = joints[i]
+                .parent
+                .map_or(Mat4::IDENTITY, |p| self.world[p as usize]);
+            let rel = parent_world.inverse() * self.world[i];
+            if let Some(local) = decompose_local_safe(rel) {
+                self.local[i] = local;
+            }
+        }
+    }
+}
+
+/// Non-panicking TRS decomposition for arbitrary invertible affine matrices.
+pub fn decompose_local_safe(m: Mat4) -> Option<Local> {
+    if !m.is_finite() {
+        return None;
+    }
+    let translation = m.w_axis.truncate();
+    let c0 = m.x_axis.truncate();
+    let c1 = m.y_axis.truncate();
+    let c2 = m.z_axis.truncate();
+    let mut sx = c0.length();
+    let sy = c1.length();
+    let sz = c2.length();
+    if sx <= 1e-8 || sy <= 1e-8 || sz <= 1e-8 {
+        return None;
+    }
+    let det = c0.dot(c1.cross(c2));
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    if det < 0.0 {
+        sx = -sx;
+    }
+    let rot_mat = glam::Mat3::from_cols(c0 / sx, c1 / sy, c2 / sz);
+    let rotation = Quat::from_mat3(&rot_mat).normalize();
+    if !rotation.is_finite() {
+        return None;
+    }
+    Some(Local {
+        translation,
+        rotation,
+        scale: Vec3::new(sx, sy, sz),
+    })
 }
 
 #[derive(Debug, Default)]
@@ -314,15 +401,25 @@ pub fn sample_rotation_batch(
     Ok(())
 }
 
-/// External IK/ragdoll adapters read the composed pose and write local TRS.
+/// External IK/ragdoll adapters read the composed pose and write local TRS (default)
+/// or write `pose.world` directly when [`Self::writes_world`] returns `true`.
 /// Bind joint indices once; the host owns simulation and actor transforms.
 pub trait PoseSolver {
     fn solve(&mut self, pose: &mut Pose, actor_world: Mat4, dt: f32) -> Result<()>;
+
+    /// Return `true` if [`Self::solve`] populates `pose.world` directly (e.g. via
+    /// [`Pose::solve_topological`]), allowing [`Pose::solve`] to skip the redundant
+    /// trailing [`Pose::compose`] pass across the whole skeleton.
+    fn writes_world(&self) -> bool {
+        false
+    }
 }
 impl Pose {
     pub fn solve(&mut self, solver: &mut dyn PoseSolver, actor_world: Mat4, dt: f32) -> Result<()> {
         solver.solve(self, actor_world, dt)?;
-        self.compose();
+        if !solver.writes_world() {
+            self.compose();
+        }
         Ok(())
     }
 }

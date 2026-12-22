@@ -586,7 +586,7 @@ fn live_bridge_defers_custom_reply_until_publish_world_and_block_on_wakes() -> R
 
     // 1. LiveBridge::poll_command_with_custom must defer custom reply until fresh frame publishes,
     //    and publish_world must attach watched World resources, FrameStats, and Spans.
-    let mut bridge = LiveBridge::start(4, None, true, Duration::from_millis(50));
+    let mut bridge = LiveBridge::start(4, None, true, Duration::from_millis(50))?;
     bridge
         .inspector
         .probe
@@ -697,5 +697,43 @@ fn live_bridge_defers_custom_reply_until_publish_world_and_block_on_wakes() -> R
         let val = vela::gpu::block_on(Delayed(Arc::new(AtomicBool::new(false))));
         assert_eq!(val, 99);
     }
+    Ok(())
+}
+
+#[test]
+fn live_bridge_start_reports_port_conflict_and_frame_pacer_parks_on_occlusion() -> anyhow::Result<()>
+{
+    use std::time::Duration;
+    use vela::{devtools::LiveBridge, pacing::FramePacer};
+    use winit::{dpi::PhysicalSize, event::WindowEvent};
+
+    // 1. Explicit conflicting port returns Err instead of silently swallowing socket bind failure.
+    let first = LiveBridge::start(4, Some(0), false, Duration::from_millis(50))?;
+    let port = first
+        .server
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("expected bound server"))?
+        .addr
+        .port();
+    let second = LiveBridge::start(4, Some(port), false, Duration::from_millis(50));
+    assert!(
+        second.is_err(),
+        "LiveBridge::start must return Err on conflicting explicit port {port}"
+    );
+    drop(first);
+
+    // 2. FramePacer occlusion state machine: RedrawRequested must NOT unhide while occluded!
+    let mut pacer = FramePacer::new();
+    pacer.window_event(&WindowEvent::Occluded(true));
+    assert!(pacer.occluded && pacer.hidden && pacer.retry_at.is_none());
+    pacer.window_event(&WindowEvent::RedrawRequested);
+    assert!(
+        pacer.occluded && pacer.hidden,
+        "RedrawRequested while occluded must keep pacer hidden/parked"
+    );
+    pacer.window_event(&WindowEvent::Resized(PhysicalSize::new(0, 0)));
+    assert!(pacer.hidden && pacer.retry_at.is_none());
+    pacer.window_event(&WindowEvent::Occluded(false));
+    assert!(!pacer.occluded && !pacer.hidden);
     Ok(())
 }

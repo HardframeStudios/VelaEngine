@@ -37,3 +37,6 @@ pub use character::*;
 pub mod dynamics;
 #[cfg(feature = "dynamics")]
 pub mod solver;
+
+#[cfg(feature = "articulated")]
+pub mod articulated;

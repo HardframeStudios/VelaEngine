@@ -33,6 +33,9 @@ pub struct CrawlerChunkMeta {
     pub wetness: f32,
     /// Original intact creature bead count (e.g. `14.0`) for consistent tail taper across halves.
     pub total_beads: f32,
+    /// Azimuth angle (radians around the spine) for directional side-carved bullet gashes.
+    pub wound_angle: f32,
+    pub _pad: [f32; 3],
 }
 
 impl Default for CrawlerChunkMeta {
@@ -46,11 +49,13 @@ impl Default for CrawlerChunkMeta {
             wound_severity: 0.0,
             wetness: 0.0,
             total_beads: 14.0,
+            wound_angle: 0.0,
+            _pad: [0.0; 3],
         }
     }
 }
 
-const _: () = assert!(size_of::<CrawlerChunkMeta>() == 32);
+const _: () = assert!(size_of::<CrawlerChunkMeta>() == 48);
 
 /// Tunable material & geometry parameters for [`CrawlerHdrPass`].
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +98,18 @@ pub struct CrawlerHdrConfig {
     pub extra_spot: HdrExtraSpot,
     /// Default number of beads per worm in whole-worm mode (usually `14`).
     pub bead_count: u32,
+    /// Baseline surface wetness in `[0.0, 1.0]` used in non-chunk whole-worm mode.
+    pub wetness: f32,
+    /// Animation time in seconds (drives exposed internal core pulsing when `core_bulge > 0`).
+    pub time: f32,
+    /// Outward radial flare at torn cross-section collars (`0.0` disables).
+    pub tear_flare: f32,
+    /// Jagged radial displacement amplitude at torn cross-sections (`0.0` disables).
+    pub tear_jaggedness: f32,
+    /// Pulsing exposed liquid-core outward bulge at torn caps (`0.0` disables).
+    pub core_bulge: f32,
+    /// Directional side-carved gash indentation depth at `wound_u` / `wound_angle` (`0.0` disables).
+    pub wound_gash_depth: f32,
 }
 
 impl Default for CrawlerHdrConfig {
@@ -117,6 +134,12 @@ impl Default for CrawlerHdrConfig {
             internal_core_color: [0.14, 0.006, 0.005],
             extra_spot: HdrExtraSpot::default(),
             bead_count: 14,
+            wetness: 0.0,
+            time: 0.0,
+            tear_flare: 0.0,
+            tear_jaggedness: 0.0,
+            core_bulge: 0.0,
+            wound_gash_depth: 0.0,
         }
     }
 }
@@ -135,9 +158,10 @@ pub struct CrawlerHdrUniform {
     pub extra_spot_pos: [f32; 4],
     pub extra_spot_dir: [f32; 4],
     pub extra_spot_col: [f32; 4],
+    pub gore_params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<CrawlerHdrUniform>() == 176);
+const _: () = assert!(size_of::<CrawlerHdrUniform>() == 192);
 
 /// Build the index buffer for a segmented tube of `bead_count` beads (matching `crawlers_hdr.glsl`).
 pub fn crawler_tube_indices(bead_count: u32) -> Vec<u16> {
@@ -401,18 +425,24 @@ impl CrawlerHdrPass {
                 config.head_darken,
                 config.stripe_strength,
                 config.annuli_freq,
-                0.0,
+                config.wetness.clamp(0.0, 1.0),
             ],
             clitellum: config.clitellum_range,
             core_color: [
                 config.internal_core_color[0],
                 config.internal_core_color[1],
                 config.internal_core_color[2],
-                0.0,
+                config.time,
             ],
             extra_spot_pos: spot_pos,
             extra_spot_dir: spot_dir,
             extra_spot_col: spot_col,
+            gore_params: [
+                config.tear_flare.max(0.0),
+                config.tear_jaggedness.max(0.0),
+                config.core_bulge.max(0.0),
+                config.wound_gash_depth.clamp(0.0, 0.9),
+            ],
         }
     }
 

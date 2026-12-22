@@ -238,11 +238,20 @@ void main() {
     else if (f.film.z > 1.5) { color = pbr_neutral(color); }
     else if (f.film.z > 0.0) { color = filmic(color); }
 #endif
-    if (f.film.x > 0.0) {
-        vec3 randoms = hash_cell(gl_FragCoord.xy+f.clock.z*vec2(13.0,7.0));
-        float noise = randoms.x-randoms.y;
+    if (f.film.x > 0.0 || f.grain_params.x > 0.0 || f.grain_params.y > 0.0) {
+        vec2 gseed = gl_FragCoord.xy+f.clock.z*vec2(13.0,7.0);
+        vec3 r1 = hash_cell(gseed);
+        vec3 r2 = hash_cell(gseed+vec2(37.0,17.0));
+        float luma_noise = r1.x-r2.x;
+        vec3 chroma_noise = (r1-r2)-vec3(luma_noise);
         float tone = clamp(luma(color),0.0,1.0);
-        color += noise*f.film.x*sqrt(tone*(1.0-tone));
+        float mid_env = sqrt(tone*(1.0-tone));
+        float shadow_env = (1.0-tone)*(1.0-tone);
+        float gain = (f.grain_params.z > 0.5)
+            ? f.film.x*sqrt(0.18+0.82*tone)*(0.35+0.65*(1.0-tone))+f.grain_params.x*shadow_env
+            : f.film.x*mid_env+f.grain_params.x*shadow_env;
+        vec3 chroma = chroma_noise*f.grain_params.y*(0.25+0.75*shadow_env);
+        color += vec3(luma_noise*gain)+chroma;
     }
     color = max(color,vec3(0.0));
     if (f.film.y != 1.0) { color = pow(color,vec3(f.film.y)); }

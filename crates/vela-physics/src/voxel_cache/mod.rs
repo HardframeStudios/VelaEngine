@@ -7,175 +7,17 @@
 //! rounded-edge sphere resolution and wall-over-floor support queries at zero steady-state allocs.
 
 pub mod simd;
+pub mod types;
 
-use crate::{Contact, Filter, Shape, SpatialWorld, Sphere};
+pub use types::*;
+
+use crate::{Filter, Shape, SpatialWorld};
 use glam::{Vec3, Vec3A};
 
 pub use simd::{
-    SupportBest, query_support_blocks, resolve_blocks_scalar, resolve_blocks_with_limit,
+    DynamicBlock4, SupportBest, query_support_blocks, resolve_blocks_scalar,
+    resolve_blocks_with_limit, visit_dynamic_blocks,
 };
-
-/// Tunable parameters for [`PlanePatchCache`].
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct PlanePatchConfig {
-    /// Edge length of each cubic cache voxel, in world units.
-    pub cell_size: f32,
-    /// Query padding around each voxel so border spheres see adjacent-edge planes.
-    pub query_pad: f32,
-    /// Minimum normal dot product required to merge two coplanar triangles into one patch.
-    pub normal_cos: f32,
-    /// Maximum plane-offset difference (world units) for merging coplanar triangles.
-    pub plane_epsilon: f32,
-    /// Maximum AABB gap (world units) allowed when merging coplanar faces (prevents bridging doorways).
-    pub merge_gap: f32,
-    /// Cap on merged patches retained per voxel (sorted by surface area / contact relevance).
-    pub max_patches_per_voxel: usize,
-    /// Back-side tolerance as a fraction of sphere radius (`d_old >= -radius * factor`).
-    pub backside_tolerance_factor: f32,
-    /// Maximum behind-plane penetration (`d_now >= -max_back_pen`) allowed for one-sided recovery.
-    pub max_back_pen: f32,
-    /// Soft cap on cached voxels before resetting table storage to bound memory.
-    pub max_voxels: usize,
-    /// Hard cap on total cached [`PatchBlock4`] entries (`blocks.len()`) before resetting storage.
-    pub max_cached_blocks: usize,
-}
-
-impl Default for PlanePatchConfig {
-    fn default() -> Self {
-        Self {
-            cell_size: 0.32,
-            query_pad: 0.08,
-            normal_cos: 0.985,
-            plane_epsilon: 0.015,
-            merge_gap: 0.02,
-            max_patches_per_voxel: 32,
-            backside_tolerance_factor: 0.5,
-            max_back_pen: 0.25,
-            max_voxels: 65_536,
-            max_cached_blocks: 131_072,
-        }
-    }
-}
-
-/// Compact one-sided planar collision patch merged from coplanar static faces.
-#[derive(Clone, Copy, Debug)]
-pub struct PlanePatch {
-    pub normal: Vec3,
-    pub d: f32,
-    pub min: Vec3,
-    pub max: Vec3,
-    pub area: f32,
-    /// Unclamped top Y coordinate of the source geometry before voxel clipping (for wall crest rise).
-    pub top_y: f32,
-}
-
-/// Four [`PlanePatch`]es laid out in 16-byte-aligned SoA form for SIMD AABB & plane early-reject.
-#[derive(Clone, Copy, Debug)]
-#[repr(C, align(16))]
-pub struct PatchBlock4 {
-    pub min_x: [f32; 4],
-    pub max_x: [f32; 4],
-    pub min_y: [f32; 4],
-    pub max_y: [f32; 4],
-    pub min_z: [f32; 4],
-    pub max_z: [f32; 4],
-    pub nx: [f32; 4],
-    pub ny: [f32; 4],
-    pub nz: [f32; 4],
-    pub d: [f32; 4],
-    pub top_y: [f32; 4],
-    pub active_mask: u32,
-}
-
-impl Default for PatchBlock4 {
-    fn default() -> Self {
-        Self {
-            min_x: [f32::INFINITY; 4],
-            max_x: [f32::NEG_INFINITY; 4],
-            min_y: [f32::INFINITY; 4],
-            max_y: [f32::NEG_INFINITY; 4],
-            min_z: [f32::INFINITY; 4],
-            max_z: [f32::NEG_INFINITY; 4],
-            nx: [0.; 4],
-            ny: [0.; 4],
-            nz: [0.; 4],
-            d: [0.; 4],
-            top_y: [f32::NEG_INFINITY; 4],
-            active_mask: 0,
-        }
-    }
-}
-
-/// Cached non-planar static collider (`Sphere` / `Capsule`) overlapping a voxel.
-#[derive(Clone, Copy, Debug)]
-pub struct NonPlanarStatic {
-    pub shape: Shape,
-    pub top_y: f32,
-}
-
-/// Slice range inside [`PlanePatchCache::blocks`] and [`PlanePatchCache::extras`] for one voxel.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct VoxelRange {
-    pub start: u32,
-    pub count: u32,
-    pub extra_start: u32,
-    pub extra_count: u32,
-}
-
-/// Result of resolving a sphere against a [`PlanePatchCache`] voxel (plus live dynamic colliders).
-#[derive(Clone, Copy, Debug)]
-pub struct PatchResolve {
-    pub position: Vec3,
-    /// Accumulated normalized contact normal across all active patches/colliders (if any hit).
-    pub normal: Option<Vec3>,
-    /// Number of patches/colliders that pushed the sphere.
-    pub hits: u32,
-}
-
-#[inline]
-pub fn voxel_hash(key: [i32; 3], mask: usize) -> usize {
-    let h = (key[0] as u32).wrapping_mul(73_856_093)
-        ^ (key[1] as u32).wrapping_mul(19_349_663)
-        ^ (key[2] as u32).wrapping_mul(83_492_791);
-    let mixed = h ^ (h >> 16);
-    (mixed as usize) & mask
-}
-
-/// Evaluate exact sphere contact against any [`Shape`] (used for non-planar static & live dynamic colliders).
-#[inline]
-pub fn sphere_contact_shape(p: Vec3, radius: f32, shape: Shape) -> Option<(Contact, f32)> {
-    let sp = Sphere { center: p, radius };
-    match shape {
-        Shape::Box(b) => sp.contact_box(b).map(|c| (c, b.center.y + b.half.y)),
-        Shape::OrientedBox(obb) => {
-            let contact = sp.contact_oriented_box(obb)?;
-            let q = obb.rotation.normalize();
-            let ax = q * Vec3::X * obb.half.x;
-            let ay = q * Vec3::Y * obb.half.y;
-            let az = q * Vec3::Z * obb.half.z;
-            let top_y = obb.center.y + ax.y.abs() + ay.y.abs() + az.y.abs();
-            Some((contact, top_y))
-        }
-        Shape::Sphere(s) => sp.contact(s).map(|c| (c, s.center.y + s.radius)),
-        Shape::Capsule(cap) => {
-            let cy = p.y.clamp(
-                cap.center.y - cap.half_segment,
-                cap.center.y + cap.half_segment,
-            );
-            let clamped = Sphere {
-                center: Vec3::new(cap.center.x, cy, cap.center.z),
-                radius: cap.radius,
-            };
-            sp.contact(clamped)
-                .map(|c| (c, cap.center.y + cap.half_segment + cap.radius))
-        }
-        Shape::Triangle(tri) => sp
-            .contact_triangle(tri)
-            .map(|c| (c, tri[0].y.max(tri[1].y).max(tri[2].y))),
-    }
-}
 
 /// Reusable lazy static-voxel `PlanePatch` cache with open-addressed hashing and SIMD resolution.
 #[derive(Debug)]
@@ -193,6 +35,8 @@ pub struct PlanePatchCache {
     pub extras: Vec<NonPlanarStatic>,
     pub scratch: Vec<PlanePatch>,
     pub extra_scratch: Vec<NonPlanarStatic>,
+    /// Preallocated 4-wide SIMD dynamic AABB blocks reused across batch/synced queries.
+    pub dynamic_blocks: Vec<DynamicBlock4>,
 }
 
 impl Default for PlanePatchCache {
@@ -216,8 +60,9 @@ impl PlanePatchCache {
             ranges: vec![VoxelRange::default(); cap],
             blocks: Vec::with_capacity(4096),
             extras: Vec::with_capacity(256),
-            scratch: Vec::with_capacity(64),
+            scratch: Vec::with_capacity(128),
             extra_scratch: Vec::with_capacity(16),
+            dynamic_blocks: Vec::with_capacity(16),
         }
     }
 
@@ -340,6 +185,19 @@ impl PlanePatchCache {
             }
         }
         let Some(mut idx) = target else {
+            let limit = cfg
+                .max_scratch_patches
+                .max(cfg.max_patches_per_voxel.max(1) * 2);
+            if scratch.len() >= limit {
+                let keep = cfg.max_patches_per_voxel.max(1).min(scratch.len());
+                scratch.select_nth_unstable_by(keep - 1, |a, b| b.area.total_cmp(&a.area));
+                scratch.truncate(keep);
+                if let Some(min_keep) = scratch.iter().map(|p| p.area).reduce(f32::min)
+                    && face.area <= min_keep
+                {
+                    return;
+                }
+            }
             scratch.push(face);
             return;
         };
@@ -518,6 +376,12 @@ impl PlanePatchCache {
                         top_y: cap.center.y + cap.half_segment + cap.radius,
                     });
                 }
+                Shape::OrientedCapsule(cap) => {
+                    self.extra_scratch.push(NonPlanarStatic {
+                        shape: Shape::OrientedCapsule(cap),
+                        top_y: cap.a.y.max(cap.b.y) + cap.radius,
+                    });
+                }
             });
         }
 
@@ -563,7 +427,8 @@ impl PlanePatchCache {
         range
     }
 
-    /// Resolve a sphere against cached static patches (plus static non-planar & live `world.dynamic`).
+    /// Resolve a sphere against cached static patches, non-planar statics, and live `world.dynamic`
+    /// colliders (with fast rotation-free broadphase reject).
     #[inline]
     pub fn resolve_sphere(
         &mut self,
@@ -573,6 +438,31 @@ impl PlanePatchCache {
         p: Vec3,
         radius: f32,
     ) -> PatchResolve {
+        self.resolve_sphere_core(world, filter, [old_p, p], radius, false)
+    }
+
+    /// Resolve a sphere using static voxel blocks plus pre-synced 4-wide SIMD [`Self::dynamic_blocks`].
+    #[inline]
+    pub fn resolve_sphere_synced(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        old_p: Vec3,
+        p: Vec3,
+        radius: f32,
+    ) -> PatchResolve {
+        self.resolve_sphere_core(world, filter, [old_p, p], radius, true)
+    }
+
+    #[inline]
+    pub fn resolve_sphere_core(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        [old_p, p]: [Vec3; 2],
+        radius: f32,
+        use_synced_dynamic: bool,
+    ) -> PatchResolve {
         if radius <= 0. || !radius.is_finite() || !p.is_finite() || !old_p.is_finite() {
             return PatchResolve {
                 position: p,
@@ -580,10 +470,10 @@ impl PlanePatchCache {
                 hits: 0,
             };
         }
+        let neg_tol = -radius * self.config.backside_tolerance_factor;
+        let max_back_pen = self.config.max_back_pen.max(0.);
         let key = self.voxel_coord(p);
         let range = self.ensure_voxel(world, filter, key);
-        let neg_tol = -radius * self.config.backside_tolerance_factor.max(0.);
-        let max_back_pen = self.config.max_back_pen.max(0.);
         let mut res = if range.count > 0 {
             let start = range.start as usize;
             let end = start + range.count as usize;
@@ -607,7 +497,8 @@ impl PlanePatchCache {
             let es = range.extra_start as usize;
             let ee = es + range.extra_count as usize;
             for np in &self.extras[es..ee] {
-                if let Some((contact, _)) = sphere_contact_shape(res.position, radius, np.shape)
+                if shape_within_sphere_bound(res.position, radius, np.shape)
+                    && let Some((contact, _)) = sphere_contact_shape(res.position, radius, np.shape)
                     && contact.depth > 0.0
                 {
                     res.position += contact.normal * contact.depth;
@@ -637,29 +528,97 @@ impl PlanePatchCache {
                 }
             }
         }
-        // Live dynamic colliders (e.g. hinged doors) are never cached in static voxels.
-        for c in &world.dynamic {
-            if !filter.accepts(c) {
-                continue;
-            }
-            if let Some((contact, _)) = sphere_contact_shape(res.position, radius, c.shape)
-                && contact.depth > 0.0
-            {
-                res.position += contact.normal * contact.depth;
-                normal_sum += contact.normal;
-                res.hits += 1;
+        if use_synced_dynamic {
+            visit_dynamic_blocks(&self.dynamic_blocks, res.position, radius, |di| {
+                if let Some(c) = world.dynamic.get(di)
+                    && let Some((contact, _)) = sphere_contact_shape(res.position, radius, c.shape)
+                    && contact.depth > 0.0
+                {
+                    res.position += contact.normal * contact.depth;
+                    normal_sum += contact.normal;
+                    res.hits += 1;
+                }
+            });
+        } else {
+            for c in &world.dynamic {
+                if !filter.accepts(c) || !shape_within_sphere_bound(res.position, radius, c.shape) {
+                    continue;
+                }
+                if let Some((contact, _)) = sphere_contact_shape(res.position, radius, c.shape)
+                    && contact.depth > 0.0
+                {
+                    res.position += contact.normal * contact.depth;
+                    normal_sum += contact.normal;
+                    res.hits += 1;
+                }
             }
         }
         res.normal = (res.hits > 0).then(|| normal_sum.normalize_or(Vec3::Y));
         res
     }
 
-    /// Non-pushing support query returning `(normal, rise)` with wall-over-floor priority,
-    /// suitable for driving `crawlers::chain::step_chain_locomotion(..., supports, ...)`.
-    ///
-    /// `skin` is the probe reach radius (`bead_radius + support_skin`). Wall surfaces with
-    /// `|normal.y| < wall_normal_y` are preferred over floors (`normal.y >= wall_normal_y`),
-    /// returning `rise = (top_y - p.y).max(0.0)` from unclamped wall-crest heights.
+    /// Build 4-wide SIMD [`DynamicBlock4`] AABB packets for all accepted `world.dynamic` colliders
+    /// overlapping `[bmin, bmax]` (zero steady-state allocations).
+    pub fn pack_dynamic_blocks(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        bmin: Vec3,
+        bmax: Vec3,
+    ) {
+        self.dynamic_blocks.clear();
+        if world.dynamic.is_empty() {
+            return;
+        }
+        let mut cur = DynamicBlock4::default();
+        let mut lane = 0usize;
+        for (idx, c) in world.dynamic.iter().enumerate() {
+            if !filter.accepts(c) {
+                continue;
+            }
+            let cb = c.shape.bounds();
+            let mn = cb.center - cb.half;
+            let mx = cb.center + cb.half;
+            if mx.x < bmin.x
+                || mn.x > bmax.x
+                || mx.y < bmin.y
+                || mn.y > bmax.y
+                || mx.z < bmin.z
+                || mn.z > bmax.z
+            {
+                continue;
+            }
+            cur.min_x[lane] = mn.x;
+            cur.max_x[lane] = mx.x;
+            cur.min_y[lane] = mn.y;
+            cur.max_y[lane] = mx.y;
+            cur.min_z[lane] = mn.z;
+            cur.max_z[lane] = mx.z;
+            cur.indices[lane] = idx as u32;
+            cur.active_mask |= 1 << lane;
+            lane += 1;
+            if lane == 4 {
+                self.dynamic_blocks.push(cur);
+                cur = DynamicBlock4::default();
+                lane = 0;
+            }
+        }
+        if lane > 0 {
+            self.dynamic_blocks.push(cur);
+        }
+    }
+
+    /// Refresh [`Self::dynamic_blocks`] for all accepted `world.dynamic` colliders once per substep.
+    pub fn sync_dynamic(&mut self, world: &SpatialWorld, filter: Filter) {
+        self.pack_dynamic_blocks(
+            world,
+            filter,
+            Vec3::splat(f32::NEG_INFINITY),
+            Vec3::splat(f32::INFINITY),
+        );
+    }
+
+    /// Non-pushing support query returning `(normal, rise)` with wall-over-floor priority.
     #[inline]
     pub fn support_for_sphere(
         &mut self,
@@ -669,13 +628,87 @@ impl PlanePatchCache {
         skin: f32,
         wall_normal_y: f32,
     ) -> Option<(Vec3A, f32)> {
+        self.support_for_probe(
+            world,
+            filter,
+            SupportProbe {
+                p,
+                skin,
+                wall_normal_y,
+                min_wall_rise: self.config.min_wall_rise,
+            },
+            false,
+        )
+    }
+
+    /// Variant of [`Self::support_for_sphere`] with an explicit `min_wall_rise` override.
+    #[inline]
+    pub fn support_for_sphere_with_rise(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        p: Vec3A,
+        skin: f32,
+        wall_normal_y: f32,
+        min_wall_rise: f32,
+    ) -> Option<(Vec3A, f32)> {
+        self.support_for_probe(
+            world,
+            filter,
+            SupportProbe {
+                p,
+                skin,
+                wall_normal_y,
+                min_wall_rise,
+            },
+            false,
+        )
+    }
+
+    /// Support query using pre-synced SIMD [`Self::dynamic_blocks`] from [`Self::sync_dynamic`].
+    #[inline]
+    pub fn support_for_sphere_synced(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        p: Vec3A,
+        skin: f32,
+        wall_normal_y: f32,
+    ) -> Option<(Vec3A, f32)> {
+        self.support_for_probe(
+            world,
+            filter,
+            SupportProbe {
+                p,
+                skin,
+                wall_normal_y,
+                min_wall_rise: self.config.min_wall_rise,
+            },
+            true,
+        )
+    }
+
+    #[inline]
+    pub fn support_for_probe(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        probe: SupportProbe,
+        use_synced_dynamic: bool,
+    ) -> Option<(Vec3A, f32)> {
+        let SupportProbe {
+            p,
+            skin,
+            wall_normal_y,
+            min_wall_rise,
+        } = probe;
         if skin <= 0. || !skin.is_finite() || !p.is_finite() {
             return None;
         }
         let p3 = Vec3::from(p);
         let key = self.voxel_coord(p3);
         let range = self.ensure_voxel(world, filter, key);
-        let mut best = SupportBest::default();
+        let mut best = SupportBest::with_min_wall_rise(min_wall_rise);
         if range.count > 0 {
             let start = range.start as usize;
             let end = start + range.count as usize;
@@ -685,26 +718,39 @@ impl PlanePatchCache {
             let es = range.extra_start as usize;
             let ee = es + range.extra_count as usize;
             for np in &self.extras[es..ee] {
-                if let Some((contact, top_y)) = sphere_contact_shape(p3, skin, np.shape) {
+                if shape_within_sphere_bound(p3, skin, np.shape)
+                    && let Some((contact, top_y)) = sphere_contact_shape(p3, skin, np.shape)
+                {
                     let dist = (skin - contact.depth).max(0.0);
                     best.consider(contact.normal, dist * dist, top_y, p3.y, wall_normal_y);
                 }
             }
         }
-        for c in &world.dynamic {
-            if !filter.accepts(c) {
-                continue;
-            }
-            if let Some((contact, top_y)) = sphere_contact_shape(p3, skin, c.shape) {
-                let dist = (skin - contact.depth).max(0.0);
-                best.consider(contact.normal, dist * dist, top_y, p3.y, wall_normal_y);
+        if use_synced_dynamic {
+            visit_dynamic_blocks(&self.dynamic_blocks, p3, skin, |di| {
+                if let Some(c) = world.dynamic.get(di)
+                    && let Some((contact, top_y)) = sphere_contact_shape(p3, skin, c.shape)
+                {
+                    let dist = (skin - contact.depth).max(0.0);
+                    best.consider(contact.normal, dist * dist, top_y, p3.y, wall_normal_y);
+                }
+            });
+        } else {
+            for c in &world.dynamic {
+                if !filter.accepts(c) || !shape_within_sphere_bound(p3, skin, c.shape) {
+                    continue;
+                }
+                if let Some((contact, top_y)) = sphere_contact_shape(p3, skin, c.shape) {
+                    let dist = (skin - contact.depth).max(0.0);
+                    best.consider(contact.normal, dist * dist, top_y, p3.y, wall_normal_y);
+                }
             }
         }
         best.finish()
     }
 
     /// Batch-resolve a swarm of `Vec3A` spheres (`previous[i]` -> `points[i]`) in place,
-    /// writing optional contact support normals into `supports` (if non-empty).
+    /// pre-filtering `world.dynamic` once against the slice AABB into 4-wide SIMD [`DynamicBlock4`]s.
     pub fn resolve_spheres_a(
         &mut self,
         world: &SpatialWorld,
@@ -715,6 +761,35 @@ impl PlanePatchCache {
         mut supports: Option<&mut [Option<Vec3A>]>,
     ) -> usize {
         let n = points.len().min(previous.len());
+        if n == 0 {
+            return 0;
+        }
+        if !world.dynamic.is_empty() {
+            let mut bmin = Vec3A::splat(f32::INFINITY);
+            let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
+            let mut max_r = 0.0_f32;
+            for (i, &pt) in points[..n].iter().enumerate() {
+                bmin = bmin.min(pt);
+                bmax = bmax.max(pt);
+                let r = radii
+                    .get(i)
+                    .copied()
+                    .or_else(|| radii.first().copied())
+                    .unwrap_or(0.);
+                if r.is_finite() {
+                    max_r = max_r.max(r);
+                }
+            }
+            let pad = Vec3::splat(max_r + self.config.max_back_pen.max(0.));
+            self.pack_dynamic_blocks(
+                world,
+                filter,
+                Vec3::from(bmin) - pad,
+                Vec3::from(bmax) + pad,
+            );
+        } else {
+            self.dynamic_blocks.clear();
+        }
         let mut total_hits = 0usize;
         for i in 0..n {
             let r = radii
@@ -722,12 +797,12 @@ impl PlanePatchCache {
                 .copied()
                 .or_else(|| radii.first().copied())
                 .unwrap_or(0.);
-            let res = self.resolve_sphere(
+            let res = self.resolve_sphere_core(
                 world,
                 filter,
-                Vec3::from(previous[i]),
-                Vec3::from(points[i]),
+                [Vec3::from(previous[i]), Vec3::from(points[i])],
                 r,
+                true,
             );
             points[i] = Vec3A::from(res.position);
             if res.hits > 0 {
@@ -740,6 +815,54 @@ impl PlanePatchCache {
             }
         }
         total_hits
+    }
+
+    /// Batch wall-over-floor support query over `points[..n]` using one SIMD-prefiltered pass
+    /// over `world.dynamic`, writing results into `out[..n]`.
+    pub fn support_for_spheres_a(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        points: &[Vec3A],
+        skin: f32,
+        wall_normal_y: f32,
+        out: &mut [Option<(Vec3A, f32)>],
+    ) {
+        let n = points.len().min(out.len());
+        if n == 0 {
+            return;
+        }
+        if !world.dynamic.is_empty() && skin > 0. && skin.is_finite() {
+            let mut bmin = Vec3A::splat(f32::INFINITY);
+            let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
+            for &pt in &points[..n] {
+                bmin = bmin.min(pt);
+                bmax = bmax.max(pt);
+            }
+            let pad = Vec3::splat(skin);
+            self.pack_dynamic_blocks(
+                world,
+                filter,
+                Vec3::from(bmin) - pad,
+                Vec3::from(bmax) + pad,
+            );
+        } else {
+            self.dynamic_blocks.clear();
+        }
+        let min_wall_rise = self.config.min_wall_rise;
+        for i in 0..n {
+            out[i] = self.support_for_probe(
+                world,
+                filter,
+                SupportProbe {
+                    p: points[i],
+                    skin,
+                    wall_normal_y,
+                    min_wall_rise,
+                },
+                true,
+            );
+        }
     }
 }
 

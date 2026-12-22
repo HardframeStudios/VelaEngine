@@ -43,13 +43,13 @@ pub struct HdrWaterConfig {
     pub water_y: f32,
     /// Animation time in seconds for waves and capillary micro-ripples.
     pub time: f32,
-    /// Capillary micro-wave amplitude when `wave_count == 0` (`0` disables fallback waves).
+    /// Capillary micro-wave amplitude added atop any active Gerstner waves (`0` disables micro-ripples).
     pub wave_amp: f32,
-    /// Capillary micro-wave spatial frequency when `wave_count == 0`.
+    /// Capillary micro-wave spatial frequency (combines additively with [`Self::waves`]).
     pub wave_freq: f32,
     /// Optional finite-depth / Gerstner wave stack (`0..=4` active via `wave_count`).
     pub waves: [HdrWaterWave; 4],
-    /// Number of active entries in [`Self::waves`] (`0` uses fallback capillary waves).
+    /// Number of active entries in [`Self::waves`] (`0..=4`; combines additively with capillary micro-waves).
     pub wave_count: u32,
     /// Camera distance where analytic wave normals begin fading out against far-field TAA shimmer.
     pub wave_fade_start: f32,
@@ -79,6 +79,10 @@ pub struct HdrWaterConfig {
     pub ssr_max_roughness: f32,
     /// Off-screen / ceiling-bounce ambient reflection radiance fallback (default `[0; 3]`).
     pub ambient_reflect_rgb: [f32; 3],
+    /// Upward-weighted indoor ceiling-bounce multiplier added to `ambient_reflect_rgb` when SSR misses (`0.0` = isotropic).
+    pub ceiling_bounce: f32,
+    /// Skip the full-resolution HDR snapshot copy and water draw when the basin AABB is outside the camera frustum.
+    pub cull_frustum: bool,
     /// Shoreline depth fade distance in meters (`0` disables shoreline softening/meniscus).
     pub shore_fade_m: f32,
     /// Shoreline meniscus darkening factor when `shore_fade_m > 0` (`0.0..=1.0`).
@@ -128,6 +132,8 @@ impl Default for HdrWaterConfig {
             ssr_dist_fade_start: 0.65,
             ssr_max_roughness: 0.85,
             ambient_reflect_rgb: [0., 0., 0.],
+            ceiling_bounce: 0.,
+            cull_frustum: true,
             shore_fade_m: 0.,
             shore_meniscus_darken: 0.15,
             ripple_origin: [0., 0.],
@@ -140,6 +146,30 @@ impl Default for HdrWaterConfig {
             extra_spot: HdrExtraSpot::default(),
             near_far_ortho: [0.05, 100., 0.],
         }
+    }
+}
+
+impl HdrWaterConfig {
+    /// Conservative world-space `[min, max]` AABB of the water surface (padded vertically for
+    /// Gerstner wave and ripple displacement) suitable for frustum culling before HDR snapshot copy.
+    #[inline]
+    pub fn basin_bounds(&self) -> [glam::Vec3; 2] {
+        let mut y_pad = self.wave_amp.abs() + self.ripple_scale.abs() * 0.1 + 0.05;
+        let wc = (self.wave_count as usize).min(4);
+        for w in &self.waves[..wc] {
+            y_pad += w.amplitude.abs();
+        }
+        let min = glam::Vec3::new(
+            self.origin[0].min(self.origin[0] + self.size[0]),
+            self.water_y - y_pad,
+            self.origin[1].min(self.origin[1] + self.size[1]),
+        );
+        let max = glam::Vec3::new(
+            self.origin[0].max(self.origin[0] + self.size[0]),
+            self.water_y + y_pad,
+            self.origin[1].max(self.origin[1] + self.size[1]),
+        );
+        [min, max]
     }
 }
 
@@ -271,7 +301,7 @@ impl HdrWaterPass {
                 targets: &[Some(w::ColorTargetState {
                     format: HDR_FORMAT,
                     blend: None,
-                    write_mask: w::ColorWrites::ALL,
+                    write_mask: w::ColorWrites::COLOR,
                 })],
                 compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             }),
@@ -576,7 +606,7 @@ impl HdrWaterPass {
                 wcount as f32,
                 config.wave_fade_start,
                 config.wave_fade_end,
-                0.0,
+                config.ceiling_bounce.max(0.0),
             ],
             waves_a,
             waves_b,

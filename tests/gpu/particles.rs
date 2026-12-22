@@ -182,5 +182,64 @@ fn alpha_lit_sprites_and_gpu_particles_preserve_target_alpha() -> Result<()> {
         center[3], 255,
         "ColorWrites::COLOR must preserve target alpha=1.0 for mip-blur"
     );
+
+    // Verify SpriteSpot multi-light flashlight illuminates a lit sprite even with zero ambient/directional light.
+    let mut spot_sprites = Sprites::new_alpha_lit(&device, format, 8).context("spot sprites")?;
+    spot_sprites.light = vela::gpu::effects::SpriteLight {
+        ambient: Vec3::ZERO,
+        color: Vec3::ZERO,
+        spot: vela::gpu::effects::SpriteSpot {
+            position: Vec3::new(0.0, 0.0, 2.0),
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: Vec3::new(4.0, 4.0, 4.0),
+            intensity: 1.0,
+            range: 10.0,
+            cos_outer: 0.7,
+            cos_inner: 0.95,
+        },
+        ..Default::default()
+    };
+    let white_style = Style {
+        start: Vec4::new(0.8, 0.8, 0.8, 0.95),
+        end: Vec4::new(0.8, 0.8, 0.8, 0.95),
+        radius: [0.5, 0.5],
+        shutter: 0.0,
+    };
+    spot_sprites.instances.clear();
+    assert_eq!(spot_sprites.append(&pool.live, white_style), 1);
+    spot_sprites.upload(&queue, &list);
+
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc2.begin_render_pass(&w::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(0.0),
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        spot_sprites.draw(&mut pass);
+    }
+    queue.submit([enc2.finish()]);
+    let px2 = support::read_pixels(&device, &queue, &color_tex)?;
+    let center2 = &px2[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4];
+    assert!(
+        center2[0] > 80 && center2[1] > 80 && center2[2] > 80,
+        "SpriteSpot flashlight should illuminate lit alpha droplet, got {center2:?}"
+    );
     Ok(())
 }

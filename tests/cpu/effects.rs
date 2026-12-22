@@ -425,6 +425,7 @@ fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
                     position: from.lerp(to, t),
                     normal: Vec3::NEG_X,
                     velocity: Vec3::ZERO,
+                    collider_id: 77,
                 })
             } else {
                 None
@@ -505,4 +506,32 @@ fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
         "Pool::integrate (4096 particles): scalar={dt_scal:.2} us | SIMD={dt_simd:.2} us ({:.2}x)",
         dt_scal / dt_simd.max(1e-9),
     );
+}
+
+#[cfg(feature = "ripples")]
+#[test]
+fn ripples_shift_cells_shifts_solid_obstacle_mask_and_recomputes_degrees() {
+    use vela::water::Ripples;
+    let Some(mut r) = Ripples::new(16, 16, 0.25, 0.5) else {
+        panic!("expected ripples");
+    };
+    let mut mask = vec![0u8; 16 * 16];
+    // Solid wall column at x = 8
+    for y in 0..16 {
+        mask[y * 16 + 8] = 1;
+    }
+    assert!(r.set_solid_mask(&mask));
+    assert!(r.is_solid(8, 5));
+    assert!(!r.is_solid(5, 5));
+    r.shift_cells(3, 0);
+    // Wall moved from x=8 to x=5!
+    assert!(r.is_solid(5, 5), "solid wall must shift from x=8 to x=5");
+    assert!(!r.is_solid(8, 5), "old wall column x=8 must now be fluid");
+    // Step simulation and verify zero NaN/Inf and solid cell stays strictly 0
+    r.splash(Vec2::new(r.origin.x + 1.0, r.origin.y + 2.0), 0.5, 0.4);
+    for _ in 0..8 {
+        r.step(1.0 / 60.0);
+    }
+    assert!(r.max_elevation().is_finite());
+    assert_eq!(r.elevation[(5 + 1) * (16 + 2) + 5 + 1], 0.0);
 }

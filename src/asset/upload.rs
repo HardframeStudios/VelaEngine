@@ -1,6 +1,8 @@
 //! Direct queue writes; feature and adapter checks are shared with KTX2.
 use super::*;
-use crate::texture::{SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout};
+use crate::texture::{
+    SamplerCache, SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout,
+};
 use wgpu as w;
 
 impl ImageHeader {
@@ -167,9 +169,20 @@ impl Image<'_> {
         queue: &w::Queue,
         options: MaterialUploadOptions,
     ) -> Result<Texture, TextureError> {
-        let mut first = options
-            .first_mip
-            .min(self.header.mip_count().saturating_sub(1));
+        let sampler = options.sampler.create(device);
+        self.upload_with_sampler(device, queue, options.first_mip, sampler)
+    }
+
+    /// Upload with an explicit `first_mip` drop and a caller-supplied shared `w::Sampler`
+    /// (zero discarded temporary samplers).
+    pub fn upload_with_sampler(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+        first_mip: u32,
+        sampler: w::Sampler,
+    ) -> Result<Texture, TextureError> {
+        let mut first = first_mip.min(self.header.mip_count().saturating_sub(1));
         while first > 0 {
             if let Ok(layout) = self.header.layout(first)
                 && layout.level(0).is_ok()
@@ -179,11 +192,13 @@ impl Image<'_> {
             first -= 1;
         }
         let layout = self.header.layout(first)?;
-        let mut tex = Texture::upload(device, queue, layout, &self.levels[first as usize..])?;
-        if options.sampler != SamplerConfig::default() {
-            tex.set_sampler(device, options.sampler);
-        }
-        Ok(tex)
+        Texture::upload_with_sampler(
+            device,
+            queue,
+            layout,
+            &self.levels[first as usize..],
+            sampler,
+        )
     }
 
     /// Upload this baked array plus additional per-layer mip chains directly
@@ -200,13 +215,21 @@ impl Image<'_> {
 
 #[cfg(feature = "pbr")]
 pub fn scalar_binding(device: &w::Device) -> Result<Texture, TextureError> {
+    scalar_binding_with_sampler(device, SamplerConfig::default().create(device))
+}
+
+#[cfg(feature = "pbr")]
+pub fn scalar_binding_with_sampler(
+    device: &w::Device,
+    sampler: w::Sampler,
+) -> Result<Texture, TextureError> {
     // No record samples this binding. WebGPU initializes unused texels to zero.
     let (width, format) = if crate::texture::formats::enabled(F::Rgba8Unorm) {
         (1, F::Rgba8Unorm)
     } else {
         (4, F::Bc7RgbaUnorm)
     };
-    Texture::allocate(
+    Texture::allocate_with_shared_sampler(
         device,
         TextureLayout {
             size: w::Extent3d {
@@ -217,6 +240,7 @@ pub fn scalar_binding(device: &w::Device) -> Result<Texture, TextureError> {
             format,
             mip_count: 1,
         },
+        sampler,
     )
 }
 
@@ -341,6 +365,7 @@ impl Asset<'_> {
     }
 
     /// Upload all baked material arrays with custom `first_mip` VRAM drop and sampler config.
+    /// Creates a single GPU sampler and shares it across all uploaded slots (zero discarded samplers).
     #[cfg(feature = "pbr")]
     pub fn upload_materials_with_options(
         &self,
@@ -348,14 +373,41 @@ impl Asset<'_> {
         queue: &w::Queue,
         options: MaterialUploadOptions,
     ) -> Result<crate::texture::MaterialTable, TextureError> {
+        let shared = options.sampler.create(device);
+        self.upload_materials_with_shared_sampler(device, queue, options, shared)
+    }
+
+    /// Upload all baked material arrays reusing a cached `w::Sampler` from `samplers` across assets.
+    #[cfg(feature = "pbr")]
+    pub fn upload_materials_with_cache(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+        options: MaterialUploadOptions,
+        samplers: &mut SamplerCache,
+    ) -> Result<crate::texture::MaterialTable, TextureError> {
+        let shared = samplers.get_or_create(device, options.sampler);
+        self.upload_materials_with_shared_sampler(device, queue, options, shared)
+    }
+
+    #[cfg(feature = "pbr")]
+    pub fn upload_materials_with_shared_sampler(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+        options: MaterialUploadOptions,
+        sampler: w::Sampler,
+    ) -> Result<crate::texture::MaterialTable, TextureError> {
         let mut table = self.material_table(
             |index| {
                 self.images[index]
                     .as_ref()
-                    .map(|i| i.upload_with_options(device, queue, options))
+                    .map(|i| {
+                        i.upload_with_sampler(device, queue, options.first_mip, sampler.clone())
+                    })
                     .transpose()
             },
-            || scalar_binding(device),
+            || scalar_binding_with_sampler(device, sampler.clone()),
         )?;
         if options.default_parallax_scale > 0. {
             for m in &mut table.entries {
@@ -364,7 +416,6 @@ impl Asset<'_> {
                 }
             }
         }
-        table.set_sampler(device, options.sampler);
         Ok(table)
     }
 

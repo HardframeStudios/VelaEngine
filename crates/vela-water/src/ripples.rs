@@ -94,7 +94,12 @@ impl Ripples {
     }
     /// Shift the sliding ripple window by `(dx, dy)` cells in-place with zero heap allocations,
     /// updating `self.origin += Vec2::new(dx as f32, dy as f32) * self.spacing` and zeroing newly
-    /// uncovered cells (`new[x, y] = old[x + dx, y + dy]`). Preserves solid obstacle masks and halos.
+    /// uncovered cells (`new[x, y] = old[x + dx, y + dy]`).
+    ///
+    /// When a solid obstacle mask is active (`!self.degree.is_empty()`), this also shifts existing
+    /// solid cells by `(dx, dy)`, marks newly exposed border cells open-fluid (`0.0`), and
+    /// recomputes exact 4-neighbor fluid degree counts so wall reflections stay world-anchored
+    /// until the caller refreshes newly uncovered border obstacles via [`Self::set_solid_mask`].
     pub fn shift_cells(&mut self, dx: isize, dy: isize) {
         if dx == 0 && dy == 0 {
             return;
@@ -107,6 +112,20 @@ impl Ripples {
             self.elevation.fill(0.);
             self.velocity.fill(0.);
             self.next.fill(0.);
+            if !self.degree.is_empty() {
+                self.degree.fill(-1.0);
+                for y in 0..h {
+                    for x in 0..w {
+                        let deg = f32::from(
+                            u8::from(x > 0)
+                                + u8::from(x + 1 < w)
+                                + u8::from(y > 0)
+                                + u8::from(y + 1 < h),
+                        );
+                        self.degree[y * stride + x] = deg;
+                    }
+                }
+            }
             return;
         }
         let shift_buf = |buf: &mut [f32]| {
@@ -156,14 +175,66 @@ impl Ripples {
             self.elevation
                 .copy_within(h * stride..(h + 1) * stride, (h + 1) * stride);
         } else {
+            // Shift `self.degree` solid/fluid classification by `(dx, dy)` in-place; newly exposed
+            // border cells become open fluid (`0.0`), inter-row halo columns stay `-1.0`.
+            let copy_w = w - dx.unsigned_abs();
+            let src_x0 = if dx > 0 { dx as usize } else { 0 };
+            let dst_x0 = if dx > 0 { 0 } else { (-dx) as usize };
+            let shift_deg_row = |deg: &mut [f32], y: usize| {
+                let dst_row = y * stride;
+                let src_y = y as isize + dy;
+                if src_y < 0 || src_y >= h as isize {
+                    deg[dst_row..dst_row + w].fill(0.);
+                } else {
+                    let src_row = src_y as usize * stride;
+                    deg.copy_within(
+                        src_row + src_x0..src_row + src_x0 + copy_w,
+                        dst_row + dst_x0,
+                    );
+                    if dst_x0 > 0 {
+                        deg[dst_row..dst_row + dst_x0].fill(0.);
+                    }
+                    let tail = dst_x0 + copy_w;
+                    if tail < w {
+                        deg[dst_row + tail..dst_row + w].fill(0.);
+                    }
+                }
+            };
+            if dy > 0 || (dy == 0 && dx > 0) {
+                for y in 0..h {
+                    shift_deg_row(&mut self.degree, y);
+                }
+            } else {
+                for y in (0..h).rev() {
+                    shift_deg_row(&mut self.degree, y);
+                }
+            }
+            // Recompute exact 4-neighbor fluid counts (`0..=4`) for all fluid cells so Neumann
+            // zero-flux boundary counts remain exact after shifting.
             for y in 0..h {
                 let row = (y + 1) * stride;
                 self.elevation[row] = 0.;
                 self.elevation[row + w + 1] = 0.;
                 for x in 0..w {
-                    if self.degree[y * stride + x] < 0. {
+                    let di = y * stride + x;
+                    if self.degree[di] < 0. {
                         self.elevation[row + 1 + x] = 0.;
                         self.velocity[row + 1 + x] = 0.;
+                    } else {
+                        let mut deg = 0.0_f32;
+                        if x > 0 && self.degree[di - 1] >= 0. {
+                            deg += 1.0;
+                        }
+                        if x + 1 < w && self.degree[di + 1] >= 0. {
+                            deg += 1.0;
+                        }
+                        if y > 0 && self.degree[di - stride] >= 0. {
+                            deg += 1.0;
+                        }
+                        if y + 1 < h && self.degree[di + stride] >= 0. {
+                            deg += 1.0;
+                        }
+                        self.degree[di] = deg;
                     }
                 }
             }

@@ -16,6 +16,7 @@ pub const HZ: f32 = 60.;
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct Settings {
     pub count: usize,
     pub seed: u32,

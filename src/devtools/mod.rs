@@ -436,22 +436,17 @@ impl LiveBridge {
         port: Option<u16>,
         headless: bool,
         interval: std::time::Duration,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let inspector = Inspector::new(capacity);
-        let server = (!headless)
-            .then(|| web::listen_with_fallback(inspector.hub(), port))
-            .and_then(|res| match res {
-                Ok(s) => {
-                    eprintln!("DevTools UI:  http://{}/", s.addr);
-                    eprintln!("DevTools MCP: http://{}/mcp", s.addr);
-                    Some(s)
-                }
-                Err(e) => {
-                    eprintln!("DevTools listener skipped: {e}");
-                    None
-                }
-            });
-        Self {
+        let server = if headless {
+            None
+        } else {
+            let s = web::listen_with_fallback(inspector.hub(), port)?;
+            eprintln!("DevTools UI:  http://{}/", s.addr);
+            eprintln!("DevTools MCP: http://{}/mcp", s.addr);
+            Some(s)
+        };
+        Ok(Self {
             inspector,
             server,
             last_publish: std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -461,7 +456,7 @@ impl LiveBridge {
             interval,
             publish_while_paused: false,
             pause_on_edit: true,
-        }
+        })
     }
 
     /// Consume at most one queued DevTools control or scene-edit command.

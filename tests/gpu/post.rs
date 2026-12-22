@@ -1381,3 +1381,218 @@ fn precompiled_wgsl_post_hooks_bodycam_dark_interior_and_capture_extent_at() -> 
     );
     Ok(())
 }
+
+#[test]
+fn display_transform_invalidates_plans_cmos_grain_user_params_and_time_wrap() -> Result<()> {
+    use vela::post::{
+        GrainModel, PostFrame, PostInputs, PostProcessor, PostSettings, TIME_WRAP_PERIOD,
+        contracts::{
+            display_transform_contract, display_transform_glsl_source, post_shader_include_dir,
+        },
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let color_tex = device.create_texture(&w::TextureDescriptor {
+        label: Some("post test color"),
+        size: w::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Rgba16Float,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_tex = device.create_texture(&w::TextureDescriptor {
+        label: Some("post test depth"),
+        size: w::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format: w::TextureFormat::Depth32Float,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_view = depth_tex.create_view(&Default::default());
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        let _pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("clear post test inputs"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(0.5),
+                    store: w::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        drop(_pass);
+        queue.submit([enc.finish()]);
+    }
+    let target = support::target(&device, format, [16, 16]);
+    let target_view = target.create_view(&Default::default());
+
+    let mut settings = PostSettings::bodycam_dark_interior();
+    settings.temporal.feedback = 0.0;
+    settings.bloom.strength = 0.0;
+    settings.lens.shadow_grain = 0.0;
+    settings.lens.chroma_grain = 0.0;
+    let mut post = PostProcessor::new(&device, format, settings);
+    let frame = PostFrame::default();
+
+    let run_sample = |post: &mut PostProcessor, f: PostFrame| -> Result<[[u8; 4]; 8]> {
+        let mut enc = device.create_command_encoder(&Default::default());
+        post.encode(
+            &queue,
+            &mut enc,
+            PostInputs {
+                color: &color_view,
+                depth: &depth_view,
+                velocity: None,
+                target: &target_view,
+            },
+            f,
+        );
+        queue.submit([enc.finish()]);
+        let mut out = [[0u8; 4]; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = read_texel::<4>(&device, &queue, &target, [i as u32 + 2, i as u32 + 2])?;
+        }
+        Ok(out)
+    };
+
+    // 1. FilmicMidtone with shadow_grain=0 keeps pure black [0, 0, 0].
+    let black_px = run_sample(&mut post, frame)?;
+    assert!(
+        black_px.iter().all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+        "FilmicMidtone with shadow_grain=0 must preserve exact black floor, got {black_px:?}"
+    );
+
+    // CMOS shadow-toe grain & chroma grain produce visible RGB noise in pitch-black shadows!
+    post.settings.lens.grain_model = GrainModel::CmosShadowToe;
+    post.settings.lens.shadow_grain = 0.35;
+    post.settings.lens.chroma_grain = 0.18;
+    let cmos_px = run_sample(&mut post, frame)?;
+    assert!(
+        cmos_px.iter().any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0),
+        "CMOS shadow-toe grain must produce noise in dark shadows, got {cmos_px:?}"
+    );
+    assert!(
+        cmos_px.iter().any(|p| p[0] != p[1] || p[1] != p[2]),
+        "chroma_grain must produce uncorrelated RGB noise, got {cmos_px:?}"
+    );
+
+    // 2. set_display_transform_wgsl AFTER rendering frames must invalidate cached targets.plans
+    //    AND expose f.user_params[0]!
+    post.settings.lens.shadow_grain = 0.0;
+    post.settings.lens.chroma_grain = 0.0;
+    post.settings.lens.grain = 0.0;
+    post.settings.user_params[0] = [0.6, 0.2, 0.1, 1.0];
+    let glsl = display_transform_glsl_source("return f.user_params[0].rgb;");
+    let pre = vela::vela_shader::preprocess_str_with_includes(
+        &glsl,
+        &[std::path::Path::new(post_shader_include_dir())],
+    )?;
+    let compiled =
+        vela::vela_shader::glsl::compile_preprocessed(pre, display_transform_contract())?;
+    post.set_display_transform_wgsl(Some(&compiled.wgsl))?;
+    let user_px = run_sample(&mut post, frame)?[0];
+    assert!(
+        user_px[0] > 100 && user_px[1] > 30 && user_px[2] > 10,
+        "set_display_transform_wgsl must rebuild cached plans and read f.user_params[0], got {user_px:?}"
+    );
+
+    // 3. set = 1 user BindGroupLayout + BindGroup on custom display-transform module!
+    let custom_set1 = r#"#version 450
+#define VELA_DISPLAY_TRANSFORM
+#include "fullscreen.glsl"
+#ifdef STAGE_FRAGMENT
+#include "frame.glsl"
+layout(std140, set = 1, binding = 0) uniform UserFx { vec4 tint; } ufx;
+vec3 display_transform(vec3 color, vec2 uv) { return ufx.tint.rgb; }
+#include "composite.glsl"
+#endif"#;
+    let contract_set1 = display_transform_contract().uniform(
+        1,
+        0,
+        "ufx",
+        vela::vela_shader::StageMask::FRAGMENT,
+        Some(16),
+    );
+    let pre1 = vela::vela_shader::preprocess_str_with_includes(
+        custom_set1,
+        &[std::path::Path::new(post_shader_include_dir())],
+    )?;
+    let comp1 = vela::vela_shader::glsl::compile_preprocessed(pre1, contract_set1.clone())?;
+    let mod1 = comp1.create_shader_module(&device, Some("user set1 display"));
+    let u_layout = contract_set1.create_bind_group_layout(&device, 1, Some("user set1 layout"));
+    let u_buf = device.create_buffer(&w::BufferDescriptor {
+        label: Some("user set1 buf"),
+        size: 16,
+        usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(
+        &u_buf,
+        0,
+        vela::bytemuck::bytes_of(&[0.0f32, 0.75, 0.25, 1.0]),
+    );
+    let u_bg = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("user set1 bg"),
+        layout: &u_layout,
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: u_buf.as_entire_binding(),
+        }],
+    });
+    post.set_display_transform_module_with_layout(Some(&mod1), Some(&u_layout))
+        .set_display_transform_bind_group(Some(u_bg));
+    let set1_px = run_sample(&mut post, frame)?[0];
+    assert!(
+        set1_px[0] < 5 && set1_px[1] > 140 && set1_px[2] > 40,
+        "set=1 user bind group must drive custom display transform, got {set1_px:?}"
+    );
+
+    // 4. Time wrapping prevents f32 precision drift after TIME_WRAP_PERIOD seconds.
+    post.time = TIME_WRAP_PERIOD - 0.1;
+    let mut f2 = frame;
+    f2.delta_seconds = 0.25;
+    let _ = run_sample(&mut post, f2)?;
+    assert!(
+        post.time >= 0.0 && post.time < 1.0,
+        "PostProcessor::time should wrap modulo TIME_WRAP_PERIOD, got {}",
+        post.time
+    );
+
+    // 5. PostSettings serde roundtrip when post-serde + devtools are active.
+    #[cfg(all(feature = "post-serde", feature = "devtools"))]
+    {
+        let json = vela::devtools::serde_json::to_string(&post.settings)?;
+        let decoded: PostSettings = vela::devtools::serde_json::from_str(&json)?;
+        assert_eq!(decoded.lens.grain_model, post.settings.lens.grain_model);
+        assert_eq!(decoded.user_params, post.settings.user_params);
+    }
+    Ok(())
+}

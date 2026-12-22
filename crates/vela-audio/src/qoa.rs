@@ -71,7 +71,35 @@ impl LmsState {
                 vaddvq_s32(vmulq_s32(w, h)) >> 13
             }
         }
-        #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; `weights` and `history` are 16-byte aligned `[i32; 4]`
+            // and QOA values fit in signed 16-bit except occasional clamping handled via SSE2 packs
+            // or exact 32-bit multiply-accumulate when SSE4.1 is available.
+            unsafe {
+                let w = _mm_load_si128(self.weights.as_ptr().cast());
+                let h = _mm_load_si128(self.history.as_ptr().cast());
+                let lo = _mm_mul_epu32(w, h);
+                let w_hi = _mm_srli_epi64::<32>(w);
+                let h_hi = _mm_srli_epi64::<32>(h);
+                let hi = _mm_mul_epu32(w_hi, h_hi);
+                // Extract low 32-bit lanes of each 64-bit product (identical mod 2^32 for signed & unsigned)
+                let p02 = _mm_shuffle_epi32::<0x08>(lo);
+                let p13 = _mm_shuffle_epi32::<0x08>(hi);
+                let prod = _mm_unpacklo_epi32(p02, p13);
+                let sum2 = _mm_add_epi32(prod, _mm_shuffle_epi32::<0x4E>(prod));
+                let sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32::<0xB1>(sum2));
+                _mm_cvtsi128_si32(sum1) >> 13
+            }
+        }
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2")
+            )
+        )))]
         {
             self.predict_scalar()
         }
@@ -107,7 +135,34 @@ impl LmsState {
                 vst1q_s32(self.history.as_mut_ptr(), next_h);
             }
         }
-        #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; `weights` and `history` are 16-byte aligned `[i32; 4]`.
+            unsafe {
+                let delta = residual >> 4;
+                let w = _mm_load_si128(self.weights.as_ptr().cast());
+                let h = _mm_load_si128(self.history.as_ptr().cast());
+                let neg = _mm_srai_epi32::<31>(h);
+                let pos_d = _mm_set1_epi32(delta);
+                let neg_d = _mm_set1_epi32(-delta);
+                let step = _mm_or_si128(_mm_and_si128(neg, neg_d), _mm_andnot_si128(neg, pos_d));
+                _mm_store_si128(self.weights.as_mut_ptr().cast(), _mm_add_epi32(w, step));
+                let shifted = _mm_srli_si128::<4>(h);
+                let s_top = _mm_slli_si128::<12>(_mm_cvtsi32_si128(sample));
+                _mm_store_si128(
+                    self.history.as_mut_ptr().cast(),
+                    _mm_or_si128(shifted, s_top),
+                );
+            }
+        }
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2")
+            )
+        )))]
         {
             self.update_scalar(sample, residual);
         }
@@ -304,7 +359,8 @@ pub fn decode_qoa_payload(
     if payload.len() != expected || out.len() != frame_count {
         return Err(ErrorKind::InvalidData.into());
     }
-    let mut pcm_frame = [0i16; QOA_FRAME_LEN * 2];
+    // Tiny 80-byte slice buffer on stack (256x smaller than a full 20 KiB QOA frame).
+    let mut pcm_slice = [0i16; QOA_SLICE_LEN * 2];
     let mut pos = 0usize;
     let mut out_offset = 0usize;
 
@@ -321,11 +377,11 @@ pub fn decode_qoa_payload(
             }
         }
 
-        let pcm = &mut pcm_frame[..frame_len * channels];
         let mut slice_start = 0usize;
         while slice_start < frame_len {
             let slice_len = (frame_len - slice_start).min(QOA_SLICE_LEN);
-            for ch in 0..channels {
+            let slice_buf = &mut pcm_slice[..slice_len * channels];
+            for (ch, state) in lms.iter_mut().enumerate().take(channels) {
                 let slice_bytes: [u8; 8] = payload
                     .get(pos..pos + 8)
                     .ok_or(ErrorKind::UnexpectedEof)?
@@ -335,36 +391,22 @@ pub fn decode_qoa_payload(
                 let slice = u64::from_le_bytes(slice_bytes);
                 let sf = ((slice >> 60) & 0xf) as usize;
                 let dequant = &DEQUANT_TAB[sf];
-                let state = &mut lms[ch];
-
-                if channels == 1 {
-                    decode_slice_ch(
-                        state,
-                        slice,
-                        slice_len,
-                        dequant,
-                        &mut pcm[slice_start..slice_start + slice_len],
-                        1,
-                    );
-                } else {
-                    decode_slice_ch(
-                        state,
-                        slice,
-                        slice_len,
-                        dequant,
-                        &mut pcm[slice_start * 2 + ch..],
-                        2,
-                    );
-                }
+                decode_slice_ch(
+                    state,
+                    slice,
+                    slice_len,
+                    dequant,
+                    &mut slice_buf[ch..],
+                    channels,
+                );
             }
+            crate::archive::decode_i16_to_frames(
+                slice_buf,
+                channels,
+                &mut out[out_offset + slice_start..out_offset + slice_start + slice_len],
+            );
             slice_start += slice_len;
         }
-
-        crate::archive::decode_i16_to_frames(
-            pcm,
-            channels,
-            &mut out[out_offset..out_offset + frame_len],
-        );
         out_offset += frame_len;
     }
     Ok(())
@@ -430,4 +472,250 @@ pub fn decode_qoa_payload_scalar(
         out_offset += frame_len;
     }
     Ok(())
+}
+
+/// Decode a mono VAUD v2 QOA payload directly into `f32` samples (50% RAM vs stereo `Frame`s)
+/// using a 40-byte stack slice buffer.
+pub fn decode_qoa_payload_mono(
+    payload: &[u8],
+    frame_count: usize,
+    out: &mut [f32],
+) -> io::Result<()> {
+    let expected = encoded_payload_len(frame_count, 1).ok_or(ErrorKind::InvalidData)?;
+    if payload.len() != expected || out.len() != frame_count {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut pcm_slice = [0i16; QOA_SLICE_LEN];
+    let mut pos = 0usize;
+    let mut out_offset = 0usize;
+
+    while out_offset < frame_count {
+        let frame_len = (frame_count - out_offset).min(QOA_FRAME_LEN);
+        let mut lms = LmsState::default();
+        let state_bytes = payload.get(pos..pos + 16).ok_or(ErrorKind::UnexpectedEof)?;
+        pos += 16;
+        let (chunks, _) = state_bytes.as_chunks::<2>();
+        for i in 0..QOA_LMS_LEN {
+            lms.history[i] = i32::from(i16::from_le_bytes(chunks[i]));
+            lms.weights[i] = i32::from(i16::from_le_bytes(chunks[i + QOA_LMS_LEN]));
+        }
+        let mut slice_start = 0usize;
+        while slice_start < frame_len {
+            let slice_len = (frame_len - slice_start).min(QOA_SLICE_LEN);
+            let slice_bytes: [u8; 8] = payload
+                .get(pos..pos + 8)
+                .ok_or(ErrorKind::UnexpectedEof)?
+                .try_into()
+                .map_err(|_| ErrorKind::UnexpectedEof)?;
+            pos += 8;
+            let slice = u64::from_le_bytes(slice_bytes);
+            let sf = ((slice >> 60) & 0xf) as usize;
+            decode_slice_ch(
+                &mut lms,
+                slice,
+                slice_len,
+                &DEQUANT_TAB[sf],
+                &mut pcm_slice[..slice_len],
+                1,
+            );
+            crate::archive::decode_i16_to_mono(
+                &pcm_slice[..slice_len],
+                &mut out[out_offset + slice_start..out_offset + slice_start + slice_len],
+            );
+            slice_start += slice_len;
+        }
+        out_offset += frame_len;
+    }
+    Ok(())
+}
+
+/// Incremental streaming decoder for VAUD v2 QOA archives (`< 1 KiB` fixed memory footprint),
+/// allowing large ambient loops to stream without decoding the entire file into RAM at startup.
+pub struct QoaStream<R: io::Read> {
+    pub reader: R,
+    pub rate: u32,
+    pub channels: usize,
+    pub total_frames: usize,
+    pub decoded_frames: usize,
+    pub frame_remaining: usize,
+    pub lms: [LmsState; 2],
+    pub buffered: [Frame; QOA_SLICE_LEN],
+    pub buf_pos: usize,
+    pub buf_len: usize,
+}
+
+impl<R: io::Read> QoaStream<R> {
+    /// Parse the 16-byte VAUD v2 QOA header and prepare incremental slice decoding.
+    pub fn open(mut reader: R) -> io::Result<Self> {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header)?;
+        if &header[0..4] != b"VAUD" || header[4] != 2 || header[6] != 2 || header[7] != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let channels = usize::from(header[5]);
+        if !matches!(channels, 1 | 2) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let rate = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        let total = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        if rate == 0 || total == 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            reader,
+            rate,
+            channels,
+            total_frames: total as usize,
+            decoded_frames: 0,
+            frame_remaining: 0,
+            lms: [LmsState::default(); 2],
+            buffered: [[0.0; 2]; QOA_SLICE_LEN],
+            buf_pos: 0,
+            buf_len: 0,
+        })
+    }
+
+    /// Decode up to `out.len()` stereo [`Frame`]s incrementally; returns `0` at EOF.
+    pub fn read_frames(&mut self, out: &mut [Frame]) -> io::Result<usize> {
+        let mut written = 0usize;
+        let mut pcm_slice = [0i16; QOA_SLICE_LEN * 2];
+        while written < out.len() {
+            if self.buf_pos < self.buf_len {
+                let avail = (self.buf_len - self.buf_pos).min(out.len() - written);
+                out[written..written + avail]
+                    .copy_from_slice(&self.buffered[self.buf_pos..self.buf_pos + avail]);
+                self.buf_pos += avail;
+                written += avail;
+                continue;
+            }
+            if self.decoded_frames >= self.total_frames {
+                break;
+            }
+            if self.frame_remaining == 0 {
+                self.frame_remaining = (self.total_frames - self.decoded_frames).min(QOA_FRAME_LEN);
+                for state in self.lms.iter_mut().take(self.channels) {
+                    let mut raw = [0u8; 16];
+                    self.reader.read_exact(&mut raw)?;
+                    let (chunks, _) = raw.as_chunks::<2>();
+                    for i in 0..QOA_LMS_LEN {
+                        state.history[i] = i32::from(i16::from_le_bytes(chunks[i]));
+                        state.weights[i] = i32::from(i16::from_le_bytes(chunks[i + QOA_LMS_LEN]));
+                    }
+                }
+            }
+            let slice_len = self.frame_remaining.min(QOA_SLICE_LEN);
+            let slice_buf = &mut pcm_slice[..slice_len * self.channels];
+            for (ch, state) in self.lms.iter_mut().enumerate().take(self.channels) {
+                let mut sb = [0u8; 8];
+                self.reader.read_exact(&mut sb)?;
+                let slice = u64::from_le_bytes(sb);
+                let sf = ((slice >> 60) & 0xf) as usize;
+                decode_slice_ch(
+                    state,
+                    slice,
+                    slice_len,
+                    &DEQUANT_TAB[sf],
+                    &mut slice_buf[ch..],
+                    self.channels,
+                );
+            }
+            crate::archive::decode_i16_to_frames(
+                slice_buf,
+                self.channels,
+                &mut self.buffered[..slice_len],
+            );
+            self.buf_pos = 0;
+            self.buf_len = slice_len;
+            self.frame_remaining -= slice_len;
+            self.decoded_frames += slice_len;
+        }
+        Ok(written)
+    }
+}
+
+impl<R: io::Read + io::Seek> QoaStream<R> {
+    /// Rewind back to sample `0` for seamless looping streams.
+    pub fn rewind_stream(&mut self) -> io::Result<()> {
+        self.reader.seek(io::SeekFrom::Start(16))?;
+        self.decoded_frames = 0;
+        self.frame_remaining = 0;
+        self.buf_pos = 0;
+        self.buf_len = 0;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "stream")]
+impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
+    /// Spawn a lightweight background thread decoding this QOA stream into a [`crate::stream::Music`]
+    /// ring buffer, optionally looping endlessly without holding decoded PCM in RAM.
+    pub fn spawn_music(
+        mut self,
+        output_rate: u32,
+        capacity: usize,
+        looping: bool,
+    ) -> io::Result<(
+        crate::stream::Music,
+        std::thread::JoinHandle<io::Result<()>>,
+    )> {
+        if !(1..=768000).contains(&output_rate) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let (mut tx, music) = crate::stream::Music::channel(capacity.max(256));
+        let handle = std::thread::Builder::new()
+            .name("vela-qoa-stream".into())
+            .spawn(move || {
+                let mut raw = [[0.0f32; 2]; 512];
+                let step = f64::from(self.rate) / f64::from(output_rate);
+                let mut phase = 0.0f64;
+                loop {
+                    let n = self.read_frames(&mut raw)?;
+                    if n == 0 {
+                        if looping {
+                            self.rewind_stream()?;
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.rate == output_rate {
+                        let mut off = 0;
+                        while off < n {
+                            if tx.is_abandoned() {
+                                return Ok(());
+                            }
+                            let avail = tx.slots().min(n - off);
+                            if avail == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
+                            for &f in &raw[off..off + avail] {
+                                let _ = tx.push(f);
+                            }
+                            off += avail;
+                        }
+                    } else {
+                        while phase < n as f64 {
+                            if tx.is_abandoned() {
+                                return Ok(());
+                            }
+                            if tx.slots() == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
+                            let idx = (phase as usize).min(n - 1);
+                            let next = (idx + 1).min(n - 1);
+                            let frac = (phase - idx as f64) as f32;
+                            let a = raw[idx];
+                            let b = raw[next];
+                            let _ =
+                                tx.push([a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]);
+                            phase += step;
+                        }
+                        phase -= n as f64;
+                    }
+                }
+                Ok(())
+            })?;
+        Ok((music, handle))
+    }
 }

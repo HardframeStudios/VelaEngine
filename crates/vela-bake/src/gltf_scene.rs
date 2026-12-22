@@ -161,6 +161,7 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
         "scene",
         &[
             "area_lights",
+            "extra_point_lights",
             "world",
             "view_color",
             "color_management",
@@ -191,32 +192,6 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
                 "`active_camera` {:?} did not match any baked CAMERA node",
                 target_name
             );
-        }
-    }
-
-    if let Some(shadows_val) = root.get("light_shadows") {
-        let Some(map) = shadows_val.as_object() else {
-            bail!("expected object mapping light names to booleans for `light_shadows`");
-        };
-        for (light_name, enabled_val) in map {
-            let Some(enabled) = enabled_val.as_bool() else {
-                bail!("expected boolean for `light_shadows.{light_name}`");
-            };
-            let mut matched = false;
-            for comp in &mut bake.components {
-                if matches!(comp.kind_code(), SUN | POINT | SPOT | AREA)
-                    && bake
-                        .nodes
-                        .get(comp.node.saturating_sub(1) as usize)
-                        .is_some_and(|(_, name)| name == light_name)
-                {
-                    *comp = comp.with_cast_shadow(enabled);
-                    matched = true;
-                }
-            }
-            if !matched {
-                bail!("`light_shadows.{light_name}` did not match any baked light node");
-            }
         }
     }
 
@@ -263,7 +238,7 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
             let id = u32::try_from(bake.nodes.len() + 1)?;
             let comp = Component {
                 node: id,
-                kind: AREA,
+                kind: vela::asset::components::ComponentKind::from_code(AREA),
                 color,
                 value: intensity.max(0.0),
                 params: [width.max(1e-3), height.max(1e-3)],
@@ -273,6 +248,89 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
             comp.validate(&node)?;
             bake.nodes.push((node, name.into()));
             bake.components.push(comp);
+        }
+    }
+
+    if let Some(points_val) = root.get("extra_point_lights") {
+        let Some(points) = points_val.as_array() else {
+            bail!("expected array for `extra_point_lights`");
+        };
+        for (idx, pt_val) in points.iter().enumerate() {
+            let Some(pt) = pt_val.as_object() else {
+                bail!("expected object at `extra_point_lights[{idx}]`");
+            };
+            validate_keys(
+                pt,
+                "extra_point_lights[]",
+                &[
+                    "name",
+                    "position",
+                    "color",
+                    "intensity",
+                    "power",
+                    "range",
+                    "cast_shadow",
+                ],
+            )?;
+            let name = match pt.get("name") {
+                Some(s) => s.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("expected string for `extra_point_lights[{idx}].name`")
+                })?,
+                None => "PointLight",
+            };
+            let node = Node {
+                translation: read_vec3(pt, "position", [0.0; 3])?,
+                ..Node::default()
+            };
+            let color = read_vec3(pt, "color", [1.0; 3])?;
+            // Accept either `intensity` (candela, converted to Watts via * 4*PI matching glTF
+            // KHR_lights_punctual) or explicit radiant `power` (Watts).
+            let value = if pt.contains_key("power") {
+                read_f32(pt, "power", 1.0)?.max(0.0)
+            } else {
+                read_f32(pt, "intensity", 1.0)?.max(0.0) * (4.0 * core::f32::consts::PI)
+            };
+            let range = read_f32(pt, "range", 10.0)?;
+            let cast_shadow = read_bool(pt, "cast_shadow", false)?;
+            let id = u32::try_from(bake.nodes.len() + 1)?;
+            let comp = Component {
+                node: id,
+                kind: vela::asset::components::ComponentKind::from_code(POINT),
+                color,
+                value,
+                params: [0.0, 0.0],
+                aspect: range.max(0.0),
+            }
+            .with_cast_shadow(cast_shadow);
+            comp.validate(&node)?;
+            bake.nodes.push((node, name.into()));
+            bake.components.push(comp);
+        }
+    }
+
+    if let Some(shadows_val) = root.get("light_shadows") {
+        let Some(map) = shadows_val.as_object() else {
+            bail!("expected object mapping light names to booleans for `light_shadows`");
+        };
+        for (light_name, enabled_val) in map {
+            let Some(enabled) = enabled_val.as_bool() else {
+                bail!("expected boolean for `light_shadows.{light_name}`");
+            };
+            let mut matched = false;
+            for comp in &mut bake.components {
+                if matches!(comp.kind_code(), SUN | POINT | SPOT | AREA)
+                    && bake
+                        .nodes
+                        .get(comp.node.saturating_sub(1) as usize)
+                        .is_some_and(|(_, name)| name == light_name)
+                {
+                    *comp = comp.with_cast_shadow(enabled);
+                    matched = true;
+                }
+            }
+            if !matched {
+                bail!("`light_shadows.{light_name}` did not match any baked light node");
+            }
         }
     }
 
@@ -287,7 +345,7 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
         let id = u32::try_from(bake.nodes.len() + 1)?;
         let comp = Component {
             node: id,
-            kind: WORLD,
+            kind: vela::asset::components::ComponentKind::from_code(WORLD),
             color,
             value: strength.max(0.0),
             params: [0.0, 0.0],
@@ -330,7 +388,7 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
         let id = u32::try_from(bake.nodes.len() + 1)?;
         let comp = Component {
             node: id,
-            kind: VIEW_COLOR,
+            kind: vela::asset::components::ComponentKind::from_code(VIEW_COLOR),
             color: [vt as u32 as f32, look as u32 as f32, 0.0],
             value: exposure,
             params: [gamma.max(0.1), 0.0],

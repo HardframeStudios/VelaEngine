@@ -250,3 +250,98 @@ fn automatic_envelope_includes_signed_morphs_before_skinning() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_skin_mesh_instances_reuse_bind_buffer_with_distinct_poses() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let mut pool = gpu::GeometryPool::with_capacity(&device, 128, 256);
+    let g = Geometry::box_geometry(1., 1., 1.)?;
+    let n = g.vertices().len();
+    let influences = vec![
+        Influence {
+            joints: [0, 0, 0, 0],
+            weights: [1., 0., 0., 0.],
+        };
+        n
+    ];
+    let pipeline = Arc::new(SkinningPipeline::new(&device));
+    let shared_mesh = Arc::new(SkinMesh::new(
+        &device,
+        pipeline,
+        SkinSource {
+            geometry: &g,
+            bounds: g.bounds(),
+            influences: &influences,
+            bones: 1,
+            #[cfg(feature = "morph-targets")]
+            morphs: None,
+        },
+    )?);
+    let mut a: GpuSkinInstance = GpuSkin::from_mesh(&device, shared_mesh.clone());
+    let mut b: GpuSkinInstance = GpuSkin::from_mesh(&device, shared_mesh.clone());
+    assert!(Arc::ptr_eq(&a.mesh, &b.mesh));
+    assert_eq!(a.source, b.source);
+    assert_ne!(a.geometry.key(), b.geometry.key());
+
+    let mut scene = Scene::new();
+    let obj_a = scene
+        .add("npc_a")
+        .with(Mesh::new(a.geometry.clone(), Vec3::ONE))
+        .id();
+    let obj_b = scene
+        .add("npc_b")
+        .with(Mesh::new(b.geometry.clone(), Vec3::ONE))
+        .id();
+    let mut pal_a = BonePalette::new(1);
+    pal_a.current[0] = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
+    pal_a.previous[0] = pal_a.current[0];
+    let mut pal_b = BonePalette::new(1);
+    pal_b.current[0] = Mat4::from_translation(Vec3::new(-4.0, 2.0, 0.0));
+    pal_b.previous[0] = pal_b.current[0];
+
+    a.prepare(&mut scene, &[obj_a], &pal_a, &[])?;
+    b.prepare(&mut scene, &[obj_b], &pal_b, &[])?;
+    pool.ensure(&device, &queue, &a.geometry)?;
+    pool.ensure(&device, &queue, &b.geometry)?;
+    let slot_a = pool.slot(a.geometry.key()).context("slot_a")?;
+    let slot_b = pool.slot(b.geometry.key()).context("slot_b")?;
+    assert_ne!(slot_a.base_vertex, slot_b.base_vertex);
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        a.dispatch(&device, &queue, &mut pass, &pool)?;
+        b.dispatch(&device, &queue, &mut pass, &pool)?;
+    }
+    let read_buf = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: 48,
+        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_buffer_to_buffer(
+        &pool.vertices,
+        slot_a.base_vertex as u64 * 24,
+        &read_buf,
+        0,
+        24,
+    );
+    enc.copy_buffer_to_buffer(
+        &pool.vertices,
+        slot_b.base_vertex as u64 * 24,
+        &read_buf,
+        24,
+        24,
+    );
+    let data = support::read_buffer(&device, &queue, enc, &read_buf)?;
+    let pa: &[f32; 3] = bytemuck::from_bytes(&data[0..12]);
+    let pb: &[f32; 3] = bytemuck::from_bytes(&data[24..36]);
+    let base = g.vertices()[0].position;
+    assert!((pa[0] - (base[0] + 3.0)).abs() < 1e-4);
+    assert!((pb[0] - (base[0] - 4.0)).abs() < 1e-4);
+    assert!((pb[1] - (base[1] + 2.0)).abs() < 1e-4);
+    Ok(())
+}

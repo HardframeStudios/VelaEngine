@@ -358,10 +358,23 @@ impl<P: Preview> Session<P> {
         use w::CurrentSurfaceTexture::*;
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
+            if self.frame_limit.is_none() {
+                self.pacer.park();
+            } else {
+                self.pacer.starved(&self.window);
+            }
+            return Ok(());
+        }
+        if self.pacer.occluded && self.frame_limit.is_none() {
+            #[cfg(feature = "devtools-capture")]
+            self.occluded()?;
+            self.pacer.park();
             return Ok(());
         }
         match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => {
+                self.pacer.hidden = false;
+                self.pacer.retry_at = None;
                 let now = Instant::now();
                 let view = frame.texture.create_view(&Default::default());
                 self.demo.draw(&view, now - self.last)?;
@@ -377,18 +390,27 @@ impl<P: Preview> Session<P> {
             }
             Lost | Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
+                if self.pacer.occluded && self.frame_limit.is_none() {
+                    self.pacer.park();
+                } else {
+                    self.window.request_redraw();
+                }
                 return Ok(());
             }
-            Timeout | Occluded => {
-                self.pacer.starved(&self.window);
-                // Interactive previews sleep while covered. A finite run must
-                // still reach its frame limit if the compositor withholds images.
+            tex @ (Timeout | Occluded) => {
+                // Interactive previews park cleanly on ControlFlow::Wait while occluded so
+                // macOS/desktop apps use 0% CPU. A finite frame_limit run keeps pumping via backoff.
                 if self.frame_limit.is_none() {
                     #[cfg(feature = "devtools-capture")]
                     self.occluded()?;
+                    if matches!(tex, Occluded) || self.pacer.occluded {
+                        self.pacer.park();
+                    } else {
+                        self.pacer.starved(&self.window);
+                    }
                     return Ok(());
                 }
+                self.pacer.starved(&self.window);
                 let view = self.fallback.get_or_insert_with(|| {
                     offscreen(
                         &self.device,
@@ -442,6 +464,8 @@ impl<P: Preview> Session<P> {
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(false) => self.window.request_redraw(),
+            WindowEvent::Occluded(true) => {}
             WindowEvent::RedrawRequested => self.draw(events)?,
             _ => self.demo.input(events, event, self.config.height)?,
         }
@@ -486,7 +510,7 @@ impl<P: Preview> ApplicationHandler for Host<P> {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.pacer.about_to_wait(events, session.vsync)
+        if session.pacer.about_to_wait_mut(events, session.vsync)
             && let Err(error) = session.draw(events)
         {
             self.error = Some(error);

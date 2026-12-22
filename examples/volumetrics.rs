@@ -746,7 +746,7 @@ fn main() -> Result<()> {
             time: Time::default(),
             dt_bridge: {
                 let mut b =
-                    vela::devtools::LiveBridge::start(90, port, false, Duration::from_millis(120));
+                    vela::devtools::LiveBridge::start(90, port, false, Duration::from_millis(120))?;
                 b.publish_while_paused = true;
                 b
             },

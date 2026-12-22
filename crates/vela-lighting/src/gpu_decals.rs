@@ -15,7 +15,7 @@ use wgpu as w;
 
 pub const DECALS_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/decals_hdr.wgsl"));
 
-/// Per-decal projected oriented bounding box instance (`176` bytes, 16-byte aligned).
+/// Per-decal projected oriented bounding box instance (`192` bytes, 16-byte aligned).
 /// Local `+Z` is the surface projection normal axis; unit cube `[-0.5, 0.5]^3` maps to world OBB.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -28,9 +28,12 @@ pub struct DecalInstance {
     pub uv_rect: [f32; 4],
     /// `[roughness, wet_spec_boost, min_normal_cos, depth_edge_fade]`.
     pub material: [f32; 4],
+    /// Procedural parameters `[age, stable_seed, drip_rate, kind]`
+    /// (`kind`: `0.0` splatter/drip, `1.0` spall, `2.0` scorch).
+    pub params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<DecalInstance>() == 176);
+const _: () = assert!(size_of::<DecalInstance>() == 192);
 
 impl DecalInstance {
     /// Construct a surface-aligned decal OBB centered at `position` with projection axis `normal`,
@@ -63,6 +66,7 @@ impl DecalInstance {
             color_alpha,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             material: [0.14, 1.0, 0.25, 0.15],
+            params: [0.0, 0.0, 0.0, 0.0],
         }
     }
 
@@ -79,6 +83,36 @@ impl DecalInstance {
 
     pub const fn with_uv_rect(mut self, uv_rect: [f32; 4]) -> Self {
         self.uv_rect = uv_rect;
+        self
+    }
+
+    /// Set procedural decal parameters `[age, seed, drip_rate, kind]`.
+    pub const fn with_params(mut self, age: f32, seed: f32, drip_rate: f32, kind: f32) -> Self {
+        self.params = [age, seed, drip_rate, kind];
+        self
+    }
+
+    /// Set a ring-buffer-stable procedural seed (independent of `gl_InstanceIndex`).
+    pub const fn with_seed(mut self, seed: f32) -> Self {
+        self.params[1] = seed;
+        self
+    }
+
+    /// Set elapsed decal age in seconds (drives gravity drips and gradual drying).
+    pub const fn with_age(mut self, age: f32) -> Self {
+        self.params[0] = age;
+        self
+    }
+
+    /// Set wall gravity drip speed in local UV units per second (`0.0` disables drips).
+    pub const fn with_drip_rate(mut self, drip_rate: f32) -> Self {
+        self.params[2] = drip_rate;
+        self
+    }
+
+    /// Set procedural decal kind (`0.0` = wet splatter/drip, `1.0` = spall, `2.0` = scorch).
+    pub const fn with_kind(mut self, kind: f32) -> Self {
+        self.params[3] = kind;
         self
     }
 }
@@ -356,8 +390,9 @@ impl HdrDecalsPass {
     }
 
     /// Encode deferred OBB decals into `screen.hdr_view` against `screen.depth_view` and `screen.vis_view`.
-    /// Note: binds `screen.depth_view` as a read-only texture and omits depth attachment conflict by
-    /// skipping depth attachment write; depth clipping is exact inside the fragment shader via `scene_depth`.
+    /// Attaches `screen.depth_view` as a read-only depth attachment (`depth_ops: None`, reverse-Z
+    /// `CompareFunction::LessEqual` on cube back faces) for early-Z OBB culling while simultaneously
+    /// sampling `scene_depth` in the fragment shader for exact world-position reconstruction.
     pub fn encode(
         &mut self,
         device: &w::Device,

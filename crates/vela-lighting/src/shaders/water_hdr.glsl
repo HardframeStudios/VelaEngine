@@ -17,7 +17,7 @@ layout(std140, set = 1, binding = 0) uniform WaterHdrUniform {
     vec4 ripple_rect;    // ripple_origin.x, ripple_origin.y, ripple_spacing (<=0: full quad), edge_fade_cells
     vec4 optical_knobs;  // shore_fade_m, shore_meniscus_darken, ssr_edge_fade, ssr_dist_fade_start
     vec4 ambient_ssr;    // ambient_reflect_rgb.xyz, ssr_max_roughness
-    vec4 wave_meta;      // wave_count, wave_fade_start, wave_fade_end, unused
+    vec4 wave_meta;      // wave_count, wave_fade_start, wave_fade_end, ceiling_bounce
     vec4 waves_a[4];     // [dir.x, dir.y, k, amplitude]
     vec4 waves_b[4];     // [omega, phase, 0, 0]
     vec4 extra_spot_pos; // pos.xyz, inv_range (<=0 disables)
@@ -171,7 +171,7 @@ void main() {
         wave_fade = 1.0 - smoothstep(water.wave_meta.y, water.wave_meta.z, cam_dist);
     }
 
-    // Analytic Gerstner / finite-depth waves or fallback capillary micro-ripples.
+    // Analytic Gerstner / finite-depth waves combined additively with capillary micro-ripples.
     float t = water.height_params.y;
     vec2 xz = v_p.xz;
     vec2 grad = vec2(0.0);
@@ -184,20 +184,18 @@ void main() {
             float phase = dot(wa.xy, xz) * wa.z - wb.x * t + wb.y;
             grad += wa.xy * (cos(phase) * wa.z * wa.w);
         }
-        grad *= wave_fade;
-    } else {
-        float amp = water.height_params.z;
-        float freq = water.height_params.w;
-        if (amp > 0.0 && freq > 0.0) {
-            float a1 = dot(xz, vec2(1.0, 0.37)) * freq + t * 1.9;
-            float a2 = dot(xz, vec2(-0.53, 0.85)) * (freq * 1.47) - t * 2.3;
-            float a3 = dot(xz, vec2(0.29, -0.96)) * (freq * 2.13) + t * 2.9;
-            grad += vec2(1.0, 0.37) * (cos(a1) * amp * freq);
-            grad += vec2(-0.53, 0.85) * (cos(a2) * amp * freq * 0.72);
-            grad += vec2(0.29, -0.96) * (cos(a3) * amp * freq * 0.48);
-            grad *= wave_fade;
-        }
     }
+    float amp = water.height_params.z;
+    float freq = water.height_params.w;
+    if (amp > 0.0 && freq > 0.0) {
+        float a1 = dot(xz, vec2(1.0, 0.37)) * freq + t * 1.9;
+        float a2 = dot(xz, vec2(-0.53, 0.85)) * (freq * 1.47) - t * 2.3;
+        float a3 = dot(xz, vec2(0.29, -0.96)) * (freq * 2.13) + t * 2.9;
+        grad += vec2(1.0, 0.37) * (cos(a1) * amp * freq);
+        grad += vec2(-0.53, 0.85) * (cos(a2) * amp * freq * 0.72);
+        grad += vec2(0.29, -0.96) * (cos(a3) * amp * freq * 0.48);
+    }
+    grad *= wave_fade;
 
     // Optional Ripples R32Float heightfield with smooth bilinear sampling, sliding world rect,
     // proper / spacing finite-difference slope, and edge fade.
@@ -271,7 +269,7 @@ void main() {
 
     // Direct clustered + area + directional + optional extra spotlight lighting.
     float rough_raw = clamp(water.absorption.w, 0.0, 1.0);
-    float rough = max(rough_raw, 0.08);
+    float rough = max(rough_raw, 0.04);
     float ior = max(water.ripple_params.w, 1.01);
     float f0_s = (ior - 1.0) / (ior + 1.0);
     vec3 f0 = vec3(f0_s * f0_s);
@@ -318,10 +316,15 @@ void main() {
     direct_spec *= water.depth_params.w;
 
     // Indirect reflection: SSR -> IBL specular -> off-screen ceiling-bounce fallback.
+    vec3 r_dir = reflect(-v, n);
     vec3 env_refl = water.ambient_ssr.rgb;
+    if (water.wave_meta.w > 0.0) {
+        float up_w = pow(max(r_dir.y, 0.0), 1.5);
+        vec3 ceil_col = max(water.ambient_ssr.rgb, (frame.sky.rgb + frame.ground.rgb) * 0.5);
+        env_refl += ceil_col * (water.wave_meta.w * up_w);
+    }
 #ifdef VELA_IBL
     if (probe.params.z > 0.0) {
-        vec3 r_dir = reflect(-v, n);
         float lod = rough * probe.params.w;
         env_refl += textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(r_dir), lod).rgb * probe.params.z;
     }

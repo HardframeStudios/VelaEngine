@@ -73,6 +73,51 @@ pub fn decode_i16_to_frames_scalar(src: &[i16], channels: usize, out: &mut [Fram
     }
 }
 
+/// SIMD-accelerated `i16 -> f32` mono conversion (NEON / SSE2 / scalar) for compact mono clips.
+pub fn decode_i16_to_mono(src: &[i16], out: &mut [f32]) {
+    let n = out.len().min(src.len());
+    let scale = 1.0f32 / 32768.0f32;
+    let mut i = 0usize;
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 8 <= n` stays in bounds.
+        unsafe {
+            let vscale = vdupq_n_f32(scale);
+            let sp = src.as_ptr();
+            let dp = out.as_mut_ptr();
+            while i + 8 <= n {
+                let s16 = vld1q_s16(sp.add(i));
+                let lo = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), vscale);
+                let hi = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16))), vscale);
+                vst1q_f32(dp.add(i), lo);
+                vst1q_f32(dp.add(i + 4), hi);
+                i += 8;
+            }
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is enabled; `i + 4 <= n` stays in bounds.
+        unsafe {
+            let vscale = _mm_set1_ps(scale);
+            let sp = src.as_ptr();
+            let dp = out.as_mut_ptr();
+            while i + 4 <= n {
+                let raw = _mm_loadl_epi64(sp.add(i).cast());
+                let s32 = _mm_srai_epi32::<16>(_mm_unpacklo_epi16(raw, raw));
+                _mm_storeu_ps(dp.add(i), _mm_mul_ps(_mm_cvtepi32_ps(s32), vscale));
+                i += 4;
+            }
+        }
+    }
+    while i < n {
+        out[i] = f32::from(src[i]) * scale;
+        i += 1;
+    }
+}
+
 /// SIMD-accelerated `i16 -> Frame` expansion (NEON on aarch64, SSE2 on x86_64, scalar fallback).
 pub fn decode_i16_to_frames(src: &[i16], channels: usize, out: &mut [Frame]) {
     let n = out.len();
@@ -379,6 +424,52 @@ impl Clip {
     /// The 128-tap-per-output-period filter has a narrower transition than
     /// the real-time filter. Intermediate buffers never enter the mixer.
     pub fn resampled(&self, rate: u32) -> io::Result<Self> {
+        if let Some(mono) = &self.mono {
+            if self.rate == 0 || !(1..=768000).contains(&rate) || mono.is_empty() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            if !mono.iter().all(|x| x.is_finite()) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if self.rate == rate {
+                return Ok(self.clone());
+            }
+            let count = (mono.len() as u128 * u128::from(rate)).div_ceil(u128::from(self.rate));
+            let count = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
+            let _ = check_frame_layout(count).map_err(|_| ErrorKind::InvalidInput)?;
+            let filter = Prototype::new(64, 0.955, 1024);
+            let mut samples = std::borrow::Cow::Borrowed(&**mono);
+            let mut denominator = u64::from(rate);
+            let mut kernel = [0.; 256];
+            filter.fill(&mut kernel, 2., 0.);
+            while u64::from(self.rate) > 2 * denominator {
+                samples = std::borrow::Cow::Owned(
+                    (0..samples.len())
+                        .step_by(2)
+                        .map(|i| Sinc::apply_mono(&kernel, &samples, i, false))
+                        .collect(),
+                );
+                denominator *= 2;
+            }
+            let step = f64::from(self.rate) / denominator as f64;
+            let weights = &mut kernel[..filter.taps(step)];
+            let mut last = None;
+            let output = (0..count)
+                .map(|i| {
+                    let phase = u64::from(i) * u64::from(self.rate);
+                    let fraction = phase % denominator;
+                    if last != Some(fraction) {
+                        filter.fill(weights, step, fraction as f64 / denominator as f64);
+                        last = Some(fraction);
+                    }
+                    Sinc::apply_mono(weights, &samples, (phase / denominator) as usize, false)
+                })
+                .collect::<Vec<_>>();
+            if !output.iter().all(|x| x.is_finite()) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            return Ok(Self::mono_compact(rate, output));
+        }
         if self.rate == 0 || !(1..=768000).contains(&rate) || self.frames.is_empty() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -621,5 +712,77 @@ impl Clip {
             }
             _ => Err(ErrorKind::InvalidData.into()),
         }
+    }
+
+    /// Decode a VAUD v1 or v2 archive, keeping mono VAUD v2 clips in compact 1-channel storage
+    /// (`Clip::mono = Some(...)`, saving 50% RAM for mono 3D spatialized SFX).
+    pub fn from_archive_compact(bytes: &[u8]) -> io::Result<Self> {
+        let Some((header, payload)) = bytes.split_first_chunk::<16>() else {
+            return Err(ErrorKind::UnexpectedEof.into());
+        };
+        if !header.starts_with(MAGIC_PREFIX) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let version = header[4];
+        if version != VERSION_V2 || header[5] != 1 {
+            return Self::from_archive(bytes);
+        }
+        let [_, _, hz, len] = *header.as_chunks::<4>().0 else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let rate = u32::from_le_bytes(hz);
+        let frame_count_u32 = u32::from_le_bytes(len);
+        let encoding = header[6];
+        let flags = header[7];
+        if rate == 0 || frame_count_u32 == 0 || flags != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let frame_count = check_frame_layout(frame_count_u32)?;
+        let mut mono = vec![0.0f32; frame_count];
+        match encoding {
+            ENCODING_F32 => {
+                if payload.len() != frame_count * 4 {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                for (dst, &b) in mono.iter_mut().zip(payload.as_chunks::<4>().0) {
+                    let v = f32::from_le_bytes(b);
+                    if !v.is_finite() {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    *dst = v;
+                }
+            }
+            ENCODING_I16 => {
+                if payload.len() != frame_count * 2 {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                let mut tmp = [0i16; 256];
+                let chunks = payload.as_chunks::<2>().0;
+                let mut off = 0;
+                while off < frame_count {
+                    let n = (frame_count - off).min(tmp.len());
+                    for (dst, &b) in tmp[..n].iter_mut().zip(&chunks[off..off + n]) {
+                        *dst = i16::from_le_bytes(b);
+                    }
+                    decode_i16_to_mono(&tmp[..n], &mut mono[off..off + n]);
+                    off += n;
+                }
+            }
+            ENCODING_QOA => {
+                #[cfg(feature = "archive-qoa")]
+                {
+                    crate::qoa::decode_qoa_payload_mono(payload, frame_count, &mut mono)?;
+                }
+                #[cfg(not(feature = "archive-qoa"))]
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::Unsupported,
+                        "VAUD v2 QOA requires vela-audio/archive-qoa",
+                    ));
+                }
+            }
+            _ => return Err(ErrorKind::InvalidData.into()),
+        }
+        Ok(Self::mono_compact(rate, mono))
     }
 }

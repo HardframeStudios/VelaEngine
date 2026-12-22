@@ -1,6 +1,6 @@
 [package]
 name = "vela-bake"
-version = "0.1.7"
+version = "0.1.10"
 edition.workspace = true
 description = "Offline asset baker for Vela: meshes, textures, environments, animation, audio and glTF"
 license-file.workspace = true

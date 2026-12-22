@@ -12,22 +12,25 @@ test = false
 
 [features]
 default = []
+contracts = ["dep:vela-shader"]
+serde = ["dep:serde", "glam/serde"]
 taa = ["gpu"]
 temporal-upscaling = ["taa"]
 dynamic-resolution = ["temporal-upscaling"]
 motion-vectors = ["gpu"]
 deformation = ["gpu"]
-glsl = ["vela-shader?/glsl"]
-gpu = ["glam/f64", "dep:wgpu", "dep:bytemuck", "dep:vela-shader"]
+glsl = ["contracts", "vela-shader/glsl"]
+gpu = ["glam/f64", "contracts", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu"]
 
 [build-dependencies]
 vela-shader = { path = "../vela-shader", version = "0.1.4", optional = true, features = ["glsl"] }
 
 [dependencies]
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
+serde = { version = "1", optional = true, features = ["derive"] }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
 wgpu = { version = "30.0.2", optional = true }
-vela-shader = { path = "../vela-shader", version = "0.1.4", optional = true, features = ["wgpu"] }
+vela-shader = { path = "../vela-shader", version = "0.1.4", optional = true, default-features = false }
 
 [lints]
 workspace = true

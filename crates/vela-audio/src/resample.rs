@@ -356,3 +356,124 @@ impl Sinc {
         out
     }
 }
+
+impl Sinc {
+    /// Apply a filter kernel directly to a mono `f32` slice without stereo expansion.
+    #[inline]
+    pub fn apply_mono(kernel: &[f32], samples: &[f32], center: usize, wrap: bool) -> f32 {
+        if samples.is_empty() {
+            return 0.;
+        }
+        let left = kernel.len() / 2 - 1;
+        if center >= left
+            && let Some(window) = samples.get(center - left..center - left + kernel.len())
+        {
+            return dot_f32(window, kernel);
+        }
+        if !wrap {
+            return dot_f32(
+                &samples[center.saturating_sub(left)..],
+                &kernel[left.saturating_sub(center)..],
+            );
+        }
+        let mut offset =
+            (center as isize - left as isize).rem_euclid(samples.len() as isize) as usize;
+        let mut out = 0.0_f32;
+        let mut rest = kernel;
+        while !rest.is_empty() {
+            let (part, next) = rest.split_at(rest.len().min(samples.len() - offset));
+            out += dot_f32(&samples[offset..], part);
+            rest = next;
+            offset = 0;
+        }
+        out
+    }
+
+    /// Sample a compact mono slice at fractional `pos` with band-limited sinc interpolation.
+    #[inline]
+    pub fn sample_mono(&self, samples: &[f32], pos: f64, step: f64, wrap: bool) -> f32 {
+        if samples.is_empty() {
+            return 0.;
+        }
+        let center = pos.floor() as usize;
+        if step >= 1.75 {
+            let mut kernel = [0.0f32; 256];
+            let taps = self.wide.taps(step).min(kernel.len());
+            let k = &mut kernel[..taps];
+            self.wide.fill(k, step, pos - center as f64);
+            return Self::apply_mono(k, samples, center, wrap);
+        }
+        let phase = (pos - center as f64) * PHASES as f64;
+        let level = Self::cutoff_level(step);
+        let base = level as usize * (PHASES + 1) + phase as usize;
+        let t = phase.fract() as f32;
+        let blend = level.fract() as f32;
+        let kernel = if blend > 0. {
+            let next = base + PHASES + 1;
+            let a = Self::interpolate(&self.kernels[base], &self.kernels[next], blend);
+            let b = Self::interpolate(&self.kernels[base + 1], &self.kernels[next + 1], blend);
+            Self::interpolate(&a, &b, t)
+        } else {
+            Self::interpolate(&self.kernels[base], &self.kernels[base + 1], t)
+        };
+        Self::apply_mono(&kernel, samples, center, wrap)
+    }
+}
+
+/// SIMD 4-wide dot product over two `f32` slices (NEON / SSE2 / scalar).
+#[inline(always)]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let mut sum;
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` stays in bounds for both slices.
+        unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            while i + 4 <= n {
+                acc = vfmaq_f32(acc, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                i += 4;
+            }
+            sum = vaddvq_f32(acc);
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is enabled; `i + 4 <= n` stays in bounds for both slices.
+        unsafe {
+            let mut acc = _mm_setzero_ps();
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            while i + 4 <= n {
+                acc = _mm_add_ps(
+                    acc,
+                    _mm_mul_ps(_mm_loadu_ps(pa.add(i)), _mm_loadu_ps(pb.add(i))),
+                );
+                i += 4;
+            }
+            let mut lanes = [0.0f32; 4];
+            _mm_storeu_ps(lanes.as_mut_ptr(), acc);
+            sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+        }
+    }
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )))]
+    {
+        sum = 0.0_f32;
+    }
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}

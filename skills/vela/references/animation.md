@@ -27,6 +27,9 @@ use vela::prelude::*;
 let asset = AnimationAsset::read(&bytes)?;
 let prim = &asset.meshes[0];
 let base = Geometry::try_from(prim)?.with_uvs(matched_uvs)?; // UVs BEFORE GpuSkin::new!
+// Single instance: `GpuSkin::new(...)`. Multi-instance crowds sharing 1 bind-vertex GPU buffer (`N×` VRAM reduction):
+// let shared = Arc::new(SkinMesh::new(&device, pipeline, SkinSource { ... })?);
+// let mut npc: GpuSkinInstance = GpuSkin::from_mesh(&device, shared.clone());
 let mut gpu_skin = GpuSkin::new(&device, std::sync::Arc::new(SkinningPipeline::new(&device)), SkinSource {
     geometry: &base, bounds: base.bounds(), influences: &prim.influences, bones: asset.skins[0].joints.len(),
     #[cfg(feature = "morph-targets")] morphs: (!prim.morphs.deltas.is_empty()).then_some(&prim.morphs),
@@ -49,4 +52,5 @@ pipe.render_captured_with(&queue, &mut scene, camera, &target, |pipe, enc| {
 ## Procedural `GpuSkin` & Rigs
 
 - **Procedural `GpuSkin` (no `Skeleton`/`.vanim`):** Build rest `Geometry` (+ `.with_uvs()`), `Influence`s (`joints[k] < bones`), `let mut pal = BonePalette::new(bones);`, write link matrices directly into `pal.current[b]`, then `gpu_skin.prepare(&mut scene, &[node], &pal, &[])?` + compute `dispatch`. Share `gpu_skin.geometry` only across identical-pose followers.
+- **Direct world-space `PoseSolver` & `.vanim` V4 materials:** implement `PoseSolver::writes_world(&self) -> bool { true }` with `pose.solve_topological(...)` to write `pose.world` directly (skipping the redundant second `compose()`), or use `pose.set_world_from_chain(joint, world)` / `pose.sync_local_from_world()` when blending back to clips. `.vanim` V4 (`MAGIC_V4`) stores optional `Primitive::material: Option<PrimitiveMaterial>` (`name`, `base_color`, `roughness`, `metalness`, `emissive`, `double_sided`) baked automatically from glTF materials (V2/V3 emitted when no materials present).
 - **Procedural clips:** `Skeleton::new(parent_first_joints)?`, `AnimationTrack::compress(Channel::Rotation, j, Interpolation::Linear, &t, &k)?`, `Skin::bind(&rest, joints, Mat4::IDENTITY)?`, `mixer.play(next, fade_s)`, `mixer.seek(t)?`. Done check: `!mixer.looping && mixer.time >= f64::from(mixer.clip.duration)`. `Locomotion` (`animation-state`), `RootMotion` (`root-motion`).

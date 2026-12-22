@@ -3,11 +3,13 @@ use std::{path::PathBuf, time::Instant};
 use vela::asset::{Asset, Profile, Slot};
 use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits};
 
-const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud] \
+const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud|DIR] [-o|--output PATH] \
+(output format auto-detected from extension: .vela scene/mesh, .vanim animation, .vaud audio) \
 [--profile bc|astc|etc2] [--effort fast|default|slow] \
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
 [--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
 [--scene-sidecar FILE.json] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
+[--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo] \
 [--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
 pub fn measure<T>(label: &str, mut run: impl FnMut() -> Result<T>) -> Result<[f64; 2]> {
@@ -47,12 +49,19 @@ pub enum AudioCodecArg {
 
 #[cfg(feature = "audio")]
 pub fn is_audio_input(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "wav" | "ogg" | "opus" | "flac"
-        )
-    })
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "wav" => true,
+        #[cfg(feature = "vorbis")]
+        "ogg" => true,
+        #[cfg(feature = "opus")]
+        "opus" => true,
+        #[cfg(feature = "flac")]
+        "flac" => true,
+        _ => false,
+    }
 }
 
 #[cfg(feature = "audio")]
@@ -236,7 +245,6 @@ pub fn main() -> Result<()> {
         }
     }
     let input = input.context(USAGE)?;
-    let output = output.unwrap_or_else(|| input.with_extension("vela"));
     #[cfg(feature = "audio")]
     if input.is_dir() {
         let mut files = Vec::new();
@@ -244,14 +252,10 @@ pub fn main() -> Result<()> {
         files.sort();
         ensure!(
             !files.is_empty(),
-            "no audio files found in {}",
+            "no supported audio files found in {}",
             input.display()
         );
-        let out_dir = if output == input.with_extension("vela") {
-            input.clone()
-        } else {
-            output
-        };
+        let out_dir = output.unwrap_or_else(|| input.clone());
         let mut total_in = 0u64;
         let mut total_out = 0u64;
         for src in &files {
@@ -279,6 +283,17 @@ pub fn main() -> Result<()> {
         );
         return Ok(());
     }
+    #[cfg(feature = "audio")]
+    let default_is_audio = output.is_none() && (audio_flag_used || is_audio_input(&input));
+    #[cfg(not(feature = "audio"))]
+    let default_is_audio = false;
+    let output = output.unwrap_or_else(|| {
+        if default_is_audio {
+            input.with_extension("vaud")
+        } else {
+            input.with_extension("vela")
+        }
+    });
     #[cfg(feature = "audio")]
     if output
         .extension()

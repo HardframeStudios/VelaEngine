@@ -163,7 +163,51 @@ pub enum SpriteMode {
     AlphaLit,
 }
 
-/// Directional wet-highlight lighting parameters used when [`SpriteMode::AlphaLit`] is active.
+/// Optional world-space spotlight or point light (e.g. handheld flashlight) evaluated alongside
+/// [`SpriteLight`]'s directional light in [`SpriteMode::AlphaLit`]. `range <= 0.0` disables it.
+#[cfg(feature = "particle-sprites")]
+#[derive(Clone, Copy, Debug)]
+pub struct SpriteSpot {
+    pub position: glam::Vec3,
+    pub direction: glam::Vec3,
+    pub color: glam::Vec3,
+    pub intensity: f32,
+    pub range: f32,
+    pub cos_inner: f32,
+    pub cos_outer: f32,
+}
+
+#[cfg(feature = "particle-sprites")]
+impl Default for SpriteSpot {
+    fn default() -> Self {
+        Self {
+            position: glam::Vec3::ZERO,
+            direction: glam::Vec3::NEG_Z,
+            color: glam::Vec3::ONE,
+            intensity: 0.0,
+            range: 0.0,
+            cos_inner: 0.92,
+            cos_outer: 0.75,
+        }
+    }
+}
+
+#[cfg(all(feature = "particle-sprites", any(feature = "csm", feature = "hdr")))]
+impl From<crate::lighting::HdrExtraSpot> for SpriteSpot {
+    fn from(s: crate::lighting::HdrExtraSpot) -> Self {
+        Self {
+            position: glam::Vec3::from_array(s.position),
+            direction: glam::Vec3::from_array(s.direction),
+            color: glam::Vec3::from_array(s.color),
+            intensity: 1.0,
+            range: s.range,
+            cos_inner: s.cos_inner,
+            cos_outer: s.cos_outer,
+        }
+    }
+}
+
+/// Directional + optional local spotlight wet-highlight lighting used when [`SpriteMode::AlphaLit`] is active.
 #[cfg(feature = "particle-sprites")]
 #[derive(Clone, Copy, Debug)]
 pub struct SpriteLight {
@@ -177,6 +221,8 @@ pub struct SpriteLight {
     pub specular_strength: f32,
     /// Wet Blinn-Phong specular exponent.
     pub specular_power: f32,
+    /// Optional world-space flashlight/spotlight evaluated simultaneously with directional light.
+    pub spot: SpriteSpot,
 }
 
 #[cfg(feature = "particle-sprites")]
@@ -188,6 +234,7 @@ impl Default for SpriteLight {
             ambient: glam::Vec3::splat(0.22),
             specular_strength: 0.75,
             specular_power: 48.0,
+            spot: SpriteSpot::default(),
         }
     }
 }
@@ -250,7 +297,7 @@ impl Sprites {
             device,
             &module,
             entry,
-            128,
+            240,
             u64::from(capacity) * 48,
             &[Some(w::ColorTargetState {
                 format,
@@ -290,13 +337,38 @@ impl Sprites {
 
     pub fn upload(&self, queue: &w::Queue, view: &RenderList) {
         let [a, b, c, d] = view.view_projection().to_cols_array_2d();
+        let vm = view.view_matrix();
+        let [va, vb, vc, vd] = glam::Mat4::from(vm).to_cols_array_2d();
         let p = view.projection_matrix();
         let ldir = self.light.direction.normalize_or(glam::Vec3::Y);
+        let sp = self.light.spot;
+        let (spot_pos, spot_dir, spot_col) = if sp.range > 0.0 && sp.intensity > 0.0 {
+            let vp = vm.transform_point3(sp.position);
+            let vdir = vm
+                .transform_vector3(sp.direction)
+                .normalize_or(glam::Vec3::NEG_Z);
+            (
+                [vp.x, vp.y, vp.z, sp.range.recip()],
+                [vdir.x, vdir.y, vdir.z, sp.cos_outer],
+                [
+                    sp.color.x * sp.intensity,
+                    sp.color.y * sp.intensity,
+                    sp.color.z * sp.intensity,
+                    sp.cos_inner,
+                ],
+            )
+        } else {
+            ([0.; 4], [0., 0., -1., 1.], [0.; 4])
+        };
         let frame = [
             a,
             b,
             c,
             d,
+            va,
+            vb,
+            vc,
+            vd,
             [p.x_axis.x, p.y_axis.y, 0., 0.],
             [ldir.x, ldir.y, ldir.z, self.light.specular_strength],
             [
@@ -311,6 +383,9 @@ impl Sprites {
                 self.light.ambient.z,
                 0.,
             ],
+            spot_pos,
+            spot_dir,
+            spot_col,
         ];
         queue.write_buffer(&self.stream.uniform, 0, bytemuck::cast_slice(&frame));
         queue.write_buffer(&self.stream.data, 0, bytemuck::cast_slice(&self.instances));

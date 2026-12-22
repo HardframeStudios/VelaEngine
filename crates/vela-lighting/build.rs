@@ -1,9 +1,16 @@
 #[cfg(feature = "gpu")]
+#[path = "src/lit_flags.rs"]
+mod lit_flags;
+#[cfg(feature = "gpu")]
+use lit_flags::LitGroup0Flags;
+#[cfg(feature = "gpu")]
 #[path = "src/contracts.rs"]
 mod contracts;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
+    #[cfg(all(not(feature = "gpu"), any(feature = "contracts", feature = "software")))]
+    let _ = core::mem::size_of::<vela_shader::ShaderContract>();
     println!("cargo::rerun-if-changed=src/contracts.rs");
     #[cfg(feature = "gpu")]
     {
@@ -59,30 +66,7 @@ fn compile(
         .cloned()
         .ok_or_else(|| format!("missing ShaderContract for `{name}`"))?;
     let mut source = vela_shader::preprocess_file(format!("src/shaders/{name}.glsl"))?;
-    let defines = [
-        (cfg!(feature = "ssr"), "VELA_SSR"),
-        (cfg!(feature = "aerial-perspective"), "VELA_AERIAL"),
-        (cfg!(feature = "sunset-clouds"), "VELA_SUNSET_CLOUDS"),
-        (cfg!(feature = "mip-blur"), "VELA_MIP_BLUR"),
-        (cfg!(feature = "ibl"), "VELA_IBL"),
-        (cfg!(feature = "materials"), "VELA_MATERIALS"),
-        (cfg!(feature = "parallax"), "VELA_PARALLAX"),
-        (cfg!(feature = "buckets"), "VELA_BUCKETS"),
-        (cfg!(feature = "buckets-4"), "VELA_BUCKETS_4"),
-        (cfg!(feature = "textured-geometry"), "VELA_DAG_UVS"),
-        (cfg!(feature = "hdr-transparency"), "VELA_BLEND"),
-        (
-            cfg!(any(feature = "hdr-transparency", feature = "transmission")),
-            "VELA_LATE_HDR",
-        ),
-        (
-            cfg!(feature = "transmission-shadows"),
-            "VELA_COLORED_SHADOWS",
-        ),
-        (cfg!(feature = "area-lights"), "VELA_AREA_LIGHTS"),
-        (cfg!(feature = "local-shadows"), "VELA_LOCAL_SHADOWS"),
-        (cfg!(feature = "spot-cookies"), "VELA_SPOT_COOKIES"),
-    ];
+    let defines = LitGroup0Flags::compiled().defines();
     source.define_enabled(&defines);
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;

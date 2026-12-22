@@ -1,6 +1,8 @@
 //! Per-view GPU budget feedback. No allocations or synchronous readbacks.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct DynamicResolution {
     pub target_ms: f32,
     pub min_scale: f32,

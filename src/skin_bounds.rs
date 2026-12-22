@@ -9,6 +9,7 @@ use crate::{
 };
 use glam::{Affine3A, Mat4, Vec3};
 
+#[derive(Clone, Debug)]
 pub struct SkinBounds {
     pub bones: usize,
     pub joints: Vec<(usize, Bounds)>,

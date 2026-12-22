@@ -20,6 +20,8 @@ character = ["spatial"]
 dynamics = ["spatial"]
 voxel-cache = ["spatial"]
 serde = ["dep:serde"]
+serde-strict = ["serde"]
+articulated = ["spatial"]
 
 [dependencies]
 serde = { version = "1", optional = true, features = ["derive"] }

@@ -1,9 +1,11 @@
+use crate::OrientedCapsule;
 use crate::{Aabb, Capsule, Collider, Filter, OrientedBox, Shape, SpatialWorld};
 use glam::Vec3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RayHit {
     pub id: u32,
+    pub surface: u32,
     pub distance: f32,
     pub normal: Vec3,
     pub point: Vec3,
@@ -112,6 +114,61 @@ impl Ray {
         .flatten()
         .min_by(|a, b| a.0.total_cmp(&b.0))
     }
+    pub fn oriented_capsule(self, c: OrientedCapsule) -> Option<(f32, Vec3)> {
+        if !c.valid() {
+            return None;
+        }
+        let ab = c.b - c.a;
+        let ab_len2 = ab.length_squared();
+        let r2 = c.radius * c.radius;
+        let hit_sphere = |center: Vec3| -> Option<(f32, Vec3)> {
+            let oc = self.origin - center;
+            let a = self.direction.length_squared();
+            let b = oc.dot(self.direction);
+            let disc = b * b - a * (oc.length_squared() - r2);
+            if a <= 0. || disc < 0. {
+                return None;
+            }
+            let t = (-b - disc.sqrt()) / a;
+            (t >= 0.).then(|| (t, (oc + self.direction * t).normalize_or_zero()))
+        };
+        if ab_len2 <= 1e-12 {
+            return hit_sphere(c.a);
+        }
+        let len = ab_len2.sqrt();
+        let u = ab / len;
+        let ao = self.origin - c.a;
+        let d_perp = self.direction - u * self.direction.dot(u);
+        let o_perp = ao - u * ao.dot(u);
+        let a_q = d_perp.length_squared();
+        let side = if a_q > 1e-12 {
+            let b_q = o_perp.dot(d_perp);
+            let c_q = o_perp.length_squared() - r2;
+            let disc = b_q * b_q - a_q * c_q;
+            if disc >= 0. {
+                let t = (-b_q - disc.sqrt()) / a_q;
+                if t >= 0. {
+                    let s = (ao + self.direction * t).dot(u);
+                    if (0. ..=len).contains(&s) {
+                        let p = o_perp + d_perp * t;
+                        Some((t, p.normalize_or_zero()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        [side, hit_sphere(c.a), hit_sphere(c.b)]
+            .into_iter()
+            .flatten()
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+    }
     pub fn hit(self, c: &Collider, limit: f32) -> Option<RayHit> {
         let (distance, normal) = match c.shape {
             Shape::Box(b) => self.slab(b, limit),
@@ -119,9 +176,11 @@ impl Ray {
             Shape::Triangle(t) => self.triangle(t),
             Shape::Sphere(s) => self.capsule(s.into()),
             Shape::Capsule(body) => self.capsule(body),
+            Shape::OrientedCapsule(body) => self.oriented_capsule(body),
         }?;
         (0. ..=limit).contains(&distance).then(|| RayHit {
             id: c.id,
+            surface: c.surface,
             distance,
             normal,
             point: self.origin + self.direction * distance,

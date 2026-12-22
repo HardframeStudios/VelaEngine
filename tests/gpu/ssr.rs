@@ -734,6 +734,8 @@ void main() {
             wound_severity: 0.9,
             wetness: 0.85,
             total_beads: 12.0,
+            wound_angle: 0.5,
+            _pad: [0.0; 3],
         },
         CrawlerChunkMeta {
             bead_offset: 6,
@@ -744,12 +746,20 @@ void main() {
             wound_severity: 0.9,
             wetness: 0.85,
             total_beads: 12.0,
+            wound_angle: -0.7,
+            _pad: [0.0; 3],
         },
     ];
     let crawler_cfg = CrawlerHdrConfig {
         link: 0.14,
         radius: 0.2,
         extra_spot,
+        wetness: 0.2,
+        time: 1.25,
+        tear_flare: 0.25,
+        tear_jaggedness: 0.18,
+        core_bulge: 0.35,
+        wound_gash_depth: 0.45,
         ..Default::default()
     };
     crawler_pass.prepare_chunks(&device, &queue, &spines, &metas, crawler_cfg);
@@ -763,6 +773,67 @@ void main() {
         (
             |_, _| Ok(()),
             |p, _l, enc| p.draw_crawlers_hdr(&crawler_pass, enc, 2),
+        ),
+        |_| {},
+    )?;
+
+    // 7. Offscreen HdrWaterPass frustum culling skips snapshot allocation completely.
+    let mut culled_water = HdrWaterPass::new(&device, &pipe.renderer.lit_bgl);
+    let mut offscreen_cfg = water_cfg;
+    offscreen_cfg.origin = [500.0, 500.0];
+    offscreen_cfg.size = [4.0, 4.0];
+    offscreen_cfg.cull_frustum = true;
+    offscreen_cfg.ceiling_bounce = 0.6;
+    offscreen_cfg.wave_amp = 0.01;
+    offscreen_cfg.wave_freq = 4.0;
+    pipe.capture_extent(&mut scene, cam, [64, 64])?;
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [64, 64],
+        (
+            |_, _| Ok(()),
+            |p, list, enc| p.draw_water_hdr(&mut culled_water, &queue, enc, list, offscreen_cfg),
+        ),
+        |_| {},
+    )?;
+    assert!(
+        culled_water.slots[0].is_none() && culled_water.slots[1].is_none(),
+        "offscreen water basin with cull_frustum=true must skip HDR snapshot copy"
+    );
+
+    // 8. HdrDecalsPass supports stable seed, wall drips, age drying, and decal kinds.
+    let mut drip_decals = HdrDecalsPass::new(&device, &pipe.renderer.lit_bgl, 8);
+    let d0 = DecalInstance::from_surface(
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::Z,
+        Vec3::X,
+        Vec3::new(0.6, 0.6, 0.2),
+        [0.45, 0.01, 0.01, 0.95],
+    )
+    .with_seed(42.0)
+    .with_age(2.5)
+    .with_drip_rate(0.22)
+    .with_kind(0.0);
+    let d1 = d0.with_kind(1.0).with_seed(17.0);
+    drip_decals.prepare(
+        &device,
+        &queue,
+        &[d0, d1],
+        HdrDecalsConfig {
+            extra_spot,
+            ..Default::default()
+        },
+    );
+    pipe.render_captured_hdr_with_effects(
+        &queue,
+        &mut scene,
+        cam,
+        [64, 64],
+        (
+            |_, _| Ok(()),
+            |p, _l, enc| p.draw_decals_hdr(&mut drip_decals, enc, 2),
         ),
         |_| {},
     )?;

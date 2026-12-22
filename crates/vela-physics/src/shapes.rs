@@ -255,6 +255,82 @@ impl Sphere {
         contact.normal = (q * contact.normal).normalize();
         Some(contact)
     }
+    pub fn contact_oriented_capsule(self, obstacle: OrientedCapsule) -> Option<Contact> {
+        if !obstacle.valid() {
+            return None;
+        }
+        let closest = obstacle.closest_point(self.center);
+        self.contact(Self {
+            center: closest,
+            radius: obstacle.radius,
+        })
+    }
+}
+
+/// Arbitrary 3D line segment `[a, b]` swept by a sphere of `radius`.
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedCapsule {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+}
+impl OrientedCapsule {
+    pub const fn new(a: Vec3, b: Vec3, radius: f32) -> Self {
+        Self { a, b, radius }
+    }
+    /// Build an oriented capsule centered at `center`, oriented along `rotation * Vec3::Y`
+    /// with segment half-length `half_segment`.
+    pub fn from_transform(center: Vec3, half_segment: f32, radius: f32, rotation: Quat) -> Self {
+        let half = rotation.normalize() * (Vec3::Y * half_segment.max(0.));
+        Self {
+            a: center - half,
+            b: center + half,
+            radius,
+        }
+    }
+    pub fn valid(self) -> bool {
+        self.a.is_finite() && self.b.is_finite() && self.radius.is_finite() && self.radius > 0.
+    }
+    pub fn center(self) -> Vec3 {
+        self.a * 0.5 + self.b * 0.5
+    }
+    pub fn axis(self) -> Vec3 {
+        self.b - self.a
+    }
+    pub fn bounds(self) -> Aabb {
+        let r = Vec3::splat(self.radius);
+        Aabb::from_min_max(self.a.min(self.b) - r, self.a.max(self.b) + r)
+    }
+    /// Closest point on segment `[a, b]` to `p`.
+    #[inline]
+    pub fn closest_point(self, p: Vec3) -> Vec3 {
+        let ab = self.b - self.a;
+        let len2 = ab.length_squared();
+        if len2 <= 1e-12 {
+            return self.a;
+        }
+        let t = ((p - self.a).dot(ab) / len2).clamp(0., 1.);
+        self.a + ab * t
+    }
+}
+impl From<Capsule> for OrientedCapsule {
+    fn from(c: Capsule) -> Self {
+        let half = Vec3::Y * c.half_segment;
+        Self {
+            a: c.center - half,
+            b: c.center + half,
+            radius: c.radius,
+        }
+    }
+}
+impl From<Sphere> for OrientedCapsule {
+    fn from(s: Sphere) -> Self {
+        Self {
+            a: s.center,
+            b: s.center,
+            radius: s.radius,
+        }
+    }
 }
 
 /// Vertical line segment swept by a sphere; `half_segment` excludes both caps.
@@ -294,6 +370,7 @@ pub enum Shape {
     OrientedBox(OrientedBox),
     Sphere(Sphere),
     Capsule(Capsule),
+    OrientedCapsule(OrientedCapsule),
     Triangle([Vec3; 3]),
 }
 impl Shape {
@@ -303,6 +380,7 @@ impl Shape {
             Self::OrientedBox(b) => b.bounds(),
             Self::Sphere(s) => Capsule::from(s).bounds(),
             Self::Capsule(c) => c.bounds(),
+            Self::OrientedCapsule(c) => c.bounds(),
             Self::Triangle([a, b, c]) => Aabb::from_min_max(a.min(b).min(c), a.max(b).max(c)),
         }
     }

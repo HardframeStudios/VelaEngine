@@ -4,6 +4,8 @@ pub mod shader_contracts;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
+    #[cfg(all(not(feature = "gpu"), feature = "shader"))]
+    let _ = core::mem::size_of::<vela_shader::ShaderContract>();
     #[cfg(feature = "gpu")]
     {
         println!("cargo::rerun-if-changed=src/shader_contracts.rs");

@@ -341,6 +341,7 @@ fn vanim_v3_roundtrips_uvs_and_v2_when_untextured()
         indices: vec![0, 1, 2],
         influences: vec![],
         morphs: Default::default(),
+        material: None,
     };
     let asset = AnimationAsset {
         skeleton: skel,
@@ -363,5 +364,134 @@ fn vanim_v3_roundtrips_uvs_and_v2_when_untextured()
     assert_eq!(&v2[..8], b"VANIM\0\x02\0");
     let decoded_v2 = AnimationAsset::read(&v2)?;
     assert!(decoded_v2.meshes[0].uvs.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "archive")]
+#[test]
+fn vanim_v4_roundtrips_primitive_material_metadata()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use vela_animation::archive::{AnimationAsset, MAGIC_V4, Primitive, PrimitiveMaterial};
+    let skel = Arc::new(Skeleton::new(vec![Joint {
+        name: "root".into(),
+        parent: None,
+        rest: Local::default(),
+    }])?);
+    let mat = PrimitiveMaterial {
+        name: "jacket_fabric".into(),
+        base_color: [0.35, 0.28, 0.22, 1.0],
+        roughness: 0.78,
+        metalness: 0.05,
+        emissive: [0.01, 0.0, 0.0],
+        double_sided: true,
+    };
+    let asset = AnimationAsset {
+        skeleton: skel,
+        clips: vec![Arc::new(AnimationClip::new("idle", vec![]))],
+        skins: vec![],
+        meshes: vec![Primitive {
+            envelope: None,
+            node: 0,
+            skin: None,
+            weight_offset: 0,
+            vertices: vec![
+                SurfacePoint {
+                    position: Vec3::ZERO,
+                    normal: Vec3::Y,
+                },
+                SurfacePoint {
+                    position: Vec3::X,
+                    normal: Vec3::Y,
+                },
+                SurfacePoint {
+                    position: Vec3::Y,
+                    normal: Vec3::Y,
+                },
+            ],
+            indices: vec![0, 1, 2],
+            influences: vec![],
+            morphs: Default::default(),
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            material: Some(mat.clone()),
+        }],
+    };
+    let mut bytes = Vec::new();
+    asset.write(&mut bytes)?;
+    assert_eq!(&bytes[..8], MAGIC_V4);
+    let decoded = AnimationAsset::read(&bytes)?;
+    assert_eq!(decoded.meshes[0].material.as_ref(), Some(&mat));
+    assert_eq!(decoded.meshes[0].uvs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn pose_solver_writes_world_and_topological_chain_sync() -> Result<()> {
+    use glam::Mat4;
+    use std::sync::Arc;
+    let skel = Arc::new(Skeleton::new(vec![
+        Joint {
+            name: "pelvis".into(),
+            parent: None,
+            rest: Local::default(),
+        },
+        Joint {
+            name: "spine".into(),
+            parent: Some(0),
+            rest: Local {
+                translation: Vec3::Y,
+                ..Local::default()
+            },
+        },
+        Joint {
+            name: "head".into(),
+            parent: Some(1),
+            rest: Local {
+                translation: Vec3::Y * 0.5,
+                ..Local::default()
+            },
+        },
+    ])?);
+
+    struct DirectWorldRagdoll;
+    impl PoseSolver for DirectWorldRagdoll {
+        fn writes_world(&self) -> bool {
+            true
+        }
+        fn solve(&mut self, pose: &mut Pose, _actor: Mat4, _dt: f32) -> Result<()> {
+            let target_pelvis = Mat4::from_rotation_translation(
+                Quat::from_rotation_z(0.5),
+                Vec3::new(1.0, 2.0, 3.0),
+            );
+            pose.solve_topological(
+                |i, _parent, _parent_world, _local| {
+                    if i == 0 { Some(target_pelvis) } else { None }
+                },
+            );
+            Ok(())
+        }
+    }
+
+    let mut pose = Pose::new(skel);
+    pose.solve(&mut DirectWorldRagdoll, Mat4::IDENTITY, 1.0 / 60.0)?;
+    // If Pose::solve had redundantly re-composed from untouched `local[0]`, world[0] would be IDENTITY!
+    assert!((pose.world[0].w_axis.truncate() - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+    let expected_head = pose.world[0] * Mat4::from_translation(Vec3::Y * 1.5);
+    assert!((pose.world[2].w_axis.truncate() - expected_head.w_axis.truncate()).length() < 1e-5);
+
+    // Sync local from world and verify compose() reproduces the exact same world transforms.
+    pose.sync_local_from_world();
+    let saved = pose.world.clone();
+    pose.compose();
+    for (a, b) in saved.iter().zip(&pose.world) {
+        assert!((a.w_axis - b.w_axis).length() < 1e-4);
+    }
+
+    // Direct chain override sets both world and parent-relative local without external scratch buffer.
+    let target_spine = Mat4::from_translation(Vec3::new(2.0, 4.0, 3.0));
+    pose.set_world_from_chain(1, target_spine)?;
+    assert!((pose.world[1].w_axis.truncate() - Vec3::new(2.0, 4.0, 3.0)).length() < 1e-5);
+    let recomposed = pose.world[0] * pose.local[1].matrix();
+    assert!((recomposed.w_axis.truncate() - Vec3::new(2.0, 4.0, 3.0)).length() < 1e-4);
     Ok(())
 }

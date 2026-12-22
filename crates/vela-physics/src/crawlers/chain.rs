@@ -297,6 +297,7 @@ pub fn solve_chain_links(points: &mut [Vec3A], rest: &[f32], passes: usize) {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct ChainGaitConfig {
     pub scout_power: i32,
     pub axis_bias: f32,
@@ -366,6 +367,7 @@ impl Default for ChainGaitConfig {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct ChainLocomotionConfig {
     pub link: f32,
     pub gravity: f32,
@@ -424,6 +426,39 @@ pub struct ChainStepInput {
     pub dt: f32,
     /// Post-scatter recovery factor in `[0, 1]`.
     pub ready: f32,
+    /// Per-worm locomotion speed multiplier (e.g. `1.0` normal, `< 1.0` injured, `> 1.0` sprinting).
+    pub speed_scale: f32,
+}
+
+impl Default for ChainStepInput {
+    fn default() -> Self {
+        Self {
+            goal: Vec3A::ZERO,
+            time: 0.0,
+            dt: 1.0 / 60.0,
+            ready: 1.0,
+            speed_scale: 1.0,
+        }
+    }
+}
+
+impl ChainStepInput {
+    #[inline]
+    pub const fn new(goal: Vec3A, time: f32, dt: f32, ready: f32) -> Self {
+        Self {
+            goal,
+            time,
+            dt,
+            ready,
+            speed_scale: 1.0,
+        }
+    }
+
+    #[inline]
+    pub const fn with_speed_scale(mut self, speed_scale: f32) -> Self {
+        self.speed_scale = speed_scale;
+        self
+    }
 }
 
 /// Integrate one muscular locomotion step (per-bead pad traction against arbitrary
@@ -447,7 +482,13 @@ pub fn step_chain_locomotion(
         time,
         dt,
         ready,
+        speed_scale,
     } = input;
+    let speed_scale = if speed_scale.is_finite() {
+        speed_scale.max(0.0)
+    } else {
+        1.0
+    };
     let n = points.len();
     if n < 3 || velocities.len() < n || rest_out.len() < n - 1 || dt <= 0. || !dt.is_finite() {
         return;
@@ -462,7 +503,8 @@ pub fn step_chain_locomotion(
         + state.axis * (g.axis_bias + scout * (g.scout_axis_base + g.scout_axis_wave * c));
     let desired = delta / (g.goal_softening + delta.length_squared()).sqrt();
     state.heading = state.heading.lerp(desired, turn);
-    let drive = state.heading * (cfg.speed * ready * (1. - g.scout_speed_penalty * scout));
+    let drive =
+        state.heading * (cfg.speed * speed_scale * ready * (1. - g.scout_speed_penalty * scout));
     let probe = (0.5 + 0.5 * (phase * g.probe_freq_scale + state.phase).sin()).powi(g.probe_power);
     let climb_up = if g.downhill_climb_zero_dy < g.downhill_climb_start_dy {
         let dy = goal.y - points[0].y;
@@ -544,6 +586,7 @@ pub fn step_chain_locomotion(
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct ScatterConfig {
     pub axis_scale: f32,
     pub lift_base: f32,
@@ -620,6 +663,7 @@ pub fn scatter_chains(
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct StackedContactConfig {
     /// Bead collision diameter (`2 * radius`).
     pub diameter: f32,
@@ -697,6 +741,89 @@ pub fn project_chain_contacts(
                     let sign = if normal.y >= 0. { 1.0 } else { -1.0 };
                     let drive = h - normal * h.dot(normal);
                     push += drive * (thrust * 0.5 * sign);
+                }
+            }
+            push
+        },
+    )
+}
+
+/// Optional per-bead overrides for [`project_chain_contacts_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChainContactOptions<'a> {
+    /// Optional per-bead contiguous chunk ID. Adjacent beads `|i - j| == 1` only skip collision
+    /// when both belong to the same chain **and** the same chunk (allowing severed halves to collide).
+    pub chunk_of: Option<&'a [u32]>,
+    /// Optional per-bead friction override (`0.0..=1.0`); pair friction uses the max of both beads.
+    pub friction_of: Option<&'a [f32]>,
+    /// Optional per-bead dead/corpse mask (`true` suppresses upper-worm riding thrust).
+    pub dead_of: Option<&'a [bool]>,
+}
+
+/// Extended version of [`project_chain_contacts`] supporting severed chunk discontinuities,
+/// per-bead friction overrides, and dead/corpse masks.
+pub fn project_chain_contacts_with(
+    hash: &crate::SpatialHash3D,
+    points: &mut [Vec3A],
+    previous: &[Vec3A],
+    chain_of: &[u32],
+    headings: &[Vec3A],
+    cfg: &StackedContactConfig,
+    opts: ChainContactOptions<'_>,
+) -> usize {
+    let diameter = cfg.diameter;
+    if diameter <= 0. || !diameter.is_finite() {
+        return 0;
+    }
+    let n = points.len().min(previous.len()).min(chain_of.len());
+    let stiff = cfg.stiffness.clamp(0.0, 0.5);
+    let default_fric = cfg.friction.clamp(0.0, 1.0);
+    let thrust = cfg.thrust_step.max(0.0);
+    let ride_y = cfg.ride_normal_y.clamp(0.0, 1.0);
+    hash.project_built(
+        &mut points[..n],
+        diameter,
+        cfg.query_radius.max(diameter),
+        |i, j, delta, d2| {
+            let ci = chain_of[i];
+            let cj = chain_of[j];
+            if ci == cj && i.abs_diff(j) <= 1 {
+                let same_chunk = opts
+                    .chunk_of
+                    .is_none_or(|chunks| chunks.get(i).copied() == chunks.get(j).copied());
+                if same_chunk {
+                    return Vec3A::ZERO;
+                }
+            }
+            let dist = d2.sqrt();
+            let normal = if dist > 1e-6 { delta / dist } else { Vec3A::Y };
+            let mut push = normal * ((diameter - dist) * stiff);
+            let fric = match opts.friction_of {
+                Some(fs) => {
+                    let fi = fs.get(i).copied().unwrap_or(default_fric);
+                    let fj = fs.get(j).copied().unwrap_or(default_fric);
+                    fi.max(fj).clamp(0.0, 1.0)
+                }
+                None => default_fric,
+            };
+            if fric > 0. {
+                let rel_v = delta - (previous[i] - previous[j]);
+                let tang = rel_v - normal * rel_v.dot(normal);
+                push -= tang * (fric * 0.5);
+            }
+            if thrust > 0. && normal.y.abs() >= ride_y {
+                let upper_bead = if normal.y >= 0. { i } else { j };
+                let upper_dead = opts
+                    .dead_of
+                    .and_then(|d| d.get(upper_bead).copied())
+                    .unwrap_or(false);
+                if !upper_dead {
+                    let upper_chain = if normal.y >= 0. { ci } else { cj } as usize;
+                    if let Some(&h) = headings.get(upper_chain) {
+                        let sign = if normal.y >= 0. { 1.0 } else { -1.0 };
+                        let drive = h - normal * h.dot(normal);
+                        push += drive * (thrust * 0.5 * sign);
+                    }
                 }
             }
             push

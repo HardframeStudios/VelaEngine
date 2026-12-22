@@ -99,3 +99,37 @@ impl Output {
         Ok(stream)
     }
 }
+
+#[cfg(feature = "efx")]
+impl Output {
+    /// Play an audio stream with a [`crate::efx::SoftLimiter`] applied before device conversion,
+    /// eliminating harsh digital clipping on overlapping impacts/gunshots.
+    pub fn play_limited(
+        &self,
+        limiter: crate::efx::SoftLimiter,
+        mut render: impl FnMut(&mut [Frame]) + Send + 'static,
+        on_error: impl FnMut(Error) + Send + 'static,
+    ) -> Result<Stream, Error> {
+        self.play(
+            move |frames| {
+                render(frames);
+                limiter.process(frames);
+            },
+            on_error,
+        )
+    }
+
+    /// Device adapter variant applying a [`crate::efx::SoftLimiter`] before clamping/converting.
+    pub fn render_into_limited<T: SizedSample + FromSample<f32>>(
+        data: &mut [T],
+        channels: usize,
+        scratch: &mut [Frame],
+        limiter: crate::efx::SoftLimiter,
+        render: &mut (impl FnMut(&mut [Frame]) + ?Sized),
+    ) {
+        Self::render_into(data, channels, scratch, &mut |frames| {
+            render(frames);
+            limiter.process(frames);
+        });
+    }
+}

@@ -30,7 +30,7 @@ window.request_redraw();
 ```
 
 1. **`window_event`:** `pacer.window_event(&event)` first; feed `Actions`; on `Resized` (nonzero) reconfigure + recreate scene targets + redraw; on `CloseRequested` call `events.exit()`.
-2. **`about_to_wait`:** draw iff `pacer.about_to_wait(events, vsync)` returns `true`. If `pacer.hidden`, set `ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))`.
+2. **`about_to_wait`:** draw iff `pacer.about_to_wait_mut(events, vsync)` returns `true` (`pacer.park(events)` automatically parks macOS `Occluded` / `Lost|Outdated` windows at 16 ms `WaitUntil` instead of 100% CPU `Poll` spin, and `RedrawRequested` never clears `pacer.occluded` until `WindowEvent::Occluded(false)`).
 3. **`new_events`:** on `StartCause::ResumeTimeReached { .. }` while `pacer.hidden`, pump `inspector`; if `let Some(v) = inspector.occluded_target(&device, &config)`, render to `v` and call `inspector.capture_surface(&device, &queue, v.texture())`.
 4. **`RedrawRequested`:** match `surface.get_current_texture()` (`w::CurrentSurfaceTexture`):
    - `Success(f) | Suboptimal(f)` → advance once, render, `inspector.capture_surface(&device, &queue, &f.texture)`, `window.pre_present_notify(); queue.present(f); pacer.presented(&window, vsync);`

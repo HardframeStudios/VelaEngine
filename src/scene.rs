@@ -79,6 +79,31 @@ impl Transform {
             ..Self::IDENTITY
         }
     }
+    pub const fn from_position(position: Vec3) -> Self {
+        Self {
+            position,
+            ..Self::IDENTITY
+        }
+    }
+    pub const fn from_rotation(rotation: Quat) -> Self {
+        Self {
+            rotation,
+            ..Self::IDENTITY
+        }
+    }
+    pub const fn from_scale(scale: Vec3) -> Self {
+        Self {
+            scale,
+            ..Self::IDENTITY
+        }
+    }
+    pub const fn from_position_rotation(position: Vec3, rotation: Quat) -> Self {
+        Self {
+            position,
+            rotation,
+            ..Self::IDENTITY
+        }
+    }
     /// Aim local -Z at a target in parent space. Coincident points leave rotation unchanged.
     pub fn look_at(&mut self, target: Vec3, up: Vec3) {
         let Some(back) = (self.position - target).try_normalize() else {
@@ -679,6 +704,18 @@ impl Builder<'_> {
     pub fn at(mut self, x: f32, y: f32, z: f32) -> Self {
         if let Some(t) = self.local() {
             t.position = Vec3::new(x, y, z);
+        }
+        self
+    }
+    pub fn at_position(mut self, position: Vec3) -> Self {
+        if let Some(t) = self.local() {
+            t.position = position;
+        }
+        self
+    }
+    pub fn transform(mut self, transform: Transform) -> Self {
+        if let Some(t) = self.local() {
+            *t = transform;
         }
         self
     }

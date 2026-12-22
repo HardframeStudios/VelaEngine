@@ -22,23 +22,23 @@ Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2
 
 ```sh
 cargo install vela-bake --features scene,texture-buckets-4,animation,audio
-vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json
+vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json (supports `extra_point_lights`, `extra_area_lights`, `light_shadows`, `active_camera`)
 vela-bake actor.glb actor.vanim
 vela-bake clip.wav clip.vaud --audio-codec i16 --audio-channels auto --audio-rate 48000 # or --audio-codec qoa; accepts input dir for batch conversion
 ```
 
 ```rust
 // AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>, #[cfg(asset-scene)] components: Vec<Component>, images, diffuse }
-// vela::asset::components: SUN=1..VIEW_COLOR=7 (upper-16 flags: FLAG_CAST_SHADOW, FLAG_ACTIVE, FLAG_NO_SHADOW; ActiveCamera marker; asset.active_camera_node())
+// vela::asset::components: `Component::kind` is a `ComponentKind` newtype (use `c.kind_code()`, `c.flags()`, `c.is_active()`, `c.cast_shadow()` — `c.kind == CAMERA` is a compile error!). SUN=1..VIEW_COLOR=7, FLAG_CAST_SHADOW/ACTIVE/NO_SHADOW, `asset.active_camera_node()`.
 // ColorManagement { view_transform: ViewTransform, look: ViewLook, exposure: f32, gamma: f32 }
 use vela::{asset::Asset, prelude::*};
 
 let bytes = std::fs::read("scene.vela")?;
 let asset = Asset::read(&bytes)?;
-let ids = asset.instantiate(&mut scene)?; // static_caster=true (use instantiate_dynamic for movable props, instantiate_with_lods for _LOD1/LOD1/ chains)
+let ids = asset.instantiate(&mut scene)?; // static_caster=true (`instantiate_dynamic` for movable props; `instantiate_with_lods` folds `_LOD1`/`LOD1/` carriers and redirects slots to live base handles; `instantiate_with_lod_options` adds `LodTierThreshold::{Absolute, RelativeToRadius}`, `bias`/`tier_biases`, and `Option<Object>` carrier tracking)
 scene.update_world();
 if !asset.materials.is_empty() {
-    pipe.set_materials(asset.upload_materials_with_options(&device, &queue, MaterialUploadOptions::default())?)?; // first_mip + SamplerConfig + default_parallax_scale (default 0.0); or upload_materials_with_extra
+    pipe.set_materials(asset.upload_materials_with_options(&device, &queue, MaterialUploadOptions::default())?)?; // creates 1 shared GPU sampler (zero discarded samplers); use `upload_materials_with_cache(..., &mut SamplerCache)` across multiple assets, or `upload_materials_with_extra`
 }
 asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
 if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post

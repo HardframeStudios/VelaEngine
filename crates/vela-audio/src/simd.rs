@@ -513,3 +513,63 @@ pub fn add_mono(dst: &mut [Frame], src: &[Frame], gain: Frame) {
     }
     add_mono_scalar(tail, rest, gain);
 }
+
+/// Add compact 1-channel mono `f32` samples scaled by stereo `gain` directly into `dst: &mut [Frame]`
+/// using 4-wide NEON / SSE2 SIMD (zero stereo expansion!).
+#[inline]
+pub fn add_mono_samples(dst: &mut [Frame], src: &[f32], gain: Frame) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` keeps 4 mono reads and 8 dst f32 writes in bounds.
+        unsafe {
+            let gl = vdupq_n_f32(gain[0]);
+            let gr = vdupq_n_f32(gain[1]);
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr().cast::<f32>();
+            while i + 4 <= n {
+                let m = vld1q_f32(sp.add(i));
+                let l = vmulq_f32(m, gl);
+                let r = vmulq_f32(m, gr);
+                let p0 = vzip1q_f32(l, r);
+                let p1 = vzip2q_f32(l, r);
+                let d0 = vld1q_f32(dp.add(i * 2));
+                let d1 = vld1q_f32(dp.add(i * 2 + 4));
+                vst1q_f32(dp.add(i * 2), vaddq_f32(d0, p0));
+                vst1q_f32(dp.add(i * 2 + 4), vaddq_f32(d1, p1));
+                i += 4;
+            }
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is enabled; `i + 4 <= n` keeps 4 mono reads and 8 dst f32 writes in bounds.
+        unsafe {
+            let gl = _mm_set1_ps(gain[0]);
+            let gr = _mm_set1_ps(gain[1]);
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr().cast::<f32>();
+            while i + 4 <= n {
+                let m = _mm_loadu_ps(sp.add(i));
+                let l = _mm_mul_ps(m, gl);
+                let r = _mm_mul_ps(m, gr);
+                let p0 = _mm_unpacklo_ps(l, r);
+                let p1 = _mm_unpackhi_ps(l, r);
+                let d0 = _mm_loadu_ps(dp.add(i * 2));
+                let d1 = _mm_loadu_ps(dp.add(i * 2 + 4));
+                _mm_storeu_ps(dp.add(i * 2), _mm_add_ps(d0, p0));
+                _mm_storeu_ps(dp.add(i * 2 + 4), _mm_add_ps(d1, p1));
+                i += 4;
+            }
+        }
+    }
+    while i < n {
+        let s = src[i];
+        dst[i][0] += s * gain[0];
+        dst[i][1] += s * gain[1];
+        i += 1;
+    }
+}

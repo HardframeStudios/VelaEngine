@@ -455,7 +455,7 @@ impl AtomDemo {
             opts.port,
             opts.headless,
             Duration::from_millis(50),
-        );
+        )?;
 
         Ok(Self {
             opts,

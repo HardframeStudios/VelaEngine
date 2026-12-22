@@ -198,6 +198,37 @@ impl WindowSession {
     pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.apply_vsync_if_requested();
         use w::CurrentSurfaceTexture::*;
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            if self.frame_limit.is_none() {
+                self.pacer.park();
+            } else {
+                self.pacer.starved(&self.window);
+            }
+            return Ok(());
+        }
+        if self.pacer.occluded && self.frame_limit.is_none() {
+            #[cfg(feature = "devtools-capture")]
+            if let Some(inspector) = self.host.inspector()
+                && let Some(view) = inspector.occluded_target(&self.device, &self.config)
+            {
+                let now = Instant::now();
+                let dt = now - self.last;
+                self.last = now;
+                self.host.draw(FrameTick {
+                    target: &view,
+                    size: [self.config.width, self.config.height],
+                    dt,
+                    frame: self.frame,
+                    vsync: self.vsync,
+                })?;
+                if let Some(inspector) = self.host.inspector() {
+                    inspector.capture_surface(&self.device, &self.queue, view.texture());
+                }
+            }
+            self.pacer.park();
+            return Ok(());
+        }
         match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => {
                 let now = Instant::now();
@@ -227,9 +258,13 @@ impl WindowSession {
             }
             Lost | Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
+                if self.pacer.occluded && self.frame_limit.is_none() {
+                    self.pacer.park();
+                } else {
+                    self.window.request_redraw();
+                }
             }
-            Timeout | Occluded => {
+            tex @ (Timeout | Occluded) => {
                 let mut target = None;
                 #[cfg(feature = "devtools-capture")]
                 if let Some(inspector) = self.host.inspector() {
@@ -260,7 +295,11 @@ impl WindowSession {
                         events.exit();
                     }
                 }
-                self.pacer.starved(&self.window);
+                if self.frame_limit.is_none() && (matches!(tex, Occluded) || self.pacer.occluded) {
+                    self.pacer.park();
+                } else {
+                    self.pacer.starved(&self.window);
+                }
             }
             Validation => bail!("surface validation failed"),
         }
@@ -278,6 +317,8 @@ impl WindowSession {
                 self.host.resize([size.width, size.height]);
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(false) => self.window.request_redraw(),
+            WindowEvent::Occluded(true) => {}
             WindowEvent::RedrawRequested => self.draw(events)?,
             other => {
                 self.host
@@ -329,7 +370,7 @@ impl ApplicationHandler for WindowRunner {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(session) = &mut self.session
-            && session.pacer.about_to_wait(events, session.vsync)
+            && session.pacer.about_to_wait_mut(events, session.vsync)
             && let Err(e) = session.draw(events)
         {
             self.error = Some(e);

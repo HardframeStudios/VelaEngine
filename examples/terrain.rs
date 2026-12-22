@@ -383,7 +383,7 @@ impl TerrainDemo {
             .with(Camera::perspective(55.0, 0.3, 2400.0))
             .id();
         let mut devtools =
-            LiveBridge::start(90, opts.port, opts.headless, Duration::from_millis(250));
+            LiveBridge::start(90, opts.port, opts.headless, Duration::from_millis(250))?;
         devtools.pause_on_edit = false;
         pipeline.settings.clustered_shadows = opts.clustered_shadows;
         pipeline.list.table.force_rebuild = !opts.retained_table;

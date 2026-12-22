@@ -440,7 +440,7 @@ fn scene_components_round_trip() -> Result<()> {
         let node = Node::default();
         let component = Component {
             node: u32::try_from(bake.nodes.len() + 1)?,
-            kind,
+            kind: vela::asset::components::ComponentKind::from_code(kind),
             color,
             value,
             params,
@@ -619,9 +619,34 @@ fn vela_v5_dag_and_instantiate_with_lods_roundtrip() -> Result<()> {
         .get::<vela::geometry::Mesh>(objs[0])
         .context("hero mesh")?;
     assert_eq!(hero_mesh.lods().count(), 1);
+    assert_eq!(
+        objs[1], objs[0],
+        "folded LOD carrier slot must redirect to the live base handle"
+    );
+    assert!(scene.contains(objs[1]));
+    assert_eq!(scene.iter::<vela::geometry::Mesh>().count(), 1);
+
+    let mut scene2 = vela::scene::Scene::new();
+    let res = asset.instantiate_with_lod_options(
+        &mut scene2,
+        vela::asset::LodInstantiateOptions {
+            thresholds: &[vela::asset::LodTierThreshold::RelativeToRadius(0.1)],
+            bias: 1.5,
+            tier_biases: &[2.0],
+        },
+    )?;
+    assert_eq!(res.attached_levels, 1);
+    assert_eq!(res.objects[0], Some(res.resolved[0]));
+    assert_eq!(res.objects[1], None);
+    assert_eq!(res.resolved[1], res.resolved[0]);
+    let hero2 = scene2
+        .get::<vela::geometry::Mesh>(res.resolved[0])
+        .context("hero2 mesh")?;
+    let expected_err = 0.1 * hero2.radius.max(0.1) * 1.5 * 2.0;
+    let actual_err = hero2.lods().next().context("lod1")?.0;
     assert!(
-        !scene.contains(objs[1]),
-        "LOD carrier node should be folded & removed"
+        (actual_err - expected_err).abs() < 1e-5,
+        "expected radius-relative biased error {expected_err}, got {actual_err}"
     );
     Ok(())
 }
@@ -831,7 +856,7 @@ fn bc1_splits_opaque_and_alpha_buckets_and_validates_sidecar() -> Result<()> {
     scene_bake.nodes.push((Node::default(), "CamSpawn".into()));
     scene_bake.components.push(Component {
         node: 1,
-        kind: CAMERA,
+        kind: vela::asset::components::ComponentKind::from_code(CAMERA),
         color: [0.0; 3],
         value: 60.0,
         params: [0.1, 100.0],
@@ -888,5 +913,49 @@ fn bc1_splits_opaque_and_alpha_buckets_and_validates_sidecar() -> Result<()> {
         .get::<vela::lights::RectAreaLight>(rect_obj)
         .ok_or_else(|| anyhow::anyhow!("missing attached RectAreaLight"))?;
     assert!(rect.cast_shadow);
+    Ok(())
+}
+
+#[cfg(feature = "scene")]
+#[test]
+fn scene_sidecar_imports_extra_point_lights_and_shadow_overrides() -> Result<()> {
+    use vela::asset::components::POINT;
+    let mut bake = vela_bake::Bake::default();
+    let sidecar = serde_json::json!({
+        "extra_point_lights": [
+            {
+                "name": "EmergencyTube_01",
+                "position": [1.0, 2.5, -4.0],
+                "color": [1.0, 0.2, 0.1],
+                "intensity": 10.0,
+                "range": 12.0,
+                "cast_shadow": false
+            },
+            {
+                "name": "BunkerBulb_02",
+                "position": [3.0, 2.8, -8.0],
+                "power": 60.0,
+                "range": 15.0,
+                "cast_shadow": true
+            }
+        ],
+        "light_shadows": {
+            "EmergencyTube_01": true
+        }
+    });
+    vela_bake::gltf_scene::import_vela_scene_json(&mut bake, &sidecar)?;
+    let pts: Vec<_> = bake
+        .components
+        .iter()
+        .filter(|c| c.kind_code() == POINT)
+        .collect();
+    assert_eq!(pts.len(), 2);
+    assert!(
+        pts[0].cast_shadow(),
+        "light_shadows override must apply to extra_point_lights"
+    );
+    assert!((pts[0].value - 10.0 * 4.0 * core::f32::consts::PI).abs() < 1e-3);
+    assert!(pts[1].cast_shadow());
+    assert!((pts[1].value - 60.0).abs() < 1e-3);
     Ok(())
 }

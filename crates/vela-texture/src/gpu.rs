@@ -43,6 +43,19 @@ impl SamplerConfig {
         self
     }
 
+    pub fn key(self) -> SamplerKey {
+        SamplerKey {
+            address_mode_u: self.address_mode_u,
+            address_mode_v: self.address_mode_v,
+            mag_filter: self.mag_filter,
+            min_filter: self.min_filter,
+            mipmap_filter: self.mipmap_filter,
+            lod_min_bits: self.lod_min_clamp.to_bits(),
+            lod_max_bits: self.lod_max_clamp.to_bits(),
+            anisotropy_clamp: self.anisotropy_clamp,
+        }
+    }
+
     pub fn create(&self, device: &w::Device) -> w::Sampler {
         let aniso = if self.mag_filter == w::FilterMode::Linear
             && self.min_filter == w::FilterMode::Linear
@@ -66,6 +79,51 @@ impl SamplerConfig {
     }
 }
 
+/// Bit-exact cache key for [`SamplerConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerKey {
+    pub address_mode_u: w::AddressMode,
+    pub address_mode_v: w::AddressMode,
+    pub mag_filter: w::FilterMode,
+    pub min_filter: w::FilterMode,
+    pub mipmap_filter: w::MipmapFilterMode,
+    pub lod_min_bits: u32,
+    pub lod_max_bits: u32,
+    pub anisotropy_clamp: u16,
+}
+
+/// Lightweight deduplicating cache of GPU [`w::Sampler`] handles keyed by [`SamplerConfig`].
+/// Avoids creating redundant samplers when loading many textures or multiple `.vela` assets.
+#[derive(Default, Debug)]
+pub struct SamplerCache {
+    pub entries: Vec<(SamplerKey, w::Sampler)>,
+}
+
+impl SamplerCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return a cached `w::Sampler` matching `config`, creating it once on first miss.
+    pub fn get_or_create(&mut self, device: &w::Device, config: SamplerConfig) -> w::Sampler {
+        let key = config.key();
+        if let Some((_, existing)) = self.entries.iter().find(|(k, _)| *k == key) {
+            return existing.clone();
+        }
+        let sampler = config.create(device);
+        self.entries.push((key, sampler.clone()));
+        sampler
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub texture: w::Texture,
@@ -82,13 +140,31 @@ impl Texture {
         layout: TextureLayout,
         levels: &[impl AsRef<[u8]>],
     ) -> Result<Self, TextureError> {
+        Self::upload_with_sampler(
+            device,
+            queue,
+            layout,
+            levels,
+            SamplerConfig::default().create(device),
+        )
+    }
+
+    /// Upload precomputed levels directly with a caller-provided (optionally shared) `w::Sampler`,
+    /// avoiding allocating and discarding a temporary default sampler.
+    pub fn upload_with_sampler(
+        device: &w::Device,
+        queue: &w::Queue,
+        layout: TextureLayout,
+        levels: &[impl AsRef<[u8]>],
+        sampler: w::Sampler,
+    ) -> Result<Self, TextureError> {
         if levels.len() != layout.mip_count as usize {
             return Err(TextureError::InvalidMipCount);
         }
         for (mip, data) in (0..layout.mip_count).zip(levels) {
             layout.level(mip)?.check(data.as_ref().len() as u64)?;
         }
-        let result = Self::allocate(device, layout)?;
+        let result = Self::allocate_with_shared_sampler(device, layout, sampler)?;
         for (mip, data) in (0..layout.mip_count).zip(levels) {
             result.write(queue, layout.level(mip)?, data.as_ref());
         }
@@ -103,6 +179,15 @@ impl Texture {
         device: &w::Device,
         layout: TextureLayout,
         sampler_config: SamplerConfig,
+    ) -> Result<Self, TextureError> {
+        Self::allocate_with_shared_sampler(device, layout, sampler_config.create(device))
+    }
+
+    /// Allocate a texture array sharing an existing `w::Sampler` handle with zero extra sampler allocations.
+    pub fn allocate_with_shared_sampler(
+        device: &w::Device,
+        layout: TextureLayout,
+        sampler: w::Sampler,
     ) -> Result<Self, TextureError> {
         layout.level(0)?;
         let TextureLayout {
@@ -139,7 +224,6 @@ impl Texture {
             dimension: Some(w::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let sampler = sampler_config.create(device);
         Ok(Self {
             texture,
             view,
@@ -150,6 +234,11 @@ impl Texture {
     /// Replace this texture's sampler using `config` (e.g. anisotropy or wrap mode).
     pub fn set_sampler(&mut self, device: &w::Device, config: SamplerConfig) {
         self.sampler = config.create(device);
+    }
+
+    /// Replace this texture's sampler with a pre-created shared `w::Sampler`.
+    pub fn set_shared_sampler(&mut self, sampler: w::Sampler) {
+        self.sampler = sampler;
     }
 
     /// Upload precomputed base levels plus per-layer extra mip chains into one

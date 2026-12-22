@@ -82,6 +82,13 @@ impl LightingPipeline {
         list: &RenderList,
         mut config: vela_lighting::HdrWaterConfig,
     ) {
+        if config.cull_frustum {
+            let [min, max] = config.basin_bounds();
+            let planes = list.frustum_planes();
+            if !crate::view::in_frustum(crate::geometry::Bounds::from_min_max(min, max), &planes) {
+                return;
+            }
+        }
         config.near_far_ortho = [
             list.near,
             list.far,

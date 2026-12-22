@@ -8,6 +8,32 @@ use std::io::{self, Write};
 pub const LEGACY_MAGIC: &[u8; 8] = b"VANIM\0\x01\0";
 pub const MAGIC_V2: &[u8; 8] = b"VANIM\0\x02\0";
 pub const MAGIC: &[u8; 8] = b"VANIM\0\x03\0";
+pub const MAGIC_V4: &[u8; 8] = b"VANIM\0\x04\0";
+
+/// Optional per-primitive authored PBR material metadata stored in V4 `.vanim` archives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrimitiveMaterial {
+    pub name: String,
+    pub base_color: [f32; 4],
+    pub roughness: f32,
+    pub metalness: f32,
+    pub emissive: [f32; 3],
+    pub double_sided: bool,
+}
+
+impl Default for PrimitiveMaterial {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_color: [1.0; 4],
+            roughness: 1.0,
+            metalness: 0.0,
+            emissive: [0.0; 3],
+            double_sided: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Primitive {
     /// Conservative min/max for baked clips and blends. Absent in v1 assets.
@@ -19,8 +45,10 @@ pub struct Primitive {
     pub indices: Vec<u32>,
     pub influences: Vec<Influence>,
     pub morphs: MorphTargets,
-    /// Optional primary texture coordinates (`TEXCOORD_0`), encoded quantized in V3 `.vanim`.
+    /// Optional primary texture coordinates (`TEXCOORD_0`), encoded quantized in V3/V4 `.vanim`.
     pub uvs: Vec<[f32; 2]>,
+    /// Optional authored PBR material factors/name, encoded in V4 `.vanim`.
+    pub material: Option<PrimitiveMaterial>,
 }
 impl Primitive {
     pub fn weights<'a>(&self, pose: &'a Pose) -> &'a [f32] {
@@ -76,11 +104,19 @@ impl<W: Write> Encoder<W> {
 impl AnimationAsset {
     pub fn write(&self, output: impl Write) -> io::Result<()> {
         let mut w = Encoder(output);
+        let has_materials = self.meshes.iter().any(|m| m.material.is_some());
         let has_uvs = self
             .meshes
             .iter()
             .any(|m| !m.uvs.is_empty() && m.uvs.len() == m.vertices.len());
-        w.0.write_all(if has_uvs { MAGIC } else { MAGIC_V2 })?;
+        let magic = if has_materials {
+            MAGIC_V4
+        } else if has_uvs {
+            MAGIC
+        } else {
+            MAGIC_V2
+        };
+        w.0.write_all(magic)?;
         w.count(self.skeleton.joints.len())?;
         for j in &self.skeleton.joints {
             w.name(&j.name)?;
@@ -144,55 +180,68 @@ impl AnimationAsset {
             for d in &mesh.morphs.deltas {
                 w.point(d)?;
             }
-            if !has_uvs {
-                continue;
+            if has_uvs || has_materials {
+                if mesh.uvs.len() == mesh.vertices.len() && !mesh.uvs.is_empty() {
+                    w.count(1)?;
+                    let mut min = [f32::INFINITY; 2];
+                    let mut max = [f32::NEG_INFINITY; 2];
+                    for &[u, v] in &mesh.uvs {
+                        min[0] = min[0].min(u);
+                        min[1] = min[1].min(v);
+                        max[0] = max[0].max(u);
+                        max[1] = max[1].max(v);
+                    }
+                    let step = [
+                        if max[0] > min[0] {
+                            (max[0] - min[0]) / 65535.
+                        } else {
+                            0.
+                        },
+                        if max[1] > min[1] {
+                            (max[1] - min[1]) / 65535.
+                        } else {
+                            0.
+                        },
+                    ];
+                    w.floats(&min)?;
+                    w.floats(&step)?;
+                    for &[u, v] in &mesh.uvs {
+                        let qu = if step[0] > 0. {
+                            ((u - min[0]) / step[0] + 0.5).clamp(0., 65535.) as u16
+                        } else {
+                            0
+                        };
+                        let qv = if step[1] > 0. {
+                            ((v - min[1]) / step[1] + 0.5).clamp(0., 65535.) as u16
+                        } else {
+                            0
+                        };
+                        w.0.write_all(&qu.to_le_bytes())?;
+                        w.0.write_all(&qv.to_le_bytes())?;
+                    }
+                } else {
+                    w.count(0)?;
+                }
             }
-            if mesh.uvs.len() == mesh.vertices.len() && !mesh.uvs.is_empty() {
-                w.count(1)?;
-                let mut min = [f32::INFINITY; 2];
-                let mut max = [f32::NEG_INFINITY; 2];
-                for &[u, v] in &mesh.uvs {
-                    min[0] = min[0].min(u);
-                    min[1] = min[1].min(v);
-                    max[0] = max[0].max(u);
-                    max[1] = max[1].max(v);
+            if has_materials {
+                if let Some(mat) = &mesh.material {
+                    w.count(1)?;
+                    w.name(&mat.name)?;
+                    w.floats(&mat.base_color)?;
+                    w.floats(&[mat.roughness, mat.metalness])?;
+                    w.floats(&mat.emissive)?;
+                    w.0.write_all(&[u8::from(mat.double_sided)])?;
+                } else {
+                    w.count(0)?;
                 }
-                let step = [
-                    if max[0] > min[0] {
-                        (max[0] - min[0]) / 65535.
-                    } else {
-                        0.
-                    },
-                    if max[1] > min[1] {
-                        (max[1] - min[1]) / 65535.
-                    } else {
-                        0.
-                    },
-                ];
-                w.floats(&min)?;
-                w.floats(&step)?;
-                for &[u, v] in &mesh.uvs {
-                    let qu = if step[0] > 0. {
-                        ((u - min[0]) / step[0] + 0.5).clamp(0., 65535.) as u16
-                    } else {
-                        0
-                    };
-                    let qv = if step[1] > 0. {
-                        ((v - min[1]) / step[1] + 0.5).clamp(0., 65535.) as u16
-                    } else {
-                        0
-                    };
-                    w.0.write_all(&qu.to_le_bytes())?;
-                    w.0.write_all(&qv.to_le_bytes())?;
-                }
-            } else {
-                w.count(0)?;
             }
         }
         Ok(())
     }
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let (version, rest) = if let Some(rest) = bytes.strip_prefix(MAGIC) {
+        let (version, rest) = if let Some(rest) = bytes.strip_prefix(MAGIC_V4) {
+            (4u8, rest)
+        } else if let Some(rest) = bytes.strip_prefix(MAGIC) {
             (3u8, rest)
         } else if let Some(rest) = bytes.strip_prefix(MAGIC_V2) {
             (2u8, rest)
@@ -311,6 +360,32 @@ impl AnimationAsset {
             } else {
                 Vec::new()
             };
+            let material = if version >= 4 {
+                match r.u32()? {
+                    0 => None,
+                    1 => {
+                        let name = r.name()?;
+                        let base_color = r.floats::<4>()?;
+                        let [roughness, metalness] = r.floats::<2>()?;
+                        let emissive = r.floats::<3>()?;
+                        let [ds] = r.bytes::<1>()?;
+                        if ds > 1 {
+                            return Err(Archive);
+                        }
+                        Some(PrimitiveMaterial {
+                            name,
+                            base_color,
+                            roughness: roughness.clamp(0.0, 1.0),
+                            metalness: metalness.clamp(0.0, 1.0),
+                            emissive,
+                            double_sided: ds != 0,
+                        })
+                    }
+                    _ => return Err(Archive),
+                }
+            } else {
+                None
+            };
             Ok(Primitive {
                 envelope,
                 node,
@@ -324,6 +399,7 @@ impl AnimationAsset {
                     deltas,
                 },
                 uvs,
+                material,
             })
         })?;
         if !r.0.is_empty() {

@@ -57,6 +57,8 @@ pub mod cloud;
 pub mod clusters;
 #[cfg(feature = "virtual-geometry")]
 pub mod dag;
+#[cfg(feature = "debug-draw")]
+pub mod debug_draw;
 #[cfg(feature = "devtools")]
 pub mod devtools;
 #[cfg(feature = "diagnostics")]
@@ -72,7 +74,7 @@ pub mod large_world;
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub mod lighting;
 pub mod lights;
-#[cfg(feature = "post")]
+#[cfg(any(feature = "post", feature = "shader-contracts"))]
 pub use vela_post as post;
 #[cfg(all(
     feature = "crawler-view",
@@ -97,6 +99,8 @@ pub mod scene;
 pub mod shader;
 #[cfg(feature = "shader")]
 pub mod shader_contracts;
+#[cfg(feature = "shader-contracts")]
+pub use vela_lighting as lighting_contracts;
 pub mod simd;
 #[cfg(all(
     feature = "software",
@@ -195,5 +199,5 @@ pub mod prelude {
         three::{Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster},
         view::{Camera, Hit, Light, RenderList, ViewError, frustum_planes},
     };
-    pub use glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
+    pub use glam::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 }

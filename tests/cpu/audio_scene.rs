@@ -138,6 +138,7 @@ fn occlusion_ray_budget_rotates_round_robin_without_starvation() -> anyhow::Resu
         enabled: true,
         position_epsilon: 0.01,
         ray_budget: 1,
+        ..Default::default()
     };
     scene.update_world();
     let world = SpatialWorld::new(vec![Collider::new(
@@ -172,4 +173,88 @@ fn occlusion_ray_budget_rotates_round_robin_without_starvation() -> anyhow::Resu
     let mut out = [[0.; 2]; 32];
     renderer.render(&mut out);
     Ok(())
+}
+
+#[cfg(feature = "audio-occlusion")]
+#[test]
+fn sync_occluded_prioritizes_uncached_oneshots_and_preserves_state_on_queue_full() {
+    use vela::audio_scene::{AudioScene, Occlusion};
+    use vela::physics::{Aabb, Collider, Shape, SpatialWorld};
+
+    let clip = Clip::mono(48_000, &[0.5; 256]);
+    let (mut ctrl, mut renderer) = AudioRenderer::channel(48_000, [clip], 8, 8, 64);
+    let h_loop1 = ctrl.play(0, Playback::default()).ok();
+    let h_loop2 = ctrl.play(0, Playback::default()).ok();
+    let (Some(h_loop1), Some(h_loop2)) = (h_loop1, h_loop2) else {
+        panic!("expected handles");
+    };
+    let mut audio = AudioScene::new(ctrl);
+    audio.occlusion_cache.enabled = true;
+    audio.occlusion_cache.ray_budget = 4;
+    audio.doppler_dt = 1.0 / 60.0;
+
+    let wall = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, 0.0, -2.0),
+            half: Vec3::new(5.0, 5.0, 0.2),
+        }),
+    )]);
+    let mut scene = Scene::new();
+    scene
+        .add("listener")
+        .at(0.0, 0.0, 0.0)
+        .with(AudioListener::default());
+    scene
+        .add("loop1")
+        .at(0.0, 0.0, -5.0)
+        .with(AudioSource::new(h_loop1))
+        .with(Occlusion {
+            transmission: 0.2,
+            ..Default::default()
+        });
+    scene
+        .add("loop2")
+        .at(1.0, 0.0, -5.0)
+        .with(AudioSource::new(h_loop2))
+        .with(Occlusion {
+            transmission: 0.2,
+            ..Default::default()
+        });
+    scene.update_world();
+    assert!(audio.sync_occluded(&scene, &wall).is_ok());
+    let mut buf = [[0.0; 2]; 16];
+    renderer.render(&mut buf);
+
+    // Bump epoch (door changed), tighten budget to 1 ray, and spawn a fresh occluded one-shot at the tail!
+    audio.bump_obstruction_epoch();
+    audio.occlusion_cache.ray_budget = 1;
+    let h_shot = audio.control.play(0, Playback::default()).ok();
+    let Some(h_shot) = h_shot else {
+        panic!("expected oneshot handle");
+    };
+    scene
+        .add("shot")
+        .at(-1.0, 0.0, -5.0)
+        .with(AudioSource::new(h_shot))
+        .with(Occlusion {
+            transmission: 0.15,
+            ..Default::default()
+        });
+    scene.update_world();
+    assert!(audio.sync_occluded(&scene, &wall).is_ok());
+
+    // The newly spawned one-shot MUST have spent the single ray budget (transmission == 0.15),
+    // rather than being deferred with unoccluded 1.0 behind the two cached loops!
+    let shot_binding = &audio.bindings[h_shot.slot];
+    assert!(
+        shot_binding.cached_occlusion.is_some(),
+        "uncached one-shot must evaluate before stale cached loops"
+    );
+    if let Some((_, _, _, gain)) = shot_binding.cached_occlusion {
+        assert!(
+            (gain - 0.15).abs() < 1e-5,
+            "expected occluded 0.15, got {gain}"
+        );
+    }
 }

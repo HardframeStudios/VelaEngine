@@ -39,17 +39,17 @@ pub const CAMERA: u32 = 1 << 13;
 
 pub struct Rng(pub u32);
 impl Rng {
-    pub fn next(&mut self) -> u32 {
+    pub fn draw(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         self.0
     }
     pub fn one_in(&mut self, n: u32) -> bool {
-        self.next().is_multiple_of(n)
+        self.draw().is_multiple_of(n)
     }
     pub fn unit(&mut self) -> f32 {
-        (self.next() >> 8) as f32 / (1 << 24) as f32 * 2. - 1.
+        (self.draw() >> 8) as f32 / (1 << 24) as f32 * 2. - 1.
     }
 }
 
@@ -68,7 +68,7 @@ pub fn drawn(scene: &Scene, table: &InstanceTable, rows: &[u32], out: &mut Drawn
         out.insert(
             (id.slot, id.generation, nth),
             (
-                table.kind_of(row).key.geometry as usize,
+                table.kind_of(row).key.geometry,
                 table.instances[row].rows.map(|v| v.map(f32::to_bits)),
             ),
         );
@@ -131,7 +131,7 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
     let mut sun_off = 0;
     for frame in 0..frames {
         let skips = if ops & SKIP != 0 && rng.one_in(9) {
-            1 + rng.next() % 6
+            1 + rng.draw() % 6
         } else {
             0
         };
@@ -142,8 +142,8 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
         for _ in 0..=skips {
             // Rest often enough for pages to bake movable casters.
             if ops & MOVE != 0 && rng.one_in(3) {
-                for _ in 0..1 + rng.next() % 3 {
-                    let id = casters[rng.next() as usize % casters.len()];
+                for _ in 0..1 + rng.draw() % 3 {
+                    let id = casters[rng.draw() as usize % casters.len()];
                     let d = Vec3::new(rng.unit(), 0., rng.unit()) * 1.7;
                     scene.transform_mut(id)?.position += d;
                 }
@@ -152,8 +152,8 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
                 scene.transform_mut(cam)?.position.x += rng.unit() * 0.37;
             }
             if ops & EDIT != 0 && rng.one_in(6) {
-                let id = casters[rng.next() as usize % casters.len()];
-                let pick = rng.next() % 4;
+                let id = casters[rng.draw() as usize % casters.len()];
+                let pick = rng.draw() % 4;
                 if let Some(mesh) = scene.get_mut::<Mesh>(id) {
                     match pick {
                         0 => mesh.cast_shadows = !mesh.cast_shadows,
@@ -169,18 +169,18 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
                 }
             }
             if ops & SPAWN != 0 && rng.one_in(11) {
-                let at = rng.next() as usize % casters.len();
+                let at = rng.draw() as usize % casters.len();
                 scene.remove(casters.swap_remove(at))?;
                 let mesh = Mesh::new(shapes[0].clone(), Vec3::ONE);
                 let x = rng.unit() * 9.;
                 casters.push(scene.add("new").at(x, 0.6, rng.unit() * 9.).with(mesh).id());
             }
             if ops & HIDE != 0 && rng.one_in(5) {
-                let id = casters[rng.next() as usize % casters.len()];
+                let id = casters[rng.draw() as usize % casters.len()];
                 scene.set_visible(id, rng.one_in(2))?;
             }
             if ops & PARENT != 0 && rng.one_in(5) {
-                let id = casters[rng.next() as usize % casters.len()];
+                let id = casters[rng.draw() as usize % casters.len()];
                 scene.set_parent(id, rng.one_in(2).then_some(group))?;
                 scene.transform_mut(group)?.position.z += rng.unit() * 0.3;
             }
@@ -209,12 +209,12 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
             lists[which].capture(&mut scene, cam, 640, 360)?;
         }
         if ops & LATE != 0 && rng.one_in(7) {
-            let id = casters[rng.next() as usize % casters.len()];
+            let id = casters[rng.draw() as usize % casters.len()];
             scene.transform_mut(id)?.position.x += rng.unit();
             scene.update_world();
         }
         if ops & SUN != 0 && sun_off == 0 && rng.one_in(17) {
-            sun_off = 1 + rng.next() % 3;
+            sun_off = 1 + rng.draw() % 3;
         }
         let mut sun = SunLight {
             direction: Vec3::new(0.31, 0.92, 0.17).normalize(),
@@ -249,7 +249,7 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
                         row < table.len()
                             && table.cx[row].is_finite()
                             && table.kind_of(row).cast_shadows
-                            && table.kind_of(row).key.geometry as usize == *geometry
+                            && table.kind_of(row).key.geometry == *geometry
                             && table.instances[row].rows.map(|v| v.map(f32::to_bits)) == *pose
                     })
                 })
@@ -355,6 +355,114 @@ fn a_refused_frame_leaves_no_stale_local_shadow() -> Result<()> {
     for ops in [MOVE | DROP, MOVE | SUN | DROP] {
         let faults = sum(ops)?;
         assert_eq!(faults.local, 0, "operations {ops:#x}: {faults:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn no_page_shows_a_caster_where_it_no_longer_is() -> Result<()> {
+    let edits = EDIT | SPAWN | HIDE | PARENT | REBASE;
+    for ops in [
+        MOVE,
+        MOVE | SKIP,
+        MOVE | SKIP | CAMERA,
+        MOVE | INSTANCED,
+        MOVE | DROP,
+        MOVE | LISTS,
+        MOVE | FORCE,
+        MOVE | LATE,
+        MOVE | SUN | DROP,
+        MOVE | edits,
+        !FORCE,
+        u32::MAX,
+    ] {
+        let faults = sum(ops)?;
+        assert_eq!(
+            (faults.ghost, faults.missing, faults.local),
+            (0, 0, 0),
+            "operations {ops:#x}: {faults:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_still_scene_rebuilds_no_page() -> Result<()> {
+    assert_eq!(sum(0)?.rebuilds, 0);
+    Ok(())
+}
+
+/// The plan of a refused frame must not be confirmed by a later frame without a sun.
+#[test]
+fn a_page_refused_before_sunset_is_drawn_at_sunrise() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("camera")
+        .at(0.3, 7.1, 14.7)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(57., 0.1, 300.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(1.3, 0.7, 0.9)?, Vec3::ONE).as_static();
+    let wall = scene.add("wall").at(1.1, 0.4, -0.7).with(mesh).id();
+    let settings = LightingSettings {
+        stages: STAGE_CSM | STAGE_SHADOW_CACHE,
+        ..Default::default()
+    };
+    let night = SunLight {
+        radiance: Vec3::ZERO,
+        ..Default::default()
+    };
+    let day = SunLight::default();
+    let mut view = RenderList::new();
+    let mut ex = SceneLightingExtractor::new();
+    for (sun, encoded) in [(day, true), (day, false), (night, true)] {
+        if !encoded {
+            scene.transform_mut(wall)?.position.x = -3.3;
+        }
+        view.capture(&mut scene, cam, 640, 360)?;
+        ex.extract(&scene, &view, sun, &settings, 640, 360);
+        if encoded {
+            ex.confirm_shadows_rendered(1);
+        }
+    }
+    view.capture(&mut scene, cam, 640, 360)?;
+    ex.extract(&scene, &view, day, &settings, 640, 360);
+    let count = ex.cascades.map_or(0, |set| set.count);
+    assert!(count > 0);
+    assert_eq!(
+        ex.cache_plan.rebuild_static_mask.count_ones() as usize,
+        count
+    );
+    Ok(())
+}
+
+/// Otherwise a caster that moved once would be drawn every frame for good.
+#[test]
+fn a_caster_back_at_rest_is_baked_by_the_next_rebuild() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("camera")
+        .at(0.3, 7.1, 14.7)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(57., 0.1, 300.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(1.3, 0.7, 0.9)?, Vec3::ONE);
+    let crate_id = scene.add("crate").at(1.1, 0.4, -0.7).with(mesh).id();
+    let settings = LightingSettings {
+        stages: STAGE_CSM | STAGE_SHADOW_CACHE,
+        ..Default::default()
+    };
+    let mut view = RenderList::new();
+    let mut ex = SceneLightingExtractor::new();
+    for (moved, baked) in [(None, true), (Some(crate_id), false), (Some(cam), true)] {
+        if let Some(id) = moved {
+            scene.transform_mut(id)?.position.x += 0.2;
+        }
+        ex.invalidate_static_shadows();
+        view.capture(&mut scene, cam, 640, 360)?;
+        ex.extract(&scene, &view, SunLight::default(), &settings, 640, 360);
+        ex.confirm_shadows_rendered(1);
+        assert_eq!((0..4).any(|c| ex.page_settled(c, 0)), baked);
     }
     Ok(())
 }

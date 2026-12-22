@@ -25,7 +25,7 @@ manager.begin_frame(&mut gpu.pool);
 let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?; // mesh LODs + projected mips
 let stats = manager.update(&mut gpu.pool)?; // writes queue, sets Budgeted pool policy
 drop(gpu);
-if !ready { queue.submit([]); return Ok(()); }
+if !ready { queue.submit([]); return Ok(()); } // skipping a captured frame is safe: shadow caches read the scene journal
 if manager.generation != last_gen {
     if !asset.materials.is_empty() { pipe.set_materials(manager.materials(asset)?)?; } // or manager.materials_with_extra(asset, &extra)?
     if let Some(img) = &asset.images[Slot::Environment as usize]

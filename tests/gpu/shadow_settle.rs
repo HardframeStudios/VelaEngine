@@ -11,6 +11,7 @@ use vela::{
     gpu::{BufferTooLarge, wgpu as w},
     lighting::{DebugView, LightingPipeline},
     prelude::*,
+    three::InstancedMesh,
 };
 
 pub const SIZE: [u32; 2] = [640, 360];
@@ -171,4 +172,53 @@ fn a_refused_frame_leaves_no_stale_local_shadow() -> Result<()> {
     assert!(refused.is_err());
     assert_eq!(pipe.extractor.local_shadows.active_count, 1);
     rig.check(&mut pipe, &mut scene, cam, "after a refused frame")
+}
+
+#[test]
+fn skipped_frames_leave_no_old_shadow() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let view = support::target(&device, w::TextureFormat::Rgba16Float, SIZE)
+        .create_view(&Default::default());
+    let rig = Rig {
+        device,
+        queue,
+        view,
+    };
+    for skips in [1, 2] {
+        let (mut scene, cam, blocker) = stage(false)?;
+        let mut pipe = rig.settled(&mut scene, cam)?;
+        for x in [3.5, 3.9].into_iter().skip(2 - skips) {
+            scene.transform_mut(blocker)?.position.x = x;
+            pipe.capture_extent(&mut scene, cam, SIZE)?;
+        }
+        rig.check(&mut pipe, &mut scene, cam, &format!("{skips} skipped"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_instanced_mesh_leaves_no_old_shadow() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let view = support::target(&device, w::TextureFormat::Rgba16Float, SIZE)
+        .create_view(&Default::default());
+    let rig = Rig {
+        device,
+        queue,
+        view,
+    };
+    let (mut scene, cam, blocker) = stage(false)?;
+    let mut pipe = rig.settled(&mut scene, cam)?;
+    scene.transform_mut(blocker)?.position.x = 3.9;
+    let speck = Geometry::box_geometry(0.1, 0.1, 0.1)?;
+    scene
+        .add("crowd")
+        .at(0., -50., 0.)
+        .with(InstancedMesh::new(speck, Vec3::ONE, 1));
+    rig.check(&mut pipe, &mut scene, cam, "first instanced mesh")
 }

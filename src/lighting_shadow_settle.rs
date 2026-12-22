@@ -9,66 +9,88 @@ macro_rules! lighting_shadow_settle_methods {
                 .is_some_and(|word| (word & (1u64 << (row & 63))) != 0)
         }
 
-        /// Drop every baked movable caster and invalidate static pages if any were baked.
+        /// Drop every baked movable caster and rebuild the static pages that hold one.
+        ///
+        /// The pages are invalidated directly: `static_revision` may already have been read
+        /// for this frame, and a later bump would show the old pose for one more frame.
         pub fn drop_settled_shadows(&mut self) {
-            if self
-                .settled_pages
-                .iter()
-                .any(|page| page.iter().any(|&word| word != 0))
-            {
-                for page in &mut self.settled_pages {
-                    page.fill(0);
+            for cascade in 0..self.settled_pages.len() {
+                if !self.settled_pages[cascade].is_empty() {
+                    self.settled_pages[cascade].clear();
+                    self.invalidate_static_page(cascade);
                 }
-                self.static_revision = self.static_revision.wrapping_add(1);
             }
         }
 
-        /// Forget baked poses that moved, and refresh the dirty-row bitset.
-        ///
-        /// Returns whether a static page must be rebuilt so the old pose cannot
-        /// remain as a ghost. Stationary casters are baked only while a page is
-        /// already rebuilding; this never invalidates a page just to capture them.
-        pub fn sync_settled_shadows(&mut self, table: &InstanceTable) -> bool {
-            if !table.instanced_meta.is_empty() {
-                self.drop_settled_shadows();
+        /// Rebuild one static page without touching the others.
+        pub fn invalidate_static_page(&mut self, cascade: usize) {
+            #[cfg(feature = "shadow-cache")]
+            if let Some(entry) = self.shadow_cache.entries.get_mut(cascade) {
+                entry.static_valid = false;
+                entry.pending_valid = false;
             }
-            let rows = table.len();
-            let words = rows.div_ceil(64);
-            if self.dirty_caster_bits.len() != words {
-                self.dirty_caster_bits.resize(words, 0);
+            #[cfg(not(feature = "shadow-cache"))]
+            let _ = cascade;
+        }
+
+        /// Whether the last plan cached pages, so moved rows matter to this extraction.
+        pub fn tracks_moves(&self) -> bool {
+            #[cfg(feature = "shadow-cache")]
+            {
+                self.cache_plan.caching_active
             }
-            self.dirty_caster_bits.fill(0);
-            let has_fresh_moves = table.incremental_move_sync && table.refreshed > 0;
-            if has_fresh_moves {
-                for &row in &table.dirty {
-                    let row = row as usize;
-                    if row < rows {
-                        self.dirty_caster_bits[row >> 6] |= 1u64 << (row & 63);
-                    }
+            #[cfg(not(feature = "shadow-cache"))]
+            {
+                false
+            }
+        }
+
+        /// Mark mesh rows that moved since the last extraction, and rebuild every static page
+        /// that baked one of them. Marked rows stay on the movable pass until
+        /// [`Self::clear_moved`]. Resting casters are baked only while a page is already
+        /// rebuilding; this never invalidates a page just to capture them.
+        pub fn mark_moved(&mut self, rows: impl Iterator<Item = u32>) {
+            self.moved_bits
+                .resize(self.row_caster_meta.len().div_ceil(64), 0);
+            let (mut start, mut end) = (usize::MAX, 0);
+            for row in rows {
+                let word = row as usize >> 6;
+                if let Some(bits) = self.moved_bits.get_mut(word) {
+                    *bits |= 1u64 << (row & 63);
+                    (start, end) = (start.min(word), end.max(word + 1));
                 }
             }
-            let mut changed = false;
-            if has_fresh_moves {
-                for (cascade, page) in self.settled_pages.iter_mut().enumerate() {
-                    for &row in &table.dirty {
-                        let row = row as usize;
-                        let Some(bits) = page.get_mut(row >> 6) else {
-                            continue;
-                        };
-                        let bit = 1u64 << (row & 63);
-                        if (*bits & bit) != 0 {
-                            *bits &= !bit;
-                            // Do not invalidate unrelated static layers for a moving row.
-                            #[cfg(feature = "shadow-cache")]
-                            { self.shadow_cache.entries[cascade].static_valid = false; }
-                            #[cfg(not(feature = "shadow-cache"))]
-                            let _ = cascade;
-                            changed = true;
-                        }
-                    }
+            if end == 0 {
+                return;
+            }
+            for cascade in 0..self.settled_pages.len() {
+                let page = &mut self.settled_pages[cascade];
+                let mut baked = 0;
+                for (word, &moved) in page
+                    .iter_mut()
+                    .zip(&self.moved_bits)
+                    .take(end)
+                    .skip(start)
+                {
+                    baked |= *word & moved;
+                    *word &= !moved;
+                }
+                if baked != 0 {
+                    self.invalidate_static_page(cascade);
                 }
             }
-            changed
+            self.moved_words = if self.moved_words.is_empty() {
+                start..end
+            } else {
+                self.moved_words.start.min(start)..self.moved_words.end.max(end)
+            };
+        }
+
+        /// Forget the moved rows once an extraction has used them.
+        pub fn clear_moved(&mut self) {
+            if let Some(words) = self.moved_bits.get_mut(std::mem::take(&mut self.moved_words)) {
+                words.fill(0);
+            }
         }
 
         /// Replace cascade `cascade`'s baked set with the non-static rows just drawn into it.
@@ -78,16 +100,11 @@ macro_rules! lighting_shadow_settle_methods {
                 .static_lists
                 .get(cascade)
                 .map_or(0, |list| list.rows.len());
-            let needed_words = self.row_caster_meta.len().div_ceil(64);
-            if let Some(page) = self.settled_pages.get_mut(cascade) {
-                if page.len() < needed_words {
-                    page.resize(needed_words, 0);
-                }
-                page.fill(0);
-            }
+            let words = self.row_caster_meta.len().div_ceil(64);
             let Some(page) = self.settled_pages.get_mut(cascade) else {
                 return;
             };
+            page.clear();
             for i in 0..n {
                 let row =
                     (self.static_lists[cascade].rows[i] & crate::view::lod::ROW_MASK) as usize;
@@ -100,7 +117,7 @@ macro_rules! lighting_shadow_settle_methods {
                 }
                 let word = row >> 6;
                 if page.len() <= word {
-                    page.resize(word + 1, 0);
+                    page.resize(words.max(word + 1), 0);
                 }
                 page[word] |= 1u64 << (row & 63);
             }

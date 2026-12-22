@@ -70,9 +70,14 @@ impl RowCasterMeta {
             geometry_key,
             layers: mesh.layers,
             lod_bias_bits: mesh.lod_bias.to_bits(),
-            static_caster: mesh.cast_shadows && mesh.static_caster && !mesh.deformable(),
+            static_caster: Self::is_static(mesh),
             cast_shadows: mesh.cast_shadows,
         }
+    }
+
+    /// Whether the mesh belongs to static pages whatever moves around it.
+    pub fn is_static(mesh: &Mesh) -> bool {
+        mesh.cast_shadows && mesh.static_caster && !mesh.deformable()
     }
 }
 
@@ -149,9 +154,12 @@ pub struct SceneLightingExtractor {
     pub movable_rows: Vec<u32>,
     /// Per-cascade bitsets of non-static casters drawn into that static page.
     /// A set bit is omitted from the cascade's movable redraw until its pose changes.
+    /// Empty when the page holds none.
     pub settled_pages: [Vec<u64>; 4],
-    /// Scratch bitset of `InstanceTable::dirty` rows for [`Self::sync_settled_shadows`].
-    pub dirty_caster_bits: Vec<u64>,
+    /// Bitset of mesh rows that moved since the last extraction (see [`Self::mark_moved`]).
+    pub moved_bits: Vec<u64>,
+    /// Words of `moved_bits` that may be non-zero.
+    pub moved_words: std::ops::Range<usize>,
     /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
     pub row_caster_meta: Vec<RowCasterMeta>,
     /// Used only when the view passed to `extract` does not mirror the scene.
@@ -312,30 +320,34 @@ impl SceneLightingExtractor {
             };
 
             if let (Some(moved_slices), Some((r0, r1))) = (moved, edited) {
-                let mut static_mutated = if let Some(t) = table
-                    && t.incremental_move_sync
-                    && t.is_current(scene)
-                    && t.prev_graph_epoch == self.last_graph_epoch
-                    && t.graph_epoch == scene.graph.epoch
-                {
+                // The table's delta is ours only when its last sync spans exactly the gap since
+                // our last look. A skipped frame or another list leaves the scene journal.
+                let synced = table.filter(|t| {
+                    t.incremental_move_sync
+                        && t.is_current(scene)
+                        && t.prev_graph_epoch == self.last_graph_epoch
+                        && t.graph_epoch == scene.graph.epoch
+                });
+                let edited = r0.iter().chain(r1).copied();
+                let track = self.tracks_moves();
+                let mut static_mutated = if let Some(t) = synced {
+                    if track {
+                        let dirty = if t.refreshed > 0 { &t.dirty[..] } else { &[] };
+                        self.mark_moved(dirty.iter().copied().chain(edited));
+                    }
                     t.moved_static_caster
                 } else {
-                    let mut hit = false;
-                    'moved: for slots in moved_slices {
-                        for &slot in slots {
-                            let row = meshes.sparse.get(slot as usize).copied().unwrap_or(VACANT);
-                            if row != VACANT
-                                && let Some(mesh) = meshes.values.get(row as usize)
-                                && mesh.cast_shadows
-                                && mesh.static_caster
-                                && !mesh.deformable()
-                            {
-                                hit = true;
-                                break 'moved;
-                            }
-                        }
+                    let moved = moved_slices
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&slot| meshes.sparse.get(slot as usize).copied())
+                        .filter(|&row| row != VACANT);
+                    if track {
+                        self.mark_moved(moved.clone().chain(edited));
                     }
-                    hit
+                    moved
+                        .filter_map(|row| meshes.values.get(row as usize))
+                        .any(RowCasterMeta::is_static)
                 };
                 let mut rebuild_movables = false;
                 for &row_u32 in r0.iter().chain(r1.iter()) {
@@ -430,6 +442,7 @@ impl SceneLightingExtractor {
                 || static_digest != self.last_static_digest);
         let mutated = self.initialized && (scene_changed || origin_changed || digest_changed);
         // Without a complete change log we cannot certify baked movable poses.
+        self.clear_moved();
         self.drop_settled_shadows();
         if mutated {
             self.static_revision = self.static_revision.wrapping_add(1);
@@ -543,7 +556,13 @@ impl SceneLightingExtractor {
             vela_lighting::DebugView::Cascades | vela_lighting::DebugView::CacheStatus
         );
         if !settings.stage_enabled(STAGE_CSM) || (!sun_active && !sun_debug) {
+            self.clear_moved();
             self.drop_settled_shadows();
+            // Nothing of the previous plan is drawn, so nothing of it may be confirmed.
+            #[cfg(feature = "shadow-cache")]
+            {
+                self.cache_plan = Default::default();
+            }
             self.cascades = None;
             self.movable_cascade_mask = 0;
             self.telemetry.active_cascades = 0;
@@ -551,11 +570,6 @@ impl SceneLightingExtractor {
             self.telemetry.movable_shadow_instances = 0;
             return;
         }
-        // A settle miss rebuilds the page so a caster that started moving cannot
-        // leave its old pose behind. Dirty rows stay on the movable pass;
-        // stationary rows are captured by whatever rebuild is already running.
-        self.sync_settled_shadows(table);
-
         #[cfg(feature = "shadow-cache")]
         let mut set = csm::build_cascades(cam, sun.direction, &settings.csm);
         #[cfg(not(feature = "shadow-cache"))]
@@ -774,7 +788,7 @@ impl SceneLightingExtractor {
         }
         // A rebuild uses a different, padded grid. Only miss lanes are
         // current-basis static pages; hits need neither culling nor drawing.
-        let dirty_bits = self.dirty_caster_bits.as_slice();
+        let moved_bits = self.moved_bits.as_slice();
         for static_pass in [false, true] {
             let slabs = if static_pass {
                 if !caching_active || rebuild_static_mask == 0 {
@@ -829,7 +843,7 @@ impl SceneLightingExtractor {
                         return;
                     }
                     let kind = table.kind_of(row);
-                    let moving = dirty_bits
+                    let moving = moved_bits
                         .get(row >> 6)
                         .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
                     let baked = (row < base_rows && kind.static_caster && !kind.deformable)
@@ -838,8 +852,11 @@ impl SceneLightingExtractor {
                             && table.instanced_meta.is_empty()
                             && row < base_rows
                             && !moving);
+                    // A page rebuilt beside instanced meshes bakes no resting caster.
                     let already = caching_active
                         && !static_pass
+                        && (table.instanced_meta.is_empty()
+                            || rebuild_static_mask & (1u8 << c) == 0)
                         && self
                             .settled_pages
                             .get(c)
@@ -883,6 +900,7 @@ impl SceneLightingExtractor {
                 movable_total += self.combined_lists[i].caster_count();
             }
         }
+        self.clear_moved();
         self.movable_cascade_mask = if caching_active { movable_mask } else { 0 };
         self.telemetry.static_shadow_instances = static_total;
         self.telemetry.movable_shadow_instances = movable_total;

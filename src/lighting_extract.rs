@@ -238,8 +238,14 @@ impl SceneLightingExtractor {
 
     lighting_shadow_settle_methods!();
 
-    /// Confirm that static shadow rebuild passes were encoded into `target_generation`.
+    /// Confirm that the shadow passes planned by the last [`Self::extract`] were encoded:
+    /// static cascade pages into `target_generation`, and local shadow slots.
+    /// Layers of an unconfirmed frame are drawn again.
     pub fn confirm_shadows_rendered(&mut self, target_generation: u64) {
+        #[cfg(feature = "local-shadows")]
+        {
+            self.local_shadows.unconfirmed = 0;
+        }
         #[cfg(feature = "shadow-cache")]
         {
             if self.cache_plan.caching_active {

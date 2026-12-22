@@ -755,6 +755,7 @@ fn local_shadow_reallocation_priority_and_transform_log_rollover() -> Result<()>
      -> Result<(), anyhow::Error> {
         view.capture(scene, cam, 640, 360)?;
         ex.extract(scene, view, SunLight::default(), opts, 640, 360);
+        ex.confirm_shadows_rendered(1);
         Ok(())
     };
     capture(&mut ex, &mut scene, &mut view, &opts)?;

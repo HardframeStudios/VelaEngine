@@ -108,6 +108,8 @@ pub struct LocalShadowExtractState {
     pub assigned: Vec<(usize, usize)>,
     pub pending: Vec<usize>,
     pub cull_bits: Vec<u64>,
+    /// Slots whose `slot_cache` entry describes depth that is planned but not encoded yet.
+    pub unconfirmed: u32,
 }
 
 impl Default for LocalShadowExtractState {
@@ -131,6 +133,7 @@ impl Default for LocalShadowExtractState {
             assigned: Vec::new(),
             pending: Vec::new(),
             cull_bits: Vec::new(),
+            unconfirmed: 0,
         }
     }
 }
@@ -200,6 +203,20 @@ impl LocalShadowExtractState {
         self.last_owners.clear();
     }
 
+    /// Forget slots planned by an extraction that was never encoded: they still hold older depth.
+    pub fn drop_unconfirmed(&mut self) {
+        let mut lost = std::mem::take(&mut self.unconfirmed);
+        while lost != 0 {
+            if let Some(entry) = self.slot_cache.get_mut(lost.trailing_zeros() as usize) {
+                *entry = None;
+            }
+            lost &= lost - 1;
+        }
+    }
+
+    /// Plan the slots of one frame. After encoding them call
+    /// [`SceneLightingExtractor::confirm_shadows_rendered`](super::SceneLightingExtractor::confirm_shadows_rendered);
+    /// an unconfirmed slot is drawn again by the next extraction.
     pub fn extract(&mut self, input: LocalShadowExtractInput<'_>) {
         let LocalShadowExtractInput {
             scene,
@@ -211,6 +228,7 @@ impl LocalShadowExtractState {
             local_lights,
             telemetry,
         } = input;
+        self.drop_unconfirmed();
         let cfg = settings.local_shadows;
         let budget = (cfg.budget as usize).min(MAX_LOCAL_SHADOWS);
         let enabled = budget > 0
@@ -583,6 +601,7 @@ impl LocalShadowExtractState {
             }
         }
 
+        self.unconfirmed = self.dirty_mask;
         self.active_count = max_slot_end as u32;
         self.allocated_budget = if max_slot_end > 0 { budget_u32 } else { 0 };
         self.uniform.counts = [self.active_count, res, 0, 0];

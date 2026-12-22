@@ -20,6 +20,7 @@ pub mod packed_vertices;
 pub mod regressions;
 #[path = "../shared/scene.rs"]
 pub mod scene;
+pub mod shadow_settle;
 pub mod simulation;
 pub mod software_fog_transport;
 pub mod swarm;

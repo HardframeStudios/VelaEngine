@@ -1,6 +1,6 @@
 [package]
 name = "vela-texture"
-version = "0.1.3"
+version = "0.1.4"
 edition.workspace = true
 description = "Block-aware mip layouts and GPU-native KTX2 uploads for Vela"
 license-file.workspace = true

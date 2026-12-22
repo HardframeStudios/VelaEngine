@@ -1,6 +1,6 @@
 [package]
 name = "vela-bake"
-version = "0.1.10"
+version = "0.1.11"
 edition.workspace = true
 description = "Offline asset baker for Vela: meshes, textures, environments, animation, audio and glTF"
 license-file.workspace = true
@@ -36,10 +36,10 @@ png = ["dep:image", "image/png", "dep:texture-compressor"]
 hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
 
 [dependencies]
-vela = { package = "vela-engine", path = "../..", version = "0.1.10", default-features = false, features = ["asset", "dag-uv"] }
+vela = { package = "vela-engine", path = "../..", version = "0.1.11", default-features = false, features = ["asset", "dag-uv"] }
 vela-devtools = { path = "../vela-devtools", version = "0.1.5", optional = true, features = ["devtools"] }
 vela-ibl = { path = "../vela-ibl", version = "0.1.1", optional = true }
-vela-texture = { path = "../vela-texture", version = "0.1.3", optional = true, default-features = false, features = ["encode-bc"] }
+vela-texture = { path = "../vela-texture", version = "0.1.4", optional = true, default-features = false, features = ["encode-bc"] }
 anyhow = "1"
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }

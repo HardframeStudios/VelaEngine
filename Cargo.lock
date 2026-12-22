@@ -2499,7 +2499,7 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vela-animation"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
  "vela-physics",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "vela-audio"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cpal",
  "glam",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "vela-bake"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "base64",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "vela-engine"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "vela-lighting"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "vela-particles"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "vela-physics"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "glam",
  "serde",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "vela-post"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "vela-texture"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ktx2",
  "ruzstd",
@@ -2677,7 +2677,7 @@ version = "0.1.1"
 
 [[package]]
 name = "vela-water"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "glam",
 ]

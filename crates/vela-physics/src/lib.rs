@@ -3,6 +3,8 @@
 pub mod fracture;
 pub mod shapes;
 pub use shapes::*;
+pub mod slide;
+pub use slide::*;
 #[cfg(feature = "spatial")]
 pub mod broadphase;
 #[cfg(feature = "spatial")]

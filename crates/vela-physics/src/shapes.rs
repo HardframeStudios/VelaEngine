@@ -4,7 +4,9 @@ pub trait JointTransforms {
 }
 use glam::{Mat3, Mat4, Quat, Vec3};
 
+/// `repr(C)`: SIMD packets load it as six packed floats.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Aabb {
     pub center: Vec3,
     pub half: Vec3,
@@ -99,89 +101,6 @@ pub struct Movement {
 }
 
 impl Aabb {
-    /// Cast the center through the Minkowski-expanded obstacle. Tangent and
-    /// separating motion at an existing contact do not block movement.
-    pub fn sweep(self, obstacle: Self, displacement: Vec3) -> Option<SweepHit> {
-        if !displacement.is_finite() {
-            return None;
-        }
-        let offset = self.center - obstacle.center;
-        let extent = self.half + obstacle.half;
-        if let Some(contact) = self.contact(obstacle).filter(|c| c.depth > 0.) {
-            // An impact can round just inside the wall. If even applying
-            // the full correction cannot move this coordinate by one ULP,
-            // only further motion into the obstacle should be blocked.
-            if displacement.dot(contact.normal) >= 0.
-                && self.center + contact.normal * contact.depth == self.center
-            {
-                return None;
-            }
-            return Some(SweepHit {
-                fraction: 0.,
-                contact,
-            });
-        }
-        let mut enter = f32::NEG_INFINITY;
-        let mut exit = f32::INFINITY;
-        let mut normal = Vec3::ZERO;
-        for axis in 0..3 {
-            let d = displacement[axis];
-            if d == 0. {
-                if offset[axis].abs() >= extent[axis] {
-                    return None;
-                }
-                continue;
-            }
-            let a = (-extent[axis] - offset[axis]) / d;
-            let b = (extent[axis] - offset[axis]) / d;
-            let near = a.min(b);
-            if near > enter {
-                enter = near;
-                normal = Vec3::ZERO;
-                normal[axis] = -d.signum();
-            }
-            exit = exit.min(a.max(b));
-        }
-        ((0. ..=1.).contains(&enter)
-            && (enter < exit || (enter == exit && extent.dot(normal.abs()) == 0.)))
-            .then_some(SweepHit {
-                fraction: enter,
-                contact: Contact { normal, depth: 0. },
-            })
-    }
-
-    /// Move to the earliest impact and slide along the remaining free axes.
-    /// Bounded iterations also handle shallow spawn overlaps. Not a solver
-    /// for contradictory constraints (e.g. spawning inside a solid wall).
-    pub fn move_and_slide(&mut self, obstacles: &[Self], mut delta: Vec3) -> Movement {
-        if !delta.is_finite() {
-            return Movement {
-                displacement: Vec3::ZERO,
-                normals: Vec3::ZERO,
-            };
-        }
-        let start = self.center;
-        let mut normals = Vec3::ZERO;
-        for _ in 0..6 {
-            let Some(hit) = obstacles
-                .iter()
-                .filter_map(|&b| self.sweep(b, delta))
-                .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
-            else {
-                self.center += delta;
-                break;
-            };
-            let Contact { normal, depth } = hit.contact;
-            self.center += delta * hit.fraction + normal * depth;
-            delta *= 1. - hit.fraction;
-            delta -= normal * delta.dot(normal).min(0.);
-            normals = normals * (Vec3::ONE - normal.abs()) + normal;
-        }
-        Movement {
-            displacement: self.center - start,
-            normals,
-        }
-    }
     pub fn transformed(self, m: Mat4) -> Self {
         let extent = m.x_axis.abs() * self.half.x
             + m.y_axis.abs() * self.half.y

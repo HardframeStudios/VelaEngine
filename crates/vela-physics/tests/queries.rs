@@ -1,6 +1,8 @@
 #![cfg(feature = "spatial")]
 use glam::Vec3;
 use vela_physics::*;
+#[path = "suite/precision.rs"]
+pub mod precision;
 fn block(id: u32, center: Vec3, half: Vec3) -> Collider {
     Collider::new(id, Shape::Box(Aabb { center, half }))
 }

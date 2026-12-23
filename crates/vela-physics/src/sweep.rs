@@ -1,5 +1,70 @@
-use crate::{Capsule, Contact, Filter, OrientedCapsule, Shape, SpatialWorld, SweepHit};
+use crate::{
+    Capsule, Contact, Filter, OrientedCapsule, Shape, SpatialWorld, SweepHit, contact_rounding,
+};
 use glam::Vec3;
+
+impl Shape {
+    /// Error bound of a separation between this shape and a body at `position`. A rotated
+    /// or slanted face mixes the axes, so the largest one counts.
+    pub fn separation_rounding(self, position: Vec3) -> f32 {
+        let bounds = self.bounds();
+        contact_rounding(position, bounds.center, bounds.half).max_element()
+    }
+}
+
+/// What one evaluation of the gap means for a conservative cast.
+#[derive(Clone, Copy, Debug)]
+pub enum CastStep {
+    /// Nothing blocks the rest of the cast.
+    Free,
+    /// Blocked at the current fraction.
+    Hit(Contact),
+    /// The gap is still open: continue from this fraction.
+    Advance(f32),
+}
+impl CastStep {
+    /// Shared by both capsule casts. `previous` is the depth one step earlier, or negative
+    /// infinity. `rounding` is evaluated only when the plain tolerance cannot decide.
+    #[inline]
+    pub fn classify(
+        mut contact: Contact,
+        closing: f32,
+        [fraction, previous]: [f32; 2],
+        tolerance: f32,
+        rounding: impl Fn() -> f32,
+    ) -> Self {
+        let depth = contact.depth;
+        if depth >= -tolerance {
+            // A tangential component, however large, cannot cancel approach
+            // along the support normal. Tolerance applies only to the gap.
+            if fraction == 0.
+                && closing <= 0.
+                && (depth <= tolerance || depth <= tolerance + rounding())
+            {
+                return Self::Free;
+            }
+            contact.depth = if fraction == 0. { depth.max(0.) } else { 0. };
+            return Self::Hit(contact);
+        }
+        if closing <= 0. {
+            return Self::Free;
+        }
+        // Far from the origin the body stops at its last representable position while the
+        // fraction keeps growing. A gap that shrinks slowly and is within rounding is the
+        // surface; running out of steps would report a miss and let the body through.
+        let stalled = depth < previous * 0.5 && depth >= -tolerance - rounding();
+        let next = fraction - depth / closing;
+        if stalled || next == fraction {
+            contact.depth = 0.;
+            return Self::Hit(contact);
+        }
+        if next > 1. {
+            Self::Free
+        } else {
+            Self::Advance(next)
+        }
+    }
+}
 
 impl Capsule {
     pub fn sweep_tolerance(self) -> f32 {
@@ -86,7 +151,9 @@ impl Capsule {
             ..self
         };
         let travel = Vec3::from_array(direction.map(|d| (d * (end - start)) as f32));
-        let mut hit = body.advance(local, travel)?;
+        // The local frame hides how coarse the caller's world coordinates are.
+        let rounding = shape.separation_rounding(self.center);
+        let mut hit = body.advance_with(local, travel, || rounding)?;
         let local_time = start + f64::from(hit.fraction) * (end - start);
         let t = local_time + (plane - from) / speed;
         hit.fraction = t.clamp(0., 1.) as f32;
@@ -100,40 +167,33 @@ impl Capsule {
 
     /// Conservative advancement over a local, finite cast.
     pub fn advance(self, shape: Shape, delta: Vec3) -> Option<SweepHit> {
+        self.advance_with(shape, delta, || shape.separation_rounding(self.center))
+    }
+
+    /// [`Self::advance`] with an explicit error bound for the measured gaps.
+    pub fn advance_with(
+        self,
+        shape: Shape,
+        delta: Vec3,
+        rounding: impl Fn() -> f32,
+    ) -> Option<SweepHit> {
         let mut fraction = 0.;
+        let mut previous = f32::NEG_INFINITY;
         let tolerance = self.sweep_tolerance();
         for _ in 0..32 {
             let body = Self {
                 center: self.center + delta * fraction,
                 ..self
             };
-            let mut contact = body.separation(shape)?;
+            let contact = body.separation(shape)?;
             let closing = -contact.normal.dot(delta);
-            if contact.depth >= -tolerance {
-                // A tangential component, however large, cannot cancel approach
-                // along the support normal. Tolerance applies only to the gap.
-                if fraction == 0. && contact.depth <= tolerance && closing <= 0. {
-                    return None;
-                }
-                contact.depth = if fraction == 0. {
-                    contact.depth.max(0.)
-                } else {
-                    0.
-                };
-                return Some(SweepHit { fraction, contact });
+            let times = [fraction, previous];
+            match CastStep::classify(contact, closing, times, tolerance, &rounding) {
+                CastStep::Free => return None,
+                CastStep::Hit(contact) => return Some(SweepHit { fraction, contact }),
+                CastStep::Advance(next) => fraction = next,
             }
-            if closing <= 0. {
-                return None;
-            }
-            let next = fraction - contact.depth / closing;
-            if next > 1. {
-                return None;
-            }
-            if next == fraction {
-                contact.depth = 0.;
-                return Some(SweepHit { fraction, contact });
-            }
-            fraction = next;
+            previous = contact.depth;
         }
         None
     }
@@ -242,8 +302,10 @@ impl OrientedCapsule {
         if !self.valid() || !delta.is_finite() {
             return None;
         }
-        let mut fraction = 0.0_f32;
+        let mut fraction = 0.;
+        let mut previous = f32::NEG_INFINITY;
         let tolerance = self.sweep_tolerance();
+        let rounding = || shape.separation_rounding(self.a.abs().max(self.b.abs()));
         for _ in 0..32 {
             let step = delta * fraction;
             let body = Self {
@@ -251,31 +313,15 @@ impl OrientedCapsule {
                 b: self.b + step,
                 radius: self.radius,
             };
-            let mut contact = body.separation(shape)?;
+            let contact = body.separation(shape)?;
             let closing = -contact.normal.dot(delta);
-            if contact.depth >= -tolerance {
-                if fraction == 0. && contact.depth <= tolerance && closing <= 0. {
-                    return None;
-                }
-                contact.depth = if fraction == 0. {
-                    contact.depth.max(0.)
-                } else {
-                    0.
-                };
-                return Some(SweepHit { fraction, contact });
+            let times = [fraction, previous];
+            match CastStep::classify(contact, closing, times, tolerance, rounding) {
+                CastStep::Free => return None,
+                CastStep::Hit(contact) => return Some(SweepHit { fraction, contact }),
+                CastStep::Advance(next) => fraction = next,
             }
-            if closing <= 0. {
-                return None;
-            }
-            let next = fraction - contact.depth / closing;
-            if next > 1. {
-                return None;
-            }
-            if next == fraction {
-                contact.depth = 0.;
-                return Some(SweepHit { fraction, contact });
-            }
-            fraction = next;
+            previous = contact.depth;
         }
         None
     }

@@ -1,0 +1,42 @@
+{
+  "luna": {
+    "box_slide_ns": 8242.5546875,
+    "bvh_ns": 104.10223388671875,
+    "character_ns": 221.21978759765625,
+    "colliders": 4096,
+    "frames": 120,
+    "linear_ns": 29903.966796875,
+    "particles": 768,
+    "ray_ns": 148.43426513671875,
+    "resolution": [
+      1440,
+      810
+    ],
+    "scalar_ns": 7.85949,
+    "simd_ns": 2.29916,
+    "sweep_ns": 142.38232421875,
+    "wall_ms": 1.0386959166666665
+  },
+  "metadata": {
+    "commit": "78fbc746d5d66005085954e1ab78600ff359f9408b1eeadd01652a7158e87142",
+    "commit_short": "78fbc74",
+    "date": "2026-12-23",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1440,
+        810
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

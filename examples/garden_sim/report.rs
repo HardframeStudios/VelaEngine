@@ -819,6 +819,7 @@ pub fn render_markdown(root: &Value) -> String {
             ("Nearest ray", "ray_ns"),
             ("Capsule sweep", "sweep_ns"),
             ("Grounded character tick", "character_ns"),
+            ("Box slide, linear", "box_slide_ns"),
         ] {
             let _ = writeln!(out, "| {label} | {} |", opt_f(r.get(key), 2));
         }

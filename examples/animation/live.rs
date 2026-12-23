@@ -434,8 +434,8 @@ pub fn run() -> Result<()> {
     r.device.poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
     if demo.opts.benchmark {
-        let [scalar, simd, linear, bvh, ray, sweep, character] = measure();
-        let payload = json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep,"character_ns":character});
+        let [scalar, simd, linear, bvh, ray, sweep, character, slide] = measure();
+        let payload = json!({"resolution":SIZE,"frames":frames,"wall_ms":wall_ms,"particles":r.dust_emitters[0].count+r.dust_emitters[1].count,"colliders":4096,"scalar_ns":scalar,"simd_ns":simd,"linear_ns":linear,"bvh_ns":bvh,"ray_ns":ray,"sweep_ns":sweep,"character_ns":character,"box_slide_ns":slide});
         println!("{payload}");
         if demo.opts.save {
             report::save_section(report::SaveRequest {
@@ -453,7 +453,7 @@ pub fn run() -> Result<()> {
     }
     Ok(())
 }
-fn measure() -> [f64; 7] {
+fn measure() -> [f64; 8] {
     use std::hint::black_box;
     let world = SpatialWorld::new(
         (0..4096)
@@ -550,5 +550,16 @@ fn measure() -> [f64; 7] {
         },
         32768,
     );
-    [scalar, simd, linear, bvh, ray, sweep, character]
+    let boxes: Vec<_> = world.colliders.iter().map(|c| c.shape.bounds()).collect();
+    let slide = time(
+        &mut |q| {
+            let mut body = Aabb {
+                center: q.center + Vec3::Y * 1.231,
+                half: Vec3::new(0.3, 0.9, 0.3),
+            };
+            black_box(body.move_and_slide(&boxes, Vec3::new(0.05, -0.1, 0.)));
+        },
+        1024,
+    );
+    [scalar, simd, linear, bvh, ray, sweep, character, slide]
 }

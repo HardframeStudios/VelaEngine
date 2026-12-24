@@ -14,4 +14,6 @@ pub mod singular_matrix;
 #[cfg(feature = "gltf")]
 pub mod skipped_data;
 #[cfg(feature = "gltf")]
+pub mod texture_rotation;
+#[cfg(feature = "gltf")]
 pub mod vertices;

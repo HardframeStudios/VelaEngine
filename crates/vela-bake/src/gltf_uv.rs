@@ -14,9 +14,15 @@ pub struct MaterialUv {
     pub transform: Affine2,
 }
 
-/// The mapping `KHR_texture_transform` describes.
+/// The mapping `KHR_texture_transform` describes: scale, then rotation, then offset.
+///
+/// `u' = cos·sx·u + sin·sy·v + ox`, `v' = −sin·sx·u + cos·sy·v + oy`. The rotation is
+/// counter-clockwise for V pointing up. Texture V points down, so the matrix, whose
+/// positive angles turn U towards V, gets the negative angle.
 pub fn mapping(set: u32, offset: [f32; 2], rotation: f32, scale: [f32; 2]) -> Result<MaterialUv> {
-    let transform = Affine2::from_scale_angle_translation(scale.into(), rotation, offset.into());
+    // Not `-rotation`: no rotation has to stay a positive zero.
+    let angle = 0. - rotation;
+    let transform = Affine2::from_scale_angle_translation(scale.into(), angle, offset.into());
     ensure!(transform.is_finite(), "non-finite KHR_texture_transform");
     Ok(MaterialUv { set, transform })
 }

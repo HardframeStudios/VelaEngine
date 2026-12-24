@@ -6,7 +6,7 @@
 
 `KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set.
 
-- Vela bakes `offset + R(rotation) × (scale × uv)` into the vertices.
+- Vela bakes scale, then rotation, then offset into the vertices, as three.js and the Khronos sample renderer do: `u' = cos·sx·u + sin·sy·v + ox`, `v' = −sin·sx·u + cos·sy·v + oy`. This is a glam angle of `−rotation`: UV has V down.
 
 - One UV stream per primitive. The first map in the order base, emissive, metallic-roughness, normal, occlusion decides set and transform (`MaterialMaps`; emissive with a black factor comes last). Maps with another set or transform are left out with a `Material` warning: roughness/metallic take the mean of the map, emissive becomes 0, normal scale and occlusion strength 1. Remap them before export to keep them, `--strict` to refuse the file.
 

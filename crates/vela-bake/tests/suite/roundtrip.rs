@@ -280,7 +280,7 @@ fn embedded_gltf_and_glb_share_mesh_and_materials() -> Result<()> {
         .replace(r#"{"index":0}"#, r#"{"index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,"rotation":1.57079632679,"offset":[0.25,0.5],"scale":[2,3]}}}"#);
     let rotated = import(transformed.as_bytes(), None)?;
     let uvs = rotated.geometries[0].uvs().context("transformed UVs")?;
-    for (actual, expected) in uvs.iter().zip([[0.25, 0.5], [0.25, 2.5], [-2.75, 0.5]]) {
+    for (actual, expected) in uvs.iter().zip([[0.25, 0.5], [0.25, -1.5], [3.25, 0.5]]) {
         assert!(Vec2::from_array(*actual).abs_diff_eq(Vec2::from_array(expected), 1e-6));
     }
     // The first texture in the text is the normal map. Another set or another

@@ -508,18 +508,26 @@ impl Asset<'_> {
         renderer: &mut crate::lighting::gpu::LitRenderer,
         queue: &w::Queue,
     ) -> Result<bool, TextureError> {
-        let Some(image) = &self.images[Slot::Environment as usize] else {
-            return Ok(false);
-        };
-        let texture = image.upload(&renderer.device, queue)?;
-        install_environment(
-            renderer,
-            queue,
-            &texture,
-            self.diffuse.as_ref().ok_or(TextureError::InvalidSize)?,
-        );
-        Ok(true)
+        let image = self.images[Slot::Environment as usize].as_ref();
+        upload_environment(renderer, queue, image, self.diffuse.as_ref())
     }
+}
+
+/// `false` without an image: the asset has no environment.
+#[cfg(feature = "ibl")]
+pub fn upload_environment(
+    renderer: &mut crate::lighting::gpu::LitRenderer,
+    queue: &w::Queue,
+    image: Option<&Image<'_>>,
+    diffuse: Option<&[[f32; 4]; 9]>,
+) -> Result<bool, TextureError> {
+    let Some(image) = image else {
+        return Ok(false);
+    };
+    let texture = image.upload(&renderer.device, queue)?;
+    let diffuse = diffuse.ok_or(TextureError::InvalidSize)?;
+    install_environment(renderer, queue, &texture, diffuse);
+    Ok(true)
 }
 
 #[cfg(feature = "ibl")]
@@ -808,7 +816,58 @@ pub fn slot_layout_entries_for<I>(
 }
 
 #[cfg(feature = "asset-cache")]
+impl super::cache::SharedImage {
+    /// All levels, borrowed for an upload. Fails while some are still on disk.
+    pub fn image(&self) -> Result<Image<'_>, TextureError> {
+        let mut levels = Vec::with_capacity(self.levels.len());
+        for mip in 0..self.levels.len() {
+            levels.push(self.level(mip).ok_or(TextureError::InvalidSize)?);
+        }
+        Ok(Image {
+            header: self.header,
+            levels,
+        })
+    }
+}
+
+#[cfg(feature = "asset-cache")]
 impl super::cache::CachedAsset {
+    /// Upload every material array at once, like [`Asset::upload_materials`]. The asset owns
+    /// its bytes, so it can do this again on another device. To spread uploads over frames
+    /// within a budget, use [`super::residency::ResidencyManager`].
+    #[cfg(feature = "pbr")]
+    pub fn upload_materials(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+    ) -> Result<crate::texture::MaterialTable, TextureError> {
+        let sampler = SamplerConfig::default().create(device);
+        self.material_table(
+            |index| {
+                let Some(image) = &self.images[index] else {
+                    return Ok(None);
+                };
+                image
+                    .image()?
+                    .upload_with_sampler(device, queue, 0, sampler.clone())
+                    .map(Some)
+            },
+            || scalar_binding_with_sampler(device, sampler.clone()),
+        )
+    }
+
+    /// Install the environment of the asset. `false`: it has none.
+    #[cfg(feature = "ibl")]
+    pub fn upload_environment(
+        &self,
+        renderer: &mut crate::lighting::gpu::LitRenderer,
+        queue: &w::Queue,
+    ) -> Result<bool, TextureError> {
+        let image = self.images[Slot::Environment as usize].as_ref();
+        let image = image.map(|image| image.image()).transpose()?;
+        upload_environment(renderer, queue, image.as_ref(), self.diffuse.as_ref())
+    }
+
     /// Feature-aware zero-allocation iterator yielding `(binding, TextureLayout)` for every
     /// occupied resolution bucket of `slot` on a [`super::cache::CachedAsset`].
     pub fn slot_layout_entries(&self, slot: Slot) -> Result<SlotLayoutEntries, TextureError> {

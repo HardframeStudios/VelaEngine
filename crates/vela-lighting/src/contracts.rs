@@ -402,7 +402,7 @@ pub fn prepass_contract() -> ShaderContract {
 #[cfg(feature = "baked-light")]
 pub fn baked_contract(contract: ShaderContract, stages: StageMask) -> ShaderContract {
     contract
-        .storage_ro(3, 1, "baked_instances", stages, Some(64))
+        .storage_ro(3, 1, "baked_instances", stages, Some(80))
         .with_binding(vela_shader::BindingSpec {
             group: 3,
             binding: 2,

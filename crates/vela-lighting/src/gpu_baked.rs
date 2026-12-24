@@ -15,6 +15,7 @@ pub struct BakedInstance {
     pub weights: [f32; 4],
     pub layers: [u32; 4],
     pub vertices: [u32; 4],
+    pub density: [f32; 4],
 }
 
 pub struct BakedLight {
@@ -64,7 +65,8 @@ impl BakedLight {
                     NO_LIGHT
                 }
             }),
-            vertices: [0, 1 + sets, sets, u32::from(maps.is_some())],
+            vertices: [0, 1 + sets, sets, maps.map_or(0, |n| n + 1)],
+            density: [20., 0., 0., 0.],
         };
         let vertices: Vec<u32> = (0..words as u32)
             .map(|i| i.wrapping_mul(0x9E37_79B1) >> 3)

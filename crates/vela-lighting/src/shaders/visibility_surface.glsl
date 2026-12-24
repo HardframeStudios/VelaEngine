@@ -49,8 +49,17 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     uint code = texelFetch(baked_tex, px, 0).x;
 #endif
 #ifdef VELA_BAKED_RESOLVE
-    if (row < uint(baked_instances.length()) && baked_instances[row].vertices.w != 0u) {
-        baked = vec4(baked_from_maps(baked_instances[row], unpackUnorm2x16(code), vec2(0.0), vec2(0.0)), 1.0);
+    if (row < uint(baked_instances.length())) {
+        uint maps = baked_instances[row].vertices.w;
+        if (maps == 1u) { baked = vec4(unpack_rgb9e5(code), 1.0); }
+        if (maps > 1u) {
+            // Integer targets have no derivatives across edges: the level comes from the
+            // texels per metre of the instance and the size of the pixel at its distance.
+            float depth = max(dot(frame.view_z_row, vec4(world_p, 1.0)), 0.001);
+            float metres = 2.0 * frame.shadow_tuning.z * frame.viewport.z * depth;
+            float level = log2(max(baked_instances[row].density.x * metres, 1.0));
+            baked = vec4(baked_from_maps(row, maps - 1u, unpackUnorm2x16(code), level), 1.0);
+        }
     }
 #else
     if (code != NO_LIGHT) { baked = vec4(unpack_rgb9e5(code), 1.0); }

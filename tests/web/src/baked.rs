@@ -105,11 +105,17 @@ pub async fn baked(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
     let vertices: Vec<u32> = (0..4096)
         .flat_map(|_| [0x8000_8000, pack(first), pack(second)])
         .collect();
-    let row = |layers, sets, weights| BakedInstance {
+    let row = |layers: [u32; 4], sets, weights| BakedInstance {
         rect: [0., 0., 0.5, 1.],
         weights,
         layers,
-        vertices: [0, 3, sets, 1],
+        vertices: [
+            0,
+            3,
+            sets,
+            1 + layers.iter().filter(|l| **l != NO_LIGHT).count() as u32,
+        ],
+        density: [1., 0., 0., 0.],
     };
     let by_map = [0, 1, NO_LIGHT, NO_LIGHT];
     let none = [NO_LIGHT; 4];

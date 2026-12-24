@@ -57,6 +57,8 @@ same bytes as before.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.
+- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node and one
+  frame in headless Chrome.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vela web check</title>
+<script type="module">
+// A panic reaches the page only as "unreachable"; its text is in the console.
+let logged = '';
+const consoleError = console.error;
+console.error = (...args) => { logged ||= args.join(' '); consoleError(...args); };
+let sent = false;
+const report = (ok, text) => {
+  if (sent) return;
+  sent = true;
+  fetch('/verdict', { method: 'POST', body: `${ok ? 'ok' : 'FAILED'}: ${text}` });
+};
+const failed = (error) => report(false, logged || String(error));
+addEventListener('error', (e) => failed(e.message));
+addEventListener('unhandledrejection', (e) => failed(e.reason));
+try {
+  const page = await import('./page.js');
+  await page.default();
+  report(true, await page.check());
+} catch (error) {
+  failed(error);
+}
+</script>

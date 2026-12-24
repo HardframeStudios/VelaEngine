@@ -48,6 +48,7 @@ impl Default for LodInstantiateOptions<'_> {
 #[derive(Clone, Debug)]
 pub struct LodInstantiation {
     /// 1:1 with `asset.nodes`: `Some(obj)` for surviving nodes, `None` for folded LOD carriers.
+    /// A carrier with other nodes left below it stays as an empty node.
     pub objects: Vec<Option<Object>>,
     /// 1:1 with `asset.nodes`: every handle is live; folded carrier slots redirect to their base [`Object`].
     pub resolved: Vec<Object>,
@@ -472,33 +473,51 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                 attached_levels += 1;
             }
         }
-        // Children of a folded mesh move to the base, so no dead handles remain.
+        // Children of a folded mesh move to the base. Those of a hidden one stay: it
+        // may be turned or scaled, and they would change with it.
+        let mut parents: Vec<Option<usize>> = (self.nodes.iter())
+            .map(|(n, _)| (n.parent as usize).checked_sub(1))
+            .collect();
         let mut base_of = vec![None; self.nodes.len()];
-        for fold in plan.folds.iter().chain(&plan.hidden) {
+        for fold in &plan.folds {
             base_of[fold.node] = Some(fold.base);
         }
-        let mut keep = vec![false; self.nodes.len()];
-        for (child, (n, _)) in self.nodes.iter().enumerate() {
-            if base_of[child].is_none()
-                && let Some(parent) = n.parent.checked_sub(1)
-                && let Some(base) = base_of[parent as usize]
-                && scene
-                    .set_parent(resolved[child], Some(resolved[base]))
-                    .is_err()
+        let mut goes = vec![false; self.nodes.len()];
+        for fold in plan.folds.iter().chain(&plan.hidden) {
+            goes[fold.node] = true;
+        }
+        for (child, parent) in parents.iter_mut().enumerate() {
+            if !goes[child]
+                && let Some(base) = parent.and_then(|p| base_of[p])
+                // Fails if the base itself is below the level.
+                && scene.set_parent(resolved[child], Some(resolved[base])).is_ok()
             {
-                // The base itself is below the level: leave that node, without its mesh.
-                keep[parent as usize] = true;
+                *parent = Some(base);
             }
         }
-        let live = resolved.clone();
+        // Removal takes the whole subtree, so whatever has something left below it
+        // stays, without its mesh.
+        let mut stays: Vec<bool> = goes.iter().map(|goes| !goes).collect();
+        let mut seen = vec![false; self.nodes.len()];
+        for node in 0..self.nodes.len() {
+            let mut above = stays[node].then_some(node);
+            while let Some(node) = above.filter(|&node| !seen[node]) {
+                (seen[node], stays[node]) = (true, true);
+                above = parents[node];
+            }
+        }
         for fold in plan.folds.iter().chain(&plan.hidden) {
-            if keep[fold.node] {
-                scene.take::<Mesh>(live[fold.node]);
-            } else {
-                let _ = scene.remove(live[fold.node]);
+            let object = resolved[fold.node];
+            if stays[fold.node] {
+                scene.take::<Mesh>(object);
+            } else if scene.contains(object) {
+                scene.remove(object)?;
             }
             objects[fold.node] = None;
-            resolved[fold.node] = live[fold.base];
+        }
+        // A base is never a level itself, so its handle is final.
+        for fold in plan.folds.iter().chain(&plan.hidden) {
+            resolved[fold.node] = resolved[fold.base];
         }
         Ok(LodInstantiation {
             objects,

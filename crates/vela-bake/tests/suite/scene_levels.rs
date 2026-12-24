@@ -1,11 +1,11 @@
 //! Which meshes become levels of detail, by the names of their nodes.
-use crate::{skipped_data::TRIANGLE, skipped_data::kinds, vertices::Doc};
+use crate::{skipped_data::TRIANGLE, skipped_data::kinds, vertices::Doc, vertices::Random};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 use vela::{
-    asset::{Asset, LodInstantiateOptions, LodInstantiation, LodTierThreshold},
+    asset::{Asset, LodInstantiateOptions, LodInstantiation, LodTierThreshold, Node},
     geometry::Mesh,
-    glam::Vec3,
+    glam::{Affine3A, Vec3},
     scene::{Object, Scene},
 };
 use vela_bake::{Bake, WarningKind, gltf::import};
@@ -517,6 +517,177 @@ fn ranks_past_the_number_range_are_ordinary_names() -> Result<()> {
         ensure!(result.attached_levels == levels, "{rank}: {all:?}");
         ensure!(all.len() == 2 - levels && bake.warnings.is_empty());
     }
+    Ok(())
+}
+
+/// Whatever the tree looks like, only meshes that the plan names leave the scene.
+#[test]
+fn no_mesh_vanishes_without_a_word() -> Result<()> {
+    const NAMES: [&str; 14] = [
+        "A", "A_LOD0", "A_LOD1", "A_LOD1", "A_LOD2", "B", "B_LOD1", "B_LOD2", "C_LOD0", "C_LOD1",
+        "LOD2/C", "Kid", "Kid", "",
+    ];
+    const MESHES: usize = 40;
+    let mut random = Random(77);
+    let template = bake(
+        &[Item("T", &[0; MESHES], ""), Item("U", &[0, 1, 2], "")],
+        "0,1",
+    )?;
+    let part = template
+        .nodes
+        .iter()
+        .find(|(n, _)| n.geometry != 0)
+        .context("part")?
+        .0;
+    let mut kept_empty = 0;
+    for case in 0..400 {
+        let mut nodes: Vec<(Node, String)> = Vec::with_capacity(MESHES);
+        let mut meshes = 0;
+        for _ in 0..2 + random.below(11) {
+            let head = nodes.len() as u32;
+            // Deep trees as often as wide ones.
+            let parent = match random.below(4) {
+                0 => 0,
+                1 => random.below(nodes.len() + 1) as u32,
+                _ => head,
+            };
+            let mut add = |parent, name: &str, scale: f32, material| {
+                meshes += u32::from(material != 0);
+                let node = Node {
+                    parent,
+                    translation: [head as f32, 0.7, -0.3],
+                    scale: [scale; 3],
+                    geometry: if material == 0 { 0 } else { meshes },
+                    material,
+                    ..part
+                };
+                nodes.push((node, name.into()));
+            };
+            let scale = random.pick(&[1., 1., 1., 1.7]);
+            let materials = 1 + random.below(2) as u32;
+            match random.below(5) {
+                0 => add(parent, random.pick(&NAMES), scale, 0),
+                1 => {
+                    add(parent, random.pick(&NAMES), scale, 0);
+                    for _ in 0..1 + random.below(3) {
+                        add(head + 1, "", 1., 1 + random.below(3) as u32);
+                    }
+                }
+                _ => add(parent, random.pick(&NAMES), scale, materials),
+            }
+        }
+        if meshes == 0 {
+            continue;
+        }
+        let mut bake = bake_like(&template);
+        bake.nodes = nodes;
+        let bytes = bake.encode()?;
+        let asset = Asset::read(&bytes)?;
+        let mut plain = Scene::new();
+        let originals = asset.instantiate(&mut plain)?;
+        plain.update_world();
+        let (_, result, scene) = drawn(&bake).with_context(|| format!("case {case}"))?;
+        let names: Vec<_> = (bake.nodes.iter())
+            .map(|(n, name)| (n.parent, name.clone()))
+            .collect();
+        let context = || format!("case {case}: {names:?} {:?}", result.plan);
+        let gone: HashSet<usize> = (result.plan.folds.iter())
+            .chain(&result.plan.hidden)
+            .map(|f| f.node)
+            .collect();
+        let linear = |scene: &Scene, id: Object| -> Result<Affine3A> {
+            let mut m = scene.world_matrix(id).context("world")?;
+            m.translation = Vec3::ZERO.into();
+            Ok(m)
+        };
+        let mut drawn_meshes = 0;
+        for (i, (n, _)) in bake.nodes.iter().enumerate() {
+            if gone.contains(&i) {
+                ensure!(result.objects[i].is_none(), "{}", context());
+                continue;
+            }
+            let id = result.objects[i].with_context(context)?;
+            ensure!(id == result.resolved[i]);
+            if n.geometry == 0 {
+                continue;
+            }
+            drawn_meshes += 1;
+            let mesh = scene.get::<Mesh>(id).with_context(context)?;
+            ensure!(
+                number(mesh.geometry()) == n.geometry as usize,
+                "{}",
+                context()
+            );
+            // It may have moved along with a level, but not turned or grown.
+            ensure!(
+                linear(&scene, id)?.abs_diff_eq(linear(&plain, originals[i])?, 1e-3),
+                "{}: node {i} changed size",
+                context()
+            );
+        }
+        ensure!(
+            scene.iter::<Mesh>().count() == drawn_meshes,
+            "{}",
+            context()
+        );
+        for fold in &result.plan.folds {
+            let mesh = scene
+                .get::<Mesh>(result.resolved[fold.node])
+                .with_context(context)?;
+            let level = bake.nodes[fold.node].0.geometry as usize;
+            ensure!(
+                mesh.lods().any(|(_, g)| number(g) == level),
+                "{}",
+                context()
+            );
+        }
+        kept_empty += usize::from(scene.len() > bake.nodes.len() - gone.len());
+        bake.report_levels();
+        let recolored = result
+            .plan
+            .folds
+            .iter()
+            .filter(|f| !f.same_material)
+            .count();
+        ensure!(
+            bake.warnings.len() == result.plan.hidden.len() + result.plan.stray.len() + recolored,
+            "{}",
+            context()
+        );
+    }
+    ensure!(
+        kept_empty > 10,
+        "only {kept_empty} trees kept an empty level"
+    );
+    Ok(())
+}
+
+/// Everything but the nodes and the warnings.
+fn bake_like(template: &Bake) -> Bake {
+    Bake {
+        profile: template.profile,
+        materials: template.materials.clone(),
+        material_names: template.material_names.clone(),
+        geometries: template.geometries.clone(),
+        ..Bake::default()
+    }
+}
+
+/// A base two levels below its own chain: removing the upper level took it along.
+#[test]
+fn a_chain_of_levels_keeps_the_base_at_its_end() -> Result<()> {
+    let bake = bake(
+        &[
+            Item("A", &[0], ""),
+            Item("A_LOD1", &[0], r#""children":[2]"#),
+            Item("B_LOD1", &[0], r#""children":[3]"#),
+            Item("B", &[0, 1], ""),
+        ],
+        "0,1",
+    )?;
+    let (all, result, _) = drawn(&bake)?;
+    ensure!(all == [vec![1, 2], vec![4, 3], vec![5]], "{all:?}");
+    ensure!(result.plan.folds.len() == 2);
     Ok(())
 }
 

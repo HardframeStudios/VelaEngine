@@ -324,14 +324,23 @@ pub fn primitive(
             set += 1;
         }
         ensure!(!sets.is_empty(), "missing JOINTS_0");
-        let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
-        let mut influence = |v: usize| {
-            let mut joints = [0u16; 4];
-            let mut weights = [0.0f32; 4];
-            if let [(j, w)] = &sets[..] {
-                (joints, weights) = (j[v], w[v]);
-            } else {
-                // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
+        // Elements between those of this primitive may belong to another skin, so
+        // a bad one is an error only if a triangle draws it.
+        let mut original = Vec::with_capacity(count);
+        let mut bad = false;
+        let mut push = |raw: Influence| {
+            let normalized = raw.normalized(joint_count);
+            bad |= normalized.is_err();
+            original.push(normalized.unwrap_or(raw));
+        };
+        if let [(joints, weights)] = &sets[..] {
+            for (&joints, &weights) in joints.iter().zip(weights.iter()) {
+                push(Influence { joints, weights });
+            }
+        } else {
+            // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
+            let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
+            for v in 0..count {
                 merged.clear();
                 for (joints, weights) in &sets {
                     for (&joint, &weight) in joints[v].iter().zip(&weights[v]) {
@@ -346,22 +355,21 @@ pub fn primitive(
                     }
                 }
                 merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut joints = [0u16; 4];
+                let mut weights = [0.0f32; 4];
                 for (slot, &(j, w)) in merged.iter().take(4).enumerate() {
                     joints[slot] = j;
                     weights[slot] = w;
                 }
+                push(Influence { joints, weights });
             }
-            Influence { joints, weights }.normalized(joint_count)
-        };
-        // Elements between those of this primitive may belong to another skin.
-        // Look only at the drawn ones, each once however many corners share it.
-        let mut known = vec![None; count];
-        for i in 0..vertices.len() {
-            let v = source(i);
-            influences.push(match known[v] {
-                Some(done) => done,
-                None => *known[v].insert(influence(v)?),
-            });
+        }
+        influences.extend((0..vertices.len()).map(|i| original[source(i)]));
+        if bad {
+            // Normalizing again changes no verdict: a bad element was kept raw.
+            for influence in &influences {
+                influence.normalized(joint_count)?;
+            }
         }
     }
     let target_count = p.morph_targets().len();

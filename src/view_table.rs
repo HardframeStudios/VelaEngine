@@ -316,16 +316,15 @@ impl InstanceTable {
         };
         let graph = &scene.graph;
         let old_graph_epoch = self.graph_epoch;
-        let same_rows = !self.force_rebuild
-            && self.scene_id == scene.id.get()
-            && self.len() == meshes.ids.len();
+        let same_scene = !self.force_rebuild && self.scene_id == scene.id.get();
         let moved = graph.moved_since(self.graph_epoch);
-        let edited = meshes.changed_since(self.mesh_epoch);
+        let edited = meshes.rows_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
             // A camera/light-only graph update changes no instance rows.
             // Preserve the last delta for GPU readers still one version behind.
             (Some(slots), Some(([], [])))
-                if same_rows
+                if same_scene
+                    && self.len() == meshes.ids.len()
                     && slots.iter().copied().flatten().all(|&slot| {
                         meshes
                             .sparse
@@ -338,7 +337,8 @@ impl InstanceTable {
                 self.moved_static_caster = false;
                 0
             }
-            (Some(slots), Some(edited_runs)) if same_rows => {
+            (Some(slots), Some(edited_runs)) if same_scene => {
+                self.fit_rows(meshes.ids.len());
                 self.dirty.clear();
                 self.version = self.version.wrapping_add(1);
                 self.prev_graph_epoch = old_graph_epoch;
@@ -516,6 +516,15 @@ impl InstanceTable {
             self.kinds.ensure_blank();
         }
         self.seen_words.resize(rows.div_ceil(64), 0);
+    }
+    /// Change the row count and keep the kinds counted. New rows are blank until written.
+    pub fn fit_rows(&mut self, rows: usize) {
+        for row in rows..self.len() {
+            self.kinds.release(self.kind[row]);
+        }
+        if rows != self.len() {
+            self.resize(rows);
+        }
     }
     /// Rewrite one row from the scene streams. False when the row or its node does not exist.
     pub fn write_row(

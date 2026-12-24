@@ -12,6 +12,8 @@ pub mod gltf;
 #[cfg(feature = "scene")]
 pub mod gltf_scene;
 #[cfg(feature = "png")]
+pub mod map_filter;
+#[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
@@ -274,15 +276,23 @@ impl Bake {
             slot != Slot::Environment,
             "use environment() for HDR cubemaps"
         );
-        let mut image = image::open(path)?.into_rgba8();
-        let max_dim = opts.effective_max_size(slot);
-        if let Some(scaled) = maps::clamp_extent(&image, max_dim) {
-            image = scaled;
-        }
+        let image = image::open(path)?.into_rgba8();
+        // The map goes to every material, so their alpha modes decide together.
+        let alpha = self
+            .materials
+            .iter()
+            .map(maps::surface_alpha)
+            .fold(vela_texture::AlphaMode::Opaque, maps::shared_alpha);
+        let layer = maps::cap_layer(
+            &image,
+            opts.effective_max_size(slot),
+            maps::map_kind(slot, alpha, false),
+        )
+        .unwrap_or_else(|| image.into());
         let idx = slot as usize;
-        self.textures[idx] = Some(maps::compress_layers_with_options(
+        self.textures[idx] = Some(maps::compress_sources(
             slot,
-            &[image],
+            &[layer.source(alpha)],
             &maps::CompressOptions {
                 profile: self.profile,
                 effort: opts.effort.to_compressor(),

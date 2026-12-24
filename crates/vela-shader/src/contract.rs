@@ -271,6 +271,30 @@ pub struct EntryPointSpec {
     pub invariant_position: bool,
 }
 
+/// How many resources one shader stage of a pipeline binds. A device limits each of them,
+/// and WebGPU counts every binding of the layout, whether the shader reads it or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StageResources {
+    pub sampled_textures: u32,
+    pub samplers: u32,
+    pub storage_buffers: u32,
+    pub storage_textures: u32,
+    pub uniform_buffers: u32,
+}
+
+impl StageResources {
+    /// Enough of each resource for both `self` and `other`, when they are different pipelines.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            sampled_textures: self.sampled_textures.max(other.sampled_textures),
+            samplers: self.samplers.max(other.samplers),
+            storage_buffers: self.storage_buffers.max(other.storage_buffers),
+            storage_textures: self.storage_textures.max(other.storage_textures),
+            uniform_buffers: self.uniform_buffers.max(other.uniform_buffers),
+        }
+    }
+}
+
 /// Unified contract between CPU (`wgpu`) and GPU shaders authored in GLSL or TSL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderContract {
@@ -295,6 +319,45 @@ impl ShaderContract {
     pub fn with_binding(mut self, spec: BindingSpec) -> Self {
         self.bindings.push(spec);
         self
+    }
+
+    /// One pass of a shader that serves several: its entry points and the bindings its
+    /// pipeline layout holds.
+    pub fn pass(
+        mut self,
+        name: impl Into<Cow<'static, str>>,
+        entries: impl Fn(&str) -> bool,
+        binds: impl Fn(&BindingSpec) -> bool,
+    ) -> Self {
+        self.name = name.into();
+        self.entry_points.retain(|entry| entries(&entry.name));
+        self.bindings.retain(binds);
+        self
+    }
+
+    /// Resources visible to `stage` when one pipeline layout holds every binding.
+    pub fn stage_resources(&self, stage: StageMask) -> StageResources {
+        let mut count = StageResources::default();
+        for spec in &self.bindings {
+            if spec.visibility.contains(stage) {
+                *match spec.kind {
+                    BindingKind::Uniform { .. } => &mut count.uniform_buffers,
+                    BindingKind::Storage { .. } => &mut count.storage_buffers,
+                    BindingKind::Texture { .. } => &mut count.sampled_textures,
+                    BindingKind::StorageTexture { .. } => &mut count.storage_textures,
+                    BindingKind::Sampler(_) => &mut count.samplers,
+                } += 1;
+            }
+        }
+        count
+    }
+
+    /// The most of each resource that any one stage binds.
+    pub fn resources(&self) -> StageResources {
+        [StageMask::VERTEX, StageMask::FRAGMENT, StageMask::COMPUTE]
+            .into_iter()
+            .map(|stage| self.stage_resources(stage))
+            .fold(StageResources::default(), StageResources::max)
     }
 
     pub fn uniform(

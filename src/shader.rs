@@ -19,9 +19,9 @@ pub use crate::shader_contracts::{cloud_compute_contract, cloud_render_contract}
 pub use vela_shader::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, MaterialContext,
     NodeMaterial, OverrideSpec, ReflectedBlock, ReflectedMember, SampleKind, SamplerKind,
-    ScalarKind, ShaderContract, ShaderError, Stage, StageMask, StorageFormat, StorageTextureAccess,
-    TextureDim, VertexAttrSpec, VertexContext, VertexStep, VertexStreamSpec, contract, error, ggx,
-    material, reflect, tsl, tsl_ctrl, tsl_ops, tsl_wgsl,
+    ScalarKind, ShaderContract, ShaderError, Stage, StageMask, StageResources, StorageFormat,
+    StorageTextureAccess, TextureDim, VertexAttrSpec, VertexContext, VertexStep, VertexStreamSpec,
+    contract, error, ggx, material, reflect, tsl, tsl_ctrl, tsl_ops, tsl_wgsl,
 };
 #[cfg(feature = "glsl")]
 pub use vela_shader::{

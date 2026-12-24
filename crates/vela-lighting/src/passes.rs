@@ -1,0 +1,89 @@
+//! One contract per pipeline layout, and what a device must offer to all of them.
+
+use crate::contracts::{all_lighting_contracts, forward_lit_contract};
+use vela_shader::{ShaderContract, StageMask, StageResources};
+
+/// The forward pass of [`forward_lit_contract`]: whole instances and virtual clusters.
+pub fn lit_pass_contract() -> ShaderContract {
+    forward_lit_contract().pass(
+        "lit",
+        |entry| matches!(entry, "vertex" | "vertex_virtual" | "fragment"),
+        |b| b.group < 2 || b.visibility == StageMask::VERTEX,
+    )
+}
+
+/// The visibility resolve of [`forward_lit_contract`]. Of group 1 it binds the instances only.
+pub fn vis_resolve_contract() -> ShaderContract {
+    forward_lit_contract().pass(
+        "vis_resolve",
+        |entry| matches!(entry, "vis_resolve_vs" | "vis_resolve_fs"),
+        |b| match b.group {
+            1 => b.name == "instances",
+            2 => matches!(b.name.as_ref(), "vis_tex" | "vis_depth_tex" | "surface_tex"),
+            _ => true,
+        },
+    )
+}
+
+/// The transparent pass of [`forward_lit_contract`] that reflects the screen.
+#[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+pub fn blend_ssr_contract() -> ShaderContract {
+    forward_lit_contract().pass(
+        "blend_ssr",
+        |entry| matches!(entry, "vertex" | "blend_fs"),
+        |b| {
+            b.group < 2
+                || matches!(
+                    b.name.as_ref(),
+                    "vis_tex" | "vis_depth_tex" | "hdr_snapshot"
+                )
+        },
+    )
+}
+
+/// A culling shader in the two layouts it is used with: the `prepare_*` entries write
+/// `dispatch_args`, which no other entry may bind (see [`crate::gpu_cull::prepare`]).
+pub fn cull_contracts(contract: ShaderContract) -> [ShaderContract; 2] {
+    let prepares = |entry: &str| entry.starts_with("prepare_");
+    let name = contract.name.clone();
+    [
+        contract.clone().pass(
+            name.clone(),
+            |entry| !prepares(entry),
+            |b| b.name != "dispatch_args",
+        ),
+        contract.pass(format!("{name}_prepare"), prepares, |b| {
+            matches!(b.name.as_ref(), "params" | "ctrl" | "dispatch_args")
+        }),
+    ]
+}
+
+/// One contract per pipeline layout of this feature set: [`all_lighting_contracts`] with
+/// the shaders that serve several split into their passes.
+pub fn all_pass_contracts() -> Vec<ShaderContract> {
+    let whole = all_lighting_contracts();
+    let mut passes = Vec::with_capacity(whole.len() + 8);
+    for contract in whole {
+        match contract.name.as_ref() {
+            "forward_lit" => passes.extend([
+                lit_pass_contract(),
+                vis_resolve_contract(),
+                #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+                blend_ssr_contract(),
+            ]),
+            "cluster_cull" | "dag_cull" | "instance_cull" => {
+                passes.extend(cull_contracts(contract));
+            }
+            _ => passes.push(contract),
+        }
+    }
+    passes
+}
+
+/// What a device must offer to one shader stage for every pass of this feature set.
+pub fn required_resources() -> StageResources {
+    all_pass_contracts()
+        .iter()
+        .map(ShaderContract::resources)
+        .fold(Default::default(), StageResources::max)
+}

@@ -1,6 +1,6 @@
-//! Stage 2 — Zero-blit dual-array page-pinned static/movable directional shadow cache.
+//! Stage 2 — Zero-blit page-pinned static/movable directional shadow cache.
 //!
-//! Static casters render into persistent `static_shadow_array` layers only when
+//! Static casters render into persistent layers of their own only when
 //! the sun rotates, a static caster changes, `caster_back_distance` changes, the
 //! target texture generation changes, or the camera slice leaves its padded ortho bounds.
 //! Static layers are marked valid only *after* `encode_shadows` renders them via
@@ -80,11 +80,11 @@ impl Default for CascadeCacheEntry {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShadowCachePlan {
     pub caching_active: bool,
-    /// Bit `i` is 1 when cascade `i` must re-render static casters into `static_shadow_array[i]`.
+    /// Bit `i` is 1 when cascade `i` must re-render static casters into its cached layer.
     pub rebuild_static_mask: u8,
     /// Bit `i` is 1 when cascade `i` was a cache hit this frame (for debug visualization & telemetry).
     pub hit_mask: u8,
-    /// Bit `i` is 1 when `active_shadow_array[i]` already matches `static_shadow_array[i]` cleanly.
+    /// Bit `i` is 1 when the layer of cascade `i` drawn every frame matches its cached one cleanly.
     pub composite_clean_mask: u8,
     pub frame_hits: u32,
     pub frame_misses: u32,

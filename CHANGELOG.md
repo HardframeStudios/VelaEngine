@@ -11,6 +11,17 @@ same bytes as before.
 
 ### Changed
 
+- `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
+  features need (`gpu::required_resources`), even when the adapter offers fewer. The
+  device request then fails and names the limit; before, a pipeline failed later. On a
+  device with the 16 sampled textures WebGPU guarantees this refuses
+  `texture-buckets-4`, and `ssr` with `hdr-transparency`, `local-shadows` and
+  `spot-cookies` together. `texture-buckets` with `ibl` now fits.
+- The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
+  `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
+  of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.
+  In `lit_group0.glsl` bindings 9 and 17 are gone and binding 16 is `shadow_blockers`:
+  build your own shaders of group 0 again.
 - In a browser `LightingPipeline::new` no longer compiles every pipeline before the
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,

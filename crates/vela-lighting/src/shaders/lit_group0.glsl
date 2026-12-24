@@ -59,6 +59,8 @@ struct GpuLocalLight {
 };
 
 #ifdef STAGE_FRAGMENT
+// One array of shadow maps: a layer per cascade for casters that move (or for
+// all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
@@ -83,9 +85,8 @@ layout(std430, set = 0, binding = 7) readonly buffer CellHeadersBuf {
 layout(std430, set = 0, binding = 8) readonly buffer CellIndicesBuf {
     uint cell_indices[];
 };
-layout(set = 0, binding = 9) uniform texture2DArray static_shadow_array;
-layout(set = 0, binding = 16) uniform texture2DArray active_blockers;
-layout(set = 0, binding = 17) uniform texture2DArray static_blockers;
+// `shadow_array` again, for fetching depth itself instead of comparing it.
+layout(set = 0, binding = 16) uniform texture2DArray shadow_blockers;
 layout(std430, set = 0, binding = 11) readonly buffer LfvInstancesBuf {
     GpuFogVolume lfv_instances[];
 };

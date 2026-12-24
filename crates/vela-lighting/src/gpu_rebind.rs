@@ -79,17 +79,11 @@ impl LitRenderer {
             &self.fallback.dummy_indices,
         );
 
-        #[cfg(feature = "shadow-cache")]
-        let static_arr = &self.shadow_targets.static_array_view;
-        #[cfg(not(feature = "shadow-cache"))]
-        let static_arr = &self.shadow_targets.active_array_view;
-
         self.lit_bg = build_lit_bg(LitBindInputs {
             device: &self.device,
             layout: &self.lit_bgl,
             uniform: &self.lit_uniform,
-            shadow_array: &self.shadow_targets.active_array_view,
-            static_shadow_array: static_arr,
+            shadow_array: &self.shadow_targets.array_view,
             shadow_sampler: &self.shadow_sampler,
             gtao_view: gtao_v,
             contact_view: contact_v,

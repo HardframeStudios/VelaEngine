@@ -12,6 +12,12 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 | `surface_view` (`advanced-lighting`) | `Rgba32Uint` | `utexture2D` (no `surface_texture`): `.x`=[ao,r,m], `.y/.z/.w`=half2x16 base+emissive |
 | `hdr_texture`, `hdr_view`, `hdr_generation` | `Rgba16Float` | Linear HDR (`RENDER_ATTACHMENT\|TEXTURE_BINDING\|COPY_SRC`); rebuild bind groups on `hdr_generation` |
 
+## Shadow maps and binding limits
+
+- `pipe.renderer.shadow_targets`: one `Depth32Float` array. Layer `cascade` is drawn every frame, layer `STATIC_SHADOW_LAYER + cascade` (`4..8`, `shadow-cache`) is the static cache. `array_view` binds both; in GLSL `shadow_array` compares, `shadow_blockers` (the same view, unfilterable float) fetches depth.
+- A device limits bindings per shader stage and counts the whole pipeline layout, read or not. `gpu::required_resources()` is the most any pass of the enabled features binds; `gpu::device_limits(&offered)` asks for at least that, so a weak device is refused by name in `request_device`.
+- Your own pass: `contract.resources()` against `device.limits()`. Reusing group 0 costs 7 sampled textures, `ibl` +1, `local-shadows` +1, `spot-cookies` +1.
+
 ## Custom HDR Pass in `render_captured_with_effects`
 
 ```rust

@@ -10,7 +10,7 @@
 
 - One UV stream per primitive. The first map in the order base, emissive, metallic-roughness, normal, occlusion decides set and transform (`MaterialMaps`; emissive with a black factor comes last). Maps with another set or transform are left out with a `Material` warning: roughness/metallic take the mean of the map, emissive becomes 0, normal scale and occlusion strength 1. Remap them before export to keep them, `--strict` to refuse the file.
 
-Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
+Features: `asset`, `asset-scene` (V4), `asset-light` (V6, baked light), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 
 ## Invariants & glTF Fidelity Checklist
 
@@ -35,7 +35,7 @@ vela-bake clip.wav clip.vaud --audio-codec i16 --audio-channels auto --audio-rat
 ```
 
 ```rust
-// AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>, #[cfg(asset-scene)] components: Vec<Component>, images, diffuse }
+// AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>, #[cfg(asset-scene)] components: Vec<Component>, images, #[cfg(asset-light)] light: AssetLight, diffuse }
 // vela::asset::components: `Component::kind` is a `ComponentKind` newtype (use `c.kind_code()`, `c.flags()`, `c.is_active()`, `c.cast_shadow()` — `c.kind == CAMERA` is a compile error!). SUN=1..VIEW_COLOR=7, FLAG_CAST_SHADOW/ACTIVE/NO_SHADOW, `asset.active_camera_node()`.
 // ColorManagement { view_transform: ViewTransform, look: ViewLook, exposure: f32, gamma: f32 }
 use vela::{asset::Asset, prelude::*};
@@ -50,6 +50,35 @@ if !asset.materials.is_empty() {
 asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
 if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post
 ```
+
+## Baked Light (`asset-light`, V6; baker feature `baked-light`)
+
+`asset.light: vela::asset::light::AssetLight { layers, groups, surfaces, streams }`. References are one-based, zero = absent. The asset carries the data to the loader; drawing it is not part of `asset-light`.
+
+- **Layer** = linear light a white matte surface sends out, `≥ 0`, no `π`. Result: `Σ weight · layer` over at most `MAX_ACTIVE_LAYERS` = 4 places of a `LightGroup`, from at most `MAX_LAYERS` = 256 layers. Bake switchable light as the difference to the rest, never as a second full set.
+- `LightContent::{SUN, SKY, LOCAL}` says what a layer replaces. `group.replaced(&layers)?` → live diffuse light to leave out; it counts layers of weight 0, and fails if two active layers replace different light. Call it again after changing weights.
+- **Surface** of a node: `BakedSurface::Vertices { stream }`, or `Maps { rect, texels_per_metre }` with map position `rect.xy + light_uv · rect.zw`. `Geometry::light_uvs()` is unorm16×2.
+- **Stream** = one geometry + a plane per layer, RGB9E5 per vertex (`pack_rgb9e5`/`unpack_rgb9e5`, error ≤ `max(rgb)/510`). `None` = no light of that layer here. Nodes share the mesh, never copy it for other light.
+- **Maps** are files of their own (`LightMap { file, size, encoding }`): one size, all `Linear` or all `SquareRoot { range }` (`range · texel²`, square after filtering; ranges may differ, multiply the weight by `encoding.range()`).
+- Folding levels (`instantiate_with_lods`) changes objects, not node numbers: look light up by the node of the asset.
+
+```rust
+use vela_bake::{BakeOptions, gltf::import_with_options, light::*}; // --features baked-light, API only
+let light = LightInput {
+    layers, groups,
+    // glTF (node, primitive), zero-based. Planes: one value per accessor element, in source order.
+    surfaces: [((node, 0), SourceLight { group: 1, light: SourceSurface::Vertices(planes) })].into(),
+};
+let opts = BakeOptions { light: Some(light.into()), light_uv: Some(1), ..Default::default() };
+let bytes = import_with_options(&glb, None, &opts)?.encode()?;
+```
+
+- Light joins **before** the weld; after it, vertex numbers no longer match the source and neighbours with other light are one.
+- `light_uv` names the `TEXCOORD` set, kept only by geometries some node lights by map. It must stay in `0..1`; place it with `rect`.
+- A wrong length, group or weight fails the bake. Light for a node or primitive outside the baked scene is a `Light` warning.
+- V6 is written only with light; other files keep their version and bytes. A build without `asset-light` answers `UnsupportedVersion(6)`.
+- Layout after the V5 components: `LightHeader`, `LayerRecord` + name + file name, `GroupRecord`, `SurfaceRecord`, stream records (geometry + bit per stored plane), then planes **layer by layer**: one layer of the whole asset is one byte range. Change it in `light::AssetLight::{read, write}` **and** `ranges::Index::light`.
+
 - Runtime containers: `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`; caching/async → [streaming.md](streaming.md).
 
 - **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else the finest rank present; closest common parent first. Parts match by material (then in order if both have as many), and must have the same rotation, size and place within the object; the offset between the named nodes is taken for a layout. `LodInstantiation::plan` lists `folds`, `hidden` (no counterpart: not drawn, the finer mesh stays) and `stray` (rank taken: drawn on its own); `vela-bake` reports the last two and levels drawn with a material of their base. Plain `instantiate` folds nothing.

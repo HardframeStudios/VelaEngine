@@ -24,6 +24,9 @@ use vela::{
     geometry::{Geometry, VertexAttributes},
 };
 
+/// RGB9E5 by vertex for every layer, `None` where a layer has no light.
+pub type Planes = Vec<Option<Vec<u32>>>;
+
 /// Where the light of a source surface comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceSurface {
@@ -33,9 +36,9 @@ pub enum SourceSurface {
         rect: [f32; 4],
         texels_per_metre: f32,
     },
-    /// For each layer RGB9E5 of every element of the vertex accessors, used by a triangle or
+    /// Light of every element of the vertex accessors, used by a triangle or
     /// not. `None` and a black plane take no room in the file.
-    Vertices(Vec<Option<Vec<u32>>>),
+    Vertices(Planes),
 }
 
 /// Light of one primitive of one node.
@@ -230,11 +233,7 @@ pub fn active(opts: &BakeOptions) -> Option<&LightInput> {
 
 impl Pending {
     /// Light of every vertex from that of the accessor elements.
-    pub fn planes(
-        &self,
-        source: &[Option<Vec<u32>>],
-        layers: usize,
-    ) -> Result<Vec<Option<Vec<u32>>>> {
+    pub fn planes(&self, source: &Planes, layers: usize) -> Result<Planes> {
         ensure!(
             source.len() == layers,
             "{} planes for {layers} layers",
@@ -300,7 +299,7 @@ pub fn light_uvs(
 pub fn weld(
     g: &Geometry,
     light_uvs: Option<Arc<[[u16; 2]]>>,
-    lights: &mut [Vec<Option<Vec<u32>>>],
+    lights: &mut [Planes],
 ) -> Result<Geometry> {
     let source = VertexAttributes {
         light_uvs,

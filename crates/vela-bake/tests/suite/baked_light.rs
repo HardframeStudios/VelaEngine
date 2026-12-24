@@ -284,7 +284,7 @@ fn light_that_does_not_fit_is_an_error() -> Result<()> {
     let good = by_vertex(3);
     ensure!(bake(&glb, &good).is_ok());
     type Spoil = fn(&mut LightInput);
-    let planes: [fn(&mut Vec<Option<Vec<u32>>>); 3] = [
+    let planes: [fn(&mut Planes); 3] = [
         |p| p[1] = Some(vec![0; QUADS * 4 - 1]),
         |p| p[1] = Some(vec![0; QUADS * 4 + 1]),
         |p| p.truncate(2),

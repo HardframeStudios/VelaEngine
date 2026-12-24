@@ -3,6 +3,8 @@
 pub mod accessors;
 pub mod animation;
 pub mod roundtrip;
+#[cfg(feature = "scene")]
+pub mod scene_cameras;
 #[cfg(feature = "gltf")]
 pub mod singular_matrix;
 #[cfg(feature = "gltf")]

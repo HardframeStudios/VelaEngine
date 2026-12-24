@@ -86,6 +86,9 @@ pub struct BakeOptions {
     pub compress_bc1: bool,
     /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
     pub max_buckets: u8,
+    /// Far distance of glTF cameras without `zfar`. The camera and the file need a
+    /// finite one; reverse-Z depth loses nothing by a large value.
+    pub open_far: f32,
     /// Fail when the source holds data the bake cannot keep, instead of listing it
     /// in [`Bake::warnings`].
     pub strict: bool,
@@ -116,6 +119,8 @@ impl Default for BakeOptions {
             } else {
                 2
             },
+            // The value three.js uses for such cameras.
+            open_far: 2e6,
             strict: false,
         }
     }
@@ -161,6 +166,10 @@ pub struct Bake {
     pub nodes: Vec<(Node, String)>,
     #[cfg(feature = "scene")]
     pub components: Vec<components::Component>,
+    /// Further glTF names of component nodes, as `(node, name)`: a camera or light
+    /// can be addressed by the name of its node and by its own.
+    #[cfg(feature = "scene")]
+    pub component_names: Vec<(u32, String)>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
     /// Data of the source that is missing here or is not drawn. Not written to the file.
     pub warnings: Vec<Warning>,

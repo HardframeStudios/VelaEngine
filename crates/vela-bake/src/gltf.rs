@@ -234,6 +234,13 @@ pub fn static_scene_with_options(
             ),
         ));
     }
+    if !cfg!(feature = "scene") && doc.cameras().len() != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Camera,
+            "glTF",
+            "cameras are left out without the `scene` feature",
+        ));
+    }
     if doc.animations().len() != 0 {
         bake.warnings.push(Warning::new(
             WarningKind::Animation,
@@ -754,11 +761,20 @@ pub fn append_node_components(
     };
 
     if let Some(cam) = n.camera()
+        && let gltf::camera::Projection::Orthographic(_) = cam.projection()
+    {
+        bake.warnings.push(Warning::new(
+            WarningKind::Camera,
+            format!("camera {:?}", cam.name().unwrap_or(name)),
+            "orthographic cameras are not supported and left out",
+        ));
+    }
+    if let Some(cam) = n.camera()
         && let gltf::camera::Projection::Perspective(p) = cam.projection()
     {
         let yfov_deg = p.yfov().to_degrees();
         let near = p.znear();
-        let far = p.zfar().unwrap_or((near * 1000.0).max(1000.0));
+        let far = p.zfar().unwrap_or(opts.open_far.max(near * 1000.0));
         let aspect = p.aspect_ratio().unwrap_or(16.0 / 9.0);
         let (target_node, node_val) = alloc_node(bake, cam.name().unwrap_or(name))?;
         let comp = Component {
@@ -772,6 +788,7 @@ pub fn append_node_components(
         comp.validate(&node_val)
             .with_context(|| format!("glTF camera {name}"))?;
         bake.components.push(comp);
+        bake.name_component(target_node, [n.name(), cam.name()]);
     }
 
     if let Some(light) = n.light() {
@@ -821,6 +838,7 @@ pub fn append_node_components(
         comp.validate(&node_val)
             .with_context(|| format!("glTF light {name}"))?;
         bake.components.push(comp);
+        bake.name_component(target_node, [n.name(), light.name()]);
     }
     Ok(())
 }

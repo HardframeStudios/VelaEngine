@@ -56,6 +56,7 @@ impl Listener {
 
     /// Invalid spatial controls pause a voice, unlike a valid but distant
     /// source whose attenuation rounds to zero and whose clock keeps running.
+    #[inline]
     pub fn try_field(&self, source: Emitter) -> Option<Field> {
         if !source.position.is_finite()
             || !self.position.is_finite()

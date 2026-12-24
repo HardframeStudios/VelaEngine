@@ -9,7 +9,7 @@
 //! - `--seconds`: the time for the runs of one example, without the builds. Default: 90.
 //! - `--frames`: frames per run. Shorter runs measure how a GPU raises its clock.
 //! - `--features`: default `all`.
-//! - `example`: default `garden`. It has to print `cpu` and `gpu` times when headless.
+//! - `example`: default `garden`. It has to print a `gpu` time when headless.
 //!
 //! Builds of a commit are kept in `target/compare`. The exit code is 1 when something is slower.
 mod verdict;
@@ -20,9 +20,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    thread,
     time::{Duration, Instant},
 };
 use verdict::{MIN_PAIRS, Verdict};
+
+const LOOKS: u32 = 3;
+const LOOK_PAUSE: Duration = Duration::from_millis(700);
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -135,7 +139,7 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
             (run(old, options.frames, quiet)?, b)
         };
         gpu.push((a.gpu, b.gpu));
-        cpu.push((a.cpu, b.cpu));
+        cpu.extend(a.cpu.zip(b.cpu));
         let settled = Verdict::of(&gpu).is_some_and(|verdict| verdict.settled());
         if settled || (gpu.len() >= MIN_PAIRS && start.elapsed() >= limit) {
             break;
@@ -163,7 +167,8 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
 
 #[derive(Clone, Copy)]
 struct Times {
-    cpu: f64,
+    /// Not every example prints it.
+    cpu: Option<f64>,
     gpu: f64,
 }
 
@@ -183,10 +188,11 @@ fn run(program: &Path, frames: u32, no_hud: bool) -> Outcome<Times> {
     }
     let last = |name| said.lines().rev().find_map(|line| milliseconds(line, name));
     let gpu = last("gpu ").or_else(|| last("lighting_chain="));
-    let (Some(cpu), Some(gpu)) = (last("cpu "), gpu) else {
-        return Err(format!("{} prints no cpu and gpu time", program.display()).into());
-    };
-    Ok(Times { cpu, gpu })
+    let gpu = gpu.ok_or_else(|| format!("{} prints no gpu time", program.display()))?;
+    Ok(Times {
+        cpu: last("cpu "),
+        gpu,
+    })
 }
 
 /// The number in `name 1.23ms`.
@@ -209,8 +215,20 @@ fn accepts_no_hud(program: &Path) -> Outcome<bool> {
     Ok(!String::from_utf8_lossy(&output.stderr).contains("unknown option"))
 }
 
-/// What others do on the GPU, in percent, where the system tells.
+/// What others do on the GPU, in percent, where the system tells. The counters still show the
+/// runs that just ended, so the least of a few looks counts.
 fn foreign_load() -> Option<u32> {
+    (0..LOOKS)
+        .filter_map(|look| {
+            if look > 0 {
+                thread::sleep(LOOK_PAUSE);
+            }
+            gpu_load()
+        })
+        .min()
+}
+
+fn gpu_load() -> Option<u32> {
     let (program, args, key): (_, &[&str], _) = if cfg!(target_os = "macos") {
         (
             "ioreg",

@@ -5,6 +5,8 @@ use std::fmt;
 pub const MIN_PAIRS: usize = 8;
 /// A difference below this share is never called one, and runs go on until the noise is below it.
 pub const RESOLUTION: f64 = 0.01;
+/// Noise above this share hides differences that matter.
+pub const USEFUL: f64 = 0.05;
 /// Standard errors a difference has to exceed.
 pub const CONFIDENCE: f64 = 3.0;
 
@@ -60,19 +62,20 @@ impl Verdict {
 impl fmt::Display for Verdict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let share = 100.0 / self.old;
+        let noise = self.noise * share;
         let word = match (self.slower(), self.faster()) {
-            (true, _) => "SLOWER",
-            (_, true) => "faster",
-            _ if self.settled() => "no difference",
-            _ => "too noisy for a small difference",
+            (true, _) => "SLOWER".into(),
+            (_, true) => "faster".into(),
+            _ if self.settled() => "no difference".into(),
+            _ if self.noise > USEFUL * self.old => "too noisy to tell".into(),
+            _ => format!("no difference above {noise:.1} %"),
         };
         write!(
             out,
-            "{word}, {:+.1} % ({:.3} -> {:.3} ms), noise {:.1} %",
+            "{word}, {:+.1} % ({:.3} -> {:.3} ms), noise {noise:.1} %",
             self.difference * share,
             self.old,
             self.old + self.difference,
-            self.noise * share
         )
     }
 }

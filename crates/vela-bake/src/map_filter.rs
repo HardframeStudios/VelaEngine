@@ -274,12 +274,15 @@ impl NormalVariancePyramid {
             / texels
     }
 
-    /// Level whose texels cover as much of the surface as those of the first
-    /// level of a `w` by `h` map. Negative when that map is the finer one.
+    /// Level whose texels are as large as those of the first level of a `w` by `h`
+    /// map. Where the proportions differ the longer side of a texel decides, as it
+    /// does when the GPU picks a level: this may count bumps across the short side
+    /// that lie outside the texel, but loses none along the long one. Negative
+    /// when that map is the finer one.
     pub fn lod_bias(&self, w: u32, h: u32) -> f32 {
-        let area = |w: u32, h: u32| f64::from(w) * f64::from(h);
         self.mips.first().map_or(0., |&(nw, nh, _)| {
-            ((area(nw, nh) / area(w, h)).log2() * 0.5) as f32
+            let ratio = |n: u32, m: u32| f64::from(n) / f64::from(m);
+            ratio(nw, w).max(ratio(nh, h)).log2() as f32
         })
     }
 

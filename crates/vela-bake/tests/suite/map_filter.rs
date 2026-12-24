@@ -145,21 +145,72 @@ fn size_cap_ignores_hidden_texels_and_keeps_cutouts() -> Result<()> {
         for (level, share) in std::iter::once((&small.image, source))
             .chain(chain[1..4].iter().map(|level| (level, capped)))
         {
-            let mut kept: Vec<u8> = level
-                .pixels()
-                .map(|p| p[3])
-                .filter(|&a| f32::from(a) >= cutoff * 255.)
-                .collect();
-            kept.sort_unstable();
-            let target = (share * f64::from(level.width() * level.height())).round() as usize;
-            // Texels of equal alpha pass together; only that group may be surplus.
-            let sure = kept.iter().filter(|&&a| a > kept[0]).count();
-            assert!(
-                kept.len() >= target && sure < target.max(1),
-                "cutoff {cutoff}: {} kept at {} texels, not {target}",
-                kept.len(),
-                level.width()
-            );
+            keeps_coverage(level, cutoff, share);
+        }
+    }
+    Ok(())
+}
+
+/// Texels of equal alpha pass together, so only that last group may be surplus.
+pub fn keeps_coverage(level: &RgbaImage, cutoff: f32, share: f64) {
+    let mut kept: Vec<u8> = level
+        .pixels()
+        .map(|p| p[3])
+        .filter(|&a| f32::from(a) >= cutoff * 255.)
+        .collect();
+    kept.sort_unstable();
+    let target = (share * f64::from(level.width() * level.height())).round() as usize;
+    let sure = kept.iter().filter(|&&a| a > kept[0]).count();
+    assert!(
+        kept.len() >= target && sure < target.max(1),
+        "cutoff {cutoff}: {} kept at {:?}, not {target}",
+        kept.len(),
+        level.dimensions()
+    );
+}
+
+/// A layer smaller than its array is stretched to it. The filter spreads alpha
+/// there as well, so the first level needs the scale of the others.
+#[test]
+fn stretched_cutouts_keep_their_coverage() -> Result<()> {
+    let mut rng = Rng(77);
+    let column = RgbaImage::from_fn(4, 4, |x, _| Rgba([9, 99, 9, if x == 0 { 255 } else { 0 }]));
+    let mut sparse = |w, h| {
+        RgbaImage::from_fn(w, h, |_, _| {
+            Rgba([
+                9,
+                99,
+                9,
+                if rng.unit() < 0.3 {
+                    255
+                } else {
+                    rng.byte() / 16
+                },
+            ])
+        })
+    };
+    for (leaf, size) in [
+        (column, [8, 8]),
+        (sparse(64, 64), [128, 128]),
+        (sparse(64, 32), [64, 128]),
+        (sparse(37, 61), [40, 64]),
+        (sparse(48, 48), [48, 48]),
+    ] {
+        for cutoff in [0.1, 0.5, 0.8] {
+            let mut chain = Vec::with_capacity(8);
+            let layer = MapLayer::from(leaf.clone());
+            let source = layer.source(AlphaMode::Mask(cutoff));
+            maps::filter_layer(Slot::Base, &source, size, None, None, |w, h, rgba| {
+                chain.push(RgbaImage::from_raw(w, h, rgba.to_vec()).context("level size")?);
+                Ok(())
+            })?;
+            let share = mips::coverage(leaf.as_raw(), cutoff);
+            chain[..3]
+                .iter()
+                .for_each(|level| keeps_coverage(level, cutoff, share));
+            if leaf.dimensions() == chain[0].dimensions() {
+                assert!(chain[0] == leaf, "level 0 changed without a resize");
+            }
         }
     }
     Ok(())
@@ -393,9 +444,9 @@ fn roughness_matches_the_lobes_of_the_bumps() -> Result<()> {
 }
 
 /// Different aspect ratios have no exact level. Match the area under a texel:
-/// between the variance of its narrow and of its wide side.
+/// the longer side decides, or the bumps along it would be lost.
 #[test]
-fn roughness_of_another_aspect_stays_between_its_sides() -> Result<()> {
+fn roughness_of_another_aspect_keeps_the_bumps_of_its_longer_side() -> Result<()> {
     let normals = normal_map(256, 64, 0.05, 0.4);
     let nv = variance(&normals.clone().into())?;
     let orm = RgbaImage::from_pixel(64, 64, Rgba([255, 60, 0, 255]));
@@ -411,14 +462,34 @@ fn roughness_of_another_aspect_stays_between_its_sides() -> Result<()> {
         .sum::<f64>()
         / 4096.;
     let ik = (a2 - (60f64 / 255.).powi(4)) / VARIANCE;
-    let (narrow, wide) = (
-        exact_variance(&normals, 256, 64),
-        exact_variance(&normals, 64, 16),
-    );
-    assert!(
-        ik > narrow + 0.005 && ik < wide * 1.02,
-        "{narrow:.4} {ik:.4} {wide:.4}"
-    );
+    let wide = exact_variance(&normals, 64, 16);
+    assert!((ik / wide - 1.).abs() < 0.02, "{ik:.4}, not {wide:.4}");
+    // Ridges along one axis only, under a mirror-like map of the same area.
+    for flip in [false, true] {
+        let (w, h) = if flip { (4, 16) } else { (16, 4) };
+        let ridges = RgbaImage::from_fn(w, h, |x, y| {
+            let up = if flip { y } else { x } % 2 == 0;
+            let lean = if up { 204 } else { 51 };
+            Rgba(if flip {
+                [128, lean, 230, 255]
+            } else {
+                [lean, 128, 230, 255]
+            })
+        });
+        let nv = variance(&ridges.clone().into())?;
+        let orm = RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]));
+        let source = LayerSource {
+            image: &orm,
+            alpha: AlphaMode::Opaque,
+            normal_length: &[],
+        };
+        let got = levels(Slot::Orm, source, Some(&nv))?[0].get_pixel(3, 3)[1];
+        let want = 255. * (VARIANCE * exact_variance(&ridges, w.min(8), h.min(8))).powf(0.25);
+        assert!(
+            (f64::from(got) - want).abs() < 1.,
+            "roughness {got}, not {want:.1}"
+        );
+    }
     Ok(())
 }
 

@@ -145,7 +145,7 @@ impl OwnedExtraLayer {
 
     /// [`Self::from_rgba8`] for a material with `alpha`. `Blend` and `Mask` weight
     /// the colour of a base map by its alpha, so hidden texels do not leak into
-    /// visible ones. `Mask` also keeps the share of texels that pass the cutoff
+    /// visible ones. `Mask` also keeps at least the share of texels that pass the cutoff
     /// on every mip; divide the cutoff by the material's `opacity`. For a layer
     /// that materials with different modes or cutoffs share, pass `Blend`.
     pub fn from_rgba8_with_alpha(

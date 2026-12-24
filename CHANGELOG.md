@@ -4,7 +4,7 @@
 
 ### Rebake
 
-Bake assets again to get the texture changes below, except the last one. Files
+Bake assets again to get these changes, except to mips built while loading. Files
 baked before still load and look as they did. Without a size limit, colour maps
 without transparency, normal maps and ORM maps without a normal map bake to the
 same bytes as before.
@@ -16,9 +16,11 @@ same bytes as before.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
   materials when capped. The dark fringe around soft edges in the distance is
   gone. The colour of `OPAQUE` materials ignores alpha, as glTF asks.
-- Cut-out textures keep their coverage on every mip. Dense foliage no longer
-  closes into solid cards in the distance; sparse foliage still does not vanish.
-  Low cutoffs change the most.
+- Cut-out textures keep their coverage in the distance as closely as each mip
+  allows, also when a texture is stretched to share an array with a larger one.
+  Dense foliage no longer closes into solid cards; sparse foliage still does not
+  vanish. Low cutoffs change the most. Texels of equal alpha stay or go together,
+  so a mip where all of them are equal, such as that of a fine checker, stays solid.
 - Roughness picks up normal map detail when the ORM map is smaller than the normal
   map, and detail that `--max-texture-size` removed. Such surfaces get rougher and
   sparkle less.

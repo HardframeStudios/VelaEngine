@@ -603,14 +603,16 @@ pub fn filter_layer(
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for mip in 0..32 - width.max(height).leading_zeros() {
         let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-        if img.dimensions() != (w, h) {
+        // The first level too, where the layer is smaller than its array.
+        let filtered = img.dimensions() != (w, h);
+        if filtered {
             img = if mip == 0 {
                 resize(&img, w, h, FilterType::Triangle)
             } else {
                 repeat_half(&img)
             };
         }
-        let scale = mask.filter(|_| mip > 0).map_or(1., |(cutoff, coverage)| {
+        let scale = mask.filter(|_| filtered).map_or(1., |(cutoff, coverage)| {
             coverage_scale(&img, cutoff, coverage)
         });
         let texels = img.as_raw().as_chunks::<4>().0;

@@ -8,7 +8,7 @@ pub fn lit_pass_contract() -> ShaderContract {
     forward_lit_contract().pass(
         "lit",
         |entry| matches!(entry, "vertex" | "vertex_virtual" | "fragment"),
-        |b| b.group < 2 || b.visibility == StageMask::VERTEX,
+        |b| b.group < 2 || b.group == 2 && b.visibility == StageMask::VERTEX,
     )
 }
 
@@ -19,7 +19,10 @@ pub fn vis_resolve_contract() -> ShaderContract {
         |entry| matches!(entry, "vis_resolve_vs" | "vis_resolve_fs"),
         |b| match b.group {
             1 => b.name == "instances",
-            2 => matches!(b.name.as_ref(), "vis_tex" | "vis_depth_tex" | "surface_tex"),
+            2 => matches!(
+                b.name.as_ref(),
+                "vis_tex" | "vis_depth_tex" | "surface_tex" | "baked_tex"
+            ),
             _ => true,
         },
     )

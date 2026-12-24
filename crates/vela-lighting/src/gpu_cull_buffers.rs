@@ -211,6 +211,8 @@ pub struct VirtualPipelineLayouts<'a> {
     pub prepass_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "hdr")]
     pub prepass_mod: &'a w::ShaderModule,
+    #[cfg(feature = "baked-light")]
+    pub baked_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "csm")]
     pub shadow_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "csm")]
@@ -964,6 +966,8 @@ pub fn create_prepass_pipeline_virtual(
                 Some(VIS_FORMAT.into()),
                 #[cfg(feature = "materials")]
                 Some(crate::gpu_targets::SURFACE_FORMAT.into()),
+                #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+                Some(crate::gpu_targets::BAKED_FORMAT.into()),
             ],
         }),
         multiview_mask: None,

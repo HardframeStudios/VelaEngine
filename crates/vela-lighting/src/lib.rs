@@ -111,6 +111,8 @@ pub mod gpu_timers;
 #[cfg(feature = "gpu")]
 pub mod gpu_upload;
 
+#[cfg(feature = "baked-light")]
+pub mod gpu_baked;
 #[cfg(all(feature = "gpu", feature = "hdr"))]
 pub mod gpu_vis;
 
@@ -604,7 +606,7 @@ pub fn shader_include_dir() -> &'static std::path::Path {
 }
 
 /// Preprocessor defines matching the enabled `vela-lighting` Cargo features for Group 0 GLSL shaders.
-pub const fn lit_group0_defines() -> [(bool, &'static str); 16] {
+pub const fn lit_group0_defines() -> [(bool, &'static str); 19] {
     LitGroup0Flags::compiled().defines()
 }
 

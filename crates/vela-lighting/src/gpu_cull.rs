@@ -221,6 +221,8 @@ impl GpuClusterCuller {
                     Some(pl.prepass_bgl),
                     Some(pl.instances_bgl),
                     Some(&virtual_bgl),
+                    #[cfg(feature = "baked-light")]
+                    Some(pl.baked_bgl),
                 ],
                 immediate_size: 0,
             });

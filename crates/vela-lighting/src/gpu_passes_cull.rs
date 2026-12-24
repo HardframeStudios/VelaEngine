@@ -261,6 +261,8 @@ impl LitRenderer {
                 &self.screen.vis_view,
                 #[cfg(feature = "materials")]
                 &self.screen.surface_view,
+                #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+                &self.screen.baked_view,
             ]
             .map(|view| {
                 Some(w::RenderPassColorAttachment {
@@ -293,6 +295,8 @@ impl LitRenderer {
         });
         pass.set_pipeline(&self.prepass_pipeline);
         pass.set_bind_group(0, &self.prepass_bg, &[]);
+        #[cfg(feature = "baked-light")]
+        pass.set_bind_group(3, &self.baked.bg, &[]);
         if flags.has_whole_occ {
             draw_whole_indirect(&mut pass, stream, &self.culler.whole_insts, late);
         } else if !late {
@@ -307,6 +311,8 @@ impl LitRenderer {
             pass.set_pipeline(&self.culler.prepass_virtual);
             pass.set_bind_group(0, &self.prepass_bg, &[]);
             pass.set_bind_group(1, buffers.instances, &[]);
+            #[cfg(feature = "baked-light")]
+            pass.set_bind_group(3, &self.baked.bg, &[]);
             GpuClusterCuller::draw_virtual_slot(&mut pass, &self.culler.main_clusters, late);
         }
     }

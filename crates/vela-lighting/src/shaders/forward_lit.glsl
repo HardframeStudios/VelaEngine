@@ -644,6 +644,7 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+    vec4 baked; // light a white matt surface sends out here, w = 1 when there is any
 };
 
 #include "surface_detail.glsl"
@@ -708,6 +709,8 @@ Lighting shade(Surface i, vec4 reflection) {
             if (i.base.w == FOLIAGE) {
                 sun_brdf.diffuse += transmitted_sun(albedo, n, v);
             }
+            // Baked light holds the diffuse sun already; the glint stays live.
+            if (i.baked.w > 0.0) { sun_brdf.diffuse = vec3(0.0); }
             vec3 sunlight = frame.radiance.rgb * sun_vis;
 #ifdef VELA_COLORED_SHADOWS
             sunlight *= lens_shadow(i.p);
@@ -758,7 +761,7 @@ Lighting shade(Surface i, vec4 reflection) {
     gtao_vis *= i.ao;
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
-    vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
+    vec3 indirect_diff = (i.baked.w > 0.0) ? i.baked.rgb * energy.diffuse : hemi * energy.diffuse * diff_ao;
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
 
     return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);
@@ -863,7 +866,7 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
+    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false, vec4(0.0));
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);
@@ -912,6 +915,12 @@ layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
 layout(location = 0) out vec4 o_color;
 
+#ifdef VELA_BAKED
+#include "baked_light.glsl"
+#ifndef VELA_BAKED_PACKED
+layout(set = 2, binding = 14) uniform utexture2D baked_tex;
+#endif
+#endif
 #include "visibility_surface.glsl"
 #ifdef VELA_SSR
 #include "reflections.glsl"

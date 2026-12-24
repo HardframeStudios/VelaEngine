@@ -614,6 +614,8 @@ impl LitRenderer {
                 &self.screen.vis_view,
                 #[cfg(feature = "materials")]
                 &self.screen.surface_view,
+                #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+                &self.screen.baked_view,
             ]
             .map(|view| {
                 Some(w::RenderPassColorAttachment {
@@ -646,6 +648,8 @@ impl LitRenderer {
         });
         pass.set_pipeline(&self.prepass_pipeline);
         pass.set_bind_group(0, &self.prepass_bg, &[]);
+        #[cfg(feature = "baked-light")]
+        pass.set_bind_group(3, &self.baked.bg, &[]);
         draw_mesh_stream(&mut pass, stream);
     }
 

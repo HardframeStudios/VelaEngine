@@ -20,6 +20,9 @@ pub struct LitGroup0Flags {
     pub area_lights: bool,
     pub local_shadows: bool,
     pub spot_cookies: bool,
+    pub baked_light: bool,
+    pub baked_light_packed: bool,
+    pub baked_light_resolve: bool,
 }
 
 impl LitGroup0Flags {
@@ -42,11 +45,14 @@ impl LitGroup0Flags {
             area_lights: cfg!(feature = "area-lights"),
             local_shadows: cfg!(feature = "local-shadows"),
             spot_cookies: cfg!(feature = "spot-cookies"),
+            baked_light: cfg!(feature = "baked-light"),
+            baked_light_packed: cfg!(feature = "baked-light-packed"),
+            baked_light_resolve: cfg!(feature = "baked-light-resolve"),
         }
     }
 
     /// Preprocessor define pairs suitable for `PreprocessedGlsl::define_enabled`.
-    pub const fn defines(self) -> [(bool, &'static str); 16] {
+    pub const fn defines(self) -> [(bool, &'static str); 19] {
         [
             (self.ssr, "VELA_SSR"),
             (self.aerial_perspective, "VELA_AERIAL"),
@@ -64,6 +70,9 @@ impl LitGroup0Flags {
             (self.area_lights, "VELA_AREA_LIGHTS"),
             (self.local_shadows, "VELA_LOCAL_SHADOWS"),
             (self.spot_cookies, "VELA_SPOT_COOKIES"),
+            (self.baked_light, "VELA_BAKED"),
+            (self.baked_light_packed, "VELA_BAKED_PACKED"),
+            (self.baked_light_resolve, "VELA_BAKED_RESOLVE"),
         ]
     }
 }

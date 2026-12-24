@@ -189,6 +189,10 @@ pub fn forward_lit_contract() -> ShaderContract {
         .fragment_entry("vis_resolve_fs");
     #[cfg(feature = "materials")]
     let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
+    #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+    let contract = contract.utexture_2d(2, 14, "baked_tex", StageMask::FRAGMENT);
+    #[cfg(feature = "baked-light-resolve")]
+    let contract = baked_contract(contract, StageMask::FRAGMENT);
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     let contract = contract
         .texture_2d(2, 13, "hdr_snapshot", StageMask::FRAGMENT, false)
@@ -383,7 +387,34 @@ pub fn prepass_contract() -> ShaderContract {
         .vertex_entry_invariant("prepass_vs")
         .vertex_entry_invariant("prepass_vs_virtual")
         .fragment_entry("prepass_fs");
+    #[cfg(feature = "baked-light")]
+    let contract = baked_contract(contract, StageMask::VERTEX_FRAGMENT).storage_ro(
+        3,
+        0,
+        "baked_vertices",
+        StageMask::VERTEX,
+        Some(4),
+    );
     surface_contract(contract, false)
+}
+
+/// Baked light of the instances: a group of its own, so no other pass pays for it.
+#[cfg(feature = "baked-light")]
+pub fn baked_contract(contract: ShaderContract, stages: StageMask) -> ShaderContract {
+    contract
+        .storage_ro(3, 1, "baked_instances", stages, Some(64))
+        .with_binding(vela_shader::BindingSpec {
+            group: 3,
+            binding: 2,
+            name: "baked_maps".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: vela_shader::BindingKind::Texture {
+                dim: vela_shader::TextureDim::D2Array,
+                sample: vela_shader::SampleKind::Float { filterable: true },
+                multisampled: false,
+            },
+        })
+        .sampler(3, 3, "baked_sampler", StageMask::FRAGMENT)
 }
 
 /// Contract for `src/shaders/tonemap.glsl` (Stage 3 HDR ACES tonemap & diagnostic visualizers).

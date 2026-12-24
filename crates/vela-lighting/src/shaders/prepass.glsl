@@ -26,6 +26,9 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
 };
 
 #include "material.glsl"
+#ifdef VELA_BAKED
+#include "baked_light.glsl"
+#endif
 
 #ifdef ENTRY_prepass_vs
 layout(location = 0) in vec3 in_p;
@@ -59,6 +62,9 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(in_row, 0u);
+#ifdef VELA_BAKED
+    baked_vertex(instance_row(in_row), uint(gl_VertexIndex));
+#endif
 }
 #endif
 
@@ -123,6 +129,9 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(vis.x, vis.w);
+#ifdef VELA_BAKED
+    baked_vertex(instance_row(vis.x), (vis.y & 0x3FFFFFFFu) + local_v);
+#endif
 }
 #endif
 
@@ -135,6 +144,11 @@ layout(location = 3) flat in uint v_lod;
 layout(location = 0) out uvec2 o_vis;
 #ifdef VELA_MATERIALS
 layout(location = 1) out uvec4 o_surface;
+#if defined(VELA_BAKED) && !defined(VELA_BAKED_PACKED)
+layout(location = 2) out uint o_baked;
+#endif
+#elif defined(VELA_BAKED)
+layout(location = 1) out uint o_baked;
 #endif
 
 void main() {
@@ -148,6 +162,15 @@ void main() {
     // Preserve dark sRGB tints and HDR emissive textures in linear FP16.
     o_surface = uvec4(packUnorm4x8(vec4(m.orm, 1.0)), packHalf2x16(m.color.rg),
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
+#endif
+#ifdef VELA_BAKED_PACKED
+    // 11, 11 and 10 bits of the square root keep dark tints finer than 8-bit sRGB does.
+    uvec3 tint = uvec3(sqrt(clamp(m.color.rgb, vec3(0.0), vec3(1.0))) * vec3(2047.0, 2047.0, 1023.0) + vec3(0.5));
+    o_surface.y = tint.r | (tint.g << 11u) | (tint.b << 22u);
+    o_surface.z = pack_rgb9e5(m.emission);
+    o_surface.w = baked_light();
+#elif defined(VELA_BAKED)
+    o_baked = baked_light();
 #endif
     vec3 n = flip_n ? -front : front;
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {

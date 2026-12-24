@@ -82,6 +82,7 @@ pub struct HdrWaterConfig {
     /// Upward-weighted indoor ceiling-bounce multiplier added to `ambient_reflect_rgb` when SSR misses (`0.0` = isotropic).
     pub ceiling_bounce: f32,
     /// Skip the full-resolution HDR snapshot copy and water draw when the basin AABB is outside the camera frustum.
+    /// Checked automatically by `LightingPipeline::draw_water_hdr` (direct `encode` callers can test `basin_bounds()`).
     pub cull_frustum: bool,
     /// Shoreline depth fade distance in meters (`0` disables shoreline softening/meniscus).
     pub shore_fade_m: f32,
@@ -494,26 +495,7 @@ impl HdrWaterPass {
                 .is_some_and(|slot| slot.key == key && slot.width == w && slot.height == h)
         }) {
             idx
-        } else if let Some(idx) = self.slots.iter().position(|s| {
-            s.as_ref()
-                .is_some_and(|slot| slot.width == w && slot.height == h)
-        }) {
-            if let Some(mut slot) = self.slots[idx].take() {
-                slot.bg = self.build_bind_group(device, &slot.hdr_copy_view, &screen.depth_view);
-                slot.key = key;
-                self.slots[idx] = Some(slot);
-            }
-            idx
-        } else {
-            let idx = self
-                .slots
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    let cur = self.next_slot;
-                    self.next_slot = (self.next_slot + 1) & 1;
-                    cur
-                });
+        } else if let Some(idx) = self.slots.iter().position(Option::is_none) {
             let hdr_copy = Self::create_hdr_copy(device, w, h);
             let hdr_copy_view = hdr_copy.create_view(&Default::default());
             let bg = self.build_bind_group(device, &hdr_copy_view, &screen.depth_view);
@@ -525,6 +507,33 @@ impl HdrWaterPass {
                 hdr_copy_view,
                 bg,
             });
+            idx
+        } else {
+            let idx = self.next_slot;
+            self.next_slot = (self.next_slot + 1) & 1;
+            let same_size = self.slots[idx]
+                .as_ref()
+                .is_some_and(|slot| slot.width == w && slot.height == h);
+            if same_size {
+                if let Some(mut slot) = self.slots[idx].take() {
+                    slot.bg =
+                        self.build_bind_group(device, &slot.hdr_copy_view, &screen.depth_view);
+                    slot.key = key;
+                    self.slots[idx] = Some(slot);
+                }
+            } else {
+                let hdr_copy = Self::create_hdr_copy(device, w, h);
+                let hdr_copy_view = hdr_copy.create_view(&Default::default());
+                let bg = self.build_bind_group(device, &hdr_copy_view, &screen.depth_view);
+                self.slots[idx] = Some(WaterCameraSlot {
+                    width: w,
+                    height: h,
+                    key,
+                    hdr_copy,
+                    hdr_copy_view,
+                    bg,
+                });
+            }
             idx
         };
 

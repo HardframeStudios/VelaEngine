@@ -1,4 +1,7 @@
-use vela_ui::{Color, Painter, Point, PointerTransition as Edge, Rect, UiInput, kit::*};
+use vela_ui::{
+    Color, Painter, Point, PointerTransition, PointerTransition as Edge, Rect, TextureId, UiInput,
+    kit::*,
+};
 
 #[test]
 fn flex_resize_and_dynamic_children_preserve_identity_and_storage() {
@@ -258,4 +261,491 @@ fn portable_painter_draws_panels_and_controls() {
             sparkline(&[0., 0.8, 1.]),
         )),
     );
+}
+
+#[derive(Default)]
+struct ClipImageProbe {
+    clips: Vec<Option<Rect>>,
+    images: Vec<(Rect, TextureId, Rect, Color)>,
+    rects: Vec<Rect>,
+}
+impl Painter for ClipImageProbe {
+    fn rect(&mut self, rect: Rect, _: Color) {
+        self.rects.push(rect);
+    }
+    fn text(&mut self, _: Point, _: f32, _: Color, _: &str) {}
+    fn set_clip(&mut self, rect: Option<Rect>) {
+        self.clips.push(rect);
+    }
+    fn image(&mut self, rect: Rect, texture: TextureId, uv: Rect, tint: Color) {
+        self.images.push((rect, texture, uv, tint));
+    }
+}
+
+#[test]
+fn build_scaled_composes_dpi_with_fit_and_projects_hit_rects() {
+    let mut s = Surface::default();
+    let view = column((
+        button("A", 1u32).width(200.).height(40.),
+        button("B", 2).width(200.).height(40.),
+    ));
+    // Plenty of room at 2x Retina DPI -> zoom == 2.0, hit rects projected by 2x in one pass.
+    s.build_scaled([10., 20., 1000., 600.], 2.0, view);
+    assert_eq!(s.zoom, 2.0);
+    let r1 = s.hit_rect(1).unwrap_or([0.; 4]);
+    assert_eq!(r1[0], 10.0);
+    assert_eq!(r1[1], 20.0);
+    assert!(r1[2] >= 400.0 && (r1[3] - 80.0).abs() < 1e-3);
+
+    // Narrow viewport -> clamps below ppu to fit without clipping horizontally.
+    let view2 = column((
+        button("A", 1u32).width(200.).height(40.),
+        button("B", 2).width(200.).height(40.),
+    ));
+    s.build_scaled([0., 0., 100., 600.], 2.0, view2);
+    assert!((s.zoom - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn scroll_y_clips_hits_handles_distinct_wheel_units_reveals_focus_and_scissors() {
+    let mut s = Surface::default();
+    let mut offset = 0.0_f32;
+    let build = |s: &mut Surface<u32>, off: f32| {
+        s.build_scaled(
+            [0., 0., 400., 300.],
+            2.0,
+            column((
+                scroll_y(
+                    100,
+                    off,
+                    80.,
+                    each((0..10u32).map(|i| button("Item", i + 1).height(30.))),
+                )
+                .line_height(25.)
+                .gap(0.),
+                button("Below", 99).height(30.),
+            )),
+        );
+    };
+
+    build(&mut s, offset);
+    // Bounded scroll height never shrinks surrounding editor (total height 80+10+30 = 120 <= 150 logical).
+    assert_eq!(s.zoom, 2.0);
+    // Offscreen row 10 has empty [0; 4] physical hit rect so pointer cannot click it.
+    assert_eq!(s.hit_rect(10), Some([0.; 4]));
+    assert!(s.hit_center(1).is_some());
+
+    // Wheel line detent scrolls by line_height (25 logical px).
+    let ev = s.update(UiInput {
+        pointer: Some([40., 40.]),
+        scroll_lines: [0., -1.],
+        ..Default::default()
+    });
+    assert_eq!(ev, Some(Event::Scroll(100, 25.)));
+    offset = 25.;
+    build(&mut s, offset);
+
+    // Trackpad pixel delta divides by zoom (2.0): -40 physical px -> +20 logical px.
+    let ev2 = s.update(UiInput {
+        pointer: Some([40., 40.]),
+        scroll_pixels: [0., -40.],
+        ..Default::default()
+    });
+    assert_eq!(ev2, Some(Event::Scroll(100, 45.)));
+    offset = 45.;
+    build(&mut s, offset);
+
+    // Reveal-on-focus: Tab down to an offscreen item emits Event::Scroll to bring it into view.
+    s.ui.focus = Some(2);
+    s.last_focus = Some(2);
+    let mut revealed = None;
+    for _ in 0..8 {
+        if let Some(Event::Scroll(100, next)) = s.update(UiInput {
+            navigate: 1,
+            ..Default::default()
+        }) {
+            revealed = Some(next);
+            offset = next;
+            break;
+        }
+    }
+    assert!(
+        revealed.is_some_and(|v| v > 45.),
+        "expected reveal-on-focus scroll, got {revealed:?}"
+    );
+
+    // Painting sets and restores scissor clips and emits image draws.
+    build(&mut s, offset);
+    let mut probe = ClipImageProbe::default();
+    s.paint(&mut probe);
+    assert!(probe.clips.iter().any(|c| c.is_some()));
+    assert_eq!(probe.clips.last(), Some(&None));
+}
+
+#[test]
+fn table_aligns_columns_and_selectable_row_sums_children() {
+    let mut s = Surface::default();
+    s.build(
+        [0., 0., 500., 300.],
+        table((
+            selectable_row(
+                true,
+                1u32,
+                (
+                    text("Short"),
+                    text("A").width(20.),
+                    image_full(TextureId(7)).width(24.).height(24.),
+                ),
+            ),
+            selectable_row(
+                false,
+                2u32,
+                (
+                    text("Much Longer Name"),
+                    text("B").width(20.),
+                    image_full(TextureId(8)).width(24.).height(24.),
+                ),
+            ),
+        )),
+    );
+    // Find the two text cells for column 0 and the two images for column 2.
+    let imgs: Vec<Rect> = s
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.role, Role::Image { .. }))
+        .map(|n| n.rect)
+        .collect();
+    assert_eq!(imgs.len(), 2);
+    assert!(
+        (imgs[0][0] - imgs[1][0]).abs() < 1e-3,
+        "column 2 images must align: {imgs:?}"
+    );
+    // Row width sums children (no overlap between name and trailing thumbnail).
+    let texts: Vec<Rect> = s
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.role == Role::Text)
+        .map(|n| n.rect)
+        .collect();
+    assert!(texts[0][0] + texts[0][2] < imgs[0][0]);
+    assert!(texts[2][0] + texts[2][2] < imgs[1][0]);
+
+    let mut probe = ClipImageProbe::default();
+    s.paint(&mut probe);
+    assert_eq!(probe.images.len(), 2);
+    assert_eq!(probe.images[0].1, TextureId(7));
+    assert_eq!(probe.images[1].1, TextureId(8));
+}
+
+#[test]
+fn canvas_drag_emits_start_move_end_cancel_and_single_frame_gesture() {
+    let mut s = Surface::default();
+    let build = |s: &mut Surface<u32>| {
+        s.build_scaled(
+            [10., 10., 400., 400.],
+            2.0,
+            canvas_drag(0, 42).width(100.).height(100.),
+        );
+    };
+    build(&mut s);
+    // Start at physical (30, 50) -> logical local (10, 20).
+    let ev = s.update(UiInput {
+        pointer: Some([30., 50.]),
+        transitions: &[PointerTransition::Press(Some([30., 50.]))],
+        ..Default::default()
+    });
+    assert_eq!(
+        ev,
+        Some(Event::Drag(
+            42,
+            Drag {
+                phase: DragPhase::Start,
+                position: [10., 20.],
+                delta: [0., 0.],
+                origin: [10., 20.],
+            }
+        ))
+    );
+    // Move to physical (50, 80) -> logical local (20, 35), delta (10, 15).
+    let ev2 = s.update(UiInput {
+        pointer: Some([50., 80.]),
+        ..Default::default()
+    });
+    assert_eq!(
+        ev2,
+        Some(Event::Drag(
+            42,
+            Drag {
+                phase: DragPhase::Move,
+                position: [20., 35.],
+                delta: [10., 15.],
+                origin: [10., 20.],
+            }
+        ))
+    );
+    // Cancel mid-drag emits DragPhase::Cancel cleanly.
+    let ev3 = s.update(UiInput {
+        cancel: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        ev3,
+        Some(Event::Drag(
+            42,
+            Drag {
+                phase: DragPhase::Cancel,
+                position: [20., 35.],
+                delta: [0., 0.],
+                origin: [10., 20.],
+            }
+        ))
+    );
+    // Single-frame press+release transition computes exact delta and emits End.
+    let ev4 = s.update(UiInput {
+        pointer: Some([70., 90.]),
+        transitions: &[
+            PointerTransition::Press(Some([30., 50.])),
+            PointerTransition::Release(Some([70., 90.])),
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        ev4,
+        Some(Event::Drag(
+            42,
+            Drag {
+                phase: DragPhase::End,
+                position: [30., 40.],
+                delta: [20., 20.],
+                origin: [10., 20.],
+            }
+        ))
+    );
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn dropdown_anchors_flips_pages_dismisses_and_restores_focus() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Trigger,
+        Close,
+        Scroll,
+        Pick(usize),
+    }
+    let items = [
+        DropdownItem::Group("Masonry"),
+        DropdownItem::Option {
+            label: "Brick",
+            value: 0,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "Mortar",
+            value: 1,
+            disabled: true,
+        },
+        DropdownItem::Option {
+            label: "Stone",
+            value: 2,
+            disabled: false,
+        },
+        DropdownItem::Group("Plaster"),
+        DropdownItem::Option {
+            label: "Lime",
+            value: 3,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "Stucco",
+            value: 4,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "Clay",
+            value: 5,
+            disabled: false,
+        },
+    ];
+    let mut state = DropdownState::new(0);
+    let mut s = Surface::default();
+    let build = |s: &mut Surface<Msg>, st: DropdownState| {
+        s.build(
+            [0., 0., 400., 320.],
+            layers((
+                column((
+                    spacer(),
+                    dropdown_trigger("Brick", st.open, Msg::Trigger).width(200.),
+                )),
+                st.open.then(|| {
+                    dropdown_popup(
+                        Msg::Trigger,
+                        Msg::Close,
+                        Msg::Scroll,
+                        120.,
+                        st,
+                        &items,
+                        Msg::Pick,
+                    )
+                }),
+            )),
+        );
+    };
+
+    // Open dropdown near bottom edge -> popup automatically flips ABOVE trigger!
+    state.open = true;
+    build(&mut s, state);
+    let trigger_rect = s
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::Trigger))
+        .map(|n| n.rect)
+        .unwrap_or([0.; 4]);
+    let popup_rect = s
+        .tree
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, Role::Popup { .. }))
+        .map(|n| n.rect)
+        .unwrap_or([0.; 4]);
+    assert!(
+        popup_rect[1] + popup_rect[3] <= trigger_rect[1],
+        "bottom-edge dropdown should flip above trigger: popup={popup_rect:?}, trigger={trigger_rect:?}"
+    );
+    // Group headings and disabled options are skipped from stops (5 enabled options).
+    assert_eq!(s.ui.buttons.len(), 5);
+
+    // Arrow / PageDown moves focus without committing (may emit Scroll for reveal-on-focus, never Click)!
+    let nav_ev = s.update(UiInput {
+        navigate: 1,
+        ..Default::default()
+    });
+    assert!(
+        !matches!(nav_ev, Some(Event::Click(_))),
+        "navigating dropdown must never commit prematurely: {nav_ev:?}"
+    );
+    let focused_after_nav = s.ui.focus;
+    assert_eq!(focused_after_nav, Some(Msg::Pick(2)));
+    let _ = s.update(Input {
+        ui: UiInput::default(),
+        command: Some(Command::Page(1)),
+    });
+    assert_ne!(s.ui.focus, Some(Msg::Pick(0)));
+
+    // Click outside dismisses cleanly.
+    let ev = s.update(UiInput {
+        pointer: Some([5., 5.]),
+        pressed: true,
+        pressed_at: Some([5., 5.]),
+        ..Default::default()
+    });
+    assert_eq!(ev, Some(Event::Click(Msg::Close)));
+
+    // Closing popup automatically restores focus to trigger!
+    state.close();
+    build(&mut s, state);
+    assert_eq!(s.ui.focus, Some(Msg::Trigger));
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn virtual_list_mounts_only_visible_rows_pages_and_reveals_by_id() {
+    let mut state = VirtualListState::new(10_000, 28., 160.).with_gap(4.);
+    let range = state.visible_range(1);
+    assert!(
+        range.len() <= 10,
+        "expected bounded visible range, got {range:?}"
+    );
+    let mut s = Surface::default();
+    let ids: Vec<u32> = (0..10_000).collect();
+
+    s.build(
+        [0., 0., 320., 220.],
+        virtual_list(
+            999_999u32,
+            state,
+            range.clone(),
+            each(
+                range
+                    .clone()
+                    .map(|i| selectable_row(i == 0, i as u32, text("Row"))),
+            ),
+        ),
+    );
+    assert!(s.ui.buttons.len() == range.len());
+    // PageDown emits Event::Scroll advancing by one page of rows.
+    let ev = s.update(Input {
+        ui: UiInput {
+            pointer: Some([40., 40.]),
+            ..Default::default()
+        },
+        command: Some(Command::Page(1)),
+    });
+    assert!(matches!(ev, Some(Event::Scroll(999_999, next)) if next > 0.));
+
+    // reveal_by_id jumps directly to row 5000 without mounting 0..4999.
+    assert_eq!(state.reveal_by_id(ids.iter().copied(), &5000), Some(5000));
+    let new_range = state.visible_range(1);
+    assert!(new_range.contains(&5000) && new_range.len() <= 10);
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn color_editor_converts_srgb_and_supports_palette_and_cancel_restore() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Ch(usize),
+        Swatch(usize),
+        Cancel,
+        Apply,
+    }
+    // Verify IEC 61966-2-1 LUT endpoints and mid-gray (~186 sRGB ≈ 0.5 linear -> 127).
+    assert_eq!(srgb_to_linear_rgb([0, 186, 255]), [0, 125, 255, 255]);
+    assert_eq!(linear_to_srgb([0, 125, 255, 255])[0], 0);
+    assert!((i16::from(linear_to_srgb([0, 125, 255, 255])[1]) - 186).abs() <= 1);
+
+    let palette = [[200, 80, 60], [40, 140, 210]];
+    let ids = ColorInputIds {
+        channels: [Msg::Ch(0), Msg::Ch(1), Msg::Ch(2)],
+        palette: Msg::Swatch,
+        cancel: Msg::Cancel,
+        apply: Msg::Apply,
+    };
+    let mut ed = ColorEditor::new([100, 120, 140]);
+    ed.open();
+    let mut s = Surface::default();
+    s.build([0., 0., 360., 360.], color_input(ed, &palette, ids));
+
+    // Click palette swatch 1 via real hit center.
+    let pt = s.hit_center(Msg::Swatch(1)).unwrap_or([0.; 2]);
+    let click_swatch = [
+        PointerTransition::Press(Some(pt)),
+        PointerTransition::Release(Some(pt)),
+    ];
+    let ev = s.update(UiInput {
+        pointer: Some(pt),
+        transitions: &click_swatch,
+        ..Default::default()
+    });
+    assert!(ev.is_some_and(|e| color_input_reduce(&mut ed, &palette, &ids, e)));
+    assert_eq!(ed.srgb, [40, 140, 210]);
+    assert_eq!(ed.saved, [100, 120, 140]);
+
+    // Cancel restores saved sRGB cleanly.
+    let cancel_pt = s.hit_center(Msg::Cancel).unwrap_or([0.; 2]);
+    let click_cancel = [
+        PointerTransition::Press(Some(cancel_pt)),
+        PointerTransition::Release(Some(cancel_pt)),
+    ];
+    let ev2 = s.update(UiInput {
+        pointer: Some(cancel_pt),
+        transitions: &click_cancel,
+        ..Default::default()
+    });
+    assert!(ev2.is_some_and(|e| color_input_reduce(&mut ed, &palette, &ids, e)));
+    assert_eq!(ed.srgb, [100, 120, 140]);
+    assert!(!ed.open);
 }

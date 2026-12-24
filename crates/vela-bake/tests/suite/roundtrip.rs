@@ -642,7 +642,7 @@ fn vela_v5_dag_and_instantiate_with_lods_roundtrip() -> Result<()> {
     let hero2 = scene2
         .get::<vela::geometry::Mesh>(res.resolved[0])
         .context("hero2 mesh")?;
-    let expected_err = 0.1 * hero2.radius.max(0.1) * 1.5 * 2.0;
+    let expected_err = (0.1 * hero2.radius.max(1e-4)) / (1.5 * 2.0);
     let actual_err = hero2.lods().next().context("lod1")?.0;
     assert!(
         (actual_err - expected_err).abs() < 1e-5,

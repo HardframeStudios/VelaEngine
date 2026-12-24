@@ -1,16 +1,23 @@
-use super::{Layout, Palette, Role, Scaled, Tree, View, column, unit};
-use crate::{Painter, Point, Rect, Ui, UiInput};
+#[cfg(feature = "editor")]
+use super::point_in_rect;
+use super::{
+    Layout, Palette, Role, Scaled, Tree, View, column, inner_rect, is_scroll_role, scroll_metrics,
+    unit,
+};
+use crate::{Painter, Point, PointerTransition, Rect, Ui, UiInput, intersect_rect};
 
-/// Optional editing command in addition to the existing pointer/navigation input.
+/// Optional editing or paging command in addition to pointer/navigation input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     Step(i32),
+    /// Signed page delta (`-1` = PageUp, `+1` = PageDown).
+    Page(i32),
     Home,
     End,
     Insert(&'a str),
     Backspace,
     Delete,
-    /// Escape or platform Back. Dispatch the active dialog's dismissal message.
+    /// Escape or platform Back. Dispatch the active dialog or popup's dismissal message.
     Dismiss,
     /// Byte offset; snapped down to a character boundary.
     Place(usize),
@@ -25,11 +32,43 @@ impl<'a> From<UiInput<'a>> for Input<'a> {
         Self { ui, command: None }
     }
 }
+
+/// Lifecycle phase of a captured `canvas_drag` gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+/// Logical-coordinate drag payload emitted by `canvas_drag`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drag {
+    pub phase: DragPhase,
+    /// Current pointer position relative to the canvas top-left, in logical pixels.
+    pub position: Point,
+    /// Logical delta since the previous drag position (`[0., 0.]` on `Start` and `Cancel`).
+    pub delta: Point,
+    /// Logical press origin relative to the canvas top-left.
+    pub origin: Point,
+}
+
+/// Persistent active drag state stored on [`Surface`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragState<M> {
+    pub id: M,
+    pub origin: Point,
+    pub last: Point,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event<'a, M> {
     Click(M),
     Change(M, f32),
     Edit(M, Command<'a>),
+    Drag(M, Drag),
+    Scroll(M, f32),
 }
 
 /// Controlled one-line editor. Offsets are UTF-8 bytes; movement and deletion
@@ -113,6 +152,17 @@ impl<M> Layout<M> {
     }
 }
 
+/// True for roles that participate in button focus/hit registration when `id.is_some()`.
+#[inline]
+pub fn is_focusable_role(role: Role) -> bool {
+    match role {
+        Role::Dialog | Role::ScrollY { .. } => false,
+        #[cfg(feature = "editor")]
+        Role::Popup { .. } | Role::VirtualList { .. } => false,
+        _ => true,
+    }
+}
+
 /// A focus stop spans one button, or all enabled controls of a choice group.
 pub struct Stop {
     pub buttons: std::ops::Range<usize>,
@@ -130,6 +180,14 @@ pub struct Surface<M> {
     pub origin: Point,
     /// Active dismissal message and focus to restore on close.
     pub dialog: Option<(M, Option<M>)>,
+    /// Active captured `canvas_drag` gesture, if any.
+    pub drag: Option<DragState<M>>,
+    /// Focus observed at the end of the previous `update`, used for reveal-on-focus.
+    pub last_focus: Option<M>,
+    /// Reusable clip stack populated during `build_scaled`.
+    pub clip_stack: Vec<(usize, Rect)>,
+    /// True when the current frame contains at least one scrolling viewport.
+    pub has_scroll: bool,
 }
 impl<M> Default for Surface<M> {
     fn default() -> Self {
@@ -147,21 +205,40 @@ impl<M> Surface<M> {
             zoom: 1.,
             origin: [0.; 2],
             dialog: None,
+            drag: None,
+            last_focus: None,
+            clip_stack: Vec::with_capacity(4),
+            has_scroll: false,
         }
     }
 }
 impl<M: Copy + Eq> Surface<M> {
     /// Layout once, collecting physical hit bounds for the shared input router.
     /// `tree.nodes` retains logical coordinates relative to `origin`.
-    pub fn build(&mut self, [x, y, w, h]: Rect, view: impl View<M>) {
+    pub fn build(&mut self, viewport: Rect, view: impl View<M>) {
+        self.build_scaled(viewport, 1., view);
+    }
+
+    /// Like [`Surface::build`], composing display DPI (`pixels_per_unit`) with fit-to-viewport
+    /// scaling and projecting hit rectangles in the same pass.
+    pub fn build_scaled(&mut self, [x, y, w, h]: Rect, pixels_per_unit: f32, view: impl View<M>) {
         self.tree.clear();
         self.ui.buttons.clear();
         self.stops.clear();
+        self.clip_stack.clear();
+        self.has_scroll = false;
         column(view).mount(&mut self.tree);
         let nodes = &mut self.tree.nodes;
         let [mw, mh] = nodes[0].size;
         self.origin = [x, y];
-        self.zoom = (w.max(0.) / mw.max(1.)).min(h.max(0.) / mh.max(1.)).min(1.);
+        let ppu = if pixels_per_unit.is_finite() && pixels_per_unit > 0. {
+            pixels_per_unit
+        } else {
+            1.
+        };
+        self.zoom = (w.max(0.) / mw.max(1.))
+            .min(h.max(0.) / mh.max(1.))
+            .min(ppu);
         if self.zoom <= 0. {
             return;
         }
@@ -171,28 +248,47 @@ impl<M: Copy + Eq> Surface<M> {
         }
         self.tree
             .arrange(0, [0., 0., w / self.zoom, h / self.zoom], false, None);
-        let scope = self.tree.dialog.and_then(|i| {
-            let node = &self.tree.nodes[i];
-            Some((node.id?, i + 1..node.end))
-        });
-        let dismiss = scope.as_ref().map(|(id, _)| *id);
+        let scope = self.overlay_scope();
+        let dismiss = scope.as_ref().map(|(id, _, _)| *id);
         if dismiss != self.dialog.map(|(id, _)| id) {
-            let restore = self.dialog.map_or(self.ui.focus, |(_, focus)| focus);
+            let restore = scope
+                .as_ref()
+                .and_then(|(_, _, explicit)| *explicit)
+                .or_else(|| self.dialog.map_or(self.ui.focus, |(_, focus)| focus));
             self.ui.capture = None;
             self.ui.hover = None;
-            self.ui.focus = if dismiss.is_none() { restore } else { None };
+            self.drag = None;
+            self.ui.focus = if dismiss.is_none() {
+                self.dialog.and_then(|(_, focus)| focus)
+            } else {
+                None
+            };
             self.dialog = dismiss.map(|id| (id, restore));
         }
-        let active = scope.map_or(0..self.tree.nodes.len(), |(_, range)| range);
+        let active = scope.map_or(0..self.tree.nodes.len(), |(_, range, _)| range);
         let mut group_end = 0;
         let mut group_start = 0;
         for index in active {
+            while self.clip_stack.last().is_some_and(|&(end, _)| end <= index) {
+                self.clip_stack.pop();
+            }
             let node = &self.tree.nodes[index];
+            if is_scroll_role(node.role) {
+                self.has_scroll = true;
+                let inner = inner_rect(node);
+                let clipped = match self.clip_stack.last() {
+                    Some(&(_, parent)) => intersect_rect(parent, inner),
+                    None => inner,
+                };
+                self.clip_stack.push((node.end, clipped));
+                continue;
+            }
             if matches!(node.role, Role::Tabs | Role::RadioGroup) {
                 group_end = node.end;
                 group_start = self.ui.buttons.len();
             }
             if !node.disabled
+                && is_focusable_role(node.role)
                 && let Some(id) = node.id
             {
                 let button = self.ui.buttons.len();
@@ -210,27 +306,181 @@ impl<M: Copy + Eq> Surface<M> {
                         selected: button,
                     });
                 }
-                let [left, top, width, height] = node.rect.map(|v| v * self.zoom);
-                self.ui
-                    .buttons
-                    .push((id, [x + left, y + top, width, height]));
+                let hit = match self.clip_stack.last() {
+                    Some(&(_, clip)) => intersect_rect(node.rect, clip),
+                    None => node.rect,
+                };
+                let [left, top, width, height] = hit.map(|v| v * self.zoom);
+                let projected = if width <= 0. || height <= 0. {
+                    [0.; 4]
+                } else {
+                    [x + left, y + top, width, height]
+                };
+                self.ui.buttons.push((id, projected));
             }
         }
+        self.clip_stack.clear();
     }
+
+    pub fn overlay_scope(&self) -> Option<(M, std::ops::Range<usize>, Option<M>)> {
+        let dialog = self.tree.dialog.and_then(|i| {
+            let node = &self.tree.nodes[i];
+            Some((i, node.id?, i + 1..node.end, None))
+        });
+        #[cfg(feature = "editor")]
+        let popup = self.tree.popup.and_then(|(i, _, anchor)| {
+            let node = &self.tree.nodes[i];
+            Some((i, node.id?, i + 1..node.end, Some(anchor)))
+        });
+        #[cfg(not(feature = "editor"))]
+        let popup: Option<(usize, M, std::ops::Range<usize>, Option<M>)> = None;
+
+        let chosen = match (dialog, popup) {
+            (Some(d), Some(p)) => {
+                if p.0 > d.0 {
+                    Some(p)
+                } else {
+                    Some(d)
+                }
+            }
+            (Some(d), None) => Some(d),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        chosen.map(|(_, id, range, restore)| (id, range, restore))
+    }
+
     pub fn control(&self, id: M) -> Option<&Layout<M>> {
         self.tree
             .nodes
             .iter()
-            .find(|n| n.id == Some(id) && !n.disabled && n.role != Role::Dialog)
+            .find(|n| n.id == Some(id) && !n.disabled && is_focusable_role(n.role))
     }
+
+    /// Physical hit rectangle registered for `id` in the most recent `build` / `build_scaled`.
+    pub fn hit_rect(&self, id: M) -> Option<Rect> {
+        self.ui.buttons.iter().find(|b| b.0 == id).map(|b| b.1)
+    }
+
+    /// Center of the physical hit rectangle for `id`, or `None` if hidden or clipped offscreen.
+    pub fn hit_center(&self, id: M) -> Option<Point> {
+        let [x, y, w, h] = self.hit_rect(id)?;
+        (w > 0. && h > 0.).then_some([x + w * 0.5, y + h * 0.5])
+    }
+
+    #[inline]
+    pub fn to_logical(&self, [px, py]: Point) -> Point {
+        [
+            (px - self.origin[0]) / self.zoom,
+            (py - self.origin[1]) / self.zoom,
+        ]
+    }
+
+    #[inline]
+    fn to_local(&self, point: Point, rect: Rect) -> Point {
+        let [lx, ly] = self.to_logical(point);
+        [lx - rect[0], ly - rect[1]]
+    }
+
     pub fn update<'a>(&mut self, input: impl Into<Input<'a>>) -> Option<Event<'a, M>> {
         let Input { mut ui, command } = input.into();
+        if self.zoom <= 0. {
+            return None;
+        }
+        let prev_focus = self.last_focus;
+
+        // 1. Escape / Back dismissal of active dialog or anchored popup.
         if command == Some(Command::Dismiss)
             && let Some((dismiss, _)) = self.dialog
         {
             self.ui.capture = None;
+            self.drag = None;
             return Some(Event::Click(dismiss));
         }
+
+        // 2. Click-outside dismissal for active anchored popup.
+        #[cfg(feature = "editor")]
+        if let Some((popup_idx, _, _)) = self.tree.popup
+            && let Some((dismiss, _)) = self.dialog
+            && self.tree.nodes.get(popup_idx).and_then(|n| n.id) == Some(dismiss)
+        {
+            let press_at = if !ui.transitions.is_empty() {
+                ui.transitions.iter().find_map(|t| match *t {
+                    PointerTransition::Press(p) => Some(p.or(ui.pointer)),
+                    _ => None,
+                })
+            } else if !ui.cancel && ui.pressed {
+                Some(ui.pressed_at.or(ui.pointer))
+            } else {
+                None
+            };
+            if let Some(point_opt) = press_at {
+                let inside = point_opt.is_some_and(|pt| {
+                    point_in_rect(self.to_logical(pt), self.tree.nodes[popup_idx].rect)
+                });
+                if !inside {
+                    self.ui.capture = None;
+                    self.drag = None;
+                    return Some(Event::Click(dismiss));
+                }
+            }
+        }
+
+        // 3. Cancel active `canvas_drag` before `Ui::interact` clears capture.
+        if let Some(active_drag) = self.drag {
+            let cancelled = ui.cancel
+                || ui.transitions.contains(&PointerTransition::Cancel)
+                || self.control(active_drag.id).is_none();
+            if cancelled {
+                self.drag = None;
+                self.ui.capture = None;
+                return Some(Event::Drag(
+                    active_drag.id,
+                    Drag {
+                        phase: DragPhase::Cancel,
+                        position: active_drag.last,
+                        delta: [0.; 2],
+                        origin: active_drag.origin,
+                    },
+                ));
+            }
+        }
+
+        // 4. PageUp/PageDown and popup Home/End handling.
+        if let Some(Command::Page(delta)) = command
+            && delta != 0
+            && let Some(ev) = self.handle_page(delta, ui.pointer)
+        {
+            self.last_focus = self.ui.focus;
+            return Some(ev);
+        }
+        #[cfg(feature = "editor")]
+        if self.tree.popup.is_some()
+            && matches!(command, Some(Command::Home | Command::End))
+            && !self.stops.is_empty()
+            && self
+                .ui
+                .focus
+                .and_then(|id| self.control(id))
+                .is_none_or(|n| {
+                    !matches!(
+                        n.role,
+                        Role::Field { .. } | Role::Slider { .. } | Role::Tab(_) | Role::Radio(_)
+                    )
+                })
+        {
+            let target_stop = if command == Some(Command::Home) {
+                0
+            } else {
+                self.stops.len() - 1
+            };
+            self.ui.focus = Some(self.ui.buttons[self.stops[target_stop].selected].0);
+            let reveal = self.reveal_focused();
+            self.last_focus = self.ui.focus;
+            return reveal;
+        }
+
+        // 5. Stop-based keyboard traversal.
         if self.ui.buttons.len() != self.stops.len() {
             let current = self
                 .ui
@@ -245,20 +495,120 @@ impl<M: Copy + Eq> Surface<M> {
                 ui.navigate = 0;
             }
         }
+
+        // Snapshot first press position for single-frame `canvas_drag` press+release transitions.
+        let first_press = if !ui.transitions.is_empty() {
+            ui.transitions.iter().find_map(|t| match *t {
+                PointerTransition::Press(p) => p.or(ui.pointer),
+                _ => None,
+            })
+        } else if !ui.cancel && ui.pressed {
+            ui.pressed_at.or(ui.pointer)
+        } else {
+            None
+        };
+
         let mut release = None;
         let click = self.ui.interact(ui, |id, point, inside| {
             if release.is_none()
                 && point.is_some()
                 && (inside
-                    || self
-                        .tree
-                        .nodes
-                        .iter()
-                        .any(|n| n.id == Some(id) && matches!(n.role, Role::Slider { .. })))
+                    || self.tree.nodes.iter().any(|n| {
+                        n.id == Some(id) && matches!(n.role, Role::Slider { .. } | Role::Canvas(_))
+                    }))
             {
                 release = Some((id, point));
             }
         });
+
+        // 6. Native `canvas_drag` capture, move, end (including single-frame press+release).
+        if let Some((id, Some(end_pt))) = release
+            && let Some(node) = self.control(id)
+            && matches!(node.role, Role::Canvas(_))
+        {
+            let rect = node.rect;
+            let pos = self.to_local(end_pt, rect);
+            let (origin, delta) = if let Some(prev) = self.drag.take().filter(|d| d.id == id) {
+                (prev.origin, [pos[0] - prev.last[0], pos[1] - prev.last[1]])
+            } else {
+                let origin = first_press.map_or(pos, |pt| self.to_local(pt, rect));
+                (origin, [pos[0] - origin[0], pos[1] - origin[1]])
+            };
+            self.last_focus = self.ui.focus;
+            return Some(Event::Drag(
+                id,
+                Drag {
+                    phase: DragPhase::End,
+                    position: pos,
+                    delta,
+                    origin,
+                },
+            ));
+        }
+        if let Some(id) = self.ui.capture
+            && let Some(node) = self.control(id)
+            && matches!(node.role, Role::Canvas(_))
+        {
+            let rect = node.rect;
+            let active_pt = ui.pointer.or(first_press);
+            if let Some(pt) = active_pt {
+                let pos = self.to_local(pt, rect);
+                match self.drag {
+                    Some(prev) if prev.id == id => {
+                        let delta = [pos[0] - prev.last[0], pos[1] - prev.last[1]];
+                        if delta[0].abs() > 1e-5 || delta[1].abs() > 1e-5 {
+                            self.drag = Some(DragState {
+                                id,
+                                origin: prev.origin,
+                                last: pos,
+                            });
+                            self.last_focus = self.ui.focus;
+                            return Some(Event::Drag(
+                                id,
+                                Drag {
+                                    phase: DragPhase::Move,
+                                    position: pos,
+                                    delta,
+                                    origin: prev.origin,
+                                },
+                            ));
+                        }
+                    }
+                    _ => {
+                        let origin = first_press.map_or(pos, |p0| self.to_local(p0, rect));
+                        self.drag = Some(DragState {
+                            id,
+                            origin,
+                            last: pos,
+                        });
+                        self.last_focus = self.ui.focus;
+                        return Some(Event::Drag(
+                            id,
+                            Drag {
+                                phase: DragPhase::Start,
+                                position: pos,
+                                delta: [0.; 2],
+                                origin,
+                            },
+                        ));
+                    }
+                }
+            }
+        } else if let Some(prev) = self.drag.take() {
+            // Capture dropped without an explicit release point.
+            self.last_focus = self.ui.focus;
+            return Some(Event::Drag(
+                prev.id,
+                Drag {
+                    phase: DragPhase::Cancel,
+                    position: prev.last,
+                    delta: [0.; 2],
+                    origin: prev.origin,
+                },
+            ));
+        }
+
+        // 7. Slider & Field pointer interactions.
         // A slider keeps capture outside its track. Historical release points
         // must win over a later cursor move in the same frame.
         let drag = release.or_else(|| self.ui.capture.map(|id| (id, ui.pointer)));
@@ -269,6 +619,7 @@ impl<M: Copy + Eq> Surface<M> {
             match node.role {
                 Role::Slider { value, .. } => {
                     let next = unit((x - 8.) / (node.rect[2] - 16.));
+                    self.last_focus = self.ui.focus;
                     return (next != value).then_some(Event::Change(id, next));
                 }
                 Role::Field { cursor, empty } if click == Some(id) => {
@@ -284,54 +635,88 @@ impl<M: Copy + Eq> Surface<M> {
                         .char_indices()
                         .nth(cell)
                         .map_or(visible.len(), |(i, _)| i);
+                    self.last_focus = self.ui.focus;
                     return Some(Event::Edit(id, Command::Place(start + at)));
                 }
                 _ => (),
             }
         }
-        if command.is_none() && click.is_none() {
+
+        // 8. Mouse wheel / trackpad scroll on innermost hovered scroll container.
+        if (ui.scroll_lines != [0.; 2] || ui.scroll_pixels != [0.; 2])
+            && let Some(ptr) = ui.pointer
+            && let Some(ev) = self.handle_wheel(ptr, ui.scroll_lines, ui.scroll_pixels)
+        {
+            self.last_focus = self.ui.focus;
+            return Some(ev);
+        }
+
+        // 9. Keyboard command / button click dispatch.
+        let mut emitted = None;
+        if (command.is_some() || click.is_some())
+            && let Some(id) = click.or(self.ui.focus)
+            && let Some(node) = self.control(id)
+        {
+            emitted = match node.role {
+                Role::Slider { value, step } => match command {
+                    Some(Command::Home) => (value != 0.).then_some(Event::Change(id, 0.)),
+                    Some(Command::End) => (value != 1.).then_some(Event::Change(id, 1.)),
+                    Some(Command::Step(delta)) => {
+                        let next = unit(value + delta as f32 * step);
+                        (next != value).then_some(Event::Change(id, next))
+                    }
+                    _ => None,
+                },
+                Role::Field { .. } => command.map(|key| Event::Edit(id, key)),
+                Role::Tab(_) | Role::Radio(_) if click.is_none() => {
+                    self.step_choice_group(id, command)
+                }
+                Role::Canvas(_) => None,
+                _ => click.map(Event::Click),
+            };
+        }
+
+        // 10. Reveal-on-focus whenever keyboard navigation moved focus inside a scroll container.
+        let focus_changed = self.ui.focus != prev_focus;
+        self.last_focus = self.ui.focus;
+        if emitted.is_some() {
+            return emitted;
+        }
+        if focus_changed {
+            return self.reveal_focused();
+        }
+        None
+    }
+
+    fn step_choice_group<'a>(
+        &mut self,
+        id: M,
+        command: Option<Command<'a>>,
+    ) -> Option<Event<'a, M>> {
+        let i = self.ui.buttons.iter().position(|b| b.0 == id)?;
+        let range = &self.stops.iter().find(|s| s.buttons.contains(&i))?.buttons;
+        if range.len() <= 1 {
             return None;
         }
-        let id = click.or(self.ui.focus)?;
-        let node = self.control(id)?;
-        match node.role {
-            Role::Slider { value, step } => {
-                let next = match command? {
-                    Command::Home => 0.,
-                    Command::End => 1.,
-                    Command::Step(delta) => unit(value + delta as f32 * step),
-                    _ => return None,
-                };
-                (next != value).then_some(Event::Change(id, next))
+        let next = match command? {
+            Command::Home => range.start,
+            Command::End => range.end - 1,
+            Command::Step(delta) => {
+                range.start
+                    + ((i - range.start) as i64 + i64::from(delta)).rem_euclid(range.len() as i64)
+                        as usize
             }
-            Role::Field { .. } => command.map(|key| Event::Edit(id, key)),
-            Role::Tab(_) | Role::Radio(_) if click.is_none() => {
-                let i = self.ui.buttons.iter().position(|b| b.0 == id)?;
-                let range = &self.stops.iter().find(|s| s.buttons.contains(&i))?.buttons;
-                if range.len() <= 1 {
-                    return None;
-                }
-                let next = match command? {
-                    Command::Home => range.start,
-                    Command::End => range.end - 1,
-                    Command::Step(delta) => {
-                        range.start
-                            + ((i - range.start) as i64 + i64::from(delta))
-                                .rem_euclid(range.len() as i64)
-                                as usize
-                    }
-                    _ => return None,
-                };
-                let selected = self.ui.buttons[next].0;
-                self.ui.focus = Some(selected);
-                (selected != id).then_some(Event::Click(selected))
-            }
-            _ => click.map(Event::Click),
-        }
+            _ => return None,
+        };
+        let selected = self.ui.buttons[next].0;
+        self.ui.focus = Some(selected);
+        (selected != id).then_some(Event::Click(selected))
     }
+
     pub fn paint(&self, painter: &mut impl Painter) {
         self.paint_with(painter, |_, _, _| {});
     }
+
     /// Draw custom canvases at their position in the tree, in logical pixels.
     pub fn paint_with<P: Painter>(
         &self,
@@ -346,13 +731,74 @@ impl<M: Copy + Eq> Surface<M> {
             zoom: self.zoom,
             origin: self.origin,
         };
-        for node in &self.tree.nodes {
+        if !self.has_scroll {
+            for node in &self.tree.nodes {
+                self.paint_node(&mut scaled, node);
+                if let Role::Canvas(key) = node.role {
+                    draw(key, &mut scaled, node.rect);
+                }
+            }
+            return;
+        }
+        // Stack-allocated clip stack (zero heap allocations) for nested scroll viewports.
+        let mut stack: [(usize, Rect, Rect, f32, f32); 8] = [(0, [0.; 4], [0.; 4], 0., 0.); 8];
+        let mut depth = 0usize;
+        let mut clip_active = false;
+        for (i, node) in self.tree.nodes.iter().enumerate() {
+            while depth > 0 && stack[depth - 1].0 <= i {
+                depth -= 1;
+                let (_, _, bar_rect, offset, content_h) = stack[depth];
+                let restored = if depth > 0 {
+                    Some(stack[depth - 1].1)
+                } else {
+                    None
+                };
+                scaled.set_clip(restored);
+                clip_active = restored.is_some();
+                self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+            }
+            if depth > 0 && node.end == i + 1 {
+                let clip = stack[depth - 1].1;
+                if intersect_rect(node.rect, clip)[2] <= 0. {
+                    continue;
+                }
+            }
             self.paint_node(&mut scaled, node);
             if let Role::Canvas(key) = node.role {
                 draw(key, &mut scaled, node.rect);
             }
+            if let Some((offset, content_h, _)) = scroll_metrics(node)
+                && depth < stack.len()
+            {
+                let inner = inner_rect(node);
+                let clipped = if depth > 0 {
+                    intersect_rect(stack[depth - 1].1, inner)
+                } else {
+                    inner
+                };
+                stack[depth] = (node.end, clipped, node.rect, offset, content_h);
+                depth += 1;
+                scaled.set_clip(Some(clipped));
+                clip_active = true;
+            }
+        }
+        while depth > 0 {
+            depth -= 1;
+            let (_, _, bar_rect, offset, content_h) = stack[depth];
+            let restored = if depth > 0 {
+                Some(stack[depth - 1].1)
+            } else {
+                None
+            };
+            scaled.set_clip(restored);
+            clip_active = restored.is_some();
+            self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+        }
+        if clip_active {
+            scaled.set_clip(None);
         }
     }
+
     pub fn show<'a>(
         &mut self,
         painter: &mut impl Painter,
@@ -360,7 +806,19 @@ impl<M: Copy + Eq> Surface<M> {
         input: impl Into<Input<'a>>,
         view: impl View<M>,
     ) -> Option<Event<'a, M>> {
-        self.build(viewport, view);
+        self.show_scaled(painter, viewport, 1., input, view)
+    }
+
+    /// Combine [`Surface::build_scaled`], [`Surface::update`], and [`Surface::paint`].
+    pub fn show_scaled<'a>(
+        &mut self,
+        painter: &mut impl Painter,
+        viewport: Rect,
+        pixels_per_unit: f32,
+        input: impl Into<Input<'a>>,
+        view: impl View<M>,
+    ) -> Option<Event<'a, M>> {
+        self.build_scaled(viewport, pixels_per_unit, view);
         let event = self.update(input);
         self.paint(painter);
         event

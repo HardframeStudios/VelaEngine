@@ -22,7 +22,7 @@ Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2
 
 ```sh
 cargo install vela-bake --features scene,texture-buckets-4,animation,audio
-vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json (supports `extra_point_lights`, `extra_area_lights`, `light_shadows`, `active_camera`)
+vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json (supports `extra_point_lights`, `area_lights`, `light_shadows`, `active_camera`)
 vela-bake actor.glb actor.vanim
 vela-bake clip.wav clip.vaud --audio-codec i16 --audio-channels auto --audio-rate 48000 # or --audio-codec qoa; accepts input dir for batch conversion
 ```
@@ -44,3 +44,5 @@ asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
 if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post
 ```
 - Runtime containers: `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`; caching/async → [streaming.md](streaming.md).
+
+- **LOD bias convention (`LodInstantiateOptions`):** `lod_bias` and per-tier `bias` divide projected error (`base_err / (global_bias * tier_bias)`), so `bias > 1.0` switches to coarser LODs earlier and `bias < 1.0` holds finer LODs longer. `upload_materials_with_extra` / `combine_resident_with_extra` share canonicalized `SamplerCache` samplers across buckets.

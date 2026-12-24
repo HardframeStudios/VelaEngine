@@ -43,6 +43,43 @@ vec2 env_brdf_approx(float m, float r) {
     return vec2(white - bias, bias);
 }
 
+// Projected 1D GGX slope CDF: 0.5 * (1 + x / sqrt(x^2 + alpha^2)).
+// For reflected-direction elevation (as in `specular_sky_weight`), pass `alpha = 1.6 * rough * rough`.
+float ggx_cdf(float x, float alpha) {
+    float a = max(alpha, 0.0);
+    if (a <= 1.0e-6) {
+        return (x > 0.0) ? 1.0 : ((x < 0.0) ? 0.0 : 0.5);
+    }
+    return 0.5 + 0.5 * (x * inversesqrt(x * x + a * a));
+}
+
+// Projected 1D GGX weight integrated over `[center - half_width, center + half_width]`.
+// Uses an exact cancellation-free rationalized difference when both endpoints share a sign,
+// preserving full FP32 accuracy for sharp specular lobes filtering finite bright windows/mullions.
+float ggx_interval(float center, float half_width, float alpha) {
+    float h = max(half_width, 0.0);
+    if (h <= 0.0) {
+        return 0.0;
+    }
+    float hi = center + h;
+    float lo = center - h;
+    float a = max(alpha, 0.0);
+    float a2 = a * a;
+    if (a2 <= 1.0e-12) {
+        if (hi > 0.0 && lo < 0.0) {
+            return 1.0;
+        }
+        return (hi == 0.0 || lo == 0.0) ? 0.5 : 0.0;
+    }
+    float s_hi = sqrt(hi * hi + a2);
+    float s_lo = sqrt(lo * lo + a2);
+    if (hi * lo > 0.0) {
+        float denom = s_hi * s_lo * (abs(hi) * s_lo + abs(lo) * s_hi);
+        return clamp((2.0 * a2 * abs(center) * h) / max(denom, 1.0e-30), 0.0, 1.0);
+    }
+    return clamp(0.5 * (hi / s_hi - lo / s_lo), 0.0, 1.0);
+}
+
 // A projected GGX slope has CDF 0.5 * (1 + y / sqrt(y^2 + width^2)).
 // Broaden the horizon with roughness, then approach cosine weighting as
 // the lobe spreads. Horizontal surfaces see exactly one hemisphere.

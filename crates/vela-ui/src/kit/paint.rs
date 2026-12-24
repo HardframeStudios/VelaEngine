@@ -1,5 +1,5 @@
 use super::{Layout, Role, Surface, field_window, unit};
-use crate::{Color, Painter, Point, Rect};
+use crate::{Color, Painter, Point, Rect, TextureId};
 
 /// Linear RGBA8. `stroke > 0` draws only the inner rim.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +147,12 @@ impl<P: Painter> Painter for Scaled<'_, P> {
             },
         );
     }
+    fn set_clip(&mut self, rect: Option<Rect>) {
+        self.painter.set_clip(rect.map(|r| self.project(r)));
+    }
+    fn image(&mut self, rect: Rect, texture: TextureId, uv: Rect, tint: Color) {
+        self.painter.image(self.project(rect), texture, uv, tint);
+    }
 }
 
 impl<M: Copy + Eq> Surface<M> {
@@ -159,7 +165,8 @@ impl<M: Copy + Eq> Surface<M> {
         let t = self.palette;
         let style = node.style;
         let mut label = &self.tree.labels[node.label.clone()];
-        let interactive = !node.disabled && node.id.is_some() && node.role != Dialog;
+        let interactive =
+            !node.disabled && node.id.is_some() && super::is_focusable_role(node.role);
         let focused = interactive && node.id == self.ui.focus;
         let hover = interactive && node.id == self.ui.hover;
         let down = interactive && node.id == self.ui.capture;
@@ -194,6 +201,35 @@ impl<M: Copy + Eq> Surface<M> {
                 p.panel([x, y + 4., w, h], Paint::solid(t.shadow, 18.));
                 bg(p, Paint::solid(t.card, 18.));
                 p.panel(node.rect, Paint::solid(t.line, 18.).outline(1.));
+            }
+            #[cfg(feature = "editor")]
+            Popup { .. } => {
+                radius = 10.;
+                p.panel([x, y + 4., w, h], Paint::solid(t.shadow, radius));
+                bg(p, Paint::solid(t.card, radius));
+                p.panel(node.rect, Paint::solid(t.line, radius).outline(1.));
+            }
+            SelectableRow(selected) => {
+                radius = 6.;
+                if let Some(fill) = style.background {
+                    p.panel(node.rect, fill);
+                } else if selected {
+                    p.panel(node.rect, Paint::solid(mix(soft, accent, tint), radius));
+                    p.panel(node.rect, Paint::solid(accent, radius).outline(1.));
+                } else if hover || down {
+                    p.panel(node.rect, Paint::solid(surface, radius));
+                }
+            }
+            Image { texture, uv } => {
+                if let Some(fill) = style.background {
+                    p.panel(node.rect, fill);
+                }
+                p.image(
+                    node.rect,
+                    texture,
+                    uv,
+                    style.color.unwrap_or([255, 255, 255, 255]),
+                );
             }
             Button | Primary | Chip(_) | Badge | Keycap | Avatar | Tab(_) => {
                 center = true;
@@ -392,6 +428,28 @@ impl<M: Copy + Eq> Surface<M> {
                 Paint::solid(t.focus, radius + 3.).outline(1.5),
             );
         }
+    }
+
+    pub fn paint_scrollbar(
+        &self,
+        p: &mut impl Painter,
+        [x, y, w, h]: Rect,
+        offset: f32,
+        content_h: f32,
+    ) {
+        if content_h <= h + 1. || w < 8. || h < 12. {
+            return;
+        }
+        let track_h = (h - 4.).max(4.);
+        let thumb_h = (track_h * (h / content_h)).clamp(16., track_h);
+        let max_scroll = (content_h - h).max(1.);
+        let frac = (offset / max_scroll).clamp(0., 1.);
+        let thumb_y = y + 2. + frac * (track_h - thumb_h);
+        let thumb_x = x + w - 5.;
+        p.panel(
+            [thumb_x, thumb_y, 3.5, thumb_h],
+            Paint::solid(mix(self.palette.line, self.palette.muted, 0.5), 1.75),
+        );
     }
 }
 

@@ -152,3 +152,64 @@ fn visible_solar_disk_delivers_the_direct_irradiance() {
         assert_eq!(sun_disk_radiance(&sun, Vec3::NEG_Z, radius), Vec3::ZERO);
     }
 }
+
+#[test]
+fn ggx_interval_matches_f64_reference_in_tails_and_preserves_invariants() {
+    use vela::lighting::software::{ggx_cdf, ggx_interval};
+
+    let f64_interval = |center: f64, half_width: f64, alpha: f64| -> f64 {
+        let a = center - half_width;
+        let b = center + half_width;
+        let a2 = alpha * alpha;
+        let sa = (a * a + a2).sqrt();
+        let sb = (b * b + a2).sqrt();
+        if a * b >= 0.0 {
+            let num = 2.0 * a2 * center.abs() * half_width;
+            let den = sa * sb * (a.abs() * sb + b.abs() * sa);
+            (num / den).clamp(0.0, 1.0)
+        } else {
+            (0.5 * (b / sb - a / sa)).clamp(0.0, 1.0)
+        }
+    };
+
+    // 1. Symmetry, zero half-width, NaN safety, and mirror limit.
+    assert_eq!(ggx_interval(0.3, 0.0, 0.1), 0.0);
+    assert_eq!(ggx_interval(f32::NAN, 0.2, 0.1), 0.0);
+    assert_eq!(ggx_interval(0.0, 0.1, 0.0), 1.0);
+    assert_eq!(ggx_interval(0.5, 0.1, 0.0), 0.0);
+    assert!((ggx_interval(0.4, 0.15, 0.2) - ggx_interval(-0.4, 0.15, 0.2)).abs() < 1e-6);
+
+    // 2. Partition additivity: [a, m] + [m, b] == [a, b].
+    let a = -0.35_f32;
+    let m = 0.25_f32;
+    let b = 0.90_f32;
+    for alpha in [0.02_f32, 0.1, 0.35, 0.8] {
+        let left = ggx_interval(0.5 * (a + m), 0.5 * (m - a), alpha);
+        let right = ggx_interval(0.5 * (m + b), 0.5 * (b - m), alpha);
+        let full = ggx_interval(0.5 * (a + b), 0.5 * (b - a), alpha);
+        assert!(
+            (left + right - full).abs() < 1e-5,
+            "partition additivity failed for alpha={alpha}: {left} + {right} != {full}"
+        );
+    }
+
+    // 3. Cancellation-free tail accuracy vs f64 (far from peak with small roughness).
+    for &(center, hw, alpha) in &[
+        (10.0_f32, 0.05_f32, 0.02_f32),
+        (5.0, 0.01, 0.01),
+        (2.0, 0.005, 0.005),
+        (-8.0, 0.1, 0.03),
+    ] {
+        let got = ggx_interval(center, hw, alpha);
+        let ref64 = f64_interval(f64::from(center), f64::from(hw), f64::from(alpha)) as f32;
+        let rel_err = (got - ref64).abs() / ref64.max(1e-20);
+        assert!(
+            rel_err < 1e-5,
+            "ggx_interval({center}, {hw}, {alpha}) = {got}, f64 = {ref64}, rel_err = {rel_err}"
+        );
+    }
+
+    // 4. ggx_cdf monotonicity & mirror consistency.
+    assert!((ggx_cdf(0.0, 0.2) - 0.5).abs() < 1e-6);
+    assert!(ggx_cdf(-1.0, 0.2) < 0.5 && ggx_cdf(1.0, 0.2) > 0.5);
+}

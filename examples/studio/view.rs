@@ -27,6 +27,7 @@ pub enum Msg {
     Details,
     Speed(usize),
     Grid,
+    Viewport,
 }
 
 pub struct Model {
@@ -118,6 +119,10 @@ impl Model {
             Event::Change(Elevation, v) => self.elevation = v,
             Event::Change(Mist, v) => self.mist = v,
             Event::Edit(Name, command) => self.name.apply(command),
+            Event::Drag(Viewport, drag) if drag.phase != DragPhase::Cancel => {
+                self.elevation = unit(self.elevation - drag.delta[1] / 300.);
+                self.mist = unit(self.mist + drag.delta[0] / 300.);
+            }
             _ => (),
         }
     }
@@ -203,7 +208,7 @@ pub fn preview(m: &Model) -> impl View<Msg> + '_ {
             spacer(),
             badge(if m.playing { "LIVE" } else { "STILL" }),
         )),
-        canvas(0).height(314.).grow(1.),
+        canvas_drag(0, Msg::Viewport).height(314.).grow(1.),
         row((
             primary(if m.playing { "Pause" } else { "Play" }, Msg::Play).width(104.),
             waveform(&m.wave).grow(1.).height(36.),

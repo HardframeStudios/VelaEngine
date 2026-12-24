@@ -523,13 +523,52 @@ where
     unsafe { Vec::from_raw_parts(raw, len, cap) }
 }
 
+/// Populate an existing slice `out` in parallel via indexed generator `task(index)` with zero
+/// heap allocations (unlike [`parallel_map`], which allocates a new `Vec<T>`).
+pub fn parallel_fill_with<T, F>(out: &mut [T], max_workers: usize, task: F)
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    let count = out.len();
+    if count == 0 {
+        return;
+    }
+    let workers = max_workers.min(cpu_count()).min(count);
+    if workers <= 1 {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = task(i);
+        }
+        return;
+    }
+    struct SlicePtr<T>(*mut T);
+    // SAFETY: `parallel_for` executes each unique `index in 0..count` on at most one worker,
+    // so writes to `ptr.add(index)` are strictly disjoint.
+    unsafe impl<T: Send> Sync for SlicePtr<T> {}
+    impl<T> SlicePtr<T> {
+        #[inline]
+        unsafe fn store(&self, index: usize, value: T) {
+            // SAFETY: caller ensures `index < count` and exclusive access to slot `index`.
+            unsafe { *self.0.add(index) = value };
+        }
+    }
+    let ptr = SlicePtr(out.as_mut_ptr());
+    parallel_for(count, workers, |index| {
+        let value = task(index);
+        // SAFETY: `parallel_for` visits every `index in 0..count` once.
+        unsafe { ptr.store(index, value) };
+    });
+}
+
 /// Elements below which [`parallel_fill`] copies on the caller alone.
 pub const CONCAT_SERIAL: usize = 1 << 18;
 
-/// Write `parts` in order into `slots`, which they fill exactly, copying runs
-/// of them on up to `max_workers` threads. Every slot is written when this
-/// returns. A page of `slots` is first touched by the thread that fills it, so
-/// a large buffer is neither copied nor faulted in by one core.
+/// Concatenate `parts` in order into `slots`, which they fill exactly, copying runs
+/// of them on up to `max_workers` threads without per-grain mutexes. Every slot is
+/// written when this returns. A page of `slots` is first touched by the thread that
+/// fills it, so a large buffer is neither copied nor faulted in by one core.
+///
+/// For indexed generation into an existing slice, use [`parallel_fill_with`] or [`parallel_map`].
 ///
 /// # Panics
 /// When the parts and `slots` differ in length.
@@ -551,8 +590,15 @@ pub fn parallel_fill<T: Copy + Send + Sync>(
     if workers <= 1 || total < CONCAT_SERIAL {
         return fill(parts, slots);
     }
-    // Consecutive parts of about `grain` elements with their share of the
-    // slots, split off front to back.
+    struct SpanTask<'a, T> {
+        run: &'a [&'a [T]],
+        ptr: *mut std::mem::MaybeUninit<T>,
+        len: usize,
+    }
+    // SAFETY: each `SpanTask` owns a strictly disjoint subslice of `slots` and is executed once
+    // by `parallel_for`.
+    unsafe impl<T: Send + Sync> Sync for SpanTask<'_, T> {}
+
     let grain = total.div_ceil(workers * 4);
     let mut tasks = Vec::with_capacity(workers * 4 + 1);
     let (mut rest, mut spare) = (parts, slots);
@@ -564,15 +610,19 @@ pub fn parallel_fill<T: Copy + Send + Sync>(
         }
         let (run, later) = rest.split_at(count);
         let (head, after) = spare.split_at_mut(len);
-        tasks.push(Mutex::new((run, head)));
+        tasks.push(SpanTask {
+            run,
+            ptr: head.as_mut_ptr(),
+            len,
+        });
         (rest, spare) = (later, after);
     }
     parallel_for(tasks.len(), workers, |index| {
-        let mut task = tasks[index]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (run, head) = &mut *task;
-        fill(run, std::mem::take(head));
+        let task = &tasks[index];
+        // SAFETY: `task.ptr..task.ptr+task.len` is a disjoint subslice of `slots` exclusively
+        // assigned to `index`, and `parallel_for` joins before `slots` is returned.
+        let dst = unsafe { std::slice::from_raw_parts_mut(task.ptr, task.len) };
+        fill(task.run, dst);
     });
 }
 

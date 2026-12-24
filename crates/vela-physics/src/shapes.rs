@@ -200,7 +200,7 @@ impl OrientedCapsule {
     /// Build an oriented capsule centered at `center`, oriented along `rotation * Vec3::Y`
     /// with segment half-length `half_segment`.
     pub fn from_transform(center: Vec3, half_segment: f32, radius: f32, rotation: Quat) -> Self {
-        let half = rotation.normalize() * (Vec3::Y * half_segment.max(0.));
+        let half = OrientedBox::unit(rotation) * (Vec3::Y * half_segment.max(0.));
         Self {
             a: center - half,
             b: center + half,

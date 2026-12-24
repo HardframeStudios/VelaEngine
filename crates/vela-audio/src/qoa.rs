@@ -307,10 +307,19 @@ pub fn decode_slice_ch(
     dst: &mut [i16],
     stride: usize,
 ) {
+    if slice_len == 0 {
+        return;
+    }
+    let last_idx = (slice_len - 1).checked_mul(stride);
+    assert!(
+        last_idx.is_some_and(|idx| idx < dst.len()),
+        "decode_slice_ch destination slice too small"
+    );
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;
-        // SAFETY: `weights`/`history` are 16-byte aligned `[i32; 4]`; `dst.len() >= (slice_len - 1) * stride + 1`.
+        // SAFETY: `weights`/`history` are 16-byte aligned `[i32; 4]`; assert above proves
+        // `(slice_len - 1) * stride < dst.len()`, and `quantized = (s >> 61) < 8`.
         unsafe {
             let mut w = vld1q_s32(state.weights.as_ptr());
             let mut h = vld1q_s32(state.history.as_ptr());
@@ -333,7 +342,52 @@ pub fn decode_slice_ch(
             vst1q_s32(state.history.as_mut_ptr(), h);
         }
     }
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 enabled; `weights`/`history` are 16-byte aligned `[i32; 4]`,
+        // assert above proves `(slice_len - 1) * stride < dst.len()`, and `quantized < 8`.
+        unsafe {
+            let mut w = _mm_load_si128(state.weights.as_ptr().cast());
+            let mut h = _mm_load_si128(state.history.as_ptr().cast());
+            let zero = _mm_setzero_si128();
+            let mut s = slice << 4;
+            let dp = dst.as_mut_ptr();
+            for i in 0..slice_len {
+                let w_lo = _mm_cvtepi32_pd(w);
+                let h_lo = _mm_cvtepi32_pd(h);
+                let w_hi = _mm_cvtepi32_pd(_mm_srli_si128::<8>(w));
+                let h_hi = _mm_cvtepi32_pd(_mm_srli_si128::<8>(h));
+                let sum2 = _mm_add_pd(_mm_mul_pd(w_lo, h_lo), _mm_mul_pd(w_hi, h_hi));
+                let sum = _mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2));
+                let predicted = (_mm_cvtsd_f64(sum) as i64 >> 13) as i32;
+                let quantized = (s >> 61) as usize;
+                s <<= 3;
+                let dequantized = *dequant.get_unchecked(quantized);
+                let reconstructed = qoa_clamp_s16(predicted + dequantized);
+                let delta = dequantized >> 4;
+                let neg = _mm_cmplt_epi32(h, zero);
+                let vd = _mm_set1_epi32(delta);
+                let vnd = _mm_set1_epi32(-delta);
+                let step = _mm_or_si128(_mm_and_si128(neg, vnd), _mm_andnot_si128(neg, vd));
+                w = _mm_add_epi32(w, step);
+                h = _mm_or_si128(
+                    _mm_srli_si128::<4>(h),
+                    _mm_slli_si128::<12>(_mm_cvtsi32_si128(reconstructed)),
+                );
+                *dp.add(i * stride) = reconstructed as i16;
+            }
+            _mm_store_si128(state.weights.as_mut_ptr().cast(), w);
+            _mm_store_si128(state.history.as_mut_ptr().cast(), h);
+        }
+    }
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )))]
     {
         let mut s = slice << 4;
         for i in 0..slice_len {
@@ -665,25 +719,40 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
         let handle = std::thread::Builder::new()
             .name("vela-qoa-stream".into())
             .spawn(move || {
-                let mut raw = [[0.0f32; 2]; 512];
+                let mut raw = [[0.0f32; 2]; 513];
+                let mut has_carry = false;
                 let step = f64::from(self.rate) / f64::from(output_rate);
                 let mut phase = 0.0f64;
                 loop {
-                    let n = self.read_frames(&mut raw)?;
+                    if tx.is_abandoned() {
+                        break;
+                    }
+                    let start = usize::from(has_carry);
+                    let n = self.read_frames(&mut raw[start..])?;
                     if n == 0 {
                         if looping {
                             self.rewind_stream()?;
                             continue;
                         }
+                        if has_carry && self.rate != output_rate && phase < 1.0 {
+                            while tx.slots() == 0 {
+                                if tx.is_abandoned() {
+                                    return Ok(());
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            let _ = tx.push(raw[0]);
+                        }
                         break;
                     }
                     if self.rate == output_rate {
-                        let mut off = 0;
-                        while off < n {
+                        let mut off = start;
+                        let end = start + n;
+                        while off < end {
                             if tx.is_abandoned() {
                                 return Ok(());
                             }
-                            let avail = tx.slots().min(n - off);
+                            let avail = tx.slots().min(end - off);
                             if avail == 0 {
                                 std::thread::sleep(std::time::Duration::from_millis(2));
                                 continue;
@@ -693,8 +762,11 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
                             }
                             off += avail;
                         }
+                        has_carry = false;
                     } else {
-                        while phase < n as f64 {
+                        let total = start + n;
+                        let limit = (total - 1) as f64;
+                        while phase < limit {
                             if tx.is_abandoned() {
                                 return Ok(());
                             }
@@ -702,16 +774,17 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
                                 std::thread::sleep(std::time::Duration::from_millis(2));
                                 continue;
                             }
-                            let idx = (phase as usize).min(n - 1);
-                            let next = (idx + 1).min(n - 1);
+                            let idx = phase as usize;
                             let frac = (phase - idx as f64) as f32;
                             let a = raw[idx];
-                            let b = raw[next];
+                            let b = raw[idx + 1];
                             let _ =
                                 tx.push([a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]);
                             phase += step;
                         }
-                        phase -= n as f64;
+                        raw[0] = raw[total - 1];
+                        phase -= limit;
+                        has_carry = true;
                     }
                 }
                 Ok(())

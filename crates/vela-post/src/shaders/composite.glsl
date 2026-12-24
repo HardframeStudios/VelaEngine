@@ -243,14 +243,18 @@ void main() {
         vec3 r1 = hash_cell(gseed);
         vec3 r2 = hash_cell(gseed+vec2(37.0,17.0));
         float luma_noise = r1.x-r2.x;
-        vec3 chroma_noise = (r1-r2)-vec3(luma_noise);
         float tone = clamp(luma(color),0.0,1.0);
         float mid_env = sqrt(tone*(1.0-tone));
         float shadow_env = (1.0-tone)*(1.0-tone);
         float gain = (f.grain_params.z > 0.5)
             ? f.film.x*sqrt(0.18+0.82*tone)*(0.35+0.65*(1.0-tone))+f.grain_params.x*shadow_env
             : f.film.x*mid_env+f.grain_params.x*shadow_env;
-        vec3 chroma = chroma_noise*f.grain_params.y*(0.25+0.75*shadow_env);
+        vec3 chroma = vec3(0.0);
+        if (f.grain_params.y > 0.0) {
+            vec3 rc = hash_cell(gseed+vec2(73.0,29.0)) - hash_cell(gseed+vec2(19.0,53.0));
+            vec3 chroma_noise = rc - vec3(luma(rc));
+            chroma = chroma_noise*f.grain_params.y*(0.25+0.75*shadow_env);
+        }
         color += vec3(luma_noise*gain)+chroma;
     }
     color = max(color,vec3(0.0));

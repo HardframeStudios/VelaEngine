@@ -737,3 +737,48 @@ fn live_bridge_start_reports_port_conflict_and_frame_pacer_parks_on_occlusion() 
     assert!(!pacer.occluded && !pacer.hidden);
     Ok(())
 }
+
+#[cfg(feature = "devtools-capture")]
+#[test]
+fn write_png_rgb_streaming_matches_encode_png_rgb_and_parallel_fill_with() -> Result<()> {
+    use vela::{devtools::readback, workers};
+
+    let (w, h) = (64u32, 48u32);
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 3) as usize;
+            rgb[idx] = (x * 4) as u8;
+            rgb[idx + 1] = (y * 5) as u8;
+            rgb[idx + 2] = ((x ^ y) * 3) as u8;
+        }
+    }
+    let mut streamed = Vec::new();
+    readback::write_png_rgb(&mut streamed, w, h, &rgb)?;
+    let encoded = readback::encode_png_rgb(w, h, &rgb)?;
+    assert_eq!(
+        streamed, encoded,
+        "streaming write_png_rgb must match encode_png_rgb byte-for-byte"
+    );
+
+    // Verify indexed parallel_fill_with and lock-free parallel_fill produce identical results.
+    let mut indexed = vec![0u64; 1024];
+    workers::parallel_fill_with(&mut indexed, 4, |i| {
+        (i as u64).wrapping_mul(2654435761) ^ 0x55aa
+    });
+    for (i, &v) in indexed.iter().enumerate() {
+        assert_eq!(v, (i as u64).wrapping_mul(2654435761) ^ 0x55aa);
+    }
+
+    let chunks: Vec<&[u64]> = indexed.chunks(128).collect();
+    let mut concat: Vec<std::mem::MaybeUninit<u64>> =
+        vec![std::mem::MaybeUninit::uninit(); indexed.len()];
+    workers::parallel_fill(&mut concat, &chunks, 4);
+    // SAFETY: `parallel_fill` initialized every element across all chunks.
+    let out: Vec<u64> = concat
+        .into_iter()
+        .map(|u| unsafe { u.assume_init() })
+        .collect();
+    assert_eq!(out, indexed);
+    Ok(())
+}

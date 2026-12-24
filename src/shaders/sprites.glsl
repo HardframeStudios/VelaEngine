@@ -84,7 +84,7 @@ void main() {
             float win = max(1.0 - u2 * u2, 0.0);
             float atten = (win * win) / max(dist2, 0.04);
             float cos_a = dot(-sl, normalize(frame.spot_dir_cos_outer.xyz));
-            float cone = smoothstep(frame.spot_dir_cos_outer.w, max(frame.spot_col_cos_inner.w, frame.spot_dir_cos_outer.w + 1.0e-4), cos_a);
+            float cone = (frame.spot_dir_cos_outer.w < -1.5) ? 1.0 : smoothstep(frame.spot_dir_cos_outer.w, max(frame.spot_col_cos_inner.w, frame.spot_dir_cos_outer.w + 1.0e-4), cos_a);
             vec3 srad = frame.spot_col_cos_inner.rgb * (atten * cone);
             float sdiff = max(dot(n, sl), 0.0);
             vec3 sh = normalize(sl + view_dir);

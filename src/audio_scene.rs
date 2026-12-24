@@ -173,7 +173,7 @@ impl AudioScene {
         let cull_thresh = cfg.cull_gain_threshold.max(0.);
         let max_gain = cfg.max_source_gain.max(0.);
         let mut stats = OcclusionStats::default();
-        let mut evaluated = 0usize;
+        let mut evaluated_cached = 0usize;
         let start = self.occlusion_cursor;
         let source_count = scene
             .components
@@ -216,7 +216,9 @@ impl AudioScene {
                 stats.deferred += 1;
                 return binding.cached_occlusion.map_or(1., |c| c.3);
             }
-            evaluated += 1;
+            if binding.cached_occlusion.is_some() {
+                evaluated_cached += 1;
+            }
             let blocked = |ray: Vec3| {
                 let length = ray.length();
                 length > 0.
@@ -249,8 +251,8 @@ impl AudioScene {
             gain
         });
         if res.is_ok() {
-            if source_count > 0 && (stats.deferred > 0 || evaluated > 0) {
-                self.occlusion_cursor = (start + evaluated.max(1)) % source_count;
+            if source_count > 0 && (stats.deferred > 0 || evaluated_cached > 0) {
+                self.occlusion_cursor = (start + evaluated_cached.max(1)) % source_count;
             }
             self.occlusion_stats = stats;
         }
@@ -301,7 +303,11 @@ impl AudioScene {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
         let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
-        let alpha = self.doppler_smoothing.clamp(0.01, 1.0);
+        let alpha = if self.doppler_smoothing.is_finite() {
+            self.doppler_smoothing.clamp(0.01, 1.0)
+        } else {
+            0.35
+        };
         if derive_vel {
             if let Some(prev) = self.prev_listener_pos
                 && listener.velocity == Vec3::ZERO
@@ -350,7 +356,10 @@ impl AudioScene {
                     }
                 } else {
                     for k in 0..total {
-                        self.order_scratch.push((start + k) % total);
+                        let idx = (start + k) % total;
+                        if self.control.contains(col.values[idx].handle) {
+                            self.order_scratch.push(idx);
+                        }
                     }
                 }
                 #[cfg(not(feature = "audio-occlusion"))]

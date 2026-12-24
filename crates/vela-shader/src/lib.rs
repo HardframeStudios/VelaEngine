@@ -19,6 +19,9 @@ pub const LOD_GLSL: &str = include_str!("../shaders/lod.glsl");
 /// Shared GLSL header bundled with `vela-shader` (`shaders/material_maps.glsl`): PBR material map bindings.
 #[cfg(feature = "glsl")]
 pub const MATERIAL_MAPS_GLSL: &str = include_str!("../shaders/material_maps.glsl");
+/// Shared GLSL header bundled with `vela-shader` (`shaders/parallax.glsl`): binding-free height-ray & self-shadow helpers.
+#[cfg(feature = "glsl")]
+pub const PARALLAX_GLSL: &str = include_str!("../shaders/parallax.glsl");
 
 pub mod background;
 pub mod contract;
@@ -35,6 +38,7 @@ pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;
 pub mod material;
+pub mod reflect;
 pub mod tsl;
 pub mod tsl_ctrl;
 pub mod tsl_ops;
@@ -56,6 +60,7 @@ pub use glsl::{
     shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+pub use reflect::{ReflectedBlock, ReflectedMember};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{
     FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,

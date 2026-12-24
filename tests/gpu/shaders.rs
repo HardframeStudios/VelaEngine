@@ -224,6 +224,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "gpu-skinning"))
         + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")))
         + usize::from(cfg!(feature = "crawler-view"))
+        + usize::from(cfg!(feature = "hud-images"))
         + usize::from(cfg!(feature = "debug-draw"));
     assert_eq!(root.len(), total);
     let mut checked = 0usize;
@@ -232,6 +233,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "scene" => Cow::Borrowed(gpu::SHADER),
             #[cfg(feature = "debug-draw")]
             "debug_lines" => Cow::Borrowed(vela::debug_draw::DEBUG_LINES_SHADER),
+            #[cfg(feature = "hud-images")]
+            "hud_image" => Cow::Borrowed(vela::hud::HUD_IMAGE_SHADER),
             #[cfg(feature = "particle-sprites")]
             "sprites" => Cow::Borrowed(gpu::effects::SPRITES_SHADER),
             #[cfg(feature = "gpu-water")]
@@ -964,5 +967,203 @@ fn shader_contract_rejects_invalid_glsl_and_mismatches() -> TestResult {
         matches!(undeclared, Err(ShaderError::ContractMismatch(_))),
         "{undeclared:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn glsl_switch_return_parallax_reflection_and_common_material_preview() -> TestResult {
+    use naga::{
+        back,
+        proc::{BoundsCheckPolicies, BoundsCheckPolicy},
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    use vela::shader::{
+        PARALLAX_GLSL, ShaderContract, StageMask, compile_glsl_str, compile_preprocessed,
+        preprocess_str_with_includes,
+    };
+
+    let check_all_backends = |label: &str, wgsl: &str| -> TestResult {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .map_err(|e| format!("{label} WGSL parse: {}", e.emit_to_string(wgsl)))?;
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .map_err(|e| format!("{label} validate: {e}"))?;
+        let _ = back::spv::write_vec(&module, &info, &back::spv::Options::default(), None)
+            .map_err(|e| format!("{label} SPV: {e}"))?;
+        let _ = back::msl::write_string(
+            &module,
+            &info,
+            &back::msl::Options {
+                bounds_check_policies: BoundsCheckPolicies {
+                    index: BoundsCheckPolicy::ReadZeroSkipWrite,
+                    buffer: BoundsCheckPolicy::ReadZeroSkipWrite,
+                    image_load: BoundsCheckPolicy::ReadZeroSkipWrite,
+                    binding_array: BoundsCheckPolicy::ReadZeroSkipWrite,
+                },
+                ..Default::default()
+            },
+            &back::msl::PipelineOptions::default(),
+        )
+        .map_err(|e| format!("{label} MSL: {e}"))?;
+        let _ = back::hlsl::Writer::new(
+            String::new(),
+            &back::hlsl::Options::default(),
+            &back::hlsl::PipelineOptions::default(),
+        )
+        .write(&module, &info, None)
+        .map_err(|e| format!("{label} HLSL: {e}"))?;
+        Ok(())
+    };
+
+    // 1. Lookup `switch` with `case N: return ...; default: return ...;` translates cleanly across backends.
+    let switch_glsl = r#"#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer Out { uint values[]; };
+uint lookup(uint k) {
+    switch (k) {
+        case 0u: return 10u;
+        case 1u: return 20u;
+        case 2u: return 30u;
+        default: return 99u;
+    }
+}
+void main() {
+    values[gl_GlobalInvocationID.x] = lookup(gl_GlobalInvocationID.x);
+}
+"#;
+    let sw_compiled = compile_glsl_str(
+        switch_glsl,
+        &[],
+        ShaderContract::new("switch_lookup")
+            .storage_rw(0, 0, "out", StageMask::COMPUTE, Some(4))
+            .compute_entry("main", [1, 1, 1]),
+    )?;
+    check_all_backends("switch_lookup", &sw_compiled.wgsl)?;
+
+    // 2. CompiledShader member-offset reflection detects swapped lanes and generates Rust offset constants.
+    let reflect_glsl = r#"#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(std140, set = 0, binding = 0) uniform MaterialBlock {
+    vec4 albedo_rough;
+    vec4 metal_ao;
+    vec4 coat_params;
+} mat;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 dst[]; };
+void main() {
+    dst[0] = mat.albedo_rough + mat.metal_ao + mat.coat_params;
+}
+"#;
+    let ref_compiled = compile_glsl_str(
+        reflect_glsl,
+        &[],
+        ShaderContract::new("reflect_test")
+            .uniform(0, 0, "mat", StageMask::COMPUTE, Some(48))
+            .storage_rw(0, 1, "dst", StageMask::COMPUTE, Some(16))
+            .compute_entry("main", [1, 1, 1]),
+    )?;
+    assert_eq!(ref_compiled.member_offset(0, 0, "albedo_rough"), Some(0));
+    assert_eq!(ref_compiled.member_offset(0, 0, "metal_ao"), Some(16));
+    assert_eq!(ref_compiled.member_offset(0, 0, "coat_params"), Some(32));
+    ref_compiled.assert_member_offsets(
+        0,
+        0,
+        &[("albedo_rough", 0), ("metal_ao", 16), ("coat_params", 32)],
+    )?;
+    assert!(
+        ref_compiled
+            .assert_member_offsets(0, 0, &[("metal_ao", 0), ("albedo_rough", 16)])
+            .is_err(),
+        "swapped equal-sized lanes must fail assert_member_offsets"
+    );
+    let block = ref_compiled.block(0, 0).ok_or("missing reflected block")?;
+    let rs = block.generate_offsets_rs("MAT_");
+    assert!(rs.contains("pub const MAT_ALBEDO_ROUGH: u32 = 0;"));
+    assert!(rs.contains("pub const MAT_METAL_AO: u32 = 16;"));
+    assert!(rs.contains("pub const MAT_COAT_PARAMS: u32 = 32;"));
+
+    // 3. Binding-free `parallax.glsl` helper compiles and translates across all Naga backends.
+    let parallax_glsl = format!(
+        r#"#version 450
+#ifdef ENTRY_vertex
+layout(location = 0) out vec2 v_uv;
+void main() {{
+    vec2 p = vec2(float((gl_VertexIndex & 1) * 4 - 1), float(((gl_VertexIndex >> 1) & 1) * 4 - 1));
+    v_uv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}}
+#endif
+#ifdef ENTRY_fragment
+layout(set = 0, binding = 0) uniform texture2D h_tex;
+layout(set = 0, binding = 1) uniform sampler h_samp;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o_color;
+{PARALLAX_GLSL}
+void main() {{
+    vec2 dx = dFdx(v_uv);
+    vec2 dy = dFdy(v_uv);
+    vec3 hit = height_ray_march(h_tex, h_samp, vec4(1.0, 0.0, 0.0, 0.0), v_uv, dx, dy, normalize(vec3(0.3, 0.2, 0.9)), 0.05, 8);
+    float s = height_ray_shadow(h_tex, h_samp, vec4(1.0, 0.0, 0.0, 0.0), hit.xy, hit.z, dx, dy, normalize(vec3(0.4, 0.3, 0.85)), 0.05, 6);
+    o_color = vec4(hit, s);
+}}
+#endif
+"#
+    );
+    let px_compiled = compile_glsl_str(
+        &parallax_glsl,
+        &[],
+        ShaderContract::new("parallax_helper_test")
+            .texture_2d(0, 0, "h_tex", StageMask::FRAGMENT, true)
+            .sampler(0, 1, "h_samp", StageMask::FRAGMENT)
+            .vertex_entry("vertex")
+            .fragment_entry("fragment"),
+    )?;
+    check_all_backends("parallax_helper", &px_compiled.wgsl)?;
+
+    // 4. Fullscreen procedural material preview using `vela_lighting::shader_include_dir()` + `common.glsl` + `ggx_interval`.
+    #[cfg(feature = "lighting")]
+    {
+        let preview_glsl = r#"#version 450
+#ifdef ENTRY_vertex
+layout(location = 0) out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexIndex & 1) * 4 - 1), float(((gl_VertexIndex >> 1) & 1) * 4 - 1));
+    v_uv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+#endif
+#ifdef ENTRY_fragment
+#include "common.glsl"
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o_color;
+void main() {
+    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 v = vec3(0.0, 0.0, 1.0);
+    vec3 l = normalize(vec3(0.4, 0.6, 0.7));
+    vec3 albedo = vec3(0.7, 0.25, 0.18);
+    vec3 f0 = vec3(0.04);
+    float rough = 0.3;
+    float nv = clamp(dot(n, v), 0.001, 1.0);
+    BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
+    BrdfSplit split = eval_pbr_split(energy, f0, rough, n, v, l);
+    vec3 ao = ao_multibounce(0.85, albedo);
+    float window_w = ggx_interval(0.35, 0.15, rough * rough);
+    vec3 radiance = (split.diffuse + split.specular) * 2.5
+        + energy.diffuse * ao * 0.2
+        + energy.specular * window_w * 0.5;
+    o_color = vec4(tonemap(radiance), 1.0);
+}
+#endif
+"#;
+        let include_dir = vela::lighting::shader_include_dir();
+        let pre = preprocess_str_with_includes(preview_glsl, &[std::path::Path::new(include_dir)])?;
+        let mat_compiled = compile_preprocessed(
+            pre,
+            ShaderContract::new("material_preview")
+                .vertex_entry("vertex")
+                .fragment_entry("fragment"),
+        )?;
+        check_all_backends("material_preview", &mat_compiled.wgsl)?;
+    }
+
     Ok(())
 }

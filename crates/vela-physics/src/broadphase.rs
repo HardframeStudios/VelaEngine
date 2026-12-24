@@ -102,8 +102,8 @@ impl Packet {
     pub fn bounds(&self, lane: usize) -> Aabb {
         let mn = Vec3::new(self.min[0][lane], self.min[1][lane], self.min[2][lane]);
         let mx = Vec3::new(self.max[0][lane], self.max[1][lane], self.max[2][lane]);
-        let center = (mn + mx) * 0.5;
-        let half = (mx - mn) * 0.5;
+        let center = mn * 0.5 + mx * 0.5;
+        let half = (mx * 0.5 - mn * 0.5).max(Vec3::ZERO);
         Aabb { center, half }
     }
     pub fn scalar(&self, min: Vec3, max: Vec3) -> u32 {
@@ -385,20 +385,20 @@ impl SpatialWorld {
             stack[0].write(0);
             while len != 0 {
                 len -= 1;
-                // SAFETY: every slot below `len` was initialized when pushed, and every BVH link
-                // refers to a valid index in `self.nodes` / `self.colliders`.
-                let node = unsafe { self.nodes.get_unchecked(stack[len].assume_init()) };
+                // SAFETY: every slot below `len` was initialized when pushed.
+                let idx = unsafe { stack[len].assume_init() };
+                let Some(node) = self.nodes.get(idx) else {
+                    continue;
+                };
                 let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
                 if node.leaf {
                     while hits != 0 {
                         let lane = hits.trailing_zeros() as usize;
                         hits &= hits - 1;
-                        // SAFETY: `hits` is masked to `node.count <= 4`, and leaf links index `self.colliders`.
-                        let c = unsafe {
-                            self.colliders
-                                .get_unchecked(*node.links.get_unchecked(lane))
-                        };
-                        if filter.accepts(c) {
+                        if let Some(&cid) = node.links.get(lane)
+                            && let Some(c) = self.colliders.get(cid)
+                            && filter.accepts(c)
+                        {
                             visit(c, node.bounds.bounds(lane));
                         }
                     }
@@ -473,9 +473,11 @@ impl SpatialWorld {
                 stack[0].write((0, init_mask));
                 while len != 0 {
                     len -= 1;
-                    // SAFETY: slots below `len` were initialized when pushed; node indices are valid.
+                    // SAFETY: slots below `len` were initialized when pushed.
                     let (idx, active) = unsafe { stack[len].assume_init() };
-                    let node = unsafe { self.nodes.get_unchecked(idx) };
+                    let Some(node) = self.nodes.get(idx) else {
+                        continue;
+                    };
                     let valid = (1u32 << node.count) - 1;
                     let mut child_masks = [0u64; 4];
 
@@ -529,10 +531,11 @@ impl SpatialWorld {
                             if cm == 0 {
                                 continue;
                             }
-                            // SAFETY: `lane < node.count <= 4` and leaf link indexes `self.colliders`.
-                            let c = unsafe {
-                                self.colliders
-                                    .get_unchecked(*node.links.get_unchecked(lane))
+                            let Some(&cid) = node.links.get(lane) else {
+                                continue;
+                            };
+                            let Some(c) = self.colliders.get(cid) else {
+                                continue;
                             };
                             if !filter.accepts(c) {
                                 continue;
@@ -600,6 +603,64 @@ pub struct SoaBoxes64<'a> {
 /// SIMD 4-wide (NEON/SSE2) / 8-wide (AVX2) overlap test of one child AABB `[cmin, cmax]`
 /// against up to 64 active query boxes in SoA layout.
 #[inline(always)]
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub fn test_soa_queries_64_avx2(
+    cmin: [f32; 3],
+    cmax: [f32; 3],
+    active: u64,
+    limit: usize,
+    q: &SoaBoxes64<'_>,
+) -> u64 {
+    use core::arch::x86_64::*;
+    let limit = limit.min(64);
+    // SAFETY: AVX2 enabled by target_feature; `g + 8 <= limit <= 64` keeps every 8-lane load in bounds.
+    unsafe {
+        let cminx = _mm256_set1_ps(cmin[0]);
+        let cmaxx = _mm256_set1_ps(cmax[0]);
+        let cminy = _mm256_set1_ps(cmin[1]);
+        let cmaxy = _mm256_set1_ps(cmax[1]);
+        let cminz = _mm256_set1_ps(cmin[2]);
+        let cmaxz = _mm256_set1_ps(cmax[2]);
+        let mut out = 0u64;
+        let mut g = 0usize;
+        while g + 8 <= limit {
+            let byte = (active >> g) & 0xFF;
+            if byte != 0 {
+                let mx = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(cminx, _mm256_loadu_ps(q.max_x.as_ptr().add(g))),
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(cmaxx, _mm256_loadu_ps(q.min_x.as_ptr().add(g))),
+                );
+                let my = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(cminy, _mm256_loadu_ps(q.max_y.as_ptr().add(g))),
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(cmaxy, _mm256_loadu_ps(q.min_y.as_ptr().add(g))),
+                );
+                let mz = _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LE_OQ>(cminz, _mm256_loadu_ps(q.max_z.as_ptr().add(g))),
+                    _mm256_cmp_ps::<_CMP_GE_OQ>(cmaxz, _mm256_loadu_ps(q.min_z.as_ptr().add(g))),
+                );
+                let hit8 = _mm256_movemask_ps(_mm256_and_ps(mx, _mm256_and_ps(my, mz))) as u64;
+                out |= (hit8 & byte) << g;
+            }
+            g += 8;
+        }
+        while g < limit {
+            if (active >> g) & 1 != 0
+                && cmin[0] <= q.max_x[g]
+                && cmax[0] >= q.min_x[g]
+                && cmin[1] <= q.max_y[g]
+                && cmax[1] >= q.min_y[g]
+                && cmin[2] <= q.max_z[g]
+                && cmax[2] >= q.min_z[g]
+            {
+                out |= 1u64 << g;
+            }
+            g += 1;
+        }
+        out
+    }
+}
+
 pub fn test_soa_queries_64(
     cmin: [f32; 3],
     cmax: [f32; 3],
@@ -607,10 +668,13 @@ pub fn test_soa_queries_64(
     padded: usize,
     q: &SoaBoxes64<'_>,
 ) -> u64 {
+    let limit = padded.min(64);
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;
-        // SAFETY: NEON is mandatory on aarch64; `g + 4 <= padded <= 64` keeps every 4-lane load in bounds.
+        let mut out = 0u64;
+        let mut g = 0usize;
+        // SAFETY: NEON is enabled; `g + 4 <= limit <= 64` guarantees every 4-lane load stays in bounds.
         unsafe {
             let lane_bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
             let cminx = vdupq_n_f32(cmin[0]);
@@ -619,9 +683,7 @@ pub fn test_soa_queries_64(
             let cmaxy = vdupq_n_f32(cmax[1]);
             let cminz = vdupq_n_f32(cmin[2]);
             let cmaxz = vdupq_n_f32(cmax[2]);
-            let mut out = 0u64;
-            let mut g = 0usize;
-            while g < padded {
+            while g + 4 <= limit {
                 let nib = (active >> g) & 0xF;
                 if nib != 0 {
                     let mx = vandq_u32(
@@ -644,13 +706,32 @@ pub fn test_soa_queries_64(
                 }
                 g += 4;
             }
-            out
         }
+        while g < limit {
+            if (active >> g) & 1 != 0
+                && cmin[0] <= q.max_x[g]
+                && cmax[0] >= q.min_x[g]
+                && cmin[1] <= q.max_y[g]
+                && cmax[1] >= q.min_y[g]
+                && cmin[2] <= q.max_z[g]
+                && cmax[2] >= q.min_z[g]
+            {
+                out |= 1u64 << g;
+            }
+            g += 1;
+        }
+        out
     }
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime detection confirmed AVX2 support.
+            return unsafe { test_soa_queries_64_avx2(cmin, cmax, active, limit, q) };
+        }
         use core::arch::x86_64::*;
-        // SAFETY: SSE2 is enabled; `g + 4 <= padded <= 64` keeps every unaligned 4-lane load in bounds.
+        let mut out = 0u64;
+        let mut g = 0usize;
+        // SAFETY: SSE2 is enabled; `g + 4 <= limit <= 64` guarantees every 4-lane load stays in bounds.
         unsafe {
             let cminx = _mm_set1_ps(cmin[0]);
             let cmaxx = _mm_set1_ps(cmax[0]);
@@ -658,9 +739,7 @@ pub fn test_soa_queries_64(
             let cmaxy = _mm_set1_ps(cmax[1]);
             let cminz = _mm_set1_ps(cmin[2]);
             let cmaxz = _mm_set1_ps(cmax[2]);
-            let mut out = 0u64;
-            let mut g = 0usize;
-            while g < padded {
+            while g + 4 <= limit {
                 let nib = (active >> g) & 0xF;
                 if nib != 0 {
                     let mx = _mm_and_ps(
@@ -680,8 +759,21 @@ pub fn test_soa_queries_64(
                 }
                 g += 4;
             }
-            out
         }
+        while g < limit {
+            if (active >> g) & 1 != 0
+                && cmin[0] <= q.max_x[g]
+                && cmax[0] >= q.min_x[g]
+                && cmin[1] <= q.max_y[g]
+                && cmax[1] >= q.min_y[g]
+                && cmin[2] <= q.max_z[g]
+                && cmax[2] >= q.min_z[g]
+            {
+                out |= 1u64 << g;
+            }
+            g += 1;
+        }
+        out
     }
     #[cfg(not(all(
         feature = "simd",

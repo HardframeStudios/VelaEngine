@@ -94,7 +94,7 @@ pub fn resolve_blocks_scalar(
         hits: 0,
     };
     for blk in blocks {
-        let mut bits = blk.active_mask;
+        let mut bits = blk.active_mask & 0xF;
         while bits != 0 {
             let k = bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -142,21 +142,34 @@ pub fn resolve_blocks_with_limit(
             let vox = vdupq_n_f32(old_p.x);
             let voy = vdupq_n_f32(old_p.y);
             let voz = vdupq_n_f32(old_p.z);
+            let mut slo = acc.p.min(old_p) - Vec3::splat(r);
+            let mut shi = acc.p.max(old_p) + Vec3::splat(r);
+            let mut vslox = vdupq_n_f32(slo.x);
+            let mut vsloy = vdupq_n_f32(slo.y);
+            let mut vsloz = vdupq_n_f32(slo.z);
+            let mut vshix = vdupq_n_f32(shi.x);
+            let mut vshiy = vdupq_n_f32(shi.y);
+            let mut vshiz = vdupq_n_f32(shi.z);
+            let mut vpx = vdupq_n_f32(acc.p.x);
+            let mut vpy = vdupq_n_f32(acc.p.y);
+            let mut vpz = vdupq_n_f32(acc.p.z);
             for blk in blocks {
-                let slo = acc.p.min(old_p) - Vec3::splat(r);
-                let shi = acc.p.max(old_p) + Vec3::splat(r);
                 let mx = vandq_u32(
-                    vcgeq_f32(vdupq_n_f32(shi.x), vld1q_f32(blk.min_x.as_ptr())),
-                    vcleq_f32(vdupq_n_f32(slo.x), vld1q_f32(blk.max_x.as_ptr())),
+                    vcgeq_f32(vshix, vld1q_f32(blk.min_x.as_ptr())),
+                    vcleq_f32(vslox, vld1q_f32(blk.max_x.as_ptr())),
                 );
                 let my = vandq_u32(
-                    vcgeq_f32(vdupq_n_f32(shi.y), vld1q_f32(blk.min_y.as_ptr())),
-                    vcleq_f32(vdupq_n_f32(slo.y), vld1q_f32(blk.max_y.as_ptr())),
+                    vcgeq_f32(vshiy, vld1q_f32(blk.min_y.as_ptr())),
+                    vcleq_f32(vsloy, vld1q_f32(blk.max_y.as_ptr())),
                 );
                 let mz = vandq_u32(
-                    vcgeq_f32(vdupq_n_f32(shi.z), vld1q_f32(blk.min_z.as_ptr())),
-                    vcleq_f32(vdupq_n_f32(slo.z), vld1q_f32(blk.max_z.as_ptr())),
+                    vcgeq_f32(vshiz, vld1q_f32(blk.min_z.as_ptr())),
+                    vcleq_f32(vsloz, vld1q_f32(blk.max_z.as_ptr())),
                 );
+                let aabb_m = vandq_u32(vandq_u32(mx, my), mz);
+                if vmaxvq_u32(aabb_m) == 0 {
+                    continue;
+                }
                 let nx = vld1q_f32(blk.nx.as_ptr());
                 let ny = vld1q_f32(blk.ny.as_ptr());
                 let nz = vld1q_f32(blk.nz.as_ptr());
@@ -166,30 +179,36 @@ pub fn resolve_blocks_with_limit(
                     vd,
                 );
                 let d_now = vsubq_f32(
-                    vfmaq_f32(
-                        vfmaq_f32(
-                            vmulq_f32(nx, vdupq_n_f32(acc.p.x)),
-                            ny,
-                            vdupq_n_f32(acc.p.y),
-                        ),
-                        nz,
-                        vdupq_n_f32(acc.p.z),
-                    ),
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(nx, vpx), ny, vpy), nz, vpz),
                     vd,
                 );
                 let plane_ok = vandq_u32(
                     vcgeq_f32(d_old, vneg),
                     vandq_u32(vcgeq_f32(d_now, vback), vcltq_f32(d_now, vr)),
                 );
-                let m = vandq_u32(vandq_u32(vandq_u32(mx, my), mz), plane_ok);
+                let m = vandq_u32(aabb_m, plane_ok);
                 if vmaxvq_u32(m) == 0 {
                     continue;
                 }
-                let mut bits = vaddvq_u32(vandq_u32(m, lane_bits)) & blk.active_mask;
+                let mut bits = vaddvq_u32(vandq_u32(m, lane_bits)) & (blk.active_mask & 0xF);
+                let prev_hits = acc.hits;
                 while bits != 0 {
                     let k = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     resolve_lane(blk, k, sweep, &mut acc);
+                }
+                if acc.hits != prev_hits {
+                    slo = acc.p.min(old_p) - Vec3::splat(r);
+                    shi = acc.p.max(old_p) + Vec3::splat(r);
+                    vslox = vdupq_n_f32(slo.x);
+                    vsloy = vdupq_n_f32(slo.y);
+                    vsloz = vdupq_n_f32(slo.z);
+                    vshix = vdupq_n_f32(shi.x);
+                    vshiy = vdupq_n_f32(shi.y);
+                    vshiz = vdupq_n_f32(shi.z);
+                    vpx = vdupq_n_f32(acc.p.x);
+                    vpy = vdupq_n_f32(acc.p.y);
+                    vpz = vdupq_n_f32(acc.p.z);
                 }
             }
         }
@@ -211,21 +230,34 @@ pub fn resolve_blocks_with_limit(
             let vox = _mm_set1_ps(old_p.x);
             let voy = _mm_set1_ps(old_p.y);
             let voz = _mm_set1_ps(old_p.z);
+            let mut slo = acc.p.min(old_p) - Vec3::splat(r);
+            let mut shi = acc.p.max(old_p) + Vec3::splat(r);
+            let mut vslox = _mm_set1_ps(slo.x);
+            let mut vsloy = _mm_set1_ps(slo.y);
+            let mut vsloz = _mm_set1_ps(slo.z);
+            let mut vshix = _mm_set1_ps(shi.x);
+            let mut vshiy = _mm_set1_ps(shi.y);
+            let mut vshiz = _mm_set1_ps(shi.z);
+            let mut vpx = _mm_set1_ps(acc.p.x);
+            let mut vpy = _mm_set1_ps(acc.p.y);
+            let mut vpz = _mm_set1_ps(acc.p.z);
             for blk in blocks {
-                let slo = acc.p.min(old_p) - Vec3::splat(r);
-                let shi = acc.p.max(old_p) + Vec3::splat(r);
                 let mx = _mm_and_ps(
-                    _mm_cmpge_ps(_mm_set1_ps(shi.x), _mm_load_ps(blk.min_x.as_ptr())),
-                    _mm_cmple_ps(_mm_set1_ps(slo.x), _mm_load_ps(blk.max_x.as_ptr())),
+                    _mm_cmpge_ps(vshix, _mm_load_ps(blk.min_x.as_ptr())),
+                    _mm_cmple_ps(vslox, _mm_load_ps(blk.max_x.as_ptr())),
                 );
                 let my = _mm_and_ps(
-                    _mm_cmpge_ps(_mm_set1_ps(shi.y), _mm_load_ps(blk.min_y.as_ptr())),
-                    _mm_cmple_ps(_mm_set1_ps(slo.y), _mm_load_ps(blk.max_y.as_ptr())),
+                    _mm_cmpge_ps(vshiy, _mm_load_ps(blk.min_y.as_ptr())),
+                    _mm_cmple_ps(vsloy, _mm_load_ps(blk.max_y.as_ptr())),
                 );
                 let mz = _mm_and_ps(
-                    _mm_cmpge_ps(_mm_set1_ps(shi.z), _mm_load_ps(blk.min_z.as_ptr())),
-                    _mm_cmple_ps(_mm_set1_ps(slo.z), _mm_load_ps(blk.max_z.as_ptr())),
+                    _mm_cmpge_ps(vshiz, _mm_load_ps(blk.min_z.as_ptr())),
+                    _mm_cmple_ps(vsloz, _mm_load_ps(blk.max_z.as_ptr())),
                 );
+                let aabb_m = _mm_and_ps(_mm_and_ps(mx, my), mz);
+                if _mm_movemask_ps(aabb_m) == 0 {
+                    continue;
+                }
                 let nx = _mm_load_ps(blk.nx.as_ptr());
                 let ny = _mm_load_ps(blk.ny.as_ptr());
                 let nz = _mm_load_ps(blk.nz.as_ptr());
@@ -239,11 +271,8 @@ pub fn resolve_blocks_with_limit(
                 );
                 let d_now = _mm_sub_ps(
                     _mm_add_ps(
-                        _mm_add_ps(
-                            _mm_mul_ps(nx, _mm_set1_ps(acc.p.x)),
-                            _mm_mul_ps(ny, _mm_set1_ps(acc.p.y)),
-                        ),
-                        _mm_mul_ps(nz, _mm_set1_ps(acc.p.z)),
+                        _mm_add_ps(_mm_mul_ps(nx, vpx), _mm_mul_ps(ny, vpy)),
+                        _mm_mul_ps(nz, vpz),
                     ),
                     vd,
                 );
@@ -251,14 +280,26 @@ pub fn resolve_blocks_with_limit(
                     _mm_cmpge_ps(d_old, vneg),
                     _mm_and_ps(_mm_cmpge_ps(d_now, vback), _mm_cmplt_ps(d_now, vr)),
                 );
-                let mask = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(_mm_and_ps(mx, my), mz), plane_ok))
-                    as u32
-                    & blk.active_mask;
-                let mut bits = mask;
+                let mut bits =
+                    _mm_movemask_ps(_mm_and_ps(aabb_m, plane_ok)) as u32 & (blk.active_mask & 0xF);
+                let prev_hits = acc.hits;
                 while bits != 0 {
                     let k = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     resolve_lane(blk, k, sweep, &mut acc);
+                }
+                if acc.hits != prev_hits {
+                    slo = acc.p.min(old_p) - Vec3::splat(r);
+                    shi = acc.p.max(old_p) + Vec3::splat(r);
+                    vslox = _mm_set1_ps(slo.x);
+                    vsloy = _mm_set1_ps(slo.y);
+                    vsloz = _mm_set1_ps(slo.z);
+                    vshix = _mm_set1_ps(shi.x);
+                    vshiy = _mm_set1_ps(shi.y);
+                    vshiz = _mm_set1_ps(shi.z);
+                    vpx = _mm_set1_ps(acc.p.x);
+                    vpy = _mm_set1_ps(acc.p.y);
+                    vpz = _mm_set1_ps(acc.p.z);
                 }
             }
         }

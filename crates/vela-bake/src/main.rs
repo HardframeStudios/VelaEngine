@@ -193,7 +193,14 @@ pub fn main() -> Result<()> {
             "--fold-constants" => opts.fold_constant_maps = true,
             "--preserve-orm-height" => opts.preserve_orm_height = true,
             "--toksvig" => opts.toksvig_strength = value()?.parse::<f32>()?.max(0.0),
-            "--scene-sidecar" => opts.scene_sidecar = Some(PathBuf::from(value()?)),
+            "--scene-sidecar" => {
+                #[cfg(not(feature = "scene"))]
+                bail!("--scene-sidecar requires building vela-bake with `--features scene`");
+                #[cfg(feature = "scene")]
+                {
+                    opts.scene_sidecar = Some(PathBuf::from(value()?));
+                }
+            }
             "--linear" => opts.linear = true,
             "--dag" | "--virtualize" => opts.build_dag = true,
             "--dag-quality" => {
@@ -335,6 +342,20 @@ pub fn main() -> Result<()> {
         );
         return Ok(());
     }
+    #[cfg(not(feature = "animation"))]
+    ensure!(
+        !output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vanim")),
+        ".vanim output requires building vela-bake with `--features animation`"
+    );
+    #[cfg(not(feature = "audio"))]
+    ensure!(
+        !output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("vaud")),
+        ".vaud output requires building vela-bake with `--features audio`"
+    );
     ensure!(
         output
             .extension()

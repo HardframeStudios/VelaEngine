@@ -165,7 +165,7 @@ const _: () = assert!(size_of::<CrawlerHdrUniform>() == 192);
 
 /// Build the index buffer for a segmented tube of `bead_count` beads (matching `crawlers_hdr.glsl`).
 pub fn crawler_tube_indices(bead_count: u32) -> Vec<u16> {
-    let beads = bead_count.max(2);
+    let beads = bead_count.clamp(2, (u16::MAX as u32 / SIDES - 5) / 2 + 1);
     let rings = (beads - 1) * 2 + 5;
     let mut indices = Vec::with_capacity(((rings - 1) * SIDES * 6) as usize);
     for ring in 0..rings - 1 {

@@ -120,6 +120,96 @@ impl VoiceBudget {
             voices[c.slot].mix_prepared(output, bus, c.params);
         }
     }
+
+    /// Budgeted variant of [`crate::Mixer::render_with_sends`], enforcing voice limits, priority
+    /// virtualization, and [`VoiceStats`] across separated dry and reverb-send buses.
+    pub fn mix_with_sends(
+        &mut self,
+        voices: &mut [Voice],
+        dry: &mut [Frame],
+        reverb_send: &mut [Frame],
+        bus: &Bus,
+    ) {
+        self.stats = VoiceStats::default();
+        self.candidates.clear();
+        let len = dry.len().min(reverb_send.len());
+        if len == 0 || bus.rate == 0 {
+            return;
+        }
+        let limit = self.limit.min(self.candidates.capacity() / 2);
+        for slot in 0..voices.len() {
+            let voice = &mut voices[slot];
+            let Some(params) = voice.prepare(bus) else {
+                continue;
+            };
+            let send = voice.send;
+            let dry_g = if send.dry.is_finite() {
+                send.dry.abs()
+            } else {
+                0.
+            };
+            let rev_g = if send.reverb.is_finite() {
+                send.reverb.abs()
+            } else {
+                0.
+            };
+            let send_scale = dry_g.max(rev_g);
+            let [l, r] = params.target;
+            let mut peak = l.abs().max(r.abs()) * send_scale;
+            if voice.ramps.gain_left > 0 {
+                let [a, b] = voice.ramps.gain(params.target);
+                peak = peak.max(a.abs().max(b.abs()) * send_scale);
+            }
+            if limit == 0 || peak <= self.threshold.max(0.) {
+                voice.advance_virtual(len, bus.rate, params);
+                self.stats.virtualized += 1;
+            } else {
+                let tie = match self.tie_breaker {
+                    TieBreaker::SlotIndex => u64::MAX - slot as u64,
+                    TieBreaker::NewestOnset => voice.onset,
+                };
+                self.candidates.push(Candidate {
+                    slot,
+                    rank: (voice.priority, peak.to_bits(), tie),
+                    params,
+                });
+                if self.candidates.len() == self.candidates.capacity() {
+                    self.prune(voices, len, bus.rate, limit);
+                }
+            }
+        }
+        self.prune(voices, len, bus.rate, limit);
+        self.stats.audible = self.candidates.len();
+        let mut scratch = [[0.0f32; 2]; 256];
+        for c in &self.candidates {
+            let voice = &mut voices[c.slot];
+            let send = voice.send;
+            let dry_g = if send.dry.is_finite() { send.dry } else { 0. };
+            let rev_g = if send.reverb.is_finite() {
+                send.reverb
+            } else {
+                0.
+            };
+            if rev_g == 0. && dry_g == 1. {
+                voice.mix_prepared(&mut dry[..len], bus, c.params);
+                continue;
+            }
+            let mut off = 0usize;
+            while off < len && voice.playing {
+                let n = (len - off).min(scratch.len());
+                let sub = &mut scratch[..n];
+                sub.fill([0.; 2]);
+                voice.mix_prepared(sub, bus, c.params);
+                if dry_g != 0. {
+                    crate::simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
+                }
+                if rev_g != 0. {
+                    crate::simd::add(&mut reverb_send[off..off + n], sub, [rev_g; 2]);
+                }
+                off += n;
+            }
+        }
+    }
 }
 
 impl Voice {
@@ -186,6 +276,14 @@ impl Voice {
         self.phase_ticks = phase;
         self.cursor = phase / rate;
         self.rendered_cursor = self.cursor;
+        if self.fade_out_left > 0 {
+            let n = u32::try_from(frames).unwrap_or(u32::MAX);
+            self.fade_out_left = self.fade_out_left.saturating_sub(n);
+            if self.fade_out_left == 0 {
+                self.fade_out_total = 0;
+                self.playing = false;
+            }
+        }
     }
 }
 
@@ -442,9 +540,12 @@ impl AudioRenderer {
                 }
             }
             Stop(h) => {
-                let fade = (self.mixer.bus.rate as f32
-                    * self.mixer.default_stop_fade_seconds.max(0.0))
-                    as u32;
+                let secs = self.mixer.default_stop_fade_seconds;
+                let fade = if secs.is_finite() && secs > 0.0 {
+                    (self.mixer.bus.rate as f32 * secs).round() as u32
+                } else {
+                    0
+                };
                 if let Some(v) = self.voice(h) {
                     v.begin_fade_out(fade);
                 }

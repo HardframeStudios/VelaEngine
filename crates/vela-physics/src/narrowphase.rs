@@ -141,6 +141,76 @@ pub fn segment_box_delta(a_in: Vec3, v_in: Vec3, half: Vec3) -> Vec3 {
     p - p.clamp(-half, half)
 }
 
+/// Closest point pair `(seg_pt, box_pt)` between segment `a + t * v` (`t in [0, 1]`) and `[-half, half]`.
+pub fn segment_box_closest(mut a: Vec3, mut v: Vec3, half: Vec3) -> (Vec3, Vec3) {
+    let mut flip = [false; 3];
+    for i in 0..3 {
+        if v[i] < 0. {
+            a[i] = -a[i];
+            v[i] = -v[i];
+            flip[i] = true;
+        }
+    }
+    let mut reg = [0i32; 3];
+    for i in 0..3 {
+        reg[i] = if a[i] < -half[i] {
+            -1
+        } else if a[i] <= half[i] {
+            0
+        } else {
+            1
+        };
+    }
+    let mut t = 0.0_f32;
+    loop {
+        let mut g = 0.0_f32;
+        let mut d2 = 0.0_f32;
+        let mut t_next = 1.0_f32;
+        let mut crossings = [f32::INFINITY; 3];
+        for i in 0..3 {
+            if reg[i] != 0 {
+                let bound = if reg[i] < 0 { -half[i] } else { half[i] };
+                g += (a[i] + v[i] * t - bound) * v[i];
+                d2 += v[i] * v[i];
+            }
+            if v[i] > 0. && reg[i] < 1 {
+                let target = if reg[i] == -1 { -half[i] } else { half[i] };
+                let tc = (target - a[i]) / v[i];
+                if tc <= 1. {
+                    crossings[i] = tc;
+                    t_next = t_next.min(tc);
+                }
+            }
+        }
+        let g_next = g + d2 * (t_next - t);
+        if d2 > 0. && g_next >= 0. {
+            t = (t - g / d2).clamp(t, t_next);
+            break;
+        }
+        t = t_next;
+        if t >= 1. {
+            t = 1.;
+            break;
+        }
+        for i in 0..3 {
+            if crossings[i] <= t_next {
+                reg[i] = if reg[i] == -1 && half[i] == 0. {
+                    1
+                } else {
+                    reg[i] + 1
+                };
+            }
+        }
+    }
+    let mut p = a + v * t;
+    for i in 0..3 {
+        if flip[i] {
+            p[i] = -p[i];
+        }
+    }
+    (p, p.clamp(-half, half))
+}
+
 /// Exact signed separation between a vertical world capsule and an oriented box.
 pub fn capsule_oriented_box(c: Capsule, b: OrientedBox) -> Option<Contact> {
     if !b.valid() {
@@ -454,18 +524,12 @@ pub fn oriented_capsule_oriented_box(
         let pt = b.center + q * pt_local;
         return Some((contact, pt));
     }
-    let delta = segment_box_delta(la, lv, b.half);
+    let (seg_p, box_p) = segment_box_closest(la, lv, b.half);
+    let delta = seg_p - box_p;
     let d2 = delta.length_squared();
     if d2 > 1e-12 {
         let dist = d2.sqrt();
         let n_local = delta / dist;
-        // Reconstruct closest point on segment by projecting clamped point back
-        // (approx midpoint on box face when touching).
-        let center_l = (la + lb) * 0.5;
-        let t =
-            ((center_l.clamp(-b.half, b.half) - la).dot(lv) / lv.length_squared()).clamp(0., 1.);
-        let seg_p = la + lv * t;
-        let box_p = seg_p.clamp(-b.half, b.half);
         let pt = b.center + q * box_p;
         return Some((
             Contact {
@@ -504,7 +568,15 @@ pub fn oriented_capsule_oriented_box(
         }
     }
     let wn = (q * best_normal).normalize();
-    let deep_end = if c.a.dot(wn) < c.b.dot(wn) { c.a } else { c.b };
+    let da = c.a.dot(wn);
+    let db = c.b.dot(wn);
+    let deep_end = if (da - db).abs() < 1e-4 {
+        c.center()
+    } else if da < db {
+        c.a
+    } else {
+        c.b
+    };
     let pt = deep_end - wn * c.radius;
     Some((
         Contact {

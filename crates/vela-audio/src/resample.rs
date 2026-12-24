@@ -392,7 +392,11 @@ impl Sinc {
     /// Sample a compact mono slice at fractional `pos` with band-limited sinc interpolation.
     #[inline]
     pub fn sample_mono(&self, samples: &[f32], pos: f64, step: f64, wrap: bool) -> f32 {
-        if samples.is_empty() {
+        if samples.is_empty()
+            || !pos.is_finite()
+            || !step.is_finite()
+            || !(0.0..samples.len() as f64).contains(&pos)
+        {
             return 0.;
         }
         let center = pos.floor() as usize;

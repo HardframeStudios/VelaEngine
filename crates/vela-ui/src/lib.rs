@@ -23,6 +23,24 @@ pub type Color = [u8; 4];
 pub type Point = [f32; 2];
 pub type Rect = [f32; 4];
 
+/// Opaque handle to a backend-registered HUD texture (atlas or cached surface).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureId(pub u32);
+
+/// Intersect two `[x, y, w, h]` rectangles, returning `[0.; 4]` if disjoint or empty.
+#[inline]
+pub fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2].max(0.)).min(b[0] + b[2].max(0.));
+    let y1 = (a[1] + a[3].max(0.)).min(b[1] + b[3].max(0.));
+    if x1 <= x0 || y1 <= y0 {
+        [0.; 4]
+    } else {
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+}
+
 /// Bitmap metrics: 8×8 cells, 11-pixel line advance at scale 1.
 pub trait Painter {
     fn rect(&mut self, rect: Rect, color: Color);
@@ -32,6 +50,10 @@ pub trait Painter {
     fn panel(&mut self, rect: Rect, paint: kit::Paint) {
         paint.rasterize(self, rect);
     }
+    /// Constrain subsequent draw calls to `rect` in painter coordinates, or clear with `None`.
+    fn set_clip(&mut self, _rect: Option<Rect>) {}
+    /// Draw a registered texture with normalized UV rectangle `[u, v, du, dv]` and linear RGBA8 tint.
+    fn image(&mut self, _rect: Rect, _texture: TextureId, _uv: Rect, _tint: Color) {}
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +228,10 @@ pub struct UiInput<'a> {
     pub accept: bool,
     /// Clear prior capture before replaying any post-reset transitions.
     pub cancel: bool,
+    /// Mouse-wheel detent scroll delta in logical lines (`[x, y]`, positive `y` = up).
+    pub scroll_lines: Point,
+    /// Precision/trackpad scroll delta in physical pixels (`[x, y]`, positive `y` = up).
+    pub scroll_pixels: Point,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {

@@ -877,10 +877,17 @@ pub fn compile(
         emit_program_wgsl(arena, &contract)
     })?;
     contract.validate_wgsl(&wgsl)?;
+    #[cfg(feature = "glsl")]
+    let layouts = naga::front::wgsl::parse_str(&wgsl)
+        .map(|m| crate::reflect::reflect_module_blocks(&m))
+        .unwrap_or_default();
+    #[cfg(not(feature = "glsl"))]
+    let layouts = Vec::new();
     Ok(CompiledShader {
         contract,
         wgsl: Cow::Owned(wgsl),
         included_files: Vec::new(),
+        layouts,
     })
 }
 

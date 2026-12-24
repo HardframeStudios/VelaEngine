@@ -52,23 +52,49 @@ impl SpatialVec {
         }
     }
 
-    /// 6D inner product `self · other` (SIMD-accelerated on NEON/SSE2).
+    /// 6D inner product `self · other` (SIMD-accelerated on NEON/SSE2 without reading `Vec3A` padding).
     #[inline(always)]
     pub fn dot(self, o: Self) -> f32 {
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {
             use core::arch::aarch64::*;
-            // SAFETY: `SpatialVec` is `#[repr(C, align(16))]` with two 16B `Vec3A`s (`[x,y,z,_]`).
-            // Zero lane 3 before horizontal add so padding cannot affect the sum.
+            // SAFETY: NEON is enabled; `vld1_f32` loads only the two initialized `[x, y]` floats
+            // from each `Vec3A` (`x` and `y` are contiguous f32 fields, never touching lane-3 padding).
             unsafe {
-                let a0 = vsetq_lane_f32::<3>(0.0, vld1q_f32((&self.ang as *const Vec3A).cast()));
-                let b0 = vld1q_f32((&o.ang as *const Vec3A).cast());
-                let a1 = vsetq_lane_f32::<3>(0.0, vld1q_f32((&self.lin as *const Vec3A).cast()));
-                let b1 = vld1q_f32((&o.lin as *const Vec3A).cast());
-                vaddvq_f32(vfmaq_f32(vmulq_f32(a0, b0), a1, b1))
+                let a_xy = vcombine_f32(
+                    vld1_f32(core::ptr::addr_of!(self.ang.x)),
+                    vld1_f32(core::ptr::addr_of!(self.lin.x)),
+                );
+                let b_xy = vcombine_f32(
+                    vld1_f32(core::ptr::addr_of!(o.ang.x)),
+                    vld1_f32(core::ptr::addr_of!(o.lin.x)),
+                );
+                let z_sum = self.ang.z.mul_add(o.ang.z, self.lin.z * o.lin.z);
+                vaddvq_f32(vmulq_f32(a_xy, b_xy)) + z_sum
             }
         }
-        #[cfg(not(all(feature = "simd", target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::*;
+            // SAFETY: SSE2 is enabled; `_mm_set_ps` initializes all 4 lanes from valid f32 fields.
+            unsafe {
+                let a_xy = _mm_set_ps(self.lin.y, self.lin.x, self.ang.y, self.ang.x);
+                let b_xy = _mm_set_ps(o.lin.y, o.lin.x, o.ang.y, o.ang.x);
+                let prod = _mm_mul_ps(a_xy, b_xy);
+                let shuf = _mm_shuffle_ps::<0x4E>(prod, prod);
+                let sum2 = _mm_add_ps(prod, shuf);
+                let shuf2 = _mm_shuffle_ps::<0xB1>(sum2, sum2);
+                let xy = _mm_cvtss_f32(_mm_add_ss(sum2, shuf2));
+                xy + self.ang.z * o.ang.z + self.lin.z * o.lin.z
+            }
+        }
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "x86_64", target_feature = "sse2")
+            )
+        )))]
         {
             self.ang.dot(o.ang) + self.lin.dot(o.lin)
         }

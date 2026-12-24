@@ -2290,3 +2290,277 @@ fn articulated_featherstone_aba_21_link_ragdoll_motors_and_contacts() {
         "impulse on head link must increase upward velocity ({pre_vy} -> {post_vy})"
     );
 }
+
+#[cfg(feature = "articulated")]
+#[test]
+fn articulated_spatial_dot_nan_padding_and_solver_invariants() {
+    use glam::{Quat, Vec3A};
+    use vela_physics::articulated::{
+        ArticulatedBody, JointKind, JointLimits, JointMotor, Link, LinkShape, SpatialInertia,
+        SpatialVec,
+    };
+
+    // 1. SpatialVec::dot must never read uninitialized/NaN Vec3A lane 3 padding.
+    let mut a = SpatialVec::new(Vec3A::new(1.0, 2.0, 3.0), Vec3A::new(4.0, 5.0, 6.0));
+    let mut b = SpatialVec::new(Vec3A::new(-2.0, 0.5, 1.0), Vec3A::new(0.25, -1.0, 2.0));
+    let nan_bits = f32::NAN.to_bits();
+    // SAFETY: Vec3A has size 16 / align 16 with 4th f32 lane padding.
+    unsafe {
+        (&mut a.ang as *mut Vec3A as *mut u32)
+            .add(3)
+            .write(nan_bits);
+        (&mut a.lin as *mut Vec3A as *mut u32)
+            .add(3)
+            .write(nan_bits);
+        (&mut b.ang as *mut Vec3A as *mut u32)
+            .add(3)
+            .write(nan_bits);
+        (&mut b.lin as *mut Vec3A as *mut u32)
+            .add(3)
+            .write(nan_bits);
+    }
+    let d = a.dot(b);
+    let expected = 1.0 * -2.0 + 2.0 * 0.5 + 3.0 * 1.0 + 4.0 * 0.25 + -5.0 + 6.0 * 2.0;
+    assert!(
+        d.is_finite() && (d - expected).abs() < 1e-5,
+        "got {d}, expected {expected}"
+    );
+
+    let empty = SpatialWorld::new(vec![]);
+
+    // 2. Cross-branch impulse propagation updates sibling link velocity after flush_velocities().
+    let sphere_inertia = SpatialInertia::sphere(2.0, 0.2);
+    let child_inertia = SpatialInertia::sphere(1.0, 0.15);
+    let links = vec![
+        Link::new(
+            None,
+            Vec3::ZERO,
+            JointKind::Fixed,
+            sphere_inertia,
+            LinkShape::Sphere {
+                offset: Vec3::ZERO,
+                radius: 0.2,
+            },
+        ),
+        Link::new(
+            Some(0),
+            Vec3::new(-0.5, 0.0, 0.0),
+            JointKind::Revolute { axis: Vec3::Z },
+            child_inertia,
+            LinkShape::Sphere {
+                offset: Vec3::ZERO,
+                radius: 0.15,
+            },
+        ),
+        Link::new(
+            Some(0),
+            Vec3::new(0.5, 0.0, 0.0),
+            JointKind::Revolute { axis: Vec3::Z },
+            child_inertia,
+            LinkShape::Sphere {
+                offset: Vec3::ZERO,
+                radius: 0.15,
+            },
+        ),
+    ];
+    let mut body = ArticulatedBody::new(links, Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY);
+    body.config.gravity = [0.0; 3];
+    body.step_world(&empty, Filter::default(), 1.0 / 120.0);
+    let left_pos = body.links[1].world_pos;
+    let right_pos = body.links[2].world_pos;
+    body.apply_world_impulse(1, Vec3::new(0.0, 4.0, 0.0), left_pos);
+    body.flush_velocities();
+    let v_right = body.point_velocity(2, right_pos);
+    assert!(
+        v_right.length() > 1e-3,
+        "impulse on left branch must propagate across root to right branch, got {v_right:?}"
+    );
+
+    let floor = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, -0.5, 0.0),
+            half: Vec3::new(20.0, 0.5, 20.0),
+        }),
+    )]);
+
+    // 3. Restitution bounce survives multi-iteration PGS solver.
+    let mut ball_link = Link::new(
+        None,
+        Vec3::ZERO,
+        JointKind::Fixed,
+        SpatialInertia::sphere(1.0, 0.2),
+        LinkShape::Sphere {
+            offset: Vec3::ZERO,
+            radius: 0.2,
+        },
+    );
+    ball_link.restitution = 0.8;
+    let mut ball = ArticulatedBody::new(vec![ball_link], Vec3::new(0.0, 0.19, 0.0), Quat::IDENTITY);
+    ball.config.gravity = [0.0; 3];
+    ball.root_vel.lin = Vec3A::new(0.0, -5.0, 0.0);
+    ball.step_world(&floor, Filter::default(), 1.0 / 120.0);
+    let vy_after = ball.root_vel.lin.y;
+    assert!(
+        vy_after > 3.5,
+        "restitution=0.8 bounce from -5 m/s must rebound near +4 m/s, got {vy_after}"
+    );
+
+    // 4. Split-impulse penetration recovery lifts body out of floor without injecting upward rebound velocity.
+    let mut sunk_link = Link::new(
+        None,
+        Vec3::ZERO,
+        JointKind::Fixed,
+        SpatialInertia::sphere(1.0, 0.2),
+        LinkShape::Sphere {
+            offset: Vec3::ZERO,
+            radius: 0.2,
+        },
+    );
+    sunk_link.restitution = 0.0;
+    let mut sunk = ArticulatedBody::new(vec![sunk_link], Vec3::new(0.0, 0.12, 0.0), Quat::IDENTITY);
+    sunk.config.gravity = [0.0; 3];
+    sunk.step_world(&floor, Filter::default(), 1.0 / 60.0);
+    assert!(
+        sunk.root_pos.y > 0.13,
+        "split impulse must depenetrate sunk sphere upward, got y={}",
+        sunk.root_pos.y
+    );
+    assert!(
+        sunk.root_vel.lin.y.abs() < 1e-2,
+        "split impulse must not inject persistent upward velocity, got {}",
+        sunk.root_vel.lin.y
+    );
+
+    // 5. Spherical swing limit under 180° twist stays finite and bounded under implicit damping.
+    let mut twisted = ArticulatedBody::new(
+        vec![
+            Link::new(
+                None,
+                Vec3::ZERO,
+                JointKind::Fixed,
+                SpatialInertia::sphere(5.0, 0.2),
+                LinkShape::Sphere {
+                    offset: Vec3::ZERO,
+                    radius: 0.2,
+                },
+            ),
+            Link::new(
+                Some(0),
+                Vec3::new(0.0, -0.4, 0.0),
+                JointKind::Spherical,
+                SpatialInertia::sphere(0.2, 0.05),
+                LinkShape::Sphere {
+                    offset: Vec3::ZERO,
+                    radius: 0.1,
+                },
+            )
+            .with_limits(JointLimits::Spherical {
+                swing_x: 0.4,
+                swing_z: 0.4,
+                twist_min: -0.5,
+                twist_max: 0.5,
+            })
+            .with_motor(JointMotor {
+                target_quat: Quat::IDENTITY,
+                stiffness: 200.0,
+                damping: 20.0,
+                max_torque: 100.0,
+                ..JointMotor::default()
+            }),
+        ],
+        Vec3::new(0.0, 2.0, 0.0),
+        Quat::IDENTITY,
+    );
+    twisted.links[1].q_quat =
+        Quat::from_rotation_y(std::f32::consts::PI) * Quat::from_rotation_x(1.2);
+    for _ in 0..30 {
+        twisted.step_world(&empty, Filter::default(), 1.0 / 120.0);
+    }
+    assert!(twisted.links[1].q_quat.is_finite() && twisted.links[1].world_pos.is_finite());
+}
+
+#[test]
+fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
+    use glam::Quat;
+    use vela_physics::broadphase::{SoaBoxes64, test_soa_queries_64};
+    use vela_physics::narrowphase::oriented_capsule_oriented_box;
+    use vela_physics::{Aabb, OrientedBox, OrientedCapsule, Ray, Shape};
+
+    // 1. Inside-origin ray hit on OrientedCapsule returns t = 0 with -dir normal.
+    let cap = OrientedCapsule::from_transform(Vec3::new(2.0, 3.0, 4.0), 1.0, 0.5, Quat::IDENTITY);
+    let inside = Ray {
+        origin: Vec3::new(2.0, 3.1, 4.0),
+        direction: Vec3::X,
+    };
+    assert_eq!(inside.oriented_capsule(cap), Some((0.0, -Vec3::X)));
+
+    // 2. Distant 10 km ray grazing OrientedCapsule remains cancellation-free.
+    let far_cap =
+        OrientedCapsule::from_transform(Vec3::new(10_000.0, 0.0, 0.0), 1.0, 0.5, Quat::IDENTITY);
+    let far_ray = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::X,
+    };
+    let (t, n) = far_ray
+        .oriented_capsule(far_cap)
+        .unwrap_or((0.0, Vec3::ZERO));
+    assert!((t - 9_999.5).abs() < 1e-2, "t={t}");
+    assert!(n.x < -0.99);
+
+    // 3. OrientedCapsule vs OrientedBox reports exact tip contact point (not midpoint).
+    let obb = OrientedBox::from_transform(
+        Aabb {
+            center: Vec3::ZERO,
+            half: Vec3::splat(1.0),
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let tilted = OrientedCapsule::from_transform(
+        Vec3::new(0.0, 2.1, 0.0),
+        1.0,
+        0.5,
+        Quat::from_rotation_z(0.5),
+    );
+    let Some((_, point)) = oriented_capsule_oriented_box(tilted, obb) else {
+        panic!("tilted capsule should touch box");
+    };
+    assert!(
+        (point.y - 1.0).abs() < 0.25,
+        "contact point should lie near top face y=1, got {point:?}"
+    );
+
+    // 4. OrientedCapsule::sweep_long accurate over 10 km.
+    let box_shape = Shape::Box(Aabb {
+        center: Vec3::new(10_000.0, 0.0, 0.0),
+        half: Vec3::splat(2.0),
+    });
+    let start_cap =
+        OrientedCapsule::from_transform(Vec3::ZERO, 0.5, 0.5, Quat::from_rotation_z(0.25));
+    let hit_long = start_cap.sweep_long(box_shape, Vec3::new(10_050.0, 0.0, 0.0));
+    assert!(
+        hit_long.is_some(),
+        "OrientedCapsule::sweep_long must detect 10 km box"
+    );
+
+    // 5. test_soa_queries_64 clamps padded > 64 without panicking or OOB.
+    let mut min_x = [9995.0f32; 64];
+    let min_y = [-5.0f32; 64];
+    let min_z = [-5.0f32; 64];
+    let mut max_x = [10005.0f32; 64];
+    let max_y = [5.0f32; 64];
+    let max_z = [5.0f32; 64];
+    min_x[1] = -100.0;
+    max_x[1] = -90.0;
+    let q = SoaBoxes64 {
+        min_x: &min_x,
+        min_y: &min_y,
+        min_z: &min_z,
+        max_x: &max_x,
+        max_y: &max_y,
+        max_z: &max_z,
+    };
+    let mask = test_soa_queries_64([9998.0, -2.0, -2.0], [10002.0, 2.0, 2.0], 0b11, 999, &q);
+    assert_eq!(mask, 0b01);
+}

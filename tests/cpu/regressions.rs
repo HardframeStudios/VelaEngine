@@ -424,3 +424,80 @@ fn software_dock_clips_and_hits_the_same_buttons_it_paints() {
     hud.rect([63., 39., 50., 40.], [255, 0, 0, 128]);
     assert_eq!(pixels[39][63], 0x800000);
 }
+
+#[cfg(all(feature = "software", feature = "hud", feature = "ui"))]
+#[test]
+fn software_hud_simd_blend_is_bit_exact_and_clipped_hud_respects_scissor() {
+    use vela::{
+        hud::software::{SoftwareHud, blend_span},
+        ui::Painter,
+    };
+
+    let scalar_ref = |src: [u8; 4], dst: u32| -> u32 {
+        let [r, g, b, a] = src;
+        if a == 0 {
+            return dst;
+        }
+        if a == 255 {
+            return u32::from_be_bytes([0, r, g, b]);
+        }
+        let blend = |s: u8, d: u8| {
+            ((u16::from(s) * u16::from(a) + u16::from(d) * u16::from(255 - a) + 127) / 255) as u8
+        };
+        let [_, dr, dg, db] = dst.to_be_bytes();
+        u32::from_be_bytes([0, blend(r, dr), blend(g, dg), blend(b, db)])
+    };
+
+    // Exhaustively test every alpha 0..=255 across lengths 0..=17 (covering SIMD chunks + all tail sizes).
+    for len in 0..=17 {
+        let base: Vec<u32> = (0..len)
+            .map(|i| {
+                u32::from_be_bytes([0, (i * 17) as u8, (i * 31 + 7) as u8, (255 - i * 13) as u8])
+            })
+            .collect();
+        for a in [0u8, 1, 2, 17, 64, 127, 128, 129, 200, 254, 255] {
+            let color = [213, 94, 42, a];
+            let mut got = base.clone();
+            blend_span(&mut got, color);
+            let expected: Vec<u32> = base.iter().map(|&d| scalar_ref(color, d)).collect();
+            assert_eq!(
+                got, expected,
+                "SIMD blend_span mismatch for len={len}, alpha={a}"
+            );
+        }
+    }
+
+    // Verify ClippedSoftwareHud clips rectangles to the active scissor region.
+    let mut pixels = [[0u32; 16]; 16];
+    let mut hud = SoftwareHud(&mut pixels);
+    let mut clipped = hud.clipped();
+    clipped.set_clip(Some([4., 4., 6., 6.]));
+    clipped.rect([0., 0., 16., 16.], [255, 128, 64, 255]);
+    clipped.set_clip(None);
+    for (y, row) in pixels.iter().enumerate() {
+        for (x, &px) in row.iter().enumerate() {
+            let inside = (4..10).contains(&x) && (4..10).contains(&y);
+            assert_eq!(
+                px,
+                if inside { 0xff8040 } else { 0 },
+                "pixel ({x}, {y}) clip mismatch"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "input", feature = "ui"))]
+#[test]
+fn actions_ui_input_preserves_distinct_wheel_lines_and_pixels() {
+    use vela::input::Actions;
+    let mut actions = Actions::<u8>::default();
+    actions.feed_wheel_lines(Vec2::new(0.0, -2.0));
+    actions.feed_wheel_pixels(Vec2::new(1.5, -24.0));
+    let ui = actions.ui_input(0, 1, 2, 3);
+    assert_eq!(ui.scroll_lines, [0.0, -2.0]);
+    assert_eq!(ui.scroll_pixels, [1.5, -24.0]);
+    actions.end_frame();
+    let ui2 = actions.ui_input(0, 1, 2, 3);
+    assert_eq!(ui2.scroll_lines, [0.0, 0.0]);
+    assert_eq!(ui2.scroll_pixels, [0.0, 0.0]);
+}

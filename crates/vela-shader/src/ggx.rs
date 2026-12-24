@@ -72,3 +72,53 @@ pub fn specular_sky_weight(ny: f32, ry: f32, rough: f32) -> f32 {
     let t = support + (1.0 - support) * a * a;
     0.5 + 0.5 * (lobe * (1.0 - t) + ny * t)
 }
+
+/// Projected 1D GGX slope CDF `0.5 * (1 + x / sqrt(x^2 + alpha^2))` matching `lighting.glsl::ggx_cdf`.
+#[inline]
+pub fn ggx_cdf(x: f32, alpha: f32) -> f32 {
+    if !x.is_finite() || !alpha.is_finite() {
+        return 0.5;
+    }
+    let a = alpha.max(0.0);
+    if a <= 1.0e-6 {
+        return if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    0.5 + 0.5 * (x / (x * x + a * a).sqrt())
+}
+
+/// Projected 1D GGX weight integrated over `[center - half_width, center + half_width]`,
+/// matching `lighting.glsl::ggx_interval` with cancellation-free tail evaluation.
+#[inline]
+pub fn ggx_interval(center: f32, half_width: f32, alpha: f32) -> f32 {
+    if !center.is_finite() || !half_width.is_finite() || !alpha.is_finite() || half_width <= 0.0 {
+        return 0.0;
+    }
+    let h = half_width;
+    let hi = center + h;
+    let lo = center - h;
+    let a = alpha.max(0.0);
+    let a2 = a * a;
+    if a2 <= 1.0e-12 {
+        return if hi > 0.0 && lo < 0.0 {
+            1.0
+        } else if hi == 0.0 || lo == 0.0 {
+            0.5
+        } else {
+            0.0
+        };
+    }
+    let s_hi = (hi * hi + a2).sqrt();
+    let s_lo = (lo * lo + a2).sqrt();
+    if hi * lo > 0.0 {
+        let denom = s_hi * s_lo * (hi.abs() * s_lo + lo.abs() * s_hi);
+        ((2.0 * a2 * center.abs() * h) / denom.max(1.0e-30)).clamp(0.0, 1.0)
+    } else {
+        (0.5 * (hi / s_hi - lo / s_lo)).clamp(0.0, 1.0)
+    }
+}

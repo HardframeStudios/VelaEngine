@@ -411,14 +411,13 @@ pub fn save_ppm_rgb(width: u32, height: u32, rgb: &[u8], path: &str) -> std::io:
 }
 
 /// Save packed RGB24 bytes to `path` (`.png` when `devtools-capture` is enabled, otherwise binary PPM).
+/// Streams PNG directly to a buffered file writer with zero RGB copies and zero intermediate PNG buffer.
 pub fn save_rgb_image(width: u32, height: u32, rgb: &[u8], path: &str) -> std::io::Result<()> {
     #[cfg(feature = "devtools-capture")]
     if path.ends_with(".png") {
-        let png = Image::new(width, height, rgb.to_vec())
-            .map_err(std::io::Error::other)?
-            .encode()
-            .map_err(std::io::Error::other)?;
-        return std::fs::write(path, png);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        write_png_rgb(&mut out, width, height, rgb)?;
+        return out.flush();
     }
     save_ppm_rgb(width, height, rgb, path)
 }
@@ -432,15 +431,7 @@ pub fn save_image(
 ) -> std::io::Result<()> {
     let mut rgb = Vec::new();
     let (w, h) = read_rgb(device, queue, color, &mut rgb)?;
-    #[cfg(feature = "devtools-capture")]
-    if path.ends_with(".png") {
-        let png = Image::new(w, h, rgb)
-            .map_err(std::io::Error::other)?
-            .encode()
-            .map_err(std::io::Error::other)?;
-        return std::fs::write(path, png);
-    }
-    save_ppm_rgb(w, h, &rgb, path)
+    save_rgb_image(w, h, &rgb, path)
 }
 
 /// Pooled variant of [`save_image`] reusing both the GPU staging buffer and CPU `rgb` buffer.
@@ -573,9 +564,16 @@ pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Stream packed RGB8 bytes as a PNG directly into any `Write` sink without copying `rgb`
+/// or allocating an intermediate PNG buffer.
+#[cfg(feature = "devtools-capture")]
+pub use vela_devtools::write_png_rgb;
+
 /// Standalone PNG encoder for packed RGB8 bytes without requiring an [`Inspector`].
+/// Encodes directly from the borrowed slice into a preallocated `Vec<u8>` (zero RGB copies).
 #[cfg(feature = "devtools-capture")]
 pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> std::io::Result<Vec<u8>> {
-    let image = super::Image::new(width, height, rgb.to_vec()).map_err(std::io::Error::other)?;
-    Ok(image.encode().map_err(std::io::Error::other)?.to_vec())
+    let mut out = Vec::with_capacity((rgb.len() / 2).max(1024));
+    write_png_rgb(&mut out, width, height, rgb)?;
+    Ok(out)
 }

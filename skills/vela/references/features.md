@@ -9,7 +9,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Need | Features |
 | --- | --- |
 | Live PNG/comic; H.264 | `devtools-capture` (default); `devtools-video` (`ffmpeg`) |
-| Offscreen HUD + editor | `devtools,ui-kit` (+ `input`, `ui-charts`) |
+| Offscreen HUD + editor | `devtools,ui-kit` (+ `input`, `ui-charts`, opt-in `ui-editor`, opt-in `hud-images`) |
 | Custom passes + TAA | `devtools,taa` (`taa`→`post`→`gpu,hdr`) |
 | Forward PBR RGBA8 | `devtools,pbr,texture-rgba8` |
 | Lit scalar / +area & local shadows | `devtools,lighting` / `devtools,lighting,area-lights,local-shadows` |

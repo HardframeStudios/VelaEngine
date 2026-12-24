@@ -298,8 +298,15 @@ impl Voice {
             self.fade_out_left = 0;
             self.fade_out_total = 0;
             self.playing = false;
-        } else if self.fade_out_left == 0 || frames < self.fade_out_left {
+        } else if self.fade_out_left == 0 {
             self.fade_out_total = frames;
+            self.fade_out_left = frames;
+        } else if frames < self.fade_out_left && self.fade_out_total > 0 {
+            let ratio = f64::from(self.fade_out_total) / f64::from(self.fade_out_left);
+            self.fade_out_total = (f64::from(frames) * ratio)
+                .round()
+                .clamp(f64::from(frames), f64::from(u32::MAX))
+                as u32;
             self.fade_out_left = frames;
         }
     }
@@ -915,34 +922,52 @@ impl Mixer {
     /// [`SendGain`] with zero heap allocations, allowing dry close-mic SFX/UI to bypass reverb.
     pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
         let len = dry.len().min(reverb_send.len());
-        dry[..len].fill([0.; 2]);
-        reverb_send[..len].fill([0.; 2]);
+        let (dry, rev) = (&mut dry[..len], &mut reverb_send[..len]);
+        dry.fill([0.; 2]);
+        rev.fill([0.; 2]);
         if self.bus.rate == 0 || len == 0 {
             return;
         }
-        let mut scratch = [[0.0f32; 2]; 256];
-        for voice in &mut self.voices {
-            let send = voice.send;
-            if send.reverb == 0. && send.dry == 1. {
-                voice.mix(&mut dry[..len], &self.bus);
-                continue;
-            }
-            let Some(params) = voice.prepare(&self.bus) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, &self.bus, params);
-                if send.dry != 0. {
-                    simd::add(&mut dry[off..off + n], sub, [send.dry; 2]);
+        let mut budgeted = false;
+        #[cfg(feature = "voices")]
+        if let Some(budget) = &mut self.budget {
+            budget.mix_with_sends(&mut self.voices, dry, rev, &self.bus);
+            budgeted = true;
+        }
+        if !budgeted {
+            let mut scratch = [[0.0f32; 2]; 256];
+            for voice in &mut self.voices {
+                let dry_g = if voice.send.dry.is_finite() {
+                    voice.send.dry
+                } else {
+                    0.
+                };
+                let rev_g = if voice.send.reverb.is_finite() {
+                    voice.send.reverb
+                } else {
+                    0.
+                };
+                if rev_g == 0. && dry_g == 1. {
+                    voice.mix(dry, &self.bus);
+                    continue;
                 }
-                if send.reverb != 0. {
-                    simd::add(&mut reverb_send[off..off + n], sub, [send.reverb; 2]);
+                let Some(params) = voice.prepare(&self.bus) else {
+                    continue;
+                };
+                let mut off = 0usize;
+                while off < len && voice.playing {
+                    let n = (len - off).min(scratch.len());
+                    let sub = &mut scratch[..n];
+                    sub.fill([0.; 2]);
+                    voice.mix_prepared(sub, &self.bus, params);
+                    if dry_g != 0. {
+                        simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
+                    }
+                    if rev_g != 0. {
+                        simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
+                    }
+                    off += n;
                 }
-                off += n;
             }
         }
         #[cfg(feature = "stream")]
@@ -950,7 +975,7 @@ impl Mixer {
             let gain = self.bus.gain;
             #[cfg(feature = "voices")]
             let gain = gain * self.bus.gains[AudioBus::Music as usize];
-            music.mix(&mut dry[..len], gain);
+            music.mix(dry, gain);
         }
     }
 }

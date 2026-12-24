@@ -120,7 +120,7 @@ impl Image {
         })
     }
     pub fn encode(&self) -> Result<Arc<[u8]>, png::EncodingError> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity((self.rgb.len() / 2).max(1024));
         let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
@@ -166,4 +166,32 @@ impl Frame {
         self.metrics.insert(key.into(), value.into());
         self
     }
+}
+
+/// Stream packed top-down RGB8 bytes as a PNG directly into `writer` with zero pixel copies
+/// and zero intermediate PNG buffer allocation.
+pub fn write_png_rgb<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3));
+    if width == 0 || height == 0 || expected != Some(rgb.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid RGB dimensions",
+        ));
+    }
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut png_writer = encoder.write_header().map_err(std::io::Error::other)?;
+    png_writer
+        .write_image_data(rgb)
+        .map_err(std::io::Error::other)?;
+    png_writer.finish().map_err(std::io::Error::other)
 }

@@ -30,3 +30,5 @@ actions
 ## Orbit Camera Rig (`vela::input::{OrbitRig, OrbitInput, OrbitEvent}`)
 
 `OrbitRig` stores spherical camera state (`yaw`, `pitch`, `distance`, `target`, clamp bounds) with `eye()`, `transform()`, `drag(dx, dy)`, `zoom(scroll)`, and `orbit_step(dt)` without duplicating spherical trig per scene. On desktop (`desktop` feature), `OrbitInput` tracks mouse drag/wheel state from `WindowEvent` and returns `OrbitEvent::{None, Moved, Reset}`.
+
+- **Distinct scroll units for UI (`ui`+`input`):** `Actions` accumulates `MouseScrollDelta::LineDelta` in `actions.wheel_lines` and `PixelDelta` in `actions.wheel_pixels` separately (also injectable via `feed_wheel_lines` / `feed_wheel_pixels`), forwarding them to `UiInput::{scroll_lines, scroll_pixels}` (reset in `end_frame()` / `cancel()`). `vela::ui::kit::scroll_y` multiplies `scroll_lines` by logical `line_height` and divides `scroll_pixels` by `Surface::zoom`.

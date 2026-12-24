@@ -160,3 +160,103 @@ fn budget_finishes_bus_fade_before_virtualizing() {
         assert_eq!(*frame, [127_usize.saturating_sub(i) as f32 / 128.; 2]);
     }
 }
+
+#[test]
+fn virtual_looping_voice_stops_and_sends_respect_budget_and_dsp_edge_cases() {
+    // 1. Virtualized looping voice must complete stop fade-out cleanly instead of leaking slot.
+    let mut mix = Mixer::new(48000, 1);
+    mix.budget = Some(VoiceBudget::new(1));
+    let mut voice = Voice::new(Clip::mono(48000, &[1.; 64])).repeat();
+    voice.begin_fade_out(64);
+    mix.voices.push(voice);
+    mix.bus.gains[AudioBus::Effects as usize] = 0.;
+    let mut scratch = [[0.; 2]; 256];
+    for _ in 0..4 {
+        mix.render(&mut scratch);
+    }
+    assert!(
+        !mix.voices[0].playing,
+        "stopped virtualized looping voice must finish playing instead of leaking slot"
+    );
+
+    // 2. Mixer::render_with_sends enforces VoiceBudget & sanitizes NaN send gains.
+    let mut send_mix = Mixer::new(48000, 1);
+    send_mix.budget = Some(VoiceBudget::new(1));
+    for i in 0..4 {
+        let mut v = Voice::new(Clip::mono(48000, &[0.5; 64])).repeat();
+        v.priority = i as u8;
+        v.send = SendGain::new(1.0, f32::NAN);
+        send_mix.voices.push(v);
+    }
+    let mut main_out = [[0.; 2]; 32];
+    let mut send_out = [[0.; 2]; 32];
+    send_mix.render_with_sends(&mut main_out, &mut send_out);
+    assert!(
+        send_mix
+            .budget
+            .as_ref()
+            .is_some_and(|b| b.stats.virtualized >= 3)
+    );
+    assert!(
+        main_out
+            .iter()
+            .all(|f| f[0].is_finite() && f[1].is_finite())
+    );
+    assert!(
+        send_out
+            .iter()
+            .all(|f| f[0].is_finite() && f[1].is_finite())
+    );
+
+    // 3. BiquadFilter low sample rate and NaN input/gain safety.
+    #[cfg(feature = "efx")]
+    {
+        use vela_audio::efx::{BiquadFilter, BiquadKind, SoftLimiter};
+        let mut eq = BiquadFilter::new(BiquadKind::LowPass, 4, 1000.0, 0.707);
+        eq.set_params(BiquadKind::Peaking { gain_db: f32::NAN }, 4, 1000.0, 0.707);
+        let mut buf = [
+            [f32::NAN, 0.5],
+            [0.25, f32::INFINITY],
+            [0.1, -0.1],
+            [0.0, 0.0],
+        ];
+        eq.process(&mut buf);
+        assert!(buf.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+
+        // 4. SoftLimiter NaN ceiling / threshold sanitization.
+        let lim = SoftLimiter {
+            threshold: f32::NAN,
+            ceiling: f32::NAN,
+            stereo_linked: true,
+        };
+        let mut lbuf = [[2.0, -2.0]; 8];
+        lim.process(&mut lbuf);
+        assert!(lbuf.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+    }
+
+    // 5. Resampler Sinc::sample_mono OOB / NaN safety.
+    let sinc = vela_audio::resample::Sinc::default();
+    let samples = [0.25f32, 0.5, 0.75, 1.0];
+    assert_eq!(sinc.sample_mono(&samples, f64::NAN, 1.0, false), 0.0);
+    assert_eq!(sinc.sample_mono(&samples, -100.0, 1.0, false), 0.0);
+    assert_eq!(sinc.sample_mono(&samples, 1e12, 1.0, false), 0.0);
+
+    // 6. Archive compact mono roundtrip & short-slice decoder bounds safety.
+    #[cfg(feature = "archive")]
+    {
+        let mono_clip = Clip::mono_compact(48000, vec![0.0, 0.25, -0.5, 0.75]);
+        let mut bytes = Vec::new();
+        mono_clip
+            .write(&mut bytes)
+            .unwrap_or_else(|e| panic!("write failed: {e}"));
+        let decoded =
+            Clip::from_archive(&bytes).unwrap_or_else(|e| panic!("from_archive failed: {e}"));
+        assert_eq!(decoded.frame_count(), mono_clip.frame_count());
+        assert!((decoded.frames[2][0] - decoded.frames[2][1]).abs() < 1e-4);
+
+        let mut frames = [[0.0f32; 2]; 8];
+        vela_audio::archive::decode_i16_to_frames(&[1000i16, 2000], 2, &mut frames);
+        vela_audio::archive::decode_i16_le_bytes_to_frames(&[1u8, 2, 3], 2, &mut frames);
+        assert!(frames.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+    }
+}

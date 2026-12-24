@@ -439,11 +439,13 @@ impl Asset<'_> {
             }
         }
         let plan = plan_extra_layers(device, &existing, &base_counts, extra)?;
-        let table = self.material_table(
+        let shared_sampler = SamplerConfig::default().create(device);
+        let mut table = self.material_table(
             |index| {
                 if let Some(img) = &self.images[index] {
                     if plan.per_binding[index].is_empty() {
-                        img.upload(device, queue).map(Some)
+                        img.upload_with_sampler(device, queue, 0, shared_sampler.clone())
+                            .map(Some)
                     } else {
                         img.upload_with_extra(device, queue, &plan.per_binding[index])
                             .map(Some)
@@ -455,8 +457,9 @@ impl Asset<'_> {
                     Ok(None)
                 }
             },
-            || scalar_binding(device),
+            || scalar_binding_with_sampler(device, shared_sampler.clone()),
         )?;
+        table.set_shared_sampler(shared_sampler);
         Ok((table, plan.ids))
     }
 
@@ -545,7 +548,12 @@ pub fn combine_resident_with_extra(
         format,
         mip_count,
     };
-    let combined = Texture::allocate(device, combined_layout)?;
+    let combined = match resident {
+        Some((tex, _)) => {
+            Texture::allocate_with_shared_sampler(device, combined_layout, tex.sampler.clone())?
+        }
+        None => Texture::allocate(device, combined_layout)?,
+    };
     if let Some((tex, _)) = resident {
         let mut encoder = device.create_command_encoder(&w::CommandEncoderDescriptor {
             label: Some("vela residency extra copy"),

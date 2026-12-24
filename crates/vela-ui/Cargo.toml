@@ -10,6 +10,7 @@ repository.workspace = true
 simd = []
 kit = []
 charts = ["kit"]
+editor = ["kit"]
 
 [lib]
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.

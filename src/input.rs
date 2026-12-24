@@ -131,6 +131,10 @@ pub struct Actions<A> {
     pub actions: Vec<Action<A>>,
     pub cursor: Option<Vec2>,
     pub cancelled: bool,
+    /// Accumulated line-detent scroll delta for the current frame (`positive y` = up).
+    pub wheel_lines: Vec2,
+    /// Accumulated physical-pixel scroll delta for the current frame (`positive y` = up).
+    pub wheel_pixels: Vec2,
 }
 impl<A> Default for Actions<A> {
     fn default() -> Self {
@@ -138,6 +142,8 @@ impl<A> Default for Actions<A> {
             actions: Vec::with_capacity(16),
             cursor: None,
             cancelled: false,
+            wheel_lines: Vec2::ZERO,
+            wheel_pixels: Vec2::ZERO,
         }
     }
 }
@@ -234,6 +240,22 @@ impl<A: Copy + Eq> Actions<A> {
             navigate: i32::from(self.state(next).pressed) - i32::from(self.state(previous).pressed),
             accept: self.state(accept).pressed,
             cancel: self.cancelled,
+            scroll_lines: self.wheel_lines.to_array(),
+            scroll_pixels: self.wheel_pixels.to_array(),
+        }
+    }
+    /// Accumulate a line-detent wheel scroll delta (e.g. mouse wheel) for the current frame.
+    #[inline]
+    pub fn feed_wheel_lines(&mut self, delta: Vec2) {
+        if delta.x.is_finite() && delta.y.is_finite() {
+            self.wheel_lines += delta;
+        }
+    }
+    /// Accumulate a physical-pixel wheel scroll delta (e.g. trackpad) for the current frame.
+    #[inline]
+    pub fn feed_wheel_pixels(&mut self, delta: Vec2) {
+        if delta.x.is_finite() && delta.y.is_finite() {
+            self.wheel_pixels += delta;
         }
     }
     #[inline]
@@ -268,6 +290,8 @@ impl<A: Copy + Eq> Actions<A> {
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.cursor = None;
+        self.wheel_lines = Vec2::ZERO;
+        self.wheel_pixels = Vec2::ZERO;
         for a in &mut self.actions {
             for b in &mut a.bindings {
                 b.raw = 0.;
@@ -282,6 +306,8 @@ impl<A: Copy + Eq> Actions<A> {
     }
     pub fn end_frame(&mut self) {
         self.cancelled = false;
+        self.wheel_lines = Vec2::ZERO;
+        self.wheel_pixels = Vec2::ZERO;
         for a in &mut self.actions {
             // Held buttons and absolute axes keep their composed value.
             let mut changed = false;
@@ -375,8 +401,15 @@ pub mod desktop {
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let (x, y) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (*x, *y),
-                        MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            self.feed_wheel_lines(Vec2::new(*x, *y));
+                            (*x, *y)
+                        }
+                        MouseScrollDelta::PixelDelta(p) => {
+                            let (px, py) = (p.x as f32, p.y as f32);
+                            self.feed_wheel_pixels(Vec2::new(px, py));
+                            (px, py)
+                        }
                     };
                     self.feed(Control::WheelX, x);
                     self.feed(Control::WheelY, y);

@@ -62,7 +62,9 @@ impl BiquadFilter {
             return;
         }
         let sr = f64::from(sample_rate);
-        let freq = f64::from(freq_hz).clamp(5.0, sr * 0.49);
+        let max_freq = (sr * 0.49).max(1e-3);
+        let min_freq = 5.0_f64.min(max_freq);
+        let freq = f64::from(freq_hz).clamp(min_freq, max_freq);
         let q = f64::from(q).max(0.05);
         let w0 = core::f64::consts::TAU * freq / sr;
         let (sin_w, cos_w) = w0.sin_cos();
@@ -87,7 +89,12 @@ impl BiquadFilter {
                 1.0 - alpha,
             ),
             BiquadKind::LowShelf { gain_db } => {
-                let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+                let g = if gain_db.is_finite() {
+                    f64::from(gain_db).clamp(-60.0, 60.0)
+                } else {
+                    0.0
+                };
+                let a = 10.0_f64.powf(g / 40.0);
                 let two_sa = 2.0 * a.sqrt() * alpha;
                 let ap1 = a + 1.0;
                 let am1 = a - 1.0;
@@ -101,7 +108,12 @@ impl BiquadFilter {
                 )
             }
             BiquadKind::HighShelf { gain_db } => {
-                let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+                let g = if gain_db.is_finite() {
+                    f64::from(gain_db).clamp(-60.0, 60.0)
+                } else {
+                    0.0
+                };
+                let a = 10.0_f64.powf(g / 40.0);
                 let two_sa = 2.0 * a.sqrt() * alpha;
                 let ap1 = a + 1.0;
                 let am1 = a - 1.0;
@@ -115,7 +127,12 @@ impl BiquadFilter {
                 )
             }
             BiquadKind::Peaking { gain_db } => {
-                let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+                let g = if gain_db.is_finite() {
+                    f64::from(gain_db).clamp(-60.0, 60.0)
+                } else {
+                    0.0
+                };
+                let a = 10.0_f64.powf(g / 40.0);
                 (
                     1.0 + alpha * a,
                     -2.0 * cos_w,
@@ -172,10 +189,13 @@ impl BiquadFilter {
                 let vb2 = vdup_n_f32(self.b2);
                 let va1 = vdup_n_f32(-self.a1);
                 let va2 = vdup_n_f32(-self.a2);
+                let vmax = vdup_n_f32(f32::MAX);
+                let vzero = vdup_n_f32(0.0);
                 let mut s1 = vld1_f32(self.s1.as_ptr());
                 let mut s2 = vld1_f32(self.s2.as_ptr());
                 for frame in frames.iter_mut() {
-                    let x = vld1_f32(frame.as_ptr());
+                    let raw = vld1_f32(frame.as_ptr());
+                    let x = vbsl_f32(vcle_f32(vabs_f32(raw), vmax), raw, vzero);
                     let y = vfma_f32(s1, vb0, x);
                     s1 = vfma_f32(vfma_f32(s2, vb1, x), va1, y);
                     s2 = vfma_f32(vmul_f32(vb2, x), va2, y);
@@ -197,17 +217,18 @@ impl BiquadFilter {
                 let vb2 = _mm_set1_ps(self.b2);
                 let va1 = _mm_set1_ps(self.a1);
                 let va2 = _mm_set1_ps(self.a2);
+                let sign_mask = _mm_set1_ps(-0.0);
+                let vmax = _mm_set1_ps(f32::MAX);
                 let mut s1 = _mm_setr_ps(self.s1[0], self.s1[1], 0.0, 0.0);
                 let mut s2 = _mm_setr_ps(self.s2[0], self.s2[1], 0.0, 0.0);
                 for frame in frames.iter_mut() {
-                    let x = _mm_setr_ps(frame[0], frame[1], 0.0, 0.0);
+                    let raw = _mm_castpd_ps(_mm_load_sd(frame.as_ptr().cast()));
+                    let finite = _mm_cmple_ps(_mm_andnot_ps(sign_mask, raw), vmax);
+                    let x = _mm_and_ps(raw, finite);
                     let y = _mm_add_ps(_mm_mul_ps(vb0, x), s1);
                     s1 = _mm_add_ps(_mm_sub_ps(_mm_mul_ps(vb1, x), _mm_mul_ps(va1, y)), s2);
                     s2 = _mm_sub_ps(_mm_mul_ps(vb2, x), _mm_mul_ps(va2, y));
-                    let mut tmp = [0.0f32; 4];
-                    _mm_storeu_ps(tmp.as_mut_ptr(), y);
-                    frame[0] = tmp[0];
-                    frame[1] = tmp[1];
+                    _mm_store_sd(frame.as_mut_ptr().cast(), _mm_castps_pd(y));
                 }
                 let mut t1 = [0.0f32; 4];
                 let mut t2 = [0.0f32; 4];
@@ -278,8 +299,16 @@ impl SoftLimiter {
         if !x.is_finite() {
             return 0.0;
         }
-        let ceiling = self.ceiling.clamp(1e-4, 1.0);
-        let thresh = self.threshold.clamp(0.0, ceiling - 1e-5);
+        let ceiling = if self.ceiling.is_finite() {
+            self.ceiling.clamp(1e-4, 1.0)
+        } else {
+            1.0
+        };
+        let thresh = if self.threshold.is_finite() {
+            self.threshold.clamp(0.0, ceiling - 1e-5)
+        } else {
+            (ceiling * 0.85).min(ceiling - 1e-5)
+        };
         let head = ceiling - thresh;
         let ax = x.abs();
         if ax <= thresh {
@@ -295,8 +324,16 @@ impl SoftLimiter {
         if frames.is_empty() {
             return;
         }
-        let ceiling = self.ceiling.clamp(1e-4, 1.0);
-        let thresh = self.threshold.clamp(0.0, ceiling - 1e-5);
+        let ceiling = if self.ceiling.is_finite() {
+            self.ceiling.clamp(1e-4, 1.0)
+        } else {
+            1.0
+        };
+        let thresh = if self.threshold.is_finite() {
+            self.threshold.clamp(0.0, ceiling - 1e-5)
+        } else {
+            (ceiling * 0.85).min(ceiling - 1e-5)
+        };
         let head = ceiling - thresh;
         let inv_head = head.recip();
 

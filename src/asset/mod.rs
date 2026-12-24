@@ -422,7 +422,7 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
         self.instantiate_with_static(scene, false)
     }
 
-    fn instantiate_with_static(
+    pub fn instantiate_with_static(
         &self,
         scene: &mut Scene,
         static_caster: bool,
@@ -560,7 +560,9 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
         } else {
             1.0
         };
-        let mut to_remove = Vec::new();
+        let mut to_remove = Vec::with_capacity(self.nodes.len() / 4);
+        let mut base_radii: std::collections::HashMap<Object, f32> =
+            std::collections::HashMap::with_capacity(by_name.len());
         for (idx, ((n, name), &obj)) in self.nodes.iter().zip(&resolved).enumerate() {
             if n.geometry == 0 {
                 continue;
@@ -577,7 +579,9 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
             let geom = self.geometries[(n.geometry - 1) as usize].clone();
             if let Some(base_mesh) = scene.get_mut::<Mesh>(base_obj) {
                 let tier = rank.saturating_sub(1);
-                let radius = base_mesh.radius.max(0.1);
+                let radius = *base_radii
+                    .entry(base_obj)
+                    .or_insert_with(|| base_mesh.radius.max(1e-4));
                 let base_err = match options.thresholds.get(tier).copied() {
                     Some(LodTierThreshold::Absolute(e)) if e.is_finite() && e > 0.0 => e,
                     Some(LodTierThreshold::RelativeToRadius(r)) if r.is_finite() && r > 0.0 => {
@@ -591,7 +595,9 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                     .copied()
                     .filter(|b| b.is_finite() && *b > 0.0)
                     .unwrap_or(1.0);
-                let err = (base_err * global_bias * tier_bias).max(1e-6);
+                // Coarser LOD activates when `error <= budget * distance / scale`, so dividing by
+                // `bias > 1.0` lowers `err` and switches to coarser LODs earlier.
+                let err = (base_err / (global_bias * tier_bias)).max(1e-6);
                 if base_mesh.add_level(geom, err).is_ok() {
                     to_remove.push((idx, obj, base_obj));
                 }
@@ -599,6 +605,15 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
         }
         let attached_levels = to_remove.len();
         for (idx, obj, base_obj) in to_remove {
+            // Reparent any direct children of the folded carrier to `base_obj` so no dead handles remain.
+            for (c_idx, (child_node, _)) in self.nodes.iter().enumerate() {
+                if child_node.parent == (idx + 1) as u32
+                    && let Some(child_obj) = objects[c_idx]
+                    && child_obj != obj
+                {
+                    let _ = scene.set_parent(child_obj, Some(base_obj));
+                }
+            }
             let _ = scene.remove(obj);
             objects[idx] = None;
             resolved[idx] = base_obj;
@@ -652,7 +667,7 @@ pub struct LodInstantiation {
     pub attached_levels: usize,
 }
 
-fn parse_lod_carrier_name(name: &str) -> Option<(&str, usize)> {
+pub fn parse_lod_carrier_name(name: &str) -> Option<(&str, usize)> {
     if let Some(rest) = name
         .strip_prefix("LOD")
         .or_else(|| name.strip_prefix("lod"))

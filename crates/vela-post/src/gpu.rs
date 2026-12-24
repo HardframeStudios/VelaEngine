@@ -195,6 +195,7 @@ impl PostProcessor {
         self.pipelines.custom = body
             .map(|body| self.pipelines.custom_tonemap(body))
             .transpose()?;
+        self.pipelines.custom_user_group = None;
         self.targets = None;
         self.reset_history();
         Ok(self)
@@ -213,6 +214,7 @@ impl PostProcessor {
         self.pipelines.display_transform = body
             .map(|body| self.pipelines.display_transform_pipeline(body))
             .transpose()?;
+        self.pipelines.display_user_group = None;
         self.invalidate_display_transform();
         Ok(self)
     }

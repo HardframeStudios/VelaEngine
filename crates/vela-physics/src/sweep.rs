@@ -294,7 +294,7 @@ impl SpatialWorld {
 impl OrientedCapsule {
     #[inline]
     pub fn sweep_tolerance(self) -> f32 {
-        (self.radius * 1e-4).max(1e-5)
+        1e-5 * self.radius.min(1.)
     }
 
     /// Conservative advancement of an oriented capsule along `delta` against `shape`.
@@ -302,10 +302,107 @@ impl OrientedCapsule {
         if !self.valid() || !delta.is_finite() {
             return None;
         }
+        if delta.abs().max_element() > 4096. * self.radius {
+            return self.sweep_long(shape, delta);
+        }
+        self.advance_with(shape, delta, || {
+            shape.separation_rounding(self.a.abs().max(self.b.abs()))
+        })
+    }
+
+    /// Double-precision clipped local sweep for long casts (`delta > 4096 * radius`), matching
+    /// [`Capsule::sweep_long`] to prevent tunneling thin walls at multi-kilometer distances.
+    pub fn sweep_long(self, shape: Shape, delta: Vec3) -> Option<SweepHit> {
+        let bounds = shape.bounds();
+        let origin = bounds.center;
+        let center = self.center();
+        let half_axis = (self.b - self.a) * 0.5;
+        let direction = delta.to_array().map(f64::from);
+        let major = delta.abs().max_position();
+        let speed = direction[major];
+        if speed == 0. {
+            return self.advance_with(shape, delta, || {
+                shape.separation_rounding(self.a.abs().max(self.b.abs()))
+            });
+        }
+        let project =
+            |p: Vec3, i: usize| f64::from(p[i]) * speed - f64::from(p[major]) * direction[i];
+        let offset = [0, 1, 2].map(|i| (project(center, i) - project(origin, i)) / speed);
+        let plane = f64::from(origin[major]);
+        let from = f64::from(center[major]);
+        let mut start = (from - plane) / speed;
+        let mut end = (from + speed - plane) / speed;
+        let half = self.bounds().half;
+        for (axis, d) in direction.into_iter().enumerate() {
+            let extent =
+                f64::from(bounds.half[axis]) + f64::from(half[axis]) + f64::from(self.radius);
+            if d == 0. {
+                if offset[axis].abs() > extent {
+                    return None;
+                }
+                continue;
+            }
+            let a = (-extent - offset[axis]) / d;
+            let b = (extent - offset[axis]) / d;
+            start = start.max(a.min(b));
+            end = end.min(a.max(b));
+        }
+        if start > end {
+            return None;
+        }
+        let local = match shape {
+            Shape::Box(b) => Shape::Box(crate::Aabb {
+                center: Vec3::ZERO,
+                ..b
+            }),
+            Shape::OrientedBox(b) => Shape::OrientedBox(crate::OrientedBox {
+                center: Vec3::ZERO,
+                ..b
+            }),
+            Shape::Sphere(s) => Shape::Sphere(crate::Sphere {
+                center: Vec3::ZERO,
+                ..s
+            }),
+            Shape::Capsule(c) => Shape::Capsule(Capsule {
+                center: Vec3::ZERO,
+                ..c
+            }),
+            Shape::OrientedCapsule(c) => Shape::OrientedCapsule(OrientedCapsule {
+                a: c.a - origin,
+                b: c.b - origin,
+                radius: c.radius,
+            }),
+            Shape::Triangle(t) => Shape::Triangle(t.map(|p| p - origin)),
+        };
+        let local_center =
+            Vec3::from_array([0, 1, 2].map(|i| (offset[i] + direction[i] * start) as f32));
+        let body = Self {
+            a: local_center - half_axis,
+            b: local_center + half_axis,
+            radius: self.radius,
+        };
+        let travel = Vec3::from_array(direction.map(|d| (d * (end - start)) as f32));
+        let rounding = shape.separation_rounding(self.a.abs().max(self.b.abs()));
+        let mut hit = body.advance_with(local, travel, || rounding)?;
+        let local_time = start + f64::from(hit.fraction) * (end - start);
+        let t = local_time + (plane - from) / speed;
+        hit.fraction = t.clamp(0., 1.) as f32;
+        let rounded = (from + f64::from(hit.fraction) * speed - plane) / speed;
+        if hit.fraction > 0. && rounded > local_time {
+            hit.fraction = hit.fraction.next_down();
+        }
+        Some(hit)
+    }
+
+    pub fn advance_with(
+        self,
+        shape: Shape,
+        delta: Vec3,
+        rounding: impl Fn() -> f32,
+    ) -> Option<SweepHit> {
         let mut fraction = 0.;
         let mut previous = f32::NEG_INFINITY;
         let tolerance = self.sweep_tolerance();
-        let rounding = || shape.separation_rounding(self.a.abs().max(self.b.abs()));
         for _ in 0..32 {
             let step = delta * fraction;
             let body = Self {
@@ -316,7 +413,7 @@ impl OrientedCapsule {
             let contact = body.separation(shape)?;
             let closing = -contact.normal.dot(delta);
             let times = [fraction, previous];
-            match CastStep::classify(contact, closing, times, tolerance, rounding) {
+            match CastStep::classify(contact, closing, times, tolerance, &rounding) {
                 CastStep::Free => return None,
                 CastStep::Hit(contact) => return Some(SweepHit { fraction, contact }),
                 CastStep::Advance(next) => fraction = next,

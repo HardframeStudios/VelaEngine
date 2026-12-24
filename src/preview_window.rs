@@ -13,7 +13,7 @@ use crate::{
         dpi::PhysicalSize,
         event::{DeviceEvent, DeviceId, WindowEvent},
         event_loop::{ActiveEventLoop, EventLoop},
-        window::{Window, WindowId},
+        window::{Window, WindowAttributes, WindowId},
     },
 };
 use anyhow::{Context, Result, bail};
@@ -22,14 +22,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Optional hook invoked on [`WindowAttributes`] before `create_window` (shared by
+/// [`WindowConfig`] and [`crate::preview::Preview`]), allowing maximization, visibility,
+/// or min-size configuration before the initial surface size is chosen.
+pub type WindowAttributesHook = Arc<dyn Fn(WindowAttributes) -> WindowAttributes>;
+
+/// Build Vela's baseline [`WindowAttributes`] from `title` and physical `size`.
+pub fn default_window_attributes(title: &str, size: [u32; 2]) -> WindowAttributes {
+    Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(PhysicalSize::new(size[0], size[1]))
+}
+
 /// Configuration for [`run_window`] / [`run_window_with`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WindowConfig {
     pub title: String,
     pub size: [u32; 2],
     pub vsync: bool,
     pub frames: Option<u32>,
     pub power: w::PowerPreference,
+    /// Maximize the window before showing it so the first surface matches the maximized size.
+    pub maximized: bool,
+    /// Optional attribute customizer run right before `events.create_window`.
+    pub window_attributes: Option<WindowAttributesHook>,
+}
+
+impl std::fmt::Debug for WindowConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowConfig")
+            .field("title", &self.title)
+            .field("size", &self.size)
+            .field("vsync", &self.vsync)
+            .field("frames", &self.frames)
+            .field("power", &self.power)
+            .field("maximized", &self.maximized)
+            .field("has_window_attributes", &self.window_attributes.is_some())
+            .finish()
+    }
 }
 
 impl Default for WindowConfig {
@@ -40,7 +70,38 @@ impl Default for WindowConfig {
             vsync: false,
             frames: None,
             power: w::PowerPreference::HighPerformance,
+            maximized: false,
+            window_attributes: None,
         }
+    }
+}
+
+impl WindowConfig {
+    /// Request a maximized window before the first surface is created.
+    pub fn with_maximized(mut self, maximized: bool) -> Self {
+        self.maximized = maximized;
+        self
+    }
+
+    /// Attach a [`WindowAttributes`] customization hook invoked before `create_window`.
+    pub fn with_window_attributes(
+        mut self,
+        hook: impl Fn(WindowAttributes) -> WindowAttributes + 'static,
+    ) -> Self {
+        self.window_attributes = Some(Arc::new(hook));
+        self
+    }
+
+    /// Compose the final [`WindowAttributes`] from this config.
+    pub fn build_attributes(&self) -> WindowAttributes {
+        let mut attrs = default_window_attributes(self.title.as_str(), self.size);
+        if self.maximized {
+            attrs = attrs.with_maximized(true);
+        }
+        if let Some(hook) = &self.window_attributes {
+            attrs = hook(attrs);
+        }
+        attrs
     }
 }
 
@@ -74,6 +135,9 @@ pub trait WindowHost {
         None
     }
     fn on_present_mode(&mut self, _mode: w::PresentMode) {}
+    /// Delivered once immediately after window creation with `window.scale_factor()`, and on
+    /// every subsequent `WindowEvent::ScaleFactorChanged`.
+    fn on_scale_factor(&mut self, _scale: f64) {}
     fn on_window_ready(&mut self, _window: &Arc<Window>) {}
     fn cursor_icon(&self) -> Option<crate::winit::window::CursorIcon> {
         None
@@ -101,13 +165,7 @@ pub struct WindowSession {
 
 impl WindowSession {
     pub fn new(events: &ActiveEventLoop, cfg: &WindowConfig, init: HostFactory) -> Result<Self> {
-        let window = Arc::new(
-            events.create_window(
-                Window::default_attributes()
-                    .with_title(cfg.title.as_str())
-                    .with_inner_size(PhysicalSize::new(cfg.size[0], cfg.size[1])),
-            )?,
-        );
+        let window = Arc::new(events.create_window(cfg.build_attributes())?);
         let mut descriptor =
             w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
         descriptor.flags = gpu::instance_flags();
@@ -136,7 +194,17 @@ impl WindowSession {
             .context("sRGB surface needed")?;
         let mut host = init(&adapter, config.format, [config.width, config.height])?;
         host.on_present_mode(config.present_mode);
+        host.on_scale_factor(window.scale_factor());
         host.on_window_ready(&window);
+        let ready_size = window.inner_size();
+        if ready_size.width > 0
+            && ready_size.height > 0
+            && (ready_size.width != config.width || ready_size.height != config.height)
+        {
+            config.width = ready_size.width;
+            config.height = ready_size.height;
+            host.resize([config.width, config.height]);
+        }
         let device = host.device().clone();
         let queue = host.queue().clone();
         surface.configure(&device, &config);
@@ -231,6 +299,8 @@ impl WindowSession {
         }
         match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => {
+                self.pacer.hidden = false;
+                self.pacer.retry_at = None;
                 let now = Instant::now();
                 let dt = now - self.last;
                 self.last = now;
@@ -258,7 +328,7 @@ impl WindowSession {
             }
             Lost | Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                if self.pacer.occluded && self.frame_limit.is_none() {
+                if (self.pacer.occluded || self.pacer.hidden) && self.frame_limit.is_none() {
                     self.pacer.park();
                 } else {
                     self.window.request_redraw();
@@ -321,6 +391,9 @@ impl WindowSession {
             WindowEvent::Occluded(true) => {}
             WindowEvent::RedrawRequested => self.draw(events)?,
             other => {
+                if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = &other {
+                    self.host.on_scale_factor(*scale_factor);
+                }
                 self.host
                     .event(events, other, [self.config.width, self.config.height])?;
                 if let Some(icon) = self.host.cursor_icon() {
@@ -413,11 +486,13 @@ pub fn headless_adapter(power: w::PowerPreference) -> Result<w::Adapter> {
     Ok(adapter)
 }
 
-/// Create an offscreen `RENDER_ATTACHMENT | COPY_SRC` texture + view for headless rendering.
-pub fn create_headless_target(
+/// Create an offscreen texture + view with explicit [`w::TextureUsages`] (e.g. adding
+/// `TEXTURE_BINDING` for shader-generated material caches).
+pub fn create_headless_target_with_usage(
     device: &w::Device,
     size: [u32; 2],
     format: w::TextureFormat,
+    usage: w::TextureUsages,
     label: &str,
 ) -> (w::Texture, w::TextureView) {
     let texture = device.create_texture(&w::TextureDescriptor {
@@ -431,9 +506,25 @@ pub fn create_headless_target(
         sample_count: 1,
         dimension: w::TextureDimension::D2,
         format,
-        usage: w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+        usage,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
     (texture, view)
+}
+
+/// Create an offscreen `RENDER_ATTACHMENT | COPY_SRC` texture + view for headless rendering.
+pub fn create_headless_target(
+    device: &w::Device,
+    size: [u32; 2],
+    format: w::TextureFormat,
+    label: &str,
+) -> (w::Texture, w::TextureView) {
+    create_headless_target_with_usage(
+        device,
+        size,
+        format,
+        w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+        label,
+    )
 }

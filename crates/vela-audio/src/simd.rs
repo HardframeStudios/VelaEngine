@@ -518,6 +518,9 @@ pub fn add_mono(dst: &mut [Frame], src: &[Frame], gain: Frame) {
 /// using 4-wide NEON / SSE2 SIMD (zero stereo expansion!).
 #[inline]
 pub fn add_mono_samples(dst: &mut [Frame], src: &[f32], gain: Frame) {
+    if !gain[0].is_finite() || !gain[1].is_finite() || (gain[0] == 0. && gain[1] == 0.) {
+        return;
+    }
     let n = dst.len().min(src.len());
     let mut i = 0usize;
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
@@ -567,9 +570,11 @@ pub fn add_mono_samples(dst: &mut [Frame], src: &[f32], gain: Frame) {
         }
     }
     while i < n {
-        let s = src[i];
-        dst[i][0] += s * gain[0];
-        dst[i][1] += s * gain[1];
+        let s = if src[i].is_finite() { src[i] } else { 0. };
+        let l = dst[i][0] + s * gain[0];
+        let r = dst[i][1] + s * gain[1];
+        dst[i][0] = if l.is_finite() { l } else { 0. };
+        dst[i][1] = if r.is_finite() { r } else { 0. };
         i += 1;
     }
 }

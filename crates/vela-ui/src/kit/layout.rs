@@ -73,9 +73,13 @@ pub struct Layout<M> {
 pub struct Tree<M> {
     pub nodes: Vec<Layout<M>>,
     pub dialog: Option<usize>,
+    #[cfg(feature = "editor")]
+    pub popup: Option<(usize, Option<usize>, M)>,
     pub labels: String,
     #[cfg(feature = "charts")]
     pub samples: Vec<f32>,
+    /// Scratch buffer reused for `Role::Table` shared column width alignment.
+    pub col_widths: Vec<f32>,
 }
 impl<M> Default for Tree<M> {
     fn default() -> Self {
@@ -87,17 +91,25 @@ impl<M> Tree<M> {
         Self {
             nodes: Vec::with_capacity(nodes),
             dialog: None,
+            #[cfg(feature = "editor")]
+            popup: None,
             labels: String::with_capacity(bytes),
             #[cfg(feature = "charts")]
             samples: Vec::with_capacity(256),
+            col_widths: Vec::with_capacity(8),
         }
     }
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.dialog = None;
+        #[cfg(feature = "editor")]
+        {
+            self.popup = None;
+        }
         self.labels.clear();
         #[cfg(feature = "charts")]
         self.samples.clear();
+        self.col_widths.clear();
     }
     pub fn begin(&mut self, role: Role, label: &str, id: Option<M>, style: Style) -> usize {
         let index = self.nodes.len();
@@ -125,13 +137,17 @@ impl<M> Tree<M> {
     }
     /// Measure only direct children; their intrinsic sizes are already known.
     pub fn finish(&mut self, index: usize) {
+        let end = self.nodes.len();
+        self.nodes[index].end = end;
+        if self.nodes[index].role == Role::Table {
+            self.align_table_columns(index);
+        }
         let (head, children) = self.nodes.split_at_mut(index + 1);
         let node = &mut head[index];
-        node.end = index + 1 + children.len();
         let style = node.style;
         let mut size = [0_f32; 2];
         if !children.is_empty() {
-            let axis = usize::from(!matches!(node.role, Role::Row | Role::Tabs));
+            let axis = usize::from(!is_horizontal(node.role));
             let mut i = 0;
             while let Some(child) = children.get(i) {
                 if node.role == Role::Layers {
@@ -159,9 +175,89 @@ impl<M> Tree<M> {
                 size = [style.scale * 8. + 2., style.scale * 8.];
             }
         }
+        #[cfg(feature = "editor")]
+        if let Role::VirtualList {
+            row_extent,
+            total_rows,
+            ..
+        } = node.role
+        {
+            size[1] = if total_rows == 0 {
+                0.
+            } else {
+                total_rows as f32 * row_extent + total_rows.saturating_sub(1) as f32 * style.gap
+            };
+        }
         node.content = size;
         node.size = std::array::from_fn(|i| (size[i] + 2. * style.padding[i]).max(style.min[i]));
+        match node.role {
+            Role::ScrollY { max_height, .. } => {
+                node.size[1] = node.size[1].min(max_height.max(style.min[1]));
+            }
+            #[cfg(feature = "editor")]
+            Role::VirtualList { max_height, .. } | Role::Popup { max_height } => {
+                node.size[1] = node.size[1].min(max_height.max(style.min[1]));
+            }
+            _ => (),
+        }
     }
+
+    fn align_table_columns(&mut self, table_index: usize) {
+        let table_end = self.nodes[table_index].end;
+        self.col_widths.clear();
+        // Pass 1: find maximum intrinsic width for each non-grow column across sibling rows.
+        let mut r = table_index + 1;
+        while r < table_end {
+            let row_end = self.nodes[r].end;
+            if matches!(self.nodes[r].role, Role::Row | Role::SelectableRow(_)) {
+                let mut col = 0;
+                let mut c = r + 1;
+                while c < row_end {
+                    let cell = &self.nodes[c];
+                    if cell.style.grow == 0. {
+                        if col >= self.col_widths.len() {
+                            self.col_widths.resize(col + 1, 0.);
+                        }
+                        self.col_widths[col] = self.col_widths[col].max(cell.size[0]);
+                    }
+                    c = cell.end;
+                    col += 1;
+                }
+            }
+            r = row_end;
+        }
+        if self.col_widths.is_empty() {
+            return;
+        }
+        // Pass 2: apply shared column widths and recompute each row's horizontal extent.
+        let mut r = table_index + 1;
+        while r < table_end {
+            let row_end = self.nodes[r].end;
+            if matches!(self.nodes[r].role, Role::Row | Role::SelectableRow(_)) {
+                let row_style = self.nodes[r].style;
+                let mut total_w = 0_f32;
+                let mut col = 0;
+                let mut c = r + 1;
+                while c < row_end {
+                    if self.nodes[c].style.grow == 0.
+                        && let Some(&shared_w) = self.col_widths.get(col)
+                    {
+                        self.nodes[c].size[0] = self.nodes[c].size[0].max(shared_w);
+                    }
+                    if col != 0 {
+                        total_w += row_style.gap;
+                    }
+                    total_w += self.nodes[c].size[0];
+                    c = self.nodes[c].end;
+                    col += 1;
+                }
+                self.nodes[r].content[0] = total_w;
+                self.nodes[r].size[0] = (total_w + 2. * row_style.padding[0]).max(row_style.min[0]);
+            }
+            r = row_end;
+        }
+    }
+
     /// Assign logical rectangles, propagating disabled state and accent. No
     /// remeasurement, temporary child lists or searches for matching end tags.
     pub fn arrange(&mut self, index: usize, rect: Rect, disabled: bool, accent: Option<Color>) {
@@ -177,29 +273,108 @@ impl<M> Tree<M> {
             return;
         }
         let style = node.style;
+        let role = node.role;
+        let content = node.content;
+        let weight = node.weight;
         let [x, y, w, h] = rect;
         let [px, py] = style.padding;
         let mut pos = [x + px, y + py];
-        let inner = [w - 2. * px, h - 2. * py];
-        if node.role == Role::Layers {
+        let inner = [(w - 2. * px).max(0.), (h - 2. * py).max(0.)];
+        if role == Role::Layers {
             while i < end {
-                let child = &self.nodes[i];
-                let next = child.end;
-                let bounds = if child.role == Role::Dialog {
-                    let [cw, ch] = child.size;
-                    [x + (w - cw) * 0.5, y + (h - ch) * 0.5, cw, ch]
-                } else {
-                    [pos[0], pos[1], inner[0], inner[1]]
+                let child_role = self.nodes[i].role;
+                let child_size = self.nodes[i].size;
+                let next = self.nodes[i].end;
+                let bounds = match child_role {
+                    Role::Dialog => {
+                        let [cw, ch] = child_size;
+                        [x + (w - cw) * 0.5, y + (h - ch) * 0.5, cw, ch]
+                    }
+                    #[cfg(feature = "editor")]
+                    Role::Popup { max_height } => {
+                        self.popup_bounds(i, child_size, max_height, rect)
+                    }
+                    _ => [pos[0], pos[1], inner[0], inner[1]],
                 };
                 self.arrange(i, bounds, disabled, accent);
                 i = next;
             }
             return;
         }
-        let a = usize::from(!matches!(node.role, Role::Row | Role::Tabs));
+        if let Role::ScrollY {
+            offset,
+            max_height,
+            line_height,
+        } = role
+        {
+            let max_scroll = (content[1] - inner[1]).max(0.);
+            let clamped = offset.clamp(0., max_scroll);
+            self.nodes[index].role = Role::ScrollY {
+                offset: clamped,
+                max_height,
+                line_height,
+            };
+            pos[1] -= clamped;
+            while i < end {
+                let child = &self.nodes[i];
+                let next = child.end;
+                let mut size = child.size;
+                let mut at = pos;
+                let slack = (inner[0] - size[0]).max(0.);
+                match style.align {
+                    Align::Start => (),
+                    Align::Center => at[0] += slack * 0.5,
+                    Align::End => at[0] += slack,
+                    Align::Stretch => size[0] += slack,
+                }
+                self.arrange(i, [at[0], at[1], size[0], size[1]], disabled, accent);
+                pos[1] += size[1] + style.gap;
+                i = next;
+            }
+            return;
+        }
+        #[cfg(feature = "editor")]
+        if let Role::VirtualList {
+            offset,
+            max_height,
+            row_extent,
+            total_rows,
+            first_row,
+        } = role
+        {
+            let max_scroll = (content[1] - inner[1]).max(0.);
+            let clamped = offset.clamp(0., max_scroll);
+            self.nodes[index].role = Role::VirtualList {
+                offset: clamped,
+                max_height,
+                row_extent,
+                total_rows,
+                first_row,
+            };
+            let stride = row_extent + style.gap;
+            pos[1] += first_row as f32 * stride - clamped;
+            while i < end {
+                let child = &self.nodes[i];
+                let next = child.end;
+                let mut size = [child.size[0], row_extent.max(child.size[1])];
+                let mut at = pos;
+                let slack = (inner[0] - size[0]).max(0.);
+                match style.align {
+                    Align::Start => (),
+                    Align::Center => at[0] += slack * 0.5,
+                    Align::End => at[0] += slack,
+                    Align::Stretch => size[0] += slack,
+                }
+                self.arrange(i, [at[0], at[1], size[0], size[1]], disabled, accent);
+                pos[1] += stride;
+                i = next;
+            }
+            return;
+        }
+        let a = usize::from(!is_horizontal(role));
         let b = 1 - a;
-        let extra = if node.weight > 0. {
-            (inner[a] - node.content[a]).max(0.) / node.weight
+        let extra = if weight > 0. {
+            (inner[a] - content[a]).max(0.) / weight
         } else {
             0.
         };
@@ -221,4 +396,46 @@ impl<M> Tree<M> {
             i = next;
         }
     }
+
+    #[cfg(feature = "editor")]
+    fn popup_bounds(
+        &self,
+        popup_index: usize,
+        child_size: Point,
+        max_height: f32,
+        [vx, vy, vw, vh]: Rect,
+    ) -> Rect {
+        let anchor_rect = self
+            .popup
+            .as_ref()
+            .filter(|(idx, _, _)| *idx == popup_index)
+            .and_then(|(_, anchor_node, _)| *anchor_node)
+            .and_then(|ai| self.nodes.get(ai))
+            .map(|n| n.rect);
+        let Some([ax, ay, aw, ah]) = anchor_rect else {
+            let pw = child_size[0].min(vw);
+            let ph = child_size[1].min(max_height).min(vh);
+            return [vx + (vw - pw) * 0.5, vy + (vh - ph) * 0.5, pw, ph];
+        };
+        let pw = child_size[0].max(aw).min(vw);
+        let below_space = (vy + vh - (ay + ah + 4.)).max(0.);
+        let above_space = (ay - 4. - vy).max(0.);
+        let desired_h = child_size[1].min(max_height);
+        let (py, ph) = if desired_h <= below_space || below_space >= above_space {
+            let h = desired_h.min(below_space.max(48.)).min(vh);
+            let y = (ay + ah + 4.).min(vy + vh - h).max(vy);
+            (y, h)
+        } else {
+            let h = desired_h.min(above_space.max(48.)).min(vh);
+            let y = (ay - 4. - h).max(vy);
+            (y, h)
+        };
+        let px = ax.min(vx + vw - pw).max(vx);
+        [px, py, pw, ph]
+    }
+}
+
+#[inline]
+pub fn is_horizontal(role: Role) -> bool {
+    matches!(role, Role::Row | Role::Tabs | Role::SelectableRow(_))
 }

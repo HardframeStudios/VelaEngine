@@ -21,7 +21,7 @@ pub struct SurfacePoint {
     pub emission: Vec3,
 }
 
-pub use vela_shader::ggx::specular_sky_weight;
+pub use vela_shader::ggx::{ggx_cdf, ggx_interval, specular_sky_weight};
 
 /// Correlated Smith GGX directional albedo: `F0 * A + B`.
 #[inline]

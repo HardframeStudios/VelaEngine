@@ -105,6 +105,126 @@ pub fn normalize_barriers_in_block(block: &mut Block) {
     *block = out;
 }
 
+/// True when a block unconditionally diverges (`return` / `discard` / `continue`) without
+/// falling through to the statement after it (an inner `break` only exits its own loop/switch).
+pub fn block_diverges(block: &Block) -> bool {
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Return { .. } | Statement::Kill | Statement::Continue => return true,
+            Statement::Block(inner) if block_diverges(inner) => return true,
+            Statement::If { accept, reject, .. }
+                if block_diverges(accept) && block_diverges(reject) =>
+            {
+                return true;
+            }
+            Statement::Switch { cases, .. }
+                if !cases.is_empty()
+                    && cases
+                        .iter()
+                        .any(|c| matches!(c.value, naga::SwitchValue::Default))
+                    && cases
+                        .iter()
+                        .all(|c| c.body.is_empty() || block_diverges(&c.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when a switch case body unconditionally exits the enclosing `switch` (`break`, `return`,
+/// `discard`, `continue`, or exhaustive diverging branches), so it can never fall through.
+pub fn case_exits_switch(block: &Block) -> bool {
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Break | Statement::Return { .. } | Statement::Kill | Statement::Continue => {
+                return true;
+            }
+            Statement::Block(inner) if case_exits_switch(inner) => return true,
+            Statement::If { accept, reject, .. }
+                if case_exits_switch(accept) && case_exits_switch(reject) =>
+            {
+                return true;
+            }
+            Statement::Switch { cases, .. }
+                if !cases.is_empty()
+                    && cases
+                        .iter()
+                        .any(|c| matches!(c.value, naga::SwitchValue::Default))
+                    && cases
+                        .iter()
+                        .all(|c| c.body.is_empty() || block_diverges(&c.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Clear spurious `fall_through` flags emitted by `naga::front::glsl` on switch cases that
+/// terminate with `return`/`discard`/`break` (or are the final case), which WGSL otherwise
+/// rejects as `"fall-through switch case block"`.
+pub fn normalize_switches_in_block(block: &mut Block) {
+    let items: Vec<(Statement, naga::Span)> = std::mem::take(block).span_into_iter().collect();
+    let mut out = Block::with_capacity(items.len());
+    for (stmt, span) in items {
+        let next = match stmt {
+            Statement::Block(mut inner) => {
+                normalize_switches_in_block(&mut inner);
+                Statement::Block(inner)
+            }
+            Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => {
+                normalize_switches_in_block(&mut accept);
+                normalize_switches_in_block(&mut reject);
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                }
+            }
+            Statement::Loop {
+                mut body,
+                mut continuing,
+                break_if,
+            } => {
+                normalize_switches_in_block(&mut body);
+                normalize_switches_in_block(&mut continuing);
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                }
+            }
+            Statement::Switch {
+                selector,
+                mut cases,
+            } => {
+                let last = cases.len().saturating_sub(1);
+                for (idx, c) in cases.iter_mut().enumerate() {
+                    normalize_switches_in_block(&mut c.body);
+                    if c.fall_through
+                        && (idx == last || (!c.body.is_empty() && case_exits_switch(&c.body)))
+                    {
+                        c.fall_through = false;
+                    }
+                }
+                Statement::Switch { selector, cases }
+            }
+            other => other,
+        };
+        out.push(next, span);
+    }
+    *block = out;
+}
+
 /// Normalize GLSL-parsed Naga IR for WebGPU/WGSL conformance:
 /// 1. Align depth texture and comparison sampler types with `ShaderContract`.
 /// 2. Rewrite depth-comparison `ImageSample` with `SampleLevel::Auto` or `Exact(0.0)` to
@@ -178,10 +298,12 @@ pub fn normalize_glsl_ir(
     for (_, func) in module.functions.iter_mut() {
         normalize_shadow_samples(func)?;
         normalize_barriers_in_block(&mut func.body);
+        normalize_switches_in_block(&mut func.body);
     }
     for ep in &mut module.entry_points {
         normalize_shadow_samples(&mut ep.function)?;
         normalize_barriers_in_block(&mut ep.function.body);
+        normalize_switches_in_block(&mut ep.function.body);
     }
 
     // 3. Enforce @invariant @builtin(position) on vertex output when required by contract.
@@ -277,11 +399,37 @@ pub fn link_entry_modules(
     entries: Vec<(&EntryPointSpec, Module)>,
     contract: &ShaderContract,
 ) -> Result<CompiledShader, ShaderError> {
+    link_entry_modules_with_source(entries, contract, None)
+}
+
+/// Link 1..N single-entry `naga::Module`s into one validated multi-entry WGSL [`CompiledShader`],
+/// attaching `source_label` (file path or module name) to validation and WGSL writer diagnostics.
+pub fn link_entry_modules_with_source(
+    entries: Vec<(&EntryPointSpec, Module)>,
+    contract: &ShaderContract,
+    source_label: Option<&str>,
+) -> Result<CompiledShader, ShaderError> {
     let mut merged = Module::default();
     let mut binding_map: HashMap<(u32, u32), Handle<GlobalVariable>> =
         HashMap::with_capacity(contract.bindings.len().max(8));
     let mut workgroup_map: HashMap<(String, Handle<Type>), Handle<GlobalVariable>> =
         HashMap::with_capacity(8);
+
+    let entry_names: Vec<&str> = entries.iter().map(|(e, _)| e.name.as_ref()).collect();
+    let diag_ctx = || -> String {
+        match source_label {
+            Some(file) => format!(
+                "contract `{}` ({file}, entries [{}])",
+                contract.name,
+                entry_names.join(", ")
+            ),
+            None => format!(
+                "contract `{}` (entries [{}])",
+                contract.name,
+                entry_names.join(", ")
+            ),
+        }
+    };
 
     for (ep_spec, ep_mod) in &entries {
         merge_module_declarations(
@@ -299,21 +447,23 @@ pub fn link_entry_modules(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
     );
-    let info = validator
-        .validate(&merged)
-        .map_err(|err| ShaderError::Validation(err.emit_to_string("")))?;
+    let info = validator.validate(&merged).map_err(|err| {
+        ShaderError::Validation(format!("{}: {}", diag_ctx(), err.emit_to_string("")))
+    })?;
 
     validate_contract_with_info(&merged, &info, contract)?;
 
     let wgsl =
         naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|err| ShaderError::WgslWrite(err.to_string()))?;
+            .map_err(|err| ShaderError::WgslWrite(format!("{}: {err}", diag_ctx())))?;
     verify_written_wgsl(&merged, &wgsl)?;
+    let layouts = crate::reflect::reflect_module_blocks(&merged);
 
     Ok(CompiledShader {
         contract: contract.clone(),
         wgsl: Cow::Owned(wgsl),
         included_files: Vec::new(),
+        layouts,
     })
 }
 

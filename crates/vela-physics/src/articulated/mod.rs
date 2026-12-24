@@ -263,6 +263,7 @@ pub struct ArticulatedContact {
     pub normal_impulse: f32,
     pub tangent_impulse: [f32; 2],
     pub push_impulse: f32,
+    pub restitution_bias: f32,
     pub inv_mass_n: f32,
     pub inv_mass_t1: f32,
     pub inv_mass_t2: f32,
@@ -289,16 +290,44 @@ pub struct ArticulatedBody {
     pub chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
     pub dirty: Vec<bool>,
+    /// Parent local velocity last propagated into each link for exact `O(depth)` lazy updates.
+    pub synced_parent_v: Vec<SpatialVec>,
+    /// Cached per-link joint torque computed once in Pass 2 of [`Self::compute_aba`].
+    pub tau_scratch: Vec<Vec3>,
+    /// Split-impulse pseudo-velocity for the floating root (never pollutes [`Self::root_vel`]).
+    pub push_root_vel: SpatialVec,
+    /// Split-impulse joint pseudo-velocities (never pollute [`Link::qd`]).
+    pub push_qd: Vec<Vec3>,
+    /// Parent push velocity last propagated into each link during split-impulse solving.
+    pub push_synced_parent_v: Vec<SpatialVec>,
+    pub push_dirty: Vec<bool>,
 }
 
 impl ArticulatedBody {
     /// Create a floating-base articulated body from topologically ordered `links` (`parent < i`).
-    pub fn new(links: Vec<Link>, root_pos: Vec3, root_rot: Quat) -> Self {
+    ///
+    /// Sanitizes invalid topology (`links[0].parent = None`, any `parent >= i` clamped to `Some(0)`)
+    /// so malformed graphs can never panic or loop infinitely.
+    pub fn new(mut links: Vec<Link>, root_pos: Vec3, root_rot: Quat) -> Self {
+        if let Some(root) = links.first_mut() {
+            root.parent = None;
+        }
+        for (i, link) in links.iter_mut().enumerate().skip(1) {
+            match link.parent {
+                Some(p) if p < i => {}
+                _ => link.parent = Some(0),
+            }
+        }
         let n = links.len();
+        let root_rot = crate::OrientedBox::unit(root_rot);
         let mut body = Self {
             links,
-            root_pos,
-            root_rot: root_rot.normalize(),
+            root_pos: if root_pos.is_finite() {
+                root_pos
+            } else {
+                Vec3::ZERO
+            },
+            root_rot,
             root_vel: SpatialVec::ZERO,
             fixed_base: false,
             config: ArticulatedConfig::default(),
@@ -306,7 +335,7 @@ impl ArticulatedBody {
             aabb_scratch: vec![
                 Aabb {
                     center: Vec3::ZERO,
-                    half: Vec3::ZERO
+                    half: Vec3::splat(-1.0),
                 };
                 n
             ],
@@ -315,6 +344,12 @@ impl ArticulatedBody {
             chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],
             dirty: vec![false; n],
+            synced_parent_v: vec![SpatialVec::ZERO; n],
+            tau_scratch: vec![Vec3::ZERO; n],
+            push_root_vel: SpatialVec::ZERO,
+            push_qd: vec![Vec3::ZERO; n],
+            push_synced_parent_v: vec![SpatialVec::ZERO; n],
+            push_dirty: vec![false; n],
         };
         body.update_kinematics();
         body
@@ -390,6 +425,16 @@ impl ArticulatedBody {
                 link.world_vel = world_vel;
             }
         }
+        if self.synced_parent_v.len() != n {
+            self.synced_parent_v.resize(n, SpatialVec::ZERO);
+        }
+        self.synced_parent_v[0] = SpatialVec::ZERO;
+        for i in 1..n {
+            if let Some(p) = self.links[i].parent {
+                self.synced_parent_v[i] = self.links[p].v_local;
+            }
+        }
+        self.dirty.resize(n, false);
         self.dirty.fill(false);
     }
 
@@ -433,10 +478,11 @@ impl ArticulatedBody {
                         dq = -dq;
                     }
                     let (axis, angle) = dq.to_axis_angle();
+                    let max_t = m.max_torque.max(0.0);
                     let t = axis * (angle * m.stiffness) - l.qd * m.damping;
                     let mag = t.length();
-                    tau += if mag > m.max_torque && mag > 1e-6 {
-                        t * (m.max_torque / mag)
+                    tau += if mag > max_t && mag > 1e-6 {
+                        t * (max_t / mag)
                     } else {
                         t
                     };
@@ -463,7 +509,10 @@ impl ArticulatedBody {
                     if ell > 1.0 {
                         let inv = ell.sqrt().recip();
                         let clamped = Vec3::new(sv.x * inv, 0.0, sv.z * inv);
-                        corr += clamped - sv;
+                        // `swing` is in parent/joint frame (`q = swing * twist`); rotate into
+                        // child frame where `l.qd` and `tau` operate.
+                        let twist_inv = Quat::from_rotation_y(-twist_angle);
+                        corr += twist_inv * (clamped - sv);
                     }
                     if corr.length_squared() > 0.0 {
                         tau += corr * cfg.limit_stiffness - l.qd * cfg.limit_damping;
@@ -474,9 +523,51 @@ impl ArticulatedBody {
         tau
     }
 
+    /// Total viscous joint damping coefficient (motor + active limit) for link `i`, used for
+    /// unconditionally stable implicit-Euler diagonal regularization `(D + k_d * dt)` in ABA.
+    #[inline]
+    pub fn joint_damping(&self, i: usize) -> f32 {
+        let l = &self.links[i];
+        let mut kd = l.motor.map_or(0.0, |m| m.damping.max(0.0));
+        match (l.joint, l.limits) {
+            (JointKind::Revolute { .. }, Some(JointLimits::Revolute { min, max }))
+                if l.q_angle < min || l.q_angle > max =>
+            {
+                kd += self.config.limit_damping.max(0.0);
+            }
+            (
+                JointKind::Spherical,
+                Some(JointLimits::Spherical {
+                    swing_x,
+                    swing_z,
+                    twist_min,
+                    twist_max,
+                }),
+            ) => {
+                let (swing, twist_angle) = decompose_swing_twist_y(l.q_quat);
+                let (s_axis, s_angle) = swing.to_axis_angle();
+                let sv = s_axis * s_angle;
+                let sx = swing_x.max(1e-3);
+                let sz = swing_z.max(1e-3);
+                let ell = (sv.x / sx).powi(2) + (sv.z / sz).powi(2);
+                if twist_angle < twist_min || twist_angle > twist_max || ell > 1.0 {
+                    kd += self.config.limit_damping.max(0.0);
+                }
+            }
+            _ => {}
+        }
+        kd
+    }
+
     /// Three-pass `O(n)` Featherstone Articulated Body Algorithm computing joint accelerations
     /// and caching articulated body inertias `ia` and projections for `O(depth)` impulse solves.
     pub fn compute_aba(&mut self) {
+        self.compute_aba_with_dt(0.0);
+    }
+
+    /// Three-pass `O(n)` Featherstone ABA with optional implicit joint damping `(D + k_d * dt)`
+    /// for unconditional stability at stiff motor/limit gains and small limb inertias.
+    pub fn compute_aba_with_dt(&mut self, dt: f32) {
         let n = self.links.len();
         if n == 0 {
             return;
@@ -503,12 +594,21 @@ impl ArticulatedBody {
             l.pa = pa;
         }
 
+        if self.tau_scratch.len() != n {
+            self.tau_scratch.resize(n, Vec3::ZERO);
+        }
         // Pass 2: backward recursion (leaves -> root) assembling Articulated Body Inertias
         for i in (1..n).rev() {
             let Some(p) = self.links[i].parent else {
                 continue;
             };
             let tau = self.joint_torque(i);
+            let kd_dt = if dt > 0.0 {
+                self.joint_damping(i) * dt
+            } else {
+                0.0
+            };
+            self.tau_scratch[i] = tau;
             let l = &mut self.links[i];
             let (ia_proj, pa_proj) = match l.joint {
                 JointKind::Fixed => {
@@ -518,7 +618,7 @@ impl ArticulatedBody {
                 JointKind::Revolute { axis } => {
                     let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
                     let u = l.ia.mul_vec(s);
-                    let d = s.dot(u).max(1e-6);
+                    let d = (s.dot(u) + kd_dt).max(1e-6);
                     let d_inv = d.recip();
                     let u_tau = tau.x - s.dot(l.pa);
                     l.u1 = u;
@@ -530,10 +630,15 @@ impl ArticulatedBody {
                     (ia_c, pa_c)
                 }
                 JointKind::Spherical => {
-                    // S = [I_3; 0_3] in child frame -> U = [I_A.a; I_A.b^T], D = I_A.a
+                    // S = [I_3; 0_3] in child frame -> U = [I_A.a; I_A.b^T], D = I_A.a + k_d * dt * I
                     let u_ang = l.ia.a;
                     let u_lin = l.ia.b.transpose();
-                    let d_inv = safe_inv_mat3a(u_ang);
+                    let d_mat = if kd_dt > 0.0 {
+                        u_ang + Mat3A::from_diagonal(Vec3::splat(kd_dt))
+                    } else {
+                        u_ang
+                    };
+                    let d_inv = safe_inv_mat3a(d_mat);
                     let u_tau = Vec3A::from(tau) - l.pa.ang;
                     l.u3_ang = u_ang;
                     l.u3_lin = u_lin;
@@ -563,7 +668,7 @@ impl ArticulatedBody {
                 continue;
             };
             let a_p = self.links[p].a_local;
-            let tau = self.joint_torque(i);
+            let tau = self.tau_scratch[i];
             let l = &mut self.links[i];
             let a_prime = l.x_parent.parent_to_child_motion(a_p).plus(l.c_local);
             match l.joint {
@@ -675,14 +780,52 @@ impl ArticulatedBody {
         Mat3::from_cols(cx, cy, cz)
     }
 
+    /// Propagate deferred parent delta-velocity into child `idx` using exact Featherstone
+    /// joint response (`dqd = -D^-1 U^T (X dv_parent)`), conserving full-tree momentum.
+    #[inline]
+    pub fn propagate_child_dv(&mut self, idx: usize) {
+        let Some(p) = self.links[idx].parent else {
+            self.dirty[idx] = false;
+            return;
+        };
+        let p_vel = self.links[p].v_local;
+        let dv_parent = p_vel.minus(self.synced_parent_v[idx]);
+        self.synced_parent_v[idx] = p_vel;
+        self.dirty[idx] = false;
+        if dv_parent.ang.length_squared() + dv_parent.lin.length_squared() <= 1e-24 {
+            return;
+        }
+        let l = &mut self.links[idx];
+        let dv_prime = l.x_parent.parent_to_child_motion(dv_parent);
+        let dv = match l.joint {
+            JointKind::Fixed => dv_prime,
+            JointKind::Revolute { axis } => {
+                let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                let dqd = -l.u1.dot(dv_prime) * l.d_inv_1;
+                l.qd.x += dqd;
+                dv_prime.plus(s.scale(dqd))
+            }
+            JointKind::Spherical => {
+                let u_t_dv =
+                    l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
+                let dqd = l.d_inv_3 * (-u_t_dv);
+                l.qd += Vec3::from(dqd);
+                dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
+            }
+        };
+        l.v_local = l.v_local.plus(dv);
+        let w_mat = Mat3A::from_quat(l.world_rot);
+        l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+    }
+
     /// `O(depth)` lazy impulse propagation: applies world linear impulse `impulse` at
-    /// `world_point` on `link`, propagating velocity changes up the ancestor chain to the root
-    /// and down the touched branch without touching unrelated subtrees.
+    /// `world_point` on `link`, propagating exact Featherstone velocity & `qd` changes along
+    /// the ancestor chain while deferring untouched sibling/child subtrees via `synced_parent_v`.
     pub fn apply_world_impulse(&mut self, link: usize, impulse: Vec3, world_point: Vec3) {
         if link >= self.links.len() || !impulse.is_finite() {
             return;
         }
-        // Build ancestor chain [link, parent, ..., 0]
+        self.ensure_velocity_fresh(link);
         self.chain_scratch.clear();
         let mut cur = Some(link);
         while let Some(idx) = cur {
@@ -696,7 +839,6 @@ impl ArticulatedBody {
         // External impulse J enters ABA as delta_pA = -J_spatial
         let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
 
-        // Upward pass along ancestor chain only (O(depth))
         for k in 0..self.chain_scratch.len() {
             let idx = self.chain_scratch[k];
             self.delta_pa_scratch[idx] = dp;
@@ -720,7 +862,6 @@ impl ArticulatedBody {
             }
         }
 
-        // Downward pass along ancestor chain (root -> link)
         let root_idx = self.chain_scratch[self.chain_scratch.len() - 1];
         let mut dv_parent = if self.fixed_base {
             SpatialVec::ZERO
@@ -741,6 +882,9 @@ impl ArticulatedBody {
 
         for k in (0..self.chain_scratch.len().saturating_sub(1)).rev() {
             let idx = self.chain_scratch[k];
+            let p_vel = self.links[idx]
+                .parent
+                .map_or(SpatialVec::ZERO, |p| self.links[p].v_local);
             let l = &mut self.links[idx];
             let dp_i = self.delta_pa_scratch[idx];
             let dv_prime = l.x_parent.parent_to_child_motion(dv_parent);
@@ -763,16 +907,16 @@ impl ArticulatedBody {
             l.v_local = l.v_local.plus(dv);
             let w_mat = Mat3A::from_quat(l.world_rot);
             l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+            self.synced_parent_v[idx] = p_vel;
             dv_parent = dv;
         }
-        // Mark siblings/descendants potentially needing velocity refresh when queried
         self.dirty.fill(true);
         for &idx in &self.chain_scratch {
             self.dirty[idx] = false;
         }
     }
 
-    /// Refresh velocity of `link` lazily if an ancestor received an impulse (`O(depth)`).
+    /// Refresh velocity & `qd` of `link` lazily if an ancestor received impulses (`O(depth)`).
     #[inline]
     pub fn ensure_velocity_fresh(&mut self, link: usize) {
         if !self.dirty[link] {
@@ -787,23 +931,22 @@ impl ArticulatedBody {
             self.chain_scratch.push(idx);
             cur = self.links[idx].parent;
         }
-        for &idx in self.chain_scratch.iter().rev() {
-            if let Some(p) = self.links[idx].parent {
-                let p_vel = self.links[p].v_local;
-                let l = &mut self.links[idx];
-                let v_j = match l.joint {
-                    JointKind::Fixed => SpatialVec::ZERO,
-                    JointKind::Revolute { axis } => SpatialVec::new(
-                        Vec3A::from(axis.normalize_or(Vec3::X)) * l.qd.x,
-                        Vec3A::ZERO,
-                    ),
-                    JointKind::Spherical => SpatialVec::new(Vec3A::from(l.qd), Vec3A::ZERO),
-                };
-                l.v_local = l.x_parent.parent_to_child_motion(p_vel).plus(v_j);
-                let w_mat = Mat3A::from_quat(l.world_rot);
-                l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+        for k in (0..self.chain_scratch.len()).rev() {
+            let idx = self.chain_scratch[k];
+            self.propagate_child_dv(idx);
+        }
+    }
+
+    /// Flush all deferred cross-branch Featherstone impulse deltas across the entire tree (`O(n)`).
+    pub fn flush_velocities(&mut self) {
+        let n = self.links.len();
+        for idx in 1..n {
+            if self.dirty[idx] {
+                self.propagate_child_dv(idx);
             }
-            self.dirty[idx] = false;
+        }
+        if !self.dirty.is_empty() {
+            self.dirty[0] = false;
         }
     }
 }

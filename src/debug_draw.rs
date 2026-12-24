@@ -6,7 +6,6 @@
 
 use crate::gpu::wgpu as w;
 use bytemuck::{Pod, Zeroable};
-use core::f32::consts::TAU;
 use glam::{Mat3, Mat4, Vec3};
 
 pub const DEBUG_LINES_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/debug_lines.wgsl"));
@@ -311,12 +310,30 @@ impl DebugDraw {
         }
     }
 
+    /// Precomputed 16-segment unit-circle `(sin, cos)` table eliminating per-frame trig calls.
+    pub const UNIT_RING_16: [(f32, f32); 17] = [
+        (0.0, 1.0),
+        (0.382_683_43, 0.923_879_5),
+        (0.707_106_77, 0.707_106_77),
+        (0.923_879_5, 0.382_683_43),
+        (1.0, 0.0),
+        (0.923_879_5, -0.382_683_43),
+        (0.707_106_77, -0.707_106_77),
+        (0.382_683_43, -0.923_879_5),
+        (0.0, -1.0),
+        (-0.382_683_43, -0.923_879_5),
+        (-0.707_106_77, -0.707_106_77),
+        (-0.923_879_5, -0.382_683_43),
+        (-1.0, 0.0),
+        (-0.923_879_5, 0.382_683_43),
+        (-0.707_106_77, 0.707_106_77),
+        (-0.382_683_43, 0.923_879_5),
+        (0.0, 1.0),
+    ];
+
     pub fn circle(&mut self, center: Vec3, u: Vec3, v: Vec3, radius: f32, color: [f32; 4]) {
-        const SEGS: usize = 16;
         let mut prev = center + u * radius;
-        for s in 1..=SEGS {
-            let ang = (s as f32 / SEGS as f32) * TAU;
-            let (sa, ca) = ang.sin_cos();
+        for &(sa, ca) in &Self::UNIT_RING_16[1..] {
             let cur = center + (u * ca + v * sa) * radius;
             self.line(prev, cur, color);
             prev = cur;
@@ -346,13 +363,10 @@ impl DebugDraw {
         for dir in [u, -u, v, -v] {
             self.line(a + dir * radius, b + dir * radius, color);
         }
-        const ARC: usize = 8;
         for ortho in [u, v] {
             let mut prev_a = a - ortho * radius;
             let mut prev_b = b - ortho * radius;
-            for s in 1..=ARC {
-                let ang = (s as f32 / ARC as f32) * core::f32::consts::PI;
-                let (sa, ca) = ang.sin_cos();
+            for &(sa, ca) in &Self::UNIT_RING_16[1..=8] {
                 let cur_a = a + (-ortho * ca - axis * sa) * radius;
                 let cur_b = b + (-ortho * ca + axis * sa) * radius;
                 self.line(prev_a, cur_a, color);
@@ -363,7 +377,7 @@ impl DebugDraw {
         }
     }
 
-    /// Draw a spherical joint swing-limit cone around `axis` with `half_angle` (radians).
+    /// Draw a spherical joint swing-limit cone around `axis` with `half_angle` (up to `PI - 0.01`).
     pub fn joint_cone(
         &mut self,
         origin: Vec3,
@@ -375,7 +389,7 @@ impl DebugDraw {
         let dir = axis.normalize_or(Vec3::Y);
         let u = dir.any_orthonormal_vector();
         let v = dir.cross(u);
-        let clamped = half_angle.clamp(0.01, core::f32::consts::FRAC_PI_2 - 0.01);
+        let clamped = half_angle.clamp(0.01, core::f32::consts::PI - 0.01);
         let (sa, ca) = clamped.sin_cos();
         let tip = origin + dir * (length * ca);
         let r = length * sa;

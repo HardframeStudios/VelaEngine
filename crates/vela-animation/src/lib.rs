@@ -200,13 +200,18 @@ impl Pose {
         if joint >= self.world.len() || !target_world.is_finite() {
             return Err(AnimationError::Target);
         }
+        if target_world.determinant().abs() <= 1e-12 {
+            return Err(AnimationError::Target);
+        }
         let parent_world = self.skeleton.joints[joint]
             .parent
             .map_or(Mat4::IDENTITY, |p| self.world[p as usize]);
-        let rel = parent_world.inverse() * target_world;
         self.world[joint] = target_world;
-        if let Some(local) = decompose_local_safe(rel) {
-            self.local[joint] = local;
+        if parent_world.is_finite() && parent_world.determinant().abs() > 1e-12 {
+            let rel = parent_world.inverse() * target_world;
+            if let Some(local) = decompose_local_safe(rel) {
+                self.local[joint] = local;
+            }
         }
         Ok(())
     }
@@ -219,6 +224,9 @@ impl Pose {
             let parent_world = joints[i]
                 .parent
                 .map_or(Mat4::IDENTITY, |p| self.world[p as usize]);
+            if !parent_world.is_finite() || parent_world.determinant().abs() <= 1e-12 {
+                continue;
+            }
             let rel = parent_world.inverse() * self.world[i];
             if let Some(local) = decompose_local_safe(rel) {
                 self.local[i] = local;

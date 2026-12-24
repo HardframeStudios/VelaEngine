@@ -60,7 +60,11 @@ impl PlanePatchCache {
             ranges: vec![VoxelRange::default(); cap],
             blocks: Vec::with_capacity(4096),
             extras: Vec::with_capacity(256),
-            scratch: Vec::with_capacity(128),
+            scratch: Vec::with_capacity(
+                config
+                    .max_scratch_patches
+                    .max(config.max_patches_per_voxel.max(1) * 2),
+            ),
             extra_scratch: Vec::with_capacity(16),
             dynamic_blocks: Vec::with_capacity(16),
         }
@@ -71,6 +75,7 @@ impl PlanePatchCache {
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
+        self.dynamic_blocks.clear();
     }
 
     #[inline]
@@ -192,9 +197,7 @@ impl PlanePatchCache {
                 let keep = cfg.max_patches_per_voxel.max(1).min(scratch.len());
                 scratch.select_nth_unstable_by(keep - 1, |a, b| b.area.total_cmp(&a.area));
                 scratch.truncate(keep);
-                if let Some(min_keep) = scratch.iter().map(|p| p.area).reduce(f32::min)
-                    && face.area <= min_keep
-                {
+                if face.area <= scratch[keep - 1].area {
                     return;
                 }
             }
@@ -780,7 +783,7 @@ impl PlanePatchCache {
                     max_r = max_r.max(r);
                 }
             }
-            let pad = Vec3::splat(max_r + self.config.max_back_pen.max(0.));
+            let pad = Vec3::splat(2.0 * max_r + self.config.max_back_pen.max(0.));
             self.pack_dynamic_blocks(
                 world,
                 filter,
@@ -836,8 +839,10 @@ impl PlanePatchCache {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
             for &pt in &points[..n] {
-                bmin = bmin.min(pt);
-                bmax = bmax.max(pt);
+                if pt.is_finite() {
+                    bmin = bmin.min(pt);
+                    bmax = bmax.max(pt);
+                }
             }
             let pad = Vec3::splat(skin);
             self.pack_dynamic_blocks(

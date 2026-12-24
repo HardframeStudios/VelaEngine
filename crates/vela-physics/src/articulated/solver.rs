@@ -2,7 +2,7 @@
 //! and pose integration for [`super::ArticulatedBody`].
 use super::{ArticulatedBody, ArticulatedContact, JointKind, JointLimits, SpatialMat, SpatialVec};
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
-use glam::{Mat3A, Quat, Vec3};
+use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
 impl ArticulatedBody {
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
@@ -26,6 +26,11 @@ impl ArticulatedBody {
         self.shape_scratch.resize(n, None);
         self.delta_pa_scratch.resize(n, SpatialVec::ZERO);
         self.dirty.resize(n, false);
+        self.synced_parent_v.resize(n, SpatialVec::ZERO);
+        self.tau_scratch.resize(n, Vec3::ZERO);
+        self.push_qd.resize(n, Vec3::ZERO);
+        self.push_synced_parent_v.resize(n, SpatialVec::ZERO);
+        self.push_dirty.resize(n, false);
 
         // 1. Forward kinematics + world shapes + AABBs
         self.update_kinematics();
@@ -36,7 +41,7 @@ impl ArticulatedBody {
             self.aabb_scratch[i] = sh.map_or(
                 Aabb {
                     center: l.world_pos,
-                    half: Vec3::ZERO,
+                    half: Vec3::splat(-1.0),
                 },
                 Shape::bounds,
             );
@@ -67,6 +72,7 @@ impl ArticulatedBody {
                     normal_impulse: 0.0,
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
+                    restitution_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -100,6 +106,7 @@ impl ArticulatedBody {
                     normal_impulse: 0.0,
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
+                    restitution_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -109,8 +116,8 @@ impl ArticulatedBody {
             }
         }
 
-        // 3. Featherstone ABA forward dynamics -> unconstrained velocity update
-        self.compute_aba();
+        // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
+        self.compute_aba_with_dt(dt);
         if !self.fixed_base {
             self.root_vel = self.root_vel.plus(self.links[0].a_local.scale(dt));
         }
@@ -119,12 +126,20 @@ impl ArticulatedBody {
         }
         self.update_kinematics();
 
-        // 4. Precompute 3×3 Delassus effective inverse masses per contact
+        // 4. Precompute 3×3 Delassus effective inverse masses & initial restitution bias once.
+        let mut needs_push = false;
+        let slop = self.config.slop;
         for c in 0..self.contacts.len() {
             let ct = self.contacts[c];
+            if ct.depth > slop {
+                needs_push = true;
+            }
             let mut k = self.effective_inv_mass_3x3(ct.link_a, ct.point);
             if let Some(lb) = ct.link_b {
-                k += self.effective_inv_mass_3x3(lb, ct.point);
+                let k_bb = self.effective_inv_mass_3x3(lb, ct.point);
+                let k_ab = self.cross_inv_mass_3x3(ct.link_a, lb, ct.point);
+                // Symmetric Delassus for two links on the same articulated tree: K_aa + K_bb - K_ab - K_ba.
+                k = k + k_bb - k_ab - k_ab.transpose();
             }
             let kn = ct.normal.dot(k * ct.normal);
             let kt1 = ct.t1.dot(k * ct.t1);
@@ -132,13 +147,20 @@ impl ArticulatedBody {
             self.contacts[c].inv_mass_n = if kn > 1e-8 { kn.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t1 = if kt1 > 1e-8 { kt1.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t2 = if kt2 > 1e-8 { kt2.recip() } else { 0.0 };
+            let mut v0 = self.point_velocity(ct.link_a, ct.point);
+            if let Some(lb) = ct.link_b {
+                v0 -= self.point_velocity(lb, ct.point);
+            }
+            let vn0 = v0.dot(ct.normal);
+            self.contacts[c].restitution_bias = if vn0 < -0.5 {
+                -ct.restitution * vn0
+            } else {
+                0.0
+            };
         }
 
-        // 5. Projected Gauss-Seidel (PGS) 3×3 Coulomb friction contact solver with O(depth) impulse propagation
+        // 5a. Velocity PGS: restitution + 3×3 Coulomb friction with O(depth) lazy propagation.
         let iters = self.config.solver_iterations.max(1);
-        let baumgarte = self.config.baumgarte;
-        let slop = self.config.slop;
-        let inv_dt = dt.recip();
         for _ in 0..iters {
             for c in 0..self.contacts.len() {
                 let ct = self.contacts[c];
@@ -148,13 +170,8 @@ impl ArticulatedBody {
                     self.ensure_velocity_fresh(lb);
                     v_rel -= self.point_velocity(lb, ct.point);
                 }
-
-                // Normal impulse with Baumgarte penetration bias + restitution
                 let vn = v_rel.dot(ct.normal);
-                let bias = (ct.depth - slop).max(0.0) * (baumgarte * inv_dt);
-                let bounce = if vn < -0.5 { -ct.restitution * vn } else { 0.0 };
-                let target_vn = bias.max(bounce);
-                let dn = (target_vn - vn) * ct.inv_mass_n;
+                let dn = (ct.restitution_bias - vn) * ct.inv_mass_n;
                 let old_n = self.contacts[c].normal_impulse;
                 let new_n = (old_n + dn).max(0.0);
                 let applied_n = new_n - old_n;
@@ -189,20 +206,62 @@ impl ArticulatedBody {
                     let dt1 = new_t1 - old_t1;
                     let dt2 = new_t2 - old_t2;
                     self.contacts[c].tangent_impulse = [new_t1, new_t2];
-                    let imp_t = ct.t1 * dt1 + ct.t2 * dt2;
-                    if imp_t.length_squared() > 1e-14 {
-                        self.apply_world_impulse(ct.link_a, imp_t, ct.point);
+                    if dt1.abs() + dt2.abs() > 1e-8 {
+                        let f_imp = ct.t1 * dt1 + ct.t2 * dt2;
+                        self.apply_world_impulse(ct.link_a, f_imp, ct.point);
                         if let Some(lb) = ct.link_b {
-                            self.apply_world_impulse(lb, -imp_t, ct.point);
+                            self.apply_world_impulse(lb, -f_imp, ct.point);
                         }
                     }
                 }
             }
         }
+        self.flush_velocities();
 
-        // 6. Clamp extreme velocities & integrate poses (exponential map on SO(3))
-        let max_lin = self.config.max_linear_speed;
-        let max_ang = self.config.max_angular_speed;
+        // 5b. Split-impulse penetration recovery: resolves position overlap into `push_vel` /
+        // `push_qd` without injecting pop-up energy into real velocities.
+        self.push_root_vel = SpatialVec::ZERO;
+        self.push_qd.fill(Vec3::ZERO);
+        self.push_synced_parent_v.fill(SpatialVec::ZERO);
+        self.push_dirty.fill(false);
+        for l in &mut self.links {
+            l.push_vel = SpatialVec::ZERO;
+        }
+        if needs_push {
+            let baumgarte_inv_dt = self.config.baumgarte.max(0.0) * dt.recip();
+            for _ in 0..iters {
+                for c in 0..self.contacts.len() {
+                    let ct = self.contacts[c];
+                    let target_push = (ct.depth - slop).max(0.0) * baumgarte_inv_dt;
+                    if target_push <= 0.0 && ct.push_impulse <= 0.0 {
+                        continue;
+                    }
+                    self.ensure_push_fresh(ct.link_a);
+                    let mut v_push = self.point_push_velocity(ct.link_a, ct.point);
+                    if let Some(lb) = ct.link_b {
+                        self.ensure_push_fresh(lb);
+                        v_push -= self.point_push_velocity(lb, ct.point);
+                    }
+                    let dn = (target_push - v_push.dot(ct.normal)) * ct.inv_mass_n;
+                    let old_p = self.contacts[c].push_impulse;
+                    let new_p = (old_p + dn).max(0.0);
+                    let applied = new_p - old_p;
+                    self.contacts[c].push_impulse = new_p;
+                    if applied.abs() > 1e-8 {
+                        let imp = ct.normal * applied;
+                        self.apply_world_push_impulse(ct.link_a, imp, ct.point);
+                        if let Some(lb) = ct.link_b {
+                            self.apply_world_push_impulse(lb, -imp, ct.point);
+                        }
+                    }
+                }
+            }
+            self.flush_push_velocities();
+        }
+
+        // 6. Integrate poses (exponential map) combining real velocity + split-impulse push velocity.
+        let max_lin = self.config.max_linear_speed.max(1.0);
+        let max_ang = self.config.max_angular_speed.max(1.0);
         if !self.fixed_base {
             let lin_speed = self.root_vel.lin.length();
             if lin_speed > max_lin {
@@ -212,17 +271,30 @@ impl ArticulatedBody {
             if ang_speed > max_ang {
                 self.root_vel.ang *= max_ang / ang_speed;
             }
-            let v_world_lin = self.root_rot * Vec3::from(self.root_vel.lin);
-            let v_world_ang = self.root_rot * Vec3::from(self.root_vel.ang);
+            let mut pr = self.push_root_vel;
+            let pl = pr.lin.length();
+            if pl > max_lin {
+                pr.lin *= max_lin / pl;
+            }
+            let pa = pr.ang.length();
+            if pa > max_ang {
+                pr.ang *= max_ang / pa;
+            }
+            let total_root = self.root_vel.plus(pr);
+            let w_mat = Mat3A::from_quat(self.root_rot);
+            let v_world_lin = Vec3::from(w_mat * total_root.lin);
+            let v_world_ang = Vec3::from(w_mat * total_root.ang);
             self.root_pos += v_world_lin * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();
         }
-        for l in self.links.iter_mut().skip(1) {
+        for i in 1..n {
+            let push_qd = self.push_qd[i];
+            let l = &mut self.links[i];
             match l.joint {
                 JointKind::Fixed => {}
                 JointKind::Revolute { .. } => {
                     l.qd.x = l.qd.x.clamp(-max_ang, max_ang);
-                    l.q_angle += l.qd.x * dt;
+                    l.q_angle += (l.qd.x + push_qd.x) * dt;
                     if let Some(JointLimits::Revolute { min, max }) = l.limits {
                         if l.q_angle < min {
                             l.q_angle = min;
@@ -238,11 +310,316 @@ impl ArticulatedBody {
                     if s > max_ang {
                         l.qd *= max_ang / s;
                     }
-                    l.q_quat = (l.q_quat * Quat::from_scaled_axis(l.qd * dt)).normalize();
+                    let ps = push_qd.length();
+                    let push_c = if ps > max_ang {
+                        push_qd * (max_ang / ps)
+                    } else {
+                        push_qd
+                    };
+                    l.q_quat =
+                        (l.q_quat * Quat::from_scaled_axis((l.qd + push_c) * dt)).normalize();
+                    if let Some(JointLimits::Spherical {
+                        swing_x,
+                        swing_z,
+                        twist_min,
+                        twist_max,
+                    }) = l.limits
+                    {
+                        let (mut swing, mut twist_angle) = decompose_swing_twist_y(l.q_quat);
+                        let mut clamped = false;
+                        if twist_angle < twist_min {
+                            twist_angle = twist_min;
+                            l.qd.y = l.qd.y.max(0.0);
+                            clamped = true;
+                        } else if twist_angle > twist_max {
+                            twist_angle = twist_max;
+                            l.qd.y = l.qd.y.min(0.0);
+                            clamped = true;
+                        }
+                        let (s_axis, s_angle) = swing.to_axis_angle();
+                        let sv = s_axis * s_angle;
+                        let sx = swing_x.max(1e-3);
+                        let sz = swing_z.max(1e-3);
+                        let ell = (sv.x / sx).powi(2) + (sv.z / sz).powi(2);
+                        if ell > 1.0 {
+                            let inv = ell.sqrt().recip();
+                            let c_sv = Vec3::new(sv.x * inv, 0.0, sv.z * inv);
+                            swing = Quat::from_scaled_axis(c_sv);
+                            clamped = true;
+                        }
+                        if clamped {
+                            l.q_quat = (swing * Quat::from_rotation_y(twist_angle)).normalize();
+                        }
+                    }
                 }
             }
         }
         self.update_kinematics();
+    }
+
+    /// Exact `O(depth)` cross-link velocity change at `world_point` on `query_link` caused by a
+    /// unit world impulse along `dir` applied at `world_point` on `impulse_link`.
+    pub fn unit_impulse_cross_velocity(
+        &mut self,
+        impulse_link: usize,
+        query_link: usize,
+        dir: Vec3,
+        world_point: Vec3,
+    ) -> Vec3 {
+        let n = self.links.len();
+        if impulse_link >= n || query_link >= n {
+            return Vec3::ZERO;
+        }
+        if impulse_link == query_link {
+            return self.unit_impulse_velocity(impulse_link, dir, world_point);
+        }
+        self.delta_pa_scratch.resize(n, SpatialVec::ZERO);
+        self.chain_scratch.clear();
+        let mut cur = Some(impulse_link);
+        while let Some(idx) = cur {
+            self.chain_scratch.push(idx);
+            cur = self.links[idx].parent;
+        }
+        let l0 = &self.links[impulse_link];
+        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
+        let f_lin = rot_inv * Vec3A::from(dir);
+        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
+        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
+        for k in 0..self.chain_scratch.len() {
+            let idx = self.chain_scratch[k];
+            self.delta_pa_scratch[idx] = dp;
+            if k + 1 < self.chain_scratch.len() {
+                let l = &self.links[idx];
+                let dp_proj = match l.joint {
+                    JointKind::Fixed => dp,
+                    JointKind::Revolute { axis } => {
+                        let s =
+                            SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                        dp.plus(l.u1.scale(-s.dot(dp) * l.d_inv_1))
+                    }
+                    JointKind::Spherical => {
+                        let du = l.d_inv_3 * (-dp.ang);
+                        dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
+                    }
+                };
+                dp = l.x_parent.child_to_parent_force(dp_proj);
+            }
+        }
+        let mut q_chain = [0usize; 64];
+        let mut q_len = 0usize;
+        let mut cur_q = Some(query_link);
+        while let Some(idx) = cur_q {
+            if q_len < q_chain.len() {
+                q_chain[q_len] = idx;
+                q_len += 1;
+            }
+            cur_q = self.links[idx].parent;
+        }
+        let root_idx = q_chain[q_len.saturating_sub(1)];
+        let mut dv = if self.fixed_base {
+            SpatialVec::ZERO
+        } else {
+            solve_6x6(
+                &self.links[root_idx].ia,
+                self.delta_pa_scratch[root_idx].scale(-1.0),
+            )
+        };
+        for k in (0..q_len.saturating_sub(1)).rev() {
+            let idx = q_chain[k];
+            let l = &self.links[idx];
+            let dp_i = if self.chain_scratch.contains(&idx) {
+                self.delta_pa_scratch[idx]
+            } else {
+                SpatialVec::ZERO
+            };
+            let dv_prime = l.x_parent.parent_to_child_motion(dv);
+            dv = match l.joint {
+                JointKind::Fixed => dv_prime,
+                JointKind::Revolute { axis } => {
+                    let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                    let dqd = (-s.dot(dp_i) - l.u1.dot(dv_prime)) * l.d_inv_1;
+                    dv_prime.plus(s.scale(dqd))
+                }
+                JointKind::Spherical => {
+                    let u_t_dv =
+                        l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
+                    let dqd = l.d_inv_3 * (-dp_i.ang - u_t_dv);
+                    dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
+                }
+            };
+        }
+        let w_mat = Mat3A::from_quat(self.links[query_link].world_rot);
+        let dv_world_lin = w_mat * dv.lin;
+        let dv_world_ang = w_mat * dv.ang;
+        let r_w = Vec3A::from(world_point - self.links[query_link].world_pos);
+        Vec3::from(dv_world_lin + dv_world_ang.cross(r_w))
+    }
+
+    /// Exact 3×3 cross-link Delassus block `K_ab`.
+    #[inline]
+    pub fn cross_inv_mass_3x3(&mut self, link_a: usize, link_b: usize, world_point: Vec3) -> Mat3 {
+        let cx = self.unit_impulse_cross_velocity(link_a, link_b, Vec3::X, world_point);
+        let cy = self.unit_impulse_cross_velocity(link_a, link_b, Vec3::Y, world_point);
+        let cz = self.unit_impulse_cross_velocity(link_a, link_b, Vec3::Z, world_point);
+        Mat3::from_cols(cx, cy, cz)
+    }
+
+    #[inline]
+    pub fn point_push_velocity(&self, link: usize, world_point: Vec3) -> Vec3 {
+        let l = &self.links[link];
+        let w_mat = Mat3A::from_quat(l.world_rot);
+        let v_lin = w_mat * l.push_vel.lin;
+        let v_ang = w_mat * l.push_vel.ang;
+        let r = Vec3A::from(world_point - l.world_pos);
+        Vec3::from(v_lin + v_ang.cross(r))
+    }
+
+    #[inline]
+    pub fn propagate_child_push_dv(&mut self, idx: usize) {
+        let Some(p) = self.links[idx].parent else {
+            self.push_dirty[idx] = false;
+            return;
+        };
+        let p_vel = self.links[p].push_vel;
+        let dv_parent = p_vel.minus(self.push_synced_parent_v[idx]);
+        self.push_synced_parent_v[idx] = p_vel;
+        self.push_dirty[idx] = false;
+        if dv_parent.ang.length_squared() + dv_parent.lin.length_squared() <= 1e-24 {
+            return;
+        }
+        let l = &mut self.links[idx];
+        let dv_prime = l.x_parent.parent_to_child_motion(dv_parent);
+        let dv = match l.joint {
+            JointKind::Fixed => dv_prime,
+            JointKind::Revolute { axis } => {
+                let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                let dqd = -l.u1.dot(dv_prime) * l.d_inv_1;
+                self.push_qd[idx].x += dqd;
+                dv_prime.plus(s.scale(dqd))
+            }
+            JointKind::Spherical => {
+                let u_t_dv =
+                    l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
+                let dqd = l.d_inv_3 * (-u_t_dv);
+                self.push_qd[idx] += Vec3::from(dqd);
+                dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
+            }
+        };
+        l.push_vel = l.push_vel.plus(dv);
+    }
+
+    #[inline]
+    pub fn ensure_push_fresh(&mut self, link: usize) {
+        if !self.push_dirty[link] {
+            return;
+        }
+        self.chain_scratch.clear();
+        let mut cur = Some(link);
+        while let Some(idx) = cur {
+            if !self.push_dirty[idx] {
+                break;
+            }
+            self.chain_scratch.push(idx);
+            cur = self.links[idx].parent;
+        }
+        for k in (0..self.chain_scratch.len()).rev() {
+            let idx = self.chain_scratch[k];
+            self.propagate_child_push_dv(idx);
+        }
+    }
+
+    pub fn apply_world_push_impulse(&mut self, link: usize, impulse: Vec3, world_point: Vec3) {
+        if link >= self.links.len() || !impulse.is_finite() {
+            return;
+        }
+        self.ensure_push_fresh(link);
+        self.chain_scratch.clear();
+        let mut cur = Some(link);
+        while let Some(idx) = cur {
+            self.chain_scratch.push(idx);
+            cur = self.links[idx].parent;
+        }
+        let l0 = &self.links[link];
+        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
+        let f_lin = rot_inv * Vec3A::from(impulse);
+        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
+        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
+        for k in 0..self.chain_scratch.len() {
+            let idx = self.chain_scratch[k];
+            self.delta_pa_scratch[idx] = dp;
+            if k + 1 < self.chain_scratch.len() {
+                let l = &self.links[idx];
+                let dp_proj = match l.joint {
+                    JointKind::Fixed => dp,
+                    JointKind::Revolute { axis } => {
+                        let s =
+                            SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                        dp.plus(l.u1.scale(-s.dot(dp) * l.d_inv_1))
+                    }
+                    JointKind::Spherical => {
+                        let du = l.d_inv_3 * (-dp.ang);
+                        dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
+                    }
+                };
+                dp = l.x_parent.child_to_parent_force(dp_proj);
+            }
+        }
+        let root_idx = self.chain_scratch[self.chain_scratch.len() - 1];
+        let mut dv_parent = if self.fixed_base {
+            SpatialVec::ZERO
+        } else {
+            let dv0 = solve_6x6(
+                &self.links[root_idx].ia,
+                self.delta_pa_scratch[root_idx].scale(-1.0),
+            );
+            self.push_root_vel = self.push_root_vel.plus(dv0);
+            self.links[root_idx].push_vel = self.links[root_idx].push_vel.plus(dv0);
+            dv0
+        };
+        for k in (0..self.chain_scratch.len().saturating_sub(1)).rev() {
+            let idx = self.chain_scratch[k];
+            let p_vel = self.links[idx]
+                .parent
+                .map_or(SpatialVec::ZERO, |p| self.links[p].push_vel);
+            let l = &mut self.links[idx];
+            let dp_i = self.delta_pa_scratch[idx];
+            let dv_prime = l.x_parent.parent_to_child_motion(dv_parent);
+            let dv = match l.joint {
+                JointKind::Fixed => dv_prime,
+                JointKind::Revolute { axis } => {
+                    let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                    let dqd = (-s.dot(dp_i) - l.u1.dot(dv_prime)) * l.d_inv_1;
+                    self.push_qd[idx].x += dqd;
+                    dv_prime.plus(s.scale(dqd))
+                }
+                JointKind::Spherical => {
+                    let u_t_dv =
+                        l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
+                    let dqd = l.d_inv_3 * (-dp_i.ang - u_t_dv);
+                    self.push_qd[idx] += Vec3::from(dqd);
+                    dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
+                }
+            };
+            l.push_vel = l.push_vel.plus(dv);
+            self.push_synced_parent_v[idx] = p_vel;
+            dv_parent = dv;
+        }
+        self.push_dirty.fill(true);
+        for &idx in &self.chain_scratch {
+            self.push_dirty[idx] = false;
+        }
+    }
+
+    pub fn flush_push_velocities(&mut self) {
+        let n = self.links.len();
+        for idx in 1..n {
+            if self.push_dirty[idx] {
+                self.propagate_child_push_dv(idx);
+            }
+        }
+        if !self.push_dirty.is_empty() {
+            self.push_dirty[0] = false;
+        }
     }
 }
 

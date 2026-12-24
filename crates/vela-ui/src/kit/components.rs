@@ -1,5 +1,5 @@
 use super::{Editor, Paint, Tree, View};
-use crate::{Color, Point};
+use crate::{Color, Point, Rect, TextureId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
@@ -19,6 +19,29 @@ pub enum Role {
     Card,
     Layers,
     Dialog,
+    SelectableRow(bool),
+    Table,
+    ScrollY {
+        offset: f32,
+        max_height: f32,
+        line_height: f32,
+    },
+    Image {
+        texture: TextureId,
+        uv: Rect,
+    },
+    #[cfg(feature = "editor")]
+    Popup {
+        max_height: f32,
+    },
+    #[cfg(feature = "editor")]
+    VirtualList {
+        offset: f32,
+        max_height: f32,
+        row_extent: f32,
+        total_rows: usize,
+        first_row: usize,
+    },
     Text,
     Caption,
     Badge,
@@ -158,6 +181,21 @@ impl<'a, M, C> Node<'a, M, C> {
     pub fn step(mut self, amount: f32) -> Self {
         if let Role::Slider { step, .. } = &mut self.role {
             *step = unit(amount).max(f32::EPSILON);
+        }
+        self
+    }
+    /// Attach an interaction ID to make a `canvas` emit `Event::Drag(id, Drag)`.
+    pub fn draggable(mut self, id: M) -> Self {
+        self.id = Some(id);
+        self
+    }
+    /// Logical vertical distance scrolled per wheel line detent on `scroll_y`.
+    pub fn line_height(mut self, pixels: f32) -> Self {
+        if let Role::ScrollY { line_height, .. } = &mut self.role
+            && pixels.is_finite()
+            && pixels > 0.
+        {
+            *line_height = pixels;
         }
         self
     }
@@ -314,6 +352,20 @@ pub fn canvas<M>(key: u32) -> Node<'static, M> {
     Node::new(Role::Canvas(key), "", None, ())
         .width(64.)
         .height(64.)
+}
+/// Interactive `canvas` slot that captures pointer drags and emits `Event::Drag(id, Drag)`.
+pub fn canvas_drag<M>(key: u32, id: M) -> Node<'static, M> {
+    canvas(key).draggable(id)
+}
+/// Draw a registered HUD texture sub-rectangle `uv = [u0, v0, du, dv]`.
+pub fn image<M>(texture: TextureId, uv: Rect) -> Node<'static, M> {
+    Node::new(Role::Image { texture, uv }, "", None, ())
+        .width(64.)
+        .height(64.)
+}
+/// Draw a full registered HUD texture (`uv = [0, 0, 1, 1]`).
+pub fn image_full<M>(texture: TextureId) -> Node<'static, M> {
+    image(texture, [0., 0., 1., 1.])
 }
 pub fn unit(value: f32) -> f32 {
     if value.is_nan() {

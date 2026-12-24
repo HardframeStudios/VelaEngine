@@ -6,7 +6,7 @@ use crate::{
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
-    ir_link::{link_entry_modules, normalize_glsl_ir},
+    ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
 use std::{
     borrow::Cow,
@@ -480,7 +480,8 @@ pub fn compile_preprocessed(
         parsed.push((ep_spec, module));
     }
 
-    let mut compiled = link_entry_modules(parsed, &contract)?;
+    let primary = pp.included_files.first().map(|p| p.display().to_string());
+    let mut compiled = link_entry_modules_with_source(parsed, &contract, primary.as_deref())?;
     compiled.included_files = pp.included_files;
     Ok(compiled)
 }

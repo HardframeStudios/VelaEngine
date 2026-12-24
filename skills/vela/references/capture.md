@@ -18,6 +18,8 @@ pipe.render_with(&queue, &mut scene, camera, &target, |encoder: &mut w::CommandE
 })?;
 let readback = inspector.readback(&device, &queue, &output)?; // Rgba8|Bgra8 Unorm|Srgb, COPY_SRC
 let frame = readback()?;
+// Zero-copy streaming PNG export from a reused RGB buffer (avoids copying RGB + PNG bytes):
+// vela::devtools::readback::write_png_rgb(&mut file, width, height, &rgb)?;
 ```
 
 ## Manual Staging Readback (No `devtools-capture`)

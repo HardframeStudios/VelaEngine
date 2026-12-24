@@ -269,7 +269,7 @@ void main() {
 
     // Direct clustered + area + directional + optional extra spotlight lighting.
     float rough_raw = clamp(water.absorption.w, 0.0, 1.0);
-    float rough = max(rough_raw, 0.04);
+    float rough = max(rough_raw, 0.02);
     float ior = max(water.ripple_params.w, 1.01);
     float f0_s = (ior - 1.0) / (ior + 1.0);
     vec3 f0 = vec3(f0_s * f0_s);

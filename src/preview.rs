@@ -12,10 +12,9 @@ use crate::{
     pacing::FramePacer,
     winit::{
         application::ApplicationHandler,
-        dpi::PhysicalSize,
         event::WindowEvent,
         event_loop::{ActiveEventLoop, EventLoop},
-        window::{Window, WindowId},
+        window::{Window, WindowAttributes, WindowId},
     },
 };
 #[cfg(feature = "devtools")]
@@ -101,6 +100,15 @@ pub trait Preview: Sized {
     fn fixed(&self) -> Duration;
     fn sample(&self) -> anyhow::Result<(f64, usize)>;
     fn metrics(&self) -> anyhow::Result<Value>;
+    /// Customize [`WindowAttributes`] before window creation (e.g. `.with_maximized(true)`).
+    fn window_attributes(_setup: &Self::Setup, attrs: WindowAttributes) -> WindowAttributes {
+        attrs
+    }
+    /// Delivered once immediately after window creation with `window.scale_factor()`, and on
+    /// every subsequent `WindowEvent::ScaleFactorChanged`.
+    fn on_scale_factor(&mut self, _scale: f64) {}
+    /// Optional post-creation hook with direct access to the native `winit::window::Window`.
+    fn on_window_ready(&mut self, _window: &Arc<Window>) {}
 }
 
 #[cfg(feature = "devtools")]
@@ -150,29 +158,47 @@ pub fn run<P: Preview>(
     Ok(None)
 }
 
-/// Single-sample target for headless frames or a covered, finite preview.
-pub fn offscreen(
+/// Single-sample offscreen target with caller-chosen [`w::TextureUsages`] (for example
+/// `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC` for cached shader-generated material maps).
+pub fn offscreen_with_usage(
     device: &w::Device,
     [width, height]: [u32; 2],
     format: w::TextureFormat,
+    usage: w::TextureUsages,
     label: &str,
 ) -> w::TextureView {
     device
         .create_texture(&w::TextureDescriptor {
             label: Some(label),
             size: w::Extent3d {
-                width,
-                height,
+                width: width.max(1),
+                height: height.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
             format,
-            usage: w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+/// Single-sample target for headless frames or a covered, finite preview.
+pub fn offscreen(
+    device: &w::Device,
+    size: [u32; 2],
+    format: w::TextureFormat,
+    label: &str,
+) -> w::TextureView {
+    offscreen_with_usage(
+        device,
+        size,
+        format,
+        w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+        label,
+    )
 }
 
 #[cfg(feature = "devtools")]
@@ -294,13 +320,8 @@ impl<P: Preview> Session<P> {
         setup: P::Setup,
         options: Options,
     ) -> anyhow::Result<Self> {
-        let window = Arc::new(
-            events.create_window(
-                Window::default_attributes()
-                    .with_title(title)
-                    .with_inner_size(PhysicalSize::new(size[0], size[1])),
-            )?,
-        );
+        let attrs = P::window_attributes(&setup, default_window_attributes(title, size));
+        let window = Arc::new(events.create_window(attrs)?);
         let mut descriptor =
             w::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle()));
         descriptor.flags = gpu::instance_flags();
@@ -327,13 +348,23 @@ impl<P: Preview> Session<P> {
             .into_iter()
             .find(w::TextureFormat::is_srgb)
             .context("sRGB surface needed")?;
-        let demo = P::new(
+        let mut demo = P::new(
             &adapter,
             config.format,
             [config.width, config.height],
             setup,
             options,
         )?;
+        demo.on_scale_factor(window.scale_factor());
+        demo.on_window_ready(&window);
+        let ready_size = window.inner_size();
+        if ready_size.width > 0
+            && ready_size.height > 0
+            && (ready_size.width != config.width || ready_size.height != config.height)
+        {
+            config.width = ready_size.width;
+            config.height = ready_size.height;
+        }
         let device = demo.device().clone();
         let queue = demo.queue().clone();
         surface.configure(&device, &config);
@@ -390,7 +421,7 @@ impl<P: Preview> Session<P> {
             }
             Lost | Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                if self.pacer.occluded && self.frame_limit.is_none() {
+                if (self.pacer.occluded || self.pacer.hidden) && self.frame_limit.is_none() {
                     self.pacer.park();
                 } else {
                     self.window.request_redraw();
@@ -467,7 +498,12 @@ impl<P: Preview> Session<P> {
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::Occluded(true) => {}
             WindowEvent::RedrawRequested => self.draw(events)?,
-            _ => self.demo.input(events, event, self.config.height)?,
+            other => {
+                if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = &other {
+                    self.demo.on_scale_factor(*scale_factor);
+                }
+                self.demo.input(events, other, self.config.height)?;
+            }
         }
         Ok(())
     }

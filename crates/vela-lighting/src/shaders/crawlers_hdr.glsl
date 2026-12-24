@@ -144,14 +144,27 @@ void main() {
     float wound_mask = clamp(max(torn_end, wound_ring * mix(1.0, 0.45 + 0.55 * dir_align, step(1.0e-4, crawler.gore_params.w))), 0.0, 1.0);
     radius *= (1.0 - 0.18 * wound_ring) * (1.0 - gash);
 
-    // Pulsing exposed internal liquid core bulge on torn cross-section caps.
-    float cap_center = torn_end * smoothstep(0.0, 0.35, abs(cap));
+    // Pulsing exposed internal liquid core dome closing torn cross-section caps (zero hollow gap).
+    float cap_abs = abs(float(clamp(cap_raw, -2, 2)));
+    float cap_sign = (cap_raw < 0) ? -1.0 : ((cap_raw > 0) ? 1.0 : 0.0);
+    float cap_center = torn_end * clamp(cap_abs * 0.5, 0.0, 1.0);
     float pulse = 0.65 + 0.35 * sin(crawler.core_color.w * 5.5 + float(inst) * 1.7);
     float core_bulge = cap_center * crawler.gore_params.z * pulse * radius;
 
-    vec3 out_dir = radial * cos(cap) + axis * sin(cap);
-    vec3 p = center + out_dir * radius + axis * (sign(cap) * core_bulge);
-    vec3 n = normalize(radial * cos(cap) + axis * (sin(cap) * 1.15));
+    vec3 out_dir;
+    vec3 p;
+    vec3 n;
+    if (torn_end > 0.5) {
+        // Ring |cap_raw| == 2 collapses to center pole (0.0); |cap_raw| == 1 forms inner beveled ring (0.62).
+        float radial_scale = (cap_abs > 1.5) ? 0.0 : ((cap_abs > 0.5) ? 0.62 : 1.0);
+        float axial_flat = cap_sign * (0.08 * cap_abs * radius + core_bulge);
+        p = center + radial * (radius * radial_scale) + axis * axial_flat;
+        n = normalize(radial * (radial_scale * 0.45) + axis * (cap_sign * (0.85 + 0.35 * cap_abs)));
+    } else {
+        out_dir = radial * cos(cap) + axis * sin(cap);
+        p = center + out_dir * radius;
+        n = normalize(radial * cos(cap) + axis * (sin(cap) * 1.15));
+    }
 
     v_p = p;
     v_n = n;
@@ -207,7 +220,7 @@ void main() {
 
     float base_rough = clamp(crawler.params.z - 0.05 * clitellum, 0.05, 0.95);
     float wet_rough = clamp(crawler.extra.w, 0.04, base_rough);
-    float rough = mix(base_rough, wet_rough, clamp(max(wetness * 0.5, wound_mask), 0.0, 1.0));
+    float rough = mix(base_rough, wet_rough, clamp(max(wetness, wound_mask), 0.0, 1.0));
     float metal = clamp(crawler.params.w, 0.0, 1.0) * (1.0 - wound_mask);
     vec3 f0 = mix(vec3(0.04), albedo, metal);
     float spec_boost = max(crawler.color_b.w, 0.0) * (1.0 + 0.5 * wound_mask);

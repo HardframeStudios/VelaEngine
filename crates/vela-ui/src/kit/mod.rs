@@ -5,15 +5,19 @@
 //! With `vela::prelude::*` use `kit::row`, `kit::button`, etc. to distinguish
 //! these owned children from the basic borrowed-slice API.
 //!
-//! - Layout: `row`, `column`, `card`, `spacer`, `divider`, `layers`, `dialog`.
+//! - Layout: `row`, `column`, `card`, `spacer`, `divider`, `layers`, `dialog`,
+//!   `scroll_y`, `selectable_row`, `table`.
 //! - Typography and status: `heading`, `text`, `caption`, `badge`, `keycap`,
 //!   `avatar`, `meter`, `progress`.
 //! - Actions and choices: `button`, `primary`, `checkbox`, `switch`, `chip`,
 //!   `disclosure`, `swatch`, `tabs` + `tab`, `radio_group` + `radio`.
 //! - Input: `slider` emits a normalized `Change`; `field` emits `Edit` for
-//!   `Editor::apply`. Use `Input` to supply editing and keyboard commands.
-//! - Graphics: `canvas` with `Surface::paint_with`; `charts` adds `bars`,
-//!   `sparkline` and `waveform` over normalized samples.
+//!   `Editor::apply`; `canvas_drag` emits `Drag`; `scroll_y` emits `Scroll`.
+//! - Graphics: `canvas` / `canvas_drag` with `Surface::paint_with`, `image` for
+//!   registered HUD textures; `charts` adds `bars`, `sparkline` and `waveform`.
+//! - Editor widgets (`feature = "editor"`, engine: `ui-editor`): anchored
+//!   grouped `dropdown_trigger` + `dropdown_popup`, bounded `virtual_list`,
+//!   and sRGB/linear `color_input` + `ColorEditor`.
 //!
 //! ```
 //! use vela_ui::{UiInput, kit::*};
@@ -45,11 +49,28 @@
 //! `align` sets the cross axis. A viewport smaller than the intrinsic layout
 //! scales the whole view, including its hit targets, down to fit.
 
+#[cfg(feature = "editor")]
+pub mod color;
 pub mod components;
+#[cfg(feature = "editor")]
+pub mod dropdown;
 pub mod interaction;
 pub mod layout;
+#[cfg(feature = "editor")]
+pub mod list;
 pub mod paint;
+pub mod scroll;
+pub mod table;
+
+#[cfg(feature = "editor")]
+pub use color::*;
 pub use components::*;
+#[cfg(feature = "editor")]
+pub use dropdown::*;
 pub use interaction::*;
 pub use layout::*;
+#[cfg(feature = "editor")]
+pub use list::*;
 pub use paint::*;
+pub use scroll::*;
+pub use table::*;

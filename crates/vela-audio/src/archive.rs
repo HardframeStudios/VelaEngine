@@ -120,8 +120,11 @@ pub fn decode_i16_to_mono(src: &[i16], out: &mut [f32]) {
 
 /// SIMD-accelerated `i16 -> Frame` expansion (NEON on aarch64, SSE2 on x86_64, scalar fallback).
 pub fn decode_i16_to_frames(src: &[i16], channels: usize, out: &mut [Frame]) {
-    let n = out.len();
-    debug_assert!(src.len() >= n * channels);
+    if channels == 0 || channels > 2 {
+        return;
+    }
+    let n = out.len().min(src.len() / channels);
+    let out = &mut out[..n];
 
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
@@ -239,11 +242,13 @@ pub fn decode_i16_to_frames(src: &[i16], channels: usize, out: &mut [Frame]) {
 
 /// Decode raw little-endian `i16` byte payload directly into `out` frames using SIMD.
 pub fn decode_i16_le_bytes_to_frames(payload: &[u8], channels: usize, out: &mut [Frame]) {
+    if channels == 0 || channels > 2 {
+        return;
+    }
     #[cfg(target_endian = "little")]
     {
-        let n = out.len();
-        let total_samples = n * channels;
-        debug_assert!(payload.len() == total_samples * 2);
+        let n = out.len().min(payload.len() / (channels * 2));
+        let out = &mut out[..n];
         // Fast zero-copy path on little-endian CPUs with unaligned SIMD loads (`vld1q_s16` / `_mm_loadu_si128`).
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {
@@ -516,10 +521,29 @@ impl Clip {
         Ok(Self::new(rate, output))
     }
 
-    /// Write a VAUD v1 archive (uncompressed stereo little-endian `f32`).
+    /// Write a VAUD v1 archive (uncompressed stereo little-endian `f32`), supporting both
+    /// stereo and compact mono [`Clip`]s.
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
-        let n = u32::try_from(self.frames.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        if self.rate == 0 || n == 0 || !self.frames.as_flattened().iter().all(|x| x.is_finite()) {
+        let count = self.frame_count();
+        let n = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
+        if self.rate == 0 || n == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Some(mono) = self.mono.as_deref() {
+            if !mono.iter().all(|x| x.is_finite()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            out.write_all(MAGIC)?;
+            out.write_all(&self.rate.to_le_bytes())?;
+            out.write_all(&n.to_le_bytes())?;
+            for &m in mono {
+                let b = m.to_le_bytes();
+                out.write_all(&b)?;
+                out.write_all(&b)?;
+            }
+            return Ok(());
+        }
+        if !self.frames.as_flattened().iter().all(|x| x.is_finite()) {
             return Err(ErrorKind::InvalidInput.into());
         }
         out.write_all(MAGIC)?;
@@ -531,15 +555,30 @@ impl Clip {
         Ok(())
     }
 
-    /// Write a compact VAUD v2 archive supporting mono/stereo channels and `F32`, `I16`, or `Qoa` payload.
+    /// Write a compact VAUD v2 archive supporting mono/stereo channels (including compact mono
+    /// [`Clip`]s) and `F32`, `I16`, or `Qoa` payload.
     pub fn write_v2(&self, mut out: impl Write, options: VaudOptions) -> io::Result<()> {
-        let n = u32::try_from(self.frames.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        if self.rate == 0 || n == 0 || !self.frames.as_flattened().iter().all(|x| x.is_finite()) {
+        let count = self.frame_count();
+        let n = u32::try_from(count).map_err(|_| ErrorKind::InvalidInput)?;
+        if self.rate == 0 || n == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
+        let expanded: Vec<Frame>;
+        let frames: &[Frame] = if let Some(mono) = self.mono.as_deref() {
+            if !mono.iter().all(|x| x.is_finite()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            expanded = mono.iter().map(|&m| [m, m]).collect();
+            &expanded
+        } else {
+            if !self.frames.as_flattened().iter().all(|x| x.is_finite()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            &self.frames
+        };
         let channels: u8 = match options.channels {
             VaudChannels::Auto => {
-                if is_mono_frames(&self.frames) {
+                if self.mono.is_some() || is_mono_frames(frames) {
                     1
                 } else {
                     2
@@ -562,7 +601,7 @@ impl Clip {
         match options.encoding {
             VaudEncoding::F32 => {
                 if channels == 1 {
-                    for &[l, r] in self.frames.iter() {
+                    for &[l, r] in frames {
                         let m = if l.to_bits() == r.to_bits() {
                             l
                         } else {
@@ -571,7 +610,7 @@ impl Clip {
                         out.write_all(&m.to_le_bytes())?;
                     }
                 } else {
-                    for sample in self.frames.as_flattened() {
+                    for sample in frames.as_flattened() {
                         out.write_all(&sample.to_le_bytes())?;
                     }
                 }
@@ -580,7 +619,7 @@ impl Clip {
                 let ch = usize::from(channels);
                 let mut pcm = vec![0i16; 2048 * ch];
                 let mut bytes = vec![0u8; 2048 * ch * 2];
-                for chunk in self.frames.chunks(2048) {
+                for chunk in frames.chunks(2048) {
                     let count = chunk.len() * ch;
                     encode_f32_to_i16(chunk, ch, &mut pcm[..count]);
                     for (dst, &sample) in bytes[..count * 2]
@@ -596,7 +635,7 @@ impl Clip {
             }
             #[cfg(feature = "archive-qoa")]
             VaudEncoding::Qoa => {
-                crate::qoa::write_qoa_payload(&self.frames, usize::from(channels), out)?;
+                crate::qoa::write_qoa_payload(frames, usize::from(channels), out)?;
             }
         }
         Ok(())

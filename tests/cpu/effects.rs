@@ -457,6 +457,7 @@ fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
     assert!(hit.is_some(), "expected 3D wall Trigger::Impact event");
     if let Some(ev) = hit {
         assert_eq!(ev.normal, Vec3::NEG_X);
+        assert_eq!(ev.collider_id, 77);
         assert!((ev.particle.position.x - 1.0).abs() < 1e-4);
     }
 

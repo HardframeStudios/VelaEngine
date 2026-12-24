@@ -1,7 +1,7 @@
 //! Offline glTF/GLB → .vanim. Keep helper nodes, including animated ancestors
 //! outside a skin, and map palette entries independently of traversal order.
-//! The animation stream stores positions and normals, not materials, UVs or
-//! tangents. Tangent deltas are omitted along with their base attribute.
+//! The animation stream stores positions, normals, optional UVs and optional V4
+//! primitive materials (`PrimitiveMaterial`), but omits tangents and tangent deltas.
 use anyhow::{Context, Result, ensure};
 use gltf::{
     accessor::{DataType as D, Dimensions as Dim},
@@ -408,7 +408,10 @@ pub fn primitive(
                 base_color: pbr.base_color_factor(),
                 roughness: pbr.roughness_factor().clamp(0.0, 1.0),
                 metalness: pbr.metallic_factor().clamp(0.0, 1.0),
-                emissive: m.emissive_factor(),
+                emissive: {
+                    let strength = m.emissive_strength().unwrap_or(1.0);
+                    m.emissive_factor().map(|c| c * strength)
+                },
                 double_sided: m.double_sided(),
             }
         }),

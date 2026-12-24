@@ -687,7 +687,7 @@ pub fn stencil_masked(
     assert_eq!(degree.len(), n);
     assert!(stride > 0 && h.len() > n && stride <= (h.len() - n - 1) / 2);
 
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;
         // SAFETY: NEON is mandatory on aarch64; the assertions above guarantee that
@@ -824,7 +824,12 @@ pub fn stencil_masked(
         }
     }
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_feature = "avx2")
+    ))]
     {
         use core::arch::x86_64::*;
         // SAFETY: SSE2 is mandatory on x86_64; assertions guarantee all stencil offsets are in bounds.
@@ -872,7 +877,14 @@ pub fn stencil_masked(
         }
     }
 
-    #[cfg(not(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )))]
     scalar_masked(h, degree, velocity, out, params);
 }
 

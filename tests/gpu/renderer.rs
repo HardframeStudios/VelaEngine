@@ -2192,3 +2192,113 @@ fn debug_draw_renders_depth_and_xray_gizmos_and_preserves_alpha() -> Result<()> 
     }
     Ok(())
 }
+
+#[cfg(all(feature = "hud", feature = "hud-images"))]
+#[test]
+fn hud_scissor_and_registered_image_render_clipped_atlas_quad() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+
+    // Create a 2x2 RGBA8 atlas texture: top-left=red, top-right=green, bottom-left=blue, bottom-right=white.
+    let atlas = device.create_texture(&w::TextureDescriptor {
+        label: Some("hud atlas test"),
+        size: w::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let atlas_pixels: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    queue.write_texture(
+        atlas.as_image_copy(),
+        &atlas_pixels,
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(2),
+        },
+        w::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    let nearest = device.create_sampler(&w::SamplerDescriptor {
+        mag_filter: w::FilterMode::Nearest,
+        min_filter: w::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let atlas_view = atlas.create_view(&Default::default());
+
+    let target = device.create_texture(&w::TextureDescriptor {
+        label: Some("hud target"),
+        size: w::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+
+    let mut hud = vela::hud::Hud::with_depth_format(&device, format, None);
+    let tex_id = hud.register_texture(&device, &atlas_view, Some(&nearest));
+    hud.begin(32, 32);
+    // Clip to center 16x16 [8..24, 8..24] and draw full-screen green sub-rect from atlas (top-right UV [0.5, 0.0, 0.5, 0.5]).
+    hud.set_clip(Some([8., 8., 16., 16.]));
+    hud.image(
+        [0., 0., 32., 32.],
+        tex_id,
+        [0.5, 0.0, 0.5, 0.5],
+        [255, 255, 255, 255],
+    );
+    hud.set_clip(None);
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        hud.draw_without_depth(&device, &queue, &mut pass);
+    }
+    queue.submit([enc.finish()]);
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let pixel = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 32 + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    // Center (16, 16) is inside scissor -> green from atlas top-right!
+    assert_eq!(pixel(16, 16), [0, 255, 0, 255]);
+    // Corner (2, 2) and (30, 30) are outside scissor -> untouched black!
+    assert_eq!(pixel(2, 2), [0, 0, 0, 255]);
+    assert_eq!(pixel(30, 30), [0, 0, 0, 255]);
+
+    assert!(hud.update_texture(&device, tex_id, &atlas_view, Some(&nearest)));
+    hud.unregister_texture(tex_id);
+    Ok(())
+}

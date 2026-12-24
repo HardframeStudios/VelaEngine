@@ -37,6 +37,7 @@ struct Options {
     compact: bool,
     dialog: bool,
     day: bool,
+    script: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -205,6 +206,51 @@ impl Chamber {
             cpu: FrameTimes::default(),
         })
     }
+    /// Drive deterministic clicks & canvas drags using the real `Surface::hit_rect` bounds.
+    fn scripted_frame(
+        screen: &Surface<Msg>,
+        frame: u64,
+        out: &mut [vela::ui::PointerTransition; 2],
+    ) -> (Option<[f32; 2]>, usize) {
+        use vela::ui::PointerTransition::{Press, Release};
+        let tap = |id: Msg, out: &mut [vela::ui::PointerTransition; 2]| {
+            let Some(pt) = screen.hit_center(id) else {
+                return (None, 0);
+            };
+            out[0] = Press(Some(pt));
+            out[1] = Release(Some(pt));
+            (Some(pt), 2)
+        };
+        match frame {
+            2 => tap(Msg::Scene(1), out),
+            4 => tap(Msg::Grid, out),
+            6 => {
+                let Some([x, y, w, h]) = screen.hit_rect(Msg::Viewport) else {
+                    return (None, 0);
+                };
+                let start = [x + w * 0.35, y + h * 0.6];
+                out[0] = Press(Some(start));
+                (Some(start), 1)
+            }
+            7 => {
+                let Some([x, y, w, h]) = screen.hit_rect(Msg::Viewport) else {
+                    return (None, 0);
+                };
+                (Some([x + w * 0.55, y + h * 0.4]), 0)
+            }
+            8 => {
+                let Some([x, y, w, h]) = screen.hit_rect(Msg::Viewport) else {
+                    return (None, 0);
+                };
+                let end = [x + w * 0.65, y + h * 0.35];
+                out[0] = Release(Some(end));
+                (Some(end), 1)
+            }
+            10 => tap(Msg::Theme, out),
+            _ => (None, 0),
+        }
+    }
+
     fn draw(&mut self, target: &w::TextureView, dt: Duration) -> Result<()> {
         let size = target.texture().size();
         let (w, h) = (size.width, size.height);
@@ -241,14 +287,25 @@ impl Chamber {
             view::studio(&self.model, compact),
         );
         use Action::*;
-        let mut ui = self.actions.ui_input(Click, Previous, Next, Accept);
-        if self.actions.state(Tab).pressed {
-            ui.navigate = if self.reverse { -1 } else { 1 };
-        }
-        let event = self.screen.update(kit::Input {
-            ui,
-            command: self.command.take(),
-        });
+        let mut script_transitions = [vela::ui::PointerTransition::Cancel; 2];
+        let event = if self.opts.script {
+            let (pointer, count) =
+                Self::scripted_frame(&self.screen, self.clock.frame, &mut script_transitions);
+            self.screen.update(vela::ui::UiInput {
+                pointer,
+                transitions: &script_transitions[..count],
+                ..Default::default()
+            })
+        } else {
+            let mut ui = self.actions.ui_input(Click, Previous, Next, Accept);
+            if self.actions.state(Tab).pressed {
+                ui.navigate = if self.reverse { -1 } else { 1 };
+            }
+            self.screen.update(kit::Input {
+                ui,
+                command: self.command.take(),
+            })
+        };
         self.screen
             .paint_with(hud, |_, p, rect| view::landscape(&self.model, p, rect));
         let elapsed = start.elapsed();
@@ -295,6 +352,7 @@ fn main() -> Result<()> {
             "--save" => opts.save = true,
             "--vsync" => opts.vsync = true,
             "--day" => opts.day = true,
+            "--script" => opts.script = true,
             "--dialog" => opts.dialog = true,
             "--compact" => opts.compact = true,
             "--output" => opts.output = Some(args.next().context("output")?),
@@ -303,7 +361,7 @@ fn main() -> Result<()> {
         }
     }
     ensure!(opts.frames != Some(0), "--frames must be positive");
-    opts.headless |= opts.benchmark || opts.output.is_some();
+    opts.headless |= opts.benchmark || opts.output.is_some() || opts.script;
     let size = if opts.compact { [680, 1320] } else { SIZE };
     if !opts.headless {
         let cfg = vela::preview::WindowConfig {

@@ -43,16 +43,34 @@ impl SamplerConfig {
         self
     }
 
+    pub fn effective_anisotropy(self) -> u16 {
+        if self.mag_filter == w::FilterMode::Linear
+            && self.min_filter == w::FilterMode::Linear
+            && self.mipmap_filter == w::MipmapFilterMode::Linear
+        {
+            self.anisotropy_clamp.clamp(1, 16)
+        } else {
+            1
+        }
+    }
+
     pub fn key(self) -> SamplerKey {
+        let canon = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
         SamplerKey {
             address_mode_u: self.address_mode_u,
             address_mode_v: self.address_mode_v,
             mag_filter: self.mag_filter,
             min_filter: self.min_filter,
             mipmap_filter: self.mipmap_filter,
-            lod_min_bits: self.lod_min_clamp.to_bits(),
-            lod_max_bits: self.lod_max_clamp.to_bits(),
-            anisotropy_clamp: self.anisotropy_clamp,
+            lod_min_bits: canon(self.lod_min_clamp),
+            lod_max_bits: canon(self.lod_max_clamp),
+            anisotropy_clamp: self.effective_anisotropy(),
         }
     }
 

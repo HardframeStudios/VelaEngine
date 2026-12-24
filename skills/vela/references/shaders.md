@@ -74,3 +74,42 @@ pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset p
 - `frame.boxes` starts with two floor slots, then two `vec4`s per obstacle (`center.xyz`, `half extents`). Keep `MAX_BLOCKS = 32` and `boxes[66]` aligned; `prepare` uploads `0..=MAX_BLOCKS` blocks and `draw` ranges instances to the active count.
 - The shader indexes `POINTS = 14` beads per instance (`int(gl_InstanceIndex) * 14`). Keep `POINTS`, `SIDES = 8`, and `INDICES` synchronized with the mesh.
 - Per-bead `tangent.w` carries the solved local length; the vertex shader uses it (with the uniform link length) for mild volume-preserving thickness instead of time-based pulsing. `right` frames are transported across frames on the CPU and made robust to antiparallel or zero-length tangents in both CPU projection and GLSL fallbacks.
+
+## Reflection, `switch` Lookup, `parallax.glsl`, `ggx_interval` & Material Previews
+
+- **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors report the contract name, entry points, and source path when compiled from file.
+- **Reflected member offsets (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (catches swapped equal-sized `vec4` lanes!), and `block.generate_offsets_rs("MAT")` for generating `pub const` byte offsets in `build.rs`.
+- **Binding-free parallax & finite-window GGX helpers:**
+  - Include or splice `vela::shader::PARALLAX_GLSL` (`#include "parallax.glsl"` via `vela_shader` built-in headers) for `height_ray_span`, `height_ray_depth`, `height_ray_march` (returns `vec3(hit_uv, depth)`), and `height_ray_shadow` taking any `(texture2D, sampler, vec4 channel, uv, dFdx(uv), dFdy(uv), ...)`.
+  - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` for filtering finite bright windows consistently with `specular_sky_weight`.
+- **Fullscreen procedural material preview (no scene bindings):** pass `&[Path::new(vela::lighting::shader_include_dir())]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
+
+```glsl
+#version 450
+#ifdef ENTRY_vertex
+layout(location = 0) out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexIndex & 1) * 4 - 1), float(((gl_VertexIndex >> 1) & 1) * 4 - 1));
+    v_uv = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+#endif
+#ifdef ENTRY_fragment
+#include "common.glsl"
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 o_color;
+void main() {
+    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));
+    vec3 v = vec3(0.0, 0.0, 1.0);
+    vec3 l = normalize(vec3(0.4, 0.6, 0.7));
+    vec3 albedo = vec3(0.7, 0.25, 0.18), f0 = vec3(0.04);
+    float rough = 0.3, nv = clamp(dot(n, v), 0.001, 1.0);
+    BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
+    BrdfSplit split = eval_pbr_split(energy, f0, rough, n, v, l);
+    vec3 rad = (split.diffuse + split.specular) * 2.5
+        + energy.diffuse * ao_multibounce(0.85, albedo) * 0.2
+        + energy.specular * ggx_interval(0.35, 0.15, rough * rough) * 0.5;
+    o_color = vec4(tonemap(rad), 1.0);
+}
+#endif
+```

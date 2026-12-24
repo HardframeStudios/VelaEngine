@@ -138,12 +138,14 @@ impl Bank {
                         _mm_add_ps(_mm_mul_ps(dx, ax), _mm_mul_ps(dy, ay)),
                         _mm_mul_ps(dz, az),
                     );
-                    let mut scores = [0.0f32; 4];
-                    _mm_storeu_ps(scores.as_mut_ptr(), dot);
-                    for (lane, &score) in scores.iter().enumerate() {
-                        if score > best {
-                            best = score;
-                            best_idx = i + lane;
+                    if _mm_movemask_ps(_mm_cmpgt_ps(dot, _mm_set1_ps(best))) != 0 {
+                        let mut scores = [0.0f32; 4];
+                        _mm_storeu_ps(scores.as_mut_ptr(), dot);
+                        for (lane, &score) in scores.iter().enumerate() {
+                            if score > best {
+                                best = score;
+                                best_idx = i + lane;
+                            }
                         }
                     }
                     i += 4;

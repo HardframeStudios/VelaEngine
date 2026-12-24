@@ -766,6 +766,8 @@ pub struct CompiledShader {
     pub contract: ShaderContract,
     pub wgsl: Cow<'static, str>,
     pub included_files: Vec<PathBuf>,
+    /// Reflected uniform/storage struct layouts (populated when compiled with `glsl` / Naga).
+    pub layouts: Vec<crate::reflect::ReflectedBlock>,
 }
 
 impl CompiledShader {
@@ -777,11 +779,49 @@ impl CompiledShader {
     ) -> Result<Self, ShaderError> {
         let wgsl = wgsl.into();
         contract.validate_wgsl(&wgsl)?;
+        #[cfg(feature = "glsl")]
+        let layouts = naga::front::wgsl::parse_str(&wgsl)
+            .map(|m| crate::reflect::reflect_module_blocks(&m))
+            .unwrap_or_default();
+        #[cfg(not(feature = "glsl"))]
+        let layouts = Vec::new();
         Ok(Self {
             contract,
             wgsl,
             included_files: Vec::new(),
+            layouts,
         })
+    }
+
+    /// Look up the reflected uniform/storage struct layout bound at `@group(group) @binding(binding)`.
+    #[inline]
+    pub fn block(&self, group: u32, binding: u32) -> Option<&crate::reflect::ReflectedBlock> {
+        self.layouts
+            .iter()
+            .find(|b| b.group == group && b.binding == binding)
+    }
+
+    /// Look up the byte offset of `member` inside the block bound at `(group, binding)`.
+    #[inline]
+    pub fn member_offset(&self, group: u32, binding: u32, member: &str) -> Option<u32> {
+        self.block(group, binding)?.member_offset(member)
+    }
+
+    /// Verify that all `(member_name, expected_byte_offset)` pairs match the reflected layout
+    /// at `(group, binding)`, catching field-order swaps even when total block byte size matches.
+    pub fn assert_member_offsets(
+        &self,
+        group: u32,
+        binding: u32,
+        expected: &[(&str, u32)],
+    ) -> Result<(), ShaderError> {
+        let Some(block) = self.block(group, binding) else {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` has no reflected struct block at @group({group}) @binding({binding})",
+                self.contract.name
+            )));
+        };
+        block.assert_offsets(expected)
     }
 
     /// Emit `cargo::rerun-if-changed=` lines for the root file and every `#include`d header.

@@ -118,56 +118,47 @@ impl Ray {
         if !c.valid() {
             return None;
         }
-        let ab = c.b - c.a;
-        let ab_len2 = ab.length_squared();
         let r2 = c.radius * c.radius;
-        let hit_sphere = |center: Vec3| -> Option<(f32, Vec3)> {
-            let oc = self.origin - center;
-            let a = self.direction.length_squared();
-            let b = oc.dot(self.direction);
-            let disc = b * b - a * (oc.length_squared() - r2);
-            if a <= 0. || disc < 0. {
+        if (self.origin - c.closest_point(self.origin)).length_squared() <= r2 {
+            return Some((0., -self.direction));
+        }
+        // Cancellation-free cross-product discriminant matching `Ray::capsule` at long ranges.
+        let intersect = |o: Vec3, d: Vec3| -> Option<(f32, Vec3)> {
+            let a = d.length_squared();
+            let b = o.dot(d);
+            let disc = a * r2 - o.cross(d).length_squared();
+            if disc < 0. || a <= 0. {
                 return None;
             }
             let t = (-b - disc.sqrt()) / a;
-            (t >= 0.).then(|| (t, (oc + self.direction * t).normalize_or_zero()))
+            (t >= 0.).then(|| (t, (o + d * t).normalize_or_zero()))
         };
+        let ab = c.b - c.a;
+        let ab_len2 = ab.length_squared();
         if ab_len2 <= 1e-12 {
-            return hit_sphere(c.a);
+            return intersect(self.origin - c.a, self.direction);
         }
         let len = ab_len2.sqrt();
         let u = ab / len;
         let ao = self.origin - c.a;
         let d_perp = self.direction - u * self.direction.dot(u);
         let o_perp = ao - u * ao.dot(u);
-        let a_q = d_perp.length_squared();
-        let side = if a_q > 1e-12 {
-            let b_q = o_perp.dot(d_perp);
-            let c_q = o_perp.length_squared() - r2;
-            let disc = b_q * b_q - a_q * c_q;
-            if disc >= 0. {
-                let t = (-b_q - disc.sqrt()) / a_q;
-                if t >= 0. {
-                    let s = (ao + self.direction * t).dot(u);
-                    if (0. ..=len).contains(&s) {
-                        let p = o_perp + d_perp * t;
-                        Some((t, p.normalize_or_zero()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let side = if d_perp.length_squared() > 1e-12 {
+            intersect(o_perp, d_perp).filter(|(t, _)| {
+                let s = (ao + self.direction * *t).dot(u);
+                (0. ..=len).contains(&s)
+            })
         } else {
             None
         };
-        [side, hit_sphere(c.a), hit_sphere(c.b)]
-            .into_iter()
-            .flatten()
-            .min_by(|x, y| x.0.total_cmp(&y.0))
+        [
+            side,
+            intersect(self.origin - c.a, self.direction),
+            intersect(self.origin - c.b, self.direction),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(|x, y| x.0.total_cmp(&y.0))
     }
     pub fn hit(self, c: &Collider, limit: f32) -> Option<RayHit> {
         let (distance, normal) = match c.shape {

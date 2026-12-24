@@ -22,8 +22,8 @@ fn panel<'a>(title: &'a str, editor: &'a Editor) -> impl View<Msg> + 'a {
 
 ## Coordinates and input ownership
 
-- `surface.ui.buttons` contains physical hit rectangles. `surface.tree.nodes` uses logical coordinates: physical point = `surface.origin + surface.zoom × logical`. Layout shrinks the whole view to fit; width/height are minima, not scrolling. Page long lists and use stable IDs across pages and reorderings.
-- `canvas(key)` with `paint_with` receives a logical rectangle and a `Scaled` painter. Draw custom diagrams there without applying scale twice. For a sampled image use a [GPU pass](hud.md). `Editor` uses UTF-8 byte offsets; the bitmap `Hud` only displays ASCII.
+- `surface.ui.buttons` contains physical hit rectangles. `surface.tree.nodes` uses logical coordinates: physical point = `surface.origin + surface.zoom × logical`. Use `build_scaled(viewport, scale_factor, view)` to compose DPI with fit-to-viewport in one pass. Wrap long vertical lists in `scroll_y` (or opt-in `ui-editor` `virtual_list` / anchored `dropdown_popup`) so content scrolls with scissored painting and clipped hits instead of shrinking the whole editor.
+- `canvas(key)` with `paint_with` receives a logical rectangle and a `Scaled` painter. Draw custom diagrams there without applying scale twice. Use `canvas_drag(key, id)` for native captured orbit/pan drags (`Event::Drag`), and `kit::image(TextureId, uv)` with `hud-images` for cached GPU swatches. `Editor` uses UTF-8 byte offsets; the bitmap `Hud` only displays ASCII.
 - Feed [Actions](input.md) every window event. Preserve ordered `UiInput.transitions` or single-tap edge positions. While `surface.ui.capture` is set, a slider owns the drag even outside its track. Test panel background bounds too: `hover` tracks controls, not every painted pixel. An open dialog restricts kit focus, not unrelated host shortcuts.
 - `update` returns at most one event. For a focused editor apply every incoming key in order, including repeats. Don't overwrite several inserts/deletions with one pending command, send a handled key twice, or replay pointer edges per key. On focus loss cancel capture and release [camera grab](desktop.md).
 
@@ -35,10 +35,10 @@ After `build`, `surface.control(id)` finds an enabled, non-dialog node. Send phy
 let mut surface = Surface::with_capacity(16, 4, 128);
 let editor = Editor::default();
 surface.build([0., 0., 640., 360.], panel("Object", &editor));
-let (_, [x, y, w, h]) = surface.ui.buttons.iter().copied()
-    .find(|(id, _)| *id == Msg::Apply).ok_or("Apply not mounted")?;
+let pt = surface.hit_center(Msg::Apply).ok_or("Apply not mounted")?;
+// (See `cargo run --example studio -- --script --frames 12` for a multi-frame hit-rect driver.)
 let event = surface.update(vela::ui::UiInput {
-    pointer: Some([x + w * 0.5, y + h * 0.5]),
+    pointer: Some(pt),
     pressed: true, released: true, ..Default::default()
 });
 assert!(matches!(event, Some(Event::Click(Msg::Apply))));

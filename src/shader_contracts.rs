@@ -179,6 +179,38 @@ pub fn hud_contract() -> ShaderContract {
         .fragment_entry("fragment")
 }
 
+/// Contract for `src/shaders/hud_image.glsl` (`hud-images` textured HUD quad pass).
+#[cfg(feature = "hud-images")]
+pub fn hud_image_contract() -> ShaderContract {
+    ShaderContract::new("hud_image")
+        .texture_2d(0, 0, "hud_tex", StageMask::FRAGMENT, true)
+        .sampler(0, 1, "hud_sampler", StageMask::FRAGMENT)
+        .vertex_stream(
+            0,
+            36,
+            VertexStep::Instance,
+            &[
+                VertexAttrSpec {
+                    location: 0,
+                    offset: 0,
+                    format: AttrFormat::Float32x4,
+                },
+                VertexAttrSpec {
+                    location: 1,
+                    offset: 16,
+                    format: AttrFormat::Float32x4,
+                },
+                VertexAttrSpec {
+                    location: 2,
+                    offset: 32,
+                    format: AttrFormat::Unorm8x4,
+                },
+            ],
+        )
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+}
+
 #[cfg(feature = "gpu-skinning")]
 pub fn skinning_contract() -> ShaderContract {
     ShaderContract::new("skinning")
@@ -329,6 +361,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         crawlers_contract(),
         #[cfg(feature = "hud")]
         hud_contract(),
+        #[cfg(feature = "hud-images")]
+        hud_image_contract(),
         #[cfg(feature = "debug-draw")]
         debug_lines_contract(),
     ]

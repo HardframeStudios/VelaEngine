@@ -11,6 +11,15 @@ same bytes as before.
 
 ### Changed
 
+- In a browser `LightingPipeline::new` no longer compiles every pipeline before the
+  first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
+  `pipelines().compile_each()` behind it; what is left out is built at its first use,
+  and the picture stops for it. Native programs still build all of them in `new`.
+- Pipeline fields of `LitRenderer`, `GpuClusterCuller`, `DagCullPipelines`,
+  `Occlusion`, `DepthPyramid`, `VolumetricGpuState` and `VisResolveState` are
+  `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
+  `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
+  gone, and `draw_shadow_stream` takes the handles.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`

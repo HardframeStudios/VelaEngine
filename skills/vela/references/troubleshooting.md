@@ -30,4 +30,5 @@
 | MCP `ECONNREFUSED` / escape-wrapped PNG | Poll `/api/frame` on startup; `POST /api/screenshot` returns raw `image/png` bytes ([devtools](devtools.md)). |
 | HUD gone / UI clicks off / offscreen ≠ live | HUD loads target after post; match `config.format` (BGRA) & logical/physical coords ([hud](hud.md), [editors](editors.md), [coordinates](coordinates.md)). |
 | Browser: `time not implemented on this platform` | `std` `Instant::now`, `thread::sleep`/`spawn`, `recv_timeout`, `wait_timeout` compile for wasm32 and panic there. Use `vela::time::Instant`, `try_recv`, `Hub::submit`; find the rest with `cargo run -p vela-web-tests -- lint` ([devtools](devtools.md)). |
+| Browser: seconds until the first frame, or a freeze when a setting changes | Pipelines compile on first use. `pipe.frame_pipelines(&scene).compile().await` before the first frame, `spawn_local(pipe.pipelines().compile_each())` after it ([render](render.md)). |
 | Browser check draws in software | Headless Chrome on Linux needs `--use-vulkan=native --use-angle=vulkan`, else it silently picks SwiftShader; its first `request_adapter` may be `None`: retry. |

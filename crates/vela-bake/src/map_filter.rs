@@ -228,6 +228,11 @@ pub fn resample(img: &RgbaImage, [nw, nh]: [u32; 2], kind: MapKind) -> Vec<[f32;
     out.iter().map(Vec4::to_array).collect()
 }
 
+/// GGX `alpha^2` that a unit of `1 / kappa` adds. A tight vMF lobe spreads slopes
+/// with a variance of `1 / kappa` per axis, and a microfacet lobe of roughness
+/// `alpha` has a slope variance of `alpha^2 / 2` per axis.
+pub const ALPHA2_PER_INV_KAPPA: f32 = 2.;
+
 /// Per-mip normal-length variance (`inv_kappa`) extracted from an unnormalized
 /// tangent-space normal pyramid for vMF Toksvig roughness mip folding. A level
 /// that averages nothing, the first of an uncapped map, has no texels.

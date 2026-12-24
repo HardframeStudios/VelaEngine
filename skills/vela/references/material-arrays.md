@@ -12,7 +12,7 @@ A layer shared by materials: `OPAQUE` has no say, one cutoff is kept, different 
 
 Runtime mips include odd edges: for 2n+1 → n, output i weights input 2i..=2i+2 by (n−i, n, i+1). `OwnedExtraLayer::from_rgba8` takes the material for opaque; blended and cut-out layers need `from_rgba8_with_alpha(.., AlphaMode)`.
 
-Toksvig: an ORM texel takes the normal variance of the level that covers the same area, `lod = mip + ½·log₂(normal texels / ORM texels)`, including what `max_texture_size` removed from the normal map. Variance is shared by reference; a shared ORM with conflicting normals gets no variance correction.
+Toksvig: an ORM texel takes the normal variance of the level that covers the same area, `lod = mip + ½·log₂(normal texels / ORM texels)`, including what `max_texture_size` removed from the normal map, and adds `α² += toksvig_strength · 2/κ`. Variance is shared by reference; a shared ORM with conflicting normals gets no variance correction.
 
 Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
 

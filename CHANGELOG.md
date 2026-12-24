@@ -6,8 +6,8 @@
 
 Bake assets again to get the texture changes below, except the last one. Files
 baked before still load and look as they did. Without a size limit, colour maps
-without transparency, normal maps and ORM maps as large as their normal map bake
-to the same bytes as before.
+without transparency, normal maps and ORM maps without a normal map bake to the
+same bytes as before.
 
 ### Changed
 
@@ -26,6 +26,10 @@ to the same bytes as before.
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`
   weights colour by alpha.
+
+- Roughness takes over all of the variance of the normals it averages, not half.
+  Bumpy surfaces look rougher in the distance, and their highlights are no longer
+  about twice too bright. `--toksvig 0.5` gives the old strength.
 
 ### Added
 

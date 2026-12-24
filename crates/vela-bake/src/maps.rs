@@ -619,7 +619,7 @@ pub fn filter_layer(
             let lod = mip as f32 + bias;
             for ((idx, &v), out) in (0u32..).zip(texels).zip(rgba.as_chunks_mut::<4>().0) {
                 let inv_kappa = nv.sample_lod(lod, [idx % w, idx / w], [w, h]);
-                let a2 = (v[1].clamp(0., 1.) + strength * inv_kappa).min(1.);
+                let a2 = (v[1].clamp(0., 1.) + strength * ALPHA2_PER_INV_KAPPA * inv_kappa).min(1.);
                 *out = kind.encode([v[0], a2, v[2], v[3]], scale, luts);
             }
         } else {

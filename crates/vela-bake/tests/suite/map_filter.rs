@@ -8,8 +8,9 @@ use vela::asset::{Slot, Surface};
 use vela_bake::maps::{self, LayerSource, MapLayer, NormalVariancePyramid};
 use vela_texture::{AlphaMode, mips};
 
-/// Share of 1 / kappa that roughness (as GGX alpha^2) takes over at strength 1.
-pub const VARIANCE: f64 = 1.;
+/// GGX alpha^2 that one 1 / kappa of normal variance adds at strength 1: slopes of
+/// variance s^2 per axis widen a lobe like alpha^2 = 2 s^2 does.
+pub const VARIANCE: f64 = 2.;
 
 pub struct Rng(pub u64);
 impl Rng {
@@ -347,6 +348,46 @@ fn roughness_takes_over_the_bumps_under_its_own_texel() -> Result<()> {
                 "normal {normal:?} capped to {limit}, ORM {orm:?} mip {mip}: roughness {got:.1}, not {want:.1}"
             );
         }
+    }
+    Ok(())
+}
+
+/// The highlight of a filtered texel is as bright as the bumps under it on
+/// average, integrated over the microfacet lobes instead of the roughness.
+#[test]
+fn roughness_matches_the_lobes_of_the_bumps() -> Result<()> {
+    for (sigma, rough) in [(0.1, 77u8), (0.2, 77), (0.2, 128), (0.3, 60)] {
+        let normals = normal_map(256, 256, sigma, 0.);
+        let nv = variance(&normals.clone().into())?;
+        let orm = RgbaImage::from_pixel(256, 256, Rgba([255, rough, 0, 255]));
+        let source = LayerSource {
+            image: &orm,
+            alpha: AlphaMode::Opaque,
+            normal_length: &[],
+        };
+        let last = levels(Slot::Orm, source, Some(&nv))?
+            .pop()
+            .context("mips")?;
+        let a2 = (f64::from(last.get_pixel(0, 0)[1]) / 255.).powi(4);
+        let a0 = (f64::from(rough) / 255.).powi(4);
+        // GGX density towards the mean normal, for a facet tilted by acos(z).
+        let lobe = |a2: f64, z: f64| {
+            let d = z * z * (a2 - 1.) + 1.;
+            a2 / (std::f64::consts::PI * d * d)
+        };
+        let exact = normals
+            .pixels()
+            .map(|p| {
+                let n = mips::normalize([p[0], p[1], p[2]].map(|v| f32::from(v) / 127.5 - 1.));
+                lobe(a0, f64::from(n[2]))
+            })
+            .sum::<f64>()
+            / f64::from(normals.width() * normals.height());
+        let ratio = lobe(a2, 1.) / exact;
+        assert!(
+            (0.8..1.4).contains(&ratio),
+            "bumps {sigma}, roughness {rough}: highlight {ratio:.2} times the exact one"
+        );
     }
     Ok(())
 }

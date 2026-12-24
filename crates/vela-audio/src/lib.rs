@@ -35,6 +35,7 @@ pub mod resample;
 pub mod reverb;
 #[cfg(feature = "room")]
 pub mod room;
+pub mod sends;
 pub mod simd;
 #[cfg(feature = "spatial")]
 pub mod spatial;
@@ -42,29 +43,11 @@ pub mod spatial;
 pub mod stream;
 #[cfg(feature = "voices")]
 pub mod voices;
+pub use sends::*;
 #[cfg(feature = "voices")]
 pub use voices::*;
 
 pub type Frame = [f32; 2];
-/// Dry / auxiliary reverb send gains for a voice or submix.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SendGain {
-    pub dry: f32,
-    pub reverb: f32,
-}
-impl Default for SendGain {
-    fn default() -> Self {
-        Self {
-            dry: 1.,
-            reverb: 0.,
-        }
-    }
-}
-impl SendGain {
-    pub const fn new(dry: f32, reverb: f32) -> Self {
-        Self { dry, reverb }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -882,16 +865,42 @@ impl Mixer {
             default_stop_fade_seconds: 0.004,
         }
     }
+    /// The one loop over voices: every render path goes through it, so none can miss the
+    /// optional voice budget. The budget picks who sounds in a block of `frames` by the gain
+    /// on `routing`; `sink` mixes each winner with [`Voice::mix_prepared`], wherever it likes.
+    #[inline]
+    pub fn each_voice(
+        &mut self,
+        frames: usize,
+        routing: Routing,
+        mut sink: impl FnMut(&mut Voice, &Bus, MixParams),
+    ) {
+        #[cfg(feature = "voices")]
+        if let Some(budget) = &mut self.budget {
+            budget.select(&mut self.voices, frames, &self.bus, routing);
+            for c in &budget.candidates {
+                sink(&mut self.voices[c.slot], &self.bus, c.params);
+            }
+            return;
+        }
+        // Without a budget nobody is left out, whatever the routing.
+        let _ = routing;
+        if frames == 0 {
+            return;
+        }
+        for voice in &mut self.voices {
+            if let Some(params) = voice.prepare(&self.bus) {
+                sink(voice, &self.bus, params);
+            }
+        }
+    }
+
     /// Add resident voices to the block, respecting the optional voice budget.
     #[inline]
     pub fn render_voices(&mut self, output: &mut [Frame]) {
-        #[cfg(feature = "voices")]
-        if let Some(budget) = &mut self.budget {
-            return budget.mix(&mut self.voices, output, &self.bus);
-        }
-        for voice in &mut self.voices {
-            voice.mix(output, &self.bus);
-        }
+        self.each_voice(output.len(), Routing::Output, |voice, bus, params| {
+            voice.mix_prepared(output, bus, params)
+        });
     }
 
     /// Overwrite an arbitrary-sized block. Leaves headroom unclipped for downstream effects.
@@ -908,49 +917,6 @@ impl Mixer {
             #[cfg(feature = "voices")]
             let gain = gain * self.bus.gains[AudioBus::Music as usize];
             music.mix(output, gain);
-        }
-    }
-
-    /// Render voices into separate `dry` and `reverb_send` buses according to each voice's
-    /// [`SendGain`] with zero heap allocations, allowing dry close-mic SFX/UI to bypass reverb.
-    pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
-        let len = dry.len().min(reverb_send.len());
-        dry[..len].fill([0.; 2]);
-        reverb_send[..len].fill([0.; 2]);
-        if self.bus.rate == 0 || len == 0 {
-            return;
-        }
-        let mut scratch = [[0.0f32; 2]; 256];
-        for voice in &mut self.voices {
-            let send = voice.send;
-            if send.reverb == 0. && send.dry == 1. {
-                voice.mix(&mut dry[..len], &self.bus);
-                continue;
-            }
-            let Some(params) = voice.prepare(&self.bus) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, &self.bus, params);
-                if send.dry != 0. {
-                    simd::add(&mut dry[off..off + n], sub, [send.dry; 2]);
-                }
-                if send.reverb != 0. {
-                    simd::add(&mut reverb_send[off..off + n], sub, [send.reverb; 2]);
-                }
-                off += n;
-            }
-        }
-        #[cfg(feature = "stream")]
-        for music in &mut self.music {
-            let gain = self.bus.gain;
-            #[cfg(feature = "voices")]
-            let gain = gain * self.bus.gains[AudioBus::Music as usize];
-            music.mix(&mut dry[..len], gain);
         }
     }
 }

@@ -160,3 +160,147 @@ fn budget_finishes_bus_fade_before_virtualizing() {
         assert_eq!(*frame, [127_usize.saturating_sub(i) as f32 / 128.; 2]);
     }
 }
+
+/// Every render path must hear the voices the budget allows and no others. The oracle
+/// ranks by brute force and renders each winner alone.
+#[test]
+fn every_render_path_obeys_the_budget() {
+    let mut state = 0x9e37_79b9_u32;
+    let mut random = move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % n
+    };
+    let pcm: Vec<f32> = (0..911).map(|i| (i as f32 * 0.37).sin() * 0.83).collect();
+    let clips = [
+        Clip::mono(48_000, &pcm),
+        Clip::mono_compact(48_000, pcm.clone()),
+        Clip::mono(44_100, &pcm),
+    ];
+    let mut dropped = 0;
+    for round in 0..300 {
+        let n = 1 + random(29) as usize;
+        let limit = random(9) as usize;
+        let budgeted = round % 7 != 0;
+        let plain = round % 3 == 0;
+        let newest = round % 2 == 0;
+        let bank: Vec<_> = (0..n)
+            .map(|_| {
+                let send = match random(if plain { 1 } else { 7 }) {
+                    0 => SendGain::default(),
+                    1 => SendGain::new(0., 1.),
+                    2 => SendGain::new(0., 0.),
+                    3 => SendGain::new(f32::NAN, f32::INFINITY),
+                    4 => SendGain::new(f32::NEG_INFINITY, random(991) as f32 / 1409.),
+                    _ => SendGain::new(
+                        random(1009) as f32 / 673. - 0.7,
+                        random(1013) as f32 / 877. - 0.3,
+                    ),
+                };
+                let gain = random(997) as f32 / 1777.;
+                (send, gain, random(3), random(3) as u8, random(5))
+            })
+            .collect();
+        let voice = |slot: usize| {
+            let (send, gain, clip, priority, kind) = bank[slot];
+            let mut v = Voice::new(clips[clip as usize].clone());
+            (v.send, v.gain, v.priority) = (send, gain, priority);
+            v.onset = (slot * 7 % 31) as u64;
+            v.looping = kind != 0;
+            if kind == 1 {
+                v.begin_fade_out(97);
+            }
+            v
+        };
+        let mixer = || {
+            let mut m = Mixer::new(48_000, n);
+            m.voices.extend((0..n).map(voice));
+            m.budget = budgeted.then(|| VoiceBudget::new(limit));
+            if newest && let Some(b) = &mut m.budget {
+                b.tie_breaker = TieBreaker::NewestOnset;
+            }
+            m
+        };
+        let frames = [61, 256, 257, 1021][random(4) as usize];
+        let mut m = mixer();
+        let mut dry = vec![[f32::NAN; 2]; frames];
+        let mut wet = dry.clone();
+        let before = CALLS.get();
+        m.render_with_sends(&mut dry, &mut wet);
+        assert_eq!(before, CALLS.get(), "round {round} allocated");
+
+        let mut order: Vec<_> = (0..n)
+            .map(|slot| {
+                let SendGain { dry, reverb } = bank[slot].0;
+                let heard = [dry, reverb].map(|g| if g.is_finite() { g.abs() } else { 0. });
+                let level = bank[slot].1 * heard[0].max(heard[1]);
+                let tie = if newest { slot * 7 % 31 } else { n - slot };
+                (bank[slot].3, level, tie, slot)
+            })
+            .filter(|&(_, level, ..)| !budgeted || level > 0.0001)
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.cmp(&a.2)));
+        if budgeted {
+            dropped += order.len().saturating_sub(limit);
+            order.truncate(limit);
+            let stats = m.budget.as_ref().map(|b| b.stats);
+            let expected = VoiceStats {
+                audible: order.len(),
+                virtualized: n - order.len(),
+            };
+            assert_eq!(stats, Some(expected), "round {round}");
+        }
+        let mut expected = [vec![[0.; 2]; frames], vec![[0.; 2]; frames]];
+        for &(.., slot) in &order {
+            let mut alone = vec![[0.; 2]; frames];
+            voice(slot).mix(&mut alone, &m.bus);
+            let send = bank[slot].0;
+            simd::add_scalar(&mut expected[0], &alone, [send.dry; 2]);
+            simd::add_scalar(&mut expected[1], &alone, [send.reverb; 2]);
+        }
+        for (actual, expected) in [&dry, &wet].into_iter().zip(&expected) {
+            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5,
+                    "round {round}, frame {i} of {frames}: {a:?}, expected {b:?}"
+                );
+            }
+        }
+        let mut single = mixer();
+        let mut out = vec![[0.; 2]; frames];
+        single.render(&mut out);
+        // One output has no routes: sends must not change it.
+        let mut unsent = mixer();
+        unsent
+            .voices
+            .iter_mut()
+            .for_each(|v| v.send = SendGain::default());
+        let mut same = vec![[0.; 2]; frames];
+        unsent.render(&mut same);
+        assert_eq!(out, same, "round {round}");
+        if plain {
+            assert_eq!(out, dry, "round {round}");
+            for (a, b) in single.voices.iter().zip(&m.voices) {
+                assert_eq!((a.cursor, a.playing), (b.cursor, b.playing));
+            }
+        }
+    }
+    assert!(dropped > 100, "the budget never had to choose: {dropped}");
+}
+
+#[test]
+fn sends_clear_both_buffers_past_the_shorter_one() {
+    for rate in [48_000, 0] {
+        let mut mix = Mixer::new(rate, 1);
+        mix.voices
+            .push(Voice::new(Clip::mono(48_000, &[0.37; 19])).repeat());
+        for (n, k) in [(301, 197), (197, 301), (301, 0)] {
+            let (mut dry, mut wet) = (vec![[7.; 2]; n], vec![[7.; 2]; k]);
+            mix.render_with_sends(&mut dry, &mut wet);
+            let sounding = if rate == 0 { 0 } else { n.min(k) };
+            assert!(dry[..sounding].iter().all(|f| *f == [0.37; 2]));
+            assert!(dry[sounding..].iter().chain(&wet).all(|f| *f == [0.; 2]));
+        }
+    }
+}

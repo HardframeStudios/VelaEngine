@@ -1,6 +1,6 @@
 //! Bounded resident playback. Prepare the clip bank and both SPSC queues on
 //! the game thread. Only small value commands cross the callback boundary.
-use crate::{Bus, Clip, Frame, MixParams, Mixer, SendGain, Voice};
+use crate::{Bus, Clip, Frame, MixParams, Mixer, Routing, SendGain, Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     cmp::Reverse,
@@ -72,16 +72,22 @@ impl VoiceBudget {
         }
     }
 
-    pub fn mix(&mut self, voices: &mut [Voice], output: &mut [Frame], bus: &Bus) {
+    /// Leave the voices that sound in this block in `candidates` and advance only the
+    /// clock of the rest. Under [`Routing::Sends`] a voice ranks by its louder send, so
+    /// one that reaches neither bus cannot take the place of one that is heard.
+    ///
+    /// Not generic and never inlined: a second instance of this loop costs `render` up to
+    /// 39 % with thousands of silent voices, because `prepare` stops being inlined.
+    #[inline(never)]
+    pub fn select(&mut self, voices: &mut [Voice], frames: usize, bus: &Bus, routing: Routing) {
         self.stats = VoiceStats::default();
         self.candidates.clear();
-        if output.is_empty() || bus.rate == 0 {
+        if frames == 0 || bus.rate == 0 {
             return;
         }
         // Raising the budget beyond the reserved maximum requires a new
         // VoiceBudget on the control thread, never a reserve in the callback.
         let limit = self.limit.min(self.candidates.capacity() / 2);
-        let frames = output.len();
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
@@ -94,6 +100,9 @@ impl VoiceBudget {
             if voice.ramps.gain_left > 0 {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs()).max(b.abs());
+            }
+            if routing == Routing::Sends {
+                peak *= voice.send.level();
             }
             if limit == 0 || peak <= self.threshold.max(0.) {
                 voice.advance_virtual(frames, bus.rate, params);
@@ -116,6 +125,11 @@ impl VoiceBudget {
         }
         self.prune(voices, frames, bus.rate, limit);
         self.stats.audible = self.candidates.len();
+    }
+
+    /// Select, then mix the winners into one buffer.
+    pub fn mix(&mut self, voices: &mut [Voice], output: &mut [Frame], bus: &Bus) {
+        self.select(voices, output.len(), bus, Routing::Output);
         for c in &self.candidates {
             voices[c.slot].mix_prepared(output, bus, c.params);
         }

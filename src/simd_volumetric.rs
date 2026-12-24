@@ -22,7 +22,8 @@ use crate::{
     workers::parallel_workers,
 };
 use glam::{Affine3A, Mat4, Vec3, Vec4};
-use std::{hint::black_box, time::Instant};
+use std::hint::black_box;
+use vela_time::Instant;
 
 pub mod frame;
 #[cfg(feature = "mip-blur")]

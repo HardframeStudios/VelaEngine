@@ -227,7 +227,7 @@ impl App {
     pub fn run(&mut self, stage: Stage) {
         for h in &mut self.systems[stage as usize] {
             #[cfg(feature = "devtools")]
-            let start = self.profile.as_ref().map(|_| std::time::Instant::now());
+            let start = self.profile.as_ref().map(|_| vela_time::Instant::now());
             (h.run)(&mut self.world);
             #[cfg(feature = "devtools")]
             if let (Some(t), Some(profile)) = (start, &mut self.profile) {

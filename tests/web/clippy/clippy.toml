@@ -1,0 +1,13 @@
+# Used only for the browser target (see tests/web/src/main.rs). These calls compile for
+# wasm32-unknown-unknown and panic there, so nothing but a lint reports them early.
+too-many-arguments-threshold = 7
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "panics in a browser: use vela_time::Instant" },
+    { path = "std::time::SystemTime::now", reason = "panics in a browser" },
+    { path = "std::thread::spawn", reason = "panics in a browser: use thread::Builder and handle the error" },
+    { path = "std::thread::Scope::spawn", reason = "panics in a browser" },
+    { path = "std::thread::sleep", reason = "panics in a browser" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "reads the clock of std, which panics in a browser" },
+    { path = "std::sync::Condvar::wait_timeout", reason = "reads the clock of std, which panics in a browser" },
+    { path = "std::sync::Condvar::wait_timeout_while", reason = "reads the clock of std, which panics in a browser" },
+]

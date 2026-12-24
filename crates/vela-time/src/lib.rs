@@ -1,6 +1,13 @@
 //! Host-driven simulation time. Only `Clock` reads a wall clock; the scheduler,
 //! replay and pacing functions consume explicit durations or instants.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// The monotonic clock of the engine: [`std::time::Instant`], or `Performance.now()` in a
+/// browser, where the one of `std` compiles and panics on the first call.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use std::time::Instant;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub use web_time::Instant;
 
 /// Three.js-style wall-clock timer (`THREE.Clock`) returning frame delta and elapsed seconds.
 #[derive(Clone, Copy, Debug)]

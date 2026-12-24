@@ -415,6 +415,7 @@ pub fn static_scene_with_options(
         }
     }
     ensure!(!bake.nodes.is_empty(), "empty glTF scene");
+    bake.report_levels();
     if opts.strict {
         crate::warning::deny(&bake.warnings)?;
     }

@@ -369,6 +369,42 @@ impl Bake {
         Ok(())
     }
 
+    /// Add a warning for every mesh that is named like a level of detail but
+    /// cannot be one, see [`lod::plan`].
+    pub fn report_levels(&mut self) {
+        let plan = lod::plan(&self.nodes, &self.materials);
+        let recolored = plan.folds.iter().filter(|f| !f.same_material);
+        let found = (plan.hidden.iter())
+            .map(|f| {
+                (
+                    f.node,
+                    "no part of the base has its material and place, the finer mesh is drawn instead",
+                )
+            })
+            .chain(plan.stray.iter().map(|&node| {
+                (
+                    node,
+                    "another node has this level already, both are drawn",
+                )
+            }))
+            .chain(recolored.map(|f| (f.node, "is drawn with the material of its base")));
+        for (node, detail) in found {
+            let (n, name) = &self.nodes[node];
+            let (parent, material) = (n.parent as usize, n.material as usize);
+            // Parts of a mesh with several materials have no name of their own.
+            let name = match self.nodes.get(parent.wrapping_sub(1)) {
+                Some((_, above)) if name.is_empty() => above,
+                _ => name,
+            };
+            let place = match self.material_names.get(material.wrapping_sub(1)) {
+                Some(material) => format!("node {name:?}, material {material:?}"),
+                None => format!("node {name:?}"),
+            };
+            self.warnings
+                .push(Warning::new(WarningKind::Lod, place, detail));
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out =
             Vec::with_capacity(size_of::<Header>() + size_of_val(self.materials.as_slice()));

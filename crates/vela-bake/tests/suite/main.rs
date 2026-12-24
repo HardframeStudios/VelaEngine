@@ -6,6 +6,8 @@ pub mod roundtrip;
 #[cfg(feature = "scene")]
 pub mod scene_cameras;
 #[cfg(feature = "gltf")]
+pub mod scene_levels;
+#[cfg(feature = "gltf")]
 pub mod singular_matrix;
 #[cfg(feature = "gltf")]
 pub mod skipped_data;

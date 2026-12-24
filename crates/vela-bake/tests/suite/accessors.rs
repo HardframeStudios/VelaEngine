@@ -138,6 +138,126 @@ fn a_stride_below_the_element_size_is_an_error() -> Result<()> {
     Ok(())
 }
 
+/// Two characters in one buffer: neither may be judged by the vertices of the other.
+#[cfg(feature = "animation")]
+#[test]
+fn a_skin_answers_only_for_its_own_vertices() -> Result<()> {
+    use crate::vertices::tile;
+    use vela::animation::Influence;
+    const SETS: usize = 2;
+    let (p, n, _) = tile(0.7);
+    // Mesh 0 has one joint, mesh 1 has two. Nobody draws vertex 6.
+    let parts: [(&[u32], u16); 2] = [(&[1, 3, 9, 9, 3, 11], 1), (&[0, 2, 8, 8, 2, 12], 2)];
+    let mut joints = vec![[0u16; 4]; p.len()];
+    let mut weights = vec![[0.62f32, 0., 0., 0.]; p.len()];
+    for &v in parts[1].0 {
+        joints[v as usize] = [1, 0, 0, 0];
+        weights[v as usize] = [0.31, 0.44, 0., 0.];
+    }
+    joints[6] = [900; 4];
+    weights[6] = [-1., f32::NAN, 0., 0.];
+    let mut moves = vec![[0.17f32, -0.29, 0.43]; p.len()];
+    moves[6] = [f32::NAN, f32::INFINITY, 0.];
+    let build = |sets: usize, normals: bool, drawn: Option<u32>| {
+        let mut d = Doc::default();
+        let mut attributes = format!(r#""POSITION":{}"#, d.floats(&p));
+        if normals {
+            attributes += &format!(r#","NORMAL":{}"#, d.floats(&n));
+        }
+        for set in 0..sets {
+            let view = d.view(bytemuck::cast_slice(joints.as_flattened()), "");
+            let j = d.accessor(view, p.len(), r#""componentType":5123,"type":"VEC4""#);
+            let w = d.floats(&weights);
+            attributes += &format!(r#","JOINTS_{set}":{j},"WEIGHTS_{set}":{w}"#);
+        }
+        let target = d.floats(&moves);
+        let meshes = parts.map(|(indices, _)| {
+            let mut indices = indices.to_vec();
+            if let Some(v) = drawn {
+                indices[4] = v;
+            }
+            let i = d.indices(&indices);
+            format!(
+                r#"{{"primitives":[{{"attributes":{{{attributes}}},"indices":{i},"targets":[{{"POSITION":{target},"NORMAL":{target}}}]}}]}}"#
+            )
+        });
+        d.glb(&format!(
+            r#""meshes":[{}],"nodes":[{{"children":[1]}},{{}},{{"mesh":0,"skin":0}},{{"mesh":1,"skin":1}}],"skins":[{{"joints":[1]}},{{"joints":[0,1]}}]"#,
+            meshes.join(",")
+        ))
+    };
+    for (sets, normals) in [(1, true), (1, false), (SETS, true), (SETS, false)] {
+        let asset = vela_bake::animation::import(&build(sets, normals, None)?, None)
+            .with_context(|| format!("{sets} sets, normals {normals}"))?;
+        for (mesh, (indices, count)) in asset.meshes.iter().zip(parts) {
+            ensure!(mesh.indices.len() == indices.len(), "lost triangles");
+            for (&i, &v) in mesh.indices.iter().zip(indices) {
+                let (i, v) = (i as usize, v as usize);
+                ensure!(mesh.vertices[i].position.to_array() == p[v], "vertex {v}");
+                ensure!(
+                    mesh.morphs.deltas[i].position.to_array() == moves[v],
+                    "delta {v}"
+                );
+                let actual = mesh.influences[i];
+                if sets == 1 {
+                    let source = Influence {
+                        joints: joints[v],
+                        weights: weights[v],
+                    };
+                    let expected = source.normalized(count.into())?;
+                    ensure!(actual.joints == expected.joints, "joints of {v}");
+                    ensure!(actual.weights == expected.weights, "weights of {v}");
+                } else {
+                    // Repeated sets merge and leave the proportions alone.
+                    let total: f32 = weights[v].iter().sum();
+                    for joint in 0..count {
+                        let share = |j: &[u16; 4], w: &[f32; 4]| -> f32 {
+                            j.iter()
+                                .zip(w)
+                                .filter(|(j, _)| **j == joint)
+                                .map(|(_, w)| w)
+                                .sum()
+                        };
+                        let expected = share(&joints[v], &weights[v]) / total;
+                        let actual = share(&actual.joints, &actual.weights);
+                        ensure!((actual - expected).abs() < 1e-6, "share of {joint} at {v}");
+                    }
+                }
+            }
+        }
+        // The same vertex counts as soon as a triangle draws it.
+        for v in [2, 6] {
+            let source = build(sets, normals, Some(v))?;
+            ensure!(
+                vela_bake::animation::import(&source, None).is_err(),
+                "drawn {v}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Bad morph data fails by itself, without a skin that would fail first.
+#[cfg(feature = "animation")]
+#[test]
+fn a_morph_target_answers_only_for_drawn_vertices() -> Result<()> {
+    let (p, _, _) = crate::vertices::tile(1.9);
+    let mut moves = vec![[0.23f32, 0.51, -0.37]; p.len()];
+    moves[5][1] = f32::NAN;
+    for (indices, ok) in [([2u32, 4, 10], true), ([2, 5, 10], false)] {
+        let mut d = Doc::default();
+        let (points, target, i) = (d.floats(&p), d.floats(&moves), d.indices(&indices));
+        let source = d.glb(&format!(
+            r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":{points}}},"indices":{i},"targets":[{{"POSITION":{target}}}]}}]}}],"nodes":[{{"mesh":0}}]"#
+        ))?;
+        ensure!(
+            vela_bake::animation::import(&source, None).is_ok() == ok,
+            "{indices:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The influences of a direct caller are checked like the other streams.
 #[cfg(feature = "animation")]
 #[test]

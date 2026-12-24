@@ -324,22 +324,14 @@ pub fn primitive(
             set += 1;
         }
         ensure!(!sets.is_empty(), "missing JOINTS_0");
-        let mut original = Vec::with_capacity(count);
-        if sets.len() == 1 {
-            let (joints, weights) = &sets[0];
-            for (&j, &w) in joints.iter().zip(weights.iter()) {
-                original.push(
-                    Influence {
-                        joints: j,
-                        weights: w,
-                    }
-                    .normalized(joint_count)?,
-                );
-            }
-        } else {
-            // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
-            let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
-            for v in 0..count {
+        let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
+        let mut influence = |v: usize| {
+            let mut joints = [0u16; 4];
+            let mut weights = [0.0f32; 4];
+            if let [(j, w)] = &sets[..] {
+                (joints, weights) = (j[v], w[v]);
+            } else {
+                // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
                 merged.clear();
                 for (joints, weights) in &sets {
                     for (&joint, &weight) in joints[v].iter().zip(&weights[v]) {
@@ -354,16 +346,23 @@ pub fn primitive(
                     }
                 }
                 merged.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let mut joints = [0u16; 4];
-                let mut weights = [0.0f32; 4];
                 for (slot, &(j, w)) in merged.iter().take(4).enumerate() {
                     joints[slot] = j;
                     weights[slot] = w;
                 }
-                original.push(Influence { joints, weights }.normalized(joint_count)?);
             }
+            Influence { joints, weights }.normalized(joint_count)
+        };
+        // Elements between those of this primitive may belong to another skin.
+        // Look only at the drawn ones, each once however many corners share it.
+        let mut known = vec![None; count];
+        for i in 0..vertices.len() {
+            let v = source(i);
+            influences.push(match known[v] {
+                Some(done) => done,
+                None => *known[v].insert(influence(v)?),
+            });
         }
-        influences.extend((0..vertices.len()).map(|i| original[source(i)]));
     }
     let target_count = p.morph_targets().len();
     ensure!(
@@ -393,8 +392,11 @@ pub fn primitive(
                 "invalid morph data"
             );
             let values = column::<[f32; 3]>(&a, buffers, skip, count)?;
+            // The whole range is quicker to scan, but only drawn elements count.
+            let finite = |v: &[f32]| v.iter().all(|v| v.is_finite());
             ensure!(
-                values.as_flattened().iter().all(|v| v.is_finite()),
+                finite(values.as_flattened())
+                    || (0..vertices.len()).all(|i| finite(&values[source(i)])),
                 "invalid morph deltas"
             );
             Ok(Some(values))

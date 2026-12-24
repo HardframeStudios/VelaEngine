@@ -8,11 +8,17 @@ pub mod formats;
 
 #[cfg(feature = "encode-bc")]
 pub mod encode;
+#[cfg(feature = "mips")]
+pub mod lanes;
+#[cfg(feature = "mips")]
+pub mod mip_kernels;
+#[cfg(feature = "mips")]
+pub mod mips;
 #[cfg(feature = "pbr")]
 pub mod pbr;
 
 #[cfg(feature = "pbr")]
-pub use pbr::{AlphaMode, MaterialTable, PbrMaterial, pack_orm, pack_ormh};
+pub use pbr::{MaterialTable, PbrMaterial, pack_orm, pack_ormh};
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -22,6 +28,17 @@ pub use gpu::{SamplerCache, SamplerConfig, SamplerKey, Texture};
 pub mod container;
 #[cfg(feature = "ktx2")]
 pub use container::Ktx2;
+
+/// How a material reads the alpha of its base map.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    /// Keep coverage >= cutoff, including in the shadow map.
+    Mask(f32),
+    /// Straight source alpha, sorted by instance center. No depth or shadow writes.
+    Blend,
+}
 
 #[derive(Debug)]
 pub enum TextureError {

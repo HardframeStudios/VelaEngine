@@ -1,16 +1,7 @@
 //! Standard forward material inputs. Color maps use the texture's transfer
 //! function (normally sRGB); alpha, tangent normals and ORM are linear data.
+pub use crate::AlphaMode;
 use crate::{Texture, TextureError};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum AlphaMode {
-    #[default]
-    Opaque,
-    /// Keep coverage >= cutoff, including in the shadow map.
-    Mask(f32),
-    /// Straight source alpha, sorted by instance center. No depth or shadow writes.
-    Blend,
-}
 
 /// Base-color atlas addressing under `buckets`: bit 29 selects the bucket,
 /// bits 24..28 encode log2(tile side), low 24 bits select a row-major tile.

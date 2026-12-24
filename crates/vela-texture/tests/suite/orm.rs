@@ -74,6 +74,14 @@ fn simd_bc_encoders_and_mip_chain_contracts() -> Result<(), TextureError> {
     assert_eq!(encode::generate_mips_rgba8(3, 1, &odd, false)?[1], [85; 4]);
     assert_eq!(
         encode::generate_mips_rgba8(1, 3, &odd, true)?[1],
+        [255, 255, 255, 85]
+    );
+    let opaque = encode::MapKind::Color {
+        srgb: true,
+        alpha: vela_texture::AlphaMode::Opaque,
+    };
+    assert_eq!(
+        encode::generate_mips(1, 3, &odd, opaque)?[1],
         [156, 156, 156, 85]
     );
     let mut even = [0; 64];

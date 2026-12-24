@@ -1,5 +1,7 @@
 //! Direct queue writes; feature and adapter checks are shared with KTX2.
 use super::*;
+#[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
+use crate::texture::{AlphaMode, mips::MapKind};
 use crate::texture::{SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout};
 use wgpu as w;
 
@@ -104,8 +106,13 @@ pub struct OwnedExtraLayer {
 
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
 impl OwnedExtraLayer {
-    /// Auto-generate a full mip chain from `rgba8` (sRGB-aware for Base/Emissive)
-    /// and SIMD-encode every mip into `format` (BC1/BC4/BC5/BC7/RGBA8/RG8/R8).
+    /// Auto-generate a full mip chain from `rgba8` (sRGB-aware for Base/Emissive,
+    /// renormalised for Normal) and SIMD-encode every mip into `format`
+    /// (BC1/BC4/BC5/BC7/RGBA8/RG8/R8).
+    ///
+    /// Like [`crate::texture::PbrMaterial::default`], this takes the material for
+    /// opaque: the alpha of a base map never touches its colour. Give the alpha
+    /// mode of a blended or cut-out one to [`Self::from_rgba8_with_alpha`].
     pub fn from_rgba8(
         slot: Slot,
         width: u32,
@@ -113,8 +120,42 @@ impl OwnedExtraLayer {
         format: F,
         rgba8: &[u8],
     ) -> Result<Self, TextureError> {
+        Self::from_rgba8_with_alpha(slot, width, height, format, rgba8, AlphaMode::Opaque)
+    }
+
+    /// What the bytes of a map in `slot` mean once stored as `format`. Only the
+    /// base map has an alpha the material reads. Two-channel normals lose B, so
+    /// it is not read either and the input may hold anything there.
+    pub fn map_kind(slot: Slot, format: F, alpha: AlphaMode) -> MapKind {
         let srgb = format.is_srgb();
-        let raw_mips = crate::texture::encode::generate_mips_rgba8(width, height, rgba8, srgb)?;
+        match slot {
+            Slot::Base => MapKind::Color { srgb, alpha },
+            Slot::Normal => MapKind::Normal {
+                stored_z: format.components() > 2,
+            },
+            _ if srgb => MapKind::Color {
+                srgb,
+                alpha: AlphaMode::Opaque,
+            },
+            _ => MapKind::Orm { energy: false },
+        }
+    }
+
+    /// [`Self::from_rgba8`] for a material with `alpha`. `Blend` and `Mask` weight
+    /// the colour of a base map by its alpha, so hidden texels do not leak into
+    /// visible ones. `Mask` also keeps at least the share of texels that pass the cutoff
+    /// on every mip; divide the cutoff by the material's `opacity`. For a layer
+    /// that materials with different modes or cutoffs share, pass `Blend`.
+    pub fn from_rgba8_with_alpha(
+        slot: Slot,
+        width: u32,
+        height: u32,
+        format: F,
+        rgba8: &[u8],
+        alpha: AlphaMode,
+    ) -> Result<Self, TextureError> {
+        let kind = Self::map_kind(slot, format, alpha);
+        let raw_mips = crate::texture::mips::generate_mips(width, height, rgba8, kind)?;
         let mut mips = Vec::with_capacity(raw_mips.len());
         let mut mw = width;
         let mut mh = height;

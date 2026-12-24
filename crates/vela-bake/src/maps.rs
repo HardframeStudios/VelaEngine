@@ -1,36 +1,17 @@
 use crate::TextureData;
+pub use crate::map_filter::*;
 use anyhow::{Context, Result, ensure};
 use image::{
     Rgba32FImage, RgbaImage,
     imageops::{FilterType, resize},
 };
-use std::{borrow::Borrow, sync::OnceLock};
+use std::borrow::Borrow;
 use texture_compressor::{Effort, Format, ImageView, Settings, encode_into};
 use vela::{
     asset::{ImageHeader, Slot},
-    glam::{Vec3, Vec4},
+    glam::Vec4,
 };
-
-struct SrgbLuts {
-    to_lin: [f32; 256],
-    to_srgb: [u8; 4096],
-}
-
-fn luts() -> &'static SrgbLuts {
-    static LUTS: OnceLock<SrgbLuts> = OnceLock::new();
-    LUTS.get_or_init(|| {
-        let mut to_lin = [0.0f32; 256];
-        for (i, slot) in to_lin.iter_mut().enumerate() {
-            *slot = linear(i as f32 * (1.0 / 255.0));
-        }
-        let mut to_srgb = [0u8; 4096];
-        for (i, slot) in to_srgb.iter_mut().enumerate() {
-            let s = srgb(i as f32 * (1.0 / 4095.0));
-            *slot = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
-        SrgbLuts { to_lin, to_srgb }
-    })
-}
+use vela_texture::{AlphaMode, mips};
 
 /// Per-bucket diagnostic record emitted into `--report`.
 #[derive(Clone, Debug)]
@@ -43,38 +24,6 @@ pub struct BucketReport {
     pub mips: u32,
     pub bytes: usize,
     pub upscale_waste_bytes: usize,
-}
-
-/// Per-mip normal-length variance (`inv_kappa`) extracted from an unnormalized
-/// tangent-space normal pyramid for vMF Toksvig roughness mip folding.
-#[derive(Clone, Debug)]
-pub struct NormalVariancePyramid {
-    pub mips: Vec<(u32, u32, Vec<f32>)>,
-}
-
-impl NormalVariancePyramid {
-    #[inline]
-    pub fn sample(&self, mip: usize, x: u32, y: u32, w: u32, h: u32) -> f32 {
-        let Some((nw, nh, data)) = self.mips.get(mip) else {
-            return 0.0;
-        };
-        if *nw == 0 || *nh == 0 || data.is_empty() {
-            return 0.0;
-        }
-        let sx = if *nw == w {
-            x as usize
-        } else {
-            ((u64::from(x) * u64::from(*nw)) / u64::from(w.max(1))) as usize
-        }
-        .min(*nw as usize - 1);
-        let sy = if *nh == h {
-            y as usize
-        } else {
-            ((u64::from(y) * u64::from(*nh)) / u64::from(h.max(1))) as usize
-        }
-        .min(*nh as usize - 1);
-        data[sy * (*nw as usize) + sx]
-    }
 }
 
 /// Encode whole block rows independently, using the existing Vela worker
@@ -195,28 +144,6 @@ pub fn srgb(x: f32) -> f32 {
     }
 }
 
-/// Downscale `img` to fit within `max_dim` (if `max_dim > 0`) preserving aspect ratio
-/// and 4-pixel block alignment.
-pub fn clamp_extent(img: &RgbaImage, max_dim: u32) -> Option<RgbaImage> {
-    if max_dim == 0 {
-        return None;
-    }
-    let (w, h) = img.dimensions();
-    let hi = w.max(h);
-    if hi <= max_dim {
-        return None;
-    }
-    let scale = max_dim as f64 / hi as f64;
-    let nw = (((w as f64 * scale).round() as u32).max(4) + 3) & !3;
-    let nh = (((h as f64 * scale).round() as u32).max(4) + 3) & !3;
-    Some(resize(
-        img,
-        nw.min(max_dim),
-        nh.min(max_dim),
-        FilterType::Triangle,
-    ))
-}
-
 /// Search cuts on both axes to separate rectangular outliers as well as
 /// small maps. Limit to two bindings per semantic, without bindless features.
 /// Prefix/suffix maxima give O(n log n) time and deterministic layer IDs.
@@ -224,6 +151,9 @@ pub fn clamp_extent(img: &RgbaImage, max_dim: u32) -> Option<RgbaImage> {
 pub struct CompressOptions<'a> {
     pub profile: vela::asset::Profile,
     pub effort: Effort,
+    /// Alpha-test cutoff per layer, read by [`compress_layers_with_options`]. A
+    /// layer without one is straight-alpha colour. [`compress_sources`] takes
+    /// the mode of each layer from its [`LayerSource`] instead.
     pub masks: &'a [Option<f32>],
     pub toksvig_in: Option<&'a [Option<&'a NormalVariancePyramid>]>,
     pub toksvig_strength: f32,
@@ -389,6 +319,30 @@ pub fn bucket_with_options(
     (effort, compress_bc1, max_buckets): (Effort, bool, usize),
     toksvig: ToksvigArgs<'_>,
 ) -> Result<()> {
+    let alpha = layer_alpha(slot, &bake.materials, layers.len());
+    let sources: Vec<_> = layers
+        .iter()
+        .zip(alpha)
+        .map(|(image, alpha)| LayerSource {
+            image: image.borrow(),
+            alpha,
+            normal_length: &[],
+        })
+        .collect();
+    let settings = (effort, compress_bc1, max_buckets);
+    bucket_sources(bake, slot, &sources, settings, toksvig)
+}
+
+/// [`bucket_with_options`] for layers that state their alpha mode and carry what
+/// the size cap removed.
+#[cfg(feature = "texture-buckets")]
+pub fn bucket_sources(
+    bake: &mut crate::Bake,
+    slot: Slot,
+    layers: &[LayerSource<'_>],
+    (effort, compress_bc1, max_buckets): (Effort, bool, usize),
+    toksvig: ToksvigArgs<'_>,
+) -> Result<()> {
     use vela::asset::BUCKET_FLAGS;
     let ToksvigArgs {
         input: toksvig_in,
@@ -411,10 +365,9 @@ pub fn bucket_with_options(
         )
         .min(count);
     let index = slot as usize;
-    let masks = alpha_masks(slot, &bake.materials, count);
     let dims: Vec<[u32; 2]> = (0..count)
         .map(|i| {
-            let (w, h) = layers[i].borrow().dimensions();
+            let (w, h) = layers[i].image.dimensions();
             [w.div_ceil(4), h.div_ceil(4)]
         })
         .collect();
@@ -423,7 +376,11 @@ pub fn bucket_with_options(
         && bake.profile == vela::asset::Profile::Bc
         && matches!(slot, Slot::Base | Slot::Emissive);
     let opaque: Vec<bool> = (0..count)
-        .map(|i| bc1_slot && masks[i].is_none() && is_layer_opaque_simd(layers[i].borrow()))
+        .map(|i| {
+            bc1_slot
+                && !matches!(layers[i].alpha, AlphaMode::Mask(_))
+                && is_layer_opaque_simd(layers[i].image)
+        })
         .collect();
 
     let all_indices: Vec<usize> = (0..count).collect();
@@ -498,25 +455,23 @@ pub fn bucket_with_options(
             continue;
         }
         let mut refs = Vec::with_capacity(group.len());
-        let mut cutoffs = Vec::with_capacity(group.len());
         let mut group_toksvig: Vec<Option<&NormalVariancePyramid>> =
             Vec::with_capacity(group.len());
         for &i in group {
-            cutoffs.push(masks[i]);
-            refs.push(layers[i].borrow());
+            refs.push(layers[i]);
             group_toksvig.push(toksvig_in.and_then(|t| t.get(i)).copied().flatten());
             remap[i + 1] = refs.len() as u32 | BUCKET_FLAGS[tier];
         }
         let mut group_var = variance_out
             .as_ref()
             .map(|_| Vec::with_capacity(group.len()));
-        let mut data = compress_layers_with_options(
+        let mut data = compress_sources(
             slot,
             &refs,
             &CompressOptions {
                 profile: bake.profile,
                 effort,
-                masks: &cutoffs,
+                masks: &[],
                 toksvig_in: Some(&group_toksvig),
                 toksvig_strength,
                 compress_bc1,
@@ -550,6 +505,7 @@ pub fn bucket_with_options(
 
 /// Resample layers to the same block-aligned extent. Filter RGB in linear
 /// light and preserve unnormalized normal lengths across mips for Toksvig folding.
+/// Without a material to ask, the alpha of a base map is taken for coverage.
 pub fn compress(slot: Slot, layers: &[impl Borrow<RgbaImage>]) -> Result<TextureData> {
     compress_profile(slot, layers, vela::asset::Profile::Bc)
 }
@@ -559,53 +515,6 @@ pub fn compress_profile(
     profile: vela::asset::Profile,
 ) -> Result<TextureData> {
     compress_layers(slot, layers, profile, &[])
-}
-
-/// A single texture shared with blended materials or different cutoffs cannot
-/// be rescaled consistently. Preserve its original alpha in this case.
-pub fn alpha_masks(slot: Slot, materials: &[vela::asset::Surface], len: usize) -> Vec<Option<f32>> {
-    let mut masks = vec![None; len];
-    if slot != Slot::Base {
-        return masks;
-    }
-    let mut shared = vec![false; len];
-    for m in materials {
-        let Some(i) = (m.maps[0] as usize).checked_sub(1).filter(|&i| i < len) else {
-            continue;
-        };
-        if m.alpha == 0 || shared[i] {
-            continue;
-        }
-        let cutoff = m.cutoff / m.base[3];
-        if m.alpha != 1 || !(cutoff > 0. && cutoff <= 1.) || masks[i].is_some_and(|c| c != cutoff) {
-            shared[i] = true;
-            masks[i] = None;
-        } else {
-            masks[i] = Some(cutoff);
-        }
-    }
-    masks
-}
-
-/// Select the alpha quantile nearest the source coverage. Use a bounded
-/// histogram instead of sorting every mip or iterating over it per trial.
-pub fn coverage_scale(image: &Rgba32FImage, cutoff: f32, coverage: f64) -> f32 {
-    let target = (coverage * (image.len() / 4) as f64).round() as usize;
-    if target == 0 {
-        return 1.;
-    }
-    let mut histogram = [0usize; 256];
-    for p in image.pixels() {
-        histogram[(p[3] * 255.).round().clamp(0., 255.) as usize] += 1;
-    }
-    let mut count = 0;
-    for i in (1..256).rev() {
-        count += histogram[i];
-        if count >= target {
-            return ((cutoff * 255.).ceil() / i as f32).max(1.);
-        }
-    }
-    1.
 }
 
 pub fn compress_layers(
@@ -633,10 +542,118 @@ pub fn compress_layers_with_options(
     slot: Slot,
     layers: &[impl Borrow<RgbaImage>],
     opts: &CompressOptions<'_>,
+    variance_out: Option<&mut Vec<Option<NormalVariancePyramid>>>,
+) -> Result<TextureData> {
+    let sources: Vec<_> = layers
+        .iter()
+        .enumerate()
+        .map(|(i, image)| LayerSource {
+            image: image.borrow(),
+            alpha: opts
+                .masks
+                .get(i)
+                .copied()
+                .flatten()
+                .map_or(AlphaMode::Blend, AlphaMode::Mask),
+            normal_length: &[],
+        })
+        .collect();
+    compress_sources(slot, &sources, opts, variance_out)
+}
+
+/// Build the RGBA8 mips of one layer at `width` by `height` and hand each to
+/// `level`, largest first. `toksvig` adds the variance of the layer's normal map,
+/// times a strength, to the roughness of an ORM map; `variance` collects that of
+/// a normal map.
+pub fn filter_layer(
+    slot: Slot,
+    src: &LayerSource<'_>,
+    [width, height]: [u32; 2],
+    toksvig: Option<(&NormalVariancePyramid, f32)>,
+    mut variance: Option<&mut NormalVariancePyramid>,
+    mut level: impl FnMut(u32, u32, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let toksvig = toksvig
+        .filter(|&(_, strength)| slot == Slot::Orm && strength > 0.)
+        .map(|(nv, strength)| (nv, strength, nv.lod_bias(width, height)));
+    let source = src.image.as_raw();
+    let kind = map_kind(slot, src.alpha, toksvig.is_some()).simplified(source);
+    let mask = match kind {
+        mips::MapKind::Color {
+            alpha: AlphaMode::Mask(cutoff),
+            ..
+        } => Some((cutoff, mips::coverage(source, cutoff))),
+        _ => None,
+    };
+    let (sw, sh) = src.image.dimensions();
+    let mut texels = vec![0.0f32; source.len()];
+    mips::decode_row(kind, source, texels.as_chunks_mut::<4>().0);
+    // Give a capped normal back the length its filter took, so the mips below
+    // see all the bumps of the source.
+    for (v, &r) in texels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.normal_length)
+    {
+        v[..3].iter_mut().for_each(|x| *x *= r);
+    }
+    let mut img = Rgba32FImage::from_raw(sw, sh, texels).context("image float buffer")?;
+    let luts = mips::srgb_luts();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for mip in 0..32 - width.max(height).leading_zeros() {
+        let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+        // The first level too, where the layer is smaller than its array.
+        let filtered = img.dimensions() != (w, h);
+        if filtered {
+            img = if mip == 0 {
+                resize(&img, w, h, FilterType::Triangle)
+            } else {
+                repeat_half(&img)
+            };
+        }
+        let scale = mask.filter(|_| filtered).map_or(1., |(cutoff, coverage)| {
+            coverage_scale(&img, cutoff, coverage)
+        });
+        let texels = img.as_raw().as_chunks::<4>().0;
+        rgba.resize(texels.len() * 4, 0);
+        if let Some((nv, strength, bias)) = toksvig {
+            let lod = mip as f32 + bias;
+            for ((idx, &v), out) in (0u32..).zip(texels).zip(rgba.as_chunks_mut::<4>().0) {
+                let inv_kappa = nv.sample_lod(lod, [idx % w, idx / w], [w, h]);
+                let a2 = (v[1].clamp(0., 1.) + strength * ALPHA2_PER_INV_KAPPA * inv_kappa).min(1.);
+                *out = kind.encode([v[0], a2, v[2], v[3]], scale, luts);
+            }
+        } else {
+            mips::encode_row(kind, texels, scale, &mut rgba);
+        }
+        if let Some(nv) = variance.as_deref_mut() {
+            // An uncapped first level averages nothing. Leave it out instead of
+            // storing width * height zeros.
+            let level = if mip > 0 || !src.normal_length.is_empty() {
+                texels
+                    .iter()
+                    .map(|&v| NormalVariancePyramid::inv_kappa(v))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            nv.mips.push((w, h, level));
+        }
+        level(w, h, &rgba)?;
+    }
+    Ok(())
+}
+
+/// Build and compress the mip chain of every layer by the rules of its
+/// [`map_kind`]; `opts.masks` is not read.
+pub fn compress_sources(
+    slot: Slot,
+    layers: &[LayerSource<'_>],
+    opts: &CompressOptions<'_>,
     mut variance_out: Option<&mut Vec<Option<NormalVariancePyramid>>>,
 ) -> Result<TextureData> {
     let profile = opts.profile;
-    let masks = opts.masks;
     let effort = opts.effort;
     let toksvig_in = opts.toksvig_in;
     let toksvig_strength = opts.toksvig_strength;
@@ -647,7 +664,7 @@ pub fn compress_layers_with_options(
     let extent = |f: fn(&RgbaImage) -> u32| {
         layers
             .iter()
-            .map(|layer| f(layer.borrow()))
+            .map(|layer| f(layer.image))
             .max()
             .and_then(|n| n.checked_next_multiple_of(4))
             .context("invalid map extent")
@@ -655,15 +672,16 @@ pub fn compress_layers_with_options(
     let width = extent(RgbaImage::width)?;
     let height = extent(RgbaImage::height)?;
     ensure!(
-        width > 0 && height > 0 && layers.iter().all(|l| !l.borrow().is_empty()),
+        width > 0 && height > 0 && layers.iter().all(|l| !l.image.is_empty()),
         "empty image"
     );
     let use_bc1 = cfg!(feature = "profile-bc")
         && opts.compress_bc1
         && profile == vela::asset::Profile::Bc
         && matches!(slot, Slot::Base | Slot::Emissive)
-        && masks.iter().all(Option::is_none)
-        && layers.iter().all(|l| is_layer_opaque_simd(l.borrow()));
+        && layers
+            .iter()
+            .all(|l| !matches!(l.alpha, AlphaMode::Mask(_)) && is_layer_opaque_simd(l.image));
     let codec = if use_bc1 {
         vela::asset::ImageCodec::Bc1
     } else {
@@ -676,201 +694,67 @@ pub fn compress_layers_with_options(
         layers: layers.len().try_into()?,
     };
     let mut bytes = vec![0; crate::chain_size(header)?];
-    let color = matches!(slot, Slot::Base | Slot::Emissive);
     let format = if slot == Slot::Normal {
         Format::Bc5
     } else {
         Format::Bc7
     };
     let settings = Settings::new(format, effort);
-    let tbl = luts();
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     if let Some(out) = variance_out.as_deref_mut() {
         out.clear();
         out.reserve(layers.len());
     }
     for (layer, src) in layers.iter().enumerate() {
-        let src = src.borrow();
-        let mask = masks.get(layer).copied().flatten().map(|cutoff| {
-            let n = src
-                .pixels()
-                .filter(|p| f32::from(p[3]) >= cutoff * 255.)
-                .count();
-            (cutoff, n as f64 / (src.len() / 4) as f64)
-        });
-        let layer_toksvig = toksvig_in.and_then(|t| t.get(layer)).copied().flatten();
-        let fold_toksvig = slot == Slot::Orm && layer_toksvig.is_some() && toksvig_strength > 0.0;
-        let (sw, sh) = src.dimensions();
-        let mut raw_f = vec![0.0f32; sw as usize * sh as usize * 4];
-        for (px, dst) in src
-            .as_raw()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(raw_f.as_chunks_mut::<4>().0)
-        {
-            if color {
-                let a = f32::from(px[3]) * (1.0 / 255.0);
-                let mul = if mask.is_some() { a } else { 1.0 };
-                dst[0] = tbl.to_lin[px[0] as usize] * mul;
-                dst[1] = tbl.to_lin[px[1] as usize] * mul;
-                dst[2] = tbl.to_lin[px[2] as usize] * mul;
-                dst[3] = a;
-            } else if slot == Slot::Normal {
-                // Store signed unit normals in [-1, 1] so repeat_half computes true unnormalized
-                // average normal length r = |avg_n| across every mip level.
-                let n = Vec3::new(
-                    f32::from(px[0]) * (2.0 / 255.0) - 1.0,
-                    f32::from(px[1]) * (2.0 / 255.0) - 1.0,
-                    f32::from(px[2]) * (2.0 / 255.0) - 1.0,
-                )
-                .normalize_or(Vec3::Z);
-                dst[0] = n.x;
-                dst[1] = n.y;
-                dst[2] = n.z;
-                dst[3] = 1.0;
-            } else if slot == Slot::Orm {
-                // Keep linear roughness squared (a2 = r^4) in channel G for energy-conserving
-                // Toksvig/vMF mip variance folding when paired with a normal pyramid.
-                let r = f32::from(px[1]) * (1.0 / 255.0);
-                let r2 = r * r;
-                dst[0] = f32::from(px[0]) * (1.0 / 255.0);
-                dst[1] = if fold_toksvig { r2 * r2 } else { r };
-                dst[2] = f32::from(px[2]) * (1.0 / 255.0);
-                dst[3] = f32::from(px[3]) * (1.0 / 255.0);
-            } else {
-                dst[0] = f32::from(px[0]) * (1.0 / 255.0);
-                dst[1] = f32::from(px[1]) * (1.0 / 255.0);
-                dst[2] = f32::from(px[2]) * (1.0 / 255.0);
-                dst[3] = f32::from(px[3]) * (1.0 / 255.0);
-            }
-        }
-        let mut img = Rgba32FImage::from_raw(sw, sh, raw_f).context("image float buffer")?;
-        let mut normal_var = variance_out
-            .as_ref()
-            .filter(|_| slot == Slot::Normal)
-            .map(|_| NormalVariancePyramid {
+        let toksvig = toksvig_in
+            .and_then(|t| t.get(layer))
+            .copied()
+            .flatten()
+            .map(|nv| (nv, toksvig_strength));
+        let mut variance =
+            (slot == Slot::Normal && variance_out.is_some()).then(|| NormalVariancePyramid {
                 mips: Vec::with_capacity(header.mip_count() as usize),
             });
         let mut offset = 0;
-        for mip in 0..header.mip_count() {
-            let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-            if img.dimensions() != (w, h) {
-                img = if mip == 0 {
-                    resize(&img, w, h, FilterType::Triangle)
-                } else {
-                    repeat_half(&img)
-                };
-            }
-            let scale = mask.filter(|_| mip > 0).map_or(1., |(cutoff, coverage)| {
-                coverage_scale(&img, cutoff, coverage)
-            });
-            rgba.clear();
-            // ORM only reads variance for filtered mips. Keep the index
-            // aligned without allocating width * height floats for mip zero.
-            let mut mip_inv_kappa = normal_var
-                .as_ref()
-                .filter(|_| mip > 0)
-                .map(|_| Vec::with_capacity(w as usize * h as usize));
-            for (idx, sample) in img.as_raw().as_chunks::<4>().0.iter().enumerate() {
-                let mut p = [sample[0], sample[1], sample[2], sample[3]];
-                if mask.is_some() && p[3] > 0. {
-                    let inv = p[3].recip();
-                    p[0] *= inv;
-                    p[1] *= inv;
-                    p[2] *= inv;
-                    p[3] = (p[3] * scale).min(1.);
+        let mut mip = 0;
+        filter_layer(
+            slot,
+            src,
+            [width, height],
+            toksvig,
+            variance.as_mut(),
+            |w, h, rgba| {
+                let len = header.level_bytes(mip).context("image too large")?;
+                let stride = len / header.layers as usize;
+                let start = offset + stride * layer;
+                let out = &mut bytes[start..start + stride];
+                (offset, mip) = (offset + len, mip + 1);
+                if profile != vela::asset::Profile::Bc {
+                    #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
+                    return crate::mobile::encode(profile, rgba, w as usize, h as usize, out);
+                    #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
+                    anyhow::bail!("mobile baking profile not enabled");
                 }
-                if color {
-                    let to_u8 = |v: f32| {
-                        let i = (v.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize;
-                        tbl.to_srgb[i.min(4095)]
-                    };
-                    rgba.extend([
-                        to_u8(p[0]),
-                        to_u8(p[1]),
-                        to_u8(p[2]),
-                        (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ]);
-                } else if slot == Slot::Normal {
-                    let avg = Vec3::new(p[0], p[1], p[2]);
-                    if let Some(vbuf) = &mut mip_inv_kappa {
-                        let r2 = avg.length_squared().min(1.0);
-                        let inv_r = r2.max(1e-6).sqrt().recip();
-                        let inv_kappa = (inv_r * ((1.0 - r2) / (3.0 - r2))).max(0.0);
-                        vbuf.push(inv_kappa);
-                    }
-                    let n = avg.normalize_or(Vec3::Z);
-                    rgba.extend([
-                        ((n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        ((n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        ((n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        255,
-                    ]);
-                } else if fold_toksvig {
-                    let mut a2 = p[1].clamp(0.0, 1.0);
-                    if mip > 0
-                        && let Some(nv) = layer_toksvig
+                if use_bc1 {
+                    #[cfg(feature = "profile-bc")]
                     {
-                        let x = (idx as u32) % w;
-                        let y = (idx as u32) / w;
-                        let inv_kappa = nv.sample(mip as usize, x, y, w, h);
-                        a2 = (a2 + toksvig_strength * inv_kappa).min(1.0);
+                        let blocks = vela_texture::encode::encode_bc1(w, h, rgba)?;
+                        ensure!(blocks.len() == stride, "BC1 encoded length mismatch");
+                        out.copy_from_slice(&blocks);
+                        return Ok(());
                     }
-                    let rp = a2.sqrt().sqrt();
-                    rgba.extend([
-                        (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (rp.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ]);
-                } else {
-                    rgba.extend([
-                        (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    ]);
+                    #[cfg(not(feature = "profile-bc"))]
+                    anyhow::bail!("BC1 profile not enabled");
                 }
-            }
-            if let Some(nv) = &mut normal_var {
-                nv.mips.push((w, h, mip_inv_kappa.unwrap_or_default()));
-            }
-            let len = header.level_bytes(mip).context("image too large")?;
-            let stride = len / header.layers as usize;
-            let start = offset + stride * layer;
-            if profile != vela::asset::Profile::Bc {
-                #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
-                crate::mobile::encode(
-                    profile,
-                    &rgba,
-                    w as usize,
-                    h as usize,
-                    &mut bytes[start..start + stride],
-                )?;
-                #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
-                anyhow::bail!("mobile baking profile not enabled");
-            } else if use_bc1 {
-                #[cfg(feature = "profile-bc")]
-                {
-                    let blocks = vela_texture::encode::encode_bc1(w, h, &rgba)?;
-                    ensure!(blocks.len() == stride, "BC1 encoded length mismatch");
-                    bytes[start..start + stride].copy_from_slice(&blocks);
-                }
-                #[cfg(not(feature = "profile-bc"))]
-                anyhow::bail!("BC1 profile not enabled");
-            } else {
-                encode_bc(&rgba, w, h, &settings, &mut bytes[start..start + stride])?;
-            }
-            offset += len;
-        }
+                encode_bc(rgba, w, h, &settings, out)
+            },
+        )?;
         if let Some(out) = variance_out.as_deref_mut() {
-            out.push(normal_var);
+            out.push(variance);
         }
     }
     let mut native_bytes = 0usize;
     for src in layers {
-        let (sw, sh) = src.borrow().dimensions();
+        let (sw, sh) = src.image.dimensions();
         let nh = ImageHeader {
             width: sw.next_multiple_of(4).max(4),
             height: sh.next_multiple_of(4).max(4),

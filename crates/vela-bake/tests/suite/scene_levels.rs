@@ -691,6 +691,23 @@ fn a_chain_of_levels_keeps_the_base_at_its_end() -> Result<()> {
     Ok(())
 }
 
+/// Once its children have moved to the base, nothing of a level is left.
+#[test]
+fn a_level_without_children_of_its_own_is_removed() -> Result<()> {
+    let bake = bake(
+        &[
+            Item("T", &[0], ""),
+            Item("T_LOD1", &[0], r#""children":[2]"#),
+            Item("Kid", &[0], ""),
+        ],
+        "0,1",
+    )?;
+    let (all, _, scene) = drawn(&bake)?;
+    ensure!(all == [vec![1, 2], vec![3]], "{all:?}");
+    ensure!(scene.len() == 2, "{} nodes", scene.len());
+    Ok(())
+}
+
 /// `plan` takes nodes from anywhere. A parent that is no earlier node is none.
 #[test]
 fn a_plan_of_broken_trees_treats_them_as_roots() -> Result<()> {

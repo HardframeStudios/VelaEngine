@@ -150,10 +150,16 @@ pub async fn draw() -> Checked<String> {
         .and_then(|counter| counter.dyn_into().ok())
         .ok_or("cannot count pipelines")?;
     let adapter = adapter().await?;
-    let (device, queue) = adapter
-        .request_device(&gpu::device_descriptor(&adapter))
-        .await
-        .map_err(text)?;
+    // What WebGPU promises on every device, not what this one offers.
+    let promised = w::Limits::default();
+    let mut descriptor = gpu::device_descriptor(&adapter);
+    descriptor
+        .required_limits
+        .max_sampled_textures_per_shader_stage = promised.max_sampled_textures_per_shader_stage;
+    descriptor
+        .required_limits
+        .max_storage_buffers_per_shader_stage = promised.max_storage_buffers_per_shader_stage;
+    let (device, queue) = adapter.request_device(&descriptor).await.map_err(text)?;
     let errors = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&errors);
     device.on_uncaptured_error(Arc::new(move |error| {
@@ -256,15 +262,15 @@ pub async fn draw() -> Checked<String> {
         ));
     }
 
+    let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
+    if !errors.is_empty() {
+        return Err(format!("WebGPU errors: {}", errors.join("; ")));
+    }
     let built = built.call0(&JsValue::NULL).ok().and_then(|n| n.as_f64());
     if built != Some(0.) {
         return Err(format!("the browser built {built:?} pipelines at once"));
     }
 
-    let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
-    if !errors.is_empty() {
-        return Err(format!("WebGPU errors: {}", errors.join("; ")));
-    }
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
     Ok(format!("{drawn} on {renderer}"))

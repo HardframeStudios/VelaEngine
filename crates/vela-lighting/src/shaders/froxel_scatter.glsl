@@ -47,8 +47,9 @@ struct GpuLocalLight {
     vec4 attenuation;
 };
 
+// One array of shadow maps: a layer per cascade for casters that move (or for
+// all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
-layout(set = 0, binding = 2) uniform texture2DArray static_shadow_array;
 layout(set = 0, binding = 3) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 4) uniform texture2D hiz_pyramid;
 #ifdef VELA_LOCAL_SHADOWS

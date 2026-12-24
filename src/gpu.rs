@@ -652,8 +652,8 @@ pub use renderer::*;
 pub mod pool;
 pub use pool::{
     GeometryPool, GpuClusterMeta, GpuScene, InstanceBuffer, OPTIONAL_FEATURES, PoolReserve,
-    RangeFreeList, SharedGpuScene, Slot, device_descriptor, instance_descriptor, instance_flags,
-    lock_scene, request_device,
+    RangeFreeList, SharedGpuScene, Slot, WANTED_SAMPLED_TEXTURES, device_descriptor, device_limits,
+    instance_descriptor, instance_flags, lock_scene, request_device, required_resources,
 };
 
 #[cfg(feature = "clouds")]

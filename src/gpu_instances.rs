@@ -4,7 +4,7 @@
 
 use super::{BufferTooLarge, GeometryPool, w};
 use crate::{
-    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
+    shader::{FAST_PIPELINE_OPTIONS, StageResources, create_trusted_shader_module},
     view::{Instance, InstanceTable},
 };
 use std::sync::{Mutex, MutexGuard};
@@ -619,40 +619,58 @@ pub fn instance_descriptor() -> w::InstanceDescriptor {
     descriptor
 }
 
-/// A device descriptor for Vela: every [`OPTIONAL_FEATURES`] the adapter offers,
-/// and the adapter's own buffer and storage-binding size limits instead of the
-/// 256 MiB and 128 MiB defaults, so large geometry pools and instance buffers fit.
+/// Sampled textures per stage to ask for where the adapter has them: room for the maps
+/// that an application's own shaders add to those of the engine.
+pub const WANTED_SAMPLED_TEXTURES: u32 = 32;
+
+/// What the passes of the enabled Cargo features bind to one shader stage at most.
+pub fn required_resources() -> StageResources {
+    #[cfg(any(feature = "csm", feature = "hdr"))]
+    return vela_lighting::passes::required_resources();
+    #[cfg(not(any(feature = "csm", feature = "hdr")))]
+    StageResources::default()
+}
+
+/// Limits for Vela on an adapter that offers `offered`: its own buffer and storage-binding
+/// sizes instead of the 256 MiB and 128 MiB defaults, so large geometry pools and instance
+/// buffers fit, and all of [`required_resources`], even beyond `offered`: the request then
+/// fails and names the limit, instead of a pipeline failing later.
+pub fn device_limits(offered: &w::Limits) -> w::Limits {
+    let (need, least) = (required_resources(), w::Limits::default());
+    w::Limits {
+        max_buffer_size: offered.max_buffer_size,
+        max_texture_dimension_2d: offered.max_texture_dimension_2d.min(16384),
+        max_texture_array_layers: offered.max_texture_array_layers.min(2048),
+        max_sampled_textures_per_shader_stage: need.sampled_textures.max(
+            offered
+                .max_sampled_textures_per_shader_stage
+                .min(WANTED_SAMPLED_TEXTURES),
+        ),
+        max_samplers_per_shader_stage: need.samplers.max(least.max_samplers_per_shader_stage),
+        max_storage_buffers_per_shader_stage: need
+            .storage_buffers
+            .max(least.max_storage_buffers_per_shader_stage),
+        max_storage_textures_per_shader_stage: need
+            .storage_textures
+            .max(least.max_storage_textures_per_shader_stage),
+        max_uniform_buffers_per_shader_stage: need
+            .uniform_buffers
+            .max(least.max_uniform_buffers_per_shader_stage),
+        max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size,
+        ..least
+    }
+}
+
+/// A device descriptor for Vela: every [`OPTIONAL_FEATURES`] the adapter offers
+/// and [`device_limits`].
 pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
-    let offered = adapter.limits();
     w::DeviceDescriptor {
         label: Some("vela device"),
         required_features: adapter.features() & OPTIONAL_FEATURES,
         memory_hints: w::MemoryHints::Manual {
             suballocated_device_memory_block_size: 16 << 20..64 << 20,
         },
-        required_limits: w::Limits {
-            max_buffer_size: offered.max_buffer_size,
-            max_texture_dimension_2d: offered.max_texture_dimension_2d.min(16384),
-            max_texture_array_layers: offered.max_texture_array_layers.min(2048),
-            max_sampled_textures_per_shader_stage: {
-                let want = if cfg!(all(
-                    feature = "texture-buckets",
-                    feature = "advanced-lighting"
-                )) {
-                    17 + u32::from(cfg!(feature = "ibl"))
-                        + u32::from(cfg!(feature = "local-shadows"))
-                        + u32::from(cfg!(feature = "spot-cookies"))
-                        + 8 * u32::from(cfg!(feature = "texture-buckets-4"))
-                } else {
-                    w::Limits::default().max_sampled_textures_per_shader_stage
-                };
-                offered
-                    .max_sampled_textures_per_shader_stage
-                    .min(want.max(32))
-            },
-            max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size,
-            ..w::Limits::default()
-        },
+        required_limits: device_limits(&adapter.limits()),
         ..Default::default()
     }
 }

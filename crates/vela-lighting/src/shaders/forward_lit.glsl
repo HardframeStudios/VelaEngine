@@ -196,6 +196,8 @@ void main() {
 #endif
 
 #ifdef STAGE_FRAGMENT
+// One array of shadow maps: a layer per cascade for casters that move (or for
+// all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
@@ -220,9 +222,8 @@ layout(std430, set = 0, binding = 7) readonly buffer CellHeadersBuf {
 layout(std430, set = 0, binding = 8) readonly buffer CellIndicesBuf {
     uint cell_indices[];
 };
-layout(set = 0, binding = 9) uniform texture2DArray static_shadow_array;
-layout(set = 0, binding = 16) uniform texture2DArray active_blockers;
-layout(set = 0, binding = 17) uniform texture2DArray static_blockers;
+// `shadow_array` again, for fetching depth itself instead of comparing it.
+layout(set = 0, binding = 16) uniform texture2DArray shadow_blockers;
 layout(std430, set = 0, binding = 11) readonly buffer LfvInstancesBuf {
     GpuFogVolume lfv_instances[];
 };
@@ -445,6 +446,8 @@ uint select_cascade(float view_depth, uint count) {
     return min(idx, count);
 }
 
+const int STATIC_SHADOW_LAYER = 4;
+
 // Coordinates are in texels, with sample centres at half integers. The
 // reversed-Z receiver plane must be evaluated at the *actual* sample, even
 // when the footprint is clipped by the edge of a map.
@@ -453,16 +456,12 @@ struct ShadowPlane {
     vec2 slope;
     float reference;
     int layer;
-    bool pinned;
 };
 
 float shadow_compare(ShadowPlane plane, vec2 offset) {
     vec2 tap = clamp(plane.center + offset, vec2(0.5), vec2(frame.shadow_tuning.w - 0.5));
     float ref_z = plane.reference + dot(plane.slope, tap - plane.center);
     vec4 lookup = vec4(tap * frame.radiance.w, float(plane.layer), clamp(ref_z, 0.0, 1.0));
-    if (plane.pinned) {
-        return texture(sampler2DArrayShadow(static_shadow_array, shadow_sampler), lookup);
-    }
     return texture(sampler2DArrayShadow(shadow_array, shadow_sampler), lookup);
 }
 
@@ -471,12 +470,7 @@ float shadow_compare(ShadowPlane plane, vec2 offset) {
 vec2 shadow_blocker(ShadowPlane plane, vec2 offset) {
     ivec2 xy = ivec2(clamp(plane.center + offset, vec2(0.0), vec2(frame.shadow_tuning.w - 1.0)));
     ivec3 cell = ivec3(xy, plane.layer);
-    float z;
-    if (plane.pinned) {
-        z = texelFetch(static_blockers, cell, 0).r;
-    } else {
-        z = texelFetch(active_blockers, cell, 0).r;
-    }
+    float z = texelFetch(shadow_blockers, cell, 0).r;
     float ref_z = plane.reference + dot(plane.slope, vec2(xy) + vec2(0.5) - plane.center);
     return (z > max(0.0, ref_z)) ? vec2(z, 1.0) : vec2(0.0);
 }
@@ -527,7 +521,9 @@ float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thi
     mat4 vp = frame.movable_vp[c];
     float texel = frame.movable_texel[c];
     float bias = frame.movable_depth_bias[c];
+    int layer = int(c);
     if (pinned) {
+        layer += STATIC_SHADOW_LAYER;
         vp = frame.cascade_vp[c];
         texel = frame.cascade_texel[c];
         bias = frame.cascade_depth_bias[c];
@@ -558,7 +554,7 @@ float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thi
     // after accounting for the relief already supplied by the normal shift.
     float residual = dot(slope, shift) + abs(slope.x) + abs(slope.y);
     float reference = ndc.z + max(bias + 0.25 * texel_z, residual + 1e-6);
-    ShadowPlane plane = ShadowPlane(center + shift, slope, reference, int(c), pinned);
+    ShadowPlane plane = ShadowPlane(center + shift, slope, reference, layer);
     return shadow_disk(plane, ndc.z, texel_z, texel);
 }
 

@@ -53,8 +53,8 @@ pub mod wgpu_ext;
 pub use background::Background;
 pub use contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,
-    SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StorageFormat, StorageTextureAccess,
-    TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
+    SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StageResources, StorageFormat,
+    StorageTextureAccess, TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
 };
 pub use error::ShaderError;
 #[cfg(feature = "glsl")]

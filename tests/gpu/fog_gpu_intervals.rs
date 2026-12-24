@@ -7,7 +7,8 @@ use anyhow::Result;
 use vela::{
     gpu::wgpu as w,
     lighting::{
-        DebugView, LightingPipeline, STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_HDR, STAGE_HEIGHT_FOG,
+        DebugView, LightingPipeline, PhaseModel, STAGE_CSM, STAGE_FROXEL_FOG, STAGE_GOD_RAYS,
+        STAGE_HDR, STAGE_HEIGHT_FOG, STAGE_SHADOW_CACHE,
     },
     prelude::*,
 };
@@ -250,6 +251,73 @@ fn one_medium_across_shrinking_grid_sky_and_geometry() -> Result<()> {
             pipe.renderer.screen.hdr_texture.width(),
             if enabled { 128 } else { 1 }
         );
+    }
+    Ok(())
+}
+
+/// Fog under a roof is dark whichever layer of the shadow maps the roof is drawn into.
+#[test]
+fn casters_of_either_kind_shade_the_fog() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 512);
+    pipe.settings.debug_view = DebugView::VolumetricInscatter;
+    pipe.settings.fog.layers[0].density = 0.04;
+    // Thins out upwards: a medium without an end would hide the sun by itself.
+    pipe.settings.fog.layers[0].falloff = 0.2;
+    pipe.settings.fog.inscatter_color = Vec3::ZERO;
+    pipe.settings.fog.phase = PhaseModel::Isotropic;
+    let roof = Geometry::box_geometry(80.0, 1.0, 80.0)?;
+    let slab = |kind| match kind {
+        "none" => None,
+        "static" => Some(Mesh::new(roof.clone(), Vec3::ONE).as_static()),
+        _ => Some(Mesh::new(roof.clone(), Vec3::ONE)),
+    };
+    for stage in [STAGE_GOD_RAYS, STAGE_FROXEL_FOG] {
+        pipe.settings.stages =
+            STAGE_HDR | STAGE_CSM | STAGE_SHADOW_CACHE | STAGE_HEIGHT_FOG | stage;
+        let mut brightness = |kind| -> Result<u32> {
+            let mut scene = Scene::new();
+            let cam = scene
+                .add("eye")
+                .with(Camera::perspective(50.0, 0.1, 100.0))
+                .id();
+            scene
+                .add("sun")
+                .at(1.0, 10.0, 1.0)
+                .with(DirectionalLight::new(Vec3::ONE, 100.0));
+            scene.add("wall").at(0.0, 0.0, -12.0).with(Mesh::new(
+                Geometry::box_geometry(40.0, 40.0, 1.0)?,
+                Vec3::ONE,
+            ));
+            if let Some(mesh) = slab(kind) {
+                scene.add("roof").at(0.0, 8.0, 0.0).with(mesh);
+            }
+            pipe.extractor.invalidate_static_shadows();
+            pipe.settings.froxel_fog.history_weight = 0.0;
+            for _ in 0..2 {
+                pipe.render(&queue, &mut scene, cam, &view)?;
+            }
+            let pixels = support::read_pixels(&device, &queue, &target)?;
+            Ok(u32::from(pixels[(32 * 64 + 32) * 4]))
+        };
+        let (open, cached, live) = (
+            brightness("none")?,
+            brightness("static")?,
+            brightness("movable")?,
+        );
+        println!("stage {stage}: open {open}, static roof {cached}, movable roof {live}");
+        assert!(open > 40, "stage {stage}: no lit fog, {open}");
+        assert!(
+            cached * 4 < open,
+            "stage {stage}: static {cached} of {open}"
+        );
+        assert!(live * 4 < open, "stage {stage}: movable {live} of {open}");
     }
     Ok(())
 }

@@ -14,21 +14,21 @@ pub const SURFACE_FORMAT: w::TextureFormat = w::TextureFormat::Rgba32Uint;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
-pub const SHADOW_ARRAY_LAYERS: u32 = 4;
+pub const SHADOW_ARRAY_LAYERS: u32 = if cfg!(feature = "shadow-cache") { 8 } else { 4 };
 
-/// Shadow array textures (static cache array + active composite array) and per-layer views.
+/// First layer of the static cache in the array of [`ShadowTargets`].
+pub const STATIC_SHADOW_LAYER: u32 = 4;
+
+/// The shadow maps of the sun: one array, so that a shader spends one binding on both kinds.
+/// Layers `0..4` hold the cascades drawn every frame, layers `4..8` their static cache.
 pub struct ShadowTargets {
     pub size: u32,
     /// Monotonic generation token bumped on every creation/resize so [`crate::cache::ShadowCache`]
     /// invalidates automatically if targets are recreated independently.
     pub generation: u64,
-    pub active_texture: w::Texture,
-    pub active_array_view: w::TextureView,
+    pub texture: w::Texture,
+    pub array_view: w::TextureView,
     pub active_layer_views: [w::TextureView; 4],
-    #[cfg(feature = "shadow-cache")]
-    pub static_texture: w::Texture,
-    #[cfg(feature = "shadow-cache")]
-    pub static_array_view: w::TextureView,
     #[cfg(feature = "shadow-cache")]
     pub static_layer_views: [w::TextureView; 4],
 }
@@ -36,50 +36,27 @@ pub struct ShadowTargets {
 impl ShadowTargets {
     pub fn new(device: &w::Device, size: u32) -> Self {
         let size = size.max(1);
-        let active_texture = create_shadow_array(
+        let texture = create_shadow_array(
             device,
-            "vela-lighting active shadows",
+            "vela-lighting shadows",
             size,
-            w::TextureUsages::RENDER_ATTACHMENT
-                | w::TextureUsages::TEXTURE_BINDING
-                | w::TextureUsages::COPY_DST,
+            w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
         );
-        let active_array_view = active_texture.create_view(&w::TextureViewDescriptor {
-            label: Some("vela-lighting active shadow array"),
+        let array_view = texture.create_view(&w::TextureViewDescriptor {
+            label: Some("vela-lighting shadow array"),
             dimension: Some(w::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let active_layer_views = std::array::from_fn(|i| layer_view(&active_texture, i as u32));
-
-        #[cfg(feature = "shadow-cache")]
-        let (static_texture, static_array_view, static_layer_views) = {
-            let tex = create_shadow_array(
-                device,
-                "vela-lighting static shadow cache",
-                size,
-                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
-            );
-            let array_view = tex.create_view(&w::TextureViewDescriptor {
-                label: Some("vela-lighting static shadow array"),
-                dimension: Some(w::TextureViewDimension::D2Array),
-                ..Default::default()
-            });
-            let views = std::array::from_fn(|i| layer_view(&tex, i as u32));
-            (tex, array_view, views)
-        };
-
         Self {
             size,
             generation: NEXT_SHADOW_GEN.fetch_add(1, Ordering::Relaxed),
-            active_texture,
-            active_array_view,
-            active_layer_views,
+            active_layer_views: std::array::from_fn(|i| layer_view(&texture, i as u32)),
             #[cfg(feature = "shadow-cache")]
-            static_texture,
-            #[cfg(feature = "shadow-cache")]
-            static_array_view,
-            #[cfg(feature = "shadow-cache")]
-            static_layer_views,
+            static_layer_views: std::array::from_fn(|i| {
+                layer_view(&texture, STATIC_SHADOW_LAYER + i as u32)
+            }),
+            array_view,
+            texture,
         }
     }
 }

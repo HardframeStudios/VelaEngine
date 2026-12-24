@@ -14,6 +14,7 @@
 | `GeometryError::Deformable` | Call `.with_uvs(uvs)?` **before** `GpuSkin::new` ([animation](animation.md)). |
 | `.vanim` untextured or scrambled UVs | `.vanim` V3 preserves quantized `TEXCOORD_0` UVs (V2 strips UVs) & uses glTF DFS order; match `skeleton.joints[mesh.node].name` ([animation](animation.md)). |
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook ([animation](animation.md)). |
+| `Limit 'max_sampled_textures_per_shader_stage' value N is better than allowed 16` | The passes of your Cargo features bind `N` textures (`gpu::required_resources()`), the device has fewer. WebGPU guarantees 16: `ibl` + `texture-buckets` fits, `texture-buckets-4` (24) and `ssr` + `hdr-transparency` + `local-shadows` + `spot-cookies` (17) do not ([embedding](embedding.md)). |
 | `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` ([material-arrays](material-arrays.md)). |
 | Normal map inverted vertically | Vela uses `+dP/dv` (DirectX G); `vela-bake` auto-flips glTF, runtime uploads must match ([materials](materials.md)). |
 | Clear color only | Cam faces `−Z`, `update_world()`, `cam.layers & mesh.layers != 0`, reverse-Z clear `0` + `Greater` ([scene](scene.md)). |

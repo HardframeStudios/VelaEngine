@@ -27,6 +27,20 @@ const POLL_MS: i32 = 2;
 const DARK: u8 = 8;
 const LIT: u8 = 150;
 
+/// Counts the pipelines the browser is told to create at once, and returns the counter.
+/// It wraps the methods of the prototype, below what the engine replaces on a device.
+const COUNT_BUILDS: &str = "
+    let built = 0;
+    for (const name of ['createRenderPipeline', 'createComputePipeline']) {
+        const create = GPUDevice.prototype[name];
+        GPUDevice.prototype[name] = function (descriptor) {
+            built += 1;
+            return create.call(this, descriptor);
+        };
+    }
+    return () => built;
+";
+
 type Checked<T> = Result<T, String>;
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -130,6 +144,11 @@ pub async fn read_back(
 }
 
 pub async fn draw() -> Checked<String> {
+    let built: js_sys::Function = js_sys::Function::new_no_args(COUNT_BUILDS)
+        .call0(&JsValue::NULL)
+        .ok()
+        .and_then(|counter| counter.dyn_into().ok())
+        .ok_or("cannot count pipelines")?;
     let adapter = adapter().await?;
     let (device, queue) = adapter
         .request_device(&gpu::device_descriptor(&adapter))
@@ -235,6 +254,11 @@ pub async fn draw() -> Checked<String> {
             "the frames stopped to build {} pipelines",
             stalls()
         ));
+    }
+
+    let built = built.call0(&JsValue::NULL).ok().and_then(|n| n.as_f64());
+    if built != Some(0.) {
+        return Err(format!("the browser built {built:?} pipelines at once"));
     }
 
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);

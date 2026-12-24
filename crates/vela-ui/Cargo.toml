@@ -1,6 +1,6 @@
 [package]
 name = "vela-ui"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Immediate-mode UI elements, optional kit, layout, theming and charts for Vela"
 license-file.workspace = true

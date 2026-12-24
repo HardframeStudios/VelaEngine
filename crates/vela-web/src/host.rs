@@ -388,7 +388,6 @@ impl<A: WebApp> Host<A> {
     ) -> Result<Self> {
         let started_ms = dom::now();
         let stalls_before = stalls();
-        crate::gpu::check_webgpu()?;
         let size = CanvasSize::observe(&canvas)?;
         let (pixels, _) = size.pixels(
             options.max_pixel_ratio,

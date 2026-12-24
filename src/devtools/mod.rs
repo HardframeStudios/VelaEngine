@@ -14,7 +14,8 @@ pub use vela_devtools::*;
 pub use winit;
 
 use crate::{prelude::*, runtime::FrameStats};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use vela_time::Instant;
 
 pub fn ms(t: Duration) -> f64 {
     t.as_secs_f64() * 1000.

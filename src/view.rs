@@ -600,7 +600,7 @@ impl RenderList {
         casters_only: bool,
     ) -> Result<(), ViewError> {
         let [width, height] = extent;
-        let extract_start = std::time::Instant::now();
+        let extract_start = vela_time::Instant::now();
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
         }

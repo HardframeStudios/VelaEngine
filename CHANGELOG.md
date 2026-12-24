@@ -36,8 +36,15 @@ same bytes as before.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
 
+- `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
+  answer with an error in a browser, which cannot wait for its host, instead of
+  panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
+  built there.
+
 ### Fixed
 
+- A browser draws again: extracting a view, `Clock`, system profiling and DevTools
+  read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
@@ -47,6 +54,9 @@ same bytes as before.
 
 ### Added
 
+- `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
+  `Performance.now()` in a browser.
+- `vela_devtools::Hub::submit` queues a command without waiting for its reply.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

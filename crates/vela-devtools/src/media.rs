@@ -10,8 +10,9 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use vela_time::Instant;
 
 pub const QUEUE: usize = 4;
 /// Default single-frame pixel cap (36 MP — covers 4K/5K/6K Retina displays).
@@ -147,13 +148,22 @@ impl Media {
     }
 }
 impl Stream<'_> {
+    /// Waits until the host draws. A browser runs both on one thread, so there this takes
+    /// what has already arrived and is an error when nothing has.
     pub fn next_frame(&mut self) -> Result<Arc<Frame>> {
         let timeout = self
             .deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(5));
         ensure!(!timeout.is_zero(), "capture exceeded 30 seconds");
-        let read = self.receiver.recv_timeout(timeout).map_err(|e| match e {
+        #[cfg(not(target_arch = "wasm32"))]
+        let read = self.receiver.recv_timeout(timeout);
+        #[cfg(target_arch = "wasm32")]
+        let read = self.receiver.try_recv().map_err(|e| match e {
+            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+        });
+        let read = read.map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => {
                 anyhow::anyhow!("capture timed out; check that the host is drawing")
             }
@@ -182,7 +192,8 @@ pub struct Comic {
     pub capture: Option<u64>,
 }
 impl Hub {
-    /// `capture` selects the first retained snapshot. Otherwise sample future draws.
+    /// `capture` selects the first retained snapshot. Otherwise sample future draws,
+    /// which a browser cannot wait for.
     pub fn comic(&self, spec: Comic) -> Result<Arc<[u8]>> {
         let Comic {
             frames,

@@ -10,7 +10,7 @@ pub mod model;
 pub mod query;
 #[cfg(feature = "video")]
 pub mod video;
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", not(target_arch = "wasm32")))]
 pub mod web;
 pub use model::*;
 pub use query::*;
@@ -25,8 +25,12 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use vela_time::Instant;
+
+/// How long the host may take to acknowledge a command.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub type Reply = anyhow::Result<Value>;
 pub use anyhow::Error;
@@ -206,7 +210,9 @@ impl Hub {
 
     /// Give a running host up to `patience` to publish a capture younger than
     /// `max_age`. Called for a remote request after [`Audience::touch`]; a paused
-    /// host, or one that has not published at all, is not waited for.
+    /// host, or one that has not published at all, is not waited for. Blocks, so a
+    /// browser, where the host and its client share one thread, does not have it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn await_fresh(&self, max_age: Duration, patience: Duration) {
         let deadline = Instant::now() + patience;
         loop {
@@ -237,7 +243,7 @@ impl Hub {
         let frame = self.frame(capture);
         // The listener can accept a request before the first presentation. In
         // that case arm the stream now rather than returning "no captures yet".
-        #[cfg(feature = "capture")]
+        #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         let frame =
             if capture.is_none() && (self.media.live.load(Ordering::Acquire) || frame.is_err()) {
                 self.media.subscribe(1, 0)?.next_frame()
@@ -252,18 +258,32 @@ impl Hub {
             .png()
             .map_err(Error::msg)
     }
-    /// Called from a client thread. Only the host can acknowledge a mutation.
-    pub fn send(&self, command: Command) -> Reply {
+    /// Queue a command for the host and return at once. Only the host can acknowledge a
+    /// mutation: its reply arrives after it handled the command, or never if it was late.
+    pub fn submit(&self, command: Command) -> anyhow::Result<mpsc::Receiver<Reply>> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let timeout = Duration::from_secs(3);
         self.commands
             .try_send(Request {
                 command,
-                deadline: Instant::now() + timeout,
+                deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: tx,
             })
             .map_err(|e| anyhow!("{e}"))?;
-        rx.recv_timeout(timeout)
+        Ok(rx)
+    }
+    /// [`Hub::submit`] and wait for the reply, from a client thread. A browser runs the
+    /// host and its client on one thread, so there this queues nothing and is an error.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn send(&self, command: Command) -> Reply {
+        self.submit(command)?
+            .recv_timeout(COMMAND_TIMEOUT)
             .context("host did not acknowledge command")?
+    }
+    /// A browser runs the host and its client on one thread, so waiting is an error.
+    #[cfg(target_arch = "wasm32")]
+    pub fn send(&self, _: Command) -> Reply {
+        Err(anyhow!(
+            "a browser cannot wait for its host: use Hub::submit"
+        ))
     }
 }

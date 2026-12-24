@@ -2543,6 +2543,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "vela-time",
 ]
 
 [[package]]
@@ -2670,6 +2671,9 @@ dependencies = [
 [[package]]
 name = "vela-time"
 version = "0.1.1"
+dependencies = [
+ "web-time",
+]
 
 [[package]]
 name = "vela-ui"

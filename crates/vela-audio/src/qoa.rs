@@ -739,7 +739,7 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
                                 if tx.is_abandoned() {
                                     return Ok(());
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                std::thread::park_timeout(std::time::Duration::from_millis(2));
                             }
                             let _ = tx.push(raw[0]);
                         }
@@ -754,7 +754,7 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
                             }
                             let avail = tx.slots().min(end - off);
                             if avail == 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                std::thread::park_timeout(std::time::Duration::from_millis(2));
                                 continue;
                             }
                             for &f in &raw[off..off + avail] {
@@ -771,7 +771,7 @@ impl<R: io::Read + io::Seek + Send + 'static> QoaStream<R> {
                                 return Ok(());
                             }
                             if tx.slots() == 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                std::thread::park_timeout(std::time::Duration::from_millis(2));
                                 continue;
                             }
                             let idx = phase as usize;

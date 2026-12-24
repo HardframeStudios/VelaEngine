@@ -3,7 +3,12 @@
 //! The animation stream stores positions, normals, optional UVs and optional V4
 //! primitive materials (`PrimitiveMaterial`), but omits tangents and tangent deltas.
 use crate::{
-    gltf::read::{check, column},
+    Warning, WarningKind,
+    gltf::{
+        is_triangles,
+        read::{check, column},
+        supported,
+    },
     weld::{Weld, gather},
 };
 use anyhow::{Context, Result, ensure};
@@ -32,8 +37,41 @@ pub struct Binding {
     pub count: usize,
 }
 
+/// [`import_with_warnings`] for callers who do not ask what was left out.
 pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
+    import_with_warnings(bytes, root, &mut Vec::new())
+}
+
+/// Import and add what `.vanim` cannot hold to `warnings`.
+pub fn import_with_warnings(
+    bytes: &[u8],
+    root: Option<&Path>,
+    warnings: &mut Vec<Warning>,
+) -> Result<AnimationAsset> {
     let (doc, buffers) = crate::gltf::document(bytes, root)?;
+    warnings.extend(crate::gltf::unsupported_extensions(&doc));
+    if doc.textures().len() != 0 {
+        warnings.push(Warning::new(
+            WarningKind::Material,
+            "glTF",
+            ".vanim keeps the factors of materials, not their texture maps",
+        ));
+    }
+    if doc.cameras().len() != 0 {
+        warnings.push(Warning::new(
+            WarningKind::Camera,
+            "glTF",
+            ".vanim holds no cameras",
+        ));
+    }
+    let lights = "KHR_lights_punctual";
+    if supported(lights) && doc.extensions_used().any(|e| e == lights) {
+        warnings.push(Warning::new(
+            WarningKind::Light,
+            "glTF",
+            ".vanim holds no lights",
+        ));
+    }
     let n = doc.nodes().len();
     let mut child = vec![false; n];
     for node in doc.nodes() {
@@ -58,14 +96,15 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
     );
     while let Some((node, parent)) = stack.pop() {
         let id = u32::try_from(joints.len())?;
-        let (t, q, s) = node.transform().decomposed();
+        let (translation, rotation, scale) =
+            crate::gltf::node_transform(&node).with_context(|| format!("node {}", node.index()))?;
         joints.push(Joint {
             name: node.name().unwrap_or_default().into(),
             parent,
             rest: Local {
-                translation: t.into(),
-                rotation: crate::gltf::node_rotation(q)?,
-                scale: s.into(),
+                translation,
+                rotation,
+                scale,
             },
         });
         let mut binding = Binding {
@@ -89,6 +128,14 @@ pub fn import(bytes: &[u8], root: Option<&Path>) -> Result<AnimationAsset> {
                 weights.resize(weights.len() + binding.count, 0.);
             }
             for p in mesh.primitives() {
+                if !is_triangles(p.mode()) {
+                    warnings.push(Warning::new(
+                        WarningKind::Topology,
+                        format!("mesh {} primitive {}", mesh.index(), p.index()),
+                        format!("{:?} are not supported and left out", p.mode()),
+                    ));
+                    continue;
+                }
                 meshes.push(primitive(&p, &buffers, binding, node.skin())?);
             }
         }

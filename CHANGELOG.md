@@ -33,8 +33,22 @@ same bytes as before.
   about twice too bright. This is an approximation for small bumps, which leaves
   highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
 
+- glTF cameras without `zfar` see 2000 km, not 1000 times their near
+  distance. Set `BakeOptions::open_far` to choose another one.
+
+### Fixed
+
+- `KHR_texture_transform` rotates textures in the right direction.
+- Levels of detail with several materials, or whose base is named `_LOD0`, fold
+  into one object in `instantiate_with_lods` instead of being drawn side by side.
+- Maps that need a second UV mapping are left out with a warning instead of
+  failing the import.
+- Node matrices with a zero axis are imported.
+
 ### Added
 
+- `Bake::warnings` lists what an import left out. `vela-bake` prints it,
+  `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.
   `from_rgba8` treats the layer as opaque.
 - `vela_texture::mips`: the filtering rules shared by the baker and the loader,

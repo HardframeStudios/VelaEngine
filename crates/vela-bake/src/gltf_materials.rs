@@ -1,7 +1,7 @@
 //! glTF 2.0 material textures: streaming per-slot decode, content-hash dedup,
 //! optional constant-map folding, resolution capping, and Toksvig roughness mips.
-use super::resource;
-use crate::{Bake, BakeOptions, maps};
+use super::{MapKind, MaterialMaps, resource};
+use crate::{Bake, BakeOptions, Warning, WarningKind, maps};
 use anyhow::Result;
 use gltf::{Document, material::AlphaMode};
 use image::{
@@ -106,6 +106,59 @@ fn decode_image(
     Ok(image::load_from_memory(&data)?.into_rgba8())
 }
 
+/// Mean roughness and metalness of a metallic-roughness image, the value its
+/// smallest mip would have.
+pub fn mean_roughness_metallic(img: &RgbaImage) -> [f32; 2] {
+    let pixels = img.as_raw().as_chunks::<4>().0;
+    let sums = pixels.iter().fold([0u64; 2], |[g, b], px| {
+        [g + u64::from(px[1]), b + u64::from(px[2])]
+    });
+    sums.map(|sum| (sum as f64 / (pixels.len().max(1) as f64 * 255.)) as f32)
+}
+
+/// Take the maps a material had to give up out of its factors, which are meant to
+/// be multiplied by them, and say so.
+pub fn drop_maps(
+    m: &gltf::Material<'_>,
+    maps: &MaterialMaps,
+    surface: &mut Surface,
+    mut roughness_metallic: impl FnMut(usize) -> Result<[f32; 2]>,
+) -> Result<Option<Warning>> {
+    let mut names = Vec::with_capacity(maps.dropped.len());
+    for kind in MapKind::ALL {
+        let Some(image) = maps.dropped[kind as usize] else {
+            continue;
+        };
+        names.push(kind.name());
+        match kind {
+            // The first map in the order, so it always stays.
+            MapKind::BaseColor => {}
+            MapKind::Emissive => surface.emissive = [0.; 3],
+            MapKind::MetallicRoughness => {
+                let [roughness, metallic] = roughness_metallic(image)?;
+                surface.roughness *= roughness;
+                surface.metallic *= metallic;
+            }
+            MapKind::Normal => surface.normal_scale = 1.,
+            MapKind::Occlusion => surface.occlusion_strength = 1.,
+        }
+    }
+    Ok((!names.is_empty()).then(|| {
+        let index = m.index().unwrap_or_default();
+        Warning::new(
+            WarningKind::Material,
+            match m.name() {
+                Some(name) => format!("material {index} {name:?}"),
+                None => format!("material {index}"),
+            },
+            format!(
+                "left out for another UV set or transform than its other maps: {}",
+                names.join(", ")
+            ),
+        )
+    }))
+}
+
 pub fn import_selected_with_options(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
@@ -129,38 +182,26 @@ pub fn import_selected_with_options(
         }) as u32
             + 1
     };
+    let mut means: HashMap<usize, [f32; 2]> = HashMap::new();
     for m in doc
         .materials()
         .filter(|m| m.index().is_none_or(|i| used_material[i]))
     {
         let pbr = m.pbr_metallic_roughness();
-        let base = pbr.base_color_texture();
         let normal = m.normal_texture();
         let ao = m.occlusion_texture();
-        let mr = pbr.metallic_roughness_texture();
-        let emissive = m.emissive_texture();
+        let sources = MaterialMaps::new(&m)?;
+        let kept = |kind: MapKind| sources.kept[kind as usize];
         let maps = [
-            layer(
-                &mut keys[0],
-                Sources(base.map(|t| t.texture().source().index()), None),
-            ),
-            layer(
-                &mut keys[1],
-                Sources(normal.as_ref().map(|t| t.texture().source().index()), None),
-            ),
+            layer(&mut keys[0], Sources(kept(MapKind::BaseColor), None)),
+            layer(&mut keys[1], Sources(kept(MapKind::Normal), None)),
             layer(
                 &mut keys[2],
-                Sources(
-                    ao.as_ref().map(|t| t.texture().source().index()),
-                    mr.map(|t| t.texture().source().index()),
-                ),
+                Sources(kept(MapKind::Occlusion), kept(MapKind::MetallicRoughness)),
             ),
-            layer(
-                &mut keys[3],
-                Sources(emissive.map(|t| t.texture().source().index()), None),
-            ),
+            layer(&mut keys[3], Sources(kept(MapKind::Emissive), None)),
         ];
-        bake.materials.push(Surface {
+        let mut surface = Surface {
             base: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
@@ -177,7 +218,17 @@ pub fn import_selected_with_options(
             },
             cutoff: m.alpha_cutoff().unwrap_or(0.5),
             maps,
-        });
+        };
+        let warning = drop_maps(&m, &sources, &mut surface, |image| {
+            if let Some(mean) = means.get(&image) {
+                return Ok(*mean);
+            }
+            let mean = mean_roughness_metallic(&decode_image(doc, buffers, root, image)?);
+            means.insert(image, mean);
+            Ok(mean)
+        })?;
+        bake.warnings.extend(warning);
+        bake.materials.push(surface);
         bake.material_names.push(m.name().map_or_else(
             || format!("material_{}", bake.materials.len()),
             str::to_owned,

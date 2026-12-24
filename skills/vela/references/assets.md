@@ -4,7 +4,11 @@
 
 `vela-bake` enables CPU-only `dag-uv` so V5 virtual meshes retain UVs even without a renderer. `ResourceCache` differentiates flat and virtual bakes of identical indexed data.
 
-`KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set. Vela bakes `offset + R(rotation) × (scale × uv)` into one stream; different sets or transforms across base, normal, AO, metallic/roughness and emissive maps require remapping before import.
+`KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set.
+
+- Vela bakes scale, then rotation, then offset into the vertices, as three.js and the Khronos sample renderer do: `u' = cos·sx·u + sin·sy·v + ox`, `v' = −sin·sx·u + cos·sy·v + oy`. This is a glam angle of `−rotation`: UV has V down.
+
+- One UV stream per primitive. The first map in the order base, emissive, metallic-roughness, normal, occlusion decides set and transform (`MaterialMaps`; emissive with a black factor comes last). Maps with another set or transform are left out with a `Material` warning: roughness/metallic take the mean of the map, emissive becomes 0, normal scale and occlusion strength 1. Remap them before export to keep them, `--strict` to refuse the file.
 
 Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 
@@ -17,6 +21,8 @@ Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2
   - `WORLD` component spawns `HemisphereLight` (visible hemispheres sum — check `asset.components` before adding fill).
 - **glTF import & V4/V5 baking (`vela-bake --features scene,texture-buckets-4`):** applies `KHR_texture_transform` (offset/rotation/scale) to UVs, imports `CAMERA` + `KHR_lights_punctual` (`SUN`/`POINT`/`SPOT` with `light.range()`), imports `AREA`/`WORLD`/`VIEW_COLOR` via `VELA_scene` glTF extras or `--scene-sidecar FILE.json` (strict key/enum validation, accepts both `snake_case` and `PascalCase` `ViewTransform`/`ViewLook`, `cast_shadow`, `light_shadows`, `active_camera`), deduplicates images by content hash, folds normal variance into ORM mips (`--toksvig`), and supports `--dag` (offline Stage 3/4 `ClusterDag` in `.vela` V5), `--compress-bc1` (4 bpp BC1 with opaque/alpha bucket splitting + `bc1_blocked_by` in `--report`), `--max-texture-size`/`--max-{base,normal,orm,emissive}`, `--effort`, `--light-units compat|photometric`, `--fold-constants`, `--preserve-orm-height`, `--strip-tangents`, `--linear`, `--slot`. `COLOR_0` is stored in `.vela` but ignored by built-in GPU shaders.
 - **Vertices & geometry sharing:** each glTF primitive keeps only the vertices it draws, and vertices whose stored streams have equal bits merge (`vela_bake::weld`; `-0.0` ≠ `0.0`). Triangle order and picking IDs are the source's; vertex numbers are not. Primitives with the same accessors, mode and resolved UV mapping share one geometry across materials (`gltf::GeometryKey`), so `geometries.len()` can be below the primitive count. OBJ vertices merge by index triple only. `Geometry::new` neither drops nor merges: its box covers unused vertices too.
+- **Cameras:** perspective only; an orthographic one becomes a warning. Without `zfar` the far plane is `BakeOptions::open_far` (2e6, as in three.js): `Camera` and `.vela` need a finite value, and reverse-Z loses no depth precision by it. `active_camera` and `light_shadows` accept the name of the glTF node or of the camera/light itself.
+- **Nothing is dropped silently:** `Bake::warnings` lists what the source holds and the bake lacks or never draws (`Warning { kind, place, detail }`: extensions, extra scenes, animations, points and lines, `COLOR_0`, OBJ materials). The CLI prints it as `warning: …` and adds `warnings` to `--report`; `BakeOptions::strict` / `--strict` turns it into an error. For `.vanim`: `animation::import_with_warnings`. New import code that skips something pushes a `Warning`, never `eprintln!`.
 - **Inspect without Python binary parsers:** use `vela-bake ... --report out.json` (`devtools`) + `jq`, or `Asset::read(&bytes)?` in Rust. Match bake profile to app (`bc`→`profile-bc`, `astc`→`profile-astc`, `etc2`→`profile-etc2`).
 
 ## Bake & Load
@@ -46,4 +52,5 @@ if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // 
 ```
 - Runtime containers: `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`; caching/async → [streaming.md](streaming.md).
 
+- **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else the finest rank present; closest common parent first. Parts match by material (then in order if both have as many), and must have the same rotation, size and place within the object; the offset between the named nodes is taken for a layout. `LodInstantiation::plan` lists `folds`, `hidden` (no counterpart: not drawn, the finer mesh stays) and `stray` (rank taken: drawn on its own); `vela-bake` reports the last two and levels drawn with a material of their base. Plain `instantiate` folds nothing.
 - **LOD bias convention (`LodInstantiateOptions`):** `lod_bias` and per-tier `bias` divide projected error (`base_err / (global_bias * tier_bias)`), so `bias > 1.0` switches to coarser LODs earlier and `bias < 1.0` holds finer LODs longer. `upload_materials_with_extra` / `combine_resident_with_extra` share canonicalized `SamplerCache` samplers across buckets.

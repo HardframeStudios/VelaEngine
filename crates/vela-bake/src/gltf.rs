@@ -3,7 +3,7 @@
 #[cfg(feature = "scene")]
 use crate::LightUnits;
 use crate::{
-    Bake, BakeOptions,
+    Bake, BakeOptions, Warning, WarningKind,
     weld::{Weld, compact, gather},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,9 +22,15 @@ use vela::{
 
 #[path = "gltf_materials.rs"]
 pub mod materials;
+#[path = "gltf_node.rs"]
+pub mod node;
 #[path = "gltf_read.rs"]
 pub mod read;
+#[path = "gltf_uv.rs"]
+pub mod uv;
+pub use node::{node_rotation, node_transform};
 use read::column;
+pub use uv::{MapKind, MaterialMaps, MaterialUv, material_uv_transform};
 
 pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {
@@ -116,11 +122,7 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for ext in doc.extensions_required() {
-        let supported = matches!(
-            ext,
-            "KHR_materials_emissive_strength" | "KHR_texture_transform"
-        ) || (cfg!(feature = "scene") && ext == "KHR_lights_punctual");
-        ensure!(supported, "unsupported required extension: {ext}");
+        ensure!(supported(ext), "unsupported required extension: {ext}");
     }
     let mut buffers = Vec::with_capacity(doc.buffers().len());
     for b in doc.buffers() {
@@ -145,13 +147,29 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
     Ok((doc, buffers))
 }
 
-pub fn node_rotation(q: [f32; 4]) -> Result<vela::glam::Quat> {
-    let q = vela::glam::Quat::from_array(q);
-    ensure!(
-        (q.length_squared() - 1.).abs() <= 0.016,
-        "invalid node rotation"
-    );
-    Ok(q.normalize())
+pub fn supported(extension: &str) -> bool {
+    matches!(
+        extension,
+        "KHR_materials_emissive_strength" | "KHR_texture_transform"
+    ) || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
+}
+
+/// Optional extensions the import ignores.
+pub fn unsupported_extensions(doc: &Document) -> impl Iterator<Item = Warning> {
+    doc.extensions_used().filter(|e| !supported(e)).map(|e| {
+        Warning::new(
+            WarningKind::Extension,
+            e,
+            "not supported, its data is ignored",
+        )
+    })
+}
+
+pub fn is_triangles(mode: Mode) -> bool {
+    matches!(
+        mode,
+        Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
+    )
 }
 
 pub fn static_scene(
@@ -205,6 +223,34 @@ pub fn static_scene_with_options(
     }
     let mut bake =
         materials::import_selected_with_options(doc, buffers, root, opts, &used_material)?;
+    bake.warnings.extend(unsupported_extensions(doc));
+    if doc.scenes().len() > 1 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Scene,
+            "glTF",
+            format!(
+                "only the default one of {} scenes is baked",
+                doc.scenes().len()
+            ),
+        ));
+    }
+    if !cfg!(feature = "scene") && doc.cameras().len() != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Camera,
+            "glTF",
+            "cameras are left out without the `scene` feature",
+        ));
+    }
+    if doc.animations().len() != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Animation,
+            "glTF",
+            format!(
+                "{} animations are left out, bake them to .vanim",
+                doc.animations().len()
+            ),
+        ));
+    }
     let mut remap = vec![0u32; used_material.len()];
     for (new, (old, _)) in used_material
         .iter()
@@ -219,6 +265,7 @@ pub fn static_scene_with_options(
     // Geometries by position and index accessor, then by the whole key.
     let mut known: HashMap<_, Vec<(GeometryKey, u32)>> =
         HashMap::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum());
+    let mut colored = (0usize, String::new());
     for mesh in doc.meshes() {
         if !used_mesh[mesh.index()] {
             meshes.push(Vec::new());
@@ -226,24 +273,20 @@ pub fn static_scene_with_options(
         }
         let mut parts = Vec::with_capacity(mesh.primitives().len());
         for p in mesh.primitives() {
-            if !matches!(
-                p.mode(),
-                Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
-            ) {
-                eprintln!(
-                    "mesh {} primitive {}: skipping unsupported {:?} topology",
-                    mesh.index(),
-                    p.index(),
-                    p.mode()
-                );
+            let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
+            if !is_triangles(p.mode()) {
+                bake.warnings.push(Warning::new(
+                    WarningKind::Topology,
+                    place(),
+                    format!("{:?} are not supported and left out", p.mode()),
+                ));
                 continue;
             }
             if p.get(&Semantic::Colors(0)).is_some() {
-                eprintln!(
-                    "mesh {} primitive {}: COLOR_0 is preserved but not used by the standard renderer",
-                    mesh.index(),
-                    p.index()
-                );
+                if colored.0 == 0 {
+                    colored.1 = place();
+                }
+                colored.0 += 1;
             }
             let material = match p.material().index() {
                 Some(i) => remap[i],
@@ -257,7 +300,6 @@ pub fn static_scene_with_options(
                     bake.materials.len() as u32
                 }),
             };
-            let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
             let key = GeometryKey::new(&p, opts).with_context(place)?;
             let accessors = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
             let twins = known.entry(accessors).or_default();
@@ -278,6 +320,16 @@ pub fn static_scene_with_options(
             parts.push((geometry, material));
         }
         meshes.push(parts);
+    }
+    if colored.0 != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::VertexColor,
+            colored.1,
+            format!(
+                "COLOR_0 is stored but the standard renderer does not draw it ({} primitives)",
+                colored.0
+            ),
+        ));
     }
     let mut visited = reached;
     visited.fill(false);
@@ -308,13 +360,13 @@ pub fn static_scene_with_options(
             "cycle or shared child node"
         );
         ensure!(n.skin().is_none(), "skinning requires a static pose export");
-        let (translation, rotation, scale) = n.transform().decomposed();
-        let rot = node_rotation(rotation)?;
+        let (translation, rot, scale) =
+            node_transform(&n).with_context(|| format!("node {}", n.index()))?;
         let mut node = Node {
             parent,
-            translation,
+            translation: translation.to_array(),
             rotation: rot.to_array(),
-            scale,
+            scale: scale.to_array(),
             ..Node::default()
         };
         let parts = n.mesh().map_or(&[][..], |m| meshes[m.index()].as_slice());
@@ -329,11 +381,8 @@ pub fn static_scene_with_options(
         }
         #[cfg(feature = "scene")]
         let world = {
-            let local = vela::glam::Affine3A::from_scale_rotation_translation(
-                Vec3::from(scale),
-                rot,
-                Vec3::from(translation),
-            );
+            let local =
+                vela::glam::Affine3A::from_scale_rotation_translation(scale, rot, translation);
             let world = world * local;
             append_node_components(&mut bake, &n, id, world, opts)?;
             world
@@ -366,6 +415,10 @@ pub fn static_scene_with_options(
         }
     }
     ensure!(!bake.nodes.is_empty(), "empty glTF scene");
+    bake.report_levels();
+    if opts.strict {
+        crate::warning::deny(&bake.warnings)?;
+    }
     Ok(bake)
 }
 
@@ -432,82 +485,6 @@ pub fn geometry(
     corner_map: Option<&mut Vec<u32>>,
 ) -> Result<Geometry> {
     geometry_with_options(p, buffers, corner_map, &BakeOptions::default())
-}
-
-/// Vela stores one UV stream per primitive. Resolve overrides before comparing
-/// maps, including the identity mapping of slots without the extension.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MaterialUv {
-    pub set: u32,
-    pub transform: vela::glam::Affine2,
-}
-
-pub fn material_uv_transform(m: &gltf::Material<'_>) -> Result<MaterialUv> {
-    use gltf::json::{deserialize, extensions::texture::TextureTransform};
-    use vela::glam::Affine2;
-
-    let mut selected = None;
-    let mut select = |set, offset: [f32; 2], rotation, scale: [f32; 2]| -> Result<()> {
-        let transform =
-            Affine2::from_scale_angle_translation(scale.into(), rotation, offset.into());
-        ensure!(transform.is_finite(), "non-finite KHR_texture_transform");
-        let uv = MaterialUv { set, transform };
-        ensure!(
-            selected.is_none_or(|other| other == uv),
-            "material {:?} requires different UV sets or transforms; Vela stores one UV stream",
-            m.index()
-        );
-        selected = Some(uv);
-        Ok(())
-    };
-    let pbr = m.pbr_metallic_roughness();
-    for t in [
-        pbr.base_color_texture(),
-        pbr.metallic_roughness_texture(),
-        m.emissive_texture(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(xf) = t.texture_transform() {
-            select(
-                xf.tex_coord().unwrap_or(t.tex_coord()),
-                xf.offset(),
-                xf.rotation(),
-                xf.scale(),
-            )?;
-        } else {
-            select(t.tex_coord(), [0.; 2], 0., [1.; 2])?;
-        }
-    }
-    // gltf exposes normal and occlusion transforms as untyped extensions.
-    let normal = m.normal_texture();
-    let ao = m.occlusion_texture();
-    let extension = "KHR_texture_transform";
-    for (set, value) in [
-        normal
-            .as_ref()
-            .map(|t| (t.tex_coord(), t.extension_value(extension))),
-        ao.as_ref()
-            .map(|t| (t.tex_coord(), t.extension_value(extension))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let xf: TextureTransform = value
-            .cloned()
-            .map(deserialize::from_value)
-            .transpose()
-            .context("invalid KHR_texture_transform")?
-            .unwrap_or_default();
-        select(
-            xf.tex_coord.unwrap_or(set),
-            xf.offset.0,
-            xf.rotation.0,
-            xf.scale.0,
-        )?;
-    }
-    Ok(selected.unwrap_or_default())
 }
 
 /// Attributes that end up in a geometry. Validation and [`GeometryKey`] use the
@@ -744,7 +721,18 @@ pub fn append_node_components(
     if !has_camera && !has_light {
         return Ok(());
     }
-    let (_, world_rot, world_pos) = world.to_scale_rotation_translation();
+    let axes = [
+        world.matrix3.x_axis,
+        world.matrix3.y_axis,
+        world.matrix3.z_axis,
+    ]
+    .map(Vec3::from);
+    let world_rot = if node::is_flat(axes) {
+        node::decompose(axes)?.0
+    } else {
+        world.to_scale_rotation_translation().1
+    };
+    let world_pos = Vec3::from(world.translation);
     let base_node = Node {
         translation: world_pos.to_array(),
         rotation: world_rot.normalize().to_array(),
@@ -774,11 +762,20 @@ pub fn append_node_components(
     };
 
     if let Some(cam) = n.camera()
+        && let gltf::camera::Projection::Orthographic(_) = cam.projection()
+    {
+        bake.warnings.push(Warning::new(
+            WarningKind::Camera,
+            format!("camera {:?}", cam.name().unwrap_or(name)),
+            "orthographic cameras are not supported and left out",
+        ));
+    }
+    if let Some(cam) = n.camera()
         && let gltf::camera::Projection::Perspective(p) = cam.projection()
     {
         let yfov_deg = p.yfov().to_degrees();
         let near = p.znear();
-        let far = p.zfar().unwrap_or((near * 1000.0).max(1000.0));
+        let far = p.zfar().unwrap_or(opts.open_far.max(near * 1000.0));
         let aspect = p.aspect_ratio().unwrap_or(16.0 / 9.0);
         let (target_node, node_val) = alloc_node(bake, cam.name().unwrap_or(name))?;
         let comp = Component {
@@ -792,6 +789,7 @@ pub fn append_node_components(
         comp.validate(&node_val)
             .with_context(|| format!("glTF camera {name}"))?;
         bake.components.push(comp);
+        bake.name_component(target_node, [n.name(), cam.name()]);
     }
 
     if let Some(light) = n.light() {
@@ -841,6 +839,7 @@ pub fn append_node_components(
         comp.validate(&node_val)
             .with_context(|| format!("glTF light {name}"))?;
         bake.components.push(comp);
+        bake.name_component(target_node, [n.name(), light.name()]);
     }
     Ok(())
 }

@@ -1,14 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::PathBuf, time::Instant};
 use vela::asset::{Asset, Profile, Slot};
-use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits};
+use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits, Warning};
 
 const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud|DIR] [-o|--output PATH] \
 (output format auto-detected from extension: .vela scene/mesh, .vanim animation, .vaud audio) \
 [--profile bc|astc|etc2] [--effort fast|default|slow] \
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
 [--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
-[--scene-sidecar FILE.json] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
+[--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
 [--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo] \
 [--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
@@ -26,6 +26,12 @@ pub fn measure<T>(label: &str, mut run: impl FnMut() -> Result<T>) -> Result<[f6
     let [p50, p95] = [times[times.len() / 2], times[times.len() * 95 / 100]];
     println!("{label}: p50 {:.2} us, p95 {:.2} us", p50 / 1e3, p95 / 1e3);
     Ok([p50, p95])
+}
+
+pub fn print_warnings(warnings: &[Warning]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
 }
 
 fn parse_slot(s: &str) -> Result<Slot> {
@@ -202,6 +208,7 @@ pub fn main() -> Result<()> {
                 }
             }
             "--linear" => opts.linear = true,
+            "--strict" => opts.strict = true,
             "--dag" | "--virtualize" => opts.build_dag = true,
             "--dag-quality" => {
                 opts.build_dag = true;
@@ -329,7 +336,16 @@ pub fn main() -> Result<()> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("vanim"))
     {
-        let asset = vela_bake::animation::import(&std::fs::read(&input)?, input.parent())?;
+        let mut warnings = Vec::new();
+        let asset = vela_bake::animation::import_with_warnings(
+            &std::fs::read(&input)?,
+            input.parent(),
+            &mut warnings,
+        )?;
+        if opts.strict {
+            vela_bake::warning::deny(&warnings)?;
+        }
+        print_warnings(&warnings);
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
         asset.write(&mut writer)?;
         std::io::Write::flush(&mut writer)?;
@@ -369,6 +385,7 @@ pub fn main() -> Result<()> {
     #[cfg(not(any(feature = "png", feature = "hdr")))]
     let bake =
         Bake::open_with_options(&input, &opts).with_context(|| input.display().to_string())?;
+    print_warnings(&bake.warnings);
     #[cfg(feature = "png")]
     if let Some(path) = base {
         bake.set_slot_map(Slot::Base, &path, &opts)?;
@@ -412,6 +429,18 @@ pub fn main() -> Result<()> {
                 "upscale_waste_bytes": t.upscale_waste_bytes,
                 "bc1_blocked_by": t.bc1_blocked_by,
             }))
+        })
+        .collect();
+    #[cfg(feature = "devtools")]
+    let warning_rows: Vec<_> = bake
+        .warnings
+        .iter()
+        .map(|w| {
+            vela_devtools::serde_json::json!({
+                "kind": w.kind.name(),
+                "place": w.place,
+                "detail": w.detail,
+            })
         })
         .collect();
     let mut bytes = Vec::with_capacity(size_of::<vela::asset::Header>());
@@ -504,7 +533,8 @@ pub fn main() -> Result<()> {
             .metric("texture_arrays", arrays)
             .metric("geometry_bytes", geometry_bytes)
             .metric("texture_bytes", texture_bytes)
-            .metric("texture_buckets", serde_json::Value::Array(bucket_rows));
+            .metric("texture_buckets", serde_json::Value::Array(bucket_rows))
+            .metric("warnings", serde_json::Value::Array(warning_rows));
         for (name, [p50, p95]) in timings {
             frame.metric(name, serde_json::json!({"p50":p50,"p95":p95}));
         }

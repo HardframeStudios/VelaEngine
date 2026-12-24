@@ -41,7 +41,10 @@ impl BakedLight {
         });
         // Prototype only: a load for measurements, VELA_BAKED=<maps>,<sets by vertex>.
         let asked = std::env::var("VELA_BAKED").unwrap_or_default();
-        let mut asked = asked.split(',').map(|n| n.parse().unwrap_or(0u32));
+        let mut asked = asked
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| n.parse().unwrap_or(0u32));
         let (maps, sets) = (asked.next(), asked.next().unwrap_or(0));
         let side = if maps.is_some_and(|n| n > 0) { 2048 } else { 1 };
         let texture = Self::maps(device, side, maps.unwrap_or(0).max(1));
